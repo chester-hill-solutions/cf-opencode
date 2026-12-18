@@ -1,21 +1,25 @@
 import { strict as assert } from "node:assert"
 import { createHash } from "node:crypto"
 import {
-  existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { fingerprint } from "../portability/offline"
-import { fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
+import {
+  accountFindings, parseGroupEntry, parsePasswdEntry, serviceAccountPlan, type ServiceAccountPlan,
+} from "./account"
+import { fixtureEnvironment, fixtureProfileName, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { buildGuard, executable, runGuarded } from "./invoke"
 import { verifyBundle } from "./manifest"
 import { health, listenerOpen, loopbackOrigin, refusals, retained, stream, submit } from "./probes"
-import { currentIdentity, renderUnit, unitFindings } from "./service"
+import { renderUnit, unitFindings } from "./service"
 
 export interface ActivationNames {
   name: string
   unit: string
   root: string
+  work: string
   unitFile: string
   dropInDir: string
   dropInFile: string
@@ -28,7 +32,7 @@ export function activationNames(pid: number): ActivationNames {
   const unit = name + ".service"
   const directory = "/etc/systemd/system/"
   return {
-    name, unit, root: "/opt/" + name,
+    name, unit, root: "/opt/" + name, work: "/opt/" + name + "-work",
     unitFile: directory + unit,
     dropInDir: directory + unit + ".d",
     dropInFile: directory + unit + ".d/10-fixture.conf",
@@ -37,7 +41,7 @@ export function activationNames(pid: number): ActivationNames {
 }
 
 export function activationArtifactPaths(names: ActivationNames) {
-  return [names.root, names.unitFile, names.dropInDir, names.dropInFile, names.wantsLink]
+  return [names.root, names.work, names.unitFile, names.dropInDir, names.dropInFile, names.wantsLink]
 }
 
 export function fixtureDropIn() {
@@ -85,13 +89,17 @@ export function parseSystemctlShow(text: string) {
 interface CommandResult { status: number | null; output: string }
 interface Prerequisites { version: string }
 interface Identity { user: string; group: string }
+interface ProvisionedAccount { identity: Identity; uid: number; gid: number }
 interface ActivationArtifacts {
   root: boolean
+  work: boolean
   unitFile: boolean
   dropInDir: boolean
   dropInFile: boolean
   enableAttempted: boolean
   reloaded: boolean
+  accountGroup: boolean
+  accountUser: boolean
 }
 
 interface ActivationContext {
@@ -103,7 +111,6 @@ interface ActivationContext {
   unitDigest: string
   dropInDigest: string
   identity: Identity
-  profile: FixtureProfile
   uid: number
   gid: number
   bundleVersion: string
@@ -138,6 +145,9 @@ interface ActivationTeardown {
   dropIn: string
   enableLink: string
   root: string
+  work: string
+  account: string
+  group: string
   process: string
   listener: string
   loadState: string
@@ -161,6 +171,39 @@ function rootCommand(args: string[]) {
 function checked(label: string, result: CommandResult) {
   if (result.status !== 0) throw new Error(label + " failed (" + String(result.status) + "): " + result.output.slice(0, 240))
   return result
+}
+
+function accountEntry(database: "passwd" | "group", name: string) {
+  return run("getent", [database, name])
+}
+
+function accountEntryPresent(database: "passwd" | "group", name: string) {
+  const result = accountEntry(database, name)
+  if (result.status === 0) return true
+  if (result.status === 2) return false
+  throw new Error("Cannot inspect " + database + " entry for " + name + ": " + result.output.slice(0, 120))
+}
+
+function assertAccountAbsent(plan: ServiceAccountPlan) {
+  const conflicts: string[] = []
+  if (accountEntryPresent("passwd", plan.user)) conflicts.push("passwd:" + plan.user)
+  if (accountEntryPresent("group", plan.group)) conflicts.push("group:" + plan.group)
+  if (conflicts.length > 0) throw new Error("Refusing systemd activation; pre-existing account entries: " + conflicts.join(", "))
+}
+
+function provisionAccount(plan: ServiceAccountPlan, artifacts: ActivationArtifacts): ProvisionedAccount {
+  checked("create service group", rootCommand(plan.createGroup))
+  artifacts.accountGroup = true
+  checked("create service user", rootCommand(plan.createUser))
+  artifacts.accountUser = true
+  const passwd = checked("lookup service user", accountEntry("passwd", plan.user))
+  const group = checked("lookup service group", accountEntry("group", plan.group))
+  const findings = accountFindings(passwd.output, group.output, plan.user, plan.group)
+  if (findings.length > 0) throw new Error("Invalid provisioned service account: " + findings.join("; "))
+  const user = parsePasswdEntry(passwd.output)
+  const entry = parseGroupEntry(group.output)
+  if (!user || !entry) throw new Error("Missing provisioned service account")
+  return { identity: { user: plan.user, group: plan.group }, uid: user.uid, gid: entry.gid }
 }
 
 function pathPresent(path: string) {
@@ -237,6 +280,46 @@ function assertRootOwned(path: string, directory: boolean, mode: number, message
   const rightType = directory ? info.isDirectory() : info.isFile()
   assert.ok(rightType && !info.isSymbolicLink() && info.uid === 0 && info.gid === 0 &&
     (info.mode & 0o7777) === mode, message)
+}
+
+interface StagedInstall {
+  bundleDir: string
+  guard: string
+  guardDigest: string
+  binaryDigest: string
+}
+
+function installStagedBundle(context: ActivationContext, options: StagedInstall) {
+  const { names, identity, artifacts } = context
+  const bundle = join(names.work, "bundle")
+  const cwd = join(names.work, "cwd")
+  const guard = join(names.work, "guard")
+  checked("create rehearsal work directory", rootCommand(["install", "-d", "-m", "0755", "-o", "root", "-g", "root", names.work]))
+  artifacts.work = true
+  checked("create staged bundle", rootCommand(["install", "-d", "-m", "0755", "-o", "root", "-g", "root", bundle]))
+  checked("copy bundle for service account", rootCommand(["cp", "-a", "--", resolve(options.bundleDir) + "/.", bundle + "/"]))
+  checked("set staged bundle ownership", rootCommand(["chown", "-R", "root:root", bundle]))
+  checked("set staged bundle access", rootCommand(["chmod", "-R", "a+rX", bundle]))
+  checked("install network guard", rootCommand(["install", "-m", "0755", "-o", "root", "-g", "root", options.guard, guard]))
+  // Traversable so the runner can enter it before sudo drops to the service account; writable only by the account.
+  checked("create service account workspace", rootCommand(["install", "-d", "-m", "0711", "-o", identity.user, "-g", identity.group, cwd]))
+  const output = runGuarded({
+    label: "Install", guard, guardDigest: options.guardDigest, binary: executable(bundle), binaryDigest: options.binaryDigest,
+    args: ["install", names.root, bundle], cwd, runAs: identity.user,
+  })
+  checked("remove staged install inputs", rootCommand(["rm", "-rf", "--", names.work]))
+  artifacts.work = false
+  return output
+}
+
+function installFixtureProfile(context: ActivationContext, scratch: string) {
+  const directory = mkdtempSync(join(scratch, "profile-"))
+  const profile = writeFixtureProfile(directory)
+  checked("install fixture profile", rootCommand([
+    "install", "-m", "0600", "-o", context.identity.user, "-g", context.identity.group,
+    join(directory, fixtureProfileName), join(context.state, fixtureProfileName),
+  ]))
+  return profile
 }
 
 function assertInstalledArtifacts(context: ActivationContext) {
@@ -333,11 +416,11 @@ function assertLoadedUnit(context: ActivationContext, props: Record<string, stri
   assert.ok((props.ExecStart ?? "").includes(context.executable), "Unexpected executable")
 }
 
-async function runLifecycle(context: ActivationContext, prerequisites: Prerequisites) {
+async function runLifecycle(context: ActivationContext, prerequisites: Prerequisites, profile: FixtureProfile) {
   const started = await waitActive(context)
   assertLoadedUnit(context, started.props, started.pid)
   assertProcess(context, started.pid)
-  const { path, reader, developer } = await refusals(context.profile)
+  const { path, reader, developer } = await refusals(profile)
   const turnID = await submit(path, developer)
   await stream(path, reader)
   await retained(path, reader, turnID)
@@ -382,7 +465,7 @@ async function runLifecycle(context: ActivationContext, prerequisites: Prerequis
       renderedBy: "service.renderUnit",
       bundle: context.bundleVersion,
       account: context.identity,
-      provisioning: "existing-unprivileged-account",
+      provisioning: "dedicated-unprivileged-account",
       fixture: "drop-in:" + fixtureEnvironment + "=1",
       systemd: prerequisites.version,
       artifactDigests: { unit: context.unitDigest, dropIn: context.dropInDigest },
@@ -401,7 +484,24 @@ async function runLifecycle(context: ActivationContext, prerequisites: Prerequis
   }
 }
 
-function cleanupActivation(names: ActivationNames, root: string, artifacts: ActivationArtifacts) {
+function removeAccount(plan: ServiceAccountPlan, artifacts: ActivationArtifacts) {
+  const errors: string[] = []
+  const remove = (label: string, args: string[], database: "passwd" | "group", name: string) => {
+    const result = rootCommand(args)
+    try {
+      if (result.status !== 0 && accountEntryPresent(database, name)) {
+        errors.push(label + ": " + result.output.slice(0, 120))
+      }
+    } catch (error) {
+      errors.push(label + ": " + (error instanceof Error ? error.message : String(error)))
+    }
+  }
+  if (artifacts.accountUser) remove("remove service user", plan.removeUser, "passwd", plan.user)
+  if (artifacts.accountGroup) remove("remove service group", plan.removeGroup, "group", plan.group)
+  return errors
+}
+
+function cleanupActivation(plan: ServiceAccountPlan, names: ActivationNames, artifacts: ActivationArtifacts) {
   const errors: string[] = []
   const benign = /not loaded|not found|not-found|does not exist|No such file or directory/i
   const attempt = (label: string, result: CommandResult, allowBenign = false) => {
@@ -414,10 +514,17 @@ function cleanupActivation(names: ActivationNames, root: string, artifacts: Acti
     attempt("disable", rootCommand(["systemctl", "disable", names.unit]), true)
     attempt("remove enable link", rootCommand(["rm", "-f", "--", names.wantsLink]))
   }
-  if (artifacts.unitFile) attempt("remove unit file", rootCommand(["rm", "-f", "--", names.unitFile]))
-  if (artifacts.dropInFile) attempt("remove drop-in file", rootCommand(["rm", "-f", "--", names.dropInFile]))
-  if (artifacts.dropInDir) attempt("remove drop-in directory", rootCommand(["rm", "-rf", "--", names.dropInDir]))
-  if (artifacts.root) attempt("remove installation root", rootCommand(["rm", "-rf", "--", root]))
+  const removals: [string, string, boolean][] = [
+    ["remove unit file", names.unitFile, artifacts.unitFile],
+    ["remove drop-in file", names.dropInFile, artifacts.dropInFile],
+    ["remove drop-in directory", names.dropInDir, artifacts.dropInDir],
+    ["remove installation root", names.root, artifacts.root],
+    ["remove rehearsal work directory", names.work, artifacts.work],
+  ]
+  for (const [label, path, present] of removals) {
+    if (present) attempt(label, rootCommand(["rm", "-rf", "--", path]))
+  }
+  errors.push(...removeAccount(plan, artifacts))
   if (artifacts.reloaded || artifacts.unitFile || artifacts.dropInDir || artifacts.enableAttempted) {
     attempt("daemon-reload", rootCommand(["systemctl", "daemon-reload"]))
   }
@@ -438,18 +545,28 @@ function processesMatching(fragment: string): number[] {
   return matches
 }
 
-async function assertTeardown(names: ActivationNames, root: string): Promise<ActivationTeardown> {
+function removalState(removed: boolean) {
+  return removed ? "removed" : "present"
+}
+
+async function assertTeardown(plan: ServiceAccountPlan, names: ActivationNames): Promise<ActivationTeardown> {
   const unitFileRemoved = !pathPresent(names.unitFile)
   const dropInFileRemoved = !pathPresent(names.dropInFile)
   const dropInDirRemoved = !pathPresent(names.dropInDir)
   const enableLinkRemoved = !pathPresent(names.wantsLink)
-  const rootRemoved = !pathPresent(root)
-  const matches = processesMatching(executable(join(root, "current")))
+  const rootRemoved = !pathPresent(names.root)
+  const workRemoved = !pathPresent(names.work)
+  const userRemoved = !accountEntryPresent("passwd", plan.user)
+  const groupRemoved = !accountEntryPresent("group", plan.group)
+  const matches = processesMatching(executable(join(names.root, "current")))
   assert.equal(unitFileRemoved, true)
   assert.equal(dropInFileRemoved, true)
   assert.equal(dropInDirRemoved, true)
   assert.equal(enableLinkRemoved, true)
   assert.equal(rootRemoved, true)
+  assert.equal(workRemoved, true)
+  assert.equal(userRemoved, true)
+  assert.equal(groupRemoved, true)
   assert.deepEqual(matches, [])
   await assertListenerClosed("Listener still reachable after systemd activation teardown")
   const active = run("systemctl", ["is-active", names.unit])
@@ -461,10 +578,13 @@ async function assertTeardown(names: ActivationNames, root: string): Promise<Act
   const loadState = load.output.trim()
   assert.equal(loadState, "not-found")
   return {
-    unit: unitFileRemoved && loadState === "not-found" ? "removed" : "present",
-    dropIn: dropInFileRemoved && dropInDirRemoved ? "removed" : "present",
-    enableLink: enableLinkRemoved ? "removed" : "present",
-    root: rootRemoved ? "removed" : "present",
+    unit: removalState(unitFileRemoved && loadState === "not-found"),
+    dropIn: removalState(dropInFileRemoved && dropInDirRemoved),
+    enableLink: removalState(enableLinkRemoved),
+    root: removalState(rootRemoved),
+    work: removalState(workRemoved),
+    account: removalState(userRemoved),
+    group: removalState(groupRemoved),
     process: matches.length === 0 ? "none" : "present",
     listener: "closed",
     loadState,
@@ -472,63 +592,69 @@ async function assertTeardown(names: ActivationNames, root: string): Promise<Act
   }
 }
 
-function currentIds() {
-  const uid = process.getuid?.()
-  const gid = process.getgid?.()
-  if (uid === undefined || gid === undefined || uid === 0) throw new Error("Unprivileged Linux user required")
-  return { uid, gid }
+interface ActivationContextSeed {
+  names: ActivationNames
+  account: ProvisionedAccount
+  unitText: string
+  version: string
+  artifacts: ActivationArtifacts
+}
+
+function activationContext(seed: ActivationContextSeed): ActivationContext {
+  const { names, account, unitText, version, artifacts } = seed
+  const state = join(names.root, "state")
+  return {
+    names, root: names.root, state, executable: executable(join(names.root, "current")),
+    unitText, unitDigest: digestText(unitText), dropInDigest: digestText(fixtureDropIn()),
+    identity: account.identity, uid: account.uid, gid: account.gid, bundleVersion: version, artifacts,
+  }
 }
 
 export async function rehearseSystemdActivation(bundleDir: string) {
   const manifest = await verifyBundle(bundleDir)
-  const identity = currentIdentity()
-  const { uid, gid } = currentIds()
+  const plan = serviceAccountPlan()
   const names = activationNames(process.pid)
   assertTargetsAbsent(names)
   const prerequisites = probePrerequisites()
+  assertAccountAbsent(plan)
   const state = join(names.root, "state")
-  const unitText = renderUnit({ root: names.root, user: identity.user, group: identity.group, statePath: state })
-  assert.deepEqual(unitFindings(unitText, {
-    executable: executable(join(names.root, "current")), workingDirectory: state, statePath: state,
-  }), [])
   const artifacts: ActivationArtifacts = {
-    root: false, unitFile: false, dropInDir: false, dropInFile: false, enableAttempted: false, reloaded: false,
+    root: false, work: false, unitFile: false, dropInDir: false, dropInFile: false, enableAttempted: false, reloaded: false,
+    accountGroup: false, accountUser: false,
   }
   const scratch = mkdtempSync(join(tmpdir(), "aboiteau-activation-"))
   let failed = false
   let failure: unknown
   let receipt: { systemdActivation: ActivationReceiptBody } | undefined
   try {
+    const account = provisionAccount(plan, artifacts)
+    const unitText = renderUnit({
+      root: names.root, user: account.identity.user, group: account.identity.group, statePath: state,
+    })
+    assert.deepEqual(unitFindings(unitText, {
+      executable: executable(join(names.root, "current")), workingDirectory: state, statePath: state,
+    }), [])
     const guard = join(scratch, "deny")
     buildGuard(guard)
     const guardDigest = fingerprint(guard)
     const binaryDigest = fingerprint(executable(bundleDir))
     checked("create installation root", rootCommand([
-      "install", "-d", "-m", "0700", "-o", identity.user, "-g", identity.group, names.root,
+      "install", "-d", "-m", "0700", "-o", account.identity.user, "-g", account.identity.group, names.root,
     ]))
     artifacts.root = true
-    const cwd = mkdtempSync(join(scratch, "install-"))
-    const binary = realpathSync(executable(bundleDir))
-    const output = runGuarded({
-      label: "Install", guard, guardDigest, binary, binaryDigest,
-      args: ["install", names.root, resolve(bundleDir)], cwd,
-    })
+    const context = activationContext({ names, account, unitText, version: manifest.version, artifacts })
+    const output = installStagedBundle(context, { bundleDir, guard, guardDigest, binaryDigest })
     const installReceipt: unknown = JSON.parse(output)
     assert.deepEqual(installReceiptFindings(installReceipt, manifest.version), [])
-    const profile = writeFixtureProfile(state)
-    const context: ActivationContext = {
-      names, root: names.root, state, executable: executable(join(names.root, "current")),
-      unitText, unitDigest: digestText(unitText), dropInDigest: digestText(fixtureDropIn()),
-      identity, profile, uid, gid, bundleVersion: manifest.version, artifacts,
-    }
+    const profile = installFixtureProfile(context, scratch)
     setupSystemdUnit(context, scratch)
     await enableAndStart(context)
-    receipt = await runLifecycle(context, prerequisites)
+    receipt = await runLifecycle(context, prerequisites, profile)
   } catch (error) {
     failed = true
     failure = error
   }
-  const cleanupErrors = cleanupActivation(names, names.root, artifacts)
+  const cleanupErrors = cleanupActivation(plan, names, artifacts)
   rmSync(scratch, { recursive: true, force: true })
   if (failed) {
     const message = failure instanceof Error ? failure.message : String(failure)
@@ -536,6 +662,6 @@ export async function rehearseSystemdActivation(bundleDir: string) {
   }
   if (cleanupErrors.length > 0) throw new Error("Systemd activation cleanup failed: " + cleanupErrors.join("; "))
   if (receipt === undefined) throw new Error("Systemd activation produced no receipt")
-  const teardown = await assertTeardown(names, names.root)
+  const teardown = await assertTeardown(plan, names)
   return { systemdActivation: { ...receipt.systemdActivation, teardown } }
 }

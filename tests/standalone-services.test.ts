@@ -37,6 +37,15 @@ test("proxy refuses address claims and translates only the private TLS origin", 
   expect(file).not.toMatch(/trusted_proxies|tls internal|header_up -Origin/)
 })
 
+test("the proxy file has one manual TLS listener, no redirect or issuance path and no trusted proxy IP", () => {
+  const file = read("Caddyfile")
+  expect(file.match(/reverse_proxy/g)).toHaveLength(1)
+  expect(file).toContain("bind 127.0.0.1")
+  expect(file).toContain("https://localhost:8443")
+  expect(file).not.toMatch(/trusted_proxies|tls internal|acme|on_demand|redir|:80\b|admin\s+localhost/i)
+  expect(file).toContain("output discard")
+})
+
 test.skipIf(!Bun.which("caddy"))("stock Caddy adapts one manual TLS listener and one private upstream", () => {
   const result = Bun.spawnSync(["caddy", "adapt", "--config", "Caddyfile"], { cwd: directory })
   expect(result.exitCode, result.stderr.toString()).toBe(0)

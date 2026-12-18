@@ -4,6 +4,7 @@ import {
   parseProcStatus, parseSystemctlShow, parseUmask,
 } from "../scripts/standalone-install/activation"
 import { fixtureEnvironment } from "../scripts/standalone-install/fixture"
+import { guardedInvocation } from "../scripts/standalone-install/invoke"
 
 test("the systemd activation names stay in root-owned unit paths and an owner installation root", () => {
   const names = activationNames(4321)
@@ -11,6 +12,7 @@ test("the systemd activation names stay in root-owned unit paths and an owner in
     name: "aboiteau-rehearsal-4321",
     unit: "aboiteau-rehearsal-4321.service",
     root: "/opt/aboiteau-rehearsal-4321",
+    work: "/opt/aboiteau-rehearsal-4321-work",
     unitFile: "/etc/systemd/system/aboiteau-rehearsal-4321.service",
     dropInDir: "/etc/systemd/system/aboiteau-rehearsal-4321.service.d",
     dropInFile: "/etc/systemd/system/aboiteau-rehearsal-4321.service.d/10-fixture.conf",
@@ -24,8 +26,28 @@ test("the systemd activation names stay in root-owned unit paths and an owner in
 test("the activation preflight enumerates every PID-derived artifact it may create or remove", () => {
   const names = activationNames(4321)
   expect(activationArtifactPaths(names)).toEqual([
-    names.root, names.unitFile, names.dropInDir, names.dropInFile, names.wantsLink,
+    names.root, names.work, names.unitFile, names.dropInDir, names.dropInFile, names.wantsLink,
   ])
+})
+
+test("guarded invocations either run directly or drop to the dedicated account with a clean environment", () => {
+  const base = { guard: "/tmp/guard", binary: "/tmp/bundle/bin/aboiteau", args: ["install", "/opt/root", "/tmp/bundle"], cwd: "/tmp/cwd" }
+  expect(guardedInvocation(base)).toEqual({
+    program: "/tmp/guard",
+    args: ["/tmp/bundle/bin/aboiteau", "install", "/opt/root", "/tmp/bundle"],
+    env: { HOME: "/tmp/cwd", TMPDIR: "/tmp/cwd", BUN_INSTALL_CACHE_DIR: "/tmp/cwd", XDG_CACHE_HOME: "/tmp/cwd" },
+  })
+  expect(guardedInvocation({ ...base, runAs: "aboiteau" })).toEqual({
+    program: "sudo",
+    args: [
+      "-n", "-u", "aboiteau", "--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin",
+      "HOME=/tmp/cwd", "TMPDIR=/tmp/cwd", "BUN_INSTALL_CACHE_DIR=/tmp/cwd", "XDG_CACHE_HOME=/tmp/cwd",
+      "/tmp/guard", "/tmp/bundle/bin/aboiteau", "install", "/opt/root", "/tmp/bundle",
+    ],
+    env: { PATH: "/usr/bin:/bin" },
+  })
+  expect(() => guardedInvocation({ ...base, runAs: "root" })).toThrow()
+  expect(() => guardedInvocation({ ...base, runAs: "Bad User" })).toThrow()
 })
 
 test("the installed release receipt matches the packaged CLI shape and version", () => {

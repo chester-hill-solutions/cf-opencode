@@ -1,5 +1,6 @@
 /** One source for the installed controller's systemd unit and the supervised foreground rehearsal. */
 import { userInfo } from "node:os"
+import { isAccountName, safeAccountName } from "./account"
 
 export function currentIdentity() {
   const user = userInfo().username
@@ -21,7 +22,6 @@ export interface ServiceUnitOptions {
 export interface UnitEntry { section: string; key: string; value: string }
 
 const safePath = /^\/[A-Za-z0-9._/-]+$/
-const account = /^[a-z_][a-z0-9_-]{0,31}$/
 const directoryName = /^[a-z][a-z0-9_-]{0,31}$/
 
 function absolute(value: string, label: string) {
@@ -31,8 +31,7 @@ function absolute(value: string, label: string) {
 }
 
 function named(value: string, label: string) {
-  if (!account.test(value)) throw new Error("Unsafe " + label)
-  return value
+  return safeAccountName(value, label)
 }
 
 function explicitStateBlock(options: ServiceUnitOptions, value: string) {
@@ -174,7 +173,7 @@ function accountFindings(entries: UnitEntry[]) {
   const findings: string[] = []
   for (const key of ["User", "Group"]) {
     const value = single(entries, "Service", key)
-    if (!value || !account.test(value) || value === "root") findings.push("Expected unprivileged " + key)
+    if (!value || !isAccountName(value) || value === "root") findings.push("Expected unprivileged " + key)
   }
   return findings
 }
