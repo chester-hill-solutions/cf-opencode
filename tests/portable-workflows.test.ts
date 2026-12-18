@@ -138,12 +138,12 @@ test("provider keys scope models, retrieval and cancellation independently", () 
 })
 
 const delegatedMutations = [
-  ["src/provider-channel/keys.ts", 'value === "brokered-both"', 'value === "off"'],
-  ["src/provider-channel/keys.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
+  ["src/provider-channel/modes.ts", 'value === "brokered-both"', 'value === "off"'],
+  ["src/provider-channel/modes.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
   ["src/provider-channel/keys.ts", "enabledModes(env)[key.mode]", "true"],
   ["src/provider-channel/keys.ts", "!body.enabled[mode]", "false"],
   ["src/provider-channel/keys.ts", "body.brokered = brokerEnabled(env)", "body.brokered = false"],
-  ["src/provider-channel/keys.ts", 'both || value === "model"', "true"],
+  ["src/provider-channel/modes.ts", 'both || value === "model"', "true"],
   ["src/provider-channel/routes.ts", "await authenticateProvider(env, request)", "null"],
   ["src/api-key-http.ts", 'capabilities.includes("settings:write")', 'capabilities.includes("usage:read")'],
   ["src/api-key-http.ts", 'request.method === "PUT" && !actor', 'request.method === "GET" && !actor'],
