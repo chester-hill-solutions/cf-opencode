@@ -292,3 +292,22 @@ test("serializes racing replacements and duplicate associations", () => controll
   expect((await resolveObjectiveStore(controller, otherWho, otherBound)).storeID).toBe(fulfilled[0]?.status === "fulfilled" ? fulfilled[0].value.storeID : "")
   expect((await readStoreAssociations(controller)).entries.filter(entry => entry.state === "current")).toHaveLength(2)
 }), 30_000)
+
+test("refuses a swapped store directory whose owner marker names another association", () => controllerFixture(async controller => {
+  const [firstIdentity, secondIdentity] = [identity(), identity()]
+  const bound = binding()
+  const first = await provisionObjectiveStore(controller, firstIdentity, bound)
+  const second = await provisionObjectiveStore(controller, secondIdentity, bound)
+  await first.store.close()
+  await second.store.close()
+  const firstOwner = join(controller, "stores", first.storeID, "objective-owner", "owner.json")
+  const secondOwner = join(controller, "stores", second.storeID, "objective-owner", "owner.json")
+  const original = await readFile(firstOwner, "utf8")
+  await writeFile(firstOwner, await readFile(secondOwner, "utf8"))
+  await expect(resolveObjectiveStore(controller, firstIdentity, bound)).rejects.toThrow(/store owner does not match/)
+  // The other association still resolves to its own store with zero writes.
+  const resolved = await resolveObjectiveStore(controller, secondIdentity, bound)
+  expect(resolved.storeID).not.toBe(first.storeID)
+  await writeFile(firstOwner, original)
+  await expect(resolveObjectiveStore(controller, firstIdentity, bound)).resolves.toMatchObject({ storeID: first.storeID })
+}), 20_000)
