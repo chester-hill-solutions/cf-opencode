@@ -55,10 +55,9 @@ type Observation = Selection & {
 
 export async function readSelection(identity: RecoveryRequest, during?: (value: Observation) => Promise<void>) {
   let head = ""
-  const receipt = await readRepositoryContinuity(env, identity, async ({ selection, snapshot, binding, patch }) => {
-    const { tenantID, agentID } = identity.agent
+  const receipt = await readRepositoryContinuity(env, identity, async ({ selection, snapshot, binding, patch, identity: verified }) => {
     const observed = await exchange<Observation>({ recover: {
-      tenantID, agentID, selection, snapshot, binding, patch: btoa(String.fromCharCode(...patch)),
+      identity: verified, binding, selection, snapshot, patch: btoa(String.fromCharCode(...patch)),
     } })
     expect(observed.recoveryWrites).toBe(0)
     head = observed.head

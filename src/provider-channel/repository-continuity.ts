@@ -1,6 +1,9 @@
 import { z } from "zod"
 import type { Env } from "../env"
-import { readApprovedRepositoryResult, readApprovedRepositorySource, type RecoveryRequest } from "./repository-admission"
+import {
+  readApprovedRepositoryResult, readApprovedRepositorySource, verifiedRepositoryIdentity,
+  type RecoveryRequest, type RepositoryIdentity,
+} from "./repository-admission"
 import { denied } from "./repository-broker-authority"
 import type { RepositoryResult } from "./repository-result"
 import { digest, parse, type Reader } from "./repository-result-proof"
@@ -36,7 +39,9 @@ type Reconstruction = RepositorySelection & {
   status: "committed" | "unknown" | "conflict"
   check: { checker: string; pass: boolean }
 }
-type Reconstruct = (input: Omit<RepositorySourceEvidence, "historical"> & { selection: RepositorySelection }) => Promise<Reconstruction>
+type Reconstruct = (input: Omit<RepositorySourceEvidence, "historical"> & {
+  selection: RepositorySelection; identity: RepositoryIdentity
+}) => Promise<Reconstruction>
 
 function matchesSource(result: RepositoryResult, snapshot: RepositorySourceSnapshot) {
   const fields = ["turnID", "objectiveID", "objectiveRevision", "criteria", "assignment", "base", "tree", "workspace", "patch"] as const
@@ -57,10 +62,13 @@ export async function readRepositoryContinuity(env: Env, request: RecoveryReques
   if (!selection || result.historical || result.check === "missing") throw denied()
   const { snapshot, binding, patch, historical } = await readApprovedRepositorySource(env, request)
   if (historical || !matchesSource(result, snapshot)) throw denied()
-  const observed = await reconstruct({ selection: { ...selection }, snapshot, binding, patch })
+  const identity = await verifiedRepositoryIdentity(env, request)
+  const observed = await reconstruct({ selection: { ...selection }, snapshot, binding, patch, identity })
   if (!matchesOperation(result, selection, observed)) throw denied()
   // Recheck owner, approval, original seal and settlement after external I/O.
-  const current = await readApprovedRepositoryResult(env, request)
-  if (await digest(current) !== await digest(result)) throw denied()
+  const [current, currentIdentity] = await Promise.all([
+    readApprovedRepositoryResult(env, request), verifiedRepositoryIdentity(env, request),
+  ])
+  if (await digest(current) !== await digest(result) || await digest(currentIdentity) !== await digest(identity)) throw denied()
   return { schemaVersion: 1 as const, result: current, selection }
 }

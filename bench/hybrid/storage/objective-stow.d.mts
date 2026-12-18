@@ -6,10 +6,11 @@ export type Outcome = {
   revisionID: string
   status: "committed" | "conflict" | "unknown"
 }
-export function openObjectiveReader(root: string): Promise<Pick<
+export function verifyObjectiveStoreOwner(root: string, storeID: string): Promise<void>
+export function openObjectiveReader(root: string, storeID?: string): Promise<Pick<
   Awaited<ReturnType<typeof openObjectiveStow>>, "lookup" | "read" | "head" | "writes" | "close"
 >>
-export function openObjectiveStow(root: string): Promise<{
+export function openObjectiveStow(root: string, storeID?: string): Promise<{
   seed(files: File[]): Promise<Revision>
   edit(operationID: string, parentRevision: string, files: File[], receiptCurrent?: () => boolean): Promise<Revision>
   advance(): Promise<string>

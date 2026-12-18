@@ -192,6 +192,14 @@ replacement. The private source RPC supplies the credential-free binding
 checked against the original pin. The reader derives the operation from
 the verified turn and rebuilds the fixed pilot review from the authorized
 tenant and agent, retained snapshot and binding. It needs no new prompt.
+The trusted controller records one immutable association from the verified
+Conversation identity and repository binding to its retained Objective store
+before any launch state is read. A fresh process resolves only that
+association from controller state, never a caller path and never by scanning,
+and opens the store only after its owner marker matches. Absent, ambiguous,
+superseded or substituted associations refuse without effects; replacement
+requires explicit authorization of the current association and retains the
+prior record for audit.
 The owner lookup must revalidate the claimed approval and retained patch,
 select the committed ledger result and reconstruct the selected tree
 without writing to Stow or reissuing authority. An unsigned inspection

@@ -1,0 +1,294 @@
+import { expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { openObjectiveReader, openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
+import {
+  provisionObjectiveStore, readStoreAssociations, replaceObjectiveStore, resolveObjectiveStore,
+} from "../scripts/repository-runtime/store-map"
+
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
+type Row = Record<string, unknown>
+// The written envelope hashes entries in the schema's field order.
+const canonicalEntry = (entry: Row) => ({
+  state: entry.state, identity: entry.identity, binding: entry.binding, storeID: entry.storeID,
+  recordedAt: entry.recordedAt, associationSHA256: entry.associationSHA256,
+  replaces: entry.replaces, replacedBy: entry.replacedBy,
+})
+const envelope = (sequence: number, entries: Row[]) =>
+  digest(["objective-store-map-v1", sequence, entries.map(canonicalEntry)])
+const refused = /Objective store unavailable/
+const encoder = new TextEncoder()
+const files = [
+  { path: "consumer.json", mode: 0o644, data: encoder.encode('{"divisor":100}\n') },
+  { path: "contract.json", mode: 0o644, data: encoder.encode('{"mills":1000}\n') },
+]
+const before = files.map(file => ({ ...file, data: encoder.encode(file.path === "contract.json" ? '{"cent":100}\n' : '{"divisor":100}\n') }))
+
+const identity = (overrides: Record<string, string> = {}) => ({
+  key: "tenant:runtime:agent:bound:contract",
+  tenantID: "runtime",
+  agentID: "bound",
+  ownerHash: digest("owner"),
+  objectiveID: crypto.randomUUID(),
+  turnID: "turn_" + crypto.randomUUID(),
+  approvalSHA256: digest("approval"),
+  ...overrides,
+})
+const binding = (overrides: Record<string, string> = {}) => ({
+  bindingID: crypto.randomUUID(),
+  repository: "github.com/example/fixture",
+  workingBranch: "fixture/contract",
+  baseCommit: "a".repeat(40),
+  ...overrides,
+})
+
+async function controllerFixture(run: (controller: string) => Promise<void>) {
+  const controller = await mkdtemp(join(tmpdir(), "objective-controller-"))
+  try { await run(controller) } finally { await rm(controller, { recursive: true, force: true }) }
+}
+
+// A store prepared outside the mapping for an explicit replacement.
+async function prepareStore(controller: string) {
+  const storeID = crypto.randomUUID()
+  const directory = join(controller, "stores", storeID)
+  await mkdir(directory, { mode: 0o700, recursive: true })
+  const store = await openObjectiveStow(directory, storeID)
+  return { storeID, directory, store }
+}
+
+test("associates one retained Objective store with the verified identity and binding", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { storeID, store } = await provisionObjectiveStore(controller, who, bound)
+  const parent = await store.seed(before)
+  const operation = who.turnID + ":patch_contract"
+  const selected = await store.edit(operation, parent.revisionID, files)
+  await store.close()
+
+  // A fresh resolution uses only the verified identity and binding, read-only.
+  const resolved = await resolveObjectiveStore(controller, who, bound)
+  expect(resolved.storeID).toBe(storeID)
+  expect(resolved.directory).toBe(join(controller, "stores", storeID))
+  const reader = await openObjectiveReader(resolved.directory, resolved.storeID)
+  try {
+    expect(await reader.lookup(operation)).toEqual({
+      operationID: operation, parentRevision: parent.revisionID, revisionID: selected.revisionID, status: "committed",
+    })
+    expect(await reader.writes()).toBe(0)
+  } finally { await reader.close() }
+  expect((await readStoreAssociations(controller)).entries).toHaveLength(1)
+}), 20_000)
+
+test("refuses absent, unregistered and mismatched associations without effects", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is absent/)
+  expect(await readdir(controller)).toEqual([])
+
+  const { storeID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.seed(before)
+  await store.close()
+  const mapBefore = await readFile(join(controller, "store-map.json"), "utf8")
+  for (const change of [
+    { key: "tenant:other:agent:bound:x" }, { tenantID: "other" }, { agentID: "other" },
+    { ownerHash: digest("other") }, { objectiveID: crypto.randomUUID() },
+    { turnID: "turn_other" }, { approvalSHA256: digest("other") },
+  ]) {
+    await expect(resolveObjectiveStore(controller, { ...who, ...change }, bound)).rejects.toThrow(/mapping is absent/)
+  }
+  for (const change of [{ bindingID: crypto.randomUUID() }, { baseCommit: "b".repeat(40) }, { workingBranch: "other" }, { repository: "github.com/example/other" }]) {
+    await expect(resolveObjectiveStore(controller, who, { ...bound, ...change })).rejects.toThrow(/mapping is absent/)
+  }
+  // An existing but unregistered legacy store is neither scanned nor adopted.
+  const legacyID = crypto.randomUUID()
+  const legacy = await openObjectiveStow(join(controller, "stores", legacyID), legacyID)
+  await legacy.close()
+  await expect(resolveObjectiveStore(controller, identity(), bound)).rejects.toThrow(/mapping is absent/)
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID })
+  expect(await readFile(join(controller, "store-map.json"), "utf8")).toBe(mapBefore)
+  const reopened = await openObjectiveReader(join(controller, "stores", legacyID), legacyID)
+  expect(await reopened.writes()).toBe(0)
+  await reopened.close()
+}), 20_000)
+
+test("refuses a tampered, malformed or substituted mapping record", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const path = join(controller, "store-map.json")
+  const record = JSON.parse(await readFile(path, "utf8")) as { sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string }
+  const original = record.entries[0]
+  if (!original) throw new Error("Missing association")
+
+  const altered = { ...original, storeID: crypto.randomUUID() }
+  await writeFile(path, JSON.stringify({ ...record, entries: [altered] }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping digest changed/)
+
+  await writeFile(path, JSON.stringify({ ...record, entries: [altered], entriesSHA256: envelope(record.sequence, [altered]) }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping digest changed/)
+
+  const rebound = { ...original, binding: { ...(original.binding as object), baseCommit: "b".repeat(40) } }
+  await writeFile(path, JSON.stringify({ ...record, entries: [rebound], entriesSHA256: envelope(record.sequence, [rebound]) }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping digest changed/)
+
+  await writeFile(path, "{")
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+  await writeFile(path, JSON.stringify({ ...record, entries: [original, { ...original }] }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(refused)
+}), 20_000)
+
+test("refuses ambiguous current associations", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { store, storeID } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const path = join(controller, "store-map.json")
+  const record = JSON.parse(await readFile(path, "utf8")) as { sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string }
+  const first = record.entries[0]
+  if (!first) throw new Error("Missing association")
+  const secondStore = crypto.randomUUID()
+  const directory = join(controller, "stores", secondStore)
+  await mkdir(directory, { mode: 0o700 })
+  await (await openObjectiveStow(directory, secondStore)).close()
+  const recorded = {
+    identity: first.identity, binding: first.binding, storeID: secondStore, recordedAt: Number(first.recordedAt), replaces: null,
+  }
+  const second = {
+    ...first, ...recorded, state: "current", replacedBy: null,
+    associationSHA256: digest(["objective-store-association-v1", recorded.identity, recorded.binding, recorded.storeID, recorded.recordedAt, recorded.replaces]),
+  }
+  const entries = [first, second]
+  await writeFile(path, JSON.stringify({
+    schemaVersion: 1, sequence: record.sequence, entries, entriesSHA256: envelope(record.sequence, entries),
+  }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is ambiguous/)
+  expect(storeID as string).not.toBe(secondStore)
+}), 20_000)
+
+test("refuses conflicting operation evidence across two stores and a substituted selection", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const first = await provisionObjectiveStore(controller, who, bound)
+  const operation = who.turnID + ":patch_contract"
+  const parentA = await first.store.seed(before)
+  const selectedA = await first.store.edit(operation, parentA.revisionID, files)
+  await first.store.close()
+
+  // A second, independently provisioned store commits the same operation ID to a different pair.
+  const other = identity()
+  const second = await provisionObjectiveStore(controller, other, bound)
+  const parentB = await second.store.seed(before)
+  const selectedB = await second.store.edit(operation, parentB.revisionID, files)
+  expect(selectedB.revisionID).not.toBe(selectedA.revisionID)
+  expect(selectedB.parentRevision).not.toBe(selectedA.parentRevision)
+  await second.store.close()
+
+  const resolved = await resolveObjectiveStore(controller, who, bound)
+  expect(resolved.storeID).toBe(first.storeID)
+  const reader = await openObjectiveReader(resolved.directory, resolved.storeID)
+  try {
+    expect(await reader.lookup(operation)).toEqual({
+      operationID: operation, parentRevision: parentA.revisionID, revisionID: selectedA.revisionID, status: "committed",
+    })
+    expect(await reader.writes()).toBe(0)
+  } finally { await reader.close() }
+
+  // The substituted store holds a valid but different committed pair for that operation.
+  const substituted = await openObjectiveReader(second.storeID ? join(controller, "stores", second.storeID) : "", second.storeID)
+  try {
+    const outcome = await substituted.lookup(operation)
+    expect(outcome).toEqual({ operationID: operation, parentRevision: parentB.revisionID, revisionID: selectedB.revisionID, status: "committed" })
+    expect(outcome).not.toEqual({ operationID: operation, parentRevision: parentA.revisionID, revisionID: selectedA.revisionID, status: "committed" })
+    expect(await substituted.writes()).toBe(0)
+  } finally { await substituted.close() }
+  // One store cannot be reassigned to another association.
+  const current = await resolveObjectiveStore(controller, who, bound)
+  await expect(replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: second.storeID, authorization: { associationSHA256: current.associationSHA256 },
+  })).rejects.toThrow(/store already belongs to another association/)
+  expect((await resolveObjectiveStore(controller, who, bound)).storeID).toBe(first.storeID)
+}), 20_000)
+
+test("requires explicit authorization for replacement and retains the prior association", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { storeID: firstID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.seed(before)
+  await store.close()
+  const current = await resolveObjectiveStore(controller, who, bound)
+  const replacement = await prepareStore(controller)
+  await replacement.store.close()
+
+  for (const authorization of [
+    { associationSHA256: digest("wrong") }, { associationSHA256: "" }, {},
+  ]) {
+    await expect(replaceObjectiveStore(controller, {
+      identity: who, binding: bound, storeID: replacement.storeID, authorization,
+    })).rejects.toThrow(refused)
+  }
+  await expect(replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: firstID, authorization: { associationSHA256: current.associationSHA256 },
+  })).rejects.toThrow(/repeats the current store/)
+  await expect(replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: crypto.randomUUID(), authorization: { associationSHA256: current.associationSHA256 },
+  })).rejects.toThrow(/store is missing/)
+  expect((await resolveObjectiveStore(controller, who, bound)).storeID).toBe(firstID)
+
+  const replaced = await replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: replacement.storeID, authorization: { associationSHA256: current.associationSHA256 },
+  })
+  expect(replaced).toMatchObject({ storeID: replacement.storeID, priorAssociationSHA256: current.associationSHA256 })
+  expect((await resolveObjectiveStore(controller, who, bound)).storeID).toBe(replacement.storeID)
+
+  const history = await readStoreAssociations(controller)
+  expect(history.sequence).toBe(2)
+  expect(history.entries).toHaveLength(2)
+  expect(history.entries[0]).toMatchObject({ storeID: firstID, state: "replaced", replacedBy: replaced.associationSHA256 })
+  expect(history.entries[1]).toMatchObject({
+    storeID: replacement.storeID, state: "current", replaces: current.associationSHA256, replacedBy: null,
+  })
+
+  // The prior store is retained and still readable for audit; it is no longer selected.
+  const prior = await openObjectiveReader(join(controller, "stores", firstID), firstID)
+  try { expect(await prior.writes()).toBe(0) } finally { await prior.close() }
+
+  // Replaying the same authorization or resurrecting the prior store refuses.
+  await expect(replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: replacement.storeID, authorization: { associationSHA256: current.associationSHA256 },
+  })).rejects.toThrow(/replacement is not authorized/)
+  await expect(replaceObjectiveStore(controller, {
+    identity: who, binding: bound, storeID: firstID, authorization: { associationSHA256: replaced.associationSHA256 },
+  })).rejects.toThrow(/store already belongs to another association/)
+  expect((await resolveObjectiveStore(controller, who, bound)).storeID).toBe(replacement.storeID)
+}), 20_000)
+
+test("serializes racing replacements and duplicate associations", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { storeID: firstID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const current = await resolveObjectiveStore(controller, who, bound)
+  const [left, right] = await Promise.all([prepareStore(controller), prepareStore(controller)])
+  await left.store.close()
+  await right.store.close()
+  const raced = await Promise.allSettled([
+    replaceObjectiveStore(controller, { identity: who, binding: bound, storeID: left.storeID, authorization: { associationSHA256: current.associationSHA256 } }),
+    replaceObjectiveStore(controller, { identity: who, binding: bound, storeID: right.storeID, authorization: { associationSHA256: current.associationSHA256 } }),
+  ])
+  expect(raced.filter(result => result.status === "fulfilled")).toHaveLength(1)
+  expect(raced.filter(result => result.status === "rejected")).toHaveLength(1)
+  const winner = await resolveObjectiveStore(controller, who, bound)
+  expect([left.storeID as string, right.storeID as string]).toContain(winner.storeID)
+  const history = await readStoreAssociations(controller)
+  expect(history.sequence).toBe(2)
+  expect(history.entries.filter(entry => entry.state === "current")).toHaveLength(1)
+  expect(history.entries.filter(entry => entry.state === "replaced").map(entry => entry.storeID)).toEqual([firstID])
+
+  const [otherWho, otherBound] = [identity(), binding()]
+  const racing = await Promise.allSettled([
+    provisionObjectiveStore(controller, otherWho, otherBound),
+    provisionObjectiveStore(controller, otherWho, otherBound),
+  ])
+  const fulfilled = racing.filter(result => result.status === "fulfilled")
+  expect(fulfilled).toHaveLength(1)
+  expect(racing.filter(result => result.status === "rejected")).toHaveLength(1)
+  for (const result of fulfilled) await result.value.store.close()
+  expect((await resolveObjectiveStore(controller, otherWho, otherBound)).storeID).toBe(fulfilled[0]?.status === "fulfilled" ? fulfilled[0].value.storeID : "")
+  expect((await readStoreAssociations(controller)).entries.filter(entry => entry.state === "current")).toHaveLength(2)
+}), 30_000)

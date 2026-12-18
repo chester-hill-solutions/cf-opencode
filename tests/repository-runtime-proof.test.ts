@@ -27,7 +27,8 @@ function receiptFor(branch: string): WorkspaceRepositoryReceipt {
 function reviewPlan(branch: string, receipt: WorkspaceRepositoryReceipt, overrides: Partial<SourceReviewPlan> = {}): SourceReviewPlan {
   return {
     ...pilot, branch, criteria, goal: digest(orders.contract.goal), assignment: digest("task"),
-    turnID: "turn_fixture", repository: receipt, objectiveRevision: 1, approvalSHA256: digest("approval"), ...overrides,
+    turnID: "turn_fixture", repository: receipt, objectiveRevision: 1, approvalSHA256: digest("approval"),
+    key: "tenant:runtime:agent:bound:fixture", ownerHash: digest("owner"), ...overrides,
   }
 }
 

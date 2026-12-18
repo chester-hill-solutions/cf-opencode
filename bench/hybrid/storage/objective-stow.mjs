@@ -1,6 +1,6 @@
 // Private, single-owner loopback rehearsal. Only the host has the Stow client.
 import { randomUUID } from "node:crypto"
-import { mkdir } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { startNativeWorkspaceStore } from "./native-service.mjs"
@@ -26,16 +26,43 @@ async function fingerprint(files) {
   return digest(jsonBytes(rows))
 }
 
-export async function openObjectiveStow(root) {
+const STORE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+function ownerRecord(storeID) {
+  if (typeof storeID !== "string" || !STORE_UUID.test(storeID)) throw new Error("Invalid objective store identity")
+  return JSON.stringify({ schemaVersion: 1, storeID }) + "\n"
+}
+
+// The owner marker names the controller's store. A renamed or swapped
+// directory fails closed before the ledger is opened.
+export async function verifyObjectiveStoreOwner(root, storeID) {
+  const expected = ownerRecord(storeID)
+  let observed
+  try { observed = await readFile(join(root, "objective-owner", "owner.json"), "utf8") }
+  catch { throw new Error("Objective store owner missing") }
+  if (observed !== expected) throw new Error("Objective store owner mismatch")
+}
+
+export async function openObjectiveStow(root, storeID) {
   const directory = join(root, "objective-owner")
   const created = await mkdir(directory, { mode: 0o700, recursive: true })
   if (created) await provisionStandaloneWorkspaceLedger(directory)
+  if (storeID !== undefined) {
+    const expected = ownerRecord(storeID)
+    try { await writeFile(join(directory, "owner.json"), expected, { flag: "wx", mode: 0o600 }) }
+    catch (error) {
+      if (error?.code !== "EEXIST") throw error
+      await verifyObjectiveStoreOwner(root, storeID)
+    }
+  }
   return openStore(directory)
 }
 
 // A missing ledger must fail recovery, never provision an empty replacement.
-export async function openObjectiveReader(root) {
-  const { lookup, read, head, writes, close } = await openStore(join(root, "objective-owner"))
+export async function openObjectiveReader(root, storeID) {
+  const directory = join(root, "objective-owner")
+  if (storeID !== undefined) await verifyObjectiveStoreOwner(root, storeID)
+  const { lookup, read, head, writes, close } = await openStore(directory)
   return { lookup, read, head, writes, close }
 }
 

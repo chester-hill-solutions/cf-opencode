@@ -1,18 +1,75 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
-import { openContinuity, openRecovery, type Recovery } from "./repository-runtime/continuity"
+import { openContinuity, type Recovery } from "./repository-runtime/continuity"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
+const controller = join(scratch, "controller")
+await mkdir(controller, { mode: 0o700 })
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
-let reader: Awaited<ReturnType<typeof openRecovery>> | undefined
+let reader: Awaited<ReturnType<typeof startReader>> | undefined
 let run: string
-let root: string
 let continuity: Awaited<ReturnType<typeof openContinuity>> | undefined
+
+type ReaderRequest =
+  | { op: "open"; identity: unknown; binding: unknown }
+  | { op: "recover"; recovery: Recovery }
+  | { op: "close" }
+
+// The reader runs in its own process. It receives only the controller root
+// (its own configuration) and the verified Conversation identity plus
+// repository binding from the controller, never a store path or launch plan.
+async function startReader() {
+  const script = join(import.meta.dir, "repository-runtime", "reader.ts")
+  const child = Bun.spawn([process.execPath, "run", script], {
+    stdin: "pipe", stdout: "pipe", stderr: "inherit",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? tmpdir(), OBJECTIVE_CONTROLLER_ROOT: controller },
+  })
+  const stream = child.stdout.getReader()
+  const decoder = new TextDecoder()
+  let buffered = ""
+  let nextID = 0
+  async function readLine() {
+    for (;;) {
+      const index = buffered.indexOf("\n")
+      if (index >= 0) {
+        const line = buffered.slice(0, index)
+        buffered = buffered.slice(index + 1)
+        return line
+      }
+      const chunk = await stream.read()
+      if (chunk.done) throw new Error("Objective reader exited")
+      buffered += decoder.decode(chunk.value, { stream: true })
+    }
+  }
+  async function send(request: ReaderRequest) {
+    const id = ++nextID
+    child.stdin.write(JSON.stringify({ ...request, id }) + "\n")
+    await child.stdin.flush()
+    const reply = JSON.parse(await readLine()) as { id: number; ok: boolean; value?: unknown; error?: string }
+    if (reply.id !== id) throw new Error("Objective reader reply mismatch")
+    if (!reply.ok) throw new Error(reply.error ?? "Objective reader refused")
+    return reply.value
+  }
+  return {
+    async open(identity: unknown, binding: unknown) {
+      const opened = await send({ op: "open", identity, binding }) as { pid?: number } | undefined
+      if (!opened?.pid || opened.pid === process.pid) throw new Error("Objective reader is not a fresh process")
+    },
+    recover: (recovery: Recovery) => send({ op: "recover", recovery }),
+    async close() {
+      try { await send({ op: "close" }) } catch { /* already closed */ }
+      try { await stream.cancel() } catch { /* closed */ }
+      try { child.kill() } catch { /* exited */ }
+      try { await child.exited } catch { /* exited */ }
+    },
+  }
+}
+
 async function continueActive(command: { reply?: string; finish?: string; sign?: WireEvidence }) {
   if (!active) throw new Error("Missing runtime")
   if (command.reply) return active.reply(command.reply)
@@ -26,25 +83,39 @@ async function continueActive(command: { reply?: string; finish?: string; sign?:
 }
 
 async function start(input: Launch, checker: Awaited<ReturnType<typeof independentChecker>>) {
-  await continuity?.close()
-  continuity = undefined
   await reader?.close()
   reader = undefined
+  await continuity?.close()
+  continuity = undefined
   run = await mkdtemp(join(scratch, "case-"))
   active = await launch(run, input, checker)
   const { mode, sessionID: _session, token: _token, ...plan } = input
   if (mode === "complete" || mode === "failed" || mode === "unknown") {
-    root = await mkdtemp(join(scratch, "stow-"))
-    continuity = await openContinuity(run, root, plan, mode !== "unknown")
+    continuity = await openContinuity(controller, run, plan, mode !== "unknown")
   }
   reviewer = undefined
   return active.next()
 }
 
+async function recoverStored(request: Recovery & { identity: unknown; binding: unknown }) {
+  if (!reader) {
+    const started = await startReader()
+    try {
+      await started.open(request.identity, request.binding)
+      reader = started
+    } catch (error) {
+      await started.close()
+      throw error
+    }
+  }
+  const { snapshot, selection, patch } = request
+  return reader.recover({ snapshot, selection, patch })
+}
+
 async function exchange(request: Request) {
   const command = await request.json() as {
     pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
-    advance?: boolean; recover?: Recovery
+    advance?: boolean; recover?: Recovery & { identity: unknown; binding: unknown }
   }
   if (active) return continueActive(command)
   if (continuity && command.advance) {
@@ -52,10 +123,9 @@ async function exchange(request: Request) {
     await continuity.close()
     continuity = undefined
     await rm(run, { recursive: true })
-    reader = await openRecovery(root)
     return head
   }
-  if (reader && command.recover) return reader.recover(command.recover)
+  if (command.recover) return recoverStored(command.recover)
   if (command.pin && !reviewer) {
     reviewer = await independentChecker()
     return reviewer.pin
