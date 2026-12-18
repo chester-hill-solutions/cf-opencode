@@ -90,7 +90,11 @@ policy; and any live or Cloudflare change.
   only. **No production signing key, key-custody ceremony, published trust
   anchor or real signed production release exists yet; real signed production
   release and key custody remain Not run.** Fixture or rehearsal keys are
-  ephemeral test keys only and must never be treated as production trust.
+  ephemeral test keys only and must never be treated as production trust. For
+  this fixture-host procedure only, the trusted staging builder may generate
+  an ephemeral ES256 rehearsal key, sign the staged fixture bundle offline
+  (private key never on the host, in the bundle, in logs or in evidence), and
+  transfer only the detached signature and public trust file.
 - The official pinned Caddy 2.8.4 release archive for the host architecture.
   [scripts/standalone-install/caddy-release.ts](../scripts/standalone-install/caddy-release.ts)
   pins the **downloaded tarball's** SHA-256 and SHA-512 (not the extracted
@@ -284,10 +288,20 @@ sha256sum "$BUNDLE/manifest.json" "$BUNDLE/bin/aboiteau" \
 jq '{version, target, data, capabilities, dependencies,
      files: [.files[] | {path, bytes, sha256}]}' "$BUNDLE/manifest.json" \
   > "$EVIDENCE/manifest-summary.json"
-# Detached signature and trust anchor are staged outside $BUNDLE and
-# independently delivered. On the trusted staging builder with this reviewed
-# checkout and Bun (not by executing the untrusted new bundle binary), verify
-# them before transfer and carry the redacted report to the host evidence:
+
+# Detached signature and public trust anchor are staged outside $BUNDLE and
+# independently delivered. The private signing key never reaches the host.
+install -m 0644 -o root -g root \
+  /path/to/staged/manifest.sig.json "$STAGE/manifest.sig.json"
+install -m 0644 -o root -g root \
+  /path/to/staged/release-trust.json "$STAGE/release-trust.json"
+test ! -e "$BUNDLE/manifest.sig.json"
+test ! -e "$BUNDLE/release-trust.json"
+sha256sum "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
+  | tee "$EVIDENCE/attestation-inputs.sha256"
+# On the trusted staging builder with this reviewed checkout and Bun (not by
+# executing the untrusted new bundle binary), verify the detached signature
+# before transfer and carry the redacted report to the host evidence:
 #   bun --no-env-file --no-install scripts/standalone-install/attest.ts verify \
 #     "$BUNDLE" "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
 #     > "$EVIDENCE/attestation.json"
@@ -300,13 +314,14 @@ authenticated build receipt, and inspect provenance/SBOM/notes consistency
 with the manifest. The installer re-verifies the manifest, file
 sizes/SHA-256, real-file and single-link rules, release documents and package
 pins; the attested install path also verifies the detached signature and trust
-anchor before activation; a mismatch must stop here, before any file executes.
-Never place the private signing key or a key file in `$BUNDLE`, `$EVIDENCE`
-or `$BACKUP`. `$STAGE` is root-owned 0755 and
-readable but not writable by `aboiteau`; the installer later copies files into
-the owner-only `$ROOT/releases/<version>` tree as `aboiteau:aboiteau`
-directories 0700, files 0600, executable 0700. Do not leave writable bundles
-in the install root.
+anchor outside the measured bundle before activation; a mismatch, missing
+sidecar, tampered manifest/signature, unknown/wrong key or expired trust must
+stop here, before any file executes. Never place the private signing key or a
+key file in `$BUNDLE`, `$EVIDENCE` or `$BACKUP`. `$STAGE` is root-owned
+0755 and readable but not writable by `aboiteau`; the installer later copies
+files into the owner-only `$ROOT/releases/<version>` tree as
+`aboiteau:aboiteau` directories 0700, files 0600, executable 0700. Do not
+leave writable bundles in the install root.
 
 ### 4. Caddy binary, Caddyfile, offline certificate and trust
 
@@ -485,12 +500,18 @@ unprivileged `aboiteau` account with an isolated home/temp directory.
 
 ```sh
 install -d -m 0700 -o aboiteau -g aboiteau "$RUN"
+# Every install uses the five-argument attested form: absolute bundle,
+# detached signature and public trust anchor paths outside $BUNDLE.
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
-  "$BUNDLE/bin/aboiteau" install "$ROOT" "$BUNDLE" | tee "$EVIDENCE/install-first.json"
+  "$BUNDLE/bin/aboiteau" install "$ROOT" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
+  | tee "$EVIDENCE/install-first.json"
 # Expected: {"ok":true,"changed":true,"version":"0.1.0"}
 
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
-  "$BUNDLE/bin/aboiteau" install "$ROOT" "$BUNDLE" | tee "$EVIDENCE/install-repeat.json"
+  "$BUNDLE/bin/aboiteau" install "$ROOT" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
+  | tee "$EVIDENCE/install-repeat.json"
 # Expected: {"ok":true,"changed":false,"version":"0.1.0"}
 
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
@@ -1003,12 +1024,16 @@ render_and_sync_unit() {
 }
 
 NEXT="$STAGE/0.1.1"
-# (Stage and verify NEXT as in section 3; record its manifest and binary hashes.)
+NEXT_SIG="$STAGE/0.1.1.manifest.sig.json"
+# (Stage and verify NEXT, its detached signature at $NEXT_SIG outside $NEXT, and
+# its manifest/binary hashes as in section 3; the same independently obtained
+# $STAGE/release-trust.json applies, or a rotated trust file replaces it.)
 PREV=$(readlink "$ROOT/current" | sed 's#^releases/##')
 test "$(systemctl show -p ActiveState --value aboiteau.service)" = inactive
 
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
-  "$NEXT/bin/aboiteau" install "$ROOT" "$NEXT" | tee "$EVIDENCE/upgrade.json"
+  "$NEXT/bin/aboiteau" install "$ROOT" "$NEXT" "$NEXT_SIG" \
+  "$STAGE/release-trust.json" | tee "$EVIDENCE/upgrade.json"
 # Expected: ok true, changed true, version 0.1.1
 readlink "$ROOT/current"; readlink "$ROOT/previous"
 # Expected: releases/0.1.1 and releases/$PREV
@@ -1066,7 +1091,8 @@ as_ab() {
   sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" "$@"
 }
 install -d -m 0700 -o aboiteau -g aboiteau "$NEG"
-as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" >/dev/null
+as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" >/dev/null
 test "$(readlink "$NEG/current")" = "releases/0.1.0"
 NEG_INO=$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")
 
@@ -1081,30 +1107,41 @@ stage_negative() {
   printf '%s\n' "$dest"
 }
 
-# 1. Incompatible data version: manifest self-verifies, but data range excludes 1.
-INCOMPAT=$(stage_negative incompatible)
-jq '.data = {min: 2, max: 2}' "$INCOMPAT/manifest.json" > "$INCOMPAT/manifest.json.tmp"
-mv "$INCOMPAT/manifest.json.tmp" "$INCOMPAT/manifest.json"
-chown root:root "$INCOMPAT/manifest.json"; chmod 0644 "$INCOMPAT/manifest.json"
-if as_ab "$INCOMPAT/bin/aboiteau" install "$NEG" "$INCOMPAT" \
+# 1. Incompatible data version: the valid signed bundle must pass attestation
+#    and be refused by its data range before any pointer/state change.
+NEG_INCOMPAT=/opt/aboiteau-neg-incompatible
+install -d -m 0700 -o aboiteau -g aboiteau "$NEG_INCOMPAT"
+as_ab "$BUNDLE/bin/aboiteau" install "$NEG_INCOMPAT" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" >/dev/null
+INC_INO=$(stat -c '%i' "$NEG_INCOMPAT/state/workspace-tools.sqlite")
+as_ab sh -c 'printf "2\n" > "$1"' sh "$NEG_INCOMPAT/state/data-version"
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG_INCOMPAT" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
   > "$EVIDENCE/negative-incompatible.json" 2>&1; then
   echo "FAIL: incompatible data version was accepted"; exit 1
 fi
 grep -F 'Incompatible data version' "$EVIDENCE/negative-incompatible.json"
-test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(readlink "$NEG_INCOMPAT/current")" = "releases/0.1.0"
+test "$(cat "$NEG_INCOMPAT/state/data-version")" = "2"
+test "$(stat -c '%i' "$NEG_INCOMPAT/state/workspace-tools.sqlite")" = "$INC_INO"
 
 # 2. Corrupted bundle: changed bytes fail manifest verification before activation.
 CORRUPT=$(stage_negative corrupt)
 printf '\n' >> "$CORRUPT/components.json"
 if as_ab "$CORRUPT/bin/aboiteau" install "$NEG" "$CORRUPT" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
   > "$EVIDENCE/negative-corrupt.json" 2>&1; then
   echo "FAIL: corrupted bundle was accepted"; exit 1
 fi
 grep -F 'size or SHA-256 mismatch' "$EVIDENCE/negative-corrupt.json"
 test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
 
-# 3. Same version with valid manifest but different contents: existing release
-#    must not be replaced or switched.
+# 3. Same-version changed contents: a host-mutated manifest is refused by the
+#    detached signature subject digest before activation. Exercising the
+#    release version/content comparison itself needs a builder-signed alternate
+#    bundle; local release tests cover that path, so record this host refusal
+#    honestly and leave CH-20 limited to local release-test coverage.
 SAME=$(stage_negative same-version)
 printf '\n' >> "$SAME/components.json"
 bytes=$(stat -c '%s' "$SAME/components.json")
@@ -1115,17 +1152,20 @@ jq --arg path components.json --argjson bytes "$bytes" --arg sha "$hash" \
 mv "$SAME/manifest.json.tmp" "$SAME/manifest.json"
 chown root:root "$SAME/manifest.json"; chmod 0644 "$SAME/manifest.json"
 if as_ab "$SAME/bin/aboiteau" install "$NEG" "$SAME" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
   > "$EVIDENCE/negative-same-version.json" 2>&1; then
   echo "FAIL: changed same-version contents were accepted"; exit 1
 fi
-grep -F 'Release version already has different contents' "$EVIDENCE/negative-same-version.json"
+grep -F 'Release attestation refused: subject digest mismatch' "$EVIDENCE/negative-same-version.json"
 test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
 
 # 4. Live or interrupted release lock: refuse before pointer switch and
 #    preserve the lock. Remove only this known synthetic test lock after
 #    recording that it survived; never auto-delete a real lock.
 install -d -m 0700 -o aboiteau -g aboiteau "$NEG/.release-lock"
 if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
   > "$EVIDENCE/negative-lock.json" 2>&1; then
   echo "FAIL: install ran with an existing release lock"; exit 1
 fi
@@ -1142,6 +1182,67 @@ grep -F 'Release writer active or interrupted' "$EVIDENCE/negative-lock-rollback
 test -d "$NEG/.release-lock"
 echo "release lock preserved as required" | tee "$EVIDENCE/negative-lock-preserved.txt"
 rmdir "$NEG/.release-lock"
+
+# 5. Unsigned/missing sidecar: refuse before activation and preserve state.
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/unsigned.sig.json" "$STAGE/release-trust.json" \
+  > "$EVIDENCE/negative-unsigned.json" 2>&1; then
+  echo "FAIL: unsigned bundle was accepted"; exit 1
+fi
+grep -F 'Invalid release sidecar' "$EVIDENCE/negative-unsigned.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
+
+# 6. Tampered signature subject digest: refuse before activation.
+jq --arg digest "$(printf 'b%.0s' {1..64})" '.subjectDigest = $digest' \
+  "$STAGE/manifest.sig.json" > "$STAGE/tampered.sig.json"
+chown root:root "$STAGE/tampered.sig.json"; chmod 0644 "$STAGE/tampered.sig.json"
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/tampered.sig.json" "$STAGE/release-trust.json" \
+  > "$EVIDENCE/negative-tampered-signature.json" 2>&1; then
+  echo "FAIL: tampered signature was accepted"; exit 1
+fi
+grep -F 'Release attestation refused: subject digest mismatch' "$EVIDENCE/negative-tampered-signature.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
+
+# 7. Wrong-key trust anchor: a valid trust file for another ES256 key must not
+#    authenticate this signature. The temporary private key stays in a
+#    root-only directory and is removed; only the public trust file remains.
+wrongdir=$(mktemp -d)
+openssl ecparam -name prime256v1 -genkey -noout -out "$wrongdir/key.pem"
+openssl pkey -in "$wrongdir/key.pem" -pubout -out "$wrongdir/pub.pem"
+wrong_key_id=$(openssl pkey -pubin -in "$wrongdir/pub.pem" -outform DER | sha256sum | cut -d' ' -f1)
+jq -n --arg keyId "$wrong_key_id" --rawfile publicKey "$wrongdir/pub.pem" \
+  '{schemaVersion: 1, keys: [{keyId: $keyId, algorithm: "ES256",
+    publicKey: $publicKey, status: "active",
+    notBefore: "2020-01-01T00:00:00.000Z", notAfter: "2099-01-01T00:00:00.000Z"}]}' \
+  > "$STAGE/wrong-trust.json"
+chown root:root "$STAGE/wrong-trust.json"; chmod 0644 "$STAGE/wrong-trust.json"
+rm -rf "$wrongdir"
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/wrong-trust.json" \
+  > "$EVIDENCE/negative-wrong-key.json" 2>&1; then
+  echo "FAIL: wrong-key trust was accepted"; exit 1
+fi
+grep -F 'Release attestation refused: unknown trust key' "$EVIDENCE/negative-wrong-key.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
+
+# 8. Expired trust anchor: the same key with a past validity window must be
+#    refused before activation.
+jq '.keys |= map(.notBefore = "2020-01-01T00:00:00.000Z" | .notAfter = "2020-01-02T00:00:00.000Z")' \
+  "$STAGE/release-trust.json" > "$STAGE/expired-trust.json"
+chown root:root "$STAGE/expired-trust.json"; chmod 0644 "$STAGE/expired-trust.json"
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  "$STAGE/manifest.sig.json" "$STAGE/expired-trust.json" \
+  > "$EVIDENCE/negative-expired-trust.json" 2>&1; then
+  echo "FAIL: expired trust was accepted"; exit 1
+fi
+grep -F 'Release attestation refused: trust key expired' "$EVIDENCE/negative-expired-trust.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
+test ! -e "$NEG/.release-lock"
 ```
 
 Data version remains 1 here; schema migration is not proven. Record every
@@ -1478,11 +1579,11 @@ for each checklist row, plus hashes and limitations. Suggested contents:
 - `inputs.sha256`, `bundle.sha256`, `manifest-summary.json`,
   `components.json` digest, `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md`
   digest or validation summary, signed build receipt reference, public trust
-  anchor digest and `attestation.json` from detached signature verification
-  (never a private signing key), Caddy archive digest verification or
-  `caddy-release-receipt.json`, extracted binary regular/single-link/version
-  checks and separate `caddy-binary.sha256`, explicit Caddyfile `cmp` against
-  reviewed `deploy/standalone/Caddyfile`.
+  anchor digest, `attestation-inputs.sha256` and `attestation.json` from
+  detached signature verification (never a private signing key), Caddy archive
+  digest verification or `caddy-release-receipt.json`, extracted binary
+  regular/single-link/version checks and separate `caddy-binary.sha256`,
+  explicit Caddyfile `cmp` against reviewed `deploy/standalone/Caddyfile`.
 - `unit.sha256`, `caddy-unit.sha256`, `fixture-dropin.sha256`, installed
   unit/drop-in comparisons, `systemd-analyze.txt`, `unit-sync.txt`.
 - TLS public certificate subject/issuer/serial/dates/SAN/fingerprint, CA
@@ -1536,7 +1637,7 @@ fixture.
 | --- | --- | --- | --- | --- | --- | --- |
 | CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
 | CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [ ] | [ ] | [x] | account/stat/find outputs |
-| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor, and tampered/unsigned/wrong-key/expired trust is refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json` |
+| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor; five-argument attested first/repeat `install` is used; tampered manifest/signature, unsigned/missing sidecar, wrong-key and expired trust are refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, five-argument attested CLI install/refusal, symlink/alias/hardlink containment, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `attestation-inputs.sha256`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json`, `negative-unsigned.json`, `negative-tampered-signature.json`, `negative-wrong-key.json`, `negative-expired-trust.json` |
 | CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [ ] | [ ] | [x] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
 | CH-05 | Staged relative StateDirectory variant (only if chosen; otherwise record Not run/not applicable): checked-in template retains `StateDirectory=aboiteau`, `StateDirectoryMode=0700`, `WorkingDirectory=/var/lib/aboiteau` with no `Environment`/`ReadWritePaths`; not mixed with installer-root state | Static tests only; no packaged path initializes `/var/lib/aboiteau` | [ ] | [ ] | [x] | template hash/layout choice note |
 | CH-06 | Controller enable/start/check: `enable --now` reports enabled/active, bounded health retry returns 200 `ok`, `check` reports health 200/syntheticLimit 429/expected recovered/maintenance, process `aboiteau:aboiteau` with umask 0077, `serve.lock` 0600 naming live PID, listener only 127.0.0.1:8787 TCP (no UDP/root service), runtime BPF-backed IPAddress/SocketBind properties accepted, direct foreign Host/Origin/address claims 403, logs sanitized | Direct loopback/supervised lifecycle tests; temporary-account activation rehearsal | [ ] | [ ] | [x] | `enabled.txt`, `active.txt`, `check-*.json`, `process.txt`, `health-direct-status.txt`, `direct-refusals.txt`, listeners, lock, journal |
@@ -1551,10 +1652,10 @@ fixture.
 | CH-15 | `systemctl stop aboiteau.service` exits gracefully: inactive/dead, MainPID 0, ExecMainStatus 0, Result success; 8787 closed; `serve.lock` removed; state privacy/inode unchanged | Supervised/activation rehearsal | [ ] | [ ] | [x] | `stop-show.txt`, listener/lock/state checks |
 | CH-16 | Upgrade while stopped to next verified compatible version: changed true, current/previous links correct, inspect/check recovered true, re-render unit compared and daemon-reload only if changed, start with bounded health, retained turn and SQLite inode unchanged | Release tests; loopback upgrade rehearsal | [ ] | [ ] | [x] | `upgrade.json`, links, `unit-sync.txt`, `check-upgrade.json`, `inspect-upgrade.json`, `controller-active-upgrade.txt`, `health-upgrade.txt`, `turn-upgrade.json`, inode |
 | CH-17 | Rollback while stopped: ok true, links swap, re-render unit compared and daemon-reload only if changed, inspect/check pass, start with bounded health, retained turn and SQLite inode unchanged | Release/rollback tests; loopback rollback rehearsal | [ ] | [ ] | [x] | `rollback.json`, links, `unit-sync.txt`, `check-rollback.json`, `inspect-rollback.json`, `controller-active-rollback.txt`, `health-rollback.txt`, `turn-rollback.json`, inode |
-| CH-18 | Negative control (incompatible data version): manifest data range excluding installed data version is refused with `Incompatible data version` before pointer switch; current remains unchanged | Release tests cover incompatible refusal locally | [ ] | [ ] | [x] | `negative-incompatible.json` |
-| CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation; current and state remain unchanged | Manifest/release tests | [ ] | [ ] | [x] | `negative-corrupt.json` |
-| CH-20 | Negative control (same-version changed contents): valid manifest with different contents for existing version is refused (`Release version already has different contents`) before pointer switch; installed release remains intact | Release tests | [ ] | [ ] | [x] | `negative-same-version.json` |
-| CH-21 | Negative control (live/interrupted `.release-lock`): install and rollback are refused (`Release writer active or interrupted`), pointer/state remain unchanged, lock remains present and is recorded; only the known synthetic test lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [ ] | [ ] | [x] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
+| CH-18 | Negative control (incompatible data version): a valid signed bundle installed against a separate state marker `data-version`=2 is refused with `Incompatible data version` before pointer switch; current, marker and SQLite inode remain unchanged | Release tests cover incompatible refusal locally; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-incompatible.json` |
+| CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation even with the valid detached signature/trust; current, state and inode remain unchanged | Manifest/release tests; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-corrupt.json` |
+| CH-20 | Negative control (same-version changed contents): host-mutated manifest with original signature is refused by detached attestation `subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; host procedure records attestation refusal before the release comparison | [ ] | [ ] | [x] | `negative-same-version.json` |
+| CH-21 | Negative control (live/interrupted `.release-lock`): five-argument attested install and rollback are refused (`Release writer active or interrupted`), pointer/state/inode remain unchanged, no new lock is created and the known synthetic lock remains present; only that synthetic lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [ ] | [ ] | [x] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
 | CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [ ] | [ ] | [x] | `state-archive-sha256.txt`, `state-archive-list.txt`, `state-before-backup.txt`, quick_check |
 | CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [ ] | [ ] | [x] | `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` |
 | CH-24 | Unresolved-hold backup/restore — Not run (blocked until a hold-bearing standalone release exists): hold-bearing state preserves unresolved holds/unknowns/receipts exactly or semantically, never auto-releases/zeroes/settles/dispatches, fails closed when holds cannot be verified | Offline fixture has no production accounting/hold surface; blocked pending hold-bearing release | [ ] | [ ] | [x] | blocked/limitation note; never pass from synthetic turn |

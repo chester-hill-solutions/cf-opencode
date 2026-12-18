@@ -1,6 +1,7 @@
 import { resolve } from "node:path"
 import {
-  readPrivateKeyFile, readSignatureFile, readTrustFile, signReleaseAttestation, writeSignatureFile,
+  assertOutsideBundle, readPrivateKeyFile, readSignatureFile, readTrustFile, signReleaseAttestation,
+  writeSignatureFile,
 } from "./attestation"
 import { readManifestBytes, verifyBundle, verifyReleaseAttestation } from "./manifest"
 
@@ -27,6 +28,7 @@ async function sign(args: string[]) {
   const parsed = parseSign(args)
   const manifest = await verifyBundle(parsed.bundle)
   const manifestBytes = await readManifestBytes(parsed.bundle, manifest)
+  if (parsed.keyFile) await assertOutsideBundle(parsed.bundle, parsed.keyFile, "key")
   const privateKeyPem = parsed.keyFile ? await readPrivateKeyFile(parsed.keyFile) : await stdinKey()
   const signature = await signReleaseAttestation({ manifestBytes, privateKeyPem })
   await writeSignatureFile(parsed.bundle, parsed.output, signature)
@@ -40,9 +42,13 @@ async function verify(args: string[]) {
   const [, bundleArg, signatureArg, trustArg] = args
   if (args.length !== 4 || !bundleArg || !signatureArg || !trustArg) throw new Error("Invalid arguments")
   const bundleDir = resolve(bundleArg)
+  const signaturePath = resolve(signatureArg)
+  const trustPath = resolve(trustArg)
   const manifest = await verifyBundle(bundleDir)
-  const signature = await readSignatureFile(resolve(signatureArg))
-  const trust = await readTrustFile(resolve(trustArg))
+  await assertOutsideBundle(bundleDir, signaturePath, "signature")
+  await assertOutsideBundle(bundleDir, trustPath, "trust")
+  const signature = await readSignatureFile(signaturePath)
+  const trust = await readTrustFile(trustPath)
   return verifyReleaseAttestation({ bundleDir, manifest, signature, trust })
 }
 

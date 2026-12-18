@@ -10,15 +10,21 @@ export const sbomPath = "sbom.cdx.json"
 export const notesPath = "RELEASE-NOTES.md"
 export const componentsPath = "components.json"
 
-export type StandalonePackage = { name: string; version: string; license: string }
+export type StandalonePackage = {
+  name: string
+  version: string
+  license: string
+  /** Runtime dependencies must match the package matrix; dev pins must not drift from it. */
+  matrix: "runtime" | "dev"
+}
 // Exact package/license pins bundled into the standalone executable graph.
 export const standalonePackages: readonly StandalonePackage[] = Object.freeze([
-  { name: "@chester-hill-solutions/encoding", version: "0.1.0", license: "MIT" },
-  { name: "@chester-hill-solutions/telemetry", version: "0.1.0", license: "MIT" },
-  { name: "@chester-hill-solutions/vault", version: "0.9.0", license: "MIT" },
-  { name: "@opentelemetry/api", version: "1.10.0", license: "Apache-2.0" },
-  { name: "jose", version: "6.2.17", license: "MIT" },
-  { name: "zod", version: "4.6.7", license: "MIT" },
+  { name: "@chester-hill-solutions/encoding", version: "0.1.0", license: "MIT", matrix: "runtime" },
+  { name: "@chester-hill-solutions/telemetry", version: "0.1.0", license: "MIT", matrix: "runtime" },
+  { name: "@chester-hill-solutions/vault", version: "0.9.0", license: "MIT", matrix: "runtime" },
+  { name: "@opentelemetry/api", version: "1.10.0", license: "Apache-2.0", matrix: "dev" },
+  { name: "jose", version: "6.2.17", license: "MIT", matrix: "runtime" },
+  { name: "zod", version: "4.6.7", license: "MIT", matrix: "runtime" },
 ])
 export const standalonePackageEntries: ReadonlySet<string> = new Set(
   standalonePackages.map(item => `${item.name}@${item.version} ${item.license}`),
@@ -84,15 +90,23 @@ const property = z.strictObject({
   name: z.string().regex(/^aboiteau:[A-Za-z0-9._-]{1,64}$/),
   value: z.string().min(1).max(500).refine(commandText),
 })
+function uniqueProperties(properties: { name: string }[] | undefined, path: Array<string | number>,
+  ctx: z.RefinementCtx) {
+  const names = properties?.map(entry => entry.name) ?? []
+  if (new Set(names).size !== names.length) {
+    ctx.addIssue({ code: "custom", message: "duplicate property", path })
+  }
+}
+
 const component = z.strictObject({
   type: z.enum(["application", "library"]),
   "bom-ref": z.string().min(1).max(160).regex(/^[A-Za-z0-9][A-Za-z0-9@._/+:-]{0,159}$/),
   name: z.string().min(1).max(128).refine(commandText),
   version: label,
-  licenses: z.array(license).min(1).max(4),
-  hashes: z.array(hash).min(1).max(4).optional(),
+  licenses: z.array(license).length(1),
+  hashes: z.array(hash).length(1).optional(),
   properties: z.array(property).min(1).max(16).optional(),
-})
+}).superRefine((value, ctx) => uniqueProperties(value.properties, ["properties"], ctx))
 const sbomSchema = z.strictObject({
   bomFormat: z.literal("CycloneDX"),
   specVersion: z.literal("1.5"),
@@ -105,7 +119,7 @@ const sbomSchema = z.strictObject({
     properties: z.array(property).min(1).max(16),
   }),
   components: z.array(component).min(3).max(64),
-})
+}).superRefine((value, ctx) => uniqueProperties(value.metadata.properties, ["metadata", "properties"], ctx))
 const componentsSchema = z.strictObject({
   bun: z.strictObject({
     version: label, sha256: hex64, license: label, thirdPartyNotices: z.string().min(1).max(64).refine(commandText),
@@ -334,7 +348,7 @@ export function collectLockfileDigests(root = process.cwd()) {
   return entries.sort((a, b) => a.path < b.path ? -1 : 1)
 }
 
-type PackageDetail = StandalonePackage & { key: string }
+type PackageDetail = { key: string; name: string; version: string; license: string }
 
 function parsePackageEntry(entry: string): PackageDetail | undefined {
   const match = entry.match(/^((?:@[a-z0-9-]+\/)?[a-z0-9-]+)@(\d+\.\d+\.\d+) (\S+)$/)
@@ -355,7 +369,11 @@ function checkProvenanceMatrix(provenance: ReleaseProvenance, manifest: ReleaseM
   const expectedDigest = releasePayloadDigest(manifest.files)
   if (provenance.integrity.payload.digest !== expectedDigest) errors.push("provenance payload digest")
   const pins = lockfilePins()
-  if (provenance.lockfiles.length !== pins.size) errors.push("provenance lockfiles")
+  const expectedPaths = [...pins.keys()].sort()
+  const actualPaths = provenance.lockfiles.map(lockfile => lockfile.path)
+  const exactPaths = actualPaths.length === expectedPaths.length &&
+    actualPaths.every((path, index) => path === expectedPaths[index])
+  if (!exactPaths || new Set(actualPaths).size !== actualPaths.length) errors.push("provenance lockfiles")
   for (const lockfile of provenance.lockfiles) {
     if (pins.get(lockfile.path) !== lockfile.sha256) errors.push("provenance lockfile pin")
   }
@@ -392,7 +410,20 @@ function componentByRef(sbom: ReleaseSbom, ref: string) {
   return sbom.components.find(component => component["bom-ref"] === ref)
 }
 
+function sameNames(actual: readonly string[], expected: readonly string[]) {
+  if (actual.length !== expected.length) return false
+  const sortedActual = [...actual].sort()
+  const sortedExpected = [...expected].sort()
+  return sortedActual.every((name, index) => name === sortedExpected[index])
+}
+
+function propertiesMatch(component: ReleaseSbom["components"][number] | undefined, expected: readonly string[]) {
+  return sameNames(component?.properties?.map(entry => entry.name) ?? [], expected)
+}
+
 function checkSbomProperties(sbom: ReleaseSbom, manifest: ReleaseManifestView, errors: string[]) {
+  const names = sbom.metadata.properties.map(item => item.name)
+  if (!sameNames(names, ["aboiteau:limits", "aboiteau:scope", "aboiteau:target"])) errors.push("sbom properties")
   const targetProperty = sbom.metadata.properties.find(item => item.name === "aboiteau:target")
   if (targetProperty?.value !== `linux/${manifest.target.arch}`) errors.push("sbom target")
   for (const required of ["aboiteau:scope", "aboiteau:limits"]) {
@@ -403,7 +434,8 @@ function checkSbomProperties(sbom: ReleaseSbom, manifest: ReleaseManifestView, e
 function checkSbomGenerator(sbom: ReleaseSbom, errors: string[]) {
   const generator = sbom.metadata.tools.components[0]
   const valid = sbom.metadata.tools.components.length === 1 && generator?.name === "aboiteau-standalone-builder" &&
-    generator.version === "1" && generator.type === "application"
+    generator.version === "1" && generator.type === "application" &&
+    propertiesMatch(generator, ["aboiteau:generator"])
   if (!valid) errors.push("sbom generator")
 }
 
@@ -412,17 +444,19 @@ function checkSbomHead(sbom: ReleaseSbom, manifest: ReleaseManifestView) {
   const releaseMatches = sbom.metadata.component.version === manifest.version &&
     sbom.metadata.component.name === "aboiteau"
   if (!releaseMatches) errors.push("sbom release")
+  if (!propertiesMatch(sbom.metadata.component, ["aboiteau:role"])) errors.push("sbom component properties")
   checkSbomProperties(sbom, manifest, errors)
   checkSbomGenerator(sbom, errors)
   return errors
 }
 
 function builderMatches(component: ReleaseSbom["components"][number] | undefined,
-  expected: { name: string; version: string; license: string; hash?: string }) {
-  const { name, version, license, hash } = expected
+  expected: { name: string; version: string; license: string; hash?: string; properties: readonly string[] }) {
+  const { name, version, license, hash, properties } = expected
   if (!component || component.name !== name || component.version !== version || firstLicense(component) !== license) {
     return false
   }
+  if (!propertiesMatch(component, properties)) return false
   return hash === undefined || component.hashes?.[0]?.content === hash
 }
 
@@ -432,11 +466,14 @@ function checkSbomBuilder(sbom: ReleaseSbom, provenance: ReleaseProvenance, comp
   const sqlite = componentByRef(sbom, "library/sqlite")
   const bunMatches = builderMatches(bun, {
     name: "Bun", version: components.bun.version, license: components.bun.license, hash: components.bun.sha256,
+    properties: ["aboiteau:role", "aboiteau:thirdPartyNotices"],
   })
   if (!bunMatches) errors.push("sbom bun")
-  if (!builderMatches(sqlite, { name: "SQLite", version: components.sqlite.version, license: components.sqlite.license })) {
-    errors.push("sbom sqlite")
-  }
+  const sqliteMatches = builderMatches(sqlite, {
+    name: "SQLite", version: components.sqlite.version, license: components.sqlite.license,
+    properties: ["aboiteau:hash", "aboiteau:role"],
+  })
+  if (!sqliteMatches) errors.push("sbom sqlite")
   if (provenance.builder.bun.version !== bun?.version || provenance.builder.sqlite.version !== sqlite?.version) {
     errors.push("sbom provenance builder")
   }
@@ -446,19 +483,28 @@ function checkSbomBuilder(sbom: ReleaseSbom, provenance: ReleaseProvenance, comp
 function packageComponentMatches(component: ReleaseSbom["components"][number] | undefined,
   item: StandalonePackage, components: ReleaseComponents) {
   const key = `${item.name}@${item.version}`
-  if (!builderMatches(component, { name: item.name, version: item.version, license: item.license })) return false
+  const matches = builderMatches(component, {
+    name: item.name, version: item.version, license: item.license,
+    properties: ["aboiteau:hashScope", "aboiteau:releaseInput"],
+  })
+  if (!matches) return false
   return component?.hashes?.[0]?.content === components.packageHashes[key]
+}
+
+function matrixPinMatches(item: StandalonePackage, pin: string | undefined) {
+  if (item.matrix === "runtime") return pin === item.version
+  return pin === undefined || pin === item.version
 }
 
 function checkSbomPackages(sbom: ReleaseSbom, components: ReleaseComponents) {
   const errors: string[] = []
   const rootGraph = graphs.find(graph => graph.root === ".")
+  if (!rootGraph) errors.push("package matrix")
   const expectedRefs = new Set(standalonePackages.map(item => `pkg/${item.name}@${item.version}`))
   for (const item of standalonePackages) {
     const key = `${item.name}@${item.version}`
     const component = componentByRef(sbom, `pkg/${key}`)
-    const matrixPin = rootGraph?.allowed[item.name]
-    if (matrixPin !== undefined && matrixPin !== item.version) errors.push("package matrix")
+    if (!matrixPinMatches(item, rootGraph?.allowed[item.name])) errors.push("package matrix")
     if (!packageComponentMatches(component, item, components)) errors.push("sbom package")
   }
   const packageRefs = sbom.components.filter(component => component["bom-ref"]?.startsWith("pkg/"))
@@ -472,7 +518,7 @@ function executableMatches(component: ReleaseSbom["components"][number] | undefi
   executable: ReleaseManifestView["files"][number] | undefined, releaseVersion: string) {
   if (!component || !executable) return false
   return component.name === "aboiteau" && component.version === releaseVersion &&
-    component.hashes?.[0]?.content === executable.sha256
+    component.hashes?.[0]?.content === executable.sha256 && propertiesMatch(component, ["aboiteau:path"])
 }
 
 function checkSbomComponents(sbom: ReleaseSbom, manifest: ReleaseManifestView, provenance: ReleaseProvenance,

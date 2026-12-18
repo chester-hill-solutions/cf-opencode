@@ -1,7 +1,7 @@
 import { constants } from "node:fs"
-import { open } from "node:fs/promises"
+import { open, realpath, stat } from "node:fs/promises"
 import { createHash, createPrivateKey, createPublicKey, type KeyObject } from "node:crypto"
-import { resolve, sep } from "node:path"
+import { basename, dirname, join, resolve, sep } from "node:path"
 import { base64url, CompactSign, compactVerify, importPKCS8, importSPKI } from "jose"
 import { z } from "zod"
 
@@ -252,10 +252,40 @@ export async function readPrivateKeyFile(path: string) {
   return readBounded(path, 8192, "key-file")
 }
 
+function inside(root: string, candidate: string) {
+  return candidate === root || candidate.startsWith(root.endsWith(sep) ? root : root + sep)
+}
+
+async function realDirectory(path: string) {
+  try {
+    const real = await realpath(path)
+    if (!(await stat(real)).isDirectory()) return undefined
+    return real
+  } catch { return undefined }
+}
+
+/** Resolve symlinked parents and aliases before enforcing bundle-sidecar separation. */
+export async function assertOutsideBundle(bundleDir: string, candidatePath: string,
+  role: "key" | "signature" | "trust" = "signature") {
+  const bundle = await realDirectory(resolve(bundleDir))
+  if (!bundle) refused("bundle directory unavailable")
+  const candidate = resolve(candidatePath)
+  const realParent = await realDirectory(dirname(candidate))
+  if (!realParent) refused(`${role} path parent unavailable`)
+  const target = join(realParent, basename(candidate))
+  if (inside(bundle, target)) refused(`${role} must be outside the measured bundle`)
+  let resolved = target
+  try { resolved = await realpath(candidate) }
+  catch (error) {
+    const code = error instanceof Error && "code" in error ? (error as NodeJS.ErrnoException).code : undefined
+    if (code !== "ENOENT") refused(`${role} path unavailable`)
+  }
+  if (inside(bundle, resolved)) refused(`${role} must be outside the measured bundle`)
+  return target
+}
+
 export async function writeSignatureFile(bundleDir: string, signaturePath: string, signature: ReleaseSignature) {
-  const bundle = resolve(bundleDir)
-  const target = resolve(signaturePath)
-  if (target === bundle || target.startsWith(bundle + sep)) refused("signature must be outside the measured bundle")
+  const target = await assertOutsideBundle(bundleDir, signaturePath, "signature")
   let file: Awaited<ReturnType<typeof open>>
   try { file = await open(target, "wx", 0o600) }
   catch { refused("signature output unavailable") }

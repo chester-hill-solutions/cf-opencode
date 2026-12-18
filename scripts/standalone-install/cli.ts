@@ -2,7 +2,7 @@ import { lstat, realpath } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { inspectInstall } from "./diagnostics"
 import { checkHost, serve } from "./host"
-import { readSignatureFile, readTrustFile } from "./attestation"
+import { assertOutsideBundle, readSignatureFile, readTrustFile } from "./attestation"
 import { verifyBundle, verifyReleaseAttestation } from "./manifest"
 import { activateRelease, initialDataVersion, rollbackRelease, stateVersion } from "./release"
 import { renderUnit } from "./service"
@@ -52,6 +52,8 @@ async function start() {
 
 async function attested(bundle: string, signaturePath: string, trustPath: string) {
   const manifest = await verifyBundle(bundle)
+  await assertOutsideBundle(bundle, signaturePath, "signature")
+  await assertOutsideBundle(bundle, trustPath, "trust")
   const signature = await readSignatureFile(signaturePath)
   const trust = await readTrustFile(trustPath)
   return verifyReleaseAttestation({ bundleDir: bundle, manifest, signature, trust })
