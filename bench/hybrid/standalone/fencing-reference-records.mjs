@@ -305,12 +305,47 @@ export async function readConversationState(tx, scope) {
   return raw
 }
 
+function workspaceEditDataForStorage(data) {
+  if (typeof data === "string") return data
+  if (data instanceof Uint8Array) return { encoding: "base64", data: Buffer.from(data).toString("base64") }
+  if (Array.isArray(data) && data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return { encoding: "base64", data: Buffer.from(data).toString("base64") }
+  }
+  if (isRecord(data)) {
+    if (data.encoding === "base64" && typeof data.data === "string") return { encoding: "base64", data: data.data }
+    if (data.type === "Buffer" && Array.isArray(data.data) &&
+        data.data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+      return { encoding: "base64", data: Buffer.from(data.data).toString("base64") }
+    }
+  }
+  throw new TypeError("Workspace edit data must be a string, Uint8Array, Buffer or byte array")
+}
+
+function normalizeWorkspaceEditRequest(request) {
+  if (!isRecord(request) || !Array.isArray(request.edits)) return request
+  return {
+    ...request,
+    edits: request.edits.map(edit => {
+      if (!isRecord(edit) || typeof edit.path !== "string") throw new TypeError("Workspace edit path is required")
+      if (edit.delete === true) return { path: edit.path, delete: true }
+      if (edit.executable !== undefined && typeof edit.executable !== "boolean") {
+        throw new TypeError("Workspace edit executable must be boolean")
+      }
+      return {
+        path: edit.path, data: workspaceEditDataForStorage(edit.data),
+        ...(edit.executable === undefined ? {} : { executable: edit.executable }),
+      }
+    }),
+  }
+}
+
 export async function putEffectIntent(tx, scope, fenceToken, input, now = Date.now()) {
   const normalizedScope = normalizeScope(scope)
   const token = normalizeFence(fenceToken)
   await requireCurrent(tx, normalizedScope, token)
   const identity = normalizeIdentity(input)
-  const request = cloneJson(input.request === undefined ? null : input.request, "effect request")
+  const rawRequest = identity.kind === "workspace-edit" ? normalizeWorkspaceEditRequest(input.request) : input.request
+  const request = cloneJson(rawRequest === undefined ? null : rawRequest, "effect request")
   const requestDigest = digestValue(request)
   const idempotencyKey = boundedString(
     input.idempotencyKey ?? token.scope + ":" + identity.kind + ":" + identity.operationID,

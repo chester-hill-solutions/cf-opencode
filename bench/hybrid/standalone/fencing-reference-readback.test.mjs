@@ -440,3 +440,89 @@ test("workspace readback preserves executable modes and JSON-normalized binary e
     }
   }
 })
+
+test("direct beginOperation workspace edits normalize empty, binary and Buffer data for readback", async () => {
+  const root = await newRoot("fencing-workspace-direct-binary-")
+  const stateDir = await privateDir(root, "state")
+  const workspaceRoot = await privateDir(root, "workspace")
+  const scope = "synthetic-scope-workspace-direct-binary"
+  await provisionFencedAuthority(stateDir)
+  const seed = await seedWorkspace(workspaceRoot)
+  const authority = await openFencedAuthority(stateDir, { scope })
+  try {
+    const fence = await firstOwner(authority, "direct-binary-owner")
+    const stowAdapter = createStowAdapter(authority, createFileWorkspaceApi(workspaceRoot))
+
+    const emptyRevisionID = "55555555-5555-4555-8555-555555555555"
+    const emptyOperationID = "op-direct-empty"
+    await beginOperation(authority, fence, {
+      conversationID: "conv-direct-empty", reservationID: emptyOperationID, costUSD: 0.1, budgetUSD: 1,
+      effects: [{
+        kind: "workspace-edit", operationID: emptyOperationID,
+        request: {
+          expectedRevision: seed.created.revisionID, revisionID: emptyRevisionID,
+          edits: [{ path: "empty.bin", data: new Uint8Array(0) }],
+        },
+        lookup: { parentRevision: seed.created.revisionID, revisionID: emptyRevisionID },
+      }],
+      sessionID: "ses-direct-empty", now: TURN_NOW,
+    })
+    await authority.markDispatched(fence, { kind: "workspace-edit", operationID: emptyOperationID }, { now: TURN_NOW })
+    const emptyRecord = await authority.getEffect("workspace-edit", emptyOperationID)
+    expect(emptyRecord.request.edits).toEqual([
+      { path: "empty.bin", data: { encoding: "base64", data: "" } },
+    ])
+    const emptyDispatch = await stowAdapter.dispatch(fence, emptyRecord, {
+      expectedRevision: seed.created.revisionID, revisionID: emptyRevisionID,
+      edits: [{ path: "empty.bin", data: new Uint8Array(0) }],
+    })
+    expect(emptyDispatch.result.status).toBe("committed")
+    const emptyReadback = await stowAdapter.readback(emptyRecord)
+    expect(emptyReadback.status).toBe("committed")
+    expect(emptyReadback.requestDigest).toBe(emptyRecord.requestDigest)
+    const emptyReconcile = await reconcileOperation(authority, fence, { "workspace-edit": stowAdapter }, {
+      operationID: emptyOperationID, conversationID: "conv-direct-empty", now: TURN_NOW,
+    })
+    expect(emptyReconcile.receipt?.settled).toBe(true)
+    expect(emptyReconcile.effects[0]).toMatchObject({ kind: "workspace-edit", state: "committed" })
+    const emptyRevision = await readWorkspaceRevision(createFileWorkspaceApi(workspaceRoot), emptyRevisionID)
+    expect(emptyRevision.files.find(file => file.path === "empty.bin")?.data.byteLength).toBe(0)
+
+    const bufferRevisionID = "66666666-6666-4666-8666-666666666666"
+    const bufferOperationID = "op-direct-buffer"
+    const bufferData = Buffer.from([1, 2, 3, 255])
+    await beginOperation(authority, fence, {
+      conversationID: "conv-direct-buffer", reservationID: bufferOperationID, costUSD: 0.1, budgetUSD: 1,
+      effects: [{
+        kind: "workspace-edit", operationID: bufferOperationID,
+        request: {
+          expectedRevision: emptyRevisionID, revisionID: bufferRevisionID,
+          edits: [{ path: "buffer.bin", data: bufferData }],
+        },
+        lookup: { parentRevision: emptyRevisionID, revisionID: bufferRevisionID },
+      }],
+      sessionID: "ses-direct-buffer", now: TURN_NOW,
+    })
+    await authority.markDispatched(fence, { kind: "workspace-edit", operationID: bufferOperationID }, { now: TURN_NOW })
+    const bufferRecord = await authority.getEffect("workspace-edit", bufferOperationID)
+    expect(bufferRecord.request.edits).toEqual([
+      { path: "buffer.bin", data: { encoding: "base64", data: bufferData.toString("base64") } },
+    ])
+    const bufferDispatch = await stowAdapter.dispatch(fence, bufferRecord, {
+      expectedRevision: emptyRevisionID, revisionID: bufferRevisionID,
+      edits: [{ path: "buffer.bin", data: bufferData }],
+    })
+    expect(bufferDispatch.result.status).toBe("committed")
+    const bufferReadback = await stowAdapter.readback(bufferRecord)
+    expect(bufferReadback.status).toBe("committed")
+    expect(bufferReadback.requestDigest).toBe(bufferRecord.requestDigest)
+    const bufferReconcile = await reconcileOperation(authority, fence, { "workspace-edit": stowAdapter }, {
+      operationID: bufferOperationID, conversationID: "conv-direct-buffer", now: TURN_NOW,
+    })
+    expect(bufferReconcile.receipt?.settled).toBe(true)
+    const bufferRevision = await readWorkspaceRevision(createFileWorkspaceApi(workspaceRoot), bufferRevisionID)
+    expect([...(bufferRevision.files.find(file => file.path === "buffer.bin")?.data ?? [])]).toEqual([...bufferData])
+  } finally {
+    await authority.close()
+  }
+})
