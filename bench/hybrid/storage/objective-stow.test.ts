@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger"
-import { openObjectiveStow } from "./objective-stow.mjs"
+import { openObjectiveReader, openObjectiveStow } from "./objective-stow.mjs"
 
 const operation = "approved-turn:patch_contract"
+
+test("cold lookup refuses absent intent storage without provisioning a replacement", async () => {
+  const root = await mkdtemp(join(tmpdir(), "objective-missing-"))
+  try {
+    await expect(openObjectiveReader(root)).rejects.toThrow(/ENOENT/)
+    expect(await readdir(root)).toEqual([])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 const files = [
   { path: "bin/tool", mode: 0o755, data: Uint8Array.of(0, 255, 128) },
   { path: "contract.json", mode: 0o644, data: new TextEncoder().encode('{"mills":1000}\n') },

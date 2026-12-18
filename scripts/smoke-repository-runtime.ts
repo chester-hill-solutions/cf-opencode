@@ -2,13 +2,16 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
-import { openContinuity, type Recovery } from "./repository-runtime/continuity"
+import { openContinuity, openRecovery, type Recovery } from "./repository-runtime/continuity"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
+let reader: Awaited<ReturnType<typeof openRecovery>> | undefined
+let run: string
+let root: string
 let continuity: Awaited<ReturnType<typeof openContinuity>> | undefined
 async function continueActive(command: { reply?: string; finish?: string; sign?: WireEvidence }) {
   if (!active) throw new Error("Missing runtime")
@@ -25,11 +28,14 @@ async function continueActive(command: { reply?: string; finish?: string; sign?:
 async function start(input: Launch, checker: Awaited<ReturnType<typeof independentChecker>>) {
   await continuity?.close()
   continuity = undefined
-  const run = await mkdtemp(join(scratch, "case-"))
+  await reader?.close()
+  reader = undefined
+  run = await mkdtemp(join(scratch, "case-"))
   active = await launch(run, input, checker)
   const { mode, sessionID: _session, token: _token, ...plan } = input
   if (mode === "complete" || mode === "failed" || mode === "unknown") {
-    continuity = await openContinuity(run, plan, mode !== "unknown")
+    root = await mkdtemp(join(scratch, "stow-"))
+    continuity = await openContinuity(run, root, plan, mode !== "unknown")
   }
   reviewer = undefined
   return active.next()
@@ -41,10 +47,15 @@ async function exchange(request: Request) {
     advance?: boolean; recover?: Recovery
   }
   if (active) return continueActive(command)
-  if (continuity) {
-    if (command.advance) return continuity.advance()
-    if (command.recover) return continuity.recover(command.recover)
+  if (continuity && command.advance) {
+    const head = await continuity.advance()
+    await continuity.close()
+    continuity = undefined
+    await rm(run, { recursive: true })
+    reader = await openRecovery(root)
+    return head
   }
+  if (reader && command.recover) return reader.recover(command.recover)
   if (command.pin && !reviewer) {
     reviewer = await independentChecker()
     return reviewer.pin
@@ -74,5 +85,6 @@ try {
   await server.stop(true)
   await active?.close()
   await continuity?.close()
+  await reader?.close()
   await rm(scratch, { force: true, recursive: true })
 }

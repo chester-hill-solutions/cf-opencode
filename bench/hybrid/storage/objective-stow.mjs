@@ -30,6 +30,16 @@ export async function openObjectiveStow(root) {
   const directory = join(root, "objective-owner")
   const created = await mkdir(directory, { mode: 0o700, recursive: true })
   if (created) await provisionStandaloneWorkspaceLedger(directory)
+  return openStore(directory)
+}
+
+// A missing ledger must fail recovery, never provision an empty replacement.
+export async function openObjectiveReader(root) {
+  const { lookup, read, head, writes, close } = await openStore(join(root, "objective-owner"))
+  return { lookup, read, head, writes, close }
+}
+
+async function openStore(directory) {
   let ledger = await openStandaloneWorkspaceLedger(directory)
   let generation = 0, priorWrites = 0
   const start = () => startNativeWorkspaceStore({

@@ -103,5 +103,5 @@ export async function recoverRepositorySource(
   if (!saved) throw denied()
   const original = await readOriginal(archive, binding, saved)
   if (!same(binding, await sourceBinding(source.storage, source))) throw denied()
-  return { ...original, historical: binding.objectiveRevision !== await source.confirm() }
+  return { ...original, binding: binding.binding, historical: binding.objectiveRevision !== await source.confirm() }
 }
