@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { canonicalJson, bundleDigest } from "../src/accountability/canonical"
+import { canonicalJson, bundleDigest, recordsByteLength, recordsDigest } from "../src/accountability/canonical"
 import { AccountabilityExportError, type AccountabilityExportErrorCode } from "../src/accountability/errors"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
@@ -20,6 +20,11 @@ async function metadataBundle() {
   const fixture = accountabilityFixture()
   fixture.scope.contentMode = "metadata"
   return exportAccountabilityBundle(fixture)
+}
+
+function required<T>(value: T | undefined | null, name: string): T {
+  if (value === undefined || value === null) throw new Error("missing " + name)
+  return value
 }
 
 function recordOfKind<K extends AccountabilityRecord["kind"]>(envelope: AccountabilityEnvelope, kind: K): Extract<AccountabilityRecord, { kind: K }> {
@@ -45,6 +50,7 @@ function expectDecisionKinds(envelope: AccountabilityEnvelope) {
 function expectDecisionFields(envelope: AccountabilityEnvelope) {
   const decision = recordOfKind(envelope, "decision.permission")
   expect(decision.payload.route).toBe("browser")
+  expect(decision.payload.action).toBe("shell")
   expect(decision.payload.policyRevision).toEqual({ settingsVersion: 7, policyDigest: null })
   const policy = recordOfKind(envelope, "policy.snapshot")
   expect(policy.payload.permissions.lists?.allow).toEqual(["git status *"])
@@ -52,6 +58,11 @@ function expectDecisionFields(envelope: AccountabilityEnvelope) {
   const check = recordOfKind(envelope, "evidence.check")
   expect(check.payload.argv).toEqual(["bun", "--no-env-file", "test", "CANARY_ARGV_PATH"])
   expect(recordOfKind(envelope, "publication.receipt").payload.pullRequest.url).toBe("https://github.com/example/repo/pull/42")
+}
+
+function expectFixtureContainsCanaries() {
+  const raw = JSON.stringify(accountabilityFixture())
+  for (const canary of ACCOUNTABILITY_CANARIES) expect(raw).toContain(canary)
 }
 
 function expectNoPrivateCanaries(metadata: AccountabilityEnvelope, decisions: AccountabilityEnvelope) {
@@ -83,6 +94,63 @@ function expectMetadataRedactions(envelope: AccountabilityEnvelope) {
   expect(redactionFields(review)).toContain("payload.commentURL")
   expect(redactionFields(recordOfKind(envelope, "usage.reconciliation")))
     .toEqual(["evidenceReference", "approvalReference", "operator", "quiescence"])
+  const decision = recordOfKind(envelope, "decision.permission")
+  expect(decision.payload.action).toBeNull()
+  expect(redactionFields(decision)).toContain("payload.action")
+}
+
+async function resignBundle(envelope: AccountabilityEnvelope): Promise<AccountabilityEnvelope> {
+  const records = envelope.records
+  envelope.bundle.records = { count: records.length, bytes: recordsByteLength(records), sha256: await recordsDigest(records) }
+  envelope.bundle.sources = await Promise.all(envelope.bundle.sources.map(async (source) => {
+    const selected = records.filter((record) => record.source.store === source.source)
+    return { ...source, recordCount: selected.length, digest: await recordsDigest(selected) }
+  }))
+  return envelope
+}
+
+async function rangedBundle(): Promise<AccountabilityEnvelope> {
+  const fixture = accountabilityFixture()
+  fixture.scope.from = "2026-12-18T00:00:00.000Z"
+  fixture.scope.to = "2026-12-18T23:59:59.000Z"
+  return exportAccountabilityBundle(fixture)
+}
+
+async function expectOutsideRecordRefusal(ranged: AccountabilityEnvelope) {
+  const outside = structuredClone(ranged)
+  const moved = outside.records.find((record) => record.kind === "turn.lifecycle")
+  if (moved?.kind === "turn.lifecycle") moved.occurredAt = "2026-12-17T00:00:00.000Z"
+  const result = await verifyAccountabilityBundle(outside)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.map((error) => error.code)).toContain("record_out_of_range")
+}
+
+async function expectNullDateRangeRefusal(ranged: AccountabilityEnvelope) {
+  const dated = structuredClone(ranged)
+  recordOfKind(dated, "usage.aggregate").payload.date = "2026-12-17"
+  recordOfKind(dated, "usage.hold").payload.date = "2026-12-17"
+  await resignBundle(dated)
+  const result = await verifyAccountabilityBundle(dated)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.map((error) => error.code)).toContain("record_out_of_range")
+}
+
+async function expectOneSidedRangeRefusal(metadata: AccountabilityEnvelope) {
+  const oneSided = structuredClone(metadata)
+  oneSided.bundle.filters.from = "2026-12-18T00:00:00.000Z"
+  oneSided.bundle.filters.to = null
+  const result = await verifyAccountabilityBundle(oneSided)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.map((error) => error.code)).toContain("invalid_range")
+}
+
+async function expectForbiddenMarker(marker: string) {
+  const forbidden = structuredClone(await metadataBundle())
+  recordOfKind(forbidden, "policy.snapshot").payload.model = marker
+  const result = await verifyAccountabilityBundle(forbidden)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.some((error) => error.code === "forbidden_content")).toBe(true)
+  expect(JSON.stringify(result)).not.toContain(marker)
 }
 
 async function expectsCode(promise: Promise<unknown>, code: AccountabilityExportErrorCode) {
@@ -102,6 +170,12 @@ test("canonical JSON is deterministic and rejects non-canonical values", () => {
   expect(() => canonicalJson({ value: Infinity })).toThrow()
   expect(() => canonicalJson({ value: undefined })).toThrow()
   expect(() => canonicalJson({ value: new Date() })).toThrow()
+  expect(() => canonicalJson(JSON.parse('{"__proto__":{"x":1},"a":2}'))).toThrow()
+  expect(() => canonicalJson(JSON.parse('{"constructor":1}'))).toThrow()
+  const sparse: unknown[] = []
+  sparse.length = 2
+  sparse[1] = 1
+  expect(() => canonicalJson(sparse)).toThrow()
 })
 
 test("decisions bundle is deterministic, verifies with a pinned digest and preserves unknowns", async () => {
@@ -135,6 +209,7 @@ test("decisions bundle is deterministic, verifies with a pinned digest and prese
 test("metadata mode redacts decision fields and never includes raw content canaries", async () => {
   const metadata = await metadataBundle()
   const decisions = await decisionsBundle()
+  expectFixtureContainsCanaries()
   expectNoPrivateCanaries(metadata, decisions)
   expect((await verifyAccountabilityBundle(metadata)).ok).toBe(true)
   expectMetadataRedactions(metadata)
@@ -198,28 +273,28 @@ test("verifier refuses metadata leaks, out-of-range records and canaries without
   expect(leakedResult.ok).toBe(false)
   expect(leakedResult.ok === false && leakedResult.errors.map((e) => e.code)).toContain("metadata_leak")
 
-  const ranged = await exportAccountabilityBundle({
-    ...accountabilityFixture(),
-    scope: {
-      ...accountabilityFixture().scope,
-      from: "2026-12-18T00:00:00.000Z",
-      to: "2026-12-18T23:59:59.000Z",
-    },
-  })
+  const ranged = await rangedBundle()
   expect((await verifyAccountabilityBundle(ranged)).ok).toBe(true)
   const turnIDs = ranged.records.filter((record) => record.kind === "turn.lifecycle")
   expect(turnIDs.map((record) => record.kind === "turn.lifecycle" ? record.payload.turnID : "")).toEqual(["turn_1"])
-  const outside = structuredClone(ranged)
-  const moved = outside.records.find((record) => record.kind === "turn.lifecycle")
-  if (moved?.kind === "turn.lifecycle") moved.occurredAt = "2026-12-17T00:00:00.000Z"
-  const outsideResult = await verifyAccountabilityBundle(outside)
-  expect(outsideResult.ok).toBe(false)
-  expect(outsideResult.ok === false && outsideResult.errors.map((e) => e.code)).toContain("record_out_of_range")
+  await expectOutsideRecordRefusal(ranged)
+  await expectNullDateRangeRefusal(ranged)
+  await expectOneSidedRangeRefusal(metadata)
 
   const canaryResult = await verifyAccountabilityBundle(metadata, { canaries: [ACCOUNTABILITY_TENANT] })
   expect(canaryResult.ok).toBe(false)
   expect(canaryResult.ok === false && canaryResult.errors.some((error) => error.code === "forbidden_content")).toBe(true)
   expect(JSON.stringify(canaryResult)).not.toContain(ACCOUNTABILITY_TENANT)
+
+  const markers = [
+    "github_pat_CANARYCANARYCANARY1234567890",
+    "xoxc-CANARYCANARY-1234567890",
+    "xapp-CANARYCANARY-1234567890",
+    "sk-ant-CANARYCANARYCANARY123456",
+    "AKIAIOSFODNN7EXAMPLE",
+    "Bearer abcdefghijklmnopqrstuvwxyz",
+  ]
+  for (const marker of markers) await expectForbiddenMarker(marker)
 })
 
 test("exporter refuses missing parts, invalid scope, invalid or wide ranges and bounds overflow", async () => {
@@ -249,6 +324,11 @@ test("exporter refuses missing parts, invalid scope, invalid or wide ranges and 
   wide.scope.to = "2026-12-18T00:00:00.000Z"
   await expectsCode(exportAccountabilityBundle(wide), "range_too_wide")
 
+  const oneSided = accountabilityFixture()
+  oneSided.scope.from = "2026-12-18T00:00:00.000Z"
+  oneSided.scope.to = null
+  await expectsCode(exportAccountabilityBundle(oneSided), "invalid_time_range")
+
   const tooMany = accountabilityFixture()
   tooMany.conversation.state.turns = Array.from({ length: 1001 }, (_, index) => ({
     id: "turn_" + index, state: "completed" as const, acceptedAt: ACCOUNTABILITY_T0, delivery: "queue" as const, digest: "digest",
@@ -263,6 +343,79 @@ test("exporter refuses missing parts, invalid scope, invalid or wide ranges and 
     } as never,
   }))
   await expectsCode(exportAccountabilityBundle(tooLarge), "bounds_exceeded")
+})
+
+test("embedded conversation IDs bind to scope and mismatches are incomplete", async () => {
+  const fixture = accountabilityFixture()
+  const expectedID = "other-accounting-conversation"
+  fixture.scope.accountingConversationID = expectedID
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
+  expect(JSON.stringify(bundle)).not.toContain(ACCOUNTABILITY_ID)
+  expect(bundle.records.every((record) => record.scope.accountingConversationID === expectedID)).toBe(true)
+  expect((await verifyAccountabilityBundle(bundle, { expected: { accountingConversationID: expectedID } })).ok).toBe(true)
+  const wrong = await verifyAccountabilityBundle(bundle, { expected: { accountingConversationID: ACCOUNTABILITY_ID } })
+  expect(wrong.ok).toBe(false)
+  expect(wrong.ok === false && wrong.errors.map((error) => error.code)).toContain("scope_mismatch")
+})
+
+test("duplicate record IDs are conflict-counted and never emitted twice", async () => {
+  const fixture = accountabilityFixture()
+  const link = required(fixture.conversation.objectiveLinks?.[0], "objective link")
+  fixture.conversation.objectiveLinks = [link, { ...link, verdict: "rejected" }]
+  const turn = required(fixture.conversation.state.turns?.[0], "turn")
+  fixture.conversation.state.turns = [...(fixture.conversation.state.turns ?? []), { ...turn }]
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("objective_source_record_invalid")
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect(new Set(bundle.records.map((record) => record.recordID)).size).toBe(bundle.records.length)
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
+test("malformed source fields become invalid-record gaps instead of aborting export", async () => {
+  const fixture = accountabilityFixture()
+  const policy = required(fixture.settings.policy, "policy")
+  fixture.settings.policy = { ...policy, model: "", dailyBudgetUSD: -5, maxContainers: 0, pollSeconds: 0 }
+  const turn = required(fixture.conversation.state.turns?.[0], "turn")
+  Object.assign(turn, { delivery: "corrupt" })
+  required(fixture.conversation.reviewEvidence?.[0], "review evidence").publishedAt = Number.NaN
+  const check = required(fixture.conversation.checks?.[0]?.execution, "check execution")
+  check.queuedAt = Number.NaN
+  const usageRow = required(fixture.settings.usageRows?.[0], "usage row")
+  usageRow.date = "2026-02-30"
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect(bundle.records.some((record) => record.kind === "policy.snapshot")).toBe(false)
+  expect(bundle.records.some((record) => record.kind === "evidence.review")).toBe(false)
+  expect(bundle.records.some((record) => record.kind === "evidence.check")).toBe(false)
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
+test("verifier enforces status invariants and exporter refuses silent gap clipping", async () => {
+  const base = await decisionsBundle()
+  const inconsistent = structuredClone(base)
+  inconsistent.bundle.gaps.push({ source: "conversation", kind: "not_recorded", reasonCode: "synthetic_gap", from: null, to: null })
+  required(inconsistent.bundle.sources.find((source) => source.source === "conversation"), "conversation source").gapCodes.push("synthetic_gap")
+  const inconsistentResult = await verifyAccountabilityBundle(inconsistent)
+  expect(inconsistentResult.ok).toBe(false)
+  expect(inconsistentResult.ok === false && inconsistentResult.errors.map((error) => error.code)).toContain("source_status_invalid")
+  expect(inconsistentResult.ok === false && inconsistentResult.errors.map((error) => error.code)).toContain("completeness_mismatch")
+  const partial = structuredClone(base)
+  required(partial.bundle.sources.find((source) => source.source === "conversation"), "conversation source").status = "partial"
+  partial.bundle.complete = false
+  const partialResult = await verifyAccountabilityBundle(partial)
+  expect(partialResult.ok).toBe(false)
+  expect(partialResult.ok === false && partialResult.errors.map((error) => error.code)).toContain("source_status_invalid")
+  const overflow = accountabilityFixture()
+  overflow.conversation.unavailable = Array.from({ length: 33 }, (_, index) => ({
+    source: "conversation", reasonCode: "gap_" + index,
+  }))
+  await expectsCode(exportAccountabilityBundle(overflow), "bounds_exceeded")
 })
 
 test("source gaps and invalid records are explicit and make completeness false", async () => {
@@ -300,6 +453,13 @@ test("offline CLI verifies, pins and refuses without echoing bundle content", as
   const verified = await runVerifier([path, "--sha256", digest])
   expect(verified.exit).toBe(0)
   expect(JSON.parse(verified.out).ok).toBe(true)
+  expect(JSON.parse(verified.out).manifest.filters.tenantID).toBe(ACCOUNTABILITY_TENANT)
+  const scoped = await runVerifier([path, "--tenant", ACCOUNTABILITY_TENANT, "--accounting-conversation-id", ACCOUNTABILITY_ID])
+  expect(scoped.exit).toBe(0)
+  expect(JSON.parse(scoped.out).manifest.filters.accountingConversationID).toBe(ACCOUNTABILITY_ID)
+  const wrongTenant = await runVerifier([path, "--tenant", "other-tenant"])
+  expect(wrongTenant.exit).toBe(1)
+  expect(JSON.parse(wrongTenant.out).errors[0].code).toBe("scope_mismatch")
   const wrongPin = await runVerifier([path, "--sha256", "0".repeat(64)])
   expect(wrongPin.exit).toBe(1)
   expect(JSON.parse(wrongPin.out).errors[0].code).toBe("pinned_digest_mismatch")

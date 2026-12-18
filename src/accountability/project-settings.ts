@@ -17,6 +17,7 @@ import type {
   AccountabilityUsageSourceRow,
 } from "./sources"
 import type { ProjectionContext, ProjectionResult } from "./project"
+import { validDate } from "./schema"
 
 interface BaseFields {
   schemaVersion: 1
@@ -53,47 +54,76 @@ function sourceKind(value: unknown): "native" | "operator_observed" | "unknown" 
   return value === "native" || value === "operator_observed" ? value : "unknown"
 }
 
-export function projectUsageSources(
-  ctx: ProjectionContext,
-  rows: readonly AccountabilityUsageSourceRow[],
+function dateField(value: unknown): string | null {
+  return typeof value === "string" && validDate(value) ? value : null
+}
+
+function sourceIdentity(ctx: ProjectionContext, entry: AccountabilityUsageSourceRow) {
+  const conversationID = bounded(entry.conversationID)
+  const sessionID = bounded(entry.sessionID)
+  const sourceID = bounded(entry.sourceID)
+  const date = dateField(entry.row.date)
+  if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !sessionID || !sourceID || !date) return null
+  return { conversationID, sessionID, sourceID, date }
+}
+
+function aggregateIdentity(ctx: ProjectionContext, entry: AccountabilityUsageAggregateRow) {
+  const conversationID = bounded(entry.conversationID)
+  const date = dateField(entry.date)
+  if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !date) return null
+  return { conversationID, date }
+}
+
+function collectUsageRecords<T>(
+  rows: readonly T[],
+  project: (entry: T) => AccountabilityRecord | null,
 ): { records: AccountabilityRecord[]; invalid: number } {
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const entry of rows) {
-    const conversationID = bounded(entry.conversationID)
-    const sessionID = bounded(entry.sessionID)
-    const sourceID = bounded(entry.sourceID)
-    const date = typeof entry.row.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.row.date) ? entry.row.date : null
-    if (!conversationID || !sessionID || !sourceID || !date) {
-      invalid++
-      continue
-    }
-    records.push({
-      ...settingsBase(ctx, {
-        recordID: `usage.model_call:settings:${sessionID}:${sourceID}`,
-        occurredAt: null,
-        recordedAt: isoFromMs(entry.row.updatedAt),
-        pointer: `usage-source:${sourceID}`,
-        schema: "UsageSource",
-      }),
-      kind: "usage.model_call",
-      payload: {
-        sourceID,
-        sessionID,
-        date,
-        costUSD: finiteAmount(entry.row.costUSD),
-        input: finiteAmount(entry.row.input),
-        output: finiteAmount(entry.row.output),
-        sourceKind: sourceKind(entry.row.sourceKind),
-        assistantMessageID: bounded(entry.row.assistantMessageID),
-        operatorReceiptID: bounded(entry.row.operatorReceiptID),
-        cutoverID: bounded(entry.row.cutoverID),
-        seq: nonNegativeInt(entry.row.seq),
-        updatedAt: isoFromMs(entry.row.updatedAt),
-      },
-    })
+    const record = project(entry)
+    if (record) records.push(record)
+    else invalid++
   }
   return { records, invalid }
+}
+
+function usageSourceRecord(ctx: ProjectionContext, entry: AccountabilityUsageSourceRow): AccountabilityRecord | null {
+  const identity = sourceIdentity(ctx, entry)
+  if (!identity) return null
+  const { conversationID, sessionID, sourceID, date } = identity
+  return {
+    ...settingsBase(ctx, {
+      recordID: `usage.model_call:settings:${sessionID}:${sourceID}`,
+      occurredAt: null,
+      recordedAt: isoFromMs(entry.row.updatedAt),
+      pointer: `usage-source:${sourceID}`,
+      schema: "UsageSource",
+    }),
+    kind: "usage.model_call",
+    payload: {
+      conversationID,
+      sourceID,
+      sessionID,
+      date,
+      costUSD: finiteAmount(entry.row.costUSD),
+      input: finiteAmount(entry.row.input),
+      output: finiteAmount(entry.row.output),
+      sourceKind: sourceKind(entry.row.sourceKind),
+      assistantMessageID: bounded(entry.row.assistantMessageID),
+      operatorReceiptID: bounded(entry.row.operatorReceiptID),
+      cutoverID: bounded(entry.row.cutoverID),
+      seq: nonNegativeInt(entry.row.seq),
+      updatedAt: isoFromMs(entry.row.updatedAt),
+    },
+  }
+}
+
+export function projectUsageSources(
+  ctx: ProjectionContext,
+  rows: readonly AccountabilityUsageSourceRow[],
+): { records: AccountabilityRecord[]; invalid: number } {
+  return collectUsageRecords(rows, (entry) => usageSourceRecord(ctx, entry))
 }
 
 function openingAmounts(value: unknown): { costUSD: number; input: number; output: number } | null {
@@ -105,40 +135,38 @@ function openingAmounts(value: unknown): { costUSD: number; input: number; outpu
   return costUSD !== null && input !== null && output !== null ? { costUSD, input, output } : null
 }
 
+function usageAggregateRecord(ctx: ProjectionContext, entry: AccountabilityUsageAggregateRow): AccountabilityRecord | null {
+  const identity = aggregateIdentity(ctx, entry)
+  if (!identity) return null
+  const { conversationID, date } = identity
+  return {
+    ...settingsBase(ctx, {
+      recordID: `usage.aggregate:settings:${date}`,
+      occurredAt: null,
+      recordedAt: isoFromMs(entry.row.updatedAt),
+      pointer: `usage:${date}`,
+      schema: "UsageRow",
+    }),
+    kind: "usage.aggregate",
+    payload: {
+      conversationID,
+      date,
+      costUSD: finiteAmount(entry.row.costUSD),
+      input: finiteAmount(entry.row.input),
+      output: finiteAmount(entry.row.output),
+      sourced: entry.row.sourced === true,
+      legacyOpening: openingAmounts(entry.row.legacyOpening),
+      cutoverID: bounded(entry.row.cutoverID),
+      updatedAt: isoFromMs(entry.row.updatedAt),
+    },
+  }
+}
+
 export function projectUsageAggregates(
   ctx: ProjectionContext,
   rows: readonly AccountabilityUsageAggregateRow[],
 ): { records: AccountabilityRecord[]; invalid: number } {
-  const records: AccountabilityRecord[] = []
-  let invalid = 0
-  for (const entry of rows) {
-    const date = typeof entry.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry.date) ? entry.date : null
-    if (!date) {
-      invalid++
-      continue
-    }
-    records.push({
-      ...settingsBase(ctx, {
-        recordID: `usage.aggregate:settings:${date}`,
-        occurredAt: null,
-        recordedAt: isoFromMs(entry.row.updatedAt),
-        pointer: `usage:${date}`,
-        schema: "UsageRow",
-      }),
-      kind: "usage.aggregate",
-      payload: {
-        date,
-        costUSD: finiteAmount(entry.row.costUSD),
-        input: finiteAmount(entry.row.input),
-        output: finiteAmount(entry.row.output),
-        sourced: entry.row.sourced === true,
-        legacyOpening: openingAmounts(entry.row.legacyOpening),
-        cutoverID: bounded(entry.row.cutoverID),
-        updatedAt: isoFromMs(entry.row.updatedAt),
-      },
-    })
-  }
-  return { records, invalid }
+  return collectUsageRecords(rows, (entry) => usageAggregateRecord(ctx, entry))
 }
 
 export function projectHold(ctx: ProjectionContext, hold: AccountabilityUsageHold | null | undefined): ProjectionResult<AccountabilityRecord> {
@@ -147,7 +175,9 @@ export function projectHold(ctx: ProjectionContext, hold: AccountabilityUsageHol
   const reservationID = bounded(hold.reservationID)
   const date = typeof hold.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(hold.date) ? hold.date : null
   const costUSD = finiteAmount(hold.costUSD)
-  if (!conversationID || !reservationID || !date || costUSD === null) return { record: null, invalid: true }
+  if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !reservationID || !date || costUSD === null) {
+    return { record: null, invalid: true }
+  }
   return {
     invalid: false,
     record: {
@@ -175,7 +205,7 @@ export function projectRetirements(
     const reservationID = bounded(retirement.reservationID)
     const retiredAt = isoFromMs(retirement.retiredAt)
     const date = retirement.date && /^\d{4}-\d{2}-\d{2}$/.test(retirement.date) ? retirement.date : null
-    if (!conversationID || !reservationID || !retiredAt) {
+    if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !reservationID || !retiredAt) {
       invalid++
       continue
     }
@@ -246,11 +276,12 @@ export function projectReconciliations(
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const receipt of receipts) {
+    const conversationID = bounded(receipt.conversationID)
     const receiptID = bounded(receipt.receiptID)
     const sessionID = bounded(receipt.sessionID)
     const reservationID = bounded(receipt.reservationID)
     const createdAt = isoFromMs(receipt.createdAt)
-    if (!receiptID || !sessionID || !reservationID || !createdAt) {
+    if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !receiptID || !sessionID || !reservationID || !createdAt) {
       invalid++
       continue
     }
@@ -270,6 +301,7 @@ export function projectReconciliations(
       }),
       kind: "usage.reconciliation",
       payload: {
+        conversationID,
         receiptID,
         sessionID,
         reservationID,

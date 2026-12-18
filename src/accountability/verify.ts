@@ -1,8 +1,10 @@
 import {
   bundleDigest, canonicalJson, canonicalRecordsText, recordsByteLength, recordsDigest, utf8ByteLength,
 } from "./canonical"
-import { containsForbiddenContent, deriveUnknowns, isBlockingGap } from "./redact"
-import { compareAccountabilityRecords } from "./export"
+import { containsForbiddenContent, deriveUnknowns, expectedSourceStatus } from "./redact"
+import {
+  compareAccountabilityRecords, isTimelessRecord, payloadDate, recordInRange, type TimeRange,
+} from "./export"
 import {
   accountabilityEnvelopeSchema, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
   ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, type AccountabilityEnvelope,
@@ -21,6 +23,7 @@ export interface VerificationSuccess {
     schemaVersion: 1
     exportID: string
     generatedAt: string
+    filters: AccountabilityEnvelope["bundle"]["filters"]
     complete: boolean
     recordCount: number
     sourceCount: number
@@ -75,7 +78,11 @@ function schemaErrors(value: unknown): { envelope?: AccountabilityEnvelope; erro
 
 function checkRange(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const { from, to } = envelope.bundle.filters
-  if (!from || !to) return
+  if (from === null && to === null) return
+  if (from === null || to === null) {
+    errors.push(error("invalid_range", "Bundle time range must include both bounds or neither"))
+    return
+  }
   const span = new Date(to).getTime() - new Date(from).getTime()
   if (span < 0) errors.push(error("invalid_range", "Bundle time range is inverted"))
   else if (span > ACCOUNTABILITY_MAX_RANGE_MS) errors.push(error("range_too_wide", "Bundle time range exceeds the limit"))
@@ -94,22 +101,33 @@ function checkExpectedScope(
   }
 }
 
+function payloadConversationID(record: AccountabilityRecord): string | null {
+  if (!("conversationID" in record.payload)) return null
+  return typeof record.payload.conversationID === "string" ? record.payload.conversationID : null
+}
+
 function checkRecordScope(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const filters = envelope.bundle.filters
   for (const record of envelope.records) {
     const matches = record.scope.tenantID === filters.tenantID && record.scope.agentID === filters.agentID &&
       record.scope.conversationKey === filters.conversationKey &&
       record.scope.accountingConversationID === filters.accountingConversationID
-    if (!matches) errors.push(error("scope_mismatch", "Record scope does not match bundle filters"))
+    const payloadID = payloadConversationID(record)
+    if (!matches || (payloadID !== null && payloadID !== filters.accountingConversationID)) {
+      errors.push(error("scope_mismatch", "Record scope or embedded conversation ID does not match bundle filters"))
+    }
   }
 }
 
 function checkRecordTimes(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
-  const { from, to } = envelope.bundle.filters
+  const range: TimeRange = { from: envelope.bundle.filters.from, to: envelope.bundle.filters.to }
   for (const record of envelope.records) {
-    if (record.occurredAt === null) continue
-    if ((from && record.occurredAt < from) || (to && record.occurredAt > to)) {
-      errors.push(error("record_out_of_range", "Record timestamp is outside the bundle range"))
+    if (!recordInRange(record, range)) {
+      errors.push(error("record_out_of_range", "Record timestamp or date is outside the bundle range"))
+      continue
+    }
+    if (record.occurredAt === null && payloadDate(record) === null && !isTimelessRecord(record)) {
+      errors.push(error("record_timestamp_missing", "Record has no source timestamp or date"))
     }
   }
 }
@@ -143,6 +161,9 @@ async function sourceDigestErrors(
   }
   if (source.source === "settings" && source.scope !== envelope.bundle.filters.accountingConversationID) {
     errors.push(error("scope_mismatch", "Settings source scope does not match the accounting conversation ID"))
+  }
+  if (source.source === "objective" && source.scope !== envelope.bundle.filters.tenantID) {
+    errors.push(error("scope_mismatch", "Objective source scope does not match the tenant"))
   }
   return errors
 }
@@ -178,9 +199,13 @@ function checkSourceGaps(
   gaps: AccountabilityEnvelope["bundle"]["gaps"],
   errors: VerificationError[],
 ): void {
-  const expectedCodes = gaps.filter((gap) => gap.source === source.source).map((gap) => gap.reasonCode).slice(0, 32)
+  const sourceGaps = gaps.filter((gap) => gap.source === source.source)
+  const expectedCodes = sourceGaps.map((gap) => gap.reasonCode)
   if (JSON.stringify(source.gapCodes) !== JSON.stringify(expectedCodes)) {
     errors.push(error("gap_codes_mismatch", "Source gap codes do not match declared gaps"))
+  }
+  if (source.status !== expectedSourceStatus(sourceGaps, source.recordCount)) {
+    errors.push(error("source_status_invalid", "Source status does not match its declared gaps"))
   }
   if (source.status === "unavailable" && source.recordCount > 0) {
     errors.push(error("source_status_conflict", "Unavailable source claims records"))
@@ -190,7 +215,7 @@ function checkSourceGaps(
 function checkCompleteness(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const { sources, gaps, complete } = envelope.bundle
   checkRedactionPolicy(envelope, errors)
-  const expectedComplete = sources.every((source) => source.status === "ok") && !gaps.some(isBlockingGap)
+  const expectedComplete = gaps.length === 0 && sources.every((source) => source.status === "ok")
   if (complete !== expectedComplete) errors.push(error("completeness_mismatch", "Complete flag does not match declared sources and gaps"))
   for (const gap of gaps) {
     if (!sources.some((source) => source.source === gap.source)) {
@@ -235,6 +260,7 @@ function metadataReviewLeak(record: Extract<AccountabilityRecord, { kind: "evide
 function metadataDecisionLeaks(record: AccountabilityRecord): string[] {
   if (record.kind === "policy.snapshot") return metadataPolicyLeak(record)
   if (record.kind === "evidence.check" && record.payload.argv !== null) return ["payload.argv"]
+  if (record.kind === "decision.permission" && record.payload.action !== null) return ["payload.action"]
   if (record.kind === "publication.receipt" && record.payload.pullRequest.url !== null) return ["payload.pullRequest.url"]
   if (record.kind === "evidence.review") return metadataReviewLeak(record)
   return []
@@ -322,6 +348,7 @@ export async function verifyAccountabilityBundle(value: unknown, options: Verify
       schemaVersion: envelope.bundle.schemaVersion,
       exportID: envelope.bundle.exportID,
       generatedAt: envelope.bundle.generatedAt,
+      filters: envelope.bundle.filters,
       complete: envelope.bundle.complete,
       recordCount: envelope.records.length,
       sourceCount: envelope.bundle.sources.length,

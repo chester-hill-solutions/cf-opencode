@@ -145,15 +145,20 @@ const reconciliation = {
   input: null,
   output: null,
   acceptUnknownRisk: true as const,
-  evidenceReference: "CANARY_EVIDENCE_REFERENCE",
+  evidenceReference: "CANARY_EVIDENCE_REFERENCE CANARY_SECRET_TOKEN_value",
   evidenceSHA256: "e".repeat(64),
-  operator: "CANARY_OPERATOR_ID",
-  approvalReference: "CANARY_APPROVAL_REFERENCE",
+  operator: "CANARY_OPERATOR_ID github_pat_CANARYCANARYCANARY1234567890",
+  approvalReference: "CANARY_APPROVAL_REFERENCE CANARY_SECRET_TOKEN_value",
   requestDigest: "f".repeat(64),
   createdAt: ACCOUNTABILITY_T0 + 3000,
 } as OperatorReconciliationReceipt
 
 export function accountabilityFixture(): AccountabilityExportInput {
+  const fixture = buildAccountabilityFixture()
+  return structuredClone(fixture)
+}
+
+function buildAccountabilityFixture(): AccountabilityExportInput {
   const policy = {
     ...defaultSettings({}),
     version: 7,
@@ -185,10 +190,12 @@ export function accountabilityFixture(): AccountabilityExportInput {
         settingsVersion: 7,
         pending: {},
         seen: [],
-        lastReply: "CANARY_REPLY_TEXT",
-        lastTurnError: "CANARY_ERROR_TEXT",
-        queue: [{ id: "queue-1", enqueuedAt: ACCOUNTABILITY_T0, source: "http", text: "CANARY_PROMPT_TEXT", attempts: 0 }],
-        settlementError: "CANARY_SETTLEMENT_REASON",
+        lastReply: "CANARY_REPLY_TEXT CANARY_SECRET_TOKEN_value",
+        lastSlackReply: "CANARY_SLACK_TEXT github_pat_CANARYCANARYCANARY1234567890",
+        lastTurnError: "CANARY_ERROR_TEXT CANARY_SECRET_TOKEN_value github_pat_CANARYCANARYCANARY1234567890",
+        reportedError: "CANARY_LOG_BODY CANARY_SECRET_TOKEN_value",
+        queue: [{ id: "queue-1", enqueuedAt: ACCOUNTABILITY_T0, source: "http", text: "CANARY_PROMPT_TEXT CANARY_SECRET_TOKEN_value", attempts: 0 }],
+        settlementError: "CANARY_SETTLEMENT_REASON github_pat_CANARYCANARYCANARY1234567890",
         settlementProgress: { pausedAt: ACCOUNTABILITY_T0, lastAttemptAt: ACCOUNTABILITY_T0 + 500, attempts: 2, nextRetryAt: ACCOUNTABILITY_T0 + 1000 },
         budgetReservation: { reservationID: "res-1", date: "2026-12-18", dispatched: true },
         operatorReconciliation: {
@@ -204,7 +211,7 @@ export function accountabilityFixture(): AccountabilityExportInput {
           {
             id: "turn_1", state: "completed", acceptedAt: ACCOUNTABILITY_T0, startedAt: ACCOUNTABILITY_T0 + 100,
             finishedAt: ACCOUNTABILITY_T0 + 2000, sessionID: "ses_1", delivery: "queue",
-            digest: "CANARY_DIGEST", browserCreator: "CANARY_BROWSER_CREATOR",
+            digest: "CANARY_DIGEST CANARY_SECRET_TOKEN_value", browserCreator: "CANARY_BROWSER_CREATOR github_pat_CANARYCANARYCANARY1234567890",
             requestedModel: "provider/model", appliedModel: "provider/model",
             configuration: { settingsVersion: 7 }, reservationID: "res-1",
             cancellation: { requested: false, observedStop: false, settled: true },
@@ -212,7 +219,7 @@ export function accountabilityFixture(): AccountabilityExportInput {
             repositoryInspection: {
               bindingID: ACCOUNTABILITY_BINDING, sessionID: "ses_1", grantedAt: ACCOUNTABILITY_T0 + 120,
               expiresAt: ACCOUNTABILITY_T0 + 1_900_000,
-              uses: [{ requestID: "read-1", path: "CANARY_INSPECTION_PATH", operation: "read",
+              uses: [{ requestID: "read-1", path: "CANARY_INSPECTION_PATH CANARY_SECRET_TOKEN_value", operation: "read",
                 authorizedAt: ACCOUNTABILITY_T0 + 130, acknowledgedAt: ACCOUNTABILITY_T0 + 140 }],
             },
           },

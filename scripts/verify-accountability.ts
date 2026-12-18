@@ -1,10 +1,22 @@
 import { constants } from "node:fs"
 import { open } from "node:fs/promises"
-import { verifyAccountabilityBundle, type VerificationResult } from "../src/accountability/verify"
+import { verifyAccountabilityBundle, type VerificationResult, type VerifyOptions } from "../src/accountability/verify"
 import { ACCOUNTABILITY_MAX_BUNDLE_BYTES } from "../src/accountability/schema"
 
 const READ_LIMIT = ACCOUNTABILITY_MAX_BUNDLE_BYTES + 65_536
-const USAGE = "Use: verify-accountability <bundle.json> [--sha256 <pinned-sha256>]"
+const USAGE = "Use: verify-accountability <bundle.json> [--sha256 <pinned-sha256>] [--tenant <id>] [--agent <id>] [--conversation-key <key>] [--accounting-conversation-id <id>]"
+const SCOPE_FLAGS: Record<string, keyof NonNullable<VerifyOptions["expected"]>> = {
+  "--tenant": "tenantID",
+  "--agent": "agentID",
+  "--conversation-key": "conversationKey",
+  "--accounting-conversation-id": "accountingConversationID",
+}
+
+interface CliOptions {
+  path: string
+  pinnedDigest?: string
+  expected?: NonNullable<VerifyOptions["expected"]>
+}
 
 function inputError(message: string): VerificationResult {
   return { ok: false, errors: [{ code: "invalid_input", message }] }
@@ -24,17 +36,53 @@ async function readBundle(path: string): Promise<string> {
   }
 }
 
-function parseArguments(args: string[]): { path: string; pinnedDigest?: string } {
-  if (args.length === 1 && args[0]) return { path: args[0] }
-  if (args.length !== 3 || !args[0] || args[1] !== "--sha256" || !args[2]) throw new Error(USAGE)
-  return { path: args[0], pinnedDigest: args[2] }
+interface ParsedFlags {
+  pinnedDigest?: string
+  expected: NonNullable<VerifyOptions["expected"]>
+}
+
+function applyFlag(flag: string, value: string, state: ParsedFlags): void {
+  if (flag === "--sha256") {
+    if (state.pinnedDigest !== undefined) throw new Error(USAGE)
+    state.pinnedDigest = value
+    return
+  }
+  const key = SCOPE_FLAGS[flag]
+  if (!key || state.expected[key] !== undefined) throw new Error(USAGE)
+  state.expected[key] = value
+}
+
+function parseArguments(args: string[]): CliOptions {
+  let path: string | undefined
+  let index = 0
+  const state: ParsedFlags = { expected: {} }
+  while (index < args.length) {
+    const flag = args[index]
+    if (!flag) throw new Error(USAGE)
+    if (!flag.startsWith("--")) {
+      if (path !== undefined) throw new Error(USAGE)
+      path = flag
+      index++
+      continue
+    }
+    const value = args[index + 1]
+    if (!value || value.startsWith("--")) throw new Error(USAGE)
+    applyFlag(flag, value, state)
+    index += 2
+  }
+  if (!path) throw new Error(USAGE)
+  return {
+    path,
+    ...(state.pinnedDigest ? { pinnedDigest: state.pinnedDigest } : {}),
+    ...(Object.keys(state.expected).length ? { expected: state.expected } : {}),
+  }
 }
 
 async function main(): Promise<number> {
   let result: VerificationResult
   try {
-    const args = parseArguments(process.argv.slice(2))
-    const text = await readBundle(args.path)
+    const options = parseArguments(process.argv.slice(2))
+    const text = await readBundle(options.path)
     let value: unknown
     try {
       value = JSON.parse(text)
@@ -43,7 +91,10 @@ async function main(): Promise<number> {
       process.stdout.write(JSON.stringify(result) + "\n")
       return 1
     }
-    result = await verifyAccountabilityBundle(value, args.pinnedDigest ? { pinnedDigest: args.pinnedDigest } : {})
+    result = await verifyAccountabilityBundle(value, {
+      ...(options.pinnedDigest ? { pinnedDigest: options.pinnedDigest } : {}),
+      ...(options.expected ? { expected: options.expected } : {}),
+    })
   } catch {
     result = inputError("Bundle file is unreadable or arguments are invalid. " + USAGE)
   }

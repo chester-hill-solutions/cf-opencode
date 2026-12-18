@@ -18,34 +18,15 @@ import {
 import {
   recordPermissionDecision,
   type PermissionDecision,
-  type PermissionDecisionActor,
   type PermissionDecisionOutcome,
   type PermissionDecisionReceiptInput,
-  type PermissionDecisionRoute,
   type PermissionDecisionStorage,
 } from "../accountability/permission-receipts"
 import { actionLabel, bounded } from "../accountability/redact"
-
-export interface PermissionApprovalContext {
-  route: PermissionDecisionRoute
-  actor: PermissionDecisionActor
-}
-
-const UNKNOWN_APPROVAL: PermissionApprovalContext = { route: "unknown", actor: { kind: "unknown", id: null } }
-const BROWSER_APPROVAL: PermissionApprovalContext = { route: "browser", actor: { kind: "session", id: null } }
-const HTTP_APPROVAL: PermissionApprovalContext = { route: "http", actor: { kind: "unknown", id: null } }
-
-/** Derive approval provenance only from trusted internal Worker headers. */
-export function approvalContextFromRequest(request: Request): PermissionApprovalContext {
-  const route = request.headers.get("x-aboiteau-approval-route")
-  const actor = request.headers.get("x-aboiteau-approval-actor")
-  const allowedRoutes: readonly string[] = ["slack", "api", "http", "mcp", "browser"]
-  const allowedActors: readonly string[] = ["slack_user", "api_key", "session", "operator"]
-  return {
-    route: route !== null && allowedRoutes.includes(route) ? route as PermissionDecisionRoute : "unknown",
-    actor: { kind: actor !== null && allowedActors.includes(actor) ? actor as PermissionDecisionActor["kind"] : "unknown", id: null },
-  }
-}
+import {
+  UNKNOWN_APPROVAL, approvalContextForBrowser, type PermissionApprovalContext,
+} from "./approval-context"
+export { approvalContextFromRequest } from "./approval-context"
 
 type NormalPermissionDecision = "once" | "always" | "reject"
 
@@ -54,10 +35,6 @@ interface PermissionReplyOutcome {
   outcome: PermissionDecisionOutcome
   reasonCode: string
   action: string | null
-}
-
-function approvalContextForBrowser(browser?: BrowserQuestionAccess): PermissionApprovalContext {
-  return browser ? BROWSER_APPROVAL : HTTP_APPROVAL
 }
 
 interface PermissionDecisionDetail {
@@ -259,8 +236,15 @@ export class ConversationControlPlane {
     this.repositoryInspection = new ConversationRepositoryInspection(options)
   }
 
-  applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean> {
-    return this.repositoryInspection.apply({ sessionID, turnID }, request)
+  async applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean> {
+    const applied = await this.repositoryInspection.apply({ sessionID, turnID }, request)
+    if (applied && request.action === REPOSITORY_INSPECTION) {
+      await this.recordDecision({ requestID: request.id, decision: ALLOW_REPOSITORY_INSPECTION }, UNKNOWN_APPROVAL, {
+        outcome: "sent", reasonCode: "repository_inspection_grant_applied",
+        action: actionLabel(request.action), sessionID, turnID,
+      })
+    }
+    return applied
   }
 
   private emitPermissionTelemetry(
@@ -371,8 +355,7 @@ export class ConversationControlPlane {
     const owner = { sessionID: state.sessionID, turnID: input.turnID, browser }
     try {
       if (input.kind === "repository_inspection") {
-        if (!input.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
-        return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID, browser: !!browser }, requestID, input.decision)
+        return await this.answerRepositoryInspection({ requestID, input, sessionID: state.sessionID, turnID: input.turnID, browser })
       }
       if (input.kind === "permission") {
         const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner, approvalContextForBrowser(browser))
@@ -382,8 +365,39 @@ export class ConversationControlPlane {
       }
       return new Response(null, { status: 204 })
     } catch (error) {
+      await this.recordConflictReceipt({ requestID, input, sessionID: state.sessionID, browser, error })
       return answerError(error)
     }
+  }
+
+  private async answerRepositoryInspection(args: {
+    requestID: string
+    input: Extract<QuestionAnswer, { kind: "repository_inspection" }>
+    sessionID: string
+    turnID?: string
+    browser?: BrowserQuestionAccess
+  }): Promise<Response> {
+    if (!args.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
+    const response = await this.repositoryInspection.answer(
+      { sessionID: args.sessionID, turnID: args.turnID, browser: !!args.browser }, args.requestID, args.input.decision)
+    const reasonCode = response.ok ? "repository_inspection_answer" : "scoped_inspection_refused"
+    await this.recordDecision({ requestID: args.requestID, decision: args.input.decision }, approvalContextForBrowser(args.browser), {
+      outcome: response.ok ? "sent" : "blocked", reasonCode, action: null, sessionID: args.sessionID, turnID: args.turnID,
+    })
+    return response
+  }
+
+  private async recordConflictReceipt(args: {
+    requestID: string
+    input: QuestionAnswer
+    sessionID: string
+    browser?: BrowserQuestionAccess
+    error: unknown
+  }): Promise<void> {
+    if (!(args.error instanceof QuestionConflict) || args.input.kind === "question") return
+    await this.recordDecision({ requestID: args.requestID, decision: args.input.decision }, approvalContextForBrowser(args.browser), {
+      outcome: "blocked", reasonCode: args.error.code, action: null, sessionID: args.sessionID, turnID: args.input.turnID,
+    })
   }
 
   /** `warm` reads on the runtime that is already running instead of preparing one. */
@@ -614,7 +628,18 @@ export class ConversationControlPlane {
     owner: QuestionOwner | undefined,
     context: PermissionApprovalContext,
   ): Promise<{ sessionID: string } | { response: Response }> {
-    const resolved = await this.permissionSessionOrRefusal(input, owner)
+    let resolved: { sessionID: string } | { response: Response }
+    try {
+      resolved = await this.permissionSessionOrRefusal(input, owner)
+    } catch (error) {
+      if (error instanceof QuestionConflict) {
+        await this.recordDecision(input, context, {
+          outcome: "blocked", reasonCode: error.code, action: null,
+          sessionID: owner?.sessionID ?? input.sessionID, turnID: owner?.turnID,
+        })
+      }
+      throw error
+    }
     if (!("response" in resolved)) return resolved
     await this.recordDecision(input, context, {
       outcome: "blocked", reasonCode: "unknown_request", action: null, sessionID: owner?.sessionID ?? input.sessionID,
@@ -651,7 +676,7 @@ export class ConversationControlPlane {
     try {
       await recordPermissionDecision(this.options.storage as PermissionDecisionStorage, receipt)
     } catch {
-      // The decision result stands even if its bounded audit receipt could not be stored.
+      this.emitPermissionTelemetry("permission.reply.failed", "failed", "receipt_persistence_failed")
     }
   }
 

@@ -1,15 +1,18 @@
 import { z } from "zod"
 import { sha256Hex } from "../control-auth"
-import { hasControl } from "./canonical"
+import type { KeyValueStorage } from "../state"
+import { compareCodeUnits, hasControl } from "./canonical"
 
 /** Source-owned Conversation store receipt for one permission decision. */
 
 export const PERMISSION_DECISION_PREFIX = "permissionDecision:"
 export const PERMISSION_DECISION_RECEIPT_LIMIT = 64
 export const PERMISSION_DECISION_RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+export const PERMISSION_RECEIPT_OUTSIDE_WINDOW = "Permission receipt is outside the retained window"
 
 const boundedId = z.string().min(1).max(256).refine((value) => !hasControl(value), "must not contain control characters")
 const nullableId = boundedId.nullable()
+const actionLabel = z.string().regex(/^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/).nullable()
 
 export const PERMISSION_DECISION_VALUES = [
   "allow_once", "allow_always", "deny", "allow_repository_inspection", "use_repository_tools", "approval_required", "unknown",
@@ -34,7 +37,7 @@ export const permissionDecisionReceiptSchema = z.strictObject({
   decision: permissionDecision,
   outcome: permissionDecisionOutcome,
   reasonCode: boundedId,
-  action: nullableId,
+  action: actionLabel,
   actor: z.strictObject({ kind: z.enum(PERMISSION_ACTOR_KINDS), id: nullableId }),
   route: permissionRoute,
   policyRevision: z.strictObject({
@@ -51,11 +54,14 @@ export type PermissionDecisionRoute = z.infer<typeof permissionRoute>
 
 export type PermissionDecisionActor = PermissionDecisionReceipt["actor"]
 
-export interface PermissionDecisionStorage {
-  get<T = unknown>(key: string): Promise<T | undefined>
-  put(key: string, value: unknown): Promise<void>
-  delete(key: string): Promise<boolean>
+export interface PermissionDecisionListStorage {
   list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>
+}
+
+export type PermissionDecisionTransactionStorage = PermissionDecisionListStorage & Pick<KeyValueStorage, "get" | "put" | "delete">
+
+export interface PermissionDecisionStorage extends PermissionDecisionTransactionStorage {
+  transaction<T>(task: (transaction: PermissionDecisionTransactionStorage) => Promise<T>): Promise<T>
 }
 
 export interface PermissionDecisionReceiptInput {
@@ -78,27 +84,18 @@ export interface PermissionReceiptRetention {
   retentionMs?: number
 }
 
+export interface PermissionReceiptScan {
+  receipts: PermissionDecisionReceipt[]
+  invalid: number
+  truncated: number
+}
+
 function receiptKey(decidedAt: number, receiptID: string): string {
   return PERMISSION_DECISION_PREFIX + String(decidedAt).padStart(16, "0") + ":" + receiptID
 }
 
 function compareReceipts(left: PermissionDecisionReceipt, right: PermissionDecisionReceipt): number {
-  return left.decidedAt - right.decidedAt || left.receiptID.localeCompare(right.receiptID)
-}
-
-interface StoredReceipt {
-  key: string
-  receipt: PermissionDecisionReceipt
-}
-
-async function storedReceipts(storage: Pick<PermissionDecisionStorage, "list">, options: Required<PermissionReceiptRetention>): Promise<StoredReceipt[]> {
-  const rows = await storage.list<unknown>({ prefix: PERMISSION_DECISION_PREFIX, limit: options.limit + 64 })
-  const receipts: StoredReceipt[] = []
-  for (const [key, value] of rows) {
-    const parsed = permissionDecisionReceiptSchema.safeParse(value)
-    if (parsed.success) receipts.push({ key, receipt: parsed.data })
-  }
-  return receipts.sort((left, right) => compareReceipts(left.receipt, right.receipt))
+  return left.decidedAt - right.decidedAt || compareCodeUnits(left.receiptID, right.receiptID)
 }
 
 function retentionOptions(options: PermissionReceiptRetention): Required<PermissionReceiptRetention> {
@@ -109,54 +106,99 @@ function retentionOptions(options: PermissionReceiptRetention): Required<Permiss
   }
 }
 
-/** Read the bounded, unexpired receipt list for this conversation. */
+interface StoredReceipt {
+  key: string
+  receipt: PermissionDecisionReceipt
+}
+
+interface RawScan {
+  rows: Map<string, unknown>
+  malformed: string[]
+  valid: StoredReceipt[]
+  truncated: number
+}
+
+async function scanRaw(
+  storage: PermissionDecisionListStorage,
+  resolved: Required<PermissionReceiptRetention>,
+): Promise<RawScan> {
+  const scanLimit = resolved.limit + 64
+  const rows = await storage.list<unknown>({ prefix: PERMISSION_DECISION_PREFIX, limit: scanLimit })
+  const malformed: string[] = []
+  const valid: StoredReceipt[] = []
+  for (const [key, value] of rows) {
+    const parsed = permissionDecisionReceiptSchema.safeParse(value)
+    if (parsed.success) valid.push({ key, receipt: parsed.data })
+    else malformed.push(key)
+  }
+  valid.sort((left, right) => compareReceipts(left.receipt, right.receipt))
+  return {
+    rows,
+    malformed,
+    valid,
+    truncated: rows.size >= scanLimit ? 1 : 0,
+  }
+}
+
+/** Read the bounded, unexpired receipt list and report malformed or truncated rows. */
+export async function scanPermissionDecisionReceipts(
+  storage: PermissionDecisionListStorage,
+  options: PermissionReceiptRetention = {},
+): Promise<PermissionReceiptScan> {
+  const resolved = retentionOptions(options)
+  const scan = await scanRaw(storage, resolved)
+  const cutoff = resolved.now - resolved.retentionMs
+  const unexpired = scan.valid.filter((row) => row.receipt.decidedAt >= cutoff)
+  const excess = Math.max(0, unexpired.length - resolved.limit)
+  return {
+    receipts: unexpired.slice(-resolved.limit).map((row) => row.receipt),
+    invalid: scan.malformed.length,
+    truncated: scan.truncated + excess,
+  }
+}
+
 export async function listPermissionDecisionReceipts(
-  storage: Pick<PermissionDecisionStorage, "list">,
+  storage: PermissionDecisionListStorage,
   options: PermissionReceiptRetention = {},
 ): Promise<PermissionDecisionReceipt[]> {
-  const resolved = retentionOptions(options)
-  const cutoff = resolved.now - resolved.retentionMs
-  const rows = await storedReceipts(storage, resolved)
-  return rows.filter((row) => row.receipt.decidedAt >= cutoff).slice(-resolved.limit).map((row) => row.receipt)
+  return (await scanPermissionDecisionReceipts(storage, options)).receipts
 }
 
-async function prune(storage: PermissionDecisionStorage, resolved: Required<PermissionReceiptRetention>): Promise<StoredReceipt[]> {
-  const rows = await storedReceipts(storage, resolved)
-  const cutoff = resolved.now - resolved.retentionMs
-  const valid = rows.filter((row) => row.receipt.decidedAt >= cutoff)
-  const stale = rows.filter((row) => row.receipt.decidedAt < cutoff)
-  const keep = new Set(valid.slice(-resolved.limit).map((row) => row.key))
-  const remove = [...stale, ...valid.filter((row) => !keep.has(row.key))]
-  await Promise.all(remove.map((row) => storage.delete(row.key)))
-  return valid.filter((row) => keep.has(row.key))
+function droppedKeys(scan: RawScan, keepKeys: ReadonlySet<string>): string[] {
+  const dropped = scan.valid.filter((row) => !keepKeys.has(row.key)).map((row) => row.key)
+  return [...scan.malformed, ...dropped]
 }
 
-/** Prune expired and over-limit receipts; returns the retained receipts. */
+async function removeKeys(storage: PermissionDecisionTransactionStorage, keys: readonly string[]): Promise<void> {
+  await Promise.all(keys.map((key) => storage.delete(key)))
+}
+
+async function prunePrepared(
+  storage: PermissionDecisionTransactionStorage,
+  resolved: Required<PermissionReceiptRetention>,
+): Promise<StoredReceipt[]> {
+  const scan = await scanRaw(storage, resolved)
+  const cutoff = resolved.now - resolved.retentionMs
+  const unexpired = scan.valid.filter((row) => row.receipt.decidedAt >= cutoff)
+  const keep = unexpired.slice(-resolved.limit)
+  await removeKeys(storage, droppedKeys(scan, new Set(keep.map((row) => row.key))))
+  return keep
+}
+
+/** Prune expired, excess and malformed receipts inside one storage transaction. */
 export async function prunePermissionDecisionReceipts(
   storage: PermissionDecisionStorage,
   options: PermissionReceiptRetention = {},
 ): Promise<PermissionDecisionReceipt[]> {
-  const retained = await prune(storage, retentionOptions(options))
+  const resolved = retentionOptions(options)
+  const retained = await storage.transaction((transaction) => prunePrepared(transaction, resolved))
   return retained.map((row) => row.receipt)
 }
 
-/**
- * Persist one receipt at most once per requestID. A replay returns the original
- * decision; expired or excess receipts are removed before the write.
- */
-export async function recordPermissionDecision(
-  storage: PermissionDecisionStorage,
-  input: PermissionDecisionReceiptInput,
-  options: PermissionReceiptRetention = {},
-): Promise<PermissionDecisionReceipt> {
-  const resolved = retentionOptions(options)
-  const retained = await prune(storage, resolved)
-  const prior = retained.find((row) => row.receipt.conversationID === input.conversationID && row.receipt.requestID === input.requestID)
-  if (prior) return prior.receipt
-  const digest = await sha256Hex(input.conversationID + "\u0000" + input.requestID)
-  const receipt = permissionDecisionReceiptSchema.parse({
+function candidateReceipt(input: PermissionDecisionReceiptInput, receiptID: string, decidedAt: number): PermissionDecisionReceipt {
+  const parsed = permissionDecisionReceiptSchema.safeParse({
     schemaVersion: 1,
-    receiptID: "pd_" + digest.slice(0, 32),
+    receiptID,
     conversationID: input.conversationID,
     requestID: input.requestID,
     turnID: input.turnID,
@@ -168,13 +210,48 @@ export async function recordPermissionDecision(
     actor: input.actor,
     route: input.route,
     policyRevision: input.policyRevision,
-    decidedAt: resolved.now,
+    decidedAt,
   })
-  const retainedWithCandidate = [...retained.map((row) => row.receipt), receipt].sort(compareReceipts)
-  const kept = retainedWithCandidate.slice(-resolved.limit)
-  const keptIDs = new Set(kept.map((row) => row.receiptID))
-  const dropped = retained.filter((row) => !keptIDs.has(row.receipt.receiptID))
-  await Promise.all(dropped.map((row) => storage.delete(row.key)))
-  if (keptIDs.has(receipt.receiptID)) await storage.put(receiptKey(receipt.decidedAt, receipt.receiptID), receipt)
+  if (!parsed.success) throw new Error("Invalid permission decision receipt")
+  return parsed.data
+}
+
+async function writePrepared(
+  storage: PermissionDecisionTransactionStorage,
+  input: PermissionDecisionReceiptInput,
+  receipt: PermissionDecisionReceipt,
+  resolved: Required<PermissionReceiptRetention>,
+): Promise<PermissionDecisionReceipt> {
+  const scan = await scanRaw(storage, resolved)
+  const cutoff = resolved.now - resolved.retentionMs
+  const unexpired = scan.valid.filter((row) => row.receipt.decidedAt >= cutoff)
+  const prior = unexpired.find((row) =>
+    row.receipt.conversationID === input.conversationID && row.receipt.requestID === input.requestID)
+  if (prior) {
+    await removeKeys(storage, droppedKeys(scan, new Set([...unexpired.slice(-resolved.limit)].map((row) => row.key)).add(prior.key)))
+    return prior.receipt
+  }
+  const candidateKey = receiptKey(receipt.decidedAt, receipt.receiptID)
+  const combined = [...unexpired, { key: candidateKey, receipt }]
+    .sort((left, right) => compareReceipts(left.receipt, right.receipt))
+  const keepKeys = new Set(combined.slice(-resolved.limit).map((row) => row.key))
+  if (!keepKeys.has(candidateKey)) throw new Error(PERMISSION_RECEIPT_OUTSIDE_WINDOW)
+  await removeKeys(storage, droppedKeys(scan, keepKeys))
+  await storage.put(candidateKey, receipt)
   return receipt
+}
+
+/**
+ * Persist one receipt at most once per requestID inside a single storage
+ * transaction. Invalid input is rejected before any deletion or write.
+ */
+export async function recordPermissionDecision(
+  storage: PermissionDecisionStorage,
+  input: PermissionDecisionReceiptInput,
+  options: PermissionReceiptRetention = {},
+): Promise<PermissionDecisionReceipt> {
+  const resolved = retentionOptions(options)
+  const digest = await sha256Hex(input.conversationID + "\u0000" + input.requestID)
+  const receipt = candidateReceipt(input, "pd_" + digest.slice(0, 32), resolved.now)
+  return storage.transaction((transaction) => writePrepared(transaction, input, receipt, resolved))
 }

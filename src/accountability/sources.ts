@@ -14,7 +14,7 @@ import {
 } from "../settings-usage-ledger"
 import { parseOperatorReconciliationProposal, type OperatorReconciliationReceipt } from "../operator-reconciliation"
 import {
-  listPermissionDecisionReceipts,
+  scanPermissionDecisionReceipts,
   type PermissionDecisionReceipt,
 } from "./permission-receipts"
 import { AccountabilityExportError } from "./errors"
@@ -122,17 +122,34 @@ async function safeList<T>(
   }
 }
 
-async function readPermissionReceipts(
-  storage: ConversationReadStorage,
-  now: number,
-  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>,
-): Promise<PermissionDecisionReceipt[]> {
+async function readPermissionReceipts(input: {
+  storage: ConversationReadStorage
+  now: number
+  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>
+  invalid: { count: number }
+  expectedConversationID?: string
+}): Promise<PermissionDecisionReceipt[]> {
   try {
-    return await listPermissionDecisionReceipts(storage, { now, limit: 1000 })
+    const scan = await scanPermissionDecisionReceipts(input.storage, { now: input.now, limit: 1000 })
+    input.invalid.count += scan.invalid + scan.truncated
+    if (!input.expectedConversationID) return scan.receipts
+    const matched = scan.receipts.filter((receipt) => receipt.conversationID === input.expectedConversationID)
+    input.invalid.count += scan.receipts.length - matched.length
+    return matched
   } catch {
-    unavailable.push({ source: "conversation", reasonCode: "permission_receipts_unavailable" })
+    input.unavailable.push({ source: "conversation", reasonCode: "permission_receipts_unavailable" })
     return []
   }
+}
+
+const CHECK_ROW_LIMIT = 10
+const PUBLICATION_HISTORY_LIMIT = 8
+const REVIEW_EVIDENCE_LIMIT = 8
+
+function boundedRows<T>(rows: Map<string, T>, limit: number, invalid: { count: number }): Map<string, T> {
+  if (rows.size <= limit) return rows
+  invalid.count += rows.size - limit
+  return new Map([...rows.entries()].slice(0, limit))
 }
 
 function parseExecutions(rows: Map<string, unknown> | undefined, invalid: { count: number }): Map<string, WorkspaceCheckExecution> {
@@ -173,25 +190,40 @@ async function readCheckSources(
   unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>,
   invalid: { count: number },
 ): Promise<AccountabilityCheckSource[]> {
-  const intents = await safeList<unknown>(storage, "workspaceCheck:", 11)
+  const intents = await safeList<unknown>(storage, "workspaceCheck:", CHECK_ROW_LIMIT + 1)
   if (!intents) {
     unavailable.push({ source: "conversation", reasonCode: "checks_unavailable" })
     return []
   }
-  const executions = await safeList<unknown>(storage, "workspaceCheckExecution:", 11)
-  if (!executions) unavailable.push({ source: "conversation", reasonCode: "check_executions_unavailable" })
-  return combineChecks(intents, parseExecutions(executions, invalid), invalid)
+  const executionRows = await safeList<unknown>(storage, "workspaceCheckExecution:", CHECK_ROW_LIMIT + 1)
+  if (!executionRows) unavailable.push({ source: "conversation", reasonCode: "check_executions_unavailable" })
+  const intentMap = boundedRows(intents, CHECK_ROW_LIMIT, invalid)
+  const executions = parseExecutions(executionRows ? boundedRows(executionRows, CHECK_ROW_LIMIT, invalid) : undefined, invalid)
+  return combineChecks(intentMap, executions, invalid)
 }
 
-function readPublicationJournal(value: unknown): PublicationReceipt[] {
-  if (!Array.isArray(value) || value.length > 8) return []
+function readPublicationJournal(value: unknown, invalid: { count: number }): PublicationReceipt[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    invalid.count++
+    return []
+  }
+  let entries = value
+  if (entries.length > PUBLICATION_HISTORY_LIMIT) {
+    invalid.count += entries.length - PUBLICATION_HISTORY_LIMIT
+    entries = entries.slice(0, PUBLICATION_HISTORY_LIMIT)
+  }
   const receipts: PublicationReceipt[] = []
-  for (const entry of value) {
-    if (!isRecord(entry) || entry.stage !== "completed") continue
+  for (const entry of entries) {
+    if (!isRecord(entry)) {
+      invalid.count++
+      continue
+    }
+    if (entry.stage !== "completed") continue
     try {
       receipts.push(parsePublicationReceipt(entry.receipt))
     } catch {
-      // Invalid journal entries are skipped by the caller's bounded reader.
+      invalid.count++
     }
   }
   return receipts
@@ -204,7 +236,7 @@ async function readPublications(
 ): Promise<PublicationReceipt[]> {
   try {
     const byID = new Map<string, PublicationReceipt>()
-    for (const receipt of readPublicationJournal(await storage.get("workspacePublicationJournal"))) {
+    for (const receipt of readPublicationJournal(await storage.get("workspacePublicationJournal"), invalid)) {
       byID.set(receipt.requestID, receipt)
     }
     const latest = await storage.get("workspacePublication")
@@ -216,7 +248,12 @@ async function readPublications(
         invalid.count++
       }
     }
-    return [...byID.values()].slice(0, 8)
+    const receipts = [...byID.values()]
+    if (receipts.length > PUBLICATION_HISTORY_LIMIT) {
+      invalid.count += receipts.length - PUBLICATION_HISTORY_LIMIT
+      return receipts.slice(0, PUBLICATION_HISTORY_LIMIT)
+    }
+    return receipts
   } catch {
     unavailable.push({ source: "conversation", reasonCode: "publication_unavailable" })
     return []
@@ -231,12 +268,17 @@ async function readReviewEvidence(
   try {
     const raw = await storage.get("workspaceReviewEvidence")
     if (raw === undefined) return []
-    if (!Array.isArray(raw) || raw.length > 8) {
+    if (!Array.isArray(raw)) {
       invalid.count++
       return []
     }
+    let entries = raw
+    if (entries.length > REVIEW_EVIDENCE_LIMIT) {
+      invalid.count += entries.length - REVIEW_EVIDENCE_LIMIT
+      entries = entries.slice(0, REVIEW_EVIDENCE_LIMIT)
+    }
     const records: ReviewEvidenceRecord[] = []
-    for (const value of raw) {
+    for (const value of entries) {
       try {
         records.push(parseReviewEvidenceRecord(value))
       } catch {
@@ -254,13 +296,13 @@ async function readReviewEvidence(
 export async function readConversationAccountabilitySource(
   storage: ConversationReadStorage,
   state: ConversationState,
-  options: { now?: number; readAt?: string } = {},
+  options: { now?: number; readAt?: string; accountingConversationID?: string } = {},
 ): Promise<AccountabilityConversationSnapshot> {
   const now = options.now ?? Date.now()
   const unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }> = []
   const invalid = { count: 0 }
   const [decisionReceipts, checks, publications, reviewEvidence] = await Promise.all([
-    readPermissionReceipts(storage, now, unavailable),
+    readPermissionReceipts({ storage, now, unavailable, invalid, ...(options.accountingConversationID ? { expectedConversationID: options.accountingConversationID } : {}) }),
     readCheckSources(storage, unavailable, invalid),
     readPublications(storage, unavailable, invalid),
     readReviewEvidence(storage, unavailable, invalid),

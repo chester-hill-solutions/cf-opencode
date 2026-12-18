@@ -5,6 +5,7 @@ export type AccountabilityExportErrorCode =
   | "missing_part"
   | "inventory_unavailable"
   | "bounds_exceeded"
+  | "internal_invalid_bundle"
 
 /** Typed refusal; never includes source content or record values. */
 export class AccountabilityExportError extends Error {

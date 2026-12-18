@@ -1,16 +1,17 @@
-import { bundleDigest, canonicalJson, recordsByteLength, recordsDigest, utf8ByteLength } from "./canonical"
+import { bundleDigest, canonicalJson, compareCodeUnits, recordsByteLength, recordsDigest, utf8ByteLength } from "./canonical"
 import { AccountabilityExportError } from "./errors"
-import { isComplete, deriveUnknowns, isBlockingGap } from "./redact"
+import { isComplete, deriveUnknowns, expectedSourceStatus } from "./redact"
 import {
-  projectCheck, projectObjectiveLinks, projectPermissionDecisions, projectPolicy, projectPublication,
+  projectCheck, projectObjectiveLinks, projectPermissionDecisions, projectPublication,
   projectRepositoryBinding, projectReviewEvidence, projectSettlement, projectTurns,
   type ProjectionContext,
 } from "./project"
+import { projectPolicy } from "./project-policy"
 import { projectSettings } from "./project-settings"
 import {
-  accountabilityEnvelopeSchema, accountabilityFiltersSchema, ACCOUNTABILITY_GENERATOR,
-  ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES, ACCOUNTABILITY_MAX_RECORDS,
-  ACCOUNTABILITY_MAX_RANGE_MS, ACCOUNTABILITY_REDACTION_RULES, validIsoTimestamp,
+  accountabilityEnvelopeSchema, accountabilityFiltersSchema, accountabilityRecordSchema,
+  ACCOUNTABILITY_GENERATOR, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
+  ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, ACCOUNTABILITY_REDACTION_RULES, validIsoTimestamp,
   type AccountabilityContentMode, type AccountabilityEnvelope, type AccountabilityGap,
   type AccountabilityManifest, type AccountabilityRecord, type AccountabilitySource,
 } from "./schema"
@@ -22,7 +23,7 @@ const SOURCE_RETENTION = {
   objective: "objective_links:caller_supplied_summary_only",
 } as const
 
-interface TimeRange {
+export interface TimeRange {
   from: string | null
   to: string | null
 }
@@ -36,6 +37,7 @@ function normalizeBound(value: string | null | undefined): string | null {
 function parseRange(input: Pick<AccountabilityExportInput["scope"], "from" | "to">): TimeRange {
   const from = normalizeBound(input.from)
   const to = normalizeBound(input.to)
+  if ((from === null) !== (to === null)) throw new AccountabilityExportError("invalid_time_range")
   if (from && to) {
     const span = new Date(to).getTime() - new Date(from).getTime()
     if (span < 0) throw new AccountabilityExportError("invalid_time_range")
@@ -89,10 +91,14 @@ export function compareAccountabilityRecords(left: AccountabilityRecord, right: 
     return left.occurredAt < right.occurredAt ? -1 : 1
   }
   const rank = sourceRank(left.source.store) - sourceRank(right.source.store)
-  return rank !== 0 ? rank : left.recordID.localeCompare(right.recordID)
+  return rank !== 0 ? rank : compareCodeUnits(left.recordID, right.recordID)
 }
 
-function payloadDate(record: AccountabilityRecord): string | null {
+const TIMELESS_RECORD_KINDS = new Set<AccountabilityRecord["kind"]>([
+  "policy.snapshot", "repository.binding", "objective.link", "usage.settlement",
+])
+
+export function payloadDate(record: AccountabilityRecord): string | null {
   if (!("date" in record.payload)) return null
   const date = record.payload.date
   return typeof date === "string" ? date : null
@@ -104,11 +110,16 @@ function withinBounds(value: string, from: string | null, to: string | null): bo
   return true
 }
 
-function recordInRange(record: AccountabilityRecord, range: TimeRange): boolean {
+export function isTimelessRecord(record: AccountabilityRecord): boolean {
+  return record.occurredAt === null && payloadDate(record) === null && TIMELESS_RECORD_KINDS.has(record.kind)
+}
+
+export function recordInRange(record: AccountabilityRecord, range: TimeRange): boolean {
+  if (range.from === null && range.to === null) return true
   if (record.occurredAt !== null) return withinBounds(record.occurredAt, range.from, range.to)
   const date = payloadDate(record)
-  if (date === null) return true
-  return withinBounds(date, range.from?.slice(0, 10) ?? null, range.to?.slice(0, 10) ?? null)
+  if (date !== null) return withinBounds(date, range.from?.slice(0, 10) ?? null, range.to?.slice(0, 10) ?? null)
+  return TIMELESS_RECORD_KINDS.has(record.kind)
 }
 
 function buildGaps(
@@ -132,7 +143,8 @@ function buildGaps(
   if (counts.objective > 0) {
     gaps.push({ source: "objective", kind: "invalid_source_record", reasonCode: "objective_source_record_invalid", from: range.from, to: range.to })
   }
-  return gaps.slice(0, 64)
+  if (gaps.length > 64) throw new AccountabilityExportError("bounds_exceeded")
+  return gaps
 }
 
 interface InvalidCounts {
@@ -190,27 +202,52 @@ function collectConversationRecords(
   return invalid
 }
 
+function candidateSource(candidate: unknown): keyof InvalidCounts {
+  if (!candidate || typeof candidate !== "object") return "conversation"
+  const source = (candidate as { source?: { store?: unknown } }).source?.store
+  return source === "settings" || source === "objective" ? source : "conversation"
+}
+
+function validateCandidates(candidates: readonly AccountabilityRecord[], invalid: InvalidCounts): AccountabilityRecord[] {
+  const seen = new Set<string>()
+  const records: AccountabilityRecord[] = []
+  for (const candidate of candidates) {
+    const parsed = accountabilityRecordSchema.safeParse(candidate)
+    if (!parsed.success) {
+      invalid[candidateSource(candidate)]++
+      continue
+    }
+    if (seen.has(parsed.data.recordID)) {
+      invalid[parsed.data.source.store]++
+      continue
+    }
+    seen.add(parsed.data.recordID)
+    records.push(parsed.data)
+  }
+  return records
+}
+
 async function collectRecords(input: AccountabilityExportInput, ctx: ProjectionContext): Promise<{
   records: AccountabilityRecord[]
   invalid: InvalidCounts
 }> {
-  const records: AccountabilityRecord[] = []
+  const candidates: AccountabilityRecord[] = []
   const invalid: InvalidCounts = {
     conversation: input.conversation.invalidRecords ?? 0,
     settings: input.settings.invalidRecords ?? 0,
     objective: 0,
   }
-  invalid.settings += await collectPolicyRecords(input, ctx, records)
-  invalid.conversation += collectConversationRecords(input, ctx, records)
+  invalid.settings += await collectPolicyRecords(input, ctx, candidates)
+  invalid.conversation += collectConversationRecords(input, ctx, candidates)
   if (input.conversation.objectiveLinks !== undefined) {
     const links = projectObjectiveLinks(ctx, input.conversation.objectiveLinks)
-    records.push(...links.records)
+    candidates.push(...links.records)
     invalid.objective += links.invalid
   }
   const settings = projectSettings(ctx, input.settings)
-  records.push(...settings.records)
+  candidates.push(...settings.records)
   invalid.settings += settings.invalid
-  return { records, invalid }
+  return { records: validateCandidates(candidates, invalid), invalid }
 }
 
 function readAtFor(value: string | undefined, fallback: string): string {
@@ -284,12 +321,14 @@ async function buildSources(build: SourceBuildInput): Promise<AccountabilitySour
   }
   return Promise.all(defs.map(async (def) => {
     const selected = sourceRecords(records, def.source)
-    const gapCodes = gaps.filter((gap) => gap.source === def.source).map((gap) => gap.reasonCode).slice(0, 32)
+    const sourceGaps = gaps.filter((gap) => gap.source === def.source)
+    if (sourceGaps.length > 32) throw new AccountabilityExportError("bounds_exceeded")
+    const gapCodes = sourceGaps.map((gap) => gap.reasonCode)
     return {
       ...def,
       recordCount: selected.length,
       digest: await recordsDigest(selected),
-      status: gapCodes.length ? "partial" : "ok",
+      status: expectedSourceStatus(sourceGaps, selected.length),
       gapCodes,
     }
   }))
@@ -300,7 +339,7 @@ function envelopeFor(
   records: AccountabilityRecord[],
 ): AccountabilityEnvelope {
   const parsed = accountabilityEnvelopeSchema.safeParse({ bundle: manifest, records })
-  if (!parsed.success) throw new AccountabilityExportError("missing_part")
+  if (!parsed.success) throw new AccountabilityExportError("internal_invalid_bundle")
   return parsed.data
 }
 
@@ -347,5 +386,3 @@ export async function exportAccountabilityBundle(input: AccountabilityExportInpu
 export async function verifyEnvelopeIntegrity(envelope: AccountabilityEnvelope): Promise<string> {
   return bundleDigest(envelope)
 }
-
-export { isBlockingGap }

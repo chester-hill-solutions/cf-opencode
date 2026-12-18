@@ -7,6 +7,7 @@ import { providerChannel, providerIngressError, providerPath } from "./provider-
 import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
+import { API_APPROVAL_HEADERS } from "./conversation/approval-context"
 import { annotate, traceId } from "./telemetry"
 import { checkAlerts } from "./alert-scheduling"
 import { AlertSourceLimitError, metricsApiRoute } from "./alert-aggregation"
@@ -232,7 +233,7 @@ async function permissionRoute(
   record()
   const res = await conversation.fetch("https://conversation/permission", {
     method: "POST",
-    headers: { "x-aboiteau-approval-route": "api", "x-aboiteau-approval-actor": "api_key" },
+    headers: API_APPROVAL_HEADERS,
     body: JSON.stringify({ requestID, ...body } satisfies PermissionRequest),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })

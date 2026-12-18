@@ -1,5 +1,3 @@
-import { sha256Hex } from "../control-auth"
-import { canonicalJson } from "./canonical"
 import {
   actionLabel,
   bounded,
@@ -15,7 +13,6 @@ import type {
   AccountabilityRecord,
 } from "./schema"
 import { permissionDecisionReceiptSchema, type PermissionDecisionReceipt } from "./permission-receipts"
-import type { HarnessSettings } from "../settings"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryImportIdentity } from "../workspace-repository"
 import type { PublicationReceipt } from "../workspace-publication-contract"
@@ -38,13 +35,13 @@ export interface ProjectionContext {
   }
 }
 
-interface RecordSourceFields {
+export interface RecordSourceFields {
   store: "conversation" | "settings" | "objective"
   pointer: string
   schema: string
 }
 
-interface RecordBaseInput {
+export interface RecordBaseInput {
   recordID: string
   occurredAt: string | null
   recordedAt: string | null
@@ -53,7 +50,7 @@ interface RecordBaseInput {
   redactions?: AccountabilityRedaction[]
 }
 
-interface RecordBaseFields {
+export interface RecordBaseFields {
   schemaVersion: 1
   recordID: string
   occurredAt: string | null
@@ -69,9 +66,7 @@ export interface ProjectionResult<T> {
   invalid: boolean
 }
 
-const CONVERSATION = { store: "conversation", pointer: "", schema: "" } as const
-
-function base(ctx: ProjectionContext, input: RecordBaseInput): RecordBaseFields {
+export function base(ctx: ProjectionContext, input: RecordBaseInput): RecordBaseFields {
   return {
     schemaVersion: 1,
     recordID: input.recordID,
@@ -82,6 +77,10 @@ function base(ctx: ProjectionContext, input: RecordBaseInput): RecordBaseFields 
     actor: input.actor ?? unknownActor(),
     ...(input.redactions?.length ? { redactions: input.redactions } : {}),
   }
+}
+
+function textOrUnknown(value: unknown): string {
+  return bounded(value) ?? "unknown"
 }
 
 function nullableIso(value: unknown): string | null {
@@ -100,94 +99,6 @@ function listOfBounded(values: unknown, maxLength: number, maxEach: number): str
   })
 }
 
-async function policyDigest(policy: HarnessSettings, counts: { allow: number; ask: number; deny: number }): Promise<string> {
-  return sha256Hex(canonicalJson(policyDigestBody(policy, counts)))
-}
-
-function policyDigestBody(policy: HarnessSettings, counts: { allow: number; ask: number; deny: number }) {
-  const internet = policy.internet
-  return {
-    settingsVersion: nonNegativeInt(policy.version),
-    model: bounded(policy.model, 200) ?? "unknown",
-    dailyBudgetUSD: finiteAmount(policy.dailyBudgetUSD),
-    maxContainers: nonNegativeInt(policy.maxContainers),
-    pollSeconds: nonNegativeInt(policy.pollSeconds),
-    streaming: policy.streaming === true,
-    permissions: counts,
-    internet: { mode: internetMode(internet?.mode), hostCount: Array.isArray(internet?.hosts) ? internet.hosts.length : 0 },
-  }
-}
-
-function internetMode(value: unknown): "on" | "off" | "filtered" | null {
-  return value === "on" || value === "off" || value === "filtered" ? value : null
-}
-
-function policyPermissionLists(policy: HarnessSettings) {
-  return {
-    allow: listOfBounded(policy.permissions?.allow, 200, 200),
-    ask: listOfBounded(policy.permissions?.ask, 200, 200),
-    deny: listOfBounded(policy.permissions?.deny, 200, 200),
-  }
-}
-
-function policyInternet(policy: HarnessSettings, metadata: boolean) {
-  const internet = policy.internet
-  const mode = internetMode(internet?.mode)
-  const hosts = listOfBounded(internet?.hosts, 32, 200)
-  return {
-    mode,
-    hostCount: mode === null ? 0 : hosts.length,
-    hosts: metadata || mode === null ? null : hosts,
-  }
-}
-
-function policyRedactions(metadata: boolean, policy: HarnessSettings): AccountabilityRedaction[] {
-  const redactions: AccountabilityRedaction[] = []
-  if (metadata) redactions.push(redaction("payload.permissions.lists", "decision", "mode_metadata_omits_decision_fields"))
-  if (metadata && internetMode(policy.internet?.mode) !== null) {
-    redactions.push(redaction("payload.internet.hosts", "decision", "omit_urls_in_metadata"))
-  }
-  return redactions
-}
-
-function textOrUnknown(value: unknown): string {
-  return bounded(value) ?? "unknown"
-}
-
-function nonNegativeOrZero(value: unknown): number {
-  return nonNegativeInt(value) ?? 0
-}
-
-export async function projectPolicy(ctx: ProjectionContext, policy: HarnessSettings): Promise<ProjectionResult<AccountabilityRecord>> {
-  const lists = policyPermissionLists(policy)
-  const counts = { allow: lists.allow.length, ask: lists.ask.length, deny: lists.deny.length }
-  const metadata = ctx.contentMode === "metadata"
-  const updatedAt = isoFromMs(policy.updatedAt)
-  const version = nonNegativeInt(policy.version)
-  const record: AccountabilityRecord = {
-    ...base(ctx, {
-      recordID: `policy.snapshot:settings:${version ?? "unversioned"}`,
-      occurredAt: updatedAt,
-      recordedAt: updatedAt,
-      source: { store: "settings", pointer: "settings", schema: "HarnessSettings" },
-      redactions: policyRedactions(metadata, policy),
-    }),
-    kind: "policy.snapshot",
-    payload: {
-      settingsVersion: version,
-      updatedAt,
-      policyDigest: await policyDigest(policy, counts),
-      model: textOrUnknown(policy.model),
-      dailyBudgetUSD: finiteAmount(policy.dailyBudgetUSD) ?? 0,
-      maxContainers: nonNegativeOrZero(policy.maxContainers) || 1,
-      pollSeconds: nonNegativeOrZero(policy.pollSeconds) || 1,
-      streaming: policy.streaming === true,
-      permissions: { counts, lists: metadata ? null : lists },
-      internet: policyInternet(policy, metadata),
-    },
-  }
-  return { record, invalid: false }
-}
 
 export function projectRepositoryBinding(
   ctx: ProjectionContext,
@@ -308,10 +219,10 @@ function turnBlocked(blocked: NonNullable<ConversationState["turns"] extends Arr
 
 type TurnEntry = NonNullable<ConversationState["turns"]>[number]
 
-function turnPayload(turn: TurnEntry, acceptedAt: string) {
+function turnPayload(turn: TurnEntry, acceptedAt: string, id: string, state: TurnStateValue) {
   return {
-    turnID: textOrUnknown(turn.id),
-    state: turnState(turn.state),
+    turnID: id,
+    state,
     sessionID: optionalBounded(turn.sessionID),
     delivery: turn.delivery,
     acceptedAt,
@@ -339,28 +250,31 @@ export function projectTurns(ctx: ProjectionContext, state: ConversationState): 
   let invalid = 0
   for (const [index, turn] of stateTurns(state).entries()) {
     const acceptedAt = isoFromMs(turn.acceptedAt)
-    if (!acceptedAt) {
+    const id = bounded(turn.id)
+    const turnStateValue = turnState(turn.state)
+    if (!acceptedAt || !id || !turnStateValue) {
       invalid++
       continue
     }
     records.push({
       ...base(ctx, {
-        recordID: `turn.lifecycle:conversation:${turn.id}`,
+        recordID: `turn.lifecycle:conversation:${id}`,
         occurredAt: acceptedAt,
         recordedAt: isoFromMs(turn.finishedAt),
         source: { store: "conversation", pointer: `state.turns.${index}`, schema: "TurnRecord" },
       }),
       kind: "turn.lifecycle",
-      payload: turnPayload(turn, acceptedAt),
+      payload: turnPayload(turn, acceptedAt, id, turnStateValue),
     })
   }
   return { records, invalid }
 }
 
-function turnState(value: unknown): "queued" | "accepted" | "dispatched" | "running" | "completed" | "failed" | "cancelled" | "unknown" {
-  return ["queued", "accepted", "dispatched", "running", "completed", "failed", "cancelled", "unknown"].includes(String(value))
-    ? value as "queued" | "accepted" | "dispatched" | "running" | "completed" | "failed" | "cancelled" | "unknown"
-    : "unknown"
+type TurnStateValue = "queued" | "accepted" | "dispatched" | "running" | "completed" | "failed" | "cancelled" | "unknown"
+
+function turnState(value: unknown): TurnStateValue | null {
+  const values: readonly TurnStateValue[] = ["queued", "accepted", "dispatched", "running", "completed", "failed", "cancelled", "unknown"]
+  return typeof value === "string" && values.includes(value as TurnStateValue) ? value as TurnStateValue : null
 }
 
 function observedOutcome(value: unknown): "completed" | "failed" | "unknown" | null {
@@ -391,7 +305,7 @@ function settlementProgress(progress: ConversationState["settlementProgress"]) {
   if (!progress) return null
   return {
     pausedAt: nullableIso(progress.pausedAt), lastAttemptAt: nullableIso(progress.lastAttemptAt),
-    attempts: nonNegativeOrZero(progress.attempts), nextRetryAt: nullableIso(progress.nextRetryAt),
+    attempts: nonNegativeInt(progress.attempts), nextRetryAt: nullableIso(progress.nextRetryAt),
     exhausted: progress.exhausted === true,
   }
 }
@@ -461,10 +375,13 @@ export function projectPermissionDecisions(
     }
     const receipt = parsed.data
     const occurredAt = isoFromMs(receipt.decidedAt)
-    if (!occurredAt) {
+    if (!occurredAt || receipt.conversationID !== ctx.scope.accountingConversationID) {
       invalid++
       continue
     }
+    const metadata = ctx.contentMode === "metadata"
+    const redactions = metadata && receipt.action !== null
+      ? [redaction("payload.action", "decision", "mode_metadata_omits_decision_fields")] : []
     records.push({
       ...base(ctx, {
         recordID: `decision.permission:conversation:${receipt.receiptID}`,
@@ -472,6 +389,7 @@ export function projectPermissionDecisions(
         recordedAt: occurredAt,
         source: { store: "conversation", pointer: `permissionDecision:${receipt.receiptID}`, schema: "PermissionDecisionReceipt" },
         actor: receipt.actor,
+        redactions,
       }),
       kind: "decision.permission",
       payload: {
@@ -482,7 +400,7 @@ export function projectPermissionDecisions(
         decision: receipt.decision,
         outcome: receipt.outcome,
         reasonCode: receipt.reasonCode,
-        action: receipt.action,
+        action: metadata ? null : receipt.action,
         route: receipt.route,
         policyRevision: receipt.policyRevision,
       },
@@ -577,11 +495,12 @@ function cleanupConfirmed(receipt: WorkspaceCheckExecution["receipt"]): boolean 
   return typeof receipt?.cleanupConfirmed === "boolean" ? receipt.cleanupConfirmed : null
 }
 
-function projectionCheckExecution(execution: WorkspaceCheckExecution) {
+function projectionCheckExecution(execution: WorkspaceCheckExecution, queuedAt: string) {
   const receipt = execution.receipt
   return {
     status: execution.status,
-    queuedAt: isoFromMs(execution.queuedAt) ?? new Date(0).toISOString(),
+    queuedAt,
+
     claimedAt: nullableIso(execution.attempt?.claimedAt),
     completedAt: nullableIso(execution.completedAt),
     outcome: receiptOutcome(receipt?.outcome),
@@ -654,7 +573,25 @@ function checkOccurredAt(intent?: WorkspaceCheckIntent, execution?: WorkspaceChe
   if (finished) return finished
   const completed = nullableIso(execution?.completedAt)
   if (completed) return completed
-  return nullableIso(intent?.createdAt)
+  const created = nullableIso(intent?.createdAt)
+  if (created) return created
+  return nullableIso(execution?.queuedAt)
+}
+
+function checkExecutionPayload(execution: WorkspaceCheckExecution | undefined, queuedAt: string | null) {
+  return execution && queuedAt ? projectionCheckExecution(execution, queuedAt) : null
+}
+
+function projectableCheck(
+  intent?: WorkspaceCheckIntent,
+  execution?: WorkspaceCheckExecution,
+): { requestID: string; queuedAt: string | null } | null {
+  const requestID = checkRequestID(intent, execution)
+  const queuedAt = execution ? isoFromMs(execution.queuedAt) : null
+  if (!requestID) return null
+  if (intent && isoFromMs(intent.createdAt) === null) return null
+  if (execution && !queuedAt) return null
+  return { requestID, queuedAt }
 }
 
 export function projectCheck(
@@ -664,8 +601,9 @@ export function projectCheck(
 ): ProjectionResult<AccountabilityRecord> {
   const intent: WorkspaceCheckIntent | undefined = source.intent
   const execution: WorkspaceCheckExecution | undefined = source.execution
-  const requestID = checkRequestID(intent, execution)
-  if (!requestID) return { record: null, invalid: true }
+  const projectable = projectableCheck(intent, execution)
+  if (!projectable) return { record: null, invalid: true }
+  const { requestID, queuedAt } = projectable
   const argvResult = checkArgv(ctx, [intent?.argv ?? null, execution?.receipt?.request.argv ?? null])
   const record: AccountabilityRecord = {
     ...base(ctx, {
@@ -687,7 +625,7 @@ export function projectCheck(
       imageID: checkImageID(intent, execution),
       timeoutMs: checkTimeout(intent, execution),
       argv: argvResult.argv,
-      execution: execution ? projectionCheckExecution(execution) : null,
+      execution: checkExecutionPayload(execution, queuedAt),
     },
   }
   return { record, invalid: false }
@@ -706,7 +644,7 @@ function reviewRedactions(record: ReviewEvidenceRecord, metadata: boolean, url: 
   const redactions: AccountabilityRedaction[] = []
   if (url) redactions.push(redaction("payload.pullRequest.url", "decision", "omit_urls_in_metadata"))
   if (commentURL) redactions.push(redaction("payload.commentURL", "decision", "omit_urls_in_metadata"))
-  if (record.checks.some((check) => check.argv.length > 0)) {
+  if (Array.isArray(record.checks) && record.checks.some((check) => check.argv.length > 0)) {
     redactions.push(redaction("payload.checks.argv", "decision", "mode_metadata_omits_decision_fields"))
   }
   return redactions
@@ -736,7 +674,8 @@ export function projectReviewEvidence(
 ): ProjectionResult<AccountabilityRecord> {
   const requestID = bounded(record.requestID)
   const updatedAt = reviewUpdatedAt(record)
-  if (!requestID || !updatedAt) return { record: null, invalid: true }
+  const publishedAt = isoFromMs(record.publishedAt)
+  if (!requestID || !updatedAt || !publishedAt || !Array.isArray(record.checks)) return { record: null, invalid: true }
   const metadata = ctx.contentMode === "metadata"
   const url = bounded(record.pullRequest.url, 256)
   const commentURL = bounded(record.commentURL, 256)
@@ -760,17 +699,17 @@ export function projectReviewEvidence(
         commit: record.commit,
         tree: record.tree,
         pullRequest: { number: record.pullRequest.number, draft: record.pullRequest.draft === true, url: metadata ? null : url },
-        publishedAt: isoFromMs(record.publishedAt) ?? updatedAt,
+        publishedAt,
         checksState: record.checksState,
         checks: reviewChecks(record, metadata),
         delivery: record.delivery,
         commentID: record.commentID,
         commentURL: metadata ? null : commentURL,
-        attempts: nonNegativeOrZero(record.attempts),
+        attempts: nonNegativeInt(record.attempts),
         updatedAt,
       },
     },
   }
 }
 
-export { actionLabel, CONVERSATION }
+export { actionLabel }

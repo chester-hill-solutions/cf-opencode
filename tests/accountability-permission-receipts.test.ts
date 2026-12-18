@@ -1,12 +1,20 @@
 import { expect, test } from "bun:test"
 import {
+  PERMISSION_DECISION_RECEIPT_LIMIT,
+  PERMISSION_DECISION_RECEIPT_RETENTION_MS,
+  PERMISSION_RECEIPT_OUTSIDE_WINDOW,
   listPermissionDecisionReceipts,
   permissionDecisionReceiptSchema,
+  prunePermissionDecisionReceipts,
   recordPermissionDecision,
+  scanPermissionDecisionReceipts,
   type PermissionDecisionReceiptInput,
   type PermissionDecisionStorage,
+  type PermissionDecisionTransactionStorage,
 } from "../src/accountability/permission-receipts"
 import { AccountabilityExportError } from "../src/accountability/errors"
+import { exportAccountabilityBundle } from "../src/accountability/export"
+import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import {
   readConversationAccountabilitySource,
   readSettingsAccountabilitySource,
@@ -17,7 +25,8 @@ import {
 
 function memoryStorage(): PermissionDecisionStorage & { entries: Map<string, unknown> } {
   const entries = new Map<string, unknown>()
-  return {
+  let tail: Promise<unknown> = Promise.resolve()
+  const storage: PermissionDecisionStorage & { entries: Map<string, unknown> } = {
     entries,
     get: async <T>(key: string) => entries.get(key) as T | undefined,
     put: async (key: string, value: unknown) => { entries.set(key, value) },
@@ -27,7 +36,13 @@ function memoryStorage(): PermissionDecisionStorage & { entries: Map<string, unk
       const rows = [...entries.entries()].filter(([key]) => key.startsWith(prefix))
       return new Map(rows.slice(0, options.limit ?? 1000)) as unknown as Map<string, T>
     },
+    transaction: async <T>(task: (transaction: PermissionDecisionTransactionStorage) => Promise<T>): Promise<T> => {
+      const run = tail.then(() => task(storage))
+      tail = run.then(() => undefined, () => undefined)
+      return run
+    },
   }
+  return storage
 }
 
 function receiptInput(requestID: string, overrides: Partial<PermissionDecisionReceiptInput> = {}): PermissionDecisionReceiptInput {
@@ -78,8 +93,49 @@ test("permission receipts enforce the bounded count, retention and strict schema
   expect(expired).toEqual([])
   await expect(recordPermissionDecision(storage, receiptInput("bad-1", { action: "shell\nrm -rf" }), { now: ACCOUNTABILITY_T0 })).rejects.toThrow()
   await expect(recordPermissionDecision(storage, receiptInput("bad-2", { reasonCode: "" }), { now: ACCOUNTABILITY_T0 })).rejects.toThrow()
+  await expect(recordPermissionDecision(storage, receiptInput("bad-3", { action: "cat /etc/passwd" }), { now: ACCOUNTABILITY_T0 })).rejects.toThrow()
   const parsed = permissionDecisionReceiptSchema.safeParse({ ...retained[0], extra: true })
   expect(parsed.success).toBe(false)
+})
+
+test("permission receipt writes are transactional, idempotent under concurrency and prune malformed rows", async () => {
+  const storage = memoryStorage()
+  storage.entries.set("permissionDecision:0000000000000000:broken", { schemaVersion: 1, bad: true })
+  expect(await scanPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 })).toMatchObject({ invalid: 1, truncated: 0 })
+  const [first, second] = await Promise.all([
+    recordPermissionDecision(storage, receiptInput("same-request"), { now: ACCOUNTABILITY_T0 }),
+    recordPermissionDecision(storage, receiptInput("same-request"), { now: ACCOUNTABILITY_T0 + 1 }),
+  ])
+  expect(first).toEqual(second)
+  expect(storage.entries.size).toBe(1)
+  expect((await scanPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 + 1 })).invalid).toBe(0)
+  const storedSnapshot = new Map(storage.entries)
+  await expect(recordPermissionDecision(storage, receiptInput("older", {}), { now: ACCOUNTABILITY_T0 - 10, limit: 1 })).rejects.toThrow(
+    PERMISSION_RECEIPT_OUTSIDE_WINDOW,
+  )
+  expect(storage.entries).toEqual(storedSnapshot)
+  await expect(recordPermissionDecision(storage, receiptInput("invalid", { action: "cat /etc/passwd" }), { now: ACCOUNTABILITY_T0 + 2 })).rejects.toThrow()
+  expect(storage.entries).toEqual(storedSnapshot)
+  const retained = await prunePermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 + 1, limit: 1 })
+  expect(retained.length).toBe(1)
+  expect(storage.entries.size).toBe(1)
+})
+
+test("permission receipt defaults cap at 64 receipts and 30 days", async () => {
+  expect(PERMISSION_DECISION_RECEIPT_LIMIT).toBe(64)
+  expect(PERMISSION_DECISION_RECEIPT_RETENTION_MS).toBe(30 * 24 * 60 * 60 * 1000)
+  const storage = memoryStorage()
+  for (let index = 0; index < 65; index++) {
+    await recordPermissionDecision(storage, receiptInput("default-" + index), { now: ACCOUNTABILITY_T0 + index })
+  }
+  const retained = await listPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(retained.length).toBe(64)
+  expect(retained[0]?.requestID).toBe("default-1")
+  expect(retained[63]?.requestID).toBe("default-64")
+  expect(storage.entries.size).toBe(64)
+  const day = 24 * 60 * 60 * 1000
+  expect((await listPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 + 64 + 30 * day })).length).toBe(1)
+  expect(await listPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0 + 64 + 30 * day + 1 })).toEqual([])
 })
 
 function firstOf<T>(values: readonly T[] | undefined, name: string): T {
@@ -139,10 +195,36 @@ test("conversation reader collects source-owned receipts and reports unavailable
   const snapshot = await readConversationAccountabilitySource(storage, state, { now: ACCOUNTABILITY_T0 + 1000 })
   expect(snapshot.decisionReceipts?.map((receipt) => receipt.requestID)).toEqual(["req-reader"])
   expect(snapshot.unavailable).toBeUndefined()
+  expect(snapshot.invalidRecords).toBeUndefined()
   const broken = {
     get: storage.get,
     list: async () => { throw new Error("unavailable") },
   }
   const degraded = await readConversationAccountabilitySource(broken, state, { now: ACCOUNTABILITY_T0 + 1000 })
   expect(degraded.unavailable?.map((entry) => entry.reasonCode)).toContain("checks_unavailable")
+})
+
+test("conversation reader counts malformed records and over-limit publication history", async () => {
+  const storage = memoryStorage()
+  storage.entries.set("permissionDecision:0000000000000001:broken", { schemaVersion: 1, bad: true })
+  storage.entries.set("workspacePublication", { schemaVersion: 1, bad: true })
+  storage.entries.set("workspaceReviewEvidence", [{ schemaVersion: 1, bad: true }])
+  storage.entries.set("workspaceCheck:bad", { schemaVersion: 1, bad: true })
+  const fixture = accountabilityFixture()
+  const snapshot = await readConversationAccountabilitySource(storage, fixture.conversation.state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(snapshot.invalidRecords ?? 0).toBeGreaterThanOrEqual(4)
+  fixture.conversation = snapshot
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+
+  const history = memoryStorage()
+  const publication = firstOf(accountabilityFixture().conversation.publications, "publication")
+  history.entries.set("workspacePublicationJournal", Array.from({ length: 9 }, () => ({
+    stage: "completed", receipt: { ...publication, requestID: crypto.randomUUID() },
+  })))
+  const historic = await readConversationAccountabilitySource(history, fixture.conversation.state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(historic.invalidRecords).toBe(1)
+  expect(historic.publications?.length).toBe(8)
 })

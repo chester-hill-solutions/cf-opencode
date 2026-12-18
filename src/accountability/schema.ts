@@ -151,6 +151,7 @@ const recordBase = {
 }
 
 const nullableBounded = boundedId.nullable()
+const actionLabelSchema = z.string().regex(/^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/).nullable()
 const nullableTime = isoTime.nullable()
 const nullableSha = sha256.nullable()
 const nullableNonNegative = finiteNonnegative.nullable()
@@ -255,7 +256,7 @@ const settlementRecord = z.strictObject({
     reservationID: nullableBounded,
     holdDispatched: z.boolean().nullable(),
     progress: z.strictObject({
-      pausedAt: nullableTime, lastAttemptAt: nullableTime, attempts: nonNegativeInt, nextRetryAt: nullableTime, exhausted: z.boolean(),
+      pausedAt: nullableTime, lastAttemptAt: nullableTime, attempts: nonNegativeInt.nullable(), nextRetryAt: nullableTime, exhausted: z.boolean(),
     }).nullable(),
     closedTurn: z.strictObject({
       at: isoTime, reason: z.enum(["session_missing", "settlement_expired", "quota_stopped"]), sessionID: nullableBounded,
@@ -280,7 +281,7 @@ const permissionDecisionRecord = z.strictObject({
     decision: z.enum(["allow_once", "allow_always", "deny", "allow_repository_inspection", "use_repository_tools", "approval_required", "unknown"]),
     outcome: z.enum(["sent", "blocked", "unknown", "failed"]),
     reasonCode: boundedId,
-    action: nullableBounded,
+    action: actionLabelSchema,
     route: z.enum(["slack", "http", "mcp", "browser", "api", "unknown"]),
     policyRevision: z.strictObject({ settingsVersion: nonNegativeInt.nullable(), policyDigest: nullableSha }),
   }),
@@ -290,6 +291,7 @@ const usageModelCallRecord = z.strictObject({
   ...recordBase,
   kind: z.literal("usage.model_call"),
   payload: z.strictObject({
+    conversationID: boundedId,
     sourceID: boundedId,
     sessionID: boundedId,
     date: usageDate,
@@ -309,6 +311,7 @@ const usageAggregateRecord = z.strictObject({
   ...recordBase,
   kind: z.literal("usage.aggregate"),
   payload: z.strictObject({
+    conversationID: boundedId,
     date: usageDate,
     costUSD: nullableNonNegative,
     input: nullableNonNegative,
@@ -366,6 +369,7 @@ const usageReconciliationRecord = z.strictObject({
   ...recordBase,
   kind: z.literal("usage.reconciliation"),
   payload: z.strictObject({
+    conversationID: boundedId,
     receiptID: boundedId,
     sessionID: boundedId,
     reservationID: boundedId,
@@ -459,7 +463,7 @@ const reviewEvidenceRecord = z.strictObject({
     delivery: z.enum(["pending", "delivered", "failed"]),
     commentID: z.int().positive().nullable(),
     commentURL: nullableBounded,
-    attempts: nonNegativeInt,
+    attempts: nonNegativeInt.nullable(),
     updatedAt: isoTime,
   }),
 })

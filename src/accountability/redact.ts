@@ -11,7 +11,7 @@ import {
 export type AccountabilityRedaction = NonNullable<AccountabilityRecord["redactions"]>[number]
 export type AccountabilityRedactionRule = (typeof ACCOUNTABILITY_REDACTION_RULES)[number]
 
-const ACTION = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/
+export const ACTION_LABEL_PATTERN = /^[A-Za-z][A-Za-z0-9_.:-]{0,127}$/
 
 export function redaction(
   field: string,
@@ -27,7 +27,7 @@ export function bounded(value: unknown, max = 256): string | null {
 }
 
 export function actionLabel(value: unknown): string | null {
-  return typeof value === "string" && ACTION.test(value) ? value : null
+  return typeof value === "string" && ACTION_LABEL_PATTERN.test(value) ? value : null
 }
 
 export function isoFromMs(value: unknown): string | null {
@@ -48,12 +48,17 @@ export function unknownActor(): AccountabilityActor {
   return { kind: "unknown", id: null }
 }
 
-export function isBlockingGap(gap: AccountabilityGap): boolean {
-  return gap.kind === "source_unavailable" || gap.kind === "invalid_source_record" || gap.kind === "truncated"
+export function expectedSourceStatus(
+  gaps: readonly AccountabilityGap[],
+  recordCount: number,
+): AccountabilitySource["status"] {
+  if (gaps.length === 0) return "ok"
+  if (recordCount === 0 && gaps.some((gap) => gap.kind === "source_unavailable")) return "unavailable"
+  return "partial"
 }
 
 export function isComplete(sources: readonly AccountabilitySource[], gaps: readonly AccountabilityGap[]): boolean {
-  return sources.every((source) => source.status === "ok") && !gaps.some(isBlockingGap)
+  return gaps.length === 0 && sources.every((source) => source.status === "ok")
 }
 
 function unknownCosts(records: readonly AccountabilityRecord[]): number {
@@ -86,10 +91,14 @@ export function deriveUnknowns(records: readonly AccountabilityRecord[]): Accoun
 const FORBIDDEN = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /Authorization:\s*Bearer\s+\S+/i,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}={0,2}/i,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,
   /\bsk-(?:live|test|proj)-[A-Za-z0-9_-]{16,}/,
+  /\bsk-ant-[A-Za-z0-9_-]{16,}/,
   /\bska_v1_[0-9a-f]{24}_[A-Za-z0-9_-]{43}\b/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+  /\bxox[a-z]-[A-Za-z0-9-]{10,}/,
+  /\bxapp-[A-Za-z0-9-]{10,}/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}/,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
 ] as const
