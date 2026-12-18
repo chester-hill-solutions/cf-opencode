@@ -148,6 +148,7 @@ jobs:
           bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/next" 0.1.1
           bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" offline
           bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" loopback
+          bun --no-env-file --no-install scripts/standalone-install/activate.ts "$stage/first"
 
   container-smoke:
     runs-on: ubuntu-latest

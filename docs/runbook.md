@@ -28,6 +28,8 @@ bun --no-env-file --no-install scripts/standalone-install/build.ts "$first" 0.1.
 bun --no-env-file --no-install scripts/standalone-install/build.ts "$next" 0.1.1
 bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" offline
 bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "$next" loopback
+# On an isolated Ubuntu systemd host with passwordless sudo:
+bun --no-env-file --no-install scripts/standalone-install/activate.ts "$first"
 ```
 
 The two fixture versions use the same source and state format. The first
@@ -121,8 +123,9 @@ read/execute access to `<root>/current`; then install the rendered unit as
 `systemctl enable --now aboiteau.service`; check with
 `systemctl status aboiteau.service` (or `is-active`) and
 `journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
-`systemctl restart`. Host unit activation with that account and directory
-ownership is not yet rehearsed. `serve` holds an owner-only `serve.lock` in the
+`systemctl restart`. Provisioning that dedicated `aboiteau:aboiteau` account is
+documented but not rehearsed; the activation rehearsal uses the runner's existing
+unprivileged account as a render option instead. `serve` holds an owner-only `serve.lock` in the
 state directory; a dead-holder lock is reclaimed automatically, but if the old
 PID was reused by an unrelated process, remove `serve.lock` only after
 confirming no Aboiteau service is running. A malformed or unreadable
@@ -141,15 +144,47 @@ equivalent supervised foreground lifecycle from the unit's
 a second concurrent instance exiting on the state-directory PID lock before
 listening or any maintenance write while the running instance stays healthy
 and retains its turn, SIGTERM exit 0, restart
-preserving state and inode, and teardown leaving no listener or child. It does
-not start a real systemd unit, so host unit activation remains open.
+preserving state and inode, and teardown leaving no listener or child.
+
+The [systemd activation rehearsal](../scripts/standalone-install/activate.ts)
+runs after the loopback step in the same isolated Ubuntu CI step. It requires
+systemd PID 1 and passwordless sudo and fails closed if any PID-derived
+`/etc/systemd/system` unit, drop-in, enable-link or `/opt` root path already
+exists. It installs the verified bundle into an owner-only temporary root under
+`/opt` (outside `ProtectHome` and `PrivateTmp`), checks the CLI install receipt
+shape and version, renders the product unit with the runner's existing
+unprivileged account and `statePath`, and installs it as a temporary system
+unit with a temporary drop-in that only adds
+`Environment=ABOITEAU_FIXTURE_BINDING=1` for the synthetic fixture. After setup
+and again after the lifecycle it re-reads the on-disk unit and drop-in, checks
+their content and SHA-256 digests against the rendered unit and fixture drop-in,
+and verifies the unit and drop-in are root:root 0644 with a root:root 0755
+drop-in directory. Before `systemctl enable --now` it checks that
+127.0.0.1:8787 is closed so a bind conflict fails clearly. It then checks health,
+authority and credential refusals, SSE and an accepted retained turn;
+`/proc` uid, gid and umask 0077; root, state and file uid/gid ownership and
+modes; and the `serve.lock` PID. It runs `systemctl restart` and verifies the
+turn and SQLite inode survive; sends SIGKILL to the main PID and verifies
+`Restart=on-failure` starts a new PID after `RestartSec=5s`, reclaims the stale
+lock and retains the turn; then runs `systemctl stop` and verifies exit 0 with
+no listener or lock. Teardown stops, disables and removes only the artifacts it
+actually created, treats not-loaded/not-found unit responses as benign during
+cleanup, explicitly removes any enable symlink, reloads systemd and measures
+that the unit is not-found, no enable symlink or root remains, no process carries
+the ExecStart path and the listener is closed. The receipt records the account,
+unit and drop-in SHA-256 digests, lifecycle results and measured teardown
+results. It does not create a service account, rehearse the dedicated
+`aboiteau:aboiteau` account provisioning, or qualify TLS/Caddy, proxy-scoped
+rate limits or upgrades.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
-loopback listener contract and unit rendering; the packaged-Linux loopback and
-supervised-lifecycle run is wired into Ubuntu CI and has not been verified on
-a real host here. Still open: real systemd activation on a host, TLS/Caddy
-termination, proxy-scoped rate limits and upgrades on a real host, plus #452
-restart/charge, #462, #465, #467, #456 authority and #194 handover.
+loopback listener contract, unit rendering and activation parser/name helpers;
+the packaged-Linux loopback, supervised lifecycle and systemd activation runs
+are wired into Ubuntu CI and have not been verified on a real host or in
+hosted CI from this worktree. Still open: dedicated account provisioning on a
+host, TLS/Caddy termination, proxy-scoped rate limits and upgrades on a real
+host, plus #452 restart/charge, #462, #465, #467, #456 authority and #194
+handover.
 
 Outbound services: none. No account creation, real email, provider calls,
 telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,
