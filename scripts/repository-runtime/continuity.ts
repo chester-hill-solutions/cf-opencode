@@ -149,6 +149,7 @@ export async function openContinuity(controller: string, run: string, plan: Sour
       return selection
     },
     advance: () => moveHead(store, operationID),
+    backup: (workspaceID: string) => store.backup(workspaceID),
   }
 }
 

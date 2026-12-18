@@ -1,0 +1,58 @@
+import { expect, test } from "bun:test"
+import { runJoinedP0Proof } from "../bench/hybrid/standalone/joined-p0-proof.mjs"
+
+test("joins approved turn, Stow selection, Git check, fencing, conflict/discard and restore locally", async () => {
+  const proof = await runJoinedP0Proof()
+  expect(proof.scope).toContain("synthetic local joined fixture only")
+  expect(proof.binding).toMatchObject({
+    objectiveID: expect.any(String),
+    objectiveRevision: 1,
+    repository: "https://github.com/example/objective-pilot",
+    target: "contract",
+  })
+  expect(proof.binding.bindingSHA256).toMatch(/^[0-9a-f]{64}$/)
+  expect(proof.selection.operationID).toMatch(/:patch_contract$/)
+  expect(proof.selection.parentRevision).not.toBe(proof.selection.revisionID)
+  expect(proof.headAfterAdvance).not.toBe(proof.selection.revisionID)
+
+  // #695: independent Git/Stow check, original identity recovery, substitution refusal.
+  expect(proof.check).toMatchObject({ pass: true, signed: true })
+  expect(proof.check.tree).toBe(proof.review.selectedTree)
+  expect(proof.recovery).toMatchObject({
+    status: "committed", recoveryWrites: 0, repeatedStable: true, noNewPrompt: true,
+  })
+  expect(proof.recovery.refused).toEqual(expect.arrayContaining([
+    "same-bytes-substitution", "wrong-operation", "wrong-parent",
+    "changed-turn", "changed-objective", "changed-approval", "changed-tree", "changed-patch",
+  ]))
+  expect(proof.recovery.identityRefusals).toEqual(expect.arrayContaining([
+    "revoked-owner", "changed-turn", "changed-approval",
+  ]))
+
+  // #464/#459 fencing: original operation settled once; unknown hold/effect retained; stale fence refused.
+  expect(proof.fencing).toMatchObject({
+    ownerGeneration: 1, successorGeneration: 2, staleFenceRejected: true,
+    unknownHoldRetained: true, unknownEffectRetained: true,
+    operationSettled: true, operationRetirement: true,
+    unknown: { state: "unknown", reason: "provider response unavailable" },
+  })
+  expect(proof.ownership).toEqual({ before: 1, after: 2, staleHandleRejected: true })
+
+  // #485/#464: exact conflict/discard, terminal disposal and clean restore of the joined selection.
+  expect(proof.conflict).toMatchObject({
+    status: "discarded", headRevision: proof.headAfterAdvance, headAfterDiscard: proof.headAfterAdvance,
+    candidateMode: 0o755, writesDuringInspect: 0, discardedReplayWrites: 0,
+  })
+  expect(proof.disposal).toMatchObject({
+    before: "draining", after: "released", disconnects: 1,
+    pendingReceipt: "committed", lateWriteRefused: true,
+  })
+  expect(proof.review).toMatchObject({
+    candidateMatchesHead: false, restoredMatchesHead: true,
+    restoredTree: proof.review.selectedTree,
+  })
+  expect(proof.restore).toMatchObject({ head: proof.selection.revisionID, excludedRejected: 3 })
+  expect(proof.restore.objects).toBeGreaterThan(0)
+  expect(proof.writes).toMatchObject({ conflict: 2, discard: 0, recovery: 0 })
+  expect(proof.writes.pending).toBeGreaterThan(0)
+}, 90_000)
