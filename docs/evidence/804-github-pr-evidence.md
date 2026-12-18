@@ -36,13 +36,19 @@ candidate (`430b1a7`) are included in this commit.
   control/zero-width characters and redacts GitHub/provider tokens, long
   opaque strings, URL userinfo/query/fragment, `KEY=value` assignments,
   auth headers/schemes (including `Authorization: token`), and home, general
-  POSIX or Windows paths (including spaced and quoted paths such as
-  `/workspace/...`, `/Users/.../My Documents/...`, `~/...`, `/root`,
-  `/opt`, `/usr`, `/mnt`, `/srv`, `/Volumes`, `/Library`). Mentions are
-  neutralised. Redacted argv is deterministically clipped to per-argument
-  (2048 chars) and total (8192-byte) parser bounds; only an offending invalid
-  check is skipped. Retained v1 records are redacted and bounded when parsed
-  and persisted, so a retry never writes raw argv back to storage. The body is
+  POSIX or Windows paths (including spaced and quoted paths, paths adjacent to
+  flags/schemes/hosts or UNC forms such as `-I/workspace/...`,
+  `file:/etc/...`, `host:/workspace/...`, `PATH=x:~/.ssh/...` and
+  `\\server\share\...`, plus `/workspace/...`,
+  `/Users/.../My Documents/...`, `~/...`, `/root`, `/opt`, `/usr`, `/mnt`,
+  `/srv`, `/Volumes`, `/Library`). Mentions are neutralised. Redacted argv is
+  deterministically clipped to per-argument (2048 chars) and total (8192-byte)
+  parser bounds; only an offending invalid check is skipped. Validated
+  structural fields (repository URL, branch/base refs and base/commit/tree hex)
+  render without opaque-string redaction, so the comment header shows the exact
+  base commit rather than `<redacted>`. Retained v1 records are redacted,
+  bounded and persisted when parsed, including already-delivered records
+  migrated on status read or resume without extra GitHub calls. The body is
   assembled within 12,000 characters by dropping complete rows with an
   increased omitted count while always keeping both markers, the revision
   header and the "Not verified" footer; oversized metadata falls back to a
@@ -78,7 +84,9 @@ candidate (`430b1a7`) are included in this commit.
   `src/slack-workspace-commands.ts`.
 - Docs: `docs/github-app.md`, `docs/runbook.md`.
 - Tests/fixtures: `tests/workspace-review-evidence.test.ts`,
-  `tests/workspace-publish.test.ts`, `tests/workspace-publication-fixture.ts`,
+  `tests/workspace-publish.test.ts`,
+  `tests/workspace-evidence-migration.test.ts`,
+  `tests/workspace-publication-fixture.ts`,
   `tests/github-code-capability.test.ts`,
   `tests/ui-work-publication.test.ts`, `tests/ui-github-access.test.ts`,
   `tests/slack-workspace-review.test.ts`,
@@ -93,13 +101,13 @@ candidate (`430b1a7`) are included in this commit.
 All checks below are local synthetic fixtures; no live GitHub calls, deployment,
 credential or Cloudflare binding changes were made.
 
-- Focused Bun suite (11 files): `bun test
+- Focused Bun suite (12 files): `bun test
   tests/workspace-review-evidence.test.ts tests/workspace-publish.test.ts
-  tests/workspace-publication.test.ts tests/github-code-capability.test.ts
-  tests/ui-work-publication.test.ts tests/slack-workspace-review.test.ts
-  tests/slack-workspace-commands.test.ts tests/workspace-draft-recovery.test.ts
-  tests/ui-github-access.test.ts tests/ui-workspace.test.ts
-  tests/work-register.test.ts` — 166 passed.
+  tests/workspace-evidence-migration.test.ts tests/workspace-publication.test.ts
+  tests/github-code-capability.test.ts tests/ui-work-publication.test.ts
+  tests/slack-workspace-review.test.ts tests/slack-workspace-commands.test.ts
+  tests/workspace-draft-recovery.test.ts tests/ui-github-access.test.ts
+  tests/ui-workspace.test.ts tests/work-register.test.ts` — 168 passed.
 - Worker suite: `bun run test:workers test/auth-foundation.test.ts
   test/slack-publish.test.ts test/slack-reviewed-draft-episode.test.ts
   test/slack-workspace-review.test.ts test/workspace-repository.test.ts`
@@ -108,7 +116,7 @@ credential or Cloudflare binding changes were made.
   `tsconfig.worker-tests.json` and `tsconfig.ui.json` all passed with
   `tsc --noEmit`.
 - `bun run check:strict-types` passed: 189 existing diagnostics, no new debt.
-- `bun run check:lint-ratchet` passed: 1642 files, 868 existing identities, no
+- `bun run check:lint-ratchet` passed: 1643 files, 868 existing identities, no
   new debt. Scoped ESLint on changed files is clean apart from pre-existing
   baseline warnings in changed `src/conversation.ts` and
   `src/slack-workspace-commands.ts` (and its existing test helper); no new

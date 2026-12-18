@@ -130,6 +130,12 @@ describe("review evidence comment formatting", () => {
     const body = formatReviewEvidenceComment(composed())
     expect(body.split("\n")[0]).toBe(marker)
     expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
+    expect(body).toContain(`- Repository: ${repository}`)
+    expect(body).toContain("- Branch: `aboiteau/task`")
+    expect(body).toContain(`- Base: \`master\` at \`${base}\``)
+    expect(body).toContain(`- Head commit: \`${commit}\``)
+    expect(body).toContain(`- Tree: \`${tree}\``)
+    expect(body).not.toContain("<redacted>")
     for (const value of [base, commit, tree, requestID, `[#5](${repository}/pull/5)`,
       `[Files changed](${repository}/pull/5/files)`, "2023-11-14T22:13:20.000Z", "A later head does not inherit these results"]) {
       expect(body).toContain(value)
@@ -195,6 +201,30 @@ describe("review evidence comment formatting", () => {
     expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
     expect(body).toContain("### Not verified")
     expect(body).toContain("A later head does not inherit these results")
+  })
+
+  test("redacts paths adjacent to flags, schemes, hosts, home and UNC and leaves prose/URLs intact", () => {
+    const cases: Array<[string, string]> = [
+      ["gcc -I/workspace/include foo", "gcc -I<path> foo"],
+      ["file:/etc/passwd", "file:<path>"],
+      ["scp host:/workspace/file dest", "scp host:<path> dest"],
+      ["PATH=x:~/.ssh/id_rsa", "PATH=<redacted>"],
+      ["ssh user@host:/workspace/x", "ssh user@host:<path>"],
+      ["\\\\server\\share\\secret", "<path>"],
+      ["normal prose, tests pass at 10:30", "normal prose, tests pass at 10:30"],
+      ["https://example.com/owner/repo", "https://example.com/owner/repo"],
+    ]
+    for (const [input, expected] of cases) expect(redactReviewEvidenceText(input)).toBe(expected)
+    const body = formatReviewEvidenceComment(composed({
+      checks: [evidenceCheck({ argv: ["echo", "normal prose", "https://example.com/owner/repo",
+        "gcc", "-I/workspace/include", "scp", "host:/workspace/file"] })],
+    }))
+    expect(body.split("\n")[0]).toBe(marker)
+    expect(body.split("\n")[1]).toBe(reviewEvidenceRevisionMarker(base, commit, tree))
+    expect(body).toContain("normal prose")
+    expect(body).toContain("https://example.com/owner/repo")
+    expect(body).not.toContain("/workspace/include")
+    expect(body).not.toContain("/workspace/file")
   })
 
   test("bounds redacted argv growth and skips only an invalid check", () => {

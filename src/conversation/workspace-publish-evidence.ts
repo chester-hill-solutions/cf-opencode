@@ -37,13 +37,25 @@ export function isRetainedEvidenceHistory(value: unknown): boolean {
     })
 }
 
-async function readEvidenceRecords(storage: Pick<EvidenceStorage, "get">): Promise<ReviewEvidenceRecord[]> {
+function evidenceRecordChanged(stored: unknown, parsed: ReviewEvidenceRecord): boolean {
+  try { return JSON.stringify(stored) !== JSON.stringify(parsed) } catch { return true }
+}
+
+async function readEvidenceRecords(
+  storage: Pick<EvidenceStorage, "get"> & Partial<Pick<EvidenceStorage, "put">>,
+): Promise<ReviewEvidenceRecord[]> {
   const saved = await storage.get<unknown>(EVIDENCE_KEY)
   if (!Array.isArray(saved)) return []
   const records: ReviewEvidenceRecord[] = []
+  let changed = false
   for (const entry of saved) {
-    try { records.push(parseReviewEvidenceRecord(entry)) } catch { /* Malformed retained evidence is ignored, never trusted. */ }
+    try {
+      const parsed = parseReviewEvidenceRecord(entry)
+      records.push(parsed)
+      if (evidenceRecordChanged(entry, parsed)) changed = true
+    } catch { /* Malformed retained evidence is ignored, never trusted. */ }
   }
+  if (changed && typeof storage.put === "function") await storage.put(EVIDENCE_KEY, records).catch(() => {})
   return records
 }
 
@@ -218,7 +230,7 @@ function retainedEvidenceSummary(
 }
 
 export async function publicationEvidenceSummary(input: {
-  storage: Pick<EvidenceStorage, "get">
+  storage: Pick<EvidenceStorage, "get"> & Partial<Pick<EvidenceStorage, "put">>
   binding: WorkspaceRepositoryReceipt
   receipt: PublicationReceipt
   revision: Pick<WorkspaceRevisionSelection, "commit" | "tree"> | undefined

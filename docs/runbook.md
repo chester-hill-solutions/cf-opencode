@@ -1096,9 +1096,12 @@ marked comment bound to the exact base, commit and tree with retained checks,
 provenance, cleanup and explicit unverified gaps; a later head gets its own
 comment and never inherits earlier results. Command arguments are redacted
 (tokens, long opaque values, URL credentials/query/fragment, `KEY=value`
-assignments, auth headers/schemes, and home, general POSIX or Windows paths
-including spaced and quoted paths), mentions are neutralised, and retained v1
-records are redacted and bounded when loaded or migrated before retry. The body
+assignments, auth headers/schemes, and home, general POSIX, Windows or UNC
+paths including spaced, quoted and flag/scheme/host-adjacent paths), mentions
+are neutralised, and retained v1 records (including delivered records) are
+redacted, bounded and migrated when loaded or resumed without extra GitHub
+calls. Validated base/commit/tree, repository and refs render exact in the
+comment header. The body
 is bounded within 12,000 characters by dropping whole rows with an increased
 omitted count while keeping markers, header and footer; oversized metadata
 falls back to a minimal bounded summary. Re-publishing the same exact revision

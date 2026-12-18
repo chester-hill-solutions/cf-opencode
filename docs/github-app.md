@@ -93,9 +93,12 @@ rate limited or GitHub is unavailable. Only one marked comment per exact
 base/commit/tree revision is created or updated. Command arguments are
 redacted and bounded before posting: tokens and long opaque values, URL
 credentials/query/fragment, `KEY=value` assignments, auth headers/schemes,
-home and general POSIX/Windows paths (including spaced and quoted paths) are
-removed. Retained v1 evidence records are redacted and bounded when loaded so a
-retry never writes raw argv back to storage. The rendered comment drops whole
+home, general POSIX/Windows and UNC paths (including spaced, quoted and paths
+adjacent to flags, schemes and hosts) are removed. Validated structural fields
+such as the base commit, head, tree, repository URL and refs remain exact in the
+comment header. Retained v1 evidence records are redacted, bounded and migrated
+when loaded, including delivered records on read/resume without extra GitHub
+calls, so raw argv is not kept or written back to storage. The rendered comment drops whole
 rows to stay within 12,000 characters, keeps markers/header/"Not verified"
 footer, and falls back to a minimal bounded summary if metadata alone exceeds
 the limit.

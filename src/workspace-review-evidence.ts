@@ -215,9 +215,13 @@ const HIDDEN_CODE_RANGES: readonly (readonly [number, number])[] = [
 ]
 const URL_PATTERN = /\bhttps?:\/\/[^\s]+/gi
 const QUOTED_DOUBLE_PATH = /"(?:(?:~\/|[A-Za-z]:[\\/]|\/(?![\s/]))[^"]*)"|'(?:(?:~\/|[A-Za-z]:[\\/]|\/(?![\s/]))[^']*)'/g
-const POSIX_HOME_PATH = /(?<![\w.:/-])~[A-Za-z0-9._-]*\/[^"'\n]*/g
-const WINDOWS_PATH = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^"'\n]*/g
-const POSIX_PATH = /(?<![\w.:/-])\/(?![\s/])[^"'\n]*/g
+const UNC_PATH = /(?<![\\])\\\\[A-Za-z0-9._-]+\\[^"'\n]*|(?<![:/])\/\/[A-Za-z0-9._-]+\/[^\s"']*/g
+const FLAG_PATH = /(^|[\s(=,])(-[A-Za-z]+)\/(?![\s/])[^\s"']*/g
+const POSIX_FULL_PATH = /(^|[=\s])\/(?![\s/])[^"'\n]*/g
+const WINDOWS_FULL_PATH = /(^|[=\s])[A-Za-z]:[\\/][^"'\n]*/g
+const POSIX_HOME_PATH = /(?<![/])~[A-Za-z0-9._-]*\/[^\s"']*/g
+const WINDOWS_PATH = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"']*/g
+const POSIX_PATH = /(?<![\w./-])\/(?![\s/])[^\s"']*/g
 const ASSIGNMENT = /\b([A-Za-z_][A-Za-z0-9_]{1,63})=(?:"[^"]*"|'[^']*'|\S+)/g
 const AUTH_HEADER = /\b((?:Proxy-)?Authorization|X-Api-Key|X-Auth-Token|Api-Key)\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token|Digest|Negotiate|OAuth|Bot|ApiKey)\s+)?[A-Za-z0-9._~+/=-]{8,}["']?/gi
 const AUTH_SCHEME = /\b(Bearer|Basic|Token|Digest|Negotiate|OAuth|Bot)\s+[A-Za-z0-9._~+/=-]{8,}/gi
@@ -247,7 +251,12 @@ export function redactReviewEvidenceText(value: string): string {
   let text = stripHiddenCharacters(value)
   text = text.replace(URL_PATTERN, (match) => redactedUrl(match))
   text = text.replace(QUOTED_DOUBLE_PATH, "<path>")
-  text = text.replace(POSIX_HOME_PATH, "<path>").replace(WINDOWS_PATH, "<path>").replace(POSIX_PATH, "<path>")
+  text = text.replace(UNC_PATH, "<path>")
+  text = text.replace(FLAG_PATH, "$1$2<path>")
+  text = text.replace(POSIX_FULL_PATH, "$1<path>")
+  text = text.replace(WINDOWS_FULL_PATH, "$1<path>")
+  text = text.replace(POSIX_HOME_PATH, "<path>")
+  text = text.replace(WINDOWS_PATH, "<path>").replace(POSIX_PATH, "<path>")
   text = text.replace(ASSIGNMENT, "$1=<redacted>")
   text = text.replace(AUTH_HEADER, "$1: <redacted>")
   text = text.replace(AUTH_SCHEME, "$1 <redacted>")
@@ -408,8 +417,24 @@ function mdField(value: string, max = 300): string {
   return mdText(clip(redactReviewEvidenceText(value), max))
 }
 
+const SAFE_REPOSITORY = /^https:\/\/github\.com\/[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/[a-z0-9_.-]{1,100}$/
+const SAFE_REF = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/
+
+function safeMdField(value: string, max = 300): string {
+  return SAFE_REPOSITORY.test(value) ? mdText(clip(value, max)) : mdField(value, max)
+}
+
 function codeSpan(value: string, max = 200): string {
   return `\`${neutralizeMention(clip(redactReviewEvidenceText(value), max).replaceAll("|", "\\|").replaceAll("`", "'"))}\``
+}
+
+function hexSpan(value: string): string {
+  return COMMIT.test(value) ? `\`${value}\`` : codeSpan(value)
+}
+
+function safeCodeSpan(value: string, max = 200): string {
+  if (!SAFE_REF.test(value)) return codeSpan(value, max)
+  return `\`${neutralizeMention(clip(value, max).replaceAll("|", "\\|").replaceAll("`", "'"))}\``
 }
 
 function codeCell(argv: string[]): string {
@@ -444,11 +469,11 @@ function headerLines(record: ReviewEvidenceRecord): string[] {
     "",
     "Bound to the exact revision below. Results do not carry over to a later head.",
     "",
-    `- Repository: ${mdField(record.repository)}`,
-    `- Branch: ${codeSpan(record.branch)}`,
-    `- Base: ${codeSpan(record.baseBranch)} at ${codeSpan(record.base)}`,
-    `- Head commit: \`${record.commit}\``,
-    `- Tree: \`${record.tree}\``,
+    `- Repository: ${safeMdField(record.repository)}`,
+    `- Branch: ${safeCodeSpan(record.branch)}`,
+    `- Base: ${safeCodeSpan(record.baseBranch)} at ${hexSpan(record.base)}`,
+    `- Head commit: ${hexSpan(record.commit)}`,
+    `- Tree: ${hexSpan(record.tree)}`,
     `- Pull request: [#${pull.number}](${pull.url}) · [Files changed](${pull.url}/files)`,
     `- Publication request: \`${record.requestID}\``,
     `- Published: ${instant(record.publishedAt)}`,
