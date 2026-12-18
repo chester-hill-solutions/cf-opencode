@@ -416,11 +416,14 @@ async function createSessionHost(
   let closed = false
   // A remote read may resume after retirement. Check this activation at
   // dispatch, without an await between the check and the Settings call.
-  // Requests already sent still need their normal receipt reconciliation.
+  // A sent request may commit after retirement. Only the current owner can
+  // reconcile that effect; don't advance a retired reader on its late reply.
   const settings: SettingsHandle = {
     async fetch(input, init) {
       if (closed) throw new Error("Standalone conversation is closed")
-      return options.settings.fetch(input, init)
+      const response = await options.settings.fetch(input, init)
+      if (closed) throw new Error("Standalone Settings owner retired")
+      return response
     },
   }
   const deliver = async (event: ConversationEvent) => { if (!closed) await options.delivery.event(event) }

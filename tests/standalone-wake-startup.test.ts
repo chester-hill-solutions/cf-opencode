@@ -15,7 +15,7 @@ import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
 import { newTurn, turnDigest } from "../src/turns"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
-import { input, localName, origin } from "./fixtures/fetch-session"
+import { input, localName, origin, sessionRequest } from "./fixtures/fetch-session"
 
 const sessionID = "ses_shared"
 const pending = async () => false
@@ -338,6 +338,7 @@ function usageReader() {
     if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
     throw new Error("Unexpected observation")
   })
+  let advanced = false
   const log = client.experimental.session.log
   client.experimental.session.log = async function* (...args) {
     try {
@@ -347,10 +348,12 @@ function usageReader() {
           await release.promise
         }
         yield item
+        // The consumer asks for another item only after accepting the priced step.
+        if (item.type === "session.step.ended") advanced = true
       }
     } finally { drained.resolve() }
   }
-  return { entered: entered.promise, release: release.resolve, drained: drained.promise, client: () => client }
+  return { advanced: () => advanced, entered: entered.promise, release: release.resolve, drained: drained.promise, client: () => client }
 }
 
 async function usageScope(directory: string, a: Seed) {
@@ -385,10 +388,49 @@ async function usageScope(directory: string, a: Seed) {
   return { rows, owner, settings, requests, close: () => ledger.close() }
 }
 
-test("a retired usage reader cannot report after sibling failure and replacement settlement", async () => {
+type UsageCut = "before dispatch" | "after commit" | "unconfirmed replay"
+
+function delayAcknowledgement(authority: SettingsHandle, cut: UsageCut) {
+  const committed = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let reports = 0
+  const settings: SettingsHandle = {
+    async fetch(url, init) {
+      const response = await authority.fetch(url, init)
+      if (url !== "https://settings/usage" || !response.ok) return response
+      if (++reports === 1 && cut !== "before dispatch") {
+        committed.resolve()
+        await release.promise
+      } else if (cut === "unconfirmed replay") {
+        throw new Error("Replacement receipt unavailable")
+      }
+      return response
+    },
+  }
+  return { settings, committed: committed.promise, release: release.resolve }
+}
+
+async function verifyReplay(
+  scope: Awaited<ReturnType<typeof usageScope>>, status: () => Promise<unknown>, cut: UsageCut,
+) {
+  const sent = cut !== "before dispatch"
+  expect(scope.requests.filter(request => request === "POST /usage")).toHaveLength(sent ? 2 : 1)
+  const uncertain = cut === "unconfirmed replay"
+  expect(scope.requests.filter(request => request === "POST /usage/release")).toHaveLength(uncertain ? 0 : 1)
+  const before = await scope.rows()
+  qualificationLedger(before, scope.owner, uncertain ? "reported" : "settled", sessionID)
+  const receipt = await status()
+  expect(receipt).toMatchObject({ turn: uncertain
+    ? { accounting: { state: "held" }, settlement: { hold: true } }
+    : { state: "completed", accounting: { state: "settled" } } })
+  return { before, receipt }
+}
+
+async function usageRetirement(cut: UsageCut) {
   const directory = await mkdtemp(join(tmpdir(), "wake-usage-"))
   const retired = usageReader()
   const live = usageReader()
+  let delayed
   let scope
   let reopened
   try {
@@ -398,35 +440,52 @@ test("a retired usage reader cannot report after sibling failure and replacement
     const c = await seed(directory, "broken")
     scope = await usageScope(directory, a)
     const settings = new Map<string, SettingsHandle>([b, c].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
-    settings.set(agentSettingsName(a.agent), scope.settings)
+    delayed = delayAcknowledgement(scope.settings, cut)
+    settings.set(agentSettingsName(a.agent), delayed.settings)
+    const sent = cut !== "before dispatch"
+    const stalled = sent ? delayed.committed : retired.entered
+    if (sent) retired.release()
     const base = binding(directory, a, unexpected)
     const reader = (client: typeof retired.client) => ({
       ...base, session: { ...base.session, observation: { client, verifyWorkspace: async () => true } },
     })
-    // The third slot cannot fail until the first reader has a priced step in hand.
-    const barrier = binding(directory, b, async () => { await retired.entered; return [b.receipt] })
+    // The third binding fails only after the selected cut in the first activation.
+    const barrier = binding(directory, b, async () => { await stalled; return [b.receipt] })
     const broken = await openStandaloneConversationStorage(directory, c.key)
     try {
       await broken.storage.put("sessionJob:turn:observe", { ...c.wake, token: "invalid" })
     } finally { await broken.close() }
     const bindings = [reader(retired.client), barrier, binding(directory, c, unexpected)]
     await expect(openStandaloneFetch({ origin, settings, bindings })).rejects.toThrow("Invalid standalone session job")
+    qualificationLedger(await scope.rows(), scope.owner, sent ? "reported" : "held", sessionID)
     live.release()
     reopened = await openStandaloneFetch({ origin, settings, bindings: [reader(live.client)] })
     await live.drained
-    expect(scope.requests.filter(request => request === "POST /usage")).toHaveLength(1)
-    const before = await scope.rows()
-    qualificationLedger(before, scope.owner, "settled", sessionID)
+    expect(live.advanced()).toBe(cut !== "unconfirmed replay")
+    const replacement = await inspect(directory, a)
+    if (cut === "unconfirmed replay") expect(replacement.wake?.kind).toBe("turn:observe")
+    const current = reopened
+    const status = async () => (await current.fetch(sessionRequest(a.agent.tenantID, base.developerToken, "turns/" + a.turnID))).json()
+    const { before, receipt } = await verifyReplay(scope, status, cut)
     scope.requests.length = 0
     retired.release()
+    delayed.release()
     await retired.drained
+    expect(retired.advanced()).toBe(false)
+    expect(await status()).toEqual(receipt)
+    expect(await inspect(directory, a)).toEqual(replacement)
     expect(scope.requests).toEqual([])
     assertNoAccountingWrite(before, await scope.rows())
   } finally {
+    delayed?.release()
     retired.release()
     live.release()
     await reopened?.close()
     await scope?.close()
     await rm(directory, { recursive: true, force: true })
   }
-}, 15_000)
+}
+
+for (const cut of ["before dispatch", "after commit", "unconfirmed replay"] as const) {
+  test("retired usage reader across sibling failure and reopen: " + cut, () => usageRetirement(cut), 15_000)
+}
