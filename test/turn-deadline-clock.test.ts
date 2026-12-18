@@ -4,8 +4,8 @@ import type { Conversation } from "../src/conversation"
 import { ConversationBudgetReservations, type ConversationBudgetReservationsOptions } from "../src/conversation/budget-reservations"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import {
-  advanceTurnDeadlineClock as advance, loadTurnDeadlineClock as load, TURN_DEADLINE_CLOCK_KEY as key,
-  type TurnDeadlineBinding, type TurnDeadlineSample,
+  advanceTurnDeadlineClock as advance, loadTurnDeadlineClock as load, resolveDispatchDeadline,
+  TURN_DEADLINE_CLOCK_KEY as key, type TurnDeadlineBinding, type TurnDeadlineSample,
 } from "../src/conversation/turn-deadline-clock"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
@@ -83,6 +83,49 @@ function interrupted(instance: Conversation, fault: "rollback" | "lost-ack") {
   return { budget, staged: () => staged }
 }
 
+it("accepts only plain trusted dispatch policy fields before binding", () => {
+  expect(resolveDispatchDeadline()).toBeNull()
+  expect(resolveDispatchDeadline({ admin: { enabled: false } })).toBeNull()
+  expect(resolveDispatchDeadline(deadlinePolicy)).toStrictEqual(expectedPolicy)
+  const symbolKey = Symbol("extensionMs")
+  const hidden = Object.defineProperty(
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200 } }, "extensionMs", { value: 60_000 },
+  )
+  const invalid: unknown[] = [
+    null, "deadline", 1, [], new Date(), {},
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200 }, unknown: true },
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200 }, [symbolKey]: true },
+    hidden,
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200, extensionMs: 60_000 } },
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200 }, agent: { grantedExtensionMs: 60_000 } },
+    { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200 }, workOrder: { spendLimitUSD: 1 } },
+  ]
+  for (const input of invalid) {
+    expect(() => resolveDispatchDeadline(input as never)).toThrow(RangeError)
+  }
+})
+
+it("refuses invalid dispatch policy before marking dispatch or writing a clock", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const store = await setup(instance, storage)
+    const turn = newTurn({ state: "accepted", delivery: "queue", digest: "policy-first" })
+    const before = await store.get()
+    const budget = reservations(instance)
+    const invalid = [
+      null,
+      { admin: { enabled: true, maxActiveMs: 100, maxWallMs: 200, extra: 1 } },
+      { workOrder: { stopAfterMs: 1 } },
+    ]
+    for (const policy of invalid) {
+      expect(await budget.markDispatched(reservation, "initial", { turn }, policy as never)).toBe(false)
+      expect(await storage.get(key)).toBeUndefined()
+      expect(await store.get()).toEqual(before)
+    }
+    expect(await budget.markDispatched(reservation, "initial", { turn }, deadlinePolicy)).toBe(true)
+    expect(await storage.get(key)).toMatchObject({ turnID: turn.id, policy: expectedPolicy })
+  })
+})
+
 it("commits the frozen policy with the FIFO head, dispatched hold and observation job exactly once", async () => {
   await runInDurableObject(fixture(), async (instance, { storage }) => {
     const store = await setup(instance, storage)
@@ -158,9 +201,31 @@ it.each([true, false])("keeps the clock private across eviction and passive read
       const response = await instance.fetch(new Request("https://conversation/" + path))
       expect(response.status).toBe(200)
       const body = await response.text()
-      expect(/turnDeadlineClock|deadlinePreview|warnAfterMs|wallAfterMs|completedWaitMs|openQuestions|previousNowMs/.test(body)).toBe(false)
+      expect(/turnDeadlineClock|deadlinePreview|warnAfterMs|steerAfterMs|stopAfterMs|wallAfterMs|completedWaitMs|openQuestions|openApprovals|previousNowMs|reservationDate|extensionMs|grantedExtensionMs/.test(body)).toBe(false)
     }
     expect(await storage.get(key)).toEqual(clock)
+  })
+})
+
+it("refuses forged or extension-like clock records without repairing them", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const initial = await load(storage, binding)
+    if (!initial) throw new Error("missing initial clock")
+    const base = { ...initial, version: 1, previousNowMs: binding.runStartedAt + 100 }
+    const forged = [
+      { ...base, schemaVersion: 2 },
+      { ...base, extensionMs: 60_000 },
+      { ...base, extensions: [{ grantedMs: 60_000 }] },
+      { ...base, policy: { ...base.policy, extensionMs: 60_000 } },
+      { ...base, grantedBy: "untrusted-approver" },
+    ]
+    for (const record of forged) {
+      await storage.put(key, record)
+      expect(await load(storage, binding)).toBeUndefined()
+      expect(await advance(storage, binding, sample(2, 110))).toBeUndefined()
+      expect(await storage.get(key)).toEqual(record)
+    }
   })
 })
 

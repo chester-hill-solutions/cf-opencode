@@ -235,4 +235,43 @@ describe("deadline preview in turn observations", () => {
       deadlinePreview: { due: "steer", activeElapsedMs: now - startedAt, wallElapsedMs: now - startedAt },
     })
   })
+
+  it("keeps public preview boundaries free of private clock, policy and reservation fields", () => {
+    const sensitiveState: ConversationState = {
+      ...active, budgetReservation: { reservationID: "private-hold-id", dispatched: true },
+    }
+    const sensitive: TurnDeadlineContext = {
+      ...context, reservationID: "private-hold-id", previousNowMs: startedAt + 23 * 60_000,
+      completedWaitMs: 4 * 60_000,
+    }
+    const observe = (minutes: number) =>
+      projectTurnObservation(sensitiveState, startedAt + minutes * 60_000, null, sensitive)
+    for (const [minutes, due] of [
+      [23.99, null], [24, "warn"], [33.99, "warn"], [34, "steer"],
+      [43.99, "steer"], [44, "stop"], [45, "stop"],
+    ] as const) {
+      const observed = observe(minutes)
+      expect(observed).toMatchObject({ policy: "observe_and_alert", executionDeadlineEnforced: false })
+      expect(observed.deadlinePreview).toMatchObject({ enforced: false, due, stopReason: due === "stop" ? "active" : null })
+      const serialized = JSON.stringify(observed)
+      for (const hidden of [
+        "private-hold-id", "turnDeadlineClock", "previousNowMs", "completedWaitMs",
+        "openQuestions", "openApprovals", "warnAfterMs", "steerAfterMs", "stopAfterMs", "wallAfterMs",
+      ]) {
+        expect(serialized.includes(hidden)).toBe(false)
+      }
+      const preview = observed.deadlinePreview
+      if (!preview) throw new Error("missing deadline preview")
+      expect(Object.keys(preview).sort()).toEqual([
+        "activeElapsedMs", "asOfMs", "due", "enforced", "remainingActiveMs",
+        "remainingMs", "remainingWallMs", "stopReason", "wallElapsedMs",
+      ])
+    }
+    const waiting = projectTurnObservation(sensitiveState, startedAt + 50 * 60_000, null, {
+      ...sensitive, waiting: { kind: "question", sinceMs: startedAt + 30 * 60_000 },
+    })
+    expect(waiting.deadlinePreview).toMatchObject({
+      due: null, activeElapsedMs: 26 * 60_000, wallElapsedMs: 50 * 60_000,
+    })
+  })
 })
