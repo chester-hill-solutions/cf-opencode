@@ -52,6 +52,7 @@ export interface AccountabilityConversationSnapshot {
   readAt?: string
   unavailable?: Array<{ source: "conversation" | "objective"; reasonCode: string }>
   invalidRecords?: number
+  truncated?: string[]
 }
 
 export interface AccountabilityUsageAggregateRow {
@@ -80,11 +81,12 @@ export interface AccountabilitySettingsSnapshot {
   usageSources?: AccountabilityUsageSourceRow[]
   hold?: AccountabilityUsageHold | null
   retirements?: ReservationRetirement[]
-  cutover?: UsageCutoverReceipt | null
+  cutover?: (UsageCutoverReceipt & { conversationID?: string }) | null
   reconciliations?: OperatorReconciliationReceipt[]
   readAt?: string
   unavailable?: Array<{ reasonCode: string }>
   invalidRecords?: number
+  truncated?: string[]
 }
 
 export interface AccountabilityExportInput {
@@ -122,16 +124,22 @@ async function safeList<T>(
   }
 }
 
+function markTruncated(truncated: string[], reasonCode: string): void {
+  if (!truncated.includes(reasonCode)) truncated.push(reasonCode)
+}
+
 async function readPermissionReceipts(input: {
   storage: ConversationReadStorage
   now: number
   unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>
   invalid: { count: number }
+  truncated: string[]
   expectedConversationID?: string
 }): Promise<PermissionDecisionReceipt[]> {
   try {
     const scan = await scanPermissionDecisionReceipts(input.storage, { now: input.now, limit: 1000 })
-    input.invalid.count += scan.invalid + scan.truncated
+    input.invalid.count += scan.invalid
+    if (scan.truncated > 0) markTruncated(input.truncated, "permission_receipts_truncated")
     if (!input.expectedConversationID) return scan.receipts
     const matched = scan.receipts.filter((receipt) => receipt.conversationID === input.expectedConversationID)
     input.invalid.count += scan.receipts.length - matched.length
@@ -146,9 +154,16 @@ const CHECK_ROW_LIMIT = 10
 const PUBLICATION_HISTORY_LIMIT = 8
 const REVIEW_EVIDENCE_LIMIT = 8
 
-function boundedRows<T>(rows: Map<string, T>, limit: number, invalid: { count: number }): Map<string, T> {
+interface ConversationReaderContext {
+  storage: ConversationReadStorage
+  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>
+  invalid: { count: number }
+  truncated: string[]
+}
+
+function boundedRows<T>(rows: Map<string, T>, limit: number, truncated: string[], reasonCode: string): Map<string, T> {
   if (rows.size <= limit) return rows
-  invalid.count += rows.size - limit
+  markTruncated(truncated, reasonCode)
   return new Map([...rows.entries()].slice(0, limit))
 }
 
@@ -185,24 +200,22 @@ function combineChecks(
   return checks
 }
 
-async function readCheckSources(
-  storage: ConversationReadStorage,
-  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>,
-  invalid: { count: number },
-): Promise<AccountabilityCheckSource[]> {
-  const intents = await safeList<unknown>(storage, "workspaceCheck:", CHECK_ROW_LIMIT + 1)
+async function readCheckSources(context: ConversationReaderContext): Promise<AccountabilityCheckSource[]> {
+  const intents = await safeList<unknown>(context.storage, "workspaceCheck:", CHECK_ROW_LIMIT + 1)
   if (!intents) {
-    unavailable.push({ source: "conversation", reasonCode: "checks_unavailable" })
+    context.unavailable.push({ source: "conversation", reasonCode: "checks_unavailable" })
     return []
   }
-  const executionRows = await safeList<unknown>(storage, "workspaceCheckExecution:", CHECK_ROW_LIMIT + 1)
-  if (!executionRows) unavailable.push({ source: "conversation", reasonCode: "check_executions_unavailable" })
-  const intentMap = boundedRows(intents, CHECK_ROW_LIMIT, invalid)
-  const executions = parseExecutions(executionRows ? boundedRows(executionRows, CHECK_ROW_LIMIT, invalid) : undefined, invalid)
-  return combineChecks(intentMap, executions, invalid)
+  const executionRows = await safeList<unknown>(context.storage, "workspaceCheckExecution:", CHECK_ROW_LIMIT + 1)
+  if (!executionRows) context.unavailable.push({ source: "conversation", reasonCode: "check_executions_unavailable" })
+  const intentMap = boundedRows(intents, CHECK_ROW_LIMIT, context.truncated, "check_rows_truncated")
+  const executionMap = executionRows
+    ? boundedRows(executionRows, CHECK_ROW_LIMIT, context.truncated, "check_rows_truncated") : undefined
+  const executions = parseExecutions(executionMap, context.invalid)
+  return combineChecks(intentMap, executions, context.invalid)
 }
 
-function readPublicationJournal(value: unknown, invalid: { count: number }): PublicationReceipt[] {
+function readPublicationJournal(value: unknown, invalid: { count: number }, truncated: string[]): PublicationReceipt[] {
   if (value === undefined) return []
   if (!Array.isArray(value)) {
     invalid.count++
@@ -210,7 +223,7 @@ function readPublicationJournal(value: unknown, invalid: { count: number }): Pub
   }
   let entries = value
   if (entries.length > PUBLICATION_HISTORY_LIMIT) {
-    invalid.count += entries.length - PUBLICATION_HISTORY_LIMIT
+    markTruncated(truncated, "publication_history_truncated")
     entries = entries.slice(0, PUBLICATION_HISTORY_LIMIT)
   }
   const receipts: PublicationReceipt[] = []
@@ -229,52 +242,45 @@ function readPublicationJournal(value: unknown, invalid: { count: number }): Pub
   return receipts
 }
 
-async function readPublications(
-  storage: ConversationReadStorage,
-  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>,
-  invalid: { count: number },
-): Promise<PublicationReceipt[]> {
+async function readPublications(context: ConversationReaderContext): Promise<PublicationReceipt[]> {
   try {
+    const latest = await context.storage.get("workspacePublication")
     const byID = new Map<string, PublicationReceipt>()
-    for (const receipt of readPublicationJournal(await storage.get("workspacePublicationJournal"), invalid)) {
-      byID.set(receipt.requestID, receipt)
-    }
-    const latest = await storage.get("workspacePublication")
     if (latest !== undefined) {
       try {
         const receipt = parsePublicationReceipt(latest)
         byID.set(receipt.requestID, receipt)
       } catch {
-        invalid.count++
+        context.invalid.count++
       }
+    }
+    const journal = readPublicationJournal(await context.storage.get("workspacePublicationJournal"), context.invalid, context.truncated)
+    for (const receipt of journal) {
+      if (!byID.has(receipt.requestID)) byID.set(receipt.requestID, receipt)
     }
     const receipts = [...byID.values()]
     if (receipts.length > PUBLICATION_HISTORY_LIMIT) {
-      invalid.count += receipts.length - PUBLICATION_HISTORY_LIMIT
+      markTruncated(context.truncated, "publication_history_truncated")
       return receipts.slice(0, PUBLICATION_HISTORY_LIMIT)
     }
     return receipts
   } catch {
-    unavailable.push({ source: "conversation", reasonCode: "publication_unavailable" })
+    context.unavailable.push({ source: "conversation", reasonCode: "publication_unavailable" })
     return []
   }
 }
 
-async function readReviewEvidence(
-  storage: ConversationReadStorage,
-  unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>,
-  invalid: { count: number },
-): Promise<ReviewEvidenceRecord[]> {
+async function readReviewEvidence(context: ConversationReaderContext): Promise<ReviewEvidenceRecord[]> {
   try {
-    const raw = await storage.get("workspaceReviewEvidence")
+    const raw = await context.storage.get("workspaceReviewEvidence")
     if (raw === undefined) return []
     if (!Array.isArray(raw)) {
-      invalid.count++
+      context.invalid.count++
       return []
     }
     let entries = raw
     if (entries.length > REVIEW_EVIDENCE_LIMIT) {
-      invalid.count += entries.length - REVIEW_EVIDENCE_LIMIT
+      markTruncated(context.truncated, "review_evidence_truncated")
       entries = entries.slice(0, REVIEW_EVIDENCE_LIMIT)
     }
     const records: ReviewEvidenceRecord[] = []
@@ -282,12 +288,12 @@ async function readReviewEvidence(
       try {
         records.push(parseReviewEvidenceRecord(value))
       } catch {
-        invalid.count++
+        context.invalid.count++
       }
     }
     return records
   } catch {
-    unavailable.push({ source: "conversation", reasonCode: "review_evidence_unavailable" })
+    context.unavailable.push({ source: "conversation", reasonCode: "review_evidence_unavailable" })
     return []
   }
 }
@@ -301,17 +307,20 @@ export async function readConversationAccountabilitySource(
   const now = options.now ?? Date.now()
   const unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }> = []
   const invalid = { count: 0 }
+  const truncated: string[] = []
+  const context: ConversationReaderContext = { storage, unavailable, invalid, truncated }
   const [decisionReceipts, checks, publications, reviewEvidence] = await Promise.all([
-    readPermissionReceipts({ storage, now, unavailable, invalid, ...(options.accountingConversationID ? { expectedConversationID: options.accountingConversationID } : {}) }),
-    readCheckSources(storage, unavailable, invalid),
-    readPublications(storage, unavailable, invalid),
-    readReviewEvidence(storage, unavailable, invalid),
+    readPermissionReceipts({ storage, now, unavailable, invalid, truncated, ...(options.accountingConversationID ? { expectedConversationID: options.accountingConversationID } : {}) }),
+    readCheckSources(context),
+    readPublications(context),
+    readReviewEvidence(context),
   ])
   return {
     state, decisionReceipts, checks, publications, reviewEvidence,
     ...(options.readAt ? { readAt: options.readAt } : {}),
     ...(unavailable.length ? { unavailable } : {}),
     ...(invalid.count ? { invalidRecords: invalid.count } : {}),
+    ...(truncated.length ? { truncated } : {}),
   }
 }
 
@@ -377,12 +386,13 @@ function cutoverIdentity(value: Record<string, unknown>) {
   return { cutoverID, sessionID, throughSeq, expectedSnapshotID: expected, createdAt }
 }
 
-function validCutover(value: unknown): UsageCutoverReceipt | null {
+function validCutover(value: unknown, conversationID: string): (UsageCutoverReceipt & { conversationID: string }) | null {
   if (!isRecord(value) || value.historicalUsageUnreconciled !== true) return null
+  if (value.conversationID !== undefined && value.conversationID !== conversationID) return null
   const openingBalances = validOpeningBalances(value.openingBalances)
   const identity = cutoverIdentity(value)
   if (!openingBalances || !identity) return null
-  return { ...identity, openingBalances, historicalUsageUnreconciled: true }
+  return { ...identity, conversationID, openingBalances, historicalUsageUnreconciled: true }
 }
 
 function validOpening(value: unknown): { date: string; costUSD: number; input: number; output: number } | null {
@@ -578,9 +588,13 @@ function holdFrom(holdRaw: unknown, conversationID: string, invalid: { count: nu
   return hold
 }
 
-function cutoverFrom(cutoverRaw: unknown, invalid: { count: number }): UsageCutoverReceipt | null {
+function cutoverFrom(
+  cutoverRaw: unknown,
+  conversationID: string,
+  invalid: { count: number },
+): (UsageCutoverReceipt & { conversationID: string }) | null {
   if (cutoverRaw === undefined) return null
-  const cutover = validCutover(cutoverRaw)
+  const cutover = validCutover(cutoverRaw, conversationID)
   if (!cutover) invalid.count++
   return cutover
 }
@@ -612,7 +626,7 @@ export async function readSettingsAccountabilitySource(
     usageSources: readUsageSources(sources, scope),
     hold: holdFrom(holdRaw, conversationID, invalid),
     retirements: readRetirements(retirements, conversationID, invalid),
-    cutover: cutoverFrom(cutoverRaw, invalid),
+    cutover: cutoverFrom(cutoverRaw, conversationID, invalid),
     reconciliations: readReconciliations(reconciliations, conversationID, invalid),
     ...(input.readAt ? { readAt: input.readAt } : {}),
     ...(invalid.count ? { invalidRecords: invalid.count } : {}),

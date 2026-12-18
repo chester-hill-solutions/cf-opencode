@@ -353,6 +353,7 @@ const usageCutoverRecord = z.strictObject({
   ...recordBase,
   kind: z.literal("usage.cutover"),
   payload: z.strictObject({
+    conversationID: boundedId,
     cutoverID: boundedId,
     sessionID: boundedId,
     throughSeq: nonNegativeInt,

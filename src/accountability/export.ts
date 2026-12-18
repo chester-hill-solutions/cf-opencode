@@ -3,9 +3,10 @@ import { AccountabilityExportError } from "./errors"
 import { isComplete, deriveUnknowns, expectedSourceStatus } from "./redact"
 import {
   projectCheck, projectObjectiveLinks, projectPermissionDecisions, projectPublication,
-  projectRepositoryBinding, projectReviewEvidence, projectSettlement, projectTurns,
-  type ProjectionContext,
+  projectRepositoryBinding, projectReviewEvidence, projectTurns,
+  type ProjectionContext, type ProjectionResult,
 } from "./project"
+import { projectSettlement } from "./project-settlement"
 import { projectPolicy } from "./project-policy"
 import { projectSettings } from "./project-settings"
 import {
@@ -122,6 +123,18 @@ export function recordInRange(record: AccountabilityRecord, range: TimeRange): b
   return TIMELESS_RECORD_KINDS.has(record.kind)
 }
 
+function pushGapList(input: {
+  gaps: AccountabilityGap[]
+  source: AccountabilityGap["source"]
+  kind: AccountabilityGap["kind"]
+  reasonCodes: readonly string[]
+  range: TimeRange
+}): void {
+  for (const reasonCode of input.reasonCodes) {
+    input.gaps.push({ source: input.source, kind: input.kind, reasonCode, from: input.range.from, to: input.range.to })
+  }
+}
+
 function buildGaps(
   input: AccountabilityExportInput,
   range: TimeRange,
@@ -131,9 +144,9 @@ function buildGaps(
   for (const entry of input.conversation.unavailable ?? []) {
     gaps.push({ source: entry.source, kind: "source_unavailable", reasonCode: entry.reasonCode, from: range.from, to: range.to })
   }
-  for (const entry of input.settings.unavailable ?? []) {
-    gaps.push({ source: "settings", kind: "source_unavailable", reasonCode: entry.reasonCode, from: range.from, to: range.to })
-  }
+  pushGapList({ gaps, source: "settings", kind: "source_unavailable", reasonCodes: (input.settings.unavailable ?? []).map((entry) => entry.reasonCode), range })
+  pushGapList({ gaps, source: "conversation", kind: "truncated", reasonCodes: input.conversation.truncated ?? [], range })
+  pushGapList({ gaps, source: "settings", kind: "truncated", reasonCodes: input.settings.truncated ?? [], range })
   if (counts.conversation > 0) {
     gaps.push({ source: "conversation", kind: "invalid_source_record", reasonCode: "conversation_source_record_invalid", from: range.from, to: range.to })
   }
@@ -167,6 +180,14 @@ function collectProjected(
   return invalid
 }
 
+function safely(task: () => ProjectionResult<AccountabilityRecord>): ProjectionResult<AccountabilityRecord> {
+  try {
+    return task()
+  } catch {
+    return { record: null, invalid: true }
+  }
+}
+
 async function collectPolicyRecords(
   input: AccountabilityExportInput,
   ctx: ProjectionContext,
@@ -174,9 +195,13 @@ async function collectPolicyRecords(
 ): Promise<number> {
   const policy = input.settings.policy
   if (!policy) throw new AccountabilityExportError("missing_part")
-  const projected = await projectPolicy(ctx, policy)
-  if (projected.record) records.push(projected.record)
-  return projected.invalid ? 1 : 0
+  try {
+    const projected = await projectPolicy(ctx, policy)
+    if (projected.record) records.push(projected.record)
+    return projected.invalid ? 1 : 0
+  } catch {
+    return 1
+  }
 }
 
 function collectConversationRecords(
@@ -186,13 +211,13 @@ function collectConversationRecords(
 ): number {
   const conversation = input.conversation
   const state = conversation.state
-  const binding = projectRepositoryBinding(ctx, state)
-  const settlement = projectSettlement(ctx, state)
+  const binding = safely(() => projectRepositoryBinding(ctx, state))
+  const settlement = safely(() => projectSettlement(ctx, state))
   const turns = projectTurns(ctx, state)
   const receipts = projectPermissionDecisions(ctx, conversation.decisionReceipts ?? [])
-  const checks = (conversation.checks ?? []).map((check, index) => projectCheck(ctx, check, index))
-  const publications = (conversation.publications ?? []).map((item, index) => projectPublication(ctx, item, index))
-  const reviews = (conversation.reviewEvidence ?? []).map((item, index) => projectReviewEvidence(ctx, item, index))
+  const checks = (conversation.checks ?? []).map((check, index) => safely(() => projectCheck(ctx, check, index)))
+  const publications = (conversation.publications ?? []).map((item, index) => safely(() => projectPublication(ctx, item, index)))
+  const reviews = (conversation.reviewEvidence ?? []).map((item, index) => safely(() => projectReviewEvidence(ctx, item, index)))
   records.push(...turns.records, ...receipts.records)
   let invalid = turns.invalid + receipts.invalid
   invalid += collectProjected(records, [binding, settlement])
@@ -240,13 +265,21 @@ async function collectRecords(input: AccountabilityExportInput, ctx: ProjectionC
   invalid.settings += await collectPolicyRecords(input, ctx, candidates)
   invalid.conversation += collectConversationRecords(input, ctx, candidates)
   if (input.conversation.objectiveLinks !== undefined) {
-    const links = projectObjectiveLinks(ctx, input.conversation.objectiveLinks)
-    candidates.push(...links.records)
-    invalid.objective += links.invalid
+    if (Array.isArray(input.conversation.objectiveLinks)) {
+      const links = projectObjectiveLinks(ctx, input.conversation.objectiveLinks)
+      candidates.push(...links.records)
+      invalid.objective += links.invalid
+    } else {
+      invalid.objective += 1
+    }
   }
-  const settings = projectSettings(ctx, input.settings)
-  candidates.push(...settings.records)
-  invalid.settings += settings.invalid
+  try {
+    const settings = projectSettings(ctx, input.settings)
+    candidates.push(...settings.records)
+    invalid.settings += settings.invalid
+  } catch {
+    invalid.settings += 1
+  }
   return { records: validateCandidates(candidates, invalid), invalid }
 }
 

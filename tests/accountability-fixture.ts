@@ -260,7 +260,7 @@ function buildAccountabilityFixture(): AccountabilityExportInput {
       hold: { conversationID: ACCOUNTABILITY_ID, reservationID: "res-1", date: "2026-12-18", costUSD: 0.5 },
       retirements: [{ conversationID: ACCOUNTABILITY_ID, reservationID: "res-old", date: "2026-12-17", reason: "released", retiredAt: ACCOUNTABILITY_T0 - 1000, released: true }],
       cutover: {
-        cutoverID: "cut-1", sessionID: "ses_0", throughSeq: 3, expectedSnapshotID: "snap-1",
+        conversationID: ACCOUNTABILITY_ID, cutoverID: "cut-1", sessionID: "ses_0", throughSeq: 3, expectedSnapshotID: "snap-1",
         openingBalances: [{ date: "2026-12-17", costUSD: 0.1, input: 1, output: 2 }],
         createdAt: ACCOUNTABILITY_T0 - 2000, historicalUsageUnreconciled: true,
       },

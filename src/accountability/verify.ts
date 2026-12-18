@@ -119,6 +119,21 @@ function checkRecordScope(envelope: AccountabilityEnvelope, errors: Verification
   }
 }
 
+function embeddedTimes(record: AccountabilityRecord): string[] {
+  if (record.kind === "policy.snapshot") return record.payload.updatedAt ? [record.payload.updatedAt] : []
+  if (record.kind !== "usage.settlement") return []
+  const times: string[] = []
+  const progress = record.payload.progress
+  if (progress) {
+    for (const value of [progress.pausedAt, progress.lastAttemptAt, progress.nextRetryAt]) {
+      if (value) times.push(value)
+    }
+  }
+  if (record.payload.closedTurn) times.push(record.payload.closedTurn.at)
+  if (record.payload.operatorReconciliation) times.push(record.payload.operatorReconciliation.createdAt)
+  return times
+}
+
 function checkRecordTimes(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const range: TimeRange = { from: envelope.bundle.filters.from, to: envelope.bundle.filters.to }
   for (const record of envelope.records) {
@@ -126,8 +141,18 @@ function checkRecordTimes(envelope: AccountabilityEnvelope, errors: Verification
       errors.push(error("record_out_of_range", "Record timestamp or date is outside the bundle range"))
       continue
     }
-    if (record.occurredAt === null && payloadDate(record) === null && !isTimelessRecord(record)) {
-      errors.push(error("record_timestamp_missing", "Record has no source timestamp or date"))
+    const embedded = embeddedTimes(record)
+    const embeddedOutside = embedded.some((time) =>
+      (range.from !== null && time < range.from) || (range.to !== null && time > range.to))
+    if (embeddedOutside) {
+      errors.push(error("record_out_of_range", "Embedded record timestamp is outside the bundle range"))
+      continue
+    }
+    if (record.occurredAt === null && payloadDate(record) === null) {
+      if (!isTimelessRecord(record)) errors.push(error("record_timestamp_missing", "Record has no source timestamp or date"))
+      else if (embedded.length > 0) {
+        errors.push(error("record_timestamp_inconsistent", "Timeless record carries an embedded timestamp without occurredAt"))
+      }
     }
   }
 }
@@ -283,15 +308,23 @@ function checkRedactions(envelope: AccountabilityEnvelope, errors: VerificationE
   }
 }
 
+function requiredRedactionField(record: AccountabilityRecord): string | null {
+  if (record.kind === "policy.snapshot") return "payload.permissions.lists"
+  if (record.kind === "evidence.check" && record.payload.argv === null) return "payload.argv"
+  if (record.kind === "decision.permission") return "payload.action"
+  return null
+}
+
+function hasRedaction(record: AccountabilityRecord, field: string): boolean {
+  return (record.redactions ?? []).some((entry) => entry.field === field)
+}
+
 function checkRequiredRedactions(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   if (envelope.bundle.filters.contentMode !== "metadata") return
   for (const record of envelope.records) {
-    if (record.kind === "policy.snapshot" && !(record.redactions ?? []).some((entry) => entry.field === "payload.permissions.lists")) {
-      errors.push(error("redaction_missing", "Metadata policy snapshot must declare omitted permission patterns"))
-    }
-    if (record.kind === "evidence.check" && record.payload.argv === null &&
-      !(record.redactions ?? []).some((entry) => entry.field === "payload.argv")) {
-      errors.push(error("redaction_missing", "Metadata check record must declare omitted argv"))
+    const field = requiredRedactionField(record)
+    if (field && !hasRedaction(record, field)) {
+      errors.push(error("redaction_missing", "Metadata record is missing a required redaction marker"))
     }
   }
 }

@@ -37,10 +37,17 @@ source-owned receipt in the Conversation Durable Object:
   workspace check/review/publication receipt shapes, repository binding and
   supplied objective links. `metadata` mode omits decision-class fields
   (policy patterns, internet hosts, check argv, PR/comment URLs, permission
-  action) with explicit redaction markers; `decisions` mode includes bounded
-  action labels and those bounded fields. Raw prompts/replies, queue text, turn
+  action) with explicit redaction markers (permission action marker is
+  unconditional in metadata); `decisions` mode includes bounded action labels
+  and those bounded fields. Raw prompts/replies, queue text, turn
   error/settlement text, check logs, tool resources/paths, inspection paths,
-  memory/team/API keys and credential values are never projected.
+  memory/team/API keys and credential values are never projected. Publication,
+  review-evidence and check sources are validated with their existing strict
+  parsers; turn/settlement nested shapes, cutover opening balances (whole
+  array, max 64, every item valid UTC date/shape/nonnegative amounts), strict
+  argv/review-check lists and booleans reject malformed data as invalid-record
+  gaps instead of throwing, slicing or coercing. Authoritative publication
+  receipts are kept ahead of bounded history.
 - **Scope and validity binding:** every embedded conversation ID (decision
   receipt, usage row/source, hold, retirement, reconciliation) must equal
   `scope.accountingConversationID`, otherwise it is counted invalid and the
@@ -97,23 +104,27 @@ source-owned receipt in the Conversation Durable Object:
 ## Tests and checks (local)
 
 - `bun test tests/accountability-bundle.test.ts tests/accountability-permission-receipts.test.ts`:
-  21 passed (277 assertions) — deterministic canonical bytes/digests including
+  27 passed (355 assertions) — deterministic canonical bytes/digests including
   dangerous keys/sparse arrays and code-unit-vs-locale ordering, pinned
   verifier, tamper/reorder/truncation/wrong-version/extra-field/missing-part/
   wrong-scope/wrong-pin/one-sided-range refusal, positive fixture marker-secret
   injection with absence scans, metadata/decisions redaction declarations
   including permission action and verifier rejection of non-null metadata
-  payload action, out-of-range occurredAt and null-occurredAt payload-date
-  re-sign refusal, metadata-leak/canary and multiple FORBIDDEN-marker refusals
-  without echo, scope relabeling/embedded-ID binding, duplicate-ID conflict
-  counting, malformed-field and long/slash-ID invalid gaps,
-  status/completeness invariant and per-source/64-total gap-overflow refusals,
-  unknown cost/hold/unreconciled fidelity, bounded readers including
-  malformed permission/publication/review/check rows, over-limit history and
-  >10 check intents/executions plus >8 review-evidence entries, inventory
-  refusal, transactional/idempotent concurrent receipt writes, malformed prune,
-  outside-window refusal, default 64-receipt/30-day bounds, strict action
-  schema, and offline CLI valid/wrong-pin/scope/tampered/invalid JSON behavior.
+  payload action, missing required metadata action marker refusal, out-of-range
+  occurredAt and null-occurredAt payload-date re-sign refusal plus embedded
+  policy/settlement timestamp range checks, metadata-leak/canary and multiple
+  FORBIDDEN-marker refusals without echo, scope relabeling/embedded-ID binding
+  including cutover, duplicate-ID conflict counting, malformed nested-object/
+  array/cutover-opening-balance/field/boolean and long/slash-ID invalid gaps,
+  strict argv/review-list and boolean rejection, status/completeness invariant
+  and per-source/64-total gap-overflow refusals, distinct truncated-gap
+  handling, publication latest precedence, unknown cost/hold/unreconciled
+  fidelity, bounded readers including malformed permission/publication/review/
+  check rows, over-limit history and >10 check intents/executions plus >8
+  review-evidence entries, inventory refusal, transactional/idempotent
+  concurrent receipt writes, malformed prune, outside-window refusal, default
+  64-receipt/30-day bounds, strict action schema, and offline CLI valid/
+  wrong-pin/scope/tampered/invalid JSON behavior.
 - Worker (`bunx vitest run test/accountability-permission-receipts.test.ts
   test/permission-reply.test.ts test/control-plane.test.ts
   test/questions.test.ts test/reset.test.ts test/interactivity.test.ts
@@ -130,7 +141,7 @@ source-owned receipt in the Conversation Durable Object:
 - `bun run check:strict-types`: 189 existing gold compiler diagnostics, no new
   debt (after installing locked runtime dependencies and generating the two
   local probe bundles; local-only).
-- `bun run check:lint-ratchet`: 1656 files, 868 existing identities, no new
+- `bun run check:lint-ratchet`: 1657 files, 868 existing identities, no new
   debt; scoped ESLint has no new warnings in new or edited files.
 - `bun run check:dry`: 51/30 clones and 433/270 duplicated lines (at baseline).
 - `bun run check:telemetry`, `bun run check:file-size`,
@@ -184,4 +195,10 @@ source-owned receipt in the Conversation Durable Object:
 - **Known source limits are declared** in manifest source retention strings:
   turns 50/72h, events 200, checks 10, publication/review 8, decision receipts
   64/30d, usage 30d, holds/retirements/cutover retained until reconciled;
-  readings are not a global cross-store transaction.
+  readings are not a global cross-store transaction. Reader over-limit drops
+  emit distinct `truncated` gaps (`permission_receipts_truncated`,
+  `publication_history_truncated`, `check_rows_truncated`,
+  `review_evidence_truncated`); malformed source rows emit
+  `invalid_source_record` gaps. Cutover opening balances are strict whole-array
+  validation; nested snapshot shapes/lists/booleans are validated per-record;
+  metadata permission records always carry the action redaction marker.

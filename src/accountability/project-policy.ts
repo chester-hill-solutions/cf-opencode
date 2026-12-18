@@ -3,26 +3,15 @@ import { canonicalJson } from "./canonical"
 import { bounded, finiteAmount, isoFromMs, nonNegativeInt, redaction, type AccountabilityRedaction } from "./redact"
 import type { AccountabilityRecord } from "./schema"
 import type { HarnessSettings } from "../settings"
-import { base, type ProjectionContext, type ProjectionResult } from "./project"
-
-function strictBoundedList(value: unknown, maxLength: number, maxEach: number): string[] | null {
-  if (!Array.isArray(value) || value.length > maxLength) return null
-  const output: string[] = []
-  for (const item of value) {
-    const text = bounded(item, maxEach)
-    if (!text) return null
-    output.push(text)
-  }
-  return output
-}
+import { base, strictStringList, type ProjectionContext, type ProjectionResult } from "./project"
 
 function policyPermissionLists(policy: HarnessSettings) {
   const raw = policy.permissions as unknown
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
   const record = raw as Record<string, unknown>
-  const allow = strictBoundedList(record.allow, 200, 200)
-  const ask = strictBoundedList(record.ask, 200, 200)
-  const deny = strictBoundedList(record.deny, 200, 200)
+  const allow = strictStringList(record.allow, 200, 200)
+  const ask = strictStringList(record.ask, 200, 200)
+  const deny = strictStringList(record.deny, 200, 200)
   return allow && ask && deny ? { allow, ask, deny } : null
 }
 
@@ -62,7 +51,7 @@ function policyInternetValue(policy: HarnessSettings): { ok: boolean; value: Pro
   if (!internet || typeof internet !== "object" || Array.isArray(internet)) return { ok: false, value: { mode: null, hostCount: 0, hosts: null } }
   const raw = internet as Record<string, unknown>
   const mode = internetMode(raw.mode)
-  const hosts = strictBoundedList(raw.hosts, 32, 200)
+  const hosts = strictStringList(raw.hosts, 32, 200)
   if (mode === null || !hosts) return { ok: false, value: { mode: null, hostCount: 0, hosts: null } }
   return { ok: true, value: { mode, hostCount: hosts.length, hosts } }
 }

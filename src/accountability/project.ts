@@ -1,7 +1,6 @@
 import {
   actionLabel,
   bounded,
-  finiteAmount,
   isoFromMs,
   nonNegativeInt,
   redaction,
@@ -15,10 +14,10 @@ import type {
 import { permissionDecisionReceiptSchema, type PermissionDecisionReceipt } from "./permission-receipts"
 import type { ConversationState } from "../state"
 import { parseWorkspaceRepositoryBinding, parseWorkspaceRepositoryImportIdentity } from "../workspace-repository"
-import type { PublicationReceipt } from "../workspace-publication-contract"
-import type { ReviewEvidenceRecord } from "../workspace-review-evidence"
-import type { WorkspaceCheckIntent } from "../workspace-check"
-import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
+import { parsePublicationReceipt, type PublicationReceipt } from "../workspace-publication-contract"
+import { parseReviewEvidenceRecord, type ReviewEvidenceRecord } from "../workspace-review-evidence"
+import { parseWorkspaceCheckIntent, type WorkspaceCheckIntent, type WorkspaceCheckLog } from "../workspace-check"
+import { parseWorkspaceCheckExecution, type WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import {
   stateTurns,
   type AccountabilityCheckSource,
@@ -83,20 +82,27 @@ function textOrUnknown(value: unknown): string {
   return bounded(value) ?? "unknown"
 }
 
-function nullableIso(value: unknown): string | null {
+export function nullableIso(value: unknown): string | null {
   return isoFromMs(value)
 }
 
-function optionalBounded(value: unknown, max = 256): string | null {
+export function optionalBounded(value: unknown, max = 256): string | null {
   return bounded(value, max)
 }
 
-function listOfBounded(values: unknown, maxLength: number, maxEach: number): string[] {
-  if (!Array.isArray(values)) return []
-  return values.slice(0, maxLength).flatMap((item) => {
-    const value = bounded(item, maxEach)
-    return value ? [value] : []
-  })
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+export function strictStringList(value: unknown, maxLength: number, maxEach: number): string[] | null {
+  if (!Array.isArray(value) || value.length > maxLength) return null
+  const output: string[] = []
+  for (const item of value) {
+    const text = bounded(item, maxEach)
+    if (!text) return null
+    output.push(text)
+  }
+  return output
 }
 
 
@@ -152,8 +158,10 @@ function objectiveRevision(value: AccountabilityObjectiveLink["revision"]): numb
 }
 
 function objectiveRecord(ctx: ProjectionContext, link: AccountabilityObjectiveLink, index: number): AccountabilityRecord | null {
+  if (!isRecord(link)) return null
   const objectiveID = bounded(link.objectiveID)
   if (!objectiveID) return null
+  if (link.revision !== undefined && link.revision !== null && nonNegativeInt(link.revision) === null) return null
   const revision = objectiveRevision(link.revision)
   return {
     ...base(ctx, {
@@ -219,6 +227,75 @@ function turnBlocked(blocked: NonNullable<ConversationState["turns"] extends Arr
 
 type TurnEntry = NonNullable<ConversationState["turns"]>[number]
 
+export function validOptionalBoolean(value: unknown): boolean {
+  return value === undefined || typeof value === "boolean"
+}
+
+export function validOptionalTime(value: unknown): boolean {
+  return value === undefined || isoFromMs(value) !== null
+}
+
+function validOptionalStrings(record: Record<string, unknown>, keys: readonly string[], max = 256): boolean {
+  return keys.every((key) => record[key] === undefined || bounded(record[key], max) !== null)
+}
+
+function validTurnConfiguration(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  const validVersion = value.settingsVersion === undefined || nonNegativeInt(value.settingsVersion) !== null
+  return validVersion && validOptionalStrings(value, ["fingerprint"], 200)
+}
+
+function validTurnCancellation(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  const booleans = ["requested", "observedStop", "settled", "verified"].every((key) => validOptionalBoolean(value[key]))
+  return booleans && validOptionalTime(value.requestedAt) && validOptionalTime(value.observedAt)
+}
+
+function validTurnRecovery(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  return validOptionalBoolean(value.available) && validOptionalBoolean(value.restored) &&
+    validOptionalStrings(value, ["fromTurnID"]) && validOptionalTime(value.verifiedAt)
+}
+
+function validTurnInspection(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  if (!bounded(value.bindingID) || isoFromMs(value.expiresAt) === null || !Array.isArray(value.uses)) return false
+  return value.uses.every((use) => isRecord(use) && typeof use.requestID === "string" &&
+    validOptionalTime(use.acknowledgedAt) && validOptionalTime(use.authorizedAt))
+}
+
+function validTurnBlocked(value: unknown): boolean {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  return value.code === "quota_exceeded" && validOptionalBoolean(value.unknown)
+}
+
+function validTurnCore(value: Record<string, unknown>): boolean {
+  const delivery = value.delivery === "queue" || value.delivery === "steer" || value.delivery === "interrupt"
+  return bounded(value.id) !== null && turnState(value.state) !== null && isoFromMs(value.acceptedAt) !== null &&
+    delivery && typeof value.digest === "string"
+}
+
+function validTurnOptional(value: Record<string, unknown>): boolean {
+  return validOptionalStrings(value, ["sessionID", "reservationID", "admissionFailure", "failureReason"]) &&
+    validOptionalStrings(value, ["requestedModel", "appliedModel"], 200) && validOptionalTime(value.startedAt) &&
+    validOptionalTime(value.finishedAt) && validOptionalBoolean(value.repositoryUsageUnknown) &&
+    (value.observedOutcome === undefined || observedOutcome(value.observedOutcome) !== null)
+}
+
+function validTurnNested(value: Record<string, unknown>): boolean {
+  return validTurnConfiguration(value.configuration) && validTurnCancellation(value.cancellation) &&
+    validTurnRecovery(value.recovery) && validTurnInspection(value.repositoryInspection) && validTurnBlocked(value.blocked)
+}
+
+function validTurn(value: unknown): value is TurnEntry {
+  return isRecord(value) && validTurnCore(value) && validTurnOptional(value) && validTurnNested(value)
+}
+
 function turnPayload(turn: TurnEntry, acceptedAt: string, id: string, state: TurnStateValue) {
   return {
     turnID: id,
@@ -249,13 +326,13 @@ export function projectTurns(ctx: ProjectionContext, state: ConversationState): 
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const [index, turn] of stateTurns(state).entries()) {
-    const acceptedAt = isoFromMs(turn.acceptedAt)
-    const id = bounded(turn.id)
-    const turnStateValue = turnState(turn.state)
-    if (!acceptedAt || !id || !turnStateValue) {
+    if (!validTurn(turn)) {
       invalid++
       continue
     }
+    const acceptedAt = isoFromMs(turn.acceptedAt) as string
+    const id = bounded(turn.id) as string
+    const turnStateValue = turnState(turn.state) as TurnStateValue
     records.push({
       ...base(ctx, {
         recordID: `turn.lifecycle:conversation:${id}`,
@@ -281,86 +358,6 @@ function observedOutcome(value: unknown): "completed" | "failed" | "unknown" | n
   return value === "completed" || value === "failed" || value === "unknown" ? value : null
 }
 
-function hasSettlement(state: ConversationState): boolean {
-  return state.settlementError !== undefined || state.closedTurn !== undefined ||
-    state.budgetReservation !== undefined || state.operatorReconciliation !== undefined || state.settlementProgress !== undefined
-}
-
-function settlementOccurredAt(state: ConversationState): string | null {
-  const paused = isoFromMs(state.settlementProgress?.pausedAt)
-  if (paused) return paused
-  const closed = isoFromMs(state.closedTurn?.at)
-  if (closed) return closed
-  return isoFromMs(state.operatorReconciliation?.createdAt)
-}
-
-function settlementStateValue(state: ConversationState): "paused" | "closed" | "hold" | "reconciled" {
-  if (state.settlementError !== undefined) return "paused"
-  if (state.closedTurn !== undefined) return "closed"
-  if (state.budgetReservation !== undefined) return "hold"
-  return "reconciled"
-}
-
-function settlementProgress(progress: ConversationState["settlementProgress"]) {
-  if (!progress) return null
-  return {
-    pausedAt: nullableIso(progress.pausedAt), lastAttemptAt: nullableIso(progress.lastAttemptAt),
-    attempts: nonNegativeInt(progress.attempts), nextRetryAt: nullableIso(progress.nextRetryAt),
-    exhausted: progress.exhausted === true,
-  }
-}
-
-function settlementClosedTurn(closed: ConversationState["closedTurn"]) {
-  if (!closed) return null
-  const at = isoFromMs(closed.at)
-  if (!at) return null
-  return { at, reason: closed.reason, sessionID: optionalBounded(closed.sessionID) }
-}
-
-function settlementReconciliation(marker: ConversationState["operatorReconciliation"]) {
-  if (!marker) return null
-  const createdAt = isoFromMs(marker.createdAt)
-  if (!createdAt) return null
-  return {
-    receiptID: textOrUnknown(marker.receiptID), reservationID: textOrUnknown(marker.reservationID),
-    kind: marker.kind, createdAt, usageDate: marker.usageDate, actualCostUSD: finiteAmount(marker.actualCostUSD),
-  }
-}
-
-function settlementRepositoryUsageUnknown(state: ConversationState): boolean {
-  const active = state.turnID ? stateTurns(state).find((turn) => turn.id === state.turnID) : undefined
-  return active?.repositoryUsageUnknown === true
-}
-
-export function projectSettlement(ctx: ProjectionContext, state: ConversationState): ProjectionResult<AccountabilityRecord> {
-  if (!hasSettlement(state)) return { record: null, invalid: false }
-  const reservation = state.budgetReservation
-  const record: AccountabilityRecord = {
-    ...base(ctx, {
-      recordID: `usage.settlement:conversation:${bounded(state.turnID) ?? bounded(state.sessionID) ?? "current"}`,
-      occurredAt: settlementOccurredAt(state),
-      recordedAt: null,
-      source: { store: "conversation", pointer: "state.settlement", schema: "ConversationState.settlement" },
-      redactions: state.settlementError !== undefined
-        ? [redaction("settlement.reason", "content", "omit_freeform_reason")] : [],
-    }),
-    kind: "usage.settlement",
-    payload: {
-      state: settlementStateValue(state),
-      turnID: optionalBounded(state.turnID),
-      sessionID: optionalBounded(state.sessionID),
-      holdActive: Boolean(reservation),
-      reservationID: optionalBounded(reservation?.reservationID),
-      holdDispatched: reservation ? reservation.dispatched === true : null,
-      progress: settlementProgress(state.settlementProgress),
-      closedTurn: settlementClosedTurn(state.closedTurn),
-      operatorReconciliation: settlementReconciliation(state.operatorReconciliation),
-      repositoryUsageUnknown: settlementRepositoryUsageUnknown(state),
-    },
-  }
-  return { record, invalid: false }
-}
-
 export function projectPermissionDecisions(
   ctx: ProjectionContext,
   receipts: readonly PermissionDecisionReceipt[],
@@ -380,7 +377,7 @@ export function projectPermissionDecisions(
       continue
     }
     const metadata = ctx.contentMode === "metadata"
-    const redactions = metadata && receipt.action !== null
+    const redactions = metadata
       ? [redaction("payload.action", "decision", "mode_metadata_omits_decision_fields")] : []
     records.push({
       ...base(ctx, {
@@ -429,10 +426,19 @@ export function projectPublication(
   raw: PublicationReceipt,
   index: number,
 ): ProjectionResult<AccountabilityRecord> {
-  const fields = publicationFields(raw)
+  let parsed: PublicationReceipt
+  try {
+    parsed = parsePublicationReceipt(raw)
+  } catch {
+    return { record: null, invalid: true }
+  }
+  const fields = publicationFields(parsed)
   if (!fields) return { record: null, invalid: true }
   const metadata = ctx.contentMode === "metadata"
-  const url = bounded(raw.pullRequest.url, 256)
+  const url = bounded(parsed.pullRequest.url, 256)
+  if (!url || !bounded(parsed.repository) || !bounded(parsed.branch) || !bounded(parsed.baseBranch)) {
+    return { record: null, invalid: true }
+  }
   return {
     invalid: false,
     record: {
@@ -446,24 +452,25 @@ export function projectPublication(
       kind: "publication.receipt",
       payload: {
         requestID: fields.requestID,
-        repository: textOrUnknown(raw.repository),
-        branch: textOrUnknown(raw.branch),
-        baseBranch: textOrUnknown(raw.baseBranch),
+        repository: parsed.repository,
+        branch: parsed.branch,
+        baseBranch: parsed.baseBranch,
         commit: fields.commit,
-        pullRequest: { number: raw.pullRequest.number, draft: raw.pullRequest.draft === true, url: metadata ? null : url },
+        pullRequest: { number: parsed.pullRequest.number, draft: parsed.pullRequest.draft, url: metadata ? null : url },
         publishedAt: fields.publishedAt,
       },
     },
   }
 }
 
-function checkArgv(ctx: ProjectionContext, sources: Array<string[] | null>): {
+function checkArgv(ctx: ProjectionContext, sources: Array<string[] | undefined>): {
   argv: string[] | null
   redactions: AccountabilityRedaction[]
-} {
-  const present = sources.find((argv): argv is string[] => Array.isArray(argv) && argv.length > 0) ?? null
-  if (!present) return { argv: [], redactions: [] }
-  const argv = listOfBounded(present, 64, 2048)
+} | null {
+  const present = sources.find((argv): argv is string[] => Array.isArray(argv))
+  if (!present) return null
+  const argv = strictStringList(present, 64, 2048)
+  if (!argv) return null
   if (ctx.contentMode === "decisions") return { argv, redactions: [] }
   return {
     argv: null,
@@ -471,28 +478,8 @@ function checkArgv(ctx: ProjectionContext, sources: Array<string[] | null>): {
   }
 }
 
-function checkLogDigest(value: unknown) {
-  if (!value || typeof value !== "object") return null
-  const log = value as Record<string, unknown>
-  const digest = shaField(log.sha256)
-  const bytes = nonNegativeInt(log.bytes)
-  const capturedBytes = nonNegativeInt(log.capturedBytes)
-  if (!digest || bytes === null || capturedBytes === null || typeof log.truncated !== "boolean") return null
-  return { sha256: digest, bytes, capturedBytes, truncated: log.truncated }
-}
-
-function checkExecutionLogs(receipt: WorkspaceCheckExecution["receipt"]) {
-  if (!receipt) return null
-  return { stdout: checkLogDigest(receipt.logs?.stdout), stderr: checkLogDigest(receipt.logs?.stderr) }
-}
-
-function checkExecutionFreshness(receipt: WorkspaceCheckExecution["receipt"]) {
-  if (!receipt?.freshness) return null
-  return { before: freshnessValue(receipt.freshness.before), after: freshnessValue(receipt.freshness.after) }
-}
-
-function cleanupConfirmed(receipt: WorkspaceCheckExecution["receipt"]): boolean | null {
-  return typeof receipt?.cleanupConfirmed === "boolean" ? receipt.cleanupConfirmed : null
+function checkLogDigest(log: WorkspaceCheckLog) {
+  return { sha256: log.sha256, bytes: log.bytes, capturedBytes: log.capturedBytes, truncated: log.truncated }
 }
 
 function projectionCheckExecution(execution: WorkspaceCheckExecution, queuedAt: string) {
@@ -500,31 +487,19 @@ function projectionCheckExecution(execution: WorkspaceCheckExecution, queuedAt: 
   return {
     status: execution.status,
     queuedAt,
-
     claimedAt: nullableIso(execution.attempt?.claimedAt),
     completedAt: nullableIso(execution.completedAt),
-    outcome: receiptOutcome(receipt?.outcome),
-    exitCode: safeInt(receipt?.exitCode),
-    finishedAt: nullableIso(receipt?.finishedAt),
-    cleanupConfirmed: cleanupConfirmed(receipt),
-    freshness: checkExecutionFreshness(receipt),
-    provenance: optionalBounded(receipt?.provenance, 64),
-    logs: checkExecutionLogs(receipt),
+    outcome: receipt ? receipt.outcome : null,
+    exitCode: receipt ? receipt.exitCode : null,
+    finishedAt: receipt ? nullableIso(receipt.finishedAt) : null,
+    cleanupConfirmed: receipt ? receipt.cleanupConfirmed : null,
+    freshness: receipt ? { before: receipt.freshness.before, after: receipt.freshness.after } : null,
+    provenance: receipt ? receipt.provenance : null,
+    logs: receipt ? {
+      stdout: checkLogDigest(receipt.logs.stdout), stderr: checkLogDigest(receipt.logs.stderr),
+    } : null,
     cleanupReconciledAt: nullableIso(execution.cleanupReconciledAt),
   }
-}
-
-function receiptOutcome(value: unknown): "passed" | "failed" | "timeout" | "oom" | "collector_error" | "not_run" | "cleanup_unknown" | null {
-  return ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"].includes(String(value))
-    ? value as "passed" | "failed" | "timeout" | "oom" | "collector_error" | "not_run" | "cleanup_unknown" : null
-}
-
-function safeInt(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : null
-}
-
-function freshnessValue(value: unknown): "matched" | "stale" | "unknown" {
-  return value === "matched" || value === "stale" ? value : "unknown"
 }
 
 function checkRequestID(intent?: WorkspaceCheckIntent, execution?: WorkspaceCheckExecution): string | null {
@@ -594,17 +569,31 @@ function projectableCheck(
   return { requestID, queuedAt }
 }
 
+function parseCheckSource(source: unknown): { intent?: WorkspaceCheckIntent; execution?: WorkspaceCheckExecution } | null {
+  if (!isRecord(source)) return null
+  try {
+    return {
+      ...(source.intent !== undefined ? { intent: parseWorkspaceCheckIntent(source.intent) } : {}),
+      ...(source.execution !== undefined ? { execution: parseWorkspaceCheckExecution(source.execution) } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
 export function projectCheck(
   ctx: ProjectionContext,
   source: AccountabilityCheckSource,
   index: number,
 ): ProjectionResult<AccountabilityRecord> {
-  const intent: WorkspaceCheckIntent | undefined = source.intent
-  const execution: WorkspaceCheckExecution | undefined = source.execution
+  const parsed = parseCheckSource(source)
+  if (!parsed) return { record: null, invalid: true }
+  const { intent, execution } = parsed
   const projectable = projectableCheck(intent, execution)
   if (!projectable) return { record: null, invalid: true }
   const { requestID, queuedAt } = projectable
-  const argvResult = checkArgv(ctx, [intent?.argv ?? null, execution?.receipt?.request.argv ?? null])
+  const argvResult = checkArgv(ctx, [intent?.argv, execution?.receipt?.request.argv])
+  if (!argvResult) return { record: null, invalid: true }
   const record: AccountabilityRecord = {
     ...base(ctx, {
       recordID: `evidence.check:conversation:${requestID}`,
@@ -639,32 +628,54 @@ function shaField(value: unknown): string | null {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null
 }
 
-function reviewRedactions(record: ReviewEvidenceRecord, metadata: boolean, url: string | null, commentURL: string | null): AccountabilityRedaction[] {
+function reviewRedactions(record: ReviewEvidenceRecord, metadata: boolean, url: string, commentURL: string | null): AccountabilityRedaction[] {
   if (!metadata) return []
-  const redactions: AccountabilityRedaction[] = []
-  if (url) redactions.push(redaction("payload.pullRequest.url", "decision", "omit_urls_in_metadata"))
+  const redactions: AccountabilityRedaction[] = [
+    redaction("payload.pullRequest.url", "decision", "omit_urls_in_metadata"),
+  ]
   if (commentURL) redactions.push(redaction("payload.commentURL", "decision", "omit_urls_in_metadata"))
-  if (Array.isArray(record.checks) && record.checks.some((check) => check.argv.length > 0)) {
+  if (record.checks.some((check) => check.argv.length > 0)) {
     redactions.push(redaction("payload.checks.argv", "decision", "mode_metadata_omits_decision_fields"))
   }
   return redactions
 }
 
 function reviewChecks(record: ReviewEvidenceRecord, metadata: boolean) {
-  return record.checks.slice(0, 64).map((check) => ({
-    requestID: textOrUnknown(check.requestID),
-    argv: metadata ? null : listOfBounded(check.argv, 64, 2048),
+  return record.checks.map((check) => ({
+    requestID: check.requestID,
+    argv: metadata ? null : check.argv,
     status: check.status,
     outcome: check.outcome,
-    exitCode: safeInt(check.exitCode),
+    exitCode: check.exitCode,
     finishedAt: nullableIso(check.finishedAt),
-    provenance: optionalBounded(check.provenance, 64),
+    provenance: check.provenance,
     cleanup: check.cleanup,
   }))
 }
 
-function reviewUpdatedAt(record: ReviewEvidenceRecord): string | null {
-  return isoFromMs(record.updatedAt)
+function parseReviewSource(record: ReviewEvidenceRecord): ReviewEvidenceRecord | null {
+  try {
+    return parseReviewEvidenceRecord(record)
+  } catch {
+    return null
+  }
+}
+
+function reviewCommentURL(parsed: ReviewEvidenceRecord): { ok: boolean; value: string | null } {
+  if (parsed.commentURL === null) return { ok: true, value: null }
+  const value = bounded(parsed.commentURL, 256)
+  return value ? { ok: true, value } : { ok: false, value: null }
+}
+
+function reviewFields(parsed: ReviewEvidenceRecord) {
+  const requestID = bounded(parsed.requestID)
+  const updatedAt = isoFromMs(parsed.updatedAt)
+  const publishedAt = isoFromMs(parsed.publishedAt)
+  const url = bounded(parsed.pullRequest.url, 256)
+  const comment = reviewCommentURL(parsed)
+  if (!requestID || !updatedAt || !publishedAt || !url || !comment.ok) return null
+  if (!bounded(parsed.repository) || !bounded(parsed.branch) || !bounded(parsed.baseBranch)) return null
+  return { requestID, updatedAt, publishedAt, url, commentURL: comment.value }
 }
 
 export function projectReviewEvidence(
@@ -672,41 +683,39 @@ export function projectReviewEvidence(
   record: ReviewEvidenceRecord,
   index: number,
 ): ProjectionResult<AccountabilityRecord> {
-  const requestID = bounded(record.requestID)
-  const updatedAt = reviewUpdatedAt(record)
-  const publishedAt = isoFromMs(record.publishedAt)
-  if (!requestID || !updatedAt || !publishedAt || !Array.isArray(record.checks)) return { record: null, invalid: true }
+  const parsed = parseReviewSource(record)
+  if (!parsed) return { record: null, invalid: true }
+  const fields = reviewFields(parsed)
+  if (!fields) return { record: null, invalid: true }
   const metadata = ctx.contentMode === "metadata"
-  const url = bounded(record.pullRequest.url, 256)
-  const commentURL = bounded(record.commentURL, 256)
   return {
     invalid: false,
     record: {
       ...base(ctx, {
-        recordID: `evidence.review:conversation:${requestID}:${record.commit}`,
-        occurredAt: updatedAt,
-        recordedAt: updatedAt,
+        recordID: `evidence.review:conversation:${fields.requestID}:${parsed.commit}`,
+        occurredAt: fields.updatedAt,
+        recordedAt: fields.updatedAt,
         source: { store: "conversation", pointer: `reviewEvidence.${index}`, schema: "ReviewEvidenceRecord" },
-        redactions: reviewRedactions(record, metadata, url, commentURL),
+        redactions: reviewRedactions(parsed, metadata, fields.url, fields.commentURL),
       }),
       kind: "evidence.review",
       payload: {
-        requestID,
-        repository: textOrUnknown(record.repository),
-        branch: textOrUnknown(record.branch),
-        baseBranch: textOrUnknown(record.baseBranch),
-        base: record.base,
-        commit: record.commit,
-        tree: record.tree,
-        pullRequest: { number: record.pullRequest.number, draft: record.pullRequest.draft === true, url: metadata ? null : url },
-        publishedAt,
-        checksState: record.checksState,
-        checks: reviewChecks(record, metadata),
-        delivery: record.delivery,
-        commentID: record.commentID,
-        commentURL: metadata ? null : commentURL,
-        attempts: nonNegativeInt(record.attempts),
-        updatedAt,
+        requestID: fields.requestID,
+        repository: parsed.repository,
+        branch: parsed.branch,
+        baseBranch: parsed.baseBranch,
+        base: parsed.base,
+        commit: parsed.commit,
+        tree: parsed.tree,
+        pullRequest: { number: parsed.pullRequest.number, draft: parsed.pullRequest.draft, url: metadata ? null : fields.url },
+        publishedAt: fields.publishedAt,
+        checksState: parsed.checksState,
+        checks: reviewChecks(parsed, metadata),
+        delivery: parsed.delivery,
+        commentID: parsed.commentID,
+        commentURL: metadata ? null : fields.commentURL,
+        attempts: nonNegativeInt(parsed.attempts),
+        updatedAt: fields.updatedAt,
       },
     },
   }

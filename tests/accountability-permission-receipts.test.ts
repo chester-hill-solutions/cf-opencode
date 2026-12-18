@@ -218,7 +218,14 @@ test("conversation reader counts over-limit check intents, executions and review
   }
   const intentSnapshot = await readConversationAccountabilitySource(intentStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
   expect(intentSnapshot.checks?.length).toBe(10)
-  expect(intentSnapshot.invalidRecords).toBe(1)
+  expect(intentSnapshot.invalidRecords).toBeUndefined()
+  expect(intentSnapshot.truncated).toContain("check_rows_truncated")
+  const exported = accountabilityFixture()
+  exported.conversation = intentSnapshot
+  const bundle = await exportAccountabilityBundle(exported)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.some((gap) => gap.kind === "truncated" && gap.reasonCode === "check_rows_truncated")).toBe(true)
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
   const executionStorage = memoryStorage()
   for (let index = 0; index < 11; index++) {
     const requestID = crypto.randomUUID()
@@ -229,13 +236,42 @@ test("conversation reader counts over-limit check intents, executions and review
   }
   const executionSnapshot = await readConversationAccountabilitySource(executionStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
   expect(executionSnapshot.checks?.length).toBe(10)
-  expect(executionSnapshot.invalidRecords).toBe(1)
+  expect(executionSnapshot.invalidRecords).toBeUndefined()
+  expect(executionSnapshot.truncated).toContain("check_rows_truncated")
   const reviewStorage = memoryStorage()
   const review = firstOf(fixture.conversation.reviewEvidence, "review evidence")
   reviewStorage.entries.set("workspaceReviewEvidence", Array.from({ length: 9 }, () => structuredClone(review)))
   const reviewSnapshot = await readConversationAccountabilitySource(reviewStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
   expect(reviewSnapshot.reviewEvidence?.length).toBe(8)
-  expect(reviewSnapshot.invalidRecords).toBe(1)
+  expect(reviewSnapshot.invalidRecords).toBeUndefined()
+  expect(reviewSnapshot.truncated).toContain("review_evidence_truncated")
+})
+
+test("conversation reader keeps authoritative latest publication over full history", async () => {
+  const storage = memoryStorage()
+  const fixture = accountabilityFixture()
+  const publication = firstOf(fixture.conversation.publications, "publication")
+  const latestID = crypto.randomUUID()
+  storage.entries.set("workspacePublication", { ...publication, requestID: latestID })
+  storage.entries.set("workspacePublicationJournal", Array.from({ length: 8 }, () => ({
+    stage: "completed", receipt: { ...publication, requestID: crypto.randomUUID() },
+  })))
+  const snapshot = await readConversationAccountabilitySource(storage, fixture.conversation.state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(snapshot.publications?.length).toBe(8)
+  expect(snapshot.publications?.[0]?.requestID).toBe(latestID)
+  expect(snapshot.truncated).toContain("publication_history_truncated")
+  expect(snapshot.invalidRecords).toBeUndefined()
+})
+
+test("permission receipt scan reports truncation separately", async () => {
+  const storage = memoryStorage()
+  for (let index = 0; index < 65; index++) {
+    storage.entries.set("permissionDecision:" + String(index).padStart(16, "0") + ":broken", { invalid: true })
+  }
+  const scan = await scanPermissionDecisionReceipts(storage, { now: ACCOUNTABILITY_T0, limit: 1 })
+  expect(scan.truncated).toBe(1)
+  expect(scan.invalid).toBe(65)
+  expect(scan.receipts).toEqual([])
 })
 
 test("conversation reader counts malformed records and over-limit publication history", async () => {
@@ -259,6 +295,7 @@ test("conversation reader counts malformed records and over-limit publication hi
     stage: "completed", receipt: { ...publication, requestID: crypto.randomUUID() },
   })))
   const historic = await readConversationAccountabilitySource(history, fixture.conversation.state, { now: ACCOUNTABILITY_T0 + 1000 })
-  expect(historic.invalidRecords).toBe(1)
+  expect(historic.invalidRecords).toBeUndefined()
+  expect(historic.truncated).toContain("publication_history_truncated")
   expect(historic.publications?.length).toBe(8)
 })

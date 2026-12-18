@@ -344,11 +344,9 @@ test("exporter refuses missing parts, invalid scope, invalid or wide ranges and 
   await expectsCode(exportAccountabilityBundle(tooMany), "bounds_exceeded")
 
   const tooLarge = accountabilityFixture()
-  tooLarge.conversation.checks = Array.from({ length: 12 }, (_, index) => ({
-    intent: {
-      requestID: "check-" + index, commitOID: "a".repeat(40), argv: Array.from({ length: 64 }, () => "x".repeat(2000)),
-      status: "exported", createdAt: ACCOUNTABILITY_T0,
-    } as never,
+  const baseIntent = required(tooLarge.conversation.checks?.[0]?.intent, "check intent")
+  tooLarge.conversation.checks = Array.from({ length: 900 }, () => ({
+    intent: { ...structuredClone(baseIntent), requestID: crypto.randomUUID(), argv: Array.from({ length: 64 }, () => "x".repeat(120)) },
   }))
   await expectsCode(exportAccountabilityBundle(tooLarge), "bounds_exceeded")
 })
@@ -362,6 +360,7 @@ test("embedded conversation IDs bind to scope and mismatches are incomplete", as
   expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
   expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
   expect(JSON.stringify(bundle)).not.toContain(ACCOUNTABILITY_ID)
+  expect(bundle.records.some((record) => record.kind === "usage.cutover")).toBe(false)
   expect(bundle.records.every((record) => record.scope.accountingConversationID === expectedID)).toBe(true)
   expect((await verifyAccountabilityBundle(bundle, { expected: { accountingConversationID: expectedID } })).ok).toBe(true)
   const wrong = await verifyAccountabilityBundle(bundle, { expected: { accountingConversationID: ACCOUNTABILITY_ID } })
@@ -402,6 +401,129 @@ test("malformed source fields become invalid-record gaps instead of aborting exp
   expect(bundle.records.some((record) => record.kind === "evidence.review")).toBe(false)
   expect(bundle.records.some((record) => record.kind === "evidence.check")).toBe(false)
   expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
+test("cutover opening balances are validated as a whole array", async () => {
+  const valid = { date: "2026-12-17", costUSD: 0.1, input: 1, output: 2 }
+  const cases = [
+    Array.from({ length: 70 }, () => valid),
+    [valid, { ...valid, costUSD: -1 }],
+    [valid, null],
+  ]
+  for (const openingBalances of cases) {
+    const fixture = accountabilityFixture()
+    Object.assign(required(fixture.settings.cutover, "cutover"), { openingBalances })
+    const bundle = await exportAccountabilityBundle(fixture)
+    expect(bundle.bundle.complete).toBe(false)
+    expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
+    expect(bundle.records.some((record) => record.kind === "usage.cutover")).toBe(false)
+    expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+  }
+})
+
+test("malformed nested snapshot shapes become invalid-record gaps", async () => {
+  const cases: Array<{ name: string; mode?: "metadata"; mutate: (fixture: ReturnType<typeof accountabilityFixture>) => void }> = [
+    { name: "null turn", mutate: (fixture) => { (fixture.conversation.state.turns as unknown[]).push(null) } },
+    { name: "review pull request", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.reviewEvidence?.[0], "review"), { pullRequest: null })
+    } },
+    { name: "publication pull request", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.publications?.[0], "publication"), { pullRequest: null })
+    } },
+    { name: "null review check", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.reviewEvidence?.[0], "review"), { checks: [null] })
+    } },
+    { name: "metadata review check argv", mode: "metadata", mutate: (fixture) => {
+      const review = required(fixture.conversation.reviewEvidence?.[0], "review")
+      delete (required(review.checks[0], "review check") as { argv?: unknown }).argv
+    } },
+    { name: "check execution request", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.checks?.[0]?.execution, "execution"), { receipt: { request: null } })
+    } },
+  ]
+  for (const item of cases) {
+    const fixture = accountabilityFixture()
+    if (item.mode) fixture.scope.contentMode = item.mode
+    item.mutate(fixture)
+    const bundle = await exportAccountabilityBundle(fixture)
+    expect(bundle.bundle.complete, item.name).toBe(false)
+    expect(bundle.bundle.gaps.map((gap) => gap.reasonCode), item.name).toContain("conversation_source_record_invalid")
+    expect((await verifyAccountabilityBundle(bundle)).ok, item.name).toBe(true)
+  }
+})
+
+test("strict check/review lists and booleans become invalid gaps", async () => {
+  const argvCases = [
+    ["long argv", ["bun", "x".repeat(2049)]],
+    ["object argv", ["bun", { bad: 1 }]],
+    ["70 argv", Array.from({ length: 70 }, () => "arg")],
+  ] as const
+  for (const [name, argv] of argvCases) {
+    const fixture = accountabilityFixture()
+    Object.assign(required(fixture.conversation.checks?.[0]?.intent, "check intent"), { argv })
+    const bundle = await exportAccountabilityBundle(fixture)
+    expect(bundle.bundle.complete, name).toBe(false)
+    expect(bundle.records.some((record) => record.kind === "evidence.check"), name).toBe(false)
+    expect((await verifyAccountabilityBundle(bundle)).ok, name).toBe(true)
+  }
+  const manyChecks = accountabilityFixture()
+  const review = required(manyChecks.conversation.reviewEvidence?.[0], "review")
+  review.checks = Array.from({ length: 70 }, () => structuredClone(required(review.checks[0], "review check")))
+  const manyChecksBundle = await exportAccountabilityBundle(manyChecks)
+  expect(manyChecksBundle.bundle.complete).toBe(false)
+  expect(manyChecksBundle.records.some((record) => record.kind === "evidence.review")).toBe(false)
+  expect((await verifyAccountabilityBundle(manyChecksBundle)).ok).toBe(true)
+  const booleanCases: Array<{ name: string; mutate: (fixture: ReturnType<typeof accountabilityFixture>) => void }> = [
+    { name: "turn cancellation", mutate: (fixture) => {
+      Object.assign(required(required(fixture.conversation.state.turns?.[0], "turn").cancellation, "cancellation"), { requested: "yes" })
+    } },
+    { name: "publication draft", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.publications?.[0], "publication").pullRequest, { draft: "yes" })
+    } },
+    { name: "review draft", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.reviewEvidence?.[0], "review").pullRequest, { draft: "yes" })
+    } },
+    { name: "settlement dispatched", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.state.budgetReservation, "reservation"), { dispatched: "yes" })
+    } },
+    { name: "settlement exhausted", mutate: (fixture) => {
+      Object.assign(required(fixture.conversation.state.settlementProgress, "progress"), { exhausted: "yes" })
+    } },
+  ]
+  for (const item of booleanCases) {
+    const fixture = accountabilityFixture()
+    item.mutate(fixture)
+    const bundle = await exportAccountabilityBundle(fixture)
+    expect(bundle.bundle.complete, item.name).toBe(false)
+    expect(bundle.bundle.gaps.map((gap) => gap.reasonCode), item.name).toContain("conversation_source_record_invalid")
+    expect((await verifyAccountabilityBundle(bundle)).ok, item.name).toBe(true)
+  }
+})
+
+test("verifier rejects out-of-range embedded timestamps and missing metadata action markers", async () => {
+  const ranged = await rangedBundle()
+  const policyTamper = structuredClone(ranged)
+  const policy = recordOfKind(policyTamper, "policy.snapshot")
+  policy.occurredAt = null
+  policy.payload.updatedAt = "2020-01-01T00:00:00.000Z"
+  await resignBundle(policyTamper)
+  const policyResult = await verifyAccountabilityBundle(policyTamper)
+  expect(policyResult.ok).toBe(false)
+  expect(policyResult.ok === false && policyResult.errors.map((error) => error.code)).toContain("record_out_of_range")
+  const settlementTamper = structuredClone(ranged)
+  const settlement = recordOfKind(settlementTamper, "usage.settlement")
+  settlement.occurredAt = null
+  required(settlement.payload.operatorReconciliation, "reconciliation").createdAt = "2020-01-01T00:00:00.000Z"
+  await resignBundle(settlementTamper)
+  const settlementResult = await verifyAccountabilityBundle(settlementTamper)
+  expect(settlementResult.ok).toBe(false)
+  expect(settlementResult.ok === false && settlementResult.errors.map((error) => error.code)).toContain("record_out_of_range")
+  const markerMissing = structuredClone(await metadataBundle())
+  recordOfKind(markerMissing, "decision.permission").redactions = []
+  await resignBundle(markerMissing)
+  const markerResult = await verifyAccountabilityBundle(markerMissing)
+  expect(markerResult.ok).toBe(false)
+  expect(markerResult.ok === false && markerResult.errors.map((error) => error.code)).toContain("redaction_missing")
 })
 
 test("long and slash identifiers become invalid-record gaps", async () => {

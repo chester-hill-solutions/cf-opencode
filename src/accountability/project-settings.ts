@@ -50,6 +50,10 @@ function settingsBase(
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
 function sourceKind(value: unknown): "native" | "operator_observed" | "unknown" {
   return value === "native" || value === "operator_observed" ? value : "unknown"
 }
@@ -59,6 +63,7 @@ function dateField(value: unknown): string | null {
 }
 
 function sourceIdentity(ctx: ProjectionContext, entry: AccountabilityUsageSourceRow) {
+  if (!isRecord(entry) || !isRecord(entry.row)) return null
   const conversationID = bounded(entry.conversationID)
   const sessionID = bounded(entry.sessionID)
   const sourceID = bounded(entry.sourceID)
@@ -68,6 +73,7 @@ function sourceIdentity(ctx: ProjectionContext, entry: AccountabilityUsageSource
 }
 
 function aggregateIdentity(ctx: ProjectionContext, entry: AccountabilityUsageAggregateRow) {
+  if (!isRecord(entry) || !isRecord(entry.row)) return null
   const conversationID = bounded(entry.conversationID)
   const date = dateField(entry.date)
   if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !date) return null
@@ -88,9 +94,42 @@ function collectUsageRecords<T>(
   return { records, invalid }
 }
 
+function validOptionalAmount(value: unknown): boolean {
+  return value === undefined || value === null || finiteAmount(value) !== null
+}
+
+function validOptionalTimestamp(value: unknown): boolean {
+  return value === undefined || value === null || isoFromMs(value) !== null
+}
+
+function validOptionalText(value: unknown): boolean {
+  return value === undefined || value === null || bounded(value) !== null
+}
+
+function validOptionalSourceTexts(row: AccountabilityUsageSourceRow["row"]): boolean {
+  return ["assistantMessageID", "operatorReceiptID", "cutoverID"].every((key) =>
+    validOptionalText(row[key as keyof typeof row]))
+}
+
+function validOptionalSeq(value: unknown): boolean {
+  return value === undefined || value === null || nonNegativeInt(value) !== null
+}
+
+function validUsageSourceRow(row: AccountabilityUsageSourceRow["row"]): boolean {
+  const amounts = validOptionalAmount(row.costUSD) && validOptionalAmount(row.input) && validOptionalAmount(row.output)
+  const kind = row.sourceKind === undefined || row.sourceKind === "native" || row.sourceKind === "operator_observed"
+  return amounts && kind && validOptionalSourceTexts(row) && validOptionalSeq(row.seq) && validOptionalTimestamp(row.updatedAt)
+}
+
+function validUsageAggregateRow(row: AccountabilityUsageAggregateRow["row"]): boolean {
+  const amounts = validOptionalAmount(row.costUSD) && validOptionalAmount(row.input) && validOptionalAmount(row.output)
+  const sourced = row.sourced === undefined || typeof row.sourced === "boolean"
+  return amounts && sourced && validOptionalTimestamp(row.updatedAt)
+}
+
 function usageSourceRecord(ctx: ProjectionContext, entry: AccountabilityUsageSourceRow): AccountabilityRecord | null {
   const identity = sourceIdentity(ctx, entry)
-  if (!identity) return null
+  if (!identity || !validUsageSourceRow(entry.row)) return null
   const { conversationID, sessionID, sourceID, date } = identity
   return {
     ...settingsBase(ctx, {
@@ -137,7 +176,7 @@ function openingAmounts(value: unknown): { costUSD: number; input: number; outpu
 
 function usageAggregateRecord(ctx: ProjectionContext, entry: AccountabilityUsageAggregateRow): AccountabilityRecord | null {
   const identity = aggregateIdentity(ctx, entry)
-  if (!identity) return null
+  if (!identity || !validUsageAggregateRow(entry.row)) return null
   const { conversationID, date } = identity
   return {
     ...settingsBase(ctx, {
@@ -170,10 +209,11 @@ export function projectUsageAggregates(
 }
 
 export function projectHold(ctx: ProjectionContext, hold: AccountabilityUsageHold | null | undefined): ProjectionResult<AccountabilityRecord> {
-  if (!hold) return { record: null, invalid: false }
+  if (hold === null || hold === undefined) return { record: null, invalid: false }
+  if (!isRecord(hold)) return { record: null, invalid: true }
   const conversationID = bounded(hold.conversationID)
   const reservationID = bounded(hold.reservationID)
-  const date = typeof hold.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(hold.date) ? hold.date : null
+  const date = dateField(hold.date)
   const costUSD = finiteAmount(hold.costUSD)
   if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !reservationID || !date || costUSD === null) {
     return { record: null, invalid: true }
@@ -194,6 +234,42 @@ export function projectHold(ctx: ProjectionContext, hold: AccountabilityUsageHol
   }
 }
 
+function retirementIdentity(ctx: ProjectionContext, value: unknown) {
+  if (!isRecord(value)) return null
+  const conversationID = bounded(value.conversationID)
+  const reservationID = bounded(value.reservationID)
+  if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !reservationID) return null
+  return { conversationID, reservationID }
+}
+
+function retirementDateField(value: unknown): { ok: boolean; date: string | null } {
+  if (value === undefined) return { ok: true, date: null }
+  const date = dateField(value)
+  return date ? { ok: true, date } : { ok: false, date: null }
+}
+
+function retirementReceiptField(value: unknown): { ok: boolean; receiptID: string | null } {
+  if (value === undefined) return { ok: true, receiptID: null }
+  const receiptID = bounded(value)
+  return receiptID ? { ok: true, receiptID } : { ok: false, receiptID: null }
+}
+
+function retirementReasonField(value: unknown): "released" | "cancelled_before_dispatch" | null {
+  if (value === "released") return "released"
+  return value === "cancelled_before_dispatch" ? "cancelled_before_dispatch" : null
+}
+
+function retirementState(value: Record<string, unknown>) {
+  const retiredAt = isoFromMs(value.retiredAt)
+  const reason = retirementReasonField(value.reason)
+  const released = typeof value.released === "boolean" ? value.released : null
+  if (!retiredAt || !reason || released === null) return null
+  const date = retirementDateField(value.date)
+  const receipt = retirementReceiptField(value.operatorReceiptID)
+  if (!date.ok || !receipt.ok) return null
+  return { retiredAt, date: date.date, reason, released, receiptID: receipt.receiptID }
+}
+
 export function projectRetirements(
   ctx: ProjectionContext,
   retirements: readonly ReservationRetirement[],
@@ -201,68 +277,95 @@ export function projectRetirements(
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const retirement of retirements) {
-    const conversationID = bounded(retirement.conversationID)
-    const reservationID = bounded(retirement.reservationID)
-    const retiredAt = isoFromMs(retirement.retiredAt)
-    const date = retirement.date && /^\d{4}-\d{2}-\d{2}$/.test(retirement.date) ? retirement.date : null
-    if (!conversationID || conversationID !== ctx.scope.accountingConversationID || !reservationID || !retiredAt) {
+    const identity = retirementIdentity(ctx, retirement)
+    const state = isRecord(retirement) ? retirementState(retirement) : null
+    if (!identity || !state) {
       invalid++
       continue
     }
     records.push({
       ...settingsBase(ctx, {
-        recordID: `usage.retirement:settings:${reservationID}`,
-        occurredAt: retiredAt,
-        recordedAt: retiredAt,
-        pointer: `reservation-retired:${reservationID}`,
+        recordID: `usage.retirement:settings:${identity.reservationID}`,
+        occurredAt: state.retiredAt,
+        recordedAt: state.retiredAt,
+        pointer: `reservation-retired:${identity.reservationID}`,
         schema: "ReservationRetirement",
       }),
       kind: "usage.retirement",
       payload: {
-        conversationID,
-        reservationID,
-        date,
-        reason: retirement.reason,
-        retiredAt,
-        released: retirement.released === true,
-        operatorReceiptID: bounded(retirement.operatorReceiptID),
+        conversationID: identity.conversationID,
+        reservationID: identity.reservationID,
+        date: state.date,
+        reason: state.reason,
+        retiredAt: state.retiredAt,
+        released: state.released,
+        operatorReceiptID: state.receiptID,
       },
     })
   }
   return { records, invalid }
 }
 
-export function projectCutover(
-  ctx: ProjectionContext,
-  cutover: UsageCutoverReceipt | null | undefined,
-): ProjectionResult<AccountabilityRecord> {
-  if (!cutover) return { record: null, invalid: false }
+function validOpeningBalance(value: unknown): { date: string; costUSD: number; input: number; output: number } | null {
+  if (!isRecord(value)) return null
+  const date = dateField(value.date)
+  const costUSD = finiteAmount(value.costUSD)
+  const input = finiteAmount(value.input)
+  const output = finiteAmount(value.output)
+  return date && costUSD !== null && input !== null && output !== null ? { date, costUSD, input, output } : null
+}
+
+function strictOpeningBalances(value: unknown): Array<{ date: string; costUSD: number; input: number; output: number }> | null {
+  if (!Array.isArray(value) || value.length > 64) return null
+  const output: Array<{ date: string; costUSD: number; input: number; output: number }> = []
+  for (const item of value) {
+    const parsed = validOpeningBalance(item)
+    if (!parsed) return null
+    output.push(parsed)
+  }
+  return output
+}
+
+function cutoverBinding(ctx: ProjectionContext, cutover: Record<string, unknown>): string | null {
+  const conversationID = bounded(cutover.conversationID)
+  return conversationID && conversationID === ctx.scope.accountingConversationID ? conversationID : null
+}
+
+function cutoverIdentity(cutover: Record<string, unknown>) {
   const cutoverID = bounded(cutover.cutoverID)
   const sessionID = bounded(cutover.sessionID)
   const expectedSnapshotID = bounded(cutover.expectedSnapshotID)
   const createdAt = isoFromMs(cutover.createdAt)
   const throughSeq = nonNegativeInt(cutover.throughSeq)
-  if (!cutoverID || !sessionID || !expectedSnapshotID || !createdAt || throughSeq === null) {
-    return { record: null, invalid: true }
-  }
-  const openingBalances = cutover.openingBalances.slice(0, 64).flatMap((item) => {
-    const amounts = openingAmounts(item)
-    const date = typeof item.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(item.date) ? item.date : null
-    return amounts && date ? [{ date, ...amounts }] : []
-  })
+  if (cutover.historicalUsageUnreconciled !== true || !cutoverID || !sessionID || !expectedSnapshotID ||
+    !createdAt || throughSeq === null) return null
+  return { cutoverID, sessionID, expectedSnapshotID, createdAt, throughSeq }
+}
+
+export function projectCutover(
+  ctx: ProjectionContext,
+  cutover: (UsageCutoverReceipt & { conversationID?: string }) | null | undefined,
+): ProjectionResult<AccountabilityRecord> {
+  if (cutover === null || cutover === undefined) return { record: null, invalid: false }
+  if (!isRecord(cutover)) return { record: null, invalid: true }
+  const conversationID = cutoverBinding(ctx, cutover)
+  const identity = cutoverIdentity(cutover)
+  const openingBalances = strictOpeningBalances(cutover.openingBalances)
+  if (!conversationID || !identity || !openingBalances) return { record: null, invalid: true }
   return {
     invalid: false,
     record: {
       ...settingsBase(ctx, {
-        recordID: `usage.cutover:settings:${cutoverID}`,
-        occurredAt: createdAt,
-        recordedAt: createdAt,
+        recordID: `usage.cutover:settings:${identity.cutoverID}`,
+        occurredAt: identity.createdAt,
+        recordedAt: identity.createdAt,
         pointer: "usage-cutover",
         schema: "UsageCutoverReceipt",
       }),
       kind: "usage.cutover",
       payload: {
-        cutoverID, sessionID, throughSeq, expectedSnapshotID, openingBalances, createdAt,
+        conversationID, cutoverID: identity.cutoverID, sessionID: identity.sessionID, throughSeq: identity.throughSeq,
+        expectedSnapshotID: identity.expectedSnapshotID, openingBalances, createdAt: identity.createdAt,
         historicalUsageUnreconciled: true,
       },
     },
@@ -276,6 +379,10 @@ export function projectReconciliations(
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const receipt of receipts) {
+    if (!isRecord(receipt)) {
+      invalid++
+      continue
+    }
     const conversationID = bounded(receipt.conversationID)
     const receiptID = bounded(receipt.receiptID)
     const sessionID = bounded(receipt.sessionID)
