@@ -56,12 +56,53 @@ loopback-only environment. Both run sequentially against two empty roots,
 verify executable digests and check the SQLite inode and maintenance cursor
 after each change.
 
-`manifest.json` covers every payload file. `components.json` records the
-builder Bun digest, SQLite version and bundled package versions/licenses.
+`manifest.json` covers every payload file, including strict
+`provenance.json` (source revision and clean-tree assertion, builder Bun/
+SQLite/glibc details, lockfile digests, payload digest and build commands;
+reproducibility remains `not_run` for a single build), CycloneDX 1.5
+`sbom.cdx.json` (generator/scope/limits, executable, Bun, SQLite and pinned
+package inventory; package hashes cover `package.json` metadata and SQLite has
+no recorded hash) and human `RELEASE-NOTES.md` (data compatibility, enabled/
+disabled capabilities, security fixes). `components.json` records the builder
+Bun digest, SQLite version and bundled package versions/licenses and hashes.
 Verify the release source, manifest digest **and payload** against an
 independently authenticated build receipt before running even the installer.
-Self-verification detects corruption, not a substituted publisher. Keep this
-fixture private pending third-party notice review and Linux qualification.
+Self-verification detects corruption, not a substituted publisher.
+
+The detached `manifest.sig.json` sidecar lives outside the measured bundle and
+is ES256 over the exact raw manifest bytes, with `keyId` as SHA-256 of the DER
+SPKI public key, `issuedAt`, `subjectDigest` and a base64url signature. Sign a
+prebuilt bundle offline with a protected 0600 PKCS#8 key file (or pipe the key
+on stdin); never pass private key material in argv, environment, logs or
+evidence:
+
+```sh
+# Offline signing on the trusted builder, sidecar outside the bundle:
+bun --no-env-file --no-install scripts/standalone-install/attest.ts sign \
+  "$first" "$work/first.sig.json" --key-file "$OFFLINE_SIGNING_KEY_0600"
+# Or pipe the key on stdin:
+# bun --no-env-file --no-install scripts/standalone-install/attest.ts sign \
+#   "$first" "$work/first.sig.json" < "$OFFLINE_SIGNING_KEY_STDIN"
+# Independent verification against an out-of-band trust anchor:
+bun --no-env-file --no-install scripts/standalone-install/attest.ts verify \
+  "$first" "$work/first.sig.json" "$work/release-trust.json"
+```
+
+The trust file is strict `schemaVersion: 1` with active/revoked ES256 keys and
+validity windows, delivered over a channel independent of the bundle; never
+embed it in the bundle or trust a key on first use. The standalone installer
+also accepts attested commands (`verify BUNDLE SIGNATURE TRUST` and
+`install ROOT BUNDLE SIGNATURE TRUST`) and refuses tampered documents,
+unsigned or mismatched signatures, wrong keys, unknown fields and revoked,
+expired or not-yet-valid trust before activation. The legacy two-argument
+`install ROOT BUNDLE` remains an integrity-only fixture path for the existing
+loopback rehearsal, not a production qualification path.
+
+**Limits:** local tests use an ephemeral test/rehearsal key only. No production
+signing key, key-custody ceremony, published trust anchor, Linux build run,
+hosted CI run or real signed production release exists yet; real signed
+production release and key custody remain **Not run**. Keep this fixture
+private pending third-party notice review and Linux qualification.
 
 ### Operate without a checkout
 

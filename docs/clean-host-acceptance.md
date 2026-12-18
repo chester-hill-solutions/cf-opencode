@@ -23,7 +23,7 @@ real credentials off the qualification host.
 
 | Area | Local tests and CI rehearsal already cover | Only the designated real host run proves |
 | --- | --- | --- |
-| Bundle build, manifest and install | Pinned Linux Bun 1.4.5 build, ELF audit, manifest integrity, socket-denied install/repeat/upgrade/rollback and incompatible-state refusal; Ubuntu CI step wired for this | The fetched/transferred bundle is independently authenticated before execution; a persistent system account installs it into the real host root; real state ownership, data-version and SQLite files survive on the host disk |
+| Bundle build, manifest and install | Pinned Linux Bun 1.4.5 build, ELF audit, manifest integrity, release provenance/SBOM/notes validation, detached ES256 attestation fixture tests, socket-denied install/repeat/upgrade/rollback and incompatible-state refusal; Ubuntu CI step wired for this | The fetched/transferred bundle and detached signature are independently authenticated against an out-of-band trust anchor before execution; a persistent system account installs it into the real host root; real state ownership, data-version and SQLite files survive on the host disk |
 | Loopback service and SSE | Packaged loopback health, authority/origin/address-claim refusals, 401/403/404, authorized `: connected` SSE, retained turn, inode preservation, duplicate-instance lock refusal, graceful stop and supervised foreground lifecycle | Persistent `systemd` activation, enablement, process identity/umask, live listener ownership and real journal output on the host |
 | systemd unit and account | Static unit contract and `systemd-analyze verify` when available; scripted activation with a temporary `aboiteau:aboiteau` account that is removed after teardown | The durable non-login account, real `/etc/systemd/system/aboiteau.service`, `enable --now`, `systemctl restart`, root-signalled SIGKILL `Restart=on-failure`, graceful stop and persistent host state |
 | Caddy TLS termination | Pinned Caddy 2.8.4 release digests, stock Caddyfile adaptation when Caddy is on `PATH`, scripted offline CA/leaf TLS rehearsal covering trust refusal, origin/claim refusals, plain HTTP 400, 401 SSE, submit/retain, 60-request credential rate limit, 15-second heartbeat through the proxy, log discard and teardown (CI-wired; hosted run of the latest slices not observed from this worktree) | Host-provisioned separate Caddy account and unit, root-owned certificate/key paths and offline client trust, measured loopback-only listener with no UDP/QUIC, measured closed admin port, live log/autosave absence and Caddy restart/stop behavior |
@@ -72,12 +72,25 @@ policy; and any live or Cloudflare change.
 ### Trusted inputs, staged outside the install root
 
 - One or more release bundles built by the pinned Linux Bun 1.4.5 builder on
-  the reviewed source revision, with their `manifest.json`, `components.json`
-  and an independently authenticated build receipt containing the source
-  revision and executable/manifest digests. The offline build's capabilities
-  and empty dependency list are part of that receipt. Self-verification detects
+  the reviewed source revision, with `manifest.json`, `components.json`,
+  `provenance.json`, `sbom.cdx.json`, `RELEASE-NOTES.md` and an independently
+  authenticated build receipt containing the source revision and
+  executable/manifest digests. The offline build's capabilities and empty
+  dependency list are part of that receipt. Self-verification detects
   corruption, not a substituted publisher, so compare against the receipt
   before running the installer.
+- A detached `manifest.sig.json` sidecar outside the measured bundle and an
+  independently obtained trust anchor file outside the bundle, verified before
+  execution on the trusted staging builder (or by an already-trusted verifier,
+  not by executing the new bundle binary) with the repository's
+  `scripts/standalone-install/attest.ts` `verify BUNDLE SIGNATURE TRUST`. The trust anchor must be delivered out-of-band; never accept a key
+  embedded in the bundle or use trust-on-first-use. The local implementation
+  covers strict provenance/SBOM/notes schemas, ES256 keyId and subject digest
+  checks, active/revoked/expired/rotation trust rules and negative fixtures
+  only. **No production signing key, key-custody ceremony, published trust
+  anchor or real signed production release exists yet; real signed production
+  release and key custody remain Not run.** Fixture or rehearsal keys are
+  ephemeral test keys only and must never be treated as production trust.
 - The official pinned Caddy 2.8.4 release archive for the host architecture.
   [scripts/standalone-install/caddy-release.ts](../scripts/standalone-install/caddy-release.ts)
   pins the **downloaded tarball's** SHA-256 and SHA-512 (not the extracted
@@ -266,17 +279,30 @@ find "$BUNDLE" -type d -exec chmod 0755 {} +
 find "$BUNDLE" -type f ! -path "$BUNDLE/bin/aboiteau" -exec chmod 0644 {} +
 chmod 0755 "$BUNDLE/bin/aboiteau"
 sha256sum "$BUNDLE/manifest.json" "$BUNDLE/bin/aboiteau" \
-  "$BUNDLE/components.json" | tee "$EVIDENCE/bundle.sha256"
+  "$BUNDLE/components.json" "$BUNDLE/provenance.json" "$BUNDLE/sbom.cdx.json" \
+  "$BUNDLE/RELEASE-NOTES.md" | tee "$EVIDENCE/bundle.sha256"
 jq '{version, target, data, capabilities, dependencies,
      files: [.files[] | {path, bytes, sha256}]}' "$BUNDLE/manifest.json" \
   > "$EVIDENCE/manifest-summary.json"
+# Detached signature and trust anchor are staged outside $BUNDLE and
+# independently delivered. On the trusted staging builder with this reviewed
+# checkout and Bun (not by executing the untrusted new bundle binary), verify
+# them before transfer and carry the redacted report to the host evidence:
+#   bun --no-env-file --no-install scripts/standalone-install/attest.ts verify \
+#     "$BUNDLE" "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
+#     > "$EVIDENCE/attestation.json"
+# See Trusted inputs for the production key-custody limit.
 ```
 
 Compare the manifest and executable digests, version, target architecture,
 data range, capability list and empty dependency list with the independently
-authenticated build receipt. The installer re-verifies the manifest, file
-sizes/SHA-256, real-file and single-link rules and package pins; a mismatch
-must stop here, before any file executes. `$STAGE` is root-owned 0755 and
+authenticated build receipt, and inspect provenance/SBOM/notes consistency
+with the manifest. The installer re-verifies the manifest, file
+sizes/SHA-256, real-file and single-link rules, release documents and package
+pins; the attested install path also verifies the detached signature and trust
+anchor before activation; a mismatch must stop here, before any file executes.
+Never place the private signing key or a key file in `$BUNDLE`, `$EVIDENCE`
+or `$BACKUP`. `$STAGE` is root-owned 0755 and
 readable but not writable by `aboiteau`; the installer later copies files into
 the owner-only `$ROOT/releases/<version>` tree as `aboiteau:aboiteau`
 directories 0700, files 0600, executable 0700. Do not leave writable bundles
@@ -1450,10 +1476,13 @@ for each checklist row, plus hashes and limitations. Suggested contents:
   operator attestation, listener baseline, drop-in/enable-link conflict checks
   and host revision/operator.
 - `inputs.sha256`, `bundle.sha256`, `manifest-summary.json`,
-  `components.json` digest, signed build receipt reference, Caddy archive
-  digest verification or `caddy-release-receipt.json`, extracted binary
-  regular/single-link/version checks and separate `caddy-binary.sha256`,
-  explicit Caddyfile `cmp` against reviewed `deploy/standalone/Caddyfile`.
+  `components.json` digest, `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md`
+  digest or validation summary, signed build receipt reference, public trust
+  anchor digest and `attestation.json` from detached signature verification
+  (never a private signing key), Caddy archive digest verification or
+  `caddy-release-receipt.json`, extracted binary regular/single-link/version
+  checks and separate `caddy-binary.sha256`, explicit Caddyfile `cmp` against
+  reviewed `deploy/standalone/Caddyfile`.
 - `unit.sha256`, `caddy-unit.sha256`, `fixture-dropin.sha256`, installed
   unit/drop-in comparisons, `systemd-analyze.txt`, `unit-sync.txt`.
 - TLS public certificate subject/issuer/serial/dates/SAN/fingerprint, CA
@@ -1507,7 +1536,7 @@ fixture.
 | --- | --- | --- | --- | --- | --- | --- |
 | CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
 | CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [ ] | [ ] | [x] | account/stat/find outputs |
-| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification passes; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | Build/manifest/release tests; Ubuntu CI step wired | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `install-*.json`, `inspect-initial.json` |
+| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor, and tampered/unsigned/wrong-key/expired trust is refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json` |
 | CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [ ] | [ ] | [x] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
 | CH-05 | Staged relative StateDirectory variant (only if chosen; otherwise record Not run/not applicable): checked-in template retains `StateDirectory=aboiteau`, `StateDirectoryMode=0700`, `WorkingDirectory=/var/lib/aboiteau` with no `Environment`/`ReadWritePaths`; not mixed with installer-root state | Static tests only; no packaged path initializes `/var/lib/aboiteau` | [ ] | [ ] | [x] | template hash/layout choice note |
 | CH-06 | Controller enable/start/check: `enable --now` reports enabled/active, bounded health retry returns 200 `ok`, `check` reports health 200/syntheticLimit 429/expected recovered/maintenance, process `aboiteau:aboiteau` with umask 0077, `serve.lock` 0600 naming live PID, listener only 127.0.0.1:8787 TCP (no UDP/root service), runtime BPF-backed IPAddress/SocketBind properties accepted, direct foreign Host/Origin/address claims 403, logs sanitized | Direct loopback/supervised lifecycle tests; temporary-account activation rehearsal | [ ] | [ ] | [x] | `enabled.txt`, `active.txt`, `check-*.json`, `process.txt`, `health-direct-status.txt`, `direct-refusals.txt`, listeners, lock, journal |
