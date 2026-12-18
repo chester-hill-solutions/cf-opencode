@@ -13,6 +13,7 @@ import {
   retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
 import {
   openStandaloneConversationStorage,
 } from "./standalone-conversation-storage"
@@ -643,46 +644,50 @@ async function createSessionHost(
   }
   const shutdown = new AbortController()
   const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due))
-  type Scan = "startup" | "sweep" | "once"
-  async function runWakes(scan: Scan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
+  const actionable = (due: StandaloneSessionWake) => Boolean(observer) || due.kind === "admission:retry"
+  async function processWake(due: StandaloneSessionWake): Promise<boolean> {
+    if (!await canDispatch(due) || shutdown.signal.aborted) return false
+    return dispatchWake(due)
+  }
+  async function drainDueWakes(pending: StandaloneSessionWake[], scan: WakeScan): Promise<boolean> {
     let progressed = false
     for (const due of pending) {
+      if (!actionable(due)) continue
       if (due.time > Date.now() || shutdown.signal.aborted) break
-      if (!await canDispatch(due)) continue
-      if (shutdown.signal.aborted) break
-      if (await dispatchWake(due)) progressed = true
+      if (await processWake(due)) progressed = true
       if (scan === "once") break
     }
+    return progressed
+  }
+  let scheduler: WakeScheduler
+  async function armNextWake(): Promise<void> {
+    if (observer) { scheduler.armWake(WAKE_INTERVAL_MS); return }
+    const remaining = await sessionJobs.pending()
+    const next = remaining.find(due => actionable(due))
+    scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
+  }
+  async function runWakes(scan: WakeScan): Promise<boolean> {
+    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
+    const progressed = await drainDueWakes(pending, scan)
+    await armNextWake()
     return !closed && progressed
   }
-  let waking: Promise<boolean> | undefined
-  function scanWakes(scan: Scan): Promise<boolean> {
-    if (!observer || shutdown.signal.aborted || waking) return Promise.resolve(false)
-    waking = runWakes(scan).catch(error => {
-      if (closed) return false
-      if (scan === "startup") closed = true
-      throw error
-    }).finally(() => { waking = undefined })
-    return waking
-  }
+  scheduler = createWakeScheduler(runWakes, {
+    intervalMs: WAKE_INTERVAL_MS,
+    aborted: () => shutdown.signal.aborted,
+    closed: () => closed,
+    onStartupError: () => { closed = true },
+  })
+  const scanWakes = scheduler.scanWakes
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
-  const wakeTimer = observer
-    ? setInterval(() => { void scanWakes("sweep").catch(() => {}) }, WAKE_INTERVAL_MS)
-    : undefined
-  wakeTimer?.unref?.()
   function stopWakes() {
     shutdown.abort()
-    if (wakeTimer) clearInterval(wakeTimer)
+    scheduler.stop()
   }
   async function suspendWakes(): Promise<void> {
     stopWakes()
-    if (!waking) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 10_000) })
-    try { await Promise.race([waking.catch(() => {}), deadline]) }
-    finally { clearTimeout(timer) }
+    await scheduler.suspend()
   }
   return {
     isLive: () => !closed,
@@ -691,7 +696,10 @@ async function createSessionHost(
         return badRequest("conversation unavailable", 404)
       }
       const parsed = ordinaryHttpMessage(input)
-      return parsed instanceof Response ? parsed : pipeline.replay(parsed)
+      if (parsed instanceof Response) return parsed
+      const response = await pipeline.replay(parsed)
+      if (!observer) void scanWakes("once").catch(() => {})
+      return response
     },
     async message(input) {
       if (closed) return badRequest("standalone conversation is closed", 503)
@@ -708,6 +716,7 @@ async function createSessionHost(
       }
       try {
         const response = await pipeline.handle(parsed)
+        if (!observer) void scanWakes("once").catch(() => {})
         return closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },

@@ -61,10 +61,12 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
         return Response.json({ ok: true, reservationID, date: "2026-12-16" })
       },
     },
-    observation: {
-      client() { throw new Error("fixture receipt unavailable") },
-      verifyWorkspace: pending,
-    },
+    ...(mode === "no-observer" ? {} : {
+      observation: {
+        client() { throw new Error("fixture receipt unavailable") },
+        verifyWorkspace: pending,
+      },
+    }),
     async beforeDispatch() { if (reserving) process.kill(process.pid, "SIGKILL") },
     recovery: {
       active: () => false, pumping: () => false, pendingUpgrade: pending, pendingMaintenance: async () => mode === "maintenance",

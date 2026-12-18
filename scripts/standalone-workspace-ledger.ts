@@ -1,8 +1,18 @@
 import { Database } from "bun:sqlite"
-import { closeSync, constants, fstatSync, fsyncSync, openSync } from "node:fs"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { closeSync, constants, fsyncSync, openSync } from "node:fs"
 import { lstat, open } from "node:fs/promises"
-import { isAbsolute, join, resolve } from "node:path"
+import { join } from "node:path"
 import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-file-tools"
+import {
+  acquireLease, acquireLedgerLock, assertTransactionOwner, currentUID, isPrivate, normalizeExpectedFence,
+  OWNER_KEY, OWNER_PREFIX, ownershipMode, persistOwnerOnMutation, readOwnerRow, releaseLease,
+  verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerStaleGenerationError,
+  type StandaloneLedgerFence, type StandaloneLedgerOpenOptions, type StateDirectory,
+} from "./standalone-ledger-owner"
+
+export type { StandaloneLedgerFence, StandaloneLedgerOpenOptions } from "./standalone-ledger-owner"
+export { StandaloneLedgerOwnedError, StandaloneLedgerStaleGenerationError } from "./standalone-ledger-owner"
 
 type WorkspaceLedger = WorkspaceToolsPluginOptions["ledger"]
 type LedgerTransaction = {
@@ -16,12 +26,41 @@ export interface StandaloneLedgerTransaction extends LedgerTransaction {
 }
 
 const DATABASE_NAME = "workspace-tools.sqlite"
+export const STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS = 64
 const transactionTails = new Map<string, Promise<unknown>>()
+const pendingTransactions = new Map<string, number>()
+const nestedTransactions = new AsyncLocalStorage<{ key: string; active: boolean }>()
 
 export interface StandaloneWorkspaceLedger {
   ledger: WorkspaceLedger
-  transaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T>
+  /** The durable generation this process lease owns. Advance only by reopening after the last handle closes. */
+  readonly fence: StandaloneLedgerFence
+  transaction<T>(
+    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+    current?: () => boolean,
+    expectedFence?: StandaloneLedgerFence,
+  ): Promise<T>
   close(): Promise<void>
+}
+
+/** A transaction callback attempted to await another transaction on the same ledger. */
+export class StandaloneLedgerNestedTransactionError extends Error {
+  readonly code = "STANDALONE_LEDGER_NESTED_TRANSACTION"
+
+  constructor(message = "Standalone ledger nested transaction refused. Complete the current transaction before starting another.", options?: ErrorOptions) {
+    super(message, options)
+    this.name = "StandaloneLedgerNestedTransactionError"
+  }
+}
+
+/** The bounded transaction queue refused another waiter before it could stall the owner. */
+export class StandaloneLedgerOverloadError extends Error {
+  readonly code = "STANDALONE_LEDGER_OVERLOAD"
+
+  constructor(message = "Standalone ledger transaction queue is overloaded. Retry after the active owner drains.", options?: ErrorOptions) {
+    super(message, options)
+    this.name = "StandaloneLedgerOverloadError"
+  }
 }
 
 /** The directory barrier failed after SQLite returned commit, or the handle it poisoned was reused. */
@@ -54,43 +93,6 @@ let testBarrierHooks: StandaloneLedgerBarrierHooks | undefined
 
 export function setStandaloneLedgerBarrierHooksForTests(hooks: StandaloneLedgerBarrierHooks | undefined): void {
   testBarrierHooks = hooks
-}
-
-type StateDirectory = {
-  path: string
-  dev: number
-  ino: number
-  uid: number
-  mode: number
-}
-
-function currentUID(): number {
-  const uid = process.getuid?.()
-  if (uid === undefined) throw new Error("Cannot verify standalone ledger ownership on this platform")
-  return uid
-}
-
-function isPrivate(mode: number): boolean {
-  return (mode & 0o077) === 0
-}
-
-async function verifyStateDirectory(directory: string): Promise<StateDirectory> {
-  if (!isAbsolute(directory)) throw new TypeError("Standalone ledger state directory must be absolute")
-  const path = resolve(directory)
-  const metadata = await lstat(path)
-  if (metadata.isSymbolicLink() || !metadata.isDirectory() || metadata.uid !== currentUID() || !isPrivate(metadata.mode)) {
-    throw new Error("Standalone ledger state directory must be an owned, private, real directory")
-  }
-  return { path, dev: metadata.dev, ino: metadata.ino, uid: metadata.uid, mode: metadata.mode }
-}
-
-function verifyOpenedDirectory(fd: number, directory: StateDirectory): void {
-  const current = fstatSync(fd)
-  if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino ||
-      current.uid !== directory.uid || current.uid !== currentUID() ||
-      current.mode !== directory.mode || !isPrivate(current.mode)) {
-    throw new Error("Standalone ledger state directory identity changed")
-  }
 }
 
 function barrierError(phase: StandaloneLedgerBarrierPhase, cause: unknown): StandaloneLedgerCommitUncertainError {
@@ -195,7 +197,7 @@ function isCode(error: unknown, code: string): boolean {
 }
 
 function validKey(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0")
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0") && !value.startsWith(OWNER_PREFIX)
 }
 
 function encodeValue(value: unknown): string {
@@ -220,6 +222,13 @@ function parseListedRows<T>(rows: Array<{ key: unknown; value: unknown }>): Map<
     catch { throw new Error("Standalone ledger row contains malformed JSON") }
   }
   return result
+}
+
+function adjustPendingTransactions(key: string, delta: 1 | -1): number {
+  const next = (pendingTransactions.get(key) ?? 0) + delta
+  if (next <= 0) pendingTransactions.delete(key)
+  else pendingTransactions.set(key, next)
+  return next
 }
 
 function enqueueDatabaseTransaction<T>(databasePath: string, task: () => Promise<T>): Promise<T> {
@@ -253,12 +262,23 @@ function validateRows(db: Database): void {
   if (malformedKey) throw new Error("Standalone ledger contains malformed data")
   const malformedValue = db.query("SELECT 1 FROM kv WHERE typeof(value) != 'text' OR json_valid(value) != 1 LIMIT 1").get()
   if (malformedValue) throw new Error("Standalone ledger contains malformed JSON")
+  const reserved = db.query("SELECT 1 FROM kv WHERE substr(key, 1, ?) = ? AND key != ? LIMIT 1")
+    .get(OWNER_PREFIX.length, OWNER_PREFIX, OWNER_KEY)
+  if (reserved) throw new Error("Standalone ledger contains reserved metadata keys")
 }
 
 function validateSchema(db: Database): void {
   validateColumns(db)
   validateIntegrity(db)
   validateRows(db)
+  readOwnerRow(db)
+}
+
+function validateOpenedDatabase(db: Database): void {
+  db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 10000;")
+  const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()
+  if (mode?.journal_mode !== "delete") throw new Error("Standalone ledger journal mode is unsupported")
+  validateSchema(db)
 }
 
 async function verifySidecars(databasePath: string): Promise<void> {
@@ -286,40 +306,61 @@ async function requireNoSidecars(databasePath: string): Promise<void> {
   }
 }
 
+function validateStandaloneDatabase(db: Database): void {
+  try {
+    validateOpenedDatabase(db)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
 /** Explicitly provision the private SQLite receipt ledger before starting standalone CodeMode. */
-export async function provisionStandaloneWorkspaceLedger(stateDirectory: string): Promise<void> {
+export async function provisionStandaloneWorkspaceLedger(stateDirectory: string, options: StandaloneLedgerOpenOptions = {}): Promise<void> {
+  const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
   const databasePath = join(root.path, DATABASE_NAME)
   await requireNoSidecars(databasePath)
-  await createPrivateDatabase(databasePath)
-  let db: Database | undefined
+  const lock = ownership === "exclusive" ? await acquireLedgerLock(root, databasePath, true) : undefined
   try {
-    db = new Database(databasePath, { create: false, readwrite: true })
-    db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE; CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
-    validateSchema(db)
+    if (!lock?.createdDatabase) await createPrivateDatabase(databasePath)
+    let db: Database | undefined
+    try {
+      db = new Database(databasePath, { create: false, readwrite: true })
+      db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE; CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+      validateSchema(db)
+    } finally {
+      db?.close()
+    }
+    syncStateDirectory(root, "provision")
   } finally {
-    db?.close()
+    await lock?.release()
   }
-  syncStateDirectory(root, "provision")
 }
 
 /** Open an existing private SQLite receipt ledger without creating or repairing files. */
-export async function openStandaloneWorkspaceLedger(stateDirectory: string): Promise<StandaloneWorkspaceLedger> {
+export async function openStandaloneWorkspaceLedger(
+  stateDirectory: string,
+  options: StandaloneLedgerOpenOptions = {},
+): Promise<StandaloneWorkspaceLedger> {
+  const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
   const databasePath = join(root.path, DATABASE_NAME)
+  const ledgerKey = `${root.dev}:${root.ino}`
   // Refuse absent or aliased state before SQLite opens it and can recover a hot journal.
   await verifyPrivateDatabase(databasePath)
   await verifySidecars(databasePath)
 
-  // SQLite may need to roll back a hot journal before it can read the schema.
-  const db = new Database(databasePath, { create: false, readwrite: true })
+  const lease = ownership === "exclusive" ? await acquireLease(root, databasePath, validateOpenedDatabase) : undefined
+  const fence: StandaloneLedgerFence = lease?.fence ?? Object.freeze({ generation: 0, ownerNonce: "unmanaged" })
+  const previousGeneration = lease?.previousGeneration ?? 0
+  let db: Database
   try {
-    db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 10000;")
-    const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()
-    if (mode?.journal_mode !== "delete") throw new Error("Standalone ledger journal mode is unsupported")
-    validateSchema(db)
+    // SQLite may need to roll back a hot journal before it can read the schema.
+    db = new Database(databasePath, { create: false, readwrite: true })
+    validateStandaloneDatabase(db)
   } catch (error) {
-    db.close()
+    if (lease) await releaseLease(lease)
     throw error
   }
 
@@ -353,11 +394,25 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
     )
   }
 
-  async function runTransaction<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
+  function checkExpectedFence(expectedFence: StandaloneLedgerFence | undefined): void {
+    if (expectedFence === undefined) return
+    const expected = normalizeExpectedFence(expectedFence)
+    if (expected.generation !== fence.generation || expected.ownerNonce !== fence.ownerNonce) {
+      throw new StandaloneLedgerStaleGenerationError()
+    }
+  }
+
+  async function runTransaction<T>(
+    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+    current?: () => boolean,
+    expectedFence?: StandaloneLedgerFence,
+  ): Promise<T> {
     if (poisoned) throw poisonedError()
     if (closed) throw new Error("Standalone ledger is closed")
+    checkExpectedFence(expectedFence)
     db.exec("BEGIN IMMEDIATE")
     let active = true
+    let mutated = false
     const transaction: StandaloneLedgerTransaction = {
       async get<TValue = unknown>(key: string): Promise<TValue | undefined> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
@@ -371,28 +426,38 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
         if (!active) throw new Error("Standalone ledger transaction has ended")
         if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
         const serialized = encodeValue(value)
+        mutated = true
         db.query("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, serialized)
       },
       async delete(key: string): Promise<boolean> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
+        mutated = true
         return db.query("DELETE FROM kv WHERE key = ?").run(key).changes > 0
       },
       async list<TValue = unknown>(options: { prefix?: string; limit?: number } = {}): Promise<Map<string, TValue>> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         const { prefix, prefixLength, limit } = standaloneListBounds(options)
-        const rows = db.query("SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key LIMIT ?")
-          .all(prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
+        const rows = db.query("SELECT key, value FROM kv WHERE key != ? AND substr(key, 1, ?) = ? ORDER BY key LIMIT ?")
+          .all(OWNER_KEY, prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
         if (rows.length > limit) throw new Error(`Standalone conversation list cap exceeded (${limit})`)
         return parseListedRows<TValue>(rows)
       },
     }
     let committed = false
     try {
-      const result = await callback(transaction)
+      assertTransactionOwner(db, ownership, previousGeneration, fence)
+      const context = { key: ledgerKey, active: true }
+      let result: T
+      try {
+        result = await nestedTransactions.run(context, () => callback(transaction))
+      } finally {
+        context.active = false
+      }
       active = false
       // Retirement can run in a microtask after the last awaited write.
       if (current && !current()) throw new Error("Standalone transaction owner retired")
+      persistOwnerOnMutation(db, mutated, ownership, fence)
       runBeforeCommitHook(root.path)
       db.exec("COMMIT")
       committed = true
@@ -411,12 +476,29 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
     }
   }
 
-  function schedule<T>(callback: (transaction: StandaloneLedgerTransaction) => Promise<T>, current?: () => boolean): Promise<T> {
+  function schedule<T>(
+    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+    current?: () => boolean,
+    expectedFence?: StandaloneLedgerFence,
+  ): Promise<T> {
     if (poisoned) return Promise.reject(poisonedError())
     if (closed || closing) return Promise.reject(new Error("Standalone ledger is closing or closed"))
+    const nested = nestedTransactions.getStore()
+    if (nested?.active && nested.key === ledgerKey) return Promise.reject(new StandaloneLedgerNestedTransactionError())
+    if ((pendingTransactions.get(ledgerKey) ?? 0) + 1 > STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS) {
+      return Promise.reject(new StandaloneLedgerOverloadError())
+    }
+    adjustPendingTransactions(ledgerKey, 1)
     const previous = tail
-    const run = () => runTransaction(callback, current)
-    const result = enqueueDatabaseTransaction(databasePath, () => previous.then(run, run))
+    const run = () => runTransaction(callback, current, expectedFence)
+    let result: Promise<T>
+    try {
+      result = enqueueDatabaseTransaction(ledgerKey, () => previous.then(run, run))
+    } catch (error) {
+      adjustPendingTransactions(ledgerKey, -1)
+      return Promise.reject(error)
+    }
+    void result.then(() => adjustPendingTransactions(ledgerKey, -1), () => adjustPendingTransactions(ledgerKey, -1))
     tail = result.then(() => undefined, () => undefined)
     return result
   }
@@ -429,13 +511,21 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
 
   return {
     ledger,
+    fence,
     transaction: schedule,
     close(): Promise<void> {
       if (closing) return closing
       closing = (async () => {
-        await tail
-        closed = true
-        closeDatabase()
+        try {
+          await tail
+        } finally {
+          closed = true
+          try {
+            closeDatabase()
+          } finally {
+            if (lease) await releaseLease(lease)
+          }
+        }
       })()
       return closing
     },

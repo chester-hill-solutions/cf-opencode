@@ -27,6 +27,8 @@ const SOURCE_MANIFEST_PATHS = [
   "src/workspace-peer.ts",
   "scripts/managed-workspace-routes.ts",
   "scripts/managed-stow.ts",
+  "scripts/standalone-ledger-owner.ts",
+  "scripts/standalone-state-lock.ts",
   "scripts/standalone-workspace-ledger.ts",
   "scripts/importer-scope.ts",
   "stow-workspace.ts",
@@ -39,7 +41,7 @@ const SOURCE_MANIFEST_PATHS = [
 ]
 const SOURCE_DIRS = ["src", "runtime/stow"]
 const SOURCE_FILES = [
-  "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-workspace-ledger.ts", "scripts/importer-scope.ts",
+  "scripts/managed-workspace-routes.ts", "scripts/managed-stow.ts", "scripts/standalone-ledger-owner.ts", "scripts/standalone-state-lock.ts", "scripts/standalone-workspace-ledger.ts", "scripts/importer-scope.ts",
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
   "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
@@ -49,7 +51,7 @@ const PRODUCT_SOURCE_FILES = [
   "bench/hybrid/standalone/product-source.mjs",
   "bench/hybrid/standalone/portable-native-interruption.mjs",
   "bench/hybrid/standalone/product-session-episode.mjs",
-  "scripts/standalone-session-admission.ts", "scripts/standalone-session-jobs.ts",
+  "scripts/standalone-session-admission.ts", "scripts/standalone-session-wake-scheduler.ts", "scripts/standalone-session-jobs.ts",
   "scripts/standalone-session-recovery.ts",
   "scripts/standalone-session-observer.ts", "scripts/standalone-session-routes.ts",
   "scripts/standalone-edit-decision.ts",

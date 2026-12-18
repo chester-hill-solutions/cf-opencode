@@ -197,7 +197,9 @@ test("concurrent identical plugin calls claim one durable edit and preserve its 
     expect(replay && JSON.parse(replay.content)).toEqual({ status: "committed", revisionID: committedID, parentRevision: base })
     expect(editCalls).toBe(1)
     const changedInput = { expectedRevision: base, edits: [{ path: "README.md", text: "different\n" }] }
+    const beforeConflict = await reopened.transaction(transaction => transaction.list())
     await expect(tools.get(workspaceToolNames.edit)?.execute(changedInput, context)).rejects.toThrow("identity was reused with different input")
+    expect(await reopened.transaction(transaction => transaction.list())).toEqual(beforeConflict)
     await reopened.close()
   } finally { releaseEdit?.(); await rm(directory, { recursive: true, force: true }) }
 })

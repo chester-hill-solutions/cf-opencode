@@ -219,7 +219,7 @@ function createAuthority(ledger, scope) {
 }
 
 export function provisionFencedAuthority(directory) {
-  return provisionStandaloneWorkspaceLedger(directory)
+  return provisionStandaloneWorkspaceLedger(directory, { ownership: "unmanaged" })
 }
 
 export async function openFencedAuthority(directory, options = {}) {
@@ -228,7 +228,7 @@ export async function openFencedAuthority(directory, options = {}) {
   if (minimum !== undefined && (!Number.isSafeInteger(minimum) || minimum < 1)) {
     throw new TypeError("expectedMinimumGeneration must be a positive safe integer")
   }
-  const ledger = await openStandaloneWorkspaceLedger(directory)
+  const ledger = await openStandaloneWorkspaceLedger(directory, { ownership: "unmanaged" })
   const authority = createAuthority(ledger, scope)
   if (minimum !== undefined) {
     try {

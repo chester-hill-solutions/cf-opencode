@@ -11,7 +11,8 @@ const runGuard = 'import {guard} from "./guard.ts"; guard()'
 const runtime = ["bun", "--no-env-file", "--no-install", "-e"]
 
 function codeOnly() {
-  const tar = Bun.spawnSync(["tar", "-cf", "-", "scripts/standalone-workspace-ledger.ts", "src/archive-crypto.ts",
+  const tar = Bun.spawnSync(["tar", "-cf", "-", "scripts/standalone-ledger-owner.ts", "scripts/standalone-state-lock.ts",
+    "scripts/standalone-workspace-ledger.ts", "src/archive-crypto.ts",
     ...["journal/authority.ts", "journal/controller.ts", "restore/restore.ts", "restore/envelope.ts",
       "restore/receiver.ts"].map(name => harness + "/" + name),
     "-C", harness, "node_modules/@electric-sql/pglite/package.json", "-C", "volume", "guard.ts",
