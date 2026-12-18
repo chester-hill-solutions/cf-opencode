@@ -267,3 +267,70 @@ promotion and none changes current storage in this investigation.
    may the roadmap consider an authority gate change. Until then, keep the
    current store authoritative, PGlite as derived/rebuildable only and #457
    gated.
+
+## Linux CI guest-reset qualification added on 2026-12-17 (hosted run pending)
+
+**Scope:** branch `delivery/456-reset-ci` on base `5ab1a62`. No runtime,
+authority, schema, default, roadmap gate or hosted CI result changed. This
+section records the checked-in CI capability and local checks only; the new
+job has **not** run on GitHub-hosted CI yet.
+
+### What was added
+
+- `boot.py --engine ledger-barrier` packages the production
+  [standalone ledger](../../scripts/standalone-workspace-ledger.ts) and the
+  bounded journal fixture with `directorySync: false` on the prototype
+  journal barrier. Its three fresh-ext4 boots (bootstrap, acknowledged write
+  then SIGKILL, pre-replay recovery) therefore exercise only the checked
+  directory barrier in the production ledger for provisioning and each
+  committed transaction. It uses the same exact ACK/lookup/conflict/replay
+  oracle as `journal-dir`.
+- `vm/stage-ubuntu.sh` stages the Debian 13 cloud kernel
+  `linux-image-6.12.117+deb13-cloud-amd64=6.12.117-1` from a pinned URL with
+  SHA-256 `e9893e5295d0549b8852611f12a4b8b5f6cc4b8128dcc2086b9847793b904ab7`
+  (34.7 MB) and links Ubuntu 24.04 apt-provided QEMU, BusyBox, cpio, e2fsprogs
+  and mke2fs configuration. It requires no KVM, root guest mounts or host
+  container daemon.
+- `.github/workflows/ci.yml` adds job `guest-reset` on `ubuntu-24.04`
+  (job timeout 20 minutes, step timeout 15 minutes). It installs only bounded
+  apt host packages (qemu-system-x86, busybox-static, cpio, e2fsprogs,
+  xz-utils, ca-certificates, curl), uses Bun 1.4.5 and QEMU TCG, requires
+  three separate fresh-ext4 resets of `ledger-barrier` to exit zero with the
+  exact acknowledged receipt and wake recovered before replay, then runs
+  `sqlite-full` (SQLite DELETE/FULL without directory sync) as a negative
+  control that must exit 1 with status FAIL and not the exact pair. Serial
+  JSON evidence and control stderr are uploaded as the `guest-reset-evidence`
+  artifact; the staging directory and QEMU temporary disks are removed on
+  teardown. No PGlite npm install is needed for these two profiles because
+  PGlite is imported only by the PostgreSQL fixture profiles.
+
+### Local checks on Darwin (not guest-reset proof)
+
+```sh
+python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
+bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts
+bun --no-env-file --no-install test tests/work-register.test.ts
+bash -n bench/hybrid/standalone/pglite/vm/stage-ubuntu.sh bench/hybrid/standalone/pglite/vm/pack.sh
+```
+
+Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. No QEMU or Linux guest is
+available on this host, so `ledger-barrier` and the `sqlite-full` control
+were not executed here. Local results: 18 VM observer unit tests passed; 22
+focused Bun tests across standalone ledger, ledger barrier and work register
+passed (1889 assertions); shell and Python syntax checks passed; workflow YAML
+parsed with four jobs (`check`, `guest-reset`, `container-smoke`,
+`container-handoff`).
+
+### What remains unproven
+
+- Hosted CI execution and the artifact result for the three
+  `ledger-barrier` resets and the `sqlite-full` control are pending.
+- The CI guest has the pinned Debian 6.12.117 cloud kernel, with host QEMU
+  8.2.2 and e2fsprogs supplied by Ubuntu 24.04 apt (unpinned patch releases);
+  this is one runner kernel/VFS/host combination, not the Debian 10 QEMU host
+  or a physical device.
+- Guest reset still discards guest kernel/page cache while host page cache
+  survives (`cache=writeback`). Physical power loss, host crash, ENOSPC/EIO
+  injection, kill between SQLite commit and the production directory fsync,
+  backup/restore with an unresolved hold, arm64 and independent custody
+  remain pending. #456 stays a hard authority gate; no cutover is authorized.

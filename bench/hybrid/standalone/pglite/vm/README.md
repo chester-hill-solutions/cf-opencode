@@ -135,6 +135,22 @@ replay, returned the exact entry on retry, rejected the conflicting
 intent and retained one hold afterward. Three successful guest resets
 do not establish host power-loss durability or authorize a cutover.
 
+## CI production-ledger profile on Ubuntu 24.04
+
+`python3 -B boot.py --sysroot "$stage/sys" --engine ledger-barrier` runs the
+same three-boot oracle as `journal-dir` but passes `directorySync: false` to
+the prototype journal barrier, so only the checked directory barrier inside
+[the production standalone ledger](../../../../../scripts/standalone-workspace-ledger.ts)
+protects provisioning and each acknowledged transaction.
+
+The bounded `guest-reset` CI job on `ubuntu-24.04` installs host QEMU,
+BusyBox, cpio and e2fsprogs from apt, stages the pinned Debian 13 cloud
+kernel with `stage-ubuntu.sh` (35 MB, SHA-256 verified), then runs three
+fresh-ext4 abrupt resets of `ledger-barrier` and one `sqlite-full` negative
+control that must fail. It uses Bun 1.4.5 and QEMU TCG without KVM. This is
+one virtualized guest-reset configuration on one runner, not physical
+power-loss, host-crash, ENOSPC/EIO or cross-host proof.
+
 ## Opt-in controller recovery
 
 Run `python3 -B boot.py --sysroot "$stage/sys" --engine journal-owner`.
