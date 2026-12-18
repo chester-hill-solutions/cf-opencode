@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, setSystemTime, test } from "bun:test"
 import { FakeDeployment } from "./fake-deployment"
 import { FakeQualificationBackend } from "./fake-extensions"
 import { FakeEgressFixture } from "./fake-egress"
@@ -151,9 +151,10 @@ describe("remaining G1 offline qualification suites", () => {
     } finally { harness.stop() }
   })
 
-  test("R1-8 extended storage/minutes/USD/queue/lease-stop/alerts checks pass with USD caveat", async () => {
+  test.each(["00:00", "00:01", "12:00"])("R1-8 extended checks pass with USD caveat at %s UTC", async time => {
     const harness = await setup()
     try {
+      setSystemTime(new Date(`2026-12-18T${time}:00Z`))
       const output = await runR18Extended(harness.ctx)
       expectAllPass(output)
       const usd = output.checks.find(c => c.checkID === "r1-8.usd.admission_ceiling")
@@ -164,7 +165,10 @@ describe("remaining G1 offline qualification suites", () => {
       expect(alerts?.observed.alertDeliveryGap).toBe(true)
       expect(output.limitations.join(" ")).toContain("not a provider hard spend cap")
       expectReceipt(output, harness)
-    } finally { harness.stop() }
+    } finally {
+      setSystemTime()
+      harness.stop()
+    }
   })
 
   test("R1-8 extended records explicit residual when deployed fault seams are unavailable", async () => {
