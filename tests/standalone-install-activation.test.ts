@@ -1,0 +1,45 @@
+import { expect, test } from "bun:test"
+import {
+  activationNames, fixtureDropIn, parseProcStatus, parseSystemctlShow, parseUmask,
+} from "../scripts/standalone-install/activation"
+import { fixtureEnvironment } from "../scripts/standalone-install/fixture"
+
+test("the systemd activation names stay in root-owned unit paths and an owner installation root", () => {
+  const names = activationNames(4321)
+  expect(names).toEqual({
+    name: "aboiteau-rehearsal-4321",
+    unit: "aboiteau-rehearsal-4321.service",
+    root: "/opt/aboiteau-rehearsal-4321",
+    unitFile: "/etc/systemd/system/aboiteau-rehearsal-4321.service",
+    dropInDir: "/etc/systemd/system/aboiteau-rehearsal-4321.service.d",
+    dropInFile: "/etc/systemd/system/aboiteau-rehearsal-4321.service.d/10-fixture.conf",
+    wantsLink: "/etc/systemd/system/multi-user.target.wants/aboiteau-rehearsal-4321.service",
+  })
+  for (const pid of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => activationNames(pid)).toThrow("Unsafe rehearsal PID")
+  }
+})
+
+test("the fixture drop-in opts the rendered unit into the rehearsal binding only", () => {
+  expect(fixtureDropIn()).toBe("[Service]\nEnvironment=" + fixtureEnvironment + "=1\n")
+  expect(fixtureDropIn().split("\n").filter(Boolean)).toEqual(["[Service]", "Environment=ABOITEAU_FIXTURE_BINDING=1"])
+})
+
+test("process status parsing reads the real uid, gid and umask of the service process", () => {
+  const status = [
+    "Name:\taboiteau", "Umask:\t0077", "Uid:\t1001\t1001\t1001\t1001", "Gid:\t1001\t1001\t1001\t1001",
+  ].join("\n")
+  expect(parseProcStatus(status)).toMatchObject({ Name: "aboiteau", Umask: "0077" })
+  expect(parseUmask(status)).toBe(0o077)
+  expect(parseUmask("Umask:\t0022")).toBe(0o022)
+  expect(parseUmask("Umask:\tprivate")).toBeUndefined()
+  expect(parseUmask("Name:\taboiteau")).toBeUndefined()
+})
+
+test("systemctl show properties keep values containing equals signs", () => {
+  expect(parseSystemctlShow([
+    "ActiveState=active", "SubState=running", "MainPID=123", "Environment=STATE_DIRECTORY=/opt/state FOO=1",
+  ].join("\n"))).toEqual({
+    ActiveState: "active", SubState: "running", MainPID: "123", Environment: "STATE_DIRECTORY=/opt/state FOO=1",
+  })
+})
