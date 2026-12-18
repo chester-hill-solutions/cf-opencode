@@ -8,10 +8,10 @@ import { serviceAccountPlan, type ServiceAccountPlan } from "./account"
 import { parseProcStatus } from "./activation"
 import {
   accountEntryText, checked, initialAccountState, privilegedStat,
-  privilegedStatIfPresent, provisionAccount, removeAccount, type AccountOps, type AccountState, type CommandResult,
+  privilegedStatIfPresent, type AccountOps, type AccountState, type CommandResult,
 } from "./activation-host"
 import { installReceiptFindings } from "./activation"
-import { caddyRelease, hostCaddyArch, type CaddyRelease } from "./caddy-release"
+import { caddyRelease, hostCaddyArch, matchesCaddyVersion, type CaddyRelease } from "./caddy-release"
 import { fixtureConversationKey, fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { executable } from "./invoke"
 import { verifyBundle } from "./manifest"
@@ -20,7 +20,11 @@ import {
   tlsInstalledFindings, tlsKeyPath, tlsOrigin, tlsRehearsalNames, type TlsRehearsalNames,
 } from "./tls"
 import { assertPortClosed, tcpOpen, tlsRequest } from "./tls-probes"
-import { probeAcceptedWorkAndRateLimit, probeLogLeakage, probeRefusals, probeStreaming } from "./tls-checks"
+import { cleanTlsAccount, prepareTlsAccount, tlsAccountChecks } from "./tls-account"
+import {
+  classifyCaddyLogs, maximumHeartbeatMs, minimumHeartbeatMs, probeAcceptedWorkAndRateLimit,
+  probeLogLeakage, probeRefusals, probeStreaming,
+} from "./tls-checks"
 
 interface Capture { text(): string; done: Promise<void> }
 interface Running {
@@ -171,9 +175,7 @@ function generateCertificates(scratch: string) {
 
 function prepareAccount(context: Context) {
   const { names, ops, artifacts } = context
-  const account = provisionAccount(artifacts.plan, artifacts.account, ops)
-  artifacts.identity = { user: names.user, group: names.group, uid: account.uid, gid: account.gid }
-  return account
+  prepareTlsAccount(names, artifacts, ops)
 }
 
 function installCertificates(context: Context) {
@@ -419,18 +421,7 @@ async function cleanRootPaths(context: Context, errors: string[]) {
 }
 
 function cleanAccount(context: Context, errors: string[]) {
-  const { artifacts, ops, names } = context
-  const identity = artifacts.identity
-  if (!identity) return
-  if (processesByUid(identity.uid).length > 0) {
-    errors.push("refusing account removal while processes remain for " + identity.user)
-    return
-  }
-  errors.push(...removeAccount(artifacts.plan, artifacts.account, ops))
-  try {
-    if (accountEntryText(ops, "passwd", names.user) !== undefined) errors.push("service user remains: " + names.user)
-    if (accountEntryText(ops, "group", names.group) !== undefined) errors.push("service group remains: " + names.group)
-  } catch (error) { errors.push("verify account removal: " + message(error)) }
+  errors.push(...cleanTlsAccount(context.names, context.artifacts, context.ops, processesByUid))
 }
 
 interface Teardown {
@@ -456,19 +447,10 @@ function localPathAbsent(path: string, errors: string[]) {
   catch (error) { errors.push("inspect " + path + ": " + message(error)); return false }
 }
 
-function accountEntryAbsent(context: Context, database: "passwd" | "group", name: string, errors: string[]) {
-  try { return accountEntryText(context.ops, database, name) === undefined }
-  catch (error) { errors.push("inspect " + database + " entry: " + message(error)); return false }
-}
-
 function accountChecks(context: Context, errors: string[]) {
+  const entries = tlsAccountChecks(context.names, context.ops, errors)
   const identity = context.artifacts.identity
-  if (!identity) return { accountGone: true, groupGone: true, noProcess: true }
-  return {
-    accountGone: accountEntryAbsent(context, "passwd", context.names.user, errors),
-    groupGone: accountEntryAbsent(context, "group", context.names.group, errors),
-    noProcess: processesByUid(identity.uid).length === 0,
-  }
+  return { ...entries, noProcess: identity ? processesByUid(identity.uid).length === 0 : true }
 }
 
 function pathState(ok: boolean) { return ok ? "removed" : "present" }
@@ -529,13 +511,13 @@ function assertNoLeak(label: string, logs: string, secrets: string[]) {
   if (leakedSecret(logs, secrets)) throw new Error(label + " output leaked a request secret or path")
 }
 
-function caddyLogStatus(logs: string) {
-  return logs.includes("redirected default logger") ? "discarded-after-startup" : "unexpected"
+function capturedText(out?: Capture, err?: Capture) {
+  return (out?.text() ?? "") + "\n" + (err?.text() ?? "")
 }
 
 function assertLogsClean(context: Context, marker: string) {
-  const caddyLogs = (context.running.caddyOut?.text() ?? "") + "\n" + (context.running.caddyErr?.text() ?? "")
-  const serviceLogs = (context.running.serviceOut?.text() ?? "") + "\n" + (context.running.serviceErr?.text() ?? "")
+  const caddyLogs = capturedText(context.running.caddyOut, context.running.caddyErr)
+  const serviceLogs = capturedText(context.running.serviceOut, context.running.serviceErr)
   const secrets = [
     marker, fixtureConversationKey(), context.profile.developerToken, context.profile.readerToken,
     "Bearer ", "api/conversations", "synthetic prompt",
@@ -543,7 +525,11 @@ function assertLogsClean(context: Context, marker: string) {
   assertNoLeak("Caddy", caddyLogs, secrets)
   assertNoLeak("Service", serviceLogs, secrets)
   if (/http\.log\.access/.test(caddyLogs)) throw new Error("Caddy emitted an access log record")
-  return { caddy: caddyLogStatus(caddyLogs), accessLog: "none", service: "sanitized-lifecycle-and-trace" }
+  const classification = classifyCaddyLogs(caddyLogs)
+  if (classification.status !== "startup-only-discard") {
+    throw new Error("Caddy output was not startup-only discard: " + (classification.reason ?? "unclassified"))
+  }
+  return { caddy: classification.status, accessLog: "none", service: "sanitized-lifecycle-and-trace" }
 }
 
 function caddyHomeFindings(context: Context, errors: string[]) {
@@ -590,7 +576,7 @@ async function pinnedInputs(bundleDir: string, caddyPath: string): Promise<Rehea
   const manifest = await verifyBundle(bundle)
   const release = caddyRelease(hostCaddyArch())
   const version = Bun.spawnSync([caddy, "version"], { stdout: "pipe", stderr: "pipe" })
-  if (version.exitCode !== 0 || !version.stdout.toString().trim().startsWith("v" + release.version)) {
+  if (version.exitCode !== 0 || !matchesCaddyVersion(version.stdout.toString(), release.version)) {
     throw new Error("Caddy binary does not match pinned version " + release.version)
   }
   return { bundle, caddy, manifest, release }
@@ -649,7 +635,10 @@ function buildReceipt(context: Context, release: CaddyRelease, probe: ProbeResul
       trust: { offlineCa: "accepted", withoutCa: "rejected" },
       origins: { exact: "200", absent: "200", foreign: "403-empty", plainHttpOnTlsPort: "400-no-redirect" },
       addressClaims: "403-empty", adminEndpoint: "disabled", adminPort: "closed",
-      sse: { connected: true, heartbeats: true, heartbeatMs: probe.streaming.heartbeatMs, disconnect: probe.streaming.disconnect },
+      sse: {
+        connected: true, heartbeats: true, heartbeatMs: probe.streaming.heartbeatMs,
+        heartbeatWindowMs: [minimumHeartbeatMs, maximumHeartbeatMs], disconnect: probe.streaming.disconnect,
+      },
       rateLimit: {
         credentialScope: "per-bearer", limit: RATE_LIMIT_MAX, limited: 429,
         separateCredential: 200, clientAddress: "untrusted",

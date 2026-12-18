@@ -89,19 +89,38 @@ export async function probeAcceptedWorkAndRateLimit(ca: string, profile: Fixture
   return { conversation, turnID: receipt.turn.id, reader }
 }
 
+export const minimumHeartbeatMs = 10_000
+export const maximumHeartbeatMs = 20_000
+const heartbeatWaitMs = maximumHeartbeatMs + 2000
+
+/** Bun's default 10s idle timeout would cut the 15s heartbeat; enforce arrival near the cadence. */
+export function heartbeatTimingFindings(heartbeatMs: number): string[] {
+  if (!Number.isFinite(heartbeatMs)) return ["heartbeat arrival time was not finite"]
+  if (heartbeatMs < minimumHeartbeatMs) {
+    return ["heartbeat arrived at " + heartbeatMs + "ms, before the default 10s idle cutoff window"]
+  }
+  if (heartbeatMs > maximumHeartbeatMs) {
+    return ["heartbeat arrived at " + heartbeatMs + "ms, outside the expected 15s cadence window"]
+  }
+  return []
+}
+
 export async function probeStreaming(ca: string, conversation: string, turnID: string, reader: Record<string, string>) {
   const started = Date.now()
   const stream = await openTlsStream({ ca, path: conversation + "/events", headers: { ...reader, origin: tlsOrigin } })
+  let heartbeatMs = 0
   try {
     assert.equal(stream.status, 200)
     assert.equal(stream.contentType, "text/event-stream")
     assert.match(await stream.waitFor(/: connected/, 3000), /: connected/)
-    const heartbeat = await stream.waitFor(/: heartbeat/, 20000)
+    const heartbeat = await stream.waitFor(/: heartbeat/, heartbeatWaitMs)
+    heartbeatMs = Date.now() - started
     assert.match(heartbeat, /: heartbeat/)
+    const findings = heartbeatTimingFindings(heartbeatMs)
+    if (findings.length > 0) throw new Error(findings.join("; "))
     stream.close()
     await sleep(150)
   } finally { stream.close() }
-  const heartbeatMs = Date.now() - started
   const turn = await tlsRequest({
     path: conversation + "/turns/" + encodeURIComponent(turnID), headers: reader, ca,
   })
@@ -115,3 +134,41 @@ export async function probeLogLeakage(ca: string, marker: string) {
   assert.equal(response.status, 404)
 }
 
+const startupLogMessages = [
+  "using config from file",
+  "adapted config to JSON",
+  "redirected default logger",
+] as const
+
+export interface CaddyLogClassification {
+  status: "startup-only-discard" | "unexpected"
+  reason?: string
+}
+
+function parseLogLine(line: string) {
+  try {
+    const parsed: unknown = JSON.parse(line)
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+  } catch { /* non-JSON output */ }
+  return undefined
+}
+
+function startupLogFinding(record: Record<string, unknown>, expected: string) {
+  if (record.msg !== expected) return "unexpected startup message"
+  if (record.msg === "redirected default logger" && (record.from !== "stderr" || record.to !== "discard")) {
+    return "default logger was not discarded"
+  }
+  return undefined
+}
+
+export function classifyCaddyLogs(logs: string): CaddyLogClassification {
+  const lines = logs.split("\n").map(line => line.trim()).filter(Boolean)
+  if (lines.length !== startupLogMessages.length) return { status: "unexpected", reason: "unexpected log line count" }
+  for (let index = 0; index < lines.length; index++) {
+    const record = parseLogLine(lines[index] ?? "")
+    if (!record) return { status: "unexpected", reason: "non-JSON or non-object output" }
+    const finding = startupLogFinding(record, startupLogMessages[index] ?? "")
+    if (finding) return { status: "unexpected", reason: finding }
+  }
+  return { status: "startup-only-discard" }
+}

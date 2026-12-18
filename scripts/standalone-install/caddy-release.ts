@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, lstatSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
 export const caddyVersion = "2.8.4"
@@ -62,11 +62,30 @@ export function verifyCaddyBytes(bytes: Uint8Array, arch: CaddyArch) {
   return verifyDigests(bytes, caddyRelease(arch))
 }
 
+/** Only the exact first whitespace-delimited token is accepted; prefixes and suffixes are rejected. */
+export function matchesCaddyVersion(output: string, version: string = caddyVersion) {
+  return (output.trim().split(/\s+/)[0] ?? "") === "v" + version
+}
+
+export function assertCaddyVersionOutput(output: string, version: string = caddyVersion) {
+  if (!matchesCaddyVersion(output, version)) throw new Error("Unexpected Caddy version")
+}
+
+/** Reject symlinks, directories, empty files and multiply-linked objects before execution. */
+export function assertRegularExtractedCaddy(path: string) {
+  let info
+  try { info = lstatSync(path) }
+  catch { throw new Error("Pinned Caddy archive did not extract caddy") }
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || info.size === 0) {
+    throw new Error("Pinned Caddy archive did not extract a regular caddy binary")
+  }
+  return info
+}
+
 function versionOutput(path: string) {
   const result = Bun.spawnSync([path, "version"], { stdout: "pipe", stderr: "pipe" })
   if (result.exitCode !== 0) throw new Error("Pinned Caddy binary did not report its version")
-  const first = result.stdout.toString().trim().split(/\s/)[0] ?? ""
-  if (first !== "v" + caddyVersion) throw new Error("Unexpected Caddy version")
+  assertCaddyVersionOutput(result.stdout.toString())
 }
 
 async function download(release: CaddyRelease) {
@@ -83,8 +102,9 @@ function unpack(archive: string, stage: string, destination: string) {
     })
     if (result.exitCode !== 0) throw new Error("Pinned Caddy archive could not be extracted")
     const binary = join(extracted, "caddy")
+    assertRegularExtractedCaddy(binary)
     const checked = Bun.spawnSync([binary, "version"], { stdout: "pipe", stderr: "pipe" })
-    if (checked.exitCode !== 0 || !checked.stdout.toString().trim().startsWith("v" + caddyVersion)) {
+    if (checked.exitCode !== 0 || !matchesCaddyVersion(checked.stdout.toString())) {
       throw new Error("Pinned Caddy archive contains an unexpected binary")
     }
     renameSync(binary, destination)

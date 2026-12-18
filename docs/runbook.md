@@ -204,7 +204,9 @@ PID-derived temporary `aboiteau-tls-<pid>` user or group already exists.
 [`caddy-release.ts`](../scripts/standalone-install/caddy-release.ts) downloads
 the official Caddy 2.8.4 Linux tarball for amd64 or arm64 from GitHub Releases,
 verifies the pinned SHA-256 and the official SHA-512 checksum before
-extracting, and rejects any other version. The CI step also runs
+extracting, requires the extracted `caddy` entry to be a regular, single-link,
+non-empty file rather than a symlink or directory, and accepts only the exact
+first-token version `v2.8.4`. The CI step also runs
 `tests/standalone-services.test.ts` with that binary on `PATH` so Caddy
 adaptation is checked instead of skipped.
 
@@ -224,25 +226,36 @@ redirect; unauthenticated SSE is 401 JSON rather than an event stream; a
 developer submit through TLS is accepted and retained; the 61st request for one
 bearer credential returns 429 `RATE_LIMITED` while another credential still
 succeeds (credential scope, not client address); an authorized SSE stream
-receives `: connected` and `: heartbeat` through Caddy; disconnecting leaves
-the accepted turn running; the Caddy admin port 2019 is closed; and captured
-Caddy output plus its private home contain no request paths, queries, bearer
-tokens, access log or persisted autosave config. The listener sets
+receives `: connected` and `: heartbeat` through Caddy, with the heartbeat
+arrival timestamp measured from stream open and required to fall between 10
+and 20 seconds (the expected 15-second cadence, proof the stream survived
+Bun's default 10-second cutoff window); disconnecting leaves the accepted turn
+running; the Caddy admin port 2019 is closed; and captured Caddy output must
+be exactly the pinned startup-only sequence ending in `redirected default
+logger` with `from: stderr` and `to: discard` (any other line fails closed),
+while Caddy output and its private home contain no request paths, queries,
+bearer tokens, access log or persisted autosave config. The listener sets
 `idleTimeout` to 60 seconds (four 15-second heartbeat intervals) so the
 `: heartbeat` is not cut off by Bun's default 10-second idle timeout. Teardown
-measures that both processes are gone, ports 8443, 8787 and 2019 are closed,
-the certificate files and `/etc/aboiteau` are removed, the work tree is
-removed, and the temporary account and group entries are gone. The receipt
-records these checks. No Caddy client-IP rate limiter is part of the contract;
-the adapter's per-credential limit is exercised through Caddy and spoofed
-client-address headers are refused.
+deletes and verifies exact `getent` entries through the temporary account's
+attempted-provisioning flags and names even when provisioning failed partway
+(so a created group cannot leak or be reported clean), refuses destructive
+removal while an identified process remains, measures that both processes are
+gone and ports 8443, 8787 and 2019 are closed, and checks that the certificate
+files, `/etc/aboiteau`, work tree, and temporary account and group entries are
+gone. The receipt records these checks. No Caddy client-IP rate limiter is
+part of the contract; the adapter's per-credential limit is exercised through
+Caddy and spoofed client-address headers are refused.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
 loopback listener contract, unit rendering, dedicated account plan/validation,
 guarded sudo invocation shape and activation parser/name helpers, plus Caddy
-2.8.4 release pins/digest checks, temporary TLS names, offline certificate
-configuration, installed certificate/key ownership modes and the listener idle
-timeout exceeding the SSE heartbeat interval. Caddy 2.8.4 adaptation was
+2.8.4 release pins/digest checks, strict first-token version matching,
+extraction symlink/regular-file guards, temporary TLS names, offline
+certificate configuration, installed certificate/key ownership modes, partial
+account provisioning cleanup and leftover reporting, heartbeat timing bounds,
+startup-only log classification and the listener idle timeout exceeding the
+SSE heartbeat interval. Caddy 2.8.4 adaptation was
 checked locally when Caddy is on `PATH`, and a local source-fixture probe
 against Caddy 2.8.4 reproduced the idle-stream cutoff and then received a
 `: heartbeat` at 15 seconds after the listener `idleTimeout` fix. The
