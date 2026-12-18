@@ -7,7 +7,7 @@ export interface JoinedP0Proof {
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
-    identityRefusals: string[]; noNewPrompt: boolean
+    identityRefusals: string[]
   }
   fencing: {
     ownerGeneration: number; successorGeneration: number; staleFenceRejected: boolean

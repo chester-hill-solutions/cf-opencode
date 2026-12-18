@@ -146,7 +146,6 @@ async function recordJoinedOperation(authority, fence, plan, conversationID, ope
     sessionID: "ses_joined", effects, now,
   })
   assert.equal(started.granted.kind, "granted")
-  let promptDispatches = 1
   const identity = kind => ({ kind, operationID })
   await authority.markDispatched(fence, identity("prompt"), { now })
   await authority.completeEffect(fence, identity("prompt"), { result: { messageID: "msg_" + plan.turnID, dispatches: 1 } }, { now })
@@ -158,7 +157,7 @@ async function recordJoinedOperation(authority, fence, plan, conversationID, ope
   const reconciled = await reconcileOperation(authority, fence, {}, { operationID, conversationID, now })
   assert.equal(reconciled.receipt?.settled, true)
   assert.equal(reconciled.receipt?.effects.every(effect => effect.state === "committed"), true)
-  return { selection, promptDispatches, settled: reconciled.receipt?.settled === true, retirement: reconciled.receipt?.retirement }
+  return { selection, settled: reconciled.receipt?.settled === true, retirement: reconciled.receipt?.retirement }
 }
 
 async function retainUnknownOperation(authority, fence, conversationID, operationID) {
@@ -200,15 +199,14 @@ async function verifyRecovery(controller, identity, receipt, source, selection, 
       ["changed-turn", { snapshot: { ...source.snapshot, turnID: "turn_other" } }, /Recovery identity changed/],
       ["changed-objective", { snapshot: { ...source.snapshot, objectiveID: randomUUID() } }, /Recovery identity changed/],
       ["changed-approval", { snapshot: { ...source.snapshot, approvalSHA256: digest("other") } }, /Recovery identity changed/],
-      ["changed-tree", { snapshot: { ...source.snapshot, tree: "0".repeat(40) } }, /Repository source changed|Retained source|Stow|tree/i],
-      ["changed-patch", { snapshot: { ...source.snapshot, patch: digest("other") } }, /Repository source changed|Retained source|Stow|patch/i],
+      ["changed-tree", { snapshot: { ...source.snapshot, tree: "0".repeat(40) } }, /Selected Stow tree differs from retained source/],
+      ["changed-patch", { snapshot: { ...source.snapshot, patch: digest("other") } }, /Repository source changed/],
     ]
     const refused = []
     for (const [name, change, pattern] of refusals) {
       await assert.rejects(recovery.recover({ snapshot: source.snapshot, selection, patch, ...change }), pattern)
       refused.push(name)
     }
-    assert.equal(context.promptDispatches(), 1)
     return { status: first.status, recoveryWrites: first.recoveryWrites, repeatedStable: true, refused }
   } finally {
     await recovery.close()
@@ -240,6 +238,7 @@ async function fenceControls(fenceDir, scope, owner, plan, unknownConversation) 
     const successor = await reopened.claimOwner({ expectedGeneration: owner.generation, ownerNonce: "successor", now: now + 1000 })
     const oldFence = { scope, generation: owner.generation, ownerNonce: owner.ownerNonce }
     await assert.rejects(reopened.markDispatched(oldFence, { kind: "usage", operationID: plan.turnID + ":unknown_usage" }), StaleFenceError)
+    assert.equal((await reopened.readSettingsRows()).has("reservation:" + unknownConversation), true)
     assert.equal((await reopened.getEffect("usage", plan.turnID + ":unknown_usage"))?.state, "unknown")
     return { ownerGeneration: owner.generation, successorGeneration: successor.generation, staleFenceRejected: true,
       unknownHoldRetained: true, unknownEffectRetained: true }
@@ -292,7 +291,7 @@ export async function runJoinedP0Proof() {
     const unknownOperation = fullPlan.turnID + ":unknown_usage"
     const unknown = await retainUnknownOperation(authority, fence, unknownConversation, unknownOperation)
     const recovery = await verifyRecovery(controller, identity, receipt, source, selection, later, {
-      checker: check.checker, promptDispatches: () => operation.promptDispatches,
+      checker: check.checker,
     })
     const identityRefused = await verifyIdentityRefusals(controller, identity, receipt)
     await authority.close()
@@ -496,7 +495,7 @@ export async function runJoinedP0Proof() {
       selection, headAfterAdvance: later,
       check: { checker: check.checker, pass: check.pass, signed: check.signatureValid, tree: check.tree,
         workspace: check.workspace, patch: check.patch },
-      recovery: { ...recovery, identityRefusals: identityRefused, noNewPrompt: operation.promptDispatches === 1 },
+      recovery: { ...recovery, identityRefusals: identityRefused },
       fencing: { ...fenceEvidence, operationSettled: operation.settled, operationRetirement: operation.retirement !== null,
         unknown: { state: unknown.effectState, reason: unknown.unknownReason } },
       ownership,

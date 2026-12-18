@@ -19,7 +19,7 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   expect(proof.check).toMatchObject({ pass: true, signed: true })
   expect(proof.check.tree).toBe(proof.review.selectedTree)
   expect(proof.recovery).toMatchObject({
-    status: "committed", recoveryWrites: 0, repeatedStable: true, noNewPrompt: true,
+    status: "committed", recoveryWrites: 0, repeatedStable: true,
   })
   expect(proof.recovery.refused).toEqual(expect.arrayContaining([
     "same-bytes-substitution", "wrong-operation", "wrong-parent",

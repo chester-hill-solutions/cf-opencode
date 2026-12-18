@@ -28,8 +28,8 @@ composes existing primitives without adding a parallel authority:
   effect, records the committed Stow parent/selected pair for `workspace-edit`,
   and retires the hold once all effects are committed. A separate unknown-usage
   operation leaves its hold and `unknown` effect intact across authority
-  reopen; a successor generation 2 refuses stale-fence dispatch without
-  changing the unknown effect or hold.
+  reopen; a successor generation 2 refuses stale-fence dispatch, after which
+  the fixture re-reads and asserts the same hold row and `unknown` effect.
 - **Stow parent/selected -> independent Git/check evidence.**
   [continuity](../../scripts/repository-runtime/continuity.ts) commits the
   approved turn's `patch_contract` operation through the pinned native Stow
@@ -42,13 +42,14 @@ composes existing primitives without adding a parallel authority:
   checkpoint/export at the selected revision before competing identical-content
   writes advance HEAD and keep a readable loser.
 - **Read-only owner recovery after lost acknowledgement and head movement.**
-  The launch directory is deleted before opening a fresh reader. Repeated
+  The launch directory is deleted before opening a fresh in-process reader handle. Repeated
   recovery returns the original committed selection with the advanced HEAD,
   `recoveryWrites: 0`, and the original checker verdict. It refuses a
   substituted later revision with identical bytes, wrong operation/parent,
   changed turn/objective/approval, and changed tree/patch fields. Changed
-  owner/turn/approval identity lookups fail at the controller mapping. Prompt
-  dispatches remain 1 throughout the read path.
+  owner/turn/approval identity lookups fail at the controller mapping. `openRecovery` is a read-only handle with no prompt or dispatch path; the
+  fixture does not invoke a prompt-dispatch API during recovery (structural
+  property, not a separately instrumented dispatch counter).
 - **#464 / #485 on the same joined Stow store and ledger.**
   [workspace-lifetime](../../bench/hybrid/storage/workspace-lifetime.ts)
   acquires Stow owner generation 1 on the exact Objective ledger/data
@@ -92,22 +93,22 @@ Observed locally on Darwin arm64 Bun 1.4.4 / Node 26.3.1:
 - New joined test passed six observed runs including twice in a row
   (deterministic repeat), 1 pass / 20 expect calls each run; CLI fixture
   emitted the same field set and exit 0.
-- Focused 8-file Bun suite: 55 pass, 0 fail (2,478 expect calls).
+- Focused 8-file Bun suite: 55 pass, 0 fail (2,509 expect calls).
 - Repository runtime OpenCode/vitest smoke: 6/6 scenarios passed (complete,
   failed, stop, late, settling, unknown), including the continuity backup
   addition.
 - Focused Worker suites (repository-result, repository-cold-recovery,
-  repository-result-ledger, workspace-file-tools): 35 pass, 0 fail across 4
+  repository-result-ledger, workspace-file-tools): 36 pass, 0 fail across 4
   files with `--maxWorkers=1`.
 - Quality: `bun run check:strict-types` passed (189 existing gold diagnostics,
   no baseline changes); `bunx tsc -p tsconfig.tests.json --noEmit` and
   `bunx tsc -p tsconfig.worker-tests.json --noEmit` passed; scoped ESLint on
-  the changed files emitted no diagnostics; `check:lint-ratchet` 1,668 files /
-  868 existing identities, no new debt; `check:dry` 51/433 and 30/270 clones
+  the changed files produced 0 errors (2 ignored-file warnings for `.d.mts`);
+  `check:lint-ratchet` 1,675 files / 868 existing identities, no new debt; `check:dry` 51/433 and 30/270 clones
   and duplicated lines (within existing 51/433 and 30/270 baseline); telemetry
   8 spans / 38 lifecycle events, no Sentry; `check:file-size` 4 existing files
   over 800 lines and no growth; `check:config` configs agree; work-register
-  tests 5 pass / 2,013 expect calls. `git diff --check` clean. Generated probe
+  tests 5 pass / 2,033 expect calls. `git diff --check` clean. Generated probe
   bundles were built locally before strict-types (no generated files are
   committed).
 
@@ -120,12 +121,17 @@ Observed locally on Darwin arm64 Bun 1.4.4 / Node 26.3.1:
   guest, QEMU, or whole-host power-loss/power-reset proof. #456 authority,
   #455 custody, #452/#459 fencing and #475 activation holds stand; no gate
   transition.
-- **Reader resolution seam.** The fresh reader still resolves through
-  `resolveObjectiveStore(controller, ...)` from its configured controller root;
-  this fixture uses the authenticated controller service/client for admission
-  and resolution checks, but does not wire the reader process itself to the
-  client. That remains the next small production-boundary decision (and the
+- **Reader resolution seam.** The fresh in-process reader handle still resolves
+  through `resolveObjectiveStore(controller, ...)` from its configured
+  controller root; this fixture uses the authenticated controller service/client
+  for admission and resolution checks, but does not wire the reader process
+  itself (or spawn a separate OS process here; the runtime smoke covers the
+  child-process reader) to the client. That remains the next small production-boundary decision (and the
   same root ownership/unkeyed-map limits apply).
+- **Synthetic request descriptor.** The `workspace-edit` effect request carries
+  the fixture placeholder `parent: "seeded-base"` plus operation ID; the real
+  Stow parent/selected revision pair is recorded in the effect completion
+  result and independently checked through continuity/Git reconstruction.
 - **Fixture ownership only.** Stow owner generation and disposal come from the
   fixture `workspace-lifetime.ts` over the Objective ledger, not a production
   admission/ownership record. #485 discard runs through the existing embedded
