@@ -109,6 +109,13 @@ test("signature, trust root, expiry, chain-root and first-use failures refuse wi
   await expectRefusal(expiredAuthorization, {}, /authorization or tenant mapping is expired/)
 })
 
+test("vault-purpose lineage record is refused by archive custody verification with zero writes", async () => {
+  const vaultPurpose = await buildFixtureCut({
+    variant: "A", lineagePurpose: "vault-credential-encryption",
+  })
+  await expectRefusal(vaultPurpose, {}, /key lineage purpose differs from required purpose/)
+})
+
 test("wrong tenant, workspace, namespace, key ID, key material, schema and tamper refuse with zero writes", async () => {
   for (const expected of [
     { ...cuts.a.expected, tenantID: "12121212-1212-4212-8212-121212121212" },

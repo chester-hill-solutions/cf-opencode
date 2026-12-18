@@ -399,7 +399,7 @@ async function prepareCustody(options) {
   validateExpected(expected)
   validateFreezeReceipt(freezeReceipt)
   validateTenantMapping(mapping)
-  validateKeyLineage(keyLineage)
+  validateKeyLineage(keyLineage, "archive-encryption")
   validateFloor(floor)
   validateAuthorization(authorization)
   const ciphertext = validateEnvelope(envelope)

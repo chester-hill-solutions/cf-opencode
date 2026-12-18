@@ -1,7 +1,7 @@
 // Strict schemas, canonical digests and record validators for synthetic custody-floor fixtures.
 // No production runtime wiring, Cloudflare surface, network call or independent custody claim.
 import { createHash } from "node:crypto"
-import { compactVerify, importSPKI } from "jose"
+import { CompactSign, compactVerify, importPKCS8, importSPKI } from "jose"
 import { WRITER_HASH, WRITER_UUID } from "./workspace.mjs"
 
 export const CUSTODY_SYNTHETIC_LABEL = "synthetic-fixture-only-not-independent-custody"
@@ -26,6 +26,17 @@ export const CUSTODY_SIGNATURE_TYPES = Object.freeze({
   lineage: "aboiteau-custody-key-lineage-v1",
   authorization: "aboiteau-custody-restore-authorization-v1",
 })
+/** Purpose-to-algorithm pairs accepted by the shared signed key-lineage record. */
+export const KEY_LINEAGE_PURPOSES = Object.freeze({
+  "archive-encryption": "ABO1-AES-256-GCM",
+  "vault-credential-encryption": "VAULT-AES-256-GCM",
+})
+
+/** Safe purpose lookup (own properties only) used by fixture lineage validation. */
+export function keyLineageAlgorithmFor(purpose) {
+  if (typeof purpose !== "string" || !Object.hasOwn(KEY_LINEAGE_PURPOSES, purpose)) return undefined
+  return KEY_LINEAGE_PURPOSES[purpose]
+}
 
 export const HEAD_FILE = "floor-head.json"
 export const MAX_HEAD_BYTES = 256 * 1024
@@ -187,6 +198,13 @@ export function validateExpected(value) {
   return value
 }
 
+export async function signCustodyRecord(payload, privatePem, headerType) {
+  const key = await importPKCS8(privatePem, "ES256")
+  const bytes = encoder.encode(canonicalCustodyJson(payload))
+  const signature = await new CompactSign(bytes).setProtectedHeader({ typ: headerType, alg: "ES256" }).sign(key)
+  return { ...payload, signature }
+}
+
 export async function verifySignature(record, anchor, headerType, label) {
   const { signature, ...payload } = record
   let key
@@ -295,7 +313,7 @@ export function validateTenantMapping(value) {
   return value
 }
 
-export function validateKeyLineage(value) {
+function validateKeyLineageRecord(value, expectedPurpose) {
   exact(value, [
     "format", "version", "keyID", "tenantID", "workspaceID", "ledgerScope", "purpose", "algorithm",
     "state", "supersedes", "revokedAt", "issuedAt", "signature",
@@ -304,8 +322,13 @@ export function validateKeyLineage(value) {
   literal(value.version, 1, "key lineage version")
   idValue(value.keyID, "key lineage keyID")
   validateScopeFields(value, "key lineage")
-  literal(value.purpose, "archive-encryption", "key lineage purpose")
-  literal(value.algorithm, "ABO1-AES-256-GCM", "key lineage algorithm")
+  const purposeAlgorithm = keyLineageAlgorithmFor(value.purpose)
+  if (!purposeAlgorithm) refuse("key lineage purpose is unsupported")
+  if (expectedPurpose !== undefined) {
+    if (keyLineageAlgorithmFor(expectedPurpose) === undefined) refuse("key lineage required purpose is unsupported")
+    if (value.purpose !== expectedPurpose) refuse("key lineage purpose differs from required purpose")
+  }
+  literal(value.algorithm, purposeAlgorithm, "key lineage algorithm")
   if (!["active", "rotated", "revoked"].includes(value.state)) refuse("key lineage state is unsupported")
   if (value.supersedes !== null) idValue(value.supersedes, "key lineage supersedes")
   if (value.revokedAt !== null) integerValue(value.revokedAt, "key lineage revokedAt", 0)
@@ -314,6 +337,16 @@ export function validateKeyLineage(value) {
   integerValue(value.issuedAt, "key lineage issuedAt", 0)
   signatureValue(value.signature, "key lineage")
   return value
+}
+
+/** Archive-purpose validation by default; vault-purpose records are accepted only by the legacy Vault path. */
+export function validateKeyLineage(value, expectedPurpose = "archive-encryption") {
+  return validateKeyLineageRecord(value, expectedPurpose)
+}
+
+/** Shape validation for a stored lineage log before a purpose-scoped verifier resolves it. */
+export function validateKeyLineageShape(value) {
+  return validateKeyLineageRecord(value, undefined)
 }
 
 function validateDeletionEntries(list, label) {
