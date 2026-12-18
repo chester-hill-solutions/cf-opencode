@@ -24,13 +24,8 @@
     "src/browser-work-scope.ts": "64f388069b9e03712b377554",
     "src/api-key-http.ts": "b43d6392f53d0300b9beb305",
     "src/agent-provider-route.ts": "2871d060578931316f73f647",
-<<<<<<< HEAD
-    "src/provider-channel/keys.ts": "7713f85c2dfc5aa38a3225f0",
-    "src/agent-github.ts": "69b475aac6f475389ff6c565",
-=======
     "src/provider-channel/keys.ts": "4755aca9234d8e7fb7008413",
-    "src/agent-github.ts": "de023648043299768fe96646",
->>>>>>> af68f45 (Update reviewed routing baseline for provider-channel modes extraction (#802))
+    "src/agent-github.ts": "69b475aac6f475389ff6c565",
     "src/objective-route.ts": "c32772020676c68f926f9ddb",
     "src/slack-ingress.ts": "8ab67154d10ac4d5fba3c7e0",
     "src/index-messages.ts": "f47c191bf162e7a36db91ebe",
