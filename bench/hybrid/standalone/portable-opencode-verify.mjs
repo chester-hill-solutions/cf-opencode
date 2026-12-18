@@ -129,7 +129,7 @@ async function makeNativeBaseSnapshot() {
 
 try {
   await prepareDirectories()
-  if (!eventMode && !lockedSource) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
+  if (!eventMode && (!lockedSource || lockedProductMode)) await provisionStandaloneWorkspaceLedger(ledgerStateDirectory)
   await mkdir(pluginDirectory, { recursive: true, mode: 0o700 })
   await writeFile(join(pluginDirectory, "server.ts"), `export { default } from ${JSON.stringify(pathToFileURL(pluginSourcePath).href)}\n`, { mode: 0o600 })
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
