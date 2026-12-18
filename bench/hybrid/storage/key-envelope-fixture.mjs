@@ -6,7 +6,7 @@ import { archiveKeyRing } from "../../../src/conversation/archive-keys.ts"
 import { CUSTODY_FORMATS, custodyDigest, signCustodyRecord } from "./custody-floor-schema.mjs"
 import { FIXTURE_IDS, FIXTURE_SIGNING_KEYS, FIXTURE_TIMES } from "./custody-floor-fixture.mjs"
 import {
-  KEY_ENVELOPE_FORMATS, KEY_LINEAGE_PURPOSES, bytesDigest, createKeyAuthority,
+  KEY_ENVELOPE_FORMATS, bytesDigest, createKeyAuthority, keyLineageAlgorithmFor,
 } from "./key-envelope.mjs"
 
 export { FIXTURE_SIGNING_KEYS, FIXTURE_TIMES, FIXTURE_TRUST_ANCHORS } from "./custody-floor-fixture.mjs"
@@ -131,7 +131,7 @@ export async function buildLegacyArchiveFixture(options = {}) {
     kind: "archive-abo1",
     tenantID: scope.tenantID, workspaceID: scope.workspaceID, ledgerScope: scope.ledgerScope,
     archiveNamespace: scope.archiveNamespace,
-    purpose: "archive-encryption", algorithm: KEY_LINEAGE_PURPOSES["archive-encryption"],
+    purpose: "archive-encryption", algorithm: keyLineageAlgorithmFor("archive-encryption"),
     keyID, lineageDigest: custodyDigest(lineage),
     originalScope: { derivation: "workspace-hkdf-v1", workspaceID, keyRef: ring.active.id },
     target: { kind: "archive-abo1", archive },
@@ -202,7 +202,7 @@ export async function buildLegacyVaultFixture(options = {}) {
     kind: "vault-secret",
     tenantID: scope.tenantID, workspaceID: scope.workspaceID, ledgerScope: scope.ledgerScope,
     archiveNamespace: scope.archiveNamespace,
-    purpose: "vault-credential-encryption", algorithm: KEY_LINEAGE_PURPOSES["vault-credential-encryption"],
+    purpose: "vault-credential-encryption", algorithm: keyLineageAlgorithmFor("vault-credential-encryption"),
     keyID, lineageDigest: custodyDigest(lineage),
     originalScope: { derivation: "workspace-hkdf-v1", workspaceID, keyRef },
     target: {

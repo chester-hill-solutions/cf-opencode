@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { parseCiphertext, keyFingerprint } from "@chester-hill-solutions/vault/core"
+import { Vault, createKeyValueVaultStore, parseCiphertext, keyFingerprint } from "@chester-hill-solutions/vault/core"
 import { providerCredentialCatalog } from "@chester-hill-solutions/credential-catalog"
 import { credentialOperations } from "../../../src/credential-operations.ts"
 import { useCredential } from "../../../src/credential-broker.ts"
@@ -7,8 +7,8 @@ import { migrateLegacyVaultRecords, assertNoStaleVaultRecords } from "../../../s
 import { plaintextArchivesAllowed } from "../../../src/archive-policy.ts"
 import {
   KEY_FIXTURE_SCOPE, KEY_FIXTURE_TIMES, FIXTURE_TRUST_ANCHORS, KEY_ENVELOPE_SYNTHETIC_LABEL,
-  buildLegacyArchiveFixture, buildLegacyVaultFixture, revokeFixtureLineageLog,
-  rotateFixtureLineageLog,
+  buildLegacyArchiveFixture, buildLegacyVaultFixture, bytesDigest, memoryVaultStorage,
+  revokeFixtureLineageLog, rotateFixtureLineageLog,
 } from "./key-envelope-fixture.mjs"
 import {
   readLegacyVaultSecret, restoreLegacyArchive, verifyLegacyKeyMapping,
@@ -227,19 +227,29 @@ test("T6 incompatible legacy mapping or baseline Vault record refuses before des
     authority: stack.authority, secret: "synthetic_incompatible_vault_secret",
   })
   const storageBefore = JSON.stringify([...legacyVault.storage.entries])
-  // Baseline record with a pre-v2 ciphertext is incompatible and refused without credential delivery.
+  // A pre-v2 baseline ciphertext first fails the mapping digest, then reaches the encoding
+  // check after the signed mapping is re-signed to match its digest (no decrypt/credential delivery).
   const tupleKey = JSON.stringify(["vault:", legacyVault.workspaceID, legacyVault.secretKey])
   const record = legacyVault.storage.entries.get(tupleKey)
-  legacyVault.storage.entries.set(tupleKey, { ...record, encryptedValue: "legacy-unversioned-payload" })
+  const preV2 = "legacy-unversioned-payload"
+  legacyVault.storage.entries.set(tupleKey, { ...record, encryptedValue: preV2 })
   const changedStorage = JSON.stringify([...legacyVault.storage.entries])
   await expect(readLegacyVaultSecret({
     storage: legacyVault.storage, mapping: legacyVault.mapping, lineage: legacyVault.lineageLog,
     trustAnchors: FIXTURE_TRUST_ANCHORS, expected: legacyScope, now,
     legacyMaster: legacyVault.legacyMaster,
   })).rejects.toThrow(/legacy vault ciphertext digest differs from key mapping/)
+  const preV2Mapping = await resignLegacyMapping(stack.authority, legacyVault.mapping, mapping => {
+    mapping.target.vaultRecord.ciphertextDigest = bytesDigest(enc.encode(preV2))
+  })
+  await expect(readLegacyVaultSecret({
+    storage: legacyVault.storage, mapping: preV2Mapping, lineage: legacyVault.lineageLog,
+    trustAnchors: FIXTURE_TRUST_ANCHORS, expected: legacyScope, now,
+    legacyMaster: legacyVault.legacyMaster,
+  })).rejects.toThrow(/legacy vault ciphertext encoding is unsupported/)
   expect(JSON.stringify([...legacyVault.storage.entries])).toBe(changedStorage)
   expect(changedStorage).not.toBe(storageBefore)
-  // A mapping naming a different Vault workspace/agent refuses before reading the record.
+  // A mapping naming a different Vault workspace/agent has no mapped tuple in storage (or digest differs).
   const wrongWorkspaceMapping = await resignLegacyMapping(stack.authority, legacyVault.mapping, mapping => {
     const other = "tenant-synthetic:agent-other"
     mapping.originalScope.workspaceID = other
@@ -259,6 +269,54 @@ test("T6 incompatible legacy mapping or baseline Vault record refuses before des
   })).rejects.toThrow(/legacy key mapping kind is not a legacy archive/)
   expect(crossKindDestination.createCount()).toBe(0)
   expect(crossKindDestination.writeCount()).toBe(0)
+})
+
+test("legacy Vault read decrypts the verified snapshot once and ignores later storage mutation", async () => {
+  const stack = await createEnvelopeStack(roots, { prefix: "ke-legacy-snapshot-" })
+  const mappedSecret = "synthetic_mapped_snapshot_secret"
+  const legacyVault = await buildLegacyVaultFixture({
+    authority: stack.authority, secret: mappedSecret,
+  })
+  const otherStorage = memoryVaultStorage()
+  const otherVault = new Vault(createKeyValueVaultStore(otherStorage), legacyVault.legacyMaster)
+  await otherVault.setSecret(legacyVault.workspaceID, "provider:other:apiKey", "synthetic_other_secret")
+  const otherTuple = JSON.stringify(["vault:", legacyVault.workspaceID, "provider:other:apiKey"])
+  const otherRecord = otherStorage.entries.get(otherTuple)
+  const mappedTuple = JSON.stringify(["vault:", legacyVault.workspaceID, legacyVault.secretKey])
+  let mappedReads = 0
+  let totalReads = 0
+  const original = legacyVault.storage
+  const mutatingStorage = {
+    async get(key) {
+      totalReads++
+      if (key === mappedTuple) {
+        mappedReads++
+        if (mappedReads === 1) return original.get(key)
+        // A second read would return another valid ciphertext under the same master/workspace.
+        return { ...otherRecord, key: legacyVault.secretKey }
+      }
+      return original.get(key)
+    },
+    async put(key, value) { return original.put(key, value) },
+    async delete(key) { return original.delete(key) },
+    async list(options) { return original.list(options) },
+  }
+  const read = await readLegacyVaultSecret({
+    storage: mutatingStorage, mapping: legacyVault.mapping, lineage: legacyVault.lineageLog,
+    trustAnchors: FIXTURE_TRUST_ANCHORS, expected: legacyScope, now,
+    legacyMaster: legacyVault.legacyMaster,
+  })
+  expect(read.secret).toBe(mappedSecret)
+  expect(mappedReads).toBe(1)
+  expect(totalReads).toBe(1)
+  const mixedStorage = memoryVaultStorage()
+  for (const [key, value] of original.entries) mixedStorage.entries.set(key, value)
+  mixedStorage.entries.set(mappedTuple, { ...otherRecord, key: legacyVault.secretKey })
+  await expect(readLegacyVaultSecret({
+    storage: mixedStorage, mapping: legacyVault.mapping, lineage: legacyVault.lineageLog,
+    trustAnchors: FIXTURE_TRUST_ANCHORS, expected: legacyScope, now,
+    legacyMaster: legacyVault.legacyMaster,
+  })).rejects.toThrow(/legacy vault ciphertext digest differs from key mapping/)
 })
 
 test("T10 credential catalog names, validation, v2 encoding and broker redaction survive migrated legacy record", async () => {

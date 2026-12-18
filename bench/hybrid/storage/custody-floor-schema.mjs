@@ -32,6 +32,12 @@ export const KEY_LINEAGE_PURPOSES = Object.freeze({
   "vault-credential-encryption": "VAULT-AES-256-GCM",
 })
 
+/** Safe purpose lookup (own properties only) used by fixture lineage validation. */
+export function keyLineageAlgorithmFor(purpose) {
+  if (typeof purpose !== "string" || !Object.hasOwn(KEY_LINEAGE_PURPOSES, purpose)) return undefined
+  return KEY_LINEAGE_PURPOSES[purpose]
+}
+
 export const HEAD_FILE = "floor-head.json"
 export const MAX_HEAD_BYTES = 256 * 1024
 // Logical entry cap; the writer also enforces MAX_HEAD_BYTES on the serialized head before replacement.
@@ -307,7 +313,7 @@ export function validateTenantMapping(value) {
   return value
 }
 
-export function validateKeyLineage(value) {
+function validateKeyLineageRecord(value, expectedPurpose) {
   exact(value, [
     "format", "version", "keyID", "tenantID", "workspaceID", "ledgerScope", "purpose", "algorithm",
     "state", "supersedes", "revokedAt", "issuedAt", "signature",
@@ -316,9 +322,13 @@ export function validateKeyLineage(value) {
   literal(value.version, 1, "key lineage version")
   idValue(value.keyID, "key lineage keyID")
   validateScopeFields(value, "key lineage")
-  const expectedAlgorithm = KEY_LINEAGE_PURPOSES[value.purpose]
-  if (!expectedAlgorithm) refuse("key lineage purpose is unsupported")
-  literal(value.algorithm, expectedAlgorithm, "key lineage algorithm")
+  const purposeAlgorithm = keyLineageAlgorithmFor(value.purpose)
+  if (!purposeAlgorithm) refuse("key lineage purpose is unsupported")
+  if (expectedPurpose !== undefined) {
+    if (keyLineageAlgorithmFor(expectedPurpose) === undefined) refuse("key lineage required purpose is unsupported")
+    if (value.purpose !== expectedPurpose) refuse("key lineage purpose differs from required purpose")
+  }
+  literal(value.algorithm, purposeAlgorithm, "key lineage algorithm")
   if (!["active", "rotated", "revoked"].includes(value.state)) refuse("key lineage state is unsupported")
   if (value.supersedes !== null) idValue(value.supersedes, "key lineage supersedes")
   if (value.revokedAt !== null) integerValue(value.revokedAt, "key lineage revokedAt", 0)
@@ -327,6 +337,16 @@ export function validateKeyLineage(value) {
   integerValue(value.issuedAt, "key lineage issuedAt", 0)
   signatureValue(value.signature, "key lineage")
   return value
+}
+
+/** Archive-purpose validation by default; vault-purpose records are accepted only by the legacy Vault path. */
+export function validateKeyLineage(value, expectedPurpose = "archive-encryption") {
+  return validateKeyLineageRecord(value, expectedPurpose)
+}
+
+/** Shape validation for a stored lineage log before a purpose-scoped verifier resolves it. */
+export function validateKeyLineageShape(value) {
+  return validateKeyLineageRecord(value, undefined)
 }
 
 function validateDeletionEntries(list, label) {

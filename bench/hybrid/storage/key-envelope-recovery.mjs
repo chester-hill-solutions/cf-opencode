@@ -1,7 +1,10 @@
 // Synthetic recovery-key custody channel for the #461 key-envelope fixture (B-side only).
 // File-path based; the raw recovery key never appears in reports, argv or environment.
 import { createHash } from "node:crypto"
-import { lstatSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, writeFileSync,
+} from "node:fs"
+import { dirname } from "node:path"
 import {
   KEY_ENVELOPE_FORMATS, KEY_ENVELOPE_SYNTHETIC_LABEL, decodeCanonicalBase64,
   encodeBase64, unwrapArchiveDataKeyWithKey, wrapArchiveDataKeyWithKey,
@@ -19,9 +22,17 @@ function keyBytesOf(value) {
   return new Uint8Array(value)
 }
 
+function assertPrivateParent(path) {
+  const parent = dirname(path)
+  const stat = lstatSync(parent, { throwIfNoEntry: false })
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== process.getuid?.() ||
+    (stat.mode & 0o077) !== 0) refuse("recovery key file is unavailable or unsafe")
+}
+
 /** Write a recovery key file in a separate private root; returns only a safe summary and fingerprint. */
 export function writeSyntheticRecoveryKeyFile(path, keyBytes = crypto.getRandomValues(new Uint8Array(KEY_LENGTH))) {
   if (typeof path !== "string" || path.length === 0) refuse("recovery key file path is required")
+  assertPrivateParent(path)
   const material = keyBytesOf(keyBytes)
   const fingerprint = fingerprintOf(material)
   const body = JSON.stringify({
@@ -38,12 +49,26 @@ export function writeSyntheticRecoveryKeyFile(path, keyBytes = crypto.getRandomV
 
 function readRecoveryKeyFile(path) {
   if (typeof path !== "string" || path.length === 0) refuse("recovery key file path is required")
-  const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.uid !== process.getuid?.() ||
-    (stat.mode & 0o077) !== 0 || stat.size > 4096) refuse("recovery key file is unavailable or unsafe")
+  assertPrivateParent(path)
+  let fd
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  } catch {
+    refuse("recovery key file is unavailable or unsafe")
+  }
+  let text
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 4096) {
+      refuse("recovery key file is unavailable or unsafe")
+    }
+    try { text = readFileSync(fd, "utf8") } catch { refuse("recovery key file is malformed") }
+  } finally {
+    closeSync(fd)
+  }
   let parsed
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"))
+    parsed = JSON.parse(text)
   } catch {
     refuse("recovery key file is malformed")
   }

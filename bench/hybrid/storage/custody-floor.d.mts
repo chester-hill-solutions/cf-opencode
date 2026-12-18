@@ -84,18 +84,21 @@ export interface CustodyTenantMappingV1 extends CustodyScopeFields {
   signature: string
 }
 
-export interface CustodyKeyLineageV1 extends CustodyScopeFields {
+export interface CustodyKeyLineageBaseV1 extends CustodyScopeFields {
   format: "aboiteau-custody-key-lineage"
   version: 1
   keyID: string
-  purpose: "archive-encryption" | "vault-credential-encryption"
-  algorithm: "ABO1-AES-256-GCM" | "VAULT-AES-256-GCM"
   state: "active" | "rotated" | "revoked"
   supersedes: string | null
   revokedAt: number | null
   issuedAt: number
   signature: string
 }
+
+export type CustodyKeyLineageV1 = CustodyKeyLineageBaseV1 & (
+  | { purpose: "archive-encryption"; algorithm: "ABO1-AES-256-GCM" }
+  | { purpose: "vault-credential-encryption"; algorithm: "VAULT-AES-256-GCM" }
+)
 
 export interface CustodyFloorRecordV1 extends CustodyScopeFields {
   format: "aboiteau-custody-floor"

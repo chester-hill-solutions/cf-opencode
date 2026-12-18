@@ -4,7 +4,7 @@
 // strict validators and existing ABO1 encryption/decryption from src/archive-crypto.ts.
 import { decryptBytes, encryptBytes } from "../../../src/archive-crypto.ts"
 import {
-  CustodyRefusalError, idValue, integerValue, isRecord, KEY_LINEAGE_PURPOSES,
+  CustodyRefusalError, idValue, integerValue, isRecord, KEY_LINEAGE_PURPOSES, keyLineageAlgorithmFor,
   literal, refuse, signCustodyRecord, validateExpected, validateKeyLineage,
   validateTrustAnchors, verifySignature,
 } from "./custody-floor-schema.mjs"
@@ -20,7 +20,7 @@ import { canonicalCustodyJson, custodyDigest } from "./custody-floor-schema.mjs"
 export {
   CustodyRefusalError as KeyEnvelopeRefusalError, KEY_ENVELOPE_ALGORITHMS, KEY_ENVELOPE_FORMATS,
   KEY_ENVELOPE_LIMITS, KEY_ENVELOPE_SIGNATURE_TYPES, KEY_ENVELOPE_SYNTHETIC_LABEL,
-  KEY_LINEAGE_RECORD_FORMAT, KEY_LINEAGE_SIGNATURE_TYPE, KEY_LINEAGE_PURPOSES,
+  KEY_LINEAGE_RECORD_FORMAT, KEY_LINEAGE_SIGNATURE_TYPE, KEY_LINEAGE_PURPOSES, keyLineageAlgorithmFor,
   bytesDigest, canonicalCustodyJson, canonicalRecordJson, custodyDigest, decodeCanonicalBase64, encodeBase64,
   recordDigest, validateArchiveRecord, validateKeyEnvelope, validateKeyWrap, validateLegacyKeyMapping,
   validateLineageLog, validateRewrapJournal, validateArchiveStore,
@@ -133,17 +133,16 @@ async function resolveKeyLineage(lineage, options = {}) {
   const { trustAnchors, expected, now, purpose = "archive-encryption" } = options
   validateTrustAnchors(trustAnchors)
   validateExpected(expected)
-  validateLineageLog(lineage)
+  validateLineageLog(lineage, purpose)
   integerValue(now, "verification time", 0)
-  const expectedAlgorithm = KEY_LINEAGE_PURPOSES[purpose]
+  const expectedAlgorithm = keyLineageAlgorithmFor(purpose)
   if (!expectedAlgorithm) refuse("key lineage purpose is unsupported")
   const groups = new Map()
   let previousIssuedAt = -1
   for (const record of lineage.records) {
-    validateKeyLineage(record)
+    validateKeyLineage(record, purpose)
     if (record.tenantID !== expected.tenantID || record.workspaceID !== expected.workspaceID ||
       record.ledgerScope !== expected.ledgerScope) refuse("key lineage scope differs from expected scope")
-    literal(record.purpose, purpose, "key lineage purpose")
     literal(record.algorithm, expectedAlgorithm, "key lineage algorithm")
     if (record.issuedAt > now) refuse("key lineage is not yet valid")
     if (record.issuedAt < previousIssuedAt) refuse("key lineage log is not ordered")
@@ -249,18 +248,18 @@ export function createKeyAuthority(options = {}) {
   async function registerRootLineage({ scope, keyID, issuedAt, purpose = "archive-encryption" }) {
     validateExpected(scope)
     idValue(keyID, "key lineage keyID")
-    const algorithm = KEY_LINEAGE_PURPOSES[purpose]
+    const algorithm = keyLineageAlgorithmFor(purpose)
     if (!algorithm) refuse("key lineage purpose is unsupported")
     integerValue(issuedAt, "key lineage issuedAt", 0)
     const record = await sign(lineagePayload({
       keyID, scope, purpose, algorithm, state: "active", supersedes: null, revokedAt: null, issuedAt,
     }), KEY_LINEAGE_SIGNATURE_TYPE)
-    validateKeyLineage(record)
+    validateKeyLineage(record, purpose)
     return record
   }
 
   async function rotateLineageRecords({ record, newKeyID, issuedAt }) {
-    validateKeyLineage(record)
+    validateKeyLineage(record, record.purpose)
     if (record.state !== "active") refuse("only an active key lineage record can be rotated")
     idValue(newKeyID, "key lineage new keyID")
     if (newKeyID === record.keyID) refuse("rotated key lineage new keyID must differ")
@@ -274,13 +273,13 @@ export function createKeyAuthority(options = {}) {
       keyID: newKeyID, scope: record, purpose: record.purpose, algorithm: record.algorithm,
       state: "active", supersedes: record.keyID, revokedAt: null, issuedAt,
     }), KEY_LINEAGE_SIGNATURE_TYPE)
-    validateKeyLineage(rotated)
-    validateKeyLineage(successor)
+    validateKeyLineage(rotated, record.purpose)
+    validateKeyLineage(successor, record.purpose)
     return { rotatedRecord: rotated, newRecord: successor }
   }
 
   async function revokeLineageRecord({ record, issuedAt, revokedAt = issuedAt }) {
-    validateKeyLineage(record)
+    validateKeyLineage(record, record.purpose)
     if (record.state === "revoked") refuse("key lineage record is already revoked")
     integerValue(issuedAt, "key lineage revocation issuedAt", 0)
     integerValue(revokedAt, "key lineage revokedAt", 0)
@@ -290,7 +289,7 @@ export function createKeyAuthority(options = {}) {
       keyID: record.keyID, scope: record, purpose: record.purpose, algorithm: record.algorithm,
       state: "revoked", supersedes: record.supersedes, revokedAt, issuedAt,
     }), KEY_LINEAGE_SIGNATURE_TYPE)
-    validateKeyLineage(revoked)
+    validateKeyLineage(revoked, record.purpose)
     return revoked
   }
 

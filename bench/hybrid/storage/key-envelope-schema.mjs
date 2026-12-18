@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 import {
   CUSTODY_FORMATS, CUSTODY_SIGNATURE_TYPES, KEY_LINEAGE_PURPOSES, canonicalCustodyJson, custodyDigest,
   exact, hashValue, idValue, integerValue, literal, refuse, uuidValue, validateKeyLineage,
-  validateScopeFields,
+  validateKeyLineageShape, validateScopeFields,
 } from "./custody-floor-schema.mjs"
 
 export const KEY_ENVELOPE_SYNTHETIC_LABEL = "synthetic-fixture-only-not-independent-custody"
@@ -182,13 +182,16 @@ export function validateLegacyKeyMapping(value) {
   return value
 }
 
-export function validateLineageLog(value) {
+export function validateLineageLog(value, expectedPurpose) {
   exact(value, ["format", "version", "records"], "key lineage log")
   literal(value.format, KEY_ENVELOPE_FORMATS.lineageLog, "key lineage log format")
   literal(value.version, 1, "key lineage log version")
   if (!Array.isArray(value.records) || value.records.length === 0 ||
     value.records.length > KEY_ENVELOPE_LIMITS.maxRecords) refuse("key lineage log records are invalid")
-  for (const record of value.records) validateKeyLineage(record)
+  for (const record of value.records) {
+    if (expectedPurpose === undefined) validateKeyLineageShape(record)
+    else validateKeyLineage(record, expectedPurpose)
+  }
   return value
 }
 
@@ -277,7 +280,8 @@ export function validateArchiveStore(value) {
 
 export function validateRewrapJournal(value) {
   exact(value, [
-    "format", "version", "archiveID", "phase", "fromRevision", "toRevision", "stagedRecord", "updatedAt",
+    "format", "version", "archiveID", "phase", "fromRevision", "toRevision", "stagedRecord",
+    "lineageDigest", "lineageRevision", "plaintextDigest", "updatedAt",
   ], "archive rewrap journal")
   literal(value.format, KEY_ENVELOPE_FORMATS.rewrapJournal, "archive rewrap journal format")
   literal(value.version, 1, "archive rewrap journal version")
@@ -290,6 +294,13 @@ export function validateRewrapJournal(value) {
   if (value.stagedRecord.archiveID !== value.archiveID ||
     value.stagedRecord.revisionNumber !== value.toRevision) {
     refuse("archive rewrap journal staged record differs from its target")
+  }
+  hashValue(value.lineageDigest, "archive rewrap journal lineage digest")
+  integerValue(value.lineageRevision, "archive rewrap journal lineage revision", 1)
+  hashValue(value.plaintextDigest, "archive rewrap journal plaintext digest")
+  if (value.lineageDigest !== value.stagedRecord.envelope.lineageDigest ||
+    value.lineageRevision !== value.stagedRecord.envelope.lineageRevision) {
+    refuse("archive rewrap journal lineage binding differs from its staged envelope")
   }
   integerValue(value.updatedAt, "archive rewrap journal updatedAt", 0)
   return value

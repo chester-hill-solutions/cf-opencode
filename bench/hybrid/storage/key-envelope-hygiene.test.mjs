@@ -12,13 +12,16 @@ import {
 import { openRecoveryKeyCustody, writeSyntheticRecoveryKeyFile } from "./key-envelope-recovery.mjs"
 import { restoreLegacyArchive, readLegacyVaultSecret } from "./key-envelope-legacy.mjs"
 import { scanForMarkerLeaks, assertNoMarkerLeaks, serializeSafeSummary } from "./key-envelope-scan.mjs"
-import { openArchiveStore, openKeyLineageStore, initializeKeyLineageStore, resumeArchiveRewrap, rotateKeyLineage } from "./key-envelope-store.mjs"
+import {
+  FixtureInterruptionError, initializeKeyLineageStore, openArchiveStore, openKeyLineageStore,
+  resumeArchiveRewrap, rotateKeyLineage,
+} from "./key-envelope-store.mjs"
 import {
   KEY_FIXTURE_SCOPE, KEY_FIXTURE_TIMES, KEY_FIXTURE_IDS, FIXTURE_SIGNING_KEYS, FIXTURE_TRUST_ANCHORS,
   buildLegacyArchiveFixture, buildLegacyVaultFixture, syntheticMarkerKeyBytes,
 } from "./key-envelope-fixture.mjs"
 import {
-  MISSING_CONTRACT_APIS, VAULT_0_9_0_EXPORTS, VAULT_CONTRACT_PROBE_LABEL,
+  CONTRACT_GAP_CHECKS, MISSING_CONTRACT_APIS, VAULT_0_9_0_EXPORTS, VAULT_CONTRACT_PROBE_LABEL,
   assertVaultContractGap, probeVaultContract,
 } from "./vault-contract-probe.mjs"
 import {
@@ -93,6 +96,62 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
   const currentLineage = lineageStore.read()
   const activeRecord = archiveStore.getActive(KEY_FIXTURE_IDS.archiveID)
   const backupRecord = archiveStore.getBackup(KEY_FIXTURE_IDS.archiveID, 1)
+  // Separate stack to produce and scan real staged and published rewrap journal files.
+  const journalStack = await createEnvelopeStack(roots, { prefix: "ke-t11-journal-", recoveryKeyBytes })
+  const journalLineage = await openKeyLineageStore(journalStack.lineageRoot)
+  await initializeKeyLineageStore({
+    store: journalLineage, records: journalStack.lineage.records, trustAnchors: journalStack.trustAnchors,
+    expected: scope, now,
+  })
+  const journalArchive = await openArchiveStore(journalStack.archiveRoot)
+  const journalStagedRecord = await createSealedArchiveRecord(journalStack, {
+    plaintext: enc.encode("T11 staged journal payload"), dataKeyBytes,
+    archiveID: "archive-synthetic-t11-staged",
+  })
+  const journalPublishedRecord = await createSealedArchiveRecord(journalStack, {
+    plaintext: enc.encode("T11 published journal payload"), dataKeyBytes,
+    archiveID: "archive-synthetic-t11-published",
+  })
+  await journalArchive.putActive(journalStagedRecord.record)
+  await journalArchive.putActive(journalPublishedRecord.record)
+  const journalInitial = journalLineage.read()
+  await rotateKeyLineage({
+    store: journalLineage, authority: journalStack.authority, expectedDigest: journalInitial.digest,
+    newKeyID: KEY_FIXTURE_IDS.keyB, issuedAt: KEY_FIXTURE_TIMES.rotationAt,
+    trustAnchors: journalStack.trustAnchors, expected: scope, now,
+  })
+  const stagedCrash = await resumeArchiveRewrap({
+    archiveStore: journalArchive, lineageStore: journalLineage, authority: journalStack.authority,
+    trustAnchors: journalStack.trustAnchors, expected: scope, now,
+    unwrapDataKey: journalStack.recoveryCustody.unwrapDataKey,
+    archiveID: "archive-synthetic-t11-staged", envelopeExpiresAt: journalStack.times.expiresAt,
+    crashHook: async window => { if (window === "after-stage-write") throw new FixtureInterruptionError(window) },
+  }).catch(error => error)
+  expect(stagedCrash).toBeInstanceOf(FixtureInterruptionError)
+  const stagedJournalText = await readFile(journalArchive.journalFile, "utf8")
+  await resumeArchiveRewrap({
+    archiveStore: journalArchive, lineageStore: journalLineage, authority: journalStack.authority,
+    trustAnchors: journalStack.trustAnchors, expected: scope, now,
+    unwrapDataKey: journalStack.recoveryCustody.unwrapDataKey,
+    archiveID: "archive-synthetic-t11-staged", envelopeExpiresAt: journalStack.times.expiresAt,
+  })
+  const publishedCrash = await resumeArchiveRewrap({
+    archiveStore: journalArchive, lineageStore: journalLineage, authority: journalStack.authority,
+    trustAnchors: journalStack.trustAnchors, expected: scope, now,
+    unwrapDataKey: journalStack.recoveryCustody.unwrapDataKey,
+    archiveID: "archive-synthetic-t11-published", envelopeExpiresAt: journalStack.times.expiresAt,
+    crashHook: async window => { if (window === "after-publish") throw new FixtureInterruptionError(window) },
+  }).catch(error => error)
+  expect(publishedCrash).toBeInstanceOf(FixtureInterruptionError)
+  const publishedJournalText = await readFile(journalArchive.journalFile, "utf8")
+  await resumeArchiveRewrap({
+    archiveStore: journalArchive, lineageStore: journalLineage, authority: journalStack.authority,
+    trustAnchors: journalStack.trustAnchors, expected: scope, now,
+    unwrapDataKey: journalStack.recoveryCustody.unwrapDataKey,
+    archiveID: "archive-synthetic-t11-published", envelopeExpiresAt: journalStack.times.expiresAt,
+  })
+  const journalArchiveStoreText = await readFile(journalArchive.file, "utf8")
+  const journalLineageStoreText = await readFile(journalLineage.file, "utf8")
   const restored = await decryptStoredArchiveRecord({
     record: activeRecord, lineage: currentLineage.log, trustAnchors: stack.trustAnchors,
     expected: scope, now, unwrapDataKey: stack.recoveryCustody.unwrapDataKey,
@@ -215,6 +274,10 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
     { name: "archiveCiphertextUtf8", value: new TextDecoder().decode(Buffer.from(activeRecord.archiveCiphertext, "base64")) },
     { name: "lineageStoreFile", value: lineageStoreFile },
     { name: "archiveStoreFile", value: archiveStoreFile },
+    { name: "rewrapJournalStaged", value: stagedJournalText },
+    { name: "rewrapJournalPublished", value: publishedJournalText },
+    { name: "journalArchiveStoreFile", value: journalArchiveStoreText },
+    { name: "journalLineageStoreFile", value: journalLineageStoreText },
     { name: "legacyArchiveMapping", value: JSON.stringify(legacyArchive.mapping) },
     { name: "legacyArchiveCiphertextUtf8", value: new TextDecoder().decode(legacyArchive.archiveCiphertext) },
     { name: "legacyVaultMapping", value: JSON.stringify(legacyVault.mapping) },
@@ -256,6 +319,7 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
   for (const file of [
     "key-envelope.mjs", "key-envelope-schema.mjs", "key-envelope-store.mjs", "key-envelope-legacy.mjs",
     "key-envelope-recovery.mjs", "key-envelope-scan.mjs", "key-envelope-cli.mjs", "vault-contract-probe.mjs",
+    "key-envelope-fixture.mjs", "key-envelope-test-helpers.mjs",
   ]) {
     const source = await readFile(new URL(`./${file}`, import.meta.url), "utf8")
     expect(source).not.toMatch(/process\.env/)
@@ -287,17 +351,26 @@ test("T12 upstream Vault 0.9.0 contract probe is a red gap sentinel for any API 
   expect(report.exportsMatch09).toBe(true)
   expect(report.observedExports).toEqual(VAULT_0_9_0_EXPORTS)
   expect(report.missingExports).toEqual(MISSING_CONTRACT_APIS)
-  expect(report.checks.map(check => check.name).sort()).toEqual([
-    "key-name-purpose-aad", "lineage-revocation-api", "revision-cas-api", "revision-cas-storage",
-  ])
+  expect(report.checks.map(check => check.name)).toEqual([...CONTRACT_GAP_CHECKS])
   expect(report.checks.every(check => check.gap)).toBe(true)
   expect(assertVaultContractGap(report)).toBe(report)
   const serialized = JSON.stringify(report)
   expect(serialized).not.toContain("probe-value-not-bound-to-key-name")
   expect(serialized).not.toContain("probe-legacy-value")
+  expect(serialized).not.toContain("probe-purpose-value")
   expect(() => assertVaultContractGap({ ...report, status: "contract-changed" }))
     .toThrow(/Upstream Vault contract changed/)
   expect(() => assertVaultContractGap({ ...report, checks: [{ name: "key-name-purpose-aad", gap: false }] }))
+    .toThrow(/Upstream Vault contract changed/)
+  const substitutedMissing = [...MISSING_CONTRACT_APIS]
+  substitutedMissing[substitutedMissing.length - 1] = "someFutureExport"
+  expect(() => assertVaultContractGap({ ...report, missingExports: substitutedMissing }))
+    .toThrow(/Upstream Vault contract changed/)
+  const changedObserved = [...VAULT_0_9_0_EXPORTS]
+  changedObserved[changedObserved.length - 1] = "someFutureExport"
+  expect(() => assertVaultContractGap({ ...report, observedExports: changedObserved }))
+    .toThrow(/Upstream Vault contract changed/)
+  expect(() => assertVaultContractGap({ ...report, checks: report.checks.slice(0, 3) }))
     .toThrow(/Upstream Vault contract changed/)
   expect(() => assertVaultContractGap(null)).toThrow(/Upstream Vault contract changed/)
 })

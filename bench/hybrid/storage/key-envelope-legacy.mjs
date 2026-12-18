@@ -133,9 +133,25 @@ export async function readLegacyVaultSecret(options = {}) {
     refuse("legacy vault key is unavailable or malformed")
   }
   if (fingerprint !== mapping.originalScope.keyRef) refuse("legacy vault key does not match original scope")
+  // Decrypt the verified snapshot through the production Vault path, never a second storage read.
+  const tupleKey = JSON.stringify(["vault:", target.workspaceID, target.secretKey])
+  const snapshot = {
+    key: target.secretKey, encryptedValue: stored, createdAt: "", updatedAt: "",
+    lastUsedAt: null, expiresAt: null,
+  }
+  const snapshotStorage = {
+    async get(key) { return key === tupleKey ? snapshot : undefined },
+    async put() { refuse("legacy vault snapshot is read-only") },
+    async delete() { return false },
+    async list(options) {
+      const result = new Map()
+      if (typeof options?.prefix === "string" && tupleKey.startsWith(options.prefix)) result.set(tupleKey, snapshot)
+      return result
+    },
+  }
   let vault
   try {
-    vault = new Vault(createKeyValueVaultStore(storage), legacyMaster)
+    vault = new Vault(createKeyValueVaultStore(snapshotStorage), legacyMaster)
   } catch {
     refuse("legacy vault key is unavailable or malformed")
   }

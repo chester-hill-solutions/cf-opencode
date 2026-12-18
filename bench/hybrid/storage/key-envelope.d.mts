@@ -30,6 +30,7 @@ export const KEY_ENVELOPE_LIMITS: Readonly<{
 export const KEY_LINEAGE_RECORD_FORMAT: string
 export const KEY_LINEAGE_SIGNATURE_TYPE: string
 export const KEY_LINEAGE_PURPOSES: Readonly<Record<string, string>>
+export function keyLineageAlgorithmFor(purpose: string): string | undefined
 
 export class KeyEnvelopeRefusalError extends Error {
   readonly code: "CUSTODY_REFUSED"
@@ -114,23 +115,32 @@ export interface LegacyVaultRecordTargetV1 {
   ciphertextDigest: string
 }
 
-export interface LegacyKeyMappingV1 extends KeyEnvelopeScope {
+export interface LegacyKeyMappingBaseV1 extends KeyEnvelopeScope {
   format: "aboiteau-legacy-key-mapping"
   version: 1
   mappingID: string
-  kind: "archive-abo1" | "vault-secret"
-  purpose: "archive-encryption" | "vault-credential-encryption"
-  algorithm: "ABO1-AES-256-GCM" | "VAULT-AES-256-GCM"
   keyID: string
   lineageDigest: string
   originalScope: LegacyMappingOriginalScopeV1
-  target:
-    | { kind: "archive-abo1"; archive: ArchiveDescriptorV1 }
-    | { kind: "vault-secret"; vaultRecord: LegacyVaultRecordTargetV1 }
   issuedAt: number
   expiresAt: number
   signature: string
 }
+
+export type LegacyKeyMappingV1 = LegacyKeyMappingBaseV1 & (
+  | {
+    kind: "archive-abo1"
+    purpose: "archive-encryption"
+    algorithm: "ABO1-AES-256-GCM"
+    target: { kind: "archive-abo1"; archive: ArchiveDescriptorV1 }
+  }
+  | {
+    kind: "vault-secret"
+    purpose: "vault-credential-encryption"
+    algorithm: "VAULT-AES-256-GCM"
+    target: { kind: "vault-secret"; vaultRecord: LegacyVaultRecordTargetV1 }
+  }
+)
 
 export interface EnvelopeArchiveRecordV1 extends KeyEnvelopeScope {
   format: "aboiteau-envelope-archive-record"
@@ -172,6 +182,9 @@ export interface RewrapJournalV1 {
   fromRevision: number
   toRevision: number
   stagedRecord: EnvelopeArchiveRecordV1
+  lineageDigest: string
+  lineageRevision: number
+  plaintextDigest: string
   updatedAt: number
 }
 

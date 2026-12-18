@@ -2,6 +2,7 @@
 export const VAULT_CONTRACT_PROBE_LABEL: string
 export const VAULT_0_9_0_EXPORTS: readonly string[]
 export const MISSING_CONTRACT_APIS: readonly string[]
+export const CONTRACT_GAP_CHECKS: readonly string[]
 
 export interface VaultContractCheck {
   name: string

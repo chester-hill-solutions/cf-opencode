@@ -38,6 +38,10 @@ export interface KeyLineageCommitResult {
   alreadyApplied: boolean
 }
 
+export interface KeyLineageLockedView {
+  read(): { log: KeyLineageLogV1; digest: string } | null
+}
+
 export interface KeyLineageStore {
   readonly root: string
   readonly file: string
@@ -46,6 +50,7 @@ export interface KeyLineageStore {
     options: KeyLineageVerificationOptions,
   ): Promise<KeyLineageVerificationResult & { log: KeyLineageLogV1; digest: string }>
   commit(options: KeyLineageCommitOptions): Promise<KeyLineageCommitResult>
+  withLock<T>(operation: (locked: KeyLineageLockedView) => T | Promise<T>): Promise<T>
 }
 
 export interface ArchiveStoreRead {
@@ -60,6 +65,24 @@ export interface ArchiveStoreCommitResult {
   changed: boolean
 }
 
+export interface ArchiveStoreLockedView {
+  read(): ArchiveStoreRead
+  readJournal(): RewrapJournalV1 | null
+  commit(options: {
+    expectedDigest?: string
+    update(store: ArchiveStoreV1): ArchiveStoreV1 | Promise<ArchiveStoreV1>
+  }): Promise<ArchiveStoreCommitResult>
+  writeJournal(journal: RewrapJournalV1): Promise<RewrapJournalV1>
+  clearJournal(): Promise<null>
+}
+
+export interface PutActiveLineageFence {
+  lineageStore: KeyLineageStore
+  trustAnchors: CustodyTrustAnchors
+  expected: KeyEnvelopeScope
+  now: number
+}
+
 export interface ArchiveStore {
   readonly root: string
   readonly file: string
@@ -68,18 +91,18 @@ export interface ArchiveStore {
   commit(options: {
     expectedDigest?: string
     update(store: ArchiveStoreV1): ArchiveStoreV1 | Promise<ArchiveStoreV1>
-    label?: string
   }): Promise<ArchiveStoreCommitResult>
   getActive(archiveID: string): EnvelopeArchiveRecordV1 | null
   getBackup(archiveID: string, revisionNumber: number): EnvelopeArchiveRecordV1 | null
   listBackups(archiveID: string): EnvelopeArchiveRecordV1[]
   listRetainedRecords(): EnvelopeArchiveRecordV1[]
-  putActive(record: EnvelopeArchiveRecordV1): Promise<ArchiveStoreCommitResult>
+  putActive(record: EnvelopeArchiveRecordV1, options?: PutActiveLineageFence): Promise<ArchiveStoreCommitResult>
   markVerified(input: { archiveID: string; revisionNumber: number }): Promise<ArchiveStoreCommitResult>
   releaseBackup(input: { archiveID: string; revisionNumber: number }): Promise<ArchiveStoreCommitResult>
   readJournal(): RewrapJournalV1 | null
   writeJournal(journal: RewrapJournalV1): Promise<RewrapJournalV1>
   clearJournal(): Promise<null>
+  withExclusive<T>(operation: (locked: ArchiveStoreLockedView) => T | Promise<T>): Promise<T>
 }
 
 export interface InitializeKeyLineageOptions {
@@ -131,7 +154,8 @@ export interface ResumeArchiveRewrapOptions {
   now: number
   unwrapDataKey(wrap: ArchiveKeyEnvelopeV1["wrap"], aad: string): Promise<CryptoKey>
   archiveID: string
-  envelopeExpiresAt?: number
+  /** Required for a fresh rewrap; ignored on resume/already-complete paths. */
+  envelopeExpiresAt: number
   crashHook?(
     window: "before-stage-write" | "after-stage-write" | "before-publish" | "after-publish",
   ): Promise<void> | void

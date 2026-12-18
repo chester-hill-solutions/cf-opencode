@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { readFile, stat, writeFile } from "node:fs/promises"
+import { readFile, stat, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
   KEY_ENVELOPE_ALGORITHMS, KEY_ENVELOPE_FORMATS, KEY_ENVELOPE_SIGNATURE_TYPES,
@@ -131,6 +131,9 @@ test("T2 wrong scope, keyID, digest, tamper and recovery-key failures refuse wit
     format: KEY_ENVELOPE_FORMATS.recoveryKeyFile, version: 1, key: encodeBase64(new Uint8Array(32)),
   }), { mode: 0o644 })
   await expect(openRecoveryKeyCustody(unsafePath)).rejects.toThrow(/recovery key file is unavailable or unsafe/)
+  const symlinkPath = join(stack.recoveryRoot, "symlink-recovery.key")
+  await symlink(stack.recoveryPath, symlinkPath)
+  await expect(openRecoveryKeyCustody(symlinkPath)).rejects.toThrow(/recovery key file is unavailable or unsafe/)
   await expectEnvelopeRefusal(stack, record, { envelope: undefined }, /key envelope is malformed/)
   await expectEnvelopeRefusal(stack, record, { envelope: { ...envelope, extra: true } }, /key envelope has missing or unknown fields/)
   await expectEnvelopeRefusal(stack, record, { envelope: { ...envelope, version: 2 } }, /key envelope version is unsupported/)
@@ -289,7 +292,6 @@ test("T6 incompatible envelope or mapping refuses before destination activation 
   const storeBefore = await readFile(archiveStore.file)
   const journalBefore = await stat(archiveStore.journalFile).catch(() => null)
   expect(journalBefore).toBeNull()
-  const credentialInjections = 0
   const destination = memoryArchiveDestination()
   const scenarios = [
     [{ expected: { ...scope, ledgerScope: "ledger-other" } }, /key envelope scope differs/],
@@ -321,7 +323,6 @@ test("T6 incompatible envelope or mapping refuses before destination activation 
       envelopeDigest: custodyDigest(sealed.envelope),
     }])
   }
-  expect(credentialInjections).toBe(0)
 })
 
 test("T7 separate recovery-key custody: A export/envelope holds only wrapped key and B unwraps from its own file", async () => {
