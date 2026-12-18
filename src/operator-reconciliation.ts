@@ -1,4 +1,5 @@
 /** Closed contract for the internal, operator-reviewed usage reconciliation path. */
+import { validCalendarDate as validDate } from "./calendar-date"
 
 export type OperatorReconciliationKind = "observed_actual" | "acknowledged_unknown"
 
@@ -84,12 +85,6 @@ function boundedText(value: unknown, max = 256): value is string {
 
 function validAmountOrNull(value: unknown): value is number | null {
   return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0)
-}
-
-function validDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const date = new Date(`${value}T00:00:00.000Z`)
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
 }
 
 function isSha256(value: unknown): value is string {
