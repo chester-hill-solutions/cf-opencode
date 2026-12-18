@@ -58,8 +58,10 @@ normalization parity, and a separate target authority decision.
   host wake timer from the optional observation capability. A host without
   `observation` now drains committed `admission:retry` and reserved recovery
   wakes; observation wakes remain inert rather than being consumed. A one-shot
-  timer is armed only for the next actionable due wake rather than polling a
-  full ledger transaction every second, and new messages trigger a scan.
+  timer is armed from fresh pending state after each drain for the next
+  actionable wake rather than polling a full ledger transaction every second,
+  new messages coalesce a scan, and transient sweep errors re-arm instead of
+  leaving the timer dead.
 - Added fault coverage for corrupt supported wake rows (bad token, kind/payload
   mismatch, extra payload field), observation retry backoff at the bounded 2 s
   cadence with an unknown receipt, and no-observation admission retry startup.

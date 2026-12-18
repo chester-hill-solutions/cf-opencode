@@ -659,10 +659,6 @@ async function createSessionHost(
     if (!await canDispatch(due) || shutdown.signal.aborted) return false
     return dispatchWake(due)
   }
-  function nextActionableTime(pending: StandaloneSessionWake[]): number | undefined {
-    const future = pending.find(due => actionable(due) && due.time > Date.now())
-    return future?.time
-  }
   async function drainDueWakes(pending: StandaloneSessionWake[], scan: Scan): Promise<boolean> {
     let progressed = false
     for (const due of pending) {
@@ -673,27 +669,45 @@ async function createSessionHost(
     }
     return progressed
   }
+  async function armNextWake(): Promise<void> {
+    if (observer) { armWake(WAKE_INTERVAL_MS); return }
+    const remaining = await sessionJobs.pending()
+    const next = remaining.find(due => actionable(due))
+    armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
+  }
   async function runWakes(scan: Scan): Promise<boolean> {
     const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
-    const next = nextActionableTime(pending)
     const progressed = await drainDueWakes(pending, scan)
-    armWake(observer ? WAKE_INTERVAL_MS : next === undefined ? undefined : next - Date.now())
+    await armNextWake()
     return !closed && progressed
   }
   let waking: Promise<boolean> | undefined
+  let rescan = false
   function scanWakes(scan: Scan): Promise<boolean> {
-    if (shutdown.signal.aborted || waking) return Promise.resolve(false)
+    if (shutdown.signal.aborted) return Promise.resolve(false)
+    if (waking) {
+      if (scan !== "startup") rescan = true
+      return Promise.resolve(false)
+    }
     waking = runWakes(scan).catch(error => {
       if (closed) return false
       if (scan === "startup") closed = true
+      else armWake(WAKE_INTERVAL_MS)
       throw error
-    }).finally(() => { waking = undefined })
+    }).finally(() => {
+      waking = undefined
+      if (rescan && !shutdown.signal.aborted) {
+        rescan = false
+        void scanWakes("sweep").catch(() => {})
+      }
+    })
     return waking
   }
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
   function stopWakes() {
     shutdown.abort()
+    rescan = false
     armWake(undefined)
   }
   async function suspendWakes(): Promise<void> {
