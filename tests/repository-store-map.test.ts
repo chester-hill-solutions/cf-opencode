@@ -427,7 +427,25 @@ test("openContinuity resumes the same association and seed after a restart", () 
   for (const file of files) await writeFile(join(run, "source", file.path), file.data, { mode: file.mode })
   const first = await openContinuity(controller, run, plan, true)
   await first.close()
+  // A different source tree under the same association refuses.
+  const otherRun = join(controller, "run-other")
+  await mkdir(join(otherRun, "source"), { recursive: true, mode: 0o700 })
+  for (const file of files) {
+    const data = file.path === "contract.json" ? encoder.encode('{"cent":100}\n') : file.data
+    await writeFile(join(otherRun, "source", file.path), data, { mode: file.mode })
+  }
+  await expect(openContinuity(controller, otherRun, plan, true)).rejects.toThrow(/already holds different files/)
   const reopened = await openContinuity(controller, run, plan, true)
   await reopened.close()
   expect((await readStoreAssociations(controller)).entries).toHaveLength(1)
+  // An advanced HEAD refuses even when its files still match the source.
+  const entry = (await readStoreAssociations(controller)).entries[0]
+  if (!entry) throw new Error("Missing association")
+  const store = await openObjectiveStow(join(controller, "stores", entry.storeID), entry.storeID)
+  try {
+    const head = await store.head()
+    const revision = await store.read(head)
+    await store.edit("turn_other:patch_contract", head, revision.files)
+  } finally { await store.close() }
+  await expect(openContinuity(controller, run, plan, true)).rejects.toThrow(/HEAD advanced/)
 }), 30_000)

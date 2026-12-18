@@ -109,15 +109,16 @@ function sameFiles(actual: { path: string; mode: number; data: Uint8Array }[],
 }
 
 async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof files>>) {
-  try { return await store.seed(source) }
-  catch (error) {
-    // A resumed store is a valid base only while its HEAD is still the exact
-    // original source; an advanced or different tree fails closed.
-    const head = await store.head().catch(() => { throw error })
-    const revision = await store.read(head)
-    if (!sameFiles(revision.files, source)) throw new Error("Objective store already holds different files")
-    return revision
-  }
+  // Read HEAD first: seeding an existing store would still issue workspace
+  // PUTs before failing. A resumed store is valid only while HEAD is still
+  // the unadvanced root holding exactly the original source.
+  let head: string
+  try { head = await store.head() }
+  catch { return store.seed(source) }
+  const revision = await store.read(head)
+  if (revision.parentRevision !== null) throw new Error("Objective store HEAD advanced")
+  if (!sameFiles(revision.files, source)) throw new Error("Objective store already holds different files")
+  return revision
 }
 
 export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
