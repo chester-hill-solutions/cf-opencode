@@ -32,6 +32,9 @@ export interface SourceReviewPlan extends ReviewPlan {
   repository: WorkspaceRepositoryReceipt
   objectiveRevision: number
   approvalSHA256: string
+  /** Verified Conversation identity established by the controller. */
+  key: string
+  ownerHash: string
 }
 
 /** Bytes recovered from the Conversation retention boundary, never a caller's claim. */

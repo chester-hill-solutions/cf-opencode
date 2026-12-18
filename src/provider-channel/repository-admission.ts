@@ -1,3 +1,4 @@
+import { sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { approvalSchema, type RepositoryApproval } from "../objective-repository"
 import { parseConversationKey, type AgentRef } from "../tenancy"
@@ -98,6 +99,28 @@ async function verifiedApproval(env: Env, { agent, userID, objectiveID }: Recove
   if (!repository?.claimed || repository.approval.ownerHash !== owner.hash) throw denied()
   if (!inScope(repository.approval, agent, objectiveID)) throw denied()
   return { approval: repository.approval, record, owner }
+}
+
+/** Verified Conversation, approval and owner identity. A trusted host uses
+ * only this identity and the repository binding to resolve the retained
+ * Objective store; it never receives or supplies a store path. */
+export type RepositoryIdentity = {
+  key: string
+  tenantID: string
+  agentID: string
+  ownerHash: string
+  objectiveID: string
+  turnID: string
+  approvalSHA256: string
+}
+
+export async function verifiedRepositoryIdentity(env: Env, request: RecoveryRequest): Promise<RepositoryIdentity> {
+  const { approval } = await verifiedApproval(env, request)
+  return {
+    key: approval.key, tenantID: request.agent.tenantID, agentID: request.agent.agentID,
+    ownerHash: approval.ownerHash, objectiveID: approval.objectiveID, turnID: approval.turnID,
+    approvalSHA256: await sha256Hex(JSON.stringify(approval)),
+  }
 }
 
 export async function recoveryContext(host: RecoveryHost, request: RecoveryRequest) {

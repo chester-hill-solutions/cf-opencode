@@ -3,14 +3,19 @@ import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { digest } from "../../integrations/harness/objective-git"
 import { orders } from "../../integrations/harness/objective-spec"
-import { openObjectiveReader, openObjectiveStow, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
+import { openObjectiveReader, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
 import type { RepositorySourceSnapshot } from "../../src/provider-channel/repository-source-snapshot"
+import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import type { SourceReviewPlan } from "./check"
 import { verifyStowSource } from "./stow-source"
+import {
+  ensureObjectiveStore, resolveObjectiveStore, storeBinding, storeIdentitySchema,
+  type ObjectiveStoreIdentity,
+} from "./store-map"
 
 type Selection = Omit<Outcome, "status">
-export type Recovery = Pick<SourceReviewPlan, "tenantID" | "agentID"> & {
-  binding: SourceReviewPlan["repository"]; snapshot: RepositorySourceSnapshot; selection: Selection; patch: string
+export type Recovery = {
+  snapshot: RepositorySourceSnapshot; selection: Selection; patch: string
 }
 
 // Only the two paths of the fixed pilot. The checker independently rejects
@@ -32,7 +37,7 @@ function requireSelection(operationID: string, outcome: Outcome, selection: Sele
   }, "Different selection")
 }
 
-type Store = Awaited<ReturnType<typeof openObjectiveStow>>
+type Store = Awaited<ReturnType<typeof ensureObjectiveStore>>["store"]
 
 // Deliberate competing writes, before the read-only recovery window.
 async function moveHead(store: Store, operationID: string) {
@@ -83,12 +88,47 @@ async function interruptedEdit(store: Store, operationID: string, parent: string
   return selected
 }
 
-// The runtime has no Stow grant. Derive the operation from the approved
-// pre-launch turn and the single patch call verified in the durable log.
-export async function openContinuity(run: string, root: string, plan: SourceReviewPlan, completed: boolean) {
-  const store = await openObjectiveStow(root)
+function planIdentity(plan: SourceReviewPlan): ObjectiveStoreIdentity {
+  return {
+    key: plan.key, tenantID: plan.tenantID, agentID: plan.agentID, ownerHash: plan.ownerHash,
+    objectiveID: plan.runID, turnID: plan.turnID, approvalSHA256: plan.approvalSHA256,
+  }
+}
+
+// The controller, not the launcher, records which retained store belongs to
+// the verified approval and repository binding at continuity entry, after the
+// retained source is checked and before any store is seeded.
+function sameFiles(actual: { path: string; mode: number; data: Uint8Array }[],
+  expected: { path: string; mode: number; data: Uint8Array }[]) {
+  if (actual.length !== expected.length) return false
+  return actual.every((file, index) => {
+    const other = expected[index]
+    return other !== undefined && file.path === other.path && file.mode === other.mode &&
+      file.data.length === other.data.length && file.data.every((byte, offset) => byte === other.data[offset])
+  })
+}
+
+async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof files>>) {
+  // Read HEAD first: seeding an existing store would still issue workspace
+  // PUTs before failing. A resumed store is valid only while HEAD is still
+  // the unadvanced root holding exactly the original source.
+  let head: string
+  try { head = await store.head() }
+  catch { return store.seed(source) }
+  const revision = await store.read(head)
+  if (revision.parentRevision !== null) throw new Error("Objective store HEAD advanced")
+  if (!sameFiles(revision.files, source)) throw new Error("Objective store already holds different files")
+  return revision
+}
+
+export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
+  // Read the source before recording anything so a missing or unsafe source
+  // leaves no association behind. An existing association may be resumed only
+  // for the exact verified identity and binding.
+  const sourceFiles = await files(join(run, "source"))
+  const { store } = await ensureObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
   const operationID = plan.turnID + ":patch_contract"
-  const parent = await store.seed(await files(join(run, "source"))).catch(async error => {
+  const parent = await seedOrResume(store, sourceFiles).catch(async error => {
     await store.close()
     throw error
   })
@@ -112,18 +152,29 @@ export async function openContinuity(run: string, root: string, plan: SourceRevi
   }
 }
 
-// Reopen from disk without a launch, signer, checkout or edit handle.
+// Reopen from the controller mapping without a launch, signer, checkout, edit
+// handle or store path. The verified identity and repository binding select
+// exactly one retained store; absent, ambiguous or substituted evidence refuses
+// before any store is opened for reading.
 // readWork already requires this fixed pilot goal on the approved revision.
-export async function openRecovery(root: string) {
-  const store = await openObjectiveReader(root)
+export async function openRecovery(controller: string, identity: unknown, binding: unknown) {
+  const verified = storeIdentitySchema.parse(identity)
+  const receipt = parseWorkspaceRepositoryReceipt(binding)
+  const resolved = await resolveObjectiveStore(controller, verified, storeBinding(receipt))
+  const store = await openObjectiveReader(resolved.directory, resolved.storeID)
   return {
     close: store.close,
-    async recover({ tenantID, agentID, binding, snapshot, selection, patch }: Recovery) {
+    async recover({ snapshot, selection, patch }: Recovery) {
+      assert.equal(snapshot.turnID, verified.turnID, "Recovery identity changed")
+      assert.equal(snapshot.objectiveID, verified.objectiveID, "Recovery identity changed")
+      assert.equal(snapshot.approvalSHA256, verified.approvalSHA256, "Recovery identity changed")
+      assert.equal(snapshot.bindingSHA256, digest(JSON.stringify(receipt)), "Recovery binding changed")
       const plan = {
-        tenantID, agentID, repository: binding, goal: digest(orders.contract.goal),
+        tenantID: verified.tenantID, agentID: verified.agentID, repository: receipt, goal: digest(orders.contract.goal),
         runID: snapshot.objectiveID, branch: snapshot.branch, assignment: snapshot.assignment,
         criteria: snapshot.criteria, objectiveRevision: snapshot.objectiveRevision,
         turnID: snapshot.turnID, approvalSHA256: snapshot.approvalSHA256,
+        key: verified.key, ownerHash: verified.ownerHash,
       }
       const operationID = snapshot.turnID + ":patch_contract"
       const before = await store.writes()

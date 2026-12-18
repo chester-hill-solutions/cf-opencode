@@ -123,6 +123,7 @@ async function execute(mode: Mode, ready: Boot) {
   const sourcePlan = {
     ...plan, repository: current.repository, objectiveRevision: ready.approval.objectiveRevision,
     approvalSHA256: await sha256Hex(JSON.stringify(ready.approval)),
+    key: ready.approval.key, ownerHash: ready.approval.ownerHash,
   }
   const start = { ...sourcePlan, mode, sessionID, token }
   let wire = await exchange<Wire>({ start })

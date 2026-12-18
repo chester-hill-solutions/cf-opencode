@@ -192,6 +192,32 @@ replacement. The private source RPC supplies the credential-free binding
 checked against the original pin. The reader derives the operation from
 the verified turn and rebuilds the fixed pilot review from the authorized
 tenant and agent, retained snapshot and binding. It needs no new prompt.
+The trusted controller records one immutable association from the verified
+Conversation identity and repository binding to its retained Objective store
+at continuity entry, after the retained source is checked and before the store
+is seeded. The binding covers the full repository
+receipt: binding id, repository, base branch, working branch, base commit and
+expected base commit. A fresh process resolves only that association from
+controller state, never a caller path and never by scanning, and opens the
+store only after its owner marker matches. Absent, ambiguous, superseded or
+substituted associations refuse without effects; replacement requires explicit
+authorization of the current association digest and retains the prior record
+for audit. The controller root's owner-only filesystem ownership is the trust
+anchor: the digests are unkeyed integrity checks, and a replacement caller is
+trusted controller code rather than a separately signed operator request. The
+map holds at most 256 lifetime associations and replacements; overflow refuses
+before creating a store or writing the map. A stale lock file fails closed
+until cleared.
+In this synthetic rehearsal the trusted host records the association at
+continuity entry from the approved plan the verifier supplied; wiring the
+Worker's approval path to record it at admission time remains open. Retrying
+with the same verified identity and binding resumes the existing association:
+seeding reuses an existing HEAD only while it equals the original source, an
+advanced or different tree refuses without writes, and an existing conflicting
+edit intent still fails closed. Resume reopens the store as a single writer;
+concurrent writers for one association are not supported, and the controller
+root lock serializes map updates only (removing a stale lock you believe is
+dead can race the original holder's release).
 The owner lookup must revalidate the claimed approval and retained patch,
 select the committed ledger result and reconstruct the selected tree
 without writing to Stow or reissuing authority. An unsigned inspection
