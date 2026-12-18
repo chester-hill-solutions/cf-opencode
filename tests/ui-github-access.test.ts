@@ -43,12 +43,14 @@ test("a callback hint cannot establish access or echo arbitrary query text", () 
 })
 
 test("code and publish access is validated separately and explains its consent refusal", () => {
-  const codeSaved = { revision: "initial", connection: null }
+  const codeSaved = { revision: "initial", connection: null, reviewEvidence: false }
   const codeConnection = { login: "owner", resource: "owner/repo", verifiedAt: 1_700_000_000_000 }
   expect(validatedCode(codeSaved)).toEqual(codeSaved)
-  expect(validatedCode({ ...codeSaved, connection: codeConnection })).toEqual({ ...codeSaved, connection: codeConnection })
+  expect(validatedCode({ ...codeSaved, connection: codeConnection, reviewEvidence: true }))
+    .toEqual({ ...codeSaved, connection: codeConnection, reviewEvidence: true })
   for (const invalid of [
     { revision: "" },
+    { reviewEvidence: "yes" },
     { connection: { ...codeConnection, verifiedAt: 0 } },
     { connection: { ...codeConnection, verifiedAt: NaN } },
     { connection: { ...codeConnection, resource: "owner/repo?query" } },

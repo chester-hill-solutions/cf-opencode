@@ -16,6 +16,8 @@ import { CheckError } from "./workspace-check-source"
 import { workspacePatchFilename, workspacePatchHeader } from "../workspace-patch"
 import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
+import { evidenceCapabilityState } from "./workspace-publish-evidence"
+import type { ReviewEvidenceCapability } from "../workspace-review-evidence"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
 import { matchesReviewHead, selectedReviewBinding, workspaceReviewSelection } from "./workspace-review-selection"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER, WORKSPACE_GITHUB_CI_PATH } from "../workspace-github-ci"
@@ -339,17 +341,25 @@ export async function readReview(
 }
 
 /** Share Work's head and check projection while reading only retained publication receipts. */
+export interface SlackWorkspaceReviewPorts {
+  storage: Pick<PublicationStorage, "get">
+  evidenceCapability?: (repository: string) => Promise<ReviewEvidenceCapability | undefined>
+}
+
 async function readSlackWorkspaceReview(
   store: Pick<ConversationStore, "get">,
   checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
-  storage: Pick<PublicationStorage, "get">,
+  ports: SlackWorkspaceReviewPorts,
 ): Promise<SlackWorkspaceReview> {
+  const { storage, evidenceCapability } = ports
   const binding = reviewBinding(await store.get())
+  const capability = binding?.status === "bound" && binding.baseCommit !== null && evidenceCapability
+    ? await evidenceCapabilityState({ evidenceCapability }, binding.repository) : { known: false }
   const [review, publication] = await Promise.all([
     readReview(binding, checks, dispatcher),
     binding?.status === "bound" && binding.baseCommit !== null
-      ? readWorkspacePublicationReview(storage, { ...binding, status: "bound", baseCommit: binding.baseCommit })
+      ? readWorkspacePublicationReview(storage, { ...binding, status: "bound", baseCommit: binding.baseCommit }, capability)
       : null,
   ])
   if (JSON.stringify(reviewBinding(await store.get())) !== JSON.stringify(binding)) throw new Error("The review binding changed while reading")
@@ -360,11 +370,11 @@ export function slackWorkspaceReviewCommands(
   store: Pick<ConversationStore, "get">,
   checks: () => Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
   dispatcher: () => Pick<ConversationWorkspaceCheckDispatcher, "get" | "status">,
-  storage: Pick<PublicationStorage, "get">,
+  ports: SlackWorkspaceReviewPorts,
 ) {
   return {
     checks: () => dispatcher().status(),
-    review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), storage),
+    review: () => readSlackWorkspaceReview(store, checks(), dispatcher(), ports),
   }
 }
 

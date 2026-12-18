@@ -36,7 +36,7 @@ export function fixture() {
   const remote: { head: string | null; pull?: Record<string, unknown>; offline: boolean; history: Record<string, unknown>[]; comments: { id: number; body: string }[]; nextCommentID: number } =
     { head: null, offline: false, history: [], comments: [], nextCommentID: 40 }
   function renderComment(comment: { id: number; body: string }) {
-    return { id: comment.id, html_url: `${repository}/issues/5#issuecomment-${comment.id}`, body: comment.body }
+    return { id: comment.id, html_url: `${repository}/issues/5#issuecomment-${comment.id}`, body: comment.body, user: { login: "fixture" } }
   }
   const controlBodies: unknown[] = []
   const push = async (init: RequestInit) => {
@@ -67,15 +67,25 @@ export function fixture() {
     return Response.json(remote.head ? [{ ref: `refs/heads/${binding.workingBranch}`, object: { type: "commit", sha: remote.head } }] : [])
   }
 
-  type EvidenceOptions = { failEvidenceWrite?: boolean; loseEvidenceResponse?: boolean }
+  type EvidenceOptions = {
+    failEvidenceWrite?: boolean; loseEvidenceResponse?: boolean
+    evidenceListStatus?: number; evidenceWriteStatus?: number; evidenceRateLimited?: boolean
+  }
+
+  function evidenceFailure(status: number, options: EvidenceOptions): Response {
+    const headers = options.evidenceRateLimited ? { "retry-after": "60" } : undefined
+    return Response.json({ message: "synthetic evidence failure" }, headers ? { status, headers } : { status })
+  }
 
   async function evidenceWrite(request: Request, options: EvidenceOptions): Promise<Response> {
     if (request.method === "GET") {
       actions.push("list evidence")
+      if (options.evidenceListStatus) return evidenceFailure(options.evidenceListStatus, options)
       return Response.json(remote.comments.map(renderComment))
     }
     actions.push("write evidence")
     if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
+    if (options.evidenceWriteStatus) return evidenceFailure(options.evidenceWriteStatus, options)
     const created = { id: ++remote.nextCommentID, body: String((await request.json() as { body: string }).body) }
     remote.comments.push(created)
     if (options.loseEvidenceResponse) throw new Error("evidence reply lost")
@@ -85,6 +95,7 @@ export function fixture() {
   async function patchEvidence(request: Request, id: string, options: EvidenceOptions): Promise<Response> {
     actions.push("write evidence")
     if (options.failEvidenceWrite) return Response.json({ message: "no" }, { status: 422 })
+    if (options.evidenceWriteStatus) return evidenceFailure(options.evidenceWriteStatus, options)
     const found = remote.comments.find((comment) => comment.id === Number(id))
     if (!found) return Response.json({ message: "missing" }, { status: 404 })
     found.body = String((await request.json() as { body: string }).body)
@@ -111,7 +122,11 @@ export function fixture() {
     return Response.json([...known, ...remote.history])
   }
 
-  function github(options: LookupOptions & { rejectDraft?: 403 | 422; expectedTitle?: string; expectedBody?: string; loseDraftResponse?: boolean; moveAfterDraft?: boolean; loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean } = {}) {
+  function github(options: LookupOptions & {
+    rejectDraft?: 403 | 422; expectedTitle?: string; expectedBody?: string; loseDraftResponse?: boolean; moveAfterDraft?: boolean
+    loseEvidenceResponse?: boolean; failEvidenceWrite?: boolean
+    evidenceListStatus?: number; evidenceWriteStatus?: number; evidenceRateLimited?: boolean
+  } = {}) {
     const expectedMetadata = {
       title: options.expectedTitle ?? input.title,
       ...(options.expectedBody === undefined ? {} : { body: options.expectedBody }),

@@ -10,7 +10,9 @@
  * The caller supplies the Settings DO: an agent conversation passes its own
  * agent-scoped one, never the legacy global DO.
  */
+import { parseGithubCodeConnection } from "./agent-github-contract"
 import { logEvent } from "./log"
+import type { ReviewEvidenceCapability } from "./workspace-review-evidence"
 import { GITHUB_TOKEN_KEY, type SettingsHandle } from "./vault"
 
 /** Decrypt one stored credential through a Settings DO. */
@@ -61,6 +63,33 @@ export async function writeCredential(
   if (response.ok) return
   logEvent("credential.write.failed", { key, status: response.status })
   throw new Error("The vault did not accept the credential.")
+}
+
+/**
+ * Read the owner's review-evidence opt-in from the same-repository code
+ * connection. Missing, replaced, revoked or unreadable metadata stays off.
+ */
+export async function readGitHubReviewEvidenceCapability(
+  settings: SettingsHandle,
+  repository: string,
+): Promise<ReviewEvidenceCapability | undefined> {
+  const prefix = "https://github.com/"
+  if (!repository.startsWith(prefix)) return undefined
+  const resource = repository.slice(prefix.length)
+  if (!resource.includes("/")) return undefined
+  try {
+    const res = await settings.fetch("https://settings/github/code")
+    if (!res.ok) return undefined
+    const stored = parseGithubCodeConnection(await res.json())
+    if (!stored?.connection || stored.connection.resource !== resource) return undefined
+    return { enabled: stored.reviewEvidence, login: stored.connection.login }
+  } catch (error) {
+    logEvent("credential.read.failed", {
+      key: GITHUB_TOKEN_KEY,
+      reason: error instanceof Error ? error.message : "unavailable",
+    })
+    return undefined
+  }
 }
 
 /**

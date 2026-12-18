@@ -21,7 +21,7 @@ type Props = {
   onEdit(edit?: GithubEdit): void
   repository: string
 }
-type Action = "GET" | "PUT" | "DELETE" | "POST" | "start"
+type Action = "GET" | "PUT" | "DELETE" | "POST" | "PATCH" | "start"
 type Mode = "metadata" | "code"
 type Connection = { login: string; resource: string; expiresAt?: number; verifiedAt?: number }
 const tokens = "https://github.com/settings/personal-access-tokens"
@@ -66,6 +66,7 @@ type BrokerOptions<T extends { revision: string }> = {
   loadNotice?(hint: string, saved: T): string
   putNotice: string
   deleteNotice: string
+  patchNotice?: string
   failure(cause: unknown): string
   start?(expectedRevision: string, fields: { repository: string }): Promise<string>
 }
@@ -125,14 +126,14 @@ function useBrokerConnection<T extends { revision: string }>(options: BrokerOpti
     setError(options.failure(cause))
   }
 
-  async function startRun(expectedRevision: string, fields?: { repository: string; token?: string }) {
-    if (!fields || !options.start) throw new Error()
+  async function startRun(expectedRevision: string, fields?: { repository?: string; token?: string }) {
+    if (!fields?.repository || !options.start) throw new Error()
     const url = await options.start(expectedRevision, { repository: fields.repository })
     if (canLeave.current && !hasPendingWrites()) window.location.assign(url)
     else setError("Finish your other edits, then authorize again.")
   }
 
-  async function run(method: Exclude<Action, "GET">, fields?: { repository: string; token?: string }) {
+  async function run(method: Exclude<Action, "GET">, fields?: { repository?: string; token?: string; reviewEvidence?: boolean }) {
     if (lock.current || !saved) return
     lock.current = true
     setPending(method)
@@ -145,7 +146,7 @@ function useBrokerConnection<T extends { revision: string }>(options: BrokerOpti
       const result = validate(await agentApi<T>(path, { method, body }))
       setSaved(result)
       change()
-      setNotice(method === "PUT" ? options.putNotice : options.deleteNotice)
+      setNotice(method === "PUT" ? options.putNotice : method === "PATCH" ? options.patchNotice ?? options.putNotice : options.deleteNotice)
     } catch (cause) {
       fail(cause)
     } finally {
@@ -172,20 +173,21 @@ function useCodeConnection(props: Props) {
   return useBrokerConnection<GithubCodeConnection>({
     path: githubCodePath, validate: validatedCode, check: checkCodeAccess,
     failure: codeFailure,
-    putNotice: "Connected. GitHub confirmed contents read/write access for this repository.",
+    putNotice: "Connected. GitHub confirmed contents read/write access for this repository. Review evidence comments are off until you enable them.",
     deleteNotice: "Disconnected. Code and publish operations for this agent will refuse until reconnected.",
+    patchNotice: "Review evidence comment preference saved.",
     onEdit: props.onEdit, disabled: props.disabled, leaveBlocked: props.leaveBlocked,
   })
 }
 
 type ConnectionState = {
-  saved?: { revision: string; connection: Connection | null; app?: { installURL: string } }
+  saved?: { revision: string; connection: Connection | null; app?: { installURL: string }; reviewEvidence?: boolean }
   pending?: Action
   error: string
   notice: string
   change(next?: GithubEdit): void
   load(hint?: string): Promise<void>
-  run(method: Exclude<Action, "GET">, fields?: { repository: string; token?: string }): Promise<void>
+  run(method: Exclude<Action, "GET">, fields?: { repository?: string; token?: string; reviewEvidence?: boolean }): Promise<void>
 }
 type Editor = ConnectionState
 type Control = { editor: Editor; blocked: boolean }
@@ -208,6 +210,7 @@ function TokenField({ blocked, mode }: { blocked: boolean; mode: Mode }) {
       <a href={tokens + "/new"} target="_blank" rel="noopener noreferrer">Create a token on GitHub</a> for this repository only.
       {mode === "code"
         ? <> Choose an expiry and grant Repository permissions → Contents: Read and write (Metadata: Read is added automatically).
+          To opt in to review evidence comments after connecting, also grant Issues: Read and write or Pull requests: Read and write.
           Aboiteau verifies write access, then stores the token encrypted in this agent’s vault. It is not shown to the assistant or workspace.</>
         : <> Choose an expiry and keep just Metadata (read). Aboiteau checks the account and repository, then saves the token in this agent’s vault.</>}
     </FieldDescription>
@@ -290,7 +293,7 @@ function Connect({ props, blocked, editor, mode }: Control & { props: Props; mod
 
 function Disconnect({ editor, blocked, mode }: Control & { mode: Mode }) {
   const later = mode === "code"
-    ? " Later clone, sync, publish, GitHub Actions and review operations for this agent will refuse until another credential is connected. A check already sent may finish. This leaves the token on GitHub in place."
+    ? " Later clone, sync, publish, GitHub Actions, review operations and evidence comments for this agent will refuse until another credential is connected. A check already sent may finish. This leaves the token on GitHub in place."
     : " New checks will stop. A check already sent may finish. This leaves the grant on GitHub in place."
   return <>
     <p>Disconnect <code>{editor.saved?.connection?.resource}</code> from this agent?{later}</p>
@@ -342,6 +345,15 @@ function DisconnectAction({ blocked, editor, mode }: Control & { mode: Mode }) {
     {mode === "code" ? "Disconnect code access" : "Disconnect GitHub"}</Button>
 }
 
+function EvidenceAction({ blocked, editor, mode }: Control & { mode: Mode }) {
+  const saved = editor.saved
+  if (mode !== "code" || !saved?.connection) return null
+  const enabled = saved.reviewEvidence === true
+  return <Button size="sm" variant="outline" pending={editor.pending === "PATCH"} pendingLabel="Saving…"
+    isDisabled={blocked} onPress={() => void editor.run("PATCH", { reviewEvidence: !enabled })}>
+    {enabled ? "Disable evidence comments" : "Enable evidence comments"}</Button>
+}
+
 function refreshLabel(mode: Mode, saved: boolean) {
   if (mode === "code") return saved ? "Refresh code connection" : "View code access"
   return saved ? "Refresh connection" : "View GitHub connection"
@@ -355,6 +367,7 @@ function RefreshAction({ blocked, editor, mode }: Control & { mode: Mode }) {
 function Actions({ blocked, editor, expired, mode }: Control & { expired: boolean; mode: Mode }) {
   return <div className="agent-name-actions">
     <CheckAction blocked={blocked} editor={editor} expired={expired} mode={mode} />
+    <EvidenceAction blocked={blocked} editor={editor} mode={mode} />
     <ConnectActions editor={editor} blocked={blocked} expired={expired} mode={mode} />
     <DisconnectAction blocked={blocked} editor={editor} mode={mode} />
     <RefreshAction blocked={blocked} editor={editor} mode={mode} />
@@ -399,6 +412,7 @@ function CodeStatus({ saved }: { saved: NonNullable<ConnectionState["saved"]> })
     <p role="status">Code and publish access for <strong>@{connection.login}</strong> · <code>{connection.resource}</code>
       {connection.verifiedAt ? <> · verified {new Date(connection.verifiedAt).toLocaleString()}</> : null}</p>
     <Status tone="neutral">Contents read/write</Status>
+    <Status tone={saved.reviewEvidence ? "warning" : "neutral"}>Evidence comments {saved.reviewEvidence ? "on" : "off"}</Status>
     <a href={tokens} target="_blank" rel="noopener noreferrer">Manage token on GitHub</a>
   </div>
 }
@@ -466,6 +480,10 @@ function CodeSection({ props, name }: { props: Props; name: string }) {
     <h3>Code and publish access</h3>
     <p>Workspace checkout, sync, draft pull requests, GitHub Actions and review automation use a separate fine-grained
       credential for <strong>{name}</strong>. Metadata access above does not grant code or publish access.</p>
+    <p>Review evidence comments are off by default. When enabled, Aboiteau posts one revision-bound evidence comment on
+      the pull request using this token. The token must also grant Issues: Read and write or Pull requests: Read and
+      write. Comments are visible to repository readers and remain on GitHub until edited or deleted. Draft publication
+      still succeeds if evidence delivery is disabled, fails or is rate limited.</p>
     {code.saved && <CodeStatus saved={code.saved} />}
     {code.notice && <p role="status" tabIndex={-1} ref={focusDetails}>{code.notice}</p>}
     {code.error && <p role="alert" ref={showError} tabIndex={-1}>{code.error}</p>}

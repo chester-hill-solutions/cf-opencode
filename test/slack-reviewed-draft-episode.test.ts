@@ -20,7 +20,7 @@ import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { completeReviewedCheck, reviewedCheckConfiguration } from "./helpers/slack-reviewed-checks"
 import { mockWorkspacePublication } from "./helpers/workspace-publication"
-import { putGithubCodeCredential } from "./helpers/github-code-credential"
+import { enableGithubReviewEvidence, putGithubCodeCredential } from "./helpers/github-code-credential"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { usageLogResponse } from "./helpers/usage-log"
 
@@ -236,6 +236,7 @@ async function setup() {
     await attach(instance)
   })
   await putGithubCodeCredential(env, DEFAULT_AGENT, selection.repository, token)
+  await enableGithubReviewEvidence(env, DEFAULT_AGENT)
   async function snapshot(parentCommit: string): Promise<WorkspaceCheckSnapshot> {
     if (!workspaceBinding) throw new Error("Synthetic workspace repository is not bound")
     currentSnapshot = await buildWorkspaceRevisionSnapshot(workspaceBinding, parentCommit, crypto.randomUUID(), [...workingFiles.values()])

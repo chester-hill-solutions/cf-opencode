@@ -1127,13 +1127,52 @@ remote branch and pull request. Work offers an explicit retry. In Slack, use
 changed, refresh Review and inspect any reported partial effects before starting
 a new publication.
 
+Review evidence comments on the pull request are opt-in and off by default. A
+workspace owner enables them in Settings → GitHub → Code and publish after
+granting the fine-grained token `Issues: Read and write` or `Pull requests:
+Read and write` in addition to `Contents: Read and write`. When disabled or
+opted out, publication makes no evidence comment calls and reports
+`evidence.state = "disabled"`. When enabled, a completed draft receives one
+marked comment bound to the exact base, commit and tree with retained checks,
+provenance, cleanup and explicit unverified gaps; a later head gets its own
+comment and never inherits earlier results. Command arguments are redacted
+(tokens, long opaque values, URL credentials/query/fragment, `KEY=value`
+assignments, auth headers/schemes, and home, general POSIX, Windows or UNC
+paths including spaced, quoted and flag/scheme/host-adjacent paths), mentions
+are neutralised, and retained v1 records (including delivered records) are
+redacted, bounded and migrated when loaded or resumed without extra GitHub
+calls. Validated base/commit/tree, repository and refs render exact in the
+comment header. The body
+is bounded within 12,000 characters by dropping whole rows with an increased
+omitted count while keeping markers, header and footer; oversized metadata
+falls back to a minimal bounded summary. Re-publishing the same exact revision
+under another request ID updates the same revision-bound comment, and retries
+use the stored comment ID first (404/410 falls back) or a bounded exact-marker,
+author-checked lookup so lost replies converge to one comment.
+
+Evidence delivery is independent of the draft receipt: a missing comment
+permission, GitHub rate limit, outage or timeout never rolls back, re-pushes or
+re-opens the draft. Work, GET status and Slack report `disabled`, `pending`,
+`delivered` or `failed` with a failure reason. 401/403/404 are
+`permission_denied`; only 429 or 403 with rate-limit headers are
+`rate_limited`; 5xx (including 503 with `Retry-After`) and timeouts are
+`unavailable`. Retry explicitly with Work **Retry evidence**, the same
+`POST .../workspace/publish` body `{"requestID":"<uuid>"}`, or Slack
+`!publish retry <requestID>` while the publication and its evidence record
+are retained; there is no automatic retry loop or backfill. After an owner
+enables comments for a previously disabled publication, status reports pending
+and Work offers **Retry evidence**. Opting out or replacing/disconnecting the
+connection refuses pending/failed retries as disabled, while a historical
+delivered comment summary remains visible without a GitHub call. Local
+evidence keeps the newest eight records; GitHub comments remain until
+repository owners edit or delete them.
+
 The journal holds eight recent requests. Before replacing a completed or
 stale entry, the controller saves its outcome and hashes of the request and
 repository binding. Retrying the same ID alone or with the same reviewed
 input returns that outcome. An archived retry does not push, create a draft,
-or resend evidence. If evidence delivery failed, check the pull request.
-Changed input or a different binding returns a conflict. This cannot recover
-outcomes discarded before the archive existed.
+or resend evidence. Changed input or a different binding returns a conflict.
+This cannot recover outcomes discarded before the archive existed.
 
 Pending requests keep their slots. If all eight are pending, or an outcome
 cannot be saved, the controller refuses to start another publication.

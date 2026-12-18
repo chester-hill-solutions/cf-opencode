@@ -1,9 +1,17 @@
+export type PublicationFailureReason =
+  "permission_denied" | "rate_limited" | "unavailable" | "invalid_reference" | "unknown"
+
 export class WorkspacePublicationError extends Error {
   readonly code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE"
-  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string) {
+  readonly failure?: PublicationFailureReason
+  readonly httpStatus?: number
+  constructor(code: "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE", message: string,
+    options: { failure?: PublicationFailureReason; status?: number } = {}) {
     super(message)
     this.code = code
     this.name = "WorkspacePublicationError"
+    this.failure = options.failure
+    this.httpStatus = options.status
   }
 }
 

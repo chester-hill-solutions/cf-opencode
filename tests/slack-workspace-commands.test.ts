@@ -322,6 +322,26 @@ test("failed evidence directs Slack users to the pull request and limits retry g
   }
 })
 
+test("Slack distinguishes disabled evidence and permission failures", async () => {
+  const f = fixture()
+  const evidenceRequestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"
+  const status = (evidence: unknown) => handleSlackWorkspaceCommand("publish", "status", {
+    ...f.service,
+    publish: async () => { throw new Error("status must not publish") },
+    publishRequestID: async () => evidenceRequestID,
+    publishStatus: async () => Response.json({
+      publication: { requestID: evidenceRequestID, pullRequest: { number: 12, url: "https://github.com/o/r/pull/12" } },
+      evidence,
+    }),
+  })
+  const disabled = await status({ state: "disabled" })
+  expect(disabled).toContain("Review evidence comments are off")
+  expect(disabled).toContain("Settings → GitHub")
+  const denied = await status({ state: "failed", reason: "permission_denied" })
+  expect(denied).toContain("Issues: Read and write or Pull requests: Read and write")
+  expect(denied).toContain("Check the pull request for an evidence comment.")
+})
+
 test("Slack publication requires an explicit revision and retries only the frozen request ID", async () => {
   const f = fixture()
   const requestID = "bbbbbbbb-bbbb-8bbb-8bbb-bbbbbbbbbbbb"

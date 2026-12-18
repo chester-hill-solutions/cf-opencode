@@ -1,10 +1,10 @@
 import { sha256Hex } from "../control-auth"
 import { parsePublicationRequest, type PublicationRequest } from "../workspace-publication"
 import {
-  parsePublicationReceipt, PUBLICATION_COMMIT, PUBLICATION_PULL_URL, PUBLICATION_UUID, type PublicationReceipt,
+  parsePublicationReceipt, PUBLICATION_UUID, type PublicationReceipt,
 } from "../workspace-publication-contract"
 import type { WorkspaceRepositoryReceipt } from "../workspace-repository"
-import type { ReviewEvidenceSummary } from "../workspace-review-evidence"
+import { parseReviewEvidenceSummary, type ReviewEvidenceSummary } from "../workspace-review-evidence"
 
 export const OUTCOME_PREFIX = "workspacePublicationOutcome:"
 export type StaleEffect = "possible" | "branch_verified" | "pull_request_verified"
@@ -37,11 +37,7 @@ function onlyKeys(value: object, keys: string[]) {
 }
 
 function validEvidence(summary: ReviewEvidenceSummary, commit: string) {
-  if (!summary || typeof summary !== "object") return false
-  if (!onlyKeys(summary, ["state", "commit", "tree", "commentURL"])) return false
-  if (summary.commit !== commit || typeof summary.tree !== "string" || !PUBLICATION_COMMIT.test(summary.tree)) return false
-  if (summary.state === "delivered") return typeof summary.commentURL === "string" && PUBLICATION_PULL_URL.test(summary.commentURL)
-  return ["pending", "failed"].includes(summary.state) && summary.commentURL === null
+  try { return parseReviewEvidenceSummary(summary).commit === commit } catch { return false }
 }
 
 const identity = ["schemaVersion", "requestID", "bindingDigest", "requestDigest"]

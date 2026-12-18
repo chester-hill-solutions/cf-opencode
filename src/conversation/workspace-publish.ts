@@ -7,20 +7,20 @@ import type { ConversationRuntimeAccess } from "./runtime-access"
 import type { ContainerPort } from "../opencode"
 import {
   checkDraftRecovery, DraftCreateRejected, ensureDraftPullRequest, parsePublicationReceipt, parsePublicationRequest, readWorkspaceRemoteHead,
-  upsertPullRequestComment, WorkspacePublicationError, type PublicationReceipt, type PublicationRequest,
+  WorkspacePublicationError, type PublicationReceipt, type PublicationRequest,
 } from "../workspace-publication"
-import {
-  composeReviewEvidence, formatReviewEvidenceComment, parseReviewEvidenceRecord, reviewEvidenceMarker,
-  summarizeReviewEvidence, type ReviewEvidenceCheck, type ReviewEvidenceRecord, type ReviewEvidenceSummary,
-} from "../workspace-review-evidence"
-
+import type { ReviewEvidenceCapability, ReviewEvidenceSummary } from "../workspace-review-evidence"
 import {
   bindingDigest, isPublicationOutcome, OUTCOME_PREFIX, publicationOutcome, requestDigest, type StaleEffect, type TerminalResult,
 } from "./publication-outcome"
+import {
+  EVIDENCE_KEY, evidenceCapabilityState, isRetainedEvidenceHistory, publicationEvidenceSummary,
+  resumeEvidenceDelivery, startEvidenceDelivery, type EvidenceCapabilityState,
+} from "./workspace-publish-evidence"
 
+export { EVIDENCE_KEY }
 export const PUBLICATION_KEY = "workspacePublication"
 const JOURNAL = "workspacePublicationJournal"
-export const EVIDENCE_KEY = "workspaceReviewEvidence"
 const HISTORY_LIMIT = 8
 
 interface ReviewedRequest extends PublicationRequest {
@@ -53,6 +53,7 @@ export interface WorkspacePublishDeps {
   useReadyControl(init: RequestInit): Promise<Response>
   reviewHead?(binding: WorkspaceRepositoryReceipt): Promise<{ commit: string; tree: string } | null>
   reviewChecks?(binding: WorkspaceRepositoryReceipt): Promise<WorkspaceReviewCheck[]>
+  evidenceCapability?(repository: string): Promise<ReviewEvidenceCapability | undefined>
   evidenceFetcher?: typeof fetch
   token(repository: string): Promise<string | undefined>
   /** Install a push-scope git interceptor and return its scoped gpx_ grant. */
@@ -67,10 +68,7 @@ export function isRetainedPublicationMetadata(key: string, value: unknown): bool
   try {
     if (key.startsWith(OUTCOME_PREFIX)) return isPublicationOutcome(key, value)
     if (key === PUBLICATION_KEY) return Boolean(parsePublicationReceipt(value))
-    if (key === EVIDENCE_KEY) {
-      return Array.isArray(value) && value.length <= HISTORY_LIMIT &&
-        value.every((entry) => Boolean(parseReviewEvidenceRecord(entry)))
-    }
+    if (key === EVIDENCE_KEY) return isRetainedEvidenceHistory(value)
     return key === JOURNAL && Array.isArray(value) && value.length <= HISTORY_LIMIT && value.every(isPublicationEntry)
   } catch { return false }
 }
@@ -227,7 +225,8 @@ async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   const binding = await currentBinding(deps)
   if (!binding) return reply({ selection: null, pending: null, publication: null })
   const [{ pending, publication, evidence }, token] = await Promise.all([
-    readWorkspacePublicationReview(deps.storage, binding), deps.token(binding.repository),
+    readWorkspacePublicationReview(deps.storage, binding, await evidenceCapabilityState(deps, binding.repository)),
+    deps.token(binding.repository),
   ])
   // Public Git refs can be observed even when this agent cannot push.
   const [selection, idle] = await Promise.all([pending ? null : readSelection(deps, binding, token), deps.idle()])
@@ -238,22 +237,39 @@ async function readStatus(deps: WorkspacePublishDeps): Promise<Response> {
   return reply({ selection, pending, publication, blocked, ...(evidence ? { evidence } : {}) })
 }
 
+type CompletedEntry = Extract<Entry, { stage: "completed" }>
+
+function boundPublication(
+  completed: CompletedEntry | undefined, legacy: PublicationReceipt | null, binding: WorkspaceRepositoryReceipt,
+): { receipt: PublicationReceipt; revision?: WorkspaceRevisionSelection } | null {
+  if (completed) return { receipt: completed.receipt, revision: completed.input.revision }
+  return legacy && legacyMatches(legacy, binding) ? { receipt: legacy } : null
+}
+
+function staleReview(latest: Entry | undefined): WorkspacePublicationReview["stale"] {
+  return latest?.stage === "stale" ? { requestID: latest.input.requestID, revision: latest.input.revision } : null
+}
+
 /** Read binding-scoped receipts without sampling the runtime or remote branch. */
 export async function readWorkspacePublicationReview(
   storage: Pick<PublicationStorage, "get">, binding: WorkspaceRepositoryReceipt,
+  capability: EvidenceCapabilityState = { known: false },
 ): Promise<WorkspacePublicationReview> {
   const [saved, legacy] = await Promise.all([storage.get<Entry[]>(JOURNAL), legacyReceipt(storage)])
   const history = (saved ?? []).filter(entry => sameBinding(entry, binding))
   const active = history.find(running)
-  const completed = history.find(entry => entry.stage === "completed")
-  const latest = history[0]
-  const publication = completed?.stage === "completed" ? completed.receipt : legacy && legacyMatches(legacy, binding) ? legacy : null
-  const evidence = publication ? await evidenceSummary(storage, binding, publication).catch(() => null) : null
+  const completed = history.find((entry): entry is CompletedEntry => entry.stage === "completed")
+  const found = boundPublication(completed, legacy, binding)
+  const evidence = found
+    ? await publicationEvidenceSummary({
+      storage, binding, receipt: found.receipt, revision: found.revision, capability,
+    }).catch(() => null)
+    : null
   return {
     pending: active ? pendingReview(active) : null,
-    publication,
+    publication: found?.receipt ?? null,
     evidence,
-    stale: latest?.stage === "stale" ? { requestID: latest.input.requestID, revision: latest.input.revision } : null,
+    stale: staleReview(history[0]),
   }
 }
 
@@ -394,7 +410,10 @@ async function reserveSlot(storage: PublicationStorage, history: Entry[]) {
 
 async function archivedResult(storage: PublicationStorage, entry: TerminalEntry): Promise<TerminalResult> {
   if (entry.stage === "completed") {
-    return { stage: entry.stage, receipt: entry.receipt, evidence: await evidenceSummary(storage, entry.binding, entry.receipt) ?? undefined }
+    const evidence = await publicationEvidenceSummary({
+      storage, binding: entry.binding, receipt: entry.receipt, revision: entry.input.revision, capability: { known: false },
+    })
+    return { stage: entry.stage, receipt: entry.receipt, evidence: evidence ?? undefined }
   }
   return entry.stage === "stale" ? { stage: entry.stage, effect: entry.effect } : { stage: entry.stage }
 }
@@ -573,112 +592,8 @@ async function confirmAndFinish(deps: WorkspacePublishDeps, history: Entry[], in
   }
   await record(deps.storage, history, { input, binding, stage: "completed", receipt })
   if (!deps.reviewChecks) return reply({ publication: receipt })
-  const evidence = await deliverEvidence({ deps, binding, revision, receipt, token })
+  const evidence = await startEvidenceDelivery({ deps, binding, revision, receipt, token })
   return reply({ publication: receipt, evidence })
-}
-
-
-async function readEvidenceRecords(storage: Pick<PublicationStorage, "get">): Promise<ReviewEvidenceRecord[]> {
-  const saved = await storage.get<unknown>(EVIDENCE_KEY)
-  if (!Array.isArray(saved)) return []
-  const records: ReviewEvidenceRecord[] = []
-  for (const entry of saved) {
-    try { records.push(parseReviewEvidenceRecord(entry)) } catch { /* Malformed retained evidence is ignored, never trusted. */ }
-  }
-  return records
-}
-
-async function saveEvidenceRecord(
-  storage: PublicationStorage, records: ReviewEvidenceRecord[], next: ReviewEvidenceRecord,
-): Promise<void> {
-  const others = records.filter((record) => record.requestID !== next.requestID)
-  await storage.put(EVIDENCE_KEY, [next, ...others].slice(0, HISTORY_LIMIT))
-}
-
-function evidenceCheck(check: WorkspaceReviewCheck): ReviewEvidenceCheck {
-  const base = { requestID: check.requestID, argv: [...check.argv], status: check.status }
-  if (!check.result) {
-    return { ...base, outcome: null, exitCode: null, finishedAt: null, provenance: null, cleanup: null }
-  }
-  const { outcome, exitCode, finishedAt, provenance, cleanup } = check.result
-  return { ...base, outcome, exitCode, finishedAt, provenance, cleanup }
-}
-
-async function composeEvidence(
-  deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt,
-  revision: WorkspaceRevisionSelection, receipt: PublicationReceipt,
-): Promise<ReviewEvidenceRecord> {
-  const base = {
-    requestID: receipt.requestID, repository: receipt.repository, branch: receipt.branch,
-    baseBranch: receipt.baseBranch, base: revision.base, commit: revision.commit, tree: revision.tree,
-    pullRequest: receipt.pullRequest, publishedAt: receipt.publishedAt, now: deps.now(),
-  }
-  let retained: WorkspaceReviewCheck[] | undefined
-  try { retained = await deps.reviewChecks?.(binding) } catch { retained = undefined }
-  const checks = (retained ?? [])
-    .filter((check) => check.commit === revision.commit && check.tree === revision.tree)
-    .map(evidenceCheck)
-  const checksState = retained === undefined ? "unavailable" as const : "available" as const
-  try {
-    return composeReviewEvidence({ ...base, checksState, checks })
-  } catch {
-    // Retained rows that fail validation degrade to an honest unavailable record.
-    return composeReviewEvidence({ ...base, checksState: "unavailable", checks: [] })
-  }
-}
-
-/**
- * Deliver the frozen evidence body for one publication revision.
- *
- * The record is composed once, so every retry sends the same body and the
- * marker upsert updates one pull-request comment. A failed write never
- * alters the completed draft receipt; outcomes are reported independently.
- */
-async function deliverEvidence(input: {
-  deps: WorkspacePublishDeps
-  binding: WorkspaceRepositoryReceipt
-  revision: WorkspaceRevisionSelection
-  receipt: PublicationReceipt
-  token: string
-}): Promise<ReviewEvidenceSummary> {
-  const { deps, binding, revision, receipt, token } = input
-  const records = await readEvidenceRecords(deps.storage).catch(() => [])
-  const existing = records.find((record) => record.requestID === receipt.requestID)
-  let record = existing && existing.commit === revision.commit && existing.tree === revision.tree
-    ? existing
-    : await composeEvidence(deps, binding, revision, receipt)
-  record = { ...record, attempts: record.attempts + 1, updatedAt: deps.now() }
-  await saveEvidenceRecord(deps.storage, records, record).catch(() => {})
-  try {
-    const comment = await upsertPullRequestComment({
-      repository: receipt.repository, pullNumber: receipt.pullRequest.number, token,
-      marker: reviewEvidenceMarker(record.requestID, record.commit),
-      body: formatReviewEvidenceComment(record), fetcher: deps.evidenceFetcher,
-    })
-    record = { ...record, delivery: "delivered", commentID: comment.id, commentURL: comment.url, updatedAt: deps.now() }
-  } catch {
-    record = { ...record, delivery: "failed", updatedAt: deps.now() }
-  }
-  await saveEvidenceRecord(deps.storage, records, record).catch(() => {})
-  return summarizeReviewEvidence(record)
-}
-
-function matchesEvidenceRecord(record: ReviewEvidenceRecord | undefined, receipt: PublicationReceipt): boolean {
-  if (!record) return false
-  return record.commit === receipt.commit && record.repository === receipt.repository &&
-    record.branch === receipt.branch && record.baseBranch === receipt.baseBranch &&
-    record.pullRequest.number === receipt.pullRequest.number && record.pullRequest.url === receipt.pullRequest.url
-}
-
-async function evidenceSummary(
-  storage: Pick<PublicationStorage, "get">, binding: WorkspaceRepositoryReceipt, receipt: PublicationReceipt,
-): Promise<ReviewEvidenceSummary | null> {
-  if (receipt.repository !== binding.repository || receipt.branch !== binding.workingBranch ||
-      receipt.baseBranch !== binding.baseBranch) return null
-  const records = await readEvidenceRecords(storage)
-  const record = records.find((entry) => entry.requestID === receipt.requestID)
-  if (!matchesEvidenceRecord(record, receipt) || !record) return null
-  return summarizeReviewEvidence(record)
 }
 
 async function completedPublication(
@@ -686,18 +601,7 @@ async function completedPublication(
   revision: WorkspaceRevisionSelection, receipt: PublicationReceipt,
 ): Promise<Response> {
   if (!deps.reviewChecks) return reply({ publication: receipt })
-  const records = await readEvidenceRecords(deps.storage).catch(() => [])
-  const existing = records.find((record) => record.requestID === receipt.requestID)
-  if (existing?.delivery === "delivered" && existing.commit === revision.commit && existing.tree === revision.tree) {
-    return reply({ publication: receipt, evidence: summarizeReviewEvidence(existing) })
-  }
-  const token = await deps.token(binding.repository).catch(() => undefined)
-  if (!token) {
-    const pending = existing ?? await composeEvidence(deps, binding, revision, receipt)
-    if (!existing) await saveEvidenceRecord(deps.storage, records, pending).catch(() => {})
-    return reply({ publication: receipt, evidence: summarizeReviewEvidence(pending) })
-  }
-  const evidence = await deliverEvidence({ deps, binding, revision, receipt, token })
+  const evidence: ReviewEvidenceSummary = await resumeEvidenceDelivery({ deps, binding, revision, receipt })
   return reply({ publication: receipt, evidence })
 }
 /** Reads the latest receipt, including the retained receipt from older deployments. */

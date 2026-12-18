@@ -91,6 +91,26 @@ test("!review accepts no arguments, catches unavailable state, and never starts 
   expect(reads).toBe(1)
 })
 
+test("!review distinguishes disabled and failed evidence with permission guidance", () => {
+    const disabled = reviewFixture()
+    disabled.publication = {
+      pending: null, stale: null,
+      publication: { schemaVersion: 1, requestID, repository: "https://github.com/owner/repo", branch: "aboiteau/task", baseBranch: "main", commit, pullRequest: { number: 27, url: "https://github.com/owner/repo/pull/27", draft: true }, publishedAt: 1 },
+      evidence: { state: "disabled", commit, tree, commentURL: null },
+    }
+    expect(formatSlackWorkspaceReview(disabled)).toContain("Review evidence comments are off for this agent's GitHub connection.")
+    const failed = reviewFixture()
+    failed.publication = {
+      pending: null, stale: null,
+      publication: { schemaVersion: 1, requestID, repository: "https://github.com/owner/repo", branch: "aboiteau/task", baseBranch: "main", commit, pullRequest: { number: 27, url: "https://github.com/owner/repo/pull/27", draft: true }, publishedAt: 1 },
+      evidence: { state: "failed", commit, tree, commentURL: null, reason: "permission_denied" },
+    }
+    const text = formatSlackWorkspaceReview(failed)
+    expect(text).toContain("Review evidence for this commit was not delivered.")
+    expect(text).toContain("Issues: Read and write or Pull requests: Read and write")
+    expect(text).toContain("Retry publication to deliver it.")
+  })
+
 test("!review remains bounded when many current check receipts exist", () => {
   const summary = reviewFixture()
   summary.review.checks = Array.from({ length: 80 }, (_, index) => ({

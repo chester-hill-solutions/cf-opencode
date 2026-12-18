@@ -100,8 +100,9 @@ it("publishes once from a signed authorized Slack command without admitting a tu
   expect(await dispatch(user, eventID, true)).toBe(200)
   await runInDurableObject(mailbox, instance => instance.alarm())
 
-  expect(ports.control, ports.replies.join("\n")).toEqual(["4001 POST /workspace/publish-reviewed", "4001 POST /workspace/checks/head"])
+  expect(ports.control, ports.replies.join("\n")).toEqual(["4001 POST /workspace/publish-reviewed"])
   expect(ports.replies).toEqual([expect.stringContaining(`${selection.repository}/pull/12`)])
+  expect(ports.replies[0]).toContain("Review evidence comments are off")
   expect(github.calls.filter(call => call.operation !== "read branch")).toEqual([
     { operation: "find draft" },
     { operation: "create draft", body: expect.objectContaining({ head: selection.workingBranch, base: "main", title: "Check & ship", draft: true }) },

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react"
 import { Button, Field, FieldLabel, Input, LinkButton, Status } from "@aboiteau/ui"
 import type { PublicationReceipt } from "../../src/workspace-publication-contract"
+import { reviewEvidenceFailureGuidance, type ReviewEvidenceSummary } from "../../src/workspace-review-evidence"
 import type { WorkspaceRevisionSelection } from "../../src/workspace-revision"
 import type { WorkspaceReview } from "../../src/workspace-review"
 import { activeAgent } from "../shared/agent-scope"
@@ -9,7 +10,7 @@ import { hasWorkspacePermission } from "../../src/workspace-permissions"
 import { errorMessage } from "./work-data"
 import {
   alreadyPublished, definitivePublicationRefusal, publishWork, readPublicationAttempt, readPublicationStatus, replacePublicationAttempt, resolveRejectedDraft,
-  reviewedPublicationSelection, type PublicationAttempt,
+  retryPublicationEvidence, reviewedPublicationSelection, type PublicationAttempt,
 } from "./work-publication-data"
 
 interface PublicationSource {
@@ -19,7 +20,7 @@ interface PublicationSource {
 }
 
 type Observation = Awaited<ReturnType<typeof readPublicationStatus>>
-type PublishMode = "new" | "local" | "server" | "resolve"
+type PublishMode = "new" | "local" | "server" | "resolve" | "evidence"
 const unavailable: Observation = { blockReason: null, selection: null, pending: null, publication: null, evidence: null }
 
 function savedPublication({ scope, conversation }: PublicationSource) {
@@ -59,7 +60,38 @@ function usePublicationStatus(token: string, conversation: string, version: numb
   }
 }
 
-function PublicationResult({ publication, evidence }: { publication: PublicationReceipt; evidence: Observation["evidence"] }) {
+function evidenceStatusText(evidence: ReviewEvidenceSummary): string {
+  if (evidence.state === "failed") {
+    const guidance = evidence.reason ? " " + reviewEvidenceFailureGuidance(evidence.reason) : ""
+    return "Review evidence not delivered." + guidance
+  }
+  if (evidence.state === "disabled") return "Review evidence comments are off for this agent's GitHub connection."
+  return "Review evidence pending."
+}
+
+function EvidenceResult({ evidence, retry }: {
+  evidence: Observation["evidence"]
+  retry?: { pending: boolean; disabled: boolean; onRetry(): void }
+}) {
+  if (!evidence) return null
+  if (evidence.state === "delivered" && evidence.commentURL) {
+    return <LinkButton size="sm" variant="outline" href={evidence.commentURL}>Review evidence</LinkButton>
+  }
+  if (evidence.state === "delivered") return <Status>Review evidence recorded.</Status>
+  if (!retry || (evidence.state !== "failed" && evidence.state !== "pending")) {
+    return <Status>{evidenceStatusText(evidence)}</Status>
+  }
+  return <>
+    <Status>{evidenceStatusText(evidence)}</Status>
+    <Button size="sm" variant="outline" isDisabled={retry.disabled} pending={retry.pending}
+      pendingLabel="Retrying evidence…" onPress={retry.onRetry}>Retry evidence</Button>
+  </>
+}
+
+export function PublicationResult({ publication, evidence, retry }: {
+  publication: PublicationReceipt; evidence: Observation["evidence"]
+  retry?: { pending: boolean; disabled: boolean; onRetry(): void }
+}) {
   const label = publication.pullRequest.draft ? "Draft pull request" : "Pull request"
   return (
     <div className="work-summary-status" role="status">
@@ -67,12 +99,7 @@ function PublicationResult({ publication, evidence }: { publication: Publication
       <LinkButton size="sm" variant="outline" href={publication.pullRequest.url}>
         {label} #{publication.pullRequest.number}
       </LinkButton>
-      {evidence?.state === "delivered" && evidence.commentURL && (
-        <LinkButton size="sm" variant="outline" href={evidence.commentURL}>Review evidence</LinkButton>
-      )}
-      {evidence && evidence.state !== "delivered" && (
-        <Status>{evidence.state === "failed" ? "Review evidence not delivered" : "Review evidence pending"}</Status>
-      )}
+      <EvidenceResult evidence={evidence} retry={retry} />
     </div>
   )
 }
@@ -151,7 +178,24 @@ function usePublish(source: PublicationSource, version: number) {
     }
   }
 
-  return { observation, saved, pending, error, resolution, execute }
+  async function retryEvidence(publication: PublicationReceipt, evidence: ReviewEvidenceSummary) {
+    if (sending.current) return
+    sending.current = true
+    setPending("evidence")
+    setError("")
+    setResolution("")
+    try {
+      const result = await retryPublicationEvidence(token, conversation, publication, evidence)
+      update((current) => ({ ...current, publication: result.publication, evidence: result.evidence }))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      sending.current = false
+      setPending(null)
+    }
+  }
+
+  return { observation, saved, pending, error, resolution, execute, retryEvidence }
 }
 
 function SlackPublishCommand({ selection }: { selection: WorkspaceRevisionSelection }) {
@@ -289,7 +333,9 @@ export function WorkPublication({ review, version, slackConnected, ...source }: 
   return (
     <div className="review-sync work-publication">
       <h3 ref={heading} tabIndex={-1}>Publication</h3>
-      {current.publication && <PublicationResult publication={current.publication} evidence={current.evidence} />}
+      {current.publication && <PublicationResult publication={current.publication} evidence={current.evidence}
+        retry={{ pending: state.pending === "evidence", disabled: !state.observation || Boolean(current.blockReason),
+          onRetry: () => { if (current.publication && current.evidence) void state.retryEvidence(current.publication, current.evidence) } }} />}
       <PublicationControls review={review} current={current} state={state} slackConnected={slackConnected} onFinished={() => heading.current?.focus()} />
       <PublicationFeedback review={review} state={state} />
     </div>

@@ -7,7 +7,7 @@ revalidation of the agent selection and role.
 | Connection | Consent | Stored as | Used for |
 | --- | --- | --- | --- |
 | Metadata-only | GitHub App installation or fine-grained token with Metadata: Read | `connection.github` in the isolated connection broker | Repository metadata checks only |
-| Code and publish | Fine-grained token with Contents: Read and write for one repository | `github.token` in the agent's encrypted Settings vault plus code-connection metadata | Workspace checkout/fetch, branch sync, reviewed draft pull requests, GitHub Actions evidence and review automation |
+| Code and publish | Fine-grained token with Contents: Read and write for one repository; add Issues: Read and write or Pull requests: Read and write only when evidence comments are enabled | `github.token` in the agent's encrypted Settings vault plus code-connection metadata (including the off-by-default evidence opt-in) | Workspace checkout/fetch, branch sync, reviewed draft pull requests, GitHub Actions evidence and review automation; optional revision-bound PR evidence comments |
 
 Metadata access never grants code or publish access. Workspace operations
 read only the code/publish connection, and only when its recorded repository
@@ -54,12 +54,54 @@ and publish section; the broker verifies the account, the exact repository and
 write access, then stores the token encrypted in the agent's vault. The token
 is never returned to the browser, assistant, workspace or logs.
 
-Connect, replace, check and disconnect all require the workspace owner role
-(`github.read` for status and `github.manage` for mutations), CSRF and a live
-session binding. Replacing or disconnecting affects later clone/fetch, sync,
-publication, Actions and review operations for that agent only; another
-agent's connection is untouched. Before every use the Worker requires the
-connection's repository to match the workspace's bound repository.
+Connect, replace, check, toggle evidence comments and disconnect all require the
+workspace owner role (`github.read` for status and `github.manage` for
+mutations), CSRF and a live session binding. Replacing or disconnecting affects
+later clone/fetch, sync, publication, Actions and review operations for that
+agent only; another agent's connection is untouched. Before every use the
+Worker requires the connection's repository to match the workspace's bound
+repository.
+
+### Review evidence comments (optional)
+
+Writing revision-bound review evidence to GitHub is a separate consent from
+draft publication and is **off by default** for new and existing code and
+publish connections. A workspace owner enables it with **Enable evidence
+comments** in Settings → GitHub → Code and publish. Because GitHub applies
+comment permission to the token, an enabled connection needs a fine-grained
+token that also grants **Repository permissions → Issues: Read and write** or
+**Pull requests: Read and write** for the same repository. Connection
+verification still confirms repository access and Contents write only; GitHub
+does not expose a harmless permission introspection endpoint, so Aboiteau
+classifies a GitHub 401/403/404 during delivery as a permission failure with
+that guidance. Rate limits are classified only for 429 or 403 responses with
+`x-ratelimit-remaining: 0` or `retry-after`; other responses such as 503 with
+`retry-after` remain unavailable and 401 remains a permission failure.
+
+Comments are visible to everyone who can read the repository and remain on
+GitHub until edited or deleted there; Aboiteau reset or local history limits do
+not remove them. Replacing the token, disconnecting or opting out stops later
+delivery calls; pending or failed evidence reports disabled and retries are
+refused, while an already delivered historical summary still shows its existing
+comment link without calling GitHub. Reconnecting resets the opt-in to off.
+Old connection metadata without the field (including legacy
+`{revision, connection}` records) is read as off. There is no automatic
+backfill: after an owner enables comments for a previously disabled
+publication, live status reports pending/retryable and Work offers **Retry
+evidence**. Publication still succeeds when evidence is disabled, fails, is
+rate limited or GitHub is unavailable. Only one marked comment per exact
+base/commit/tree revision is created or updated. Command arguments are
+redacted and bounded before posting: tokens and long opaque values, URL
+credentials/query/fragment, `KEY=value` assignments, auth headers/schemes,
+home, general POSIX/Windows and UNC paths (including spaced, quoted and paths
+adjacent to flags, schemes and hosts) are removed. Validated structural fields
+such as the base commit, head, tree, repository URL and refs remain exact in the
+comment header. Retained v1 evidence records are redacted, bounded and migrated
+when loaded, including delivered records on read/resume without extra GitHub
+calls, so raw argv is not kept or written back to storage. The rendered comment drops whole
+rows to stay within 12,000 characters, keeps markers/header/"Not verified"
+footer, and falls back to a minimal bounded summary if metadata alone exceeds
+the limit.
 
 The pre-tenant onboarding OAuth/token routes write the global Settings DO and
 are kept only for onboarding compatibility. Strict-tenancy Work conversations
@@ -111,7 +153,8 @@ Those GitHub actions can also affect other authorized connections.
 
 Run `bun test tests/github-app.test.ts tests/ui-github-access.test.ts` and
 `bun run test:workers test/auth-foundation.test.ts` with synthetic fixtures.
-These checks cover metadata and code/publish consent, encrypted agent storage,
+These checks cover metadata and code/publish consent, the off-by-default
+review-evidence opt-in and owner-only toggle, encrypted agent storage,
 exact-repository use, two-agent isolation, revocation and replay refusal. They
 do not require real keys or send traffic to GitHub. Registration, a disposable
 private-repository draft-PR fixture and a real owner consent check remain
