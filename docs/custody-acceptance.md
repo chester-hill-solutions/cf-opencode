@@ -2,7 +2,7 @@
 
 > Status: 2026-12-18 · procedure defined, not executed; no independent
 > custodian, second operator or independent host is designated.
-> Base: `8d5fde5`. Every real independent-host/operator checklist row is
+> Base: `974d99d` (rebased from `8d5fde5`). Every real independent-host/operator checklist row is
 > **Not run**.
 
 This document defines the operator-facing ceremony and acceptance procedure for
@@ -27,8 +27,21 @@ The runtime/primary host operator **A** cannot satisfy the floor, key or
 verification roles by itself. The independent custodian/verifier operator **B**
 is a different person, with distinct credentials, administrative domain and
 host, and receives archive, key and signed floor material through separate
-channels. The runtime and archive never hold the floor signing key or the
-recovery key.
+channels. The runtime and archive never hold the floor signing key, the recovery key or
+the verifier head.
+
+**Key terms.** The **per-archive data key** is the fresh ABO1 AES-256-GCM key
+that encrypts one archive. In the current fixture,
+`$KEYDIR/key.json` / `--key-file` contains this raw 32-byte archive key
+directly because #461 key wrapping is not implemented; in the real #461 model
+the per-archive data key travels in a key envelope wrapped by a separately held
+**recovery key** (a key-encryption credential held by the customer or
+independent custodian, never by runtime/archive/A). During export A's exporter
+may use the fresh per-archive data key transiently in memory to encrypt the
+archive (or the key authority may perform encryption); A must not retain, log or
+deliver that raw key, and must not hold the recovery key. Channel 2 delivers the
+per-archive archive key (fixture: raw key file; production: #461 envelope and
+unwrap contract) to B separately from the archive.
 
 ## What is proven, and what only a real ceremony proves
 
@@ -46,16 +59,16 @@ into production runtime and cannot qualify custody.
 | Floor verifier, schemas, head and refusal matrix | Strict canonical-JSON schemas, ES256 signatures, verifier-owned append-only head, external sequence/digest pin, lock and byte bounds, zero-write refusals, interrupted staging resume and reconciliation in fixture tests | That the designated people, hosts, credentials, channels, head and keys are actually independent |
 | Reference CLI | `verify` reads JSON records and key material only from `--key-file`, makes no network or Cloudflare call, prints a refused JSON report with exit 1 on failure; fixture CLI test checks no key in stdout/stderr/head | A production-qualified verifier/exporter with real authoritative-store records; no production freeze, export, staging or backout CLI exists today |
 | Freeze, fencing, writer stop and deletion/receipt bounds | Caller-supplied synthetic freeze receipt, stop evidence, tenant mapping, key lineage, authorization, ledger and deletion inventory validated by schema | That the authoritative store durably froze ingress/writes, stopped or retained unresolved writers, and produced real actual inventories under #456/#465 |
-| Separate key delivery and offline isolation | Fixture key file in a separate temp directory; source scan and monkeypatched `fetch` show no Cloudflare/network surface | That the recovery key and floor signing key are unavailable to runtime/archive/A, travel by genuinely separate channels, and B verifies with Cloudflare credentials and network denied on a real host |
+| Separate key delivery and offline isolation | Fixture raw per-archive archive key file in a separate temp directory (no #461 wrapping/recovery key); source scan and monkeypatched `fetch` show no Cloudflare/network surface | That the per-archive archive key, recovery key and floor signing key are unavailable to runtime/archive/A as required, travel by genuinely separate channels, and B verifies with Cloudflare credentials and network denied on a real host |
 | Physical custody, backout and host loss | In-memory interruption and negative-boundary tests; no production dispatch, backout or physical loss | Real loss/theft of key or head, offline media durability, real host-loss RPO/RTO, two-person authorization and pre/post-dispatch backout |
 
 ## Roles and independence
 
 | Role | Holds and performs | Must not hold or do |
 | --- | --- | --- |
-| **Operator A — runtime/primary host operator** | Runs the authoritative store and freeze/fence/stop under #456; exports the named committed cut (ciphertext, manifest, typed parts); delivers the encrypted archive on channel 1; keeps dispatch disabled | Must not hold the floor signing private key, the verifier monotonic head, the recovery/archive key, or B's admin credentials; must not write evidence containing key material; must not verify its own cut as custodian |
-| **Operator B — independent custodian/verifier** | Separate person, distinct credentials/admin domain, independent host or offline operator device; holds the verifier-owned append-only floor head and its out-of-band anchor pin; runs offline verification with Cloudflare credentials/network denied; receives recovery key through channel 2; signs/records floor material with the B-held floor signing key | Must not share SSO/admin/root, device, backup path or credential store with A; must not have Cloudflare credentials, tooling, config or network access on the verifier host; must not place key material in argv, environment, archive, logs or evidence |
-| **Key authority / mapping signer** | Per #460/#461: authenticates tenant mapping, key lineage and key envelope; delivers the recovery/archive key on a channel separate from the archive | Must not be the archive delivery path or share A's admin domain; must not place raw keys in manifest, floor, receipts or logs |
+| **Operator A — runtime/primary host operator** | Runs the authoritative store and freeze/fence/stop under #456; exports the named committed cut (ciphertext, manifest, typed parts), using the fresh per-archive data key transiently in memory for export encryption or delegating encryption to the key authority; delivers the encrypted archive on channel 1; keeps dispatch disabled | Must not retain or log the per-archive data key; must not hold the recovery key, the floor signing private key, the verifier monotonic head, or B's admin credentials; must not write evidence containing key material; must not verify its own cut as custodian |
+| **Operator B — independent custodian/verifier** | Separate person, distinct credentials/admin domain, independent host or offline operator device; holds the verifier-owned append-only floor head and its out-of-band anchor pin; runs offline verification with Cloudflare credentials/network denied; receives the per-archive archive key through channel 2 (fixture raw key file; production #461 wrapped envelope per recovery-key contract) or holds the recovery key as independent customer/custodian per #461; signs/records floor material with the B-held floor signing key | Must not share SSO/admin/root, device, backup path or credential store with A; must not have Cloudflare credentials, tooling, config or network access on the verifier host; must not place key material in argv, environment, archive, logs or evidence |
+| **Key authority / mapping signer** | Per #460/#461: authenticates tenant mapping, key lineage and key envelope; generates or wraps the per-archive data key under the separately held recovery key; delivers the per-archive archive key (raw fixture key or #461 envelope) directly to B on channel 2 separate from the archive | Must not be the archive delivery path or share A's admin domain; must not hand the recovery key to runtime/archive/A; must not place raw keys in manifest, floor, receipts or logs |
 | **Restore authorizer** | Signs restore authorization bound to tenant, cut, floor sequence/digest and archive; for customer data, preferably two-person authorization by the owning customer/operator | Must not be the only compromised operator; historical grants or credentials must never regain live authority |
 
 Trust anchors are role-distinct: `floorSignerSPKI`, `mappingSignerSPKI`,
@@ -86,13 +99,13 @@ signing private key or recovery key.
 All of these are preconditions for even starting the real ceremony; each is a
 **hard stop** if missing:
 
-| Gate | Requirement | Status on base `8d5fde5` |
+| Gate | Requirement | Status on base `974d99d` |
 | --- | --- | --- |
 | #456 durable authoritative store | A store that durably commits acknowledged state and survives commit/restart/machine-loss/reset; PGlite and SQLite reset losses recorded as negative evidence are not accepted | **Hard hold.** No authoritative store has met the #456 bar |
 | Frozen cut and stop evidence | Durable freeze receipt after ingress/admission and new writes are frozen; writer generation fenced; in-flight owners stopped or marked held/unknown by original operation ID; cut tuple and stop evidence digest bound to the floor | No production freeze or stop-evidence producer exists |
 | #459 ledger/accounting | Durable ledger sources, high-water, holds/unknowns/receipts contract; no release on missing acknowledgement | Not integrated into a production export |
 | #460 tenant mapping | Authenticated mapping of principal/account/tenant/agent/conversation/workspace/ledger scope and archive namespace/key IDs | Fixture-signed mapping only |
-| #461 key lineage/envelope | Per-archive data key wrapped by recovery key, active key lineage, rotation/revocation reference, separate delivery, no raw key in archive/manifest/receipts | Fixture lineage and separate local key file only |
+| #461 key lineage/envelope | Fresh per-archive data key wrapped by a separately held recovery key in the key envelope; active key lineage, rotation/revocation reference, separate channel delivery, no raw key in archive/manifest/receipts | Fixture lineage and raw local archive key file only; no wrapping/recovery key |
 | #465 deletion/expiry | Actual retained deletion/tombstone inventory, expiry/retention rules and receipt/acknowledgement high-water bounds, not placeholder integers | Fixture constants only |
 | Holds and dispatch | Unresolved holds/unknowns remain visible and preserved without resend/release/settle/zeroing; dispatch stays disabled | No hold-bearing standalone release; dispatch disabled |
 | Cutover/activation | No production activation or cutover without a separate approved roadmap gate (PORT-11/#478) and fresh generation/authorization/receipt | Not authorized |
@@ -110,6 +123,7 @@ hostnames, local paths and account identifiers from public evidence.
 
 ```sh
 umask 077
+REPO=$(pwd)  # reviewed checkout root; override with the absolute reviewed path
 EVIDENCE=/var/tmp/aboiteau-custody-evidence-$(date -u +%Y%m%dT%H%M%SZ)
 RUN=/var/tmp/aboiteau-custody-run-$(date -u +%Y%m%dT%H%M%SZ)
 KEYDIR=/var/tmp/aboiteau-custody-key-$(date -u +%Y%m%dT%H%M%SZ)
@@ -117,6 +131,22 @@ CUT=/var/tmp/aboiteau-custody-cut-$(date -u +%Y%m%dT%H%M%SZ)
 VERIFIER=/var/tmp/aboiteau-custody-verifier-$(date -u +%Y%m%dT%H%M%SZ)
 install -d -m 0700 "$EVIDENCE" "$RUN" "$KEYDIR" "$CUT" "$VERIFIER"
 install -d -m 0700 "$VERIFIER/head"
+# CLI input variables for the synthetic fixture reference run, taken from
+# bench/hybrid/storage/custody-floor-fixture.mjs. A real run substitutes
+# production-provided tenant/workspace/ledger/namespace values and the current
+# UTC instant for NOW_EPOCH_MS; none of these inputs is secret.
+TENANT_ID=11111111-1111-4111-8111-111111111111
+WORKSPACE_ID=22222222-2222-4222-8222-222222222222
+LEDGER_SCOPE=ledger-synthetic-alpha
+ARCHIVE_NAMESPACE=custody/synthetic/tenant-alpha/workspace-alpha
+NOW_EPOCH_MS=1765050000000  # fixture FIXTURE_TIMES.now; production: current UTC epoch ms
+# External head pin variables: supply BOTH only for a subsequent invocation
+# against an existing verifier head, using the trusted out-of-band pin
+# (sequence and SHA-256 of the canonical prior head entry). First-use
+# invocations in step 5a omit both flags entirely. Values here are synthetic
+# placeholders; production supplies measured values from B's trusted record.
+EXPECTED_HEAD_SEQUENCE=1
+EXPECTED_HEAD_DIGEST=PLACEHOLDER_64_HEX_SHA256_OF_CANONICAL_PRIOR_HEAD_ENTRY
 ```
 
 Only the operator who owns that host creates its private directories; B's
@@ -155,6 +185,16 @@ designated before this run, if applicable.
   printf 'dispatch-disabled=PLACEHOLDER-load-check\n'
   printf 'cutover-not-authorized=yes\n'
 } | tee "$EVIDENCE/designation-attestation.txt"
+sha256sum "$EVIDENCE/designation-attestation.txt" \
+  | tee "$EVIDENCE/designation-attestation.sha256"
+# PLACEHOLDER: both operators sign or acknowledge this exact attestation with
+# distinct credentials. Expected artifacts (either form):
+#   detached signatures: designation-attestation.a.sig + designation-attestation.b.sig
+#     (for example openssl dgst -sha256 -sign with each operator's own key,
+#      named by the operator's secure external key path);
+#   or separate operator-a-ack.txt + operator-b-ack.txt, each recording role,
+#     UTC date, attestation SHA-256 and acknowledgement of independence.
+# A plaintext template alone is not a signed attestation.
 ```
 
 B preflight: capture host identity, tool/source hashes, private head directory
@@ -203,12 +243,12 @@ readback) in `$EVIDENCE/gates-check.txt`.
 #   operation IDs, and issue:
 #     $CUT/authoritative-cut.json  (tenant/workspace/ledger scope, revision,
 #       checkpoint digest, generation)
-#     $CUT/freeze-receipt.json     (cut digest, generation, writerStoppedGeneration,
-#       stopEvidence and stopEvidenceDigest, timestamps)
+#     $CUT/freeze.json             (CustodyFreezeReceiptV1: cut digest, generation,
+#       writerStoppedGeneration, stopEvidence and stopEvidenceDigest, timestamps; --freeze input)
 #     $CUT/stop-evidence.json      (non-empty stopped writers, fence >= generation,
 #       evidence digests, checkedAt; no future timestamps)
 #   Stop on any uncommitted or non-durable freeze. Keep dispatch disabled.
-sha256sum "$CUT/authoritative-cut.json" "$CUT/freeze-receipt.json" \
+sha256sum "$CUT/authoritative-cut.json" "$CUT/freeze.json" \
   "$CUT/stop-evidence.json" | tee "$EVIDENCE/freeze-digests.sha256"
 ```
 
@@ -229,17 +269,22 @@ seam); verify with the real store after #456 and record
 #   - typed parts: checkpoints, conversationState, identity, keyReferences,
 #     ledger, settings; live writer authority, owner/queue intent and
 #     uncommitted candidates excluded;
-#   - fresh per-archive data key; ABO1 AES-256-GCM framing; manifest binds
+#   - fresh per-archive data key used transiently by exporter or key authority,
+#     never retained or written to outputs; ABO1 AES-256-GCM framing; manifest binds
 #     tenant/workspace/ledger scope, archive namespace, keyID, key lineage
 #     digest, cut digest, checkpoint, expiry/retention and part counts/digests;
 #   - no raw key, reusable credential or floor signing key in archive,
 #     manifest or receipts.
 # Outputs staged outside $EVIDENCE:
 #   $CUT/envelope.json (manifest + ciphertext), $CUT/mapping.json,
-#   $CUT/lineage.json, $CUT/authorization.json, $CUT/freeze.json
-# Key authority (#461) delivers the recovery/archive key through the separate
-# channel into $KEYDIR/key.json (strictly {"keyID": "...", "key": "<base64 32 bytes>"},
-# mode 0600, owner B).
+#   $CUT/lineage.json, $CUT/authorization.json, $CUT/floor.json;
+#   $CUT/freeze.json comes from step 2. Trust anchors are delivered separately
+#   by their authorities to $VERIFIER/trust-anchors.json in step 4.
+# Key authority (#461) delivers the per-archive archive key through the
+# separate channel into $KEYDIR/key.json. Fixture form: raw 32-byte key as
+# strictly {"keyID": "...", "key": "<base64 32 bytes>"}, mode 0600, owner B.
+# Production #461 form: key envelope carrying the per-archive data key wrapped
+# by the separately held recovery key, unwrapped per contract on B.
 # Independent floor signer (B) signs the CustodyFloorRecordV1 binding scope,
 # previous floor digest, sequence (previous+1; 1/null only on genuine first use),
 # cut, checkpoint, archive/manifest digests, freeze receipt/stop evidence,
@@ -262,14 +307,20 @@ Deliver through three distinct channels and record a transfer receipt for each
 1. **Channel 1 — encrypted archive/records:** `envelope.json` (plus manifest)
    and the non-secret export records to B; destination staging path must not be
    shared with key delivery or head/key storage.
-2. **Channel 2 — recovery/archive key:** key authority to B on a different
-   medium/account/courier/device from channel 1; key exists only in
-   `$KEYDIR/key.json` mode 0600, never in archive, manifest, receipt, floor,
-   head, log, argv or environment.
+2. **Channel 2 — per-archive archive key:** key authority/independent
+   custodian to B on a different medium/account/courier/device from channel 1.
+   The fixture delivers the raw 32-byte per-archive archive key in
+   `$KEYDIR/key.json`; production #461 delivers the key envelope carrying the
+   per-archive data key wrapped by the separately held recovery key, with B
+   unwrapping it per contract. The recovery key is never given to runtime/
+   archive/A. Key material exists only in `$KEYDIR/key.json` (mode 0600),
+   never in archive, manifest, receipt, floor, head, log, argv or environment.
 3. **Channel 3 — signed floor/freeze/mapping/lineage/authorization, distinct
    trust anchors and external head pin:** trusted out-of-band delivery from the
-   respective authorities. Record `trust-anchors.json` hashes and the expected
-   head sequence/digest pin obtained from B's prior trusted record or
+   respective authorities into `$CUT/floor.json`, `$CUT/freeze.json`,
+   `$CUT/mapping.json`, `$CUT/lineage.json`, `$CUT/authorization.json` and
+   `$VERIFIER/trust-anchors.json`. Record trust-anchor hashes and the expected
+   prior head sequence/digest pin obtained from B's trusted record or
    out-of-band anchor (not from an untrusted head file).
 
 ```sh
@@ -279,7 +330,7 @@ Deliver through three distinct channels and record a transfer receipt for each
   printf 'channel-2-key=PLACEHOLDER-distinct-channel-and-receipt\n'
   printf 'channel-3-signed-records-and-pin=PLACEHOLDER-trusted-channel\n'
   stat -c '%a %U %G %n' "$KEYDIR/key.json" "$VERIFIER/head" "$EVIDENCE"
-  sha256sum "$CUT/trust-anchors.json" 2>/dev/null || true
+  sha256sum "$VERIFIER/trust-anchors.json" 2>/dev/null || true
 } | tee "$EVIDENCE/channels-attestation.txt"
 ```
 
@@ -295,15 +346,49 @@ The reference CLI below is the exact checked contract (only `verify` is
 supported; key JSON must contain only `keyID` and `key`; head directory must
 exist as an owned private 0700 directory; flags are exactly as shown). It is
 **synthetic-fixture-only**: it prints `synthetic: true` and the synthetic label,
-and applies only to fixture inputs, never production data.
+and applies only to fixture inputs, never production data. The pin flags
+`--expected-head-sequence` and `--expected-head-digest` are conditional on a
+prior existing verifier head: they must be supplied together, and the CLI
+refuses an external pin when no verifier head exists yet
+(`external head pin requires an existing verifier floor head`), even with
+`--trust-on-first-use`. A genuine first use therefore omits both pin flags and
+uses `--trust-on-first-use` under a recorded explicit first-use decision; every
+subsequent invocation against an existing head supplies both pin flags from the
+trusted out-of-band prior head pin.
 
 ```sh
-# Reference contract invocation (synthetic fixture inputs only; not production data).
-# Exact flags verified against bench/hybrid/storage/custody-floor-cli.mjs and its test.
-# Omit --trust-on-first-use except for a recorded explicit first-use decision.
-# --expected-head-sequence and --expected-head-digest must be supplied together.
+# 5a. Genuine first use only: no verifier head exists yet. First-use decision
+# and out-of-band root attestation are recorded in first-use-attestation.txt.
+# Omit BOTH pin flags; --trust-on-first-use is required for explicit first use.
+# Synthetic fixture inputs only; exact flags verified against
+# bench/hybrid/storage/custody-floor-cli.mjs and its test.
 env -i PATH="$PATH" HOME="$RUN" TMPDIR="$RUN" \
-  bun --no-env-file --no-install bench/hybrid/storage/custody-floor-cli.mjs verify \
+  bun --no-env-file --no-install "$REPO/bench/hybrid/storage/custody-floor-cli.mjs" verify \
+  --envelope "$CUT/envelope.json" \
+  --floor "$CUT/floor.json" \
+  --freeze "$CUT/freeze.json" \
+  --mapping "$CUT/mapping.json" \
+  --lineage "$CUT/lineage.json" \
+  --authorization "$CUT/authorization.json" \
+  --trust-anchors "$VERIFIER/trust-anchors.json" \
+  --key-file "$KEYDIR/key.json" \
+  --tenant "$TENANT_ID" \
+  --workspace "$WORKSPACE_ID" \
+  --ledger-scope "$LEDGER_SCOPE" \
+  --namespace "$ARCHIVE_NAMESPACE" \
+  --head-dir "$VERIFIER/head" \
+  --now "$NOW_EPOCH_MS" \
+  --trust-on-first-use \
+  | tee "$EVIDENCE/verify-first-use.json"
+```
+
+```sh
+# 5b. Subsequent invocation with an existing verifier head (including an
+# idempotent replay of the same floor): supply BOTH pin flags from the trusted
+# out-of-band prior head entry; omit --trust-on-first-use.
+# Synthetic fixture inputs only.
+env -i PATH="$PATH" HOME="$RUN" TMPDIR="$RUN" \
+  bun --no-env-file --no-install "$REPO/bench/hybrid/storage/custody-floor-cli.mjs" verify \
   --envelope "$CUT/envelope.json" \
   --floor "$CUT/floor.json" \
   --freeze "$CUT/freeze.json" \
@@ -335,11 +420,12 @@ not write a destination or expose staging; fresh-destination staging is library
 behavior in fixture tests and remains a placeholder for real tooling in step 7.
 
 On a genuine first use with no prior head, absent head without explicit
-`--trust-on-first-use` must refuse. Explicit TOFU is a recorded residual
-boundary: a fresh or truncated head cannot distinguish a legitimate first
-restore from joint rollback. Real first use therefore requires an out-of-band
-root/pin attestation; never silently reset, replace or re-TOFU B's head after
-first use.
+`--trust-on-first-use` must refuse, and any external pin supplied before a head
+exists must refuse with `external head pin requires an existing verifier floor
+head`. Explicit TOFU is a recorded residual boundary: a fresh or truncated head
+cannot distinguish a legitimate first restore from joint rollback. Real first
+use therefore requires an out-of-band root attestation; never silently reset,
+replace or re-TOFU B's head after first use.
 
 ### 6. Refusal and zero-write controls (negative controls)
 
@@ -362,6 +448,7 @@ install -d -m 0700 "$EVIDENCE/refusals"
 #   $EVIDENCE/refusals/joint-rollback.json
 #   $EVIDENCE/refusals/truncated-head.json
 #   $EVIDENCE/refusals/tofu-root.json
+#   $EVIDENCE/refusals/pin-without-head.json
 #   $EVIDENCE/refusals/wrong-freeze.json
 #   $EVIDENCE/refusals/old-writer.json
 #   $EVIDENCE/refusals/deletion-omission.json
@@ -375,7 +462,7 @@ sha256sum "$VERIFIER/head/floor-head.json" 2>/dev/null \
 
 | Negative control | Exact refusal expectation (fixture) | Zero-write expectation |
 | --- | --- | --- |
-| Missing head / no TOFU; one-of-two external pin | `trust-on-first-use` refusal; `external head pin requires both` | 0 creates, 0 puts, no `floor-head.json` written; head unchanged |
+| Missing head / no TOFU; external pin with no existing head (even with TOFU); one-of-two external pin | `trust-on-first-use` refusal; `external head pin requires an existing verifier floor head`; `external head pin requires both` | 0 creates, 0 puts, no `floor-head.json` written; head unchanged |
 | Wrong key material / key ID / inactive lineage | `archive key or ciphertext failed authentication`; `archive key ID differs`; `archive key lineage is not active`; key ID mismatch across mapping/lineage/manifest/authorization | 0 creates, 0 puts, head unchanged; key absent from stdout/stderr/head |
 | Wrong tenant / workspace / ledger scope / namespace / principal | `tenant, workspace or ledger scope differs`; `archive namespace differs`; `restore authorization principal differs` | 0 creates, 0 puts, head unchanged |
 | Expired floor / retention / authorization / mapping; future-issued records; late freeze/stop/mapping; early authorization | `floor record is expired`; `authorization or tenant mapping is expired`; `... is not yet valid`; timeline order refusals | 0 creates, 0 puts, head unchanged |
@@ -501,7 +588,7 @@ local paths.
 
 Copy the checklist into the ceremony evidence. For each row check exactly one
 of Pass, Fail or Not run and cite the command/artifact reference. **As recorded
-on 2026-12-18 on base `8d5fde5`, every real independent-host/operator row is
+on 2026-12-18 on base `974d99d`, every real independent-host/operator row is
 Not run**; no custodian, second operator, independent host or real ceremony has
 been designated or executed. The "Known locally/fixture only" column describes
 synthetic rehearsal coverage and does not qualify any row. Blocked rows
@@ -513,7 +600,7 @@ fixture evidence.
 
 | ID | Check and expected | Known locally/fixture only (synthetic; does not qualify) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CUST-01 | Designated operator A (runtime/primary) and operator B (independent custodian/verifier) are distinct people with distinct credentials/admin domains; B has an independent host or offline operator device; no shared SSO/admin/root/device/backup/credential store; key channel and floor signer/head ownership designated; signed attestation recorded | Fixture uses temp directories/processes under one user; no independence | [ ] | [ ] | [x] | `designation-attestation.txt` |
+| CUST-01 | Designated operator A (runtime/primary) and operator B (independent custodian/verifier) are distinct people with distinct credentials/admin domains; B has an independent host or offline operator device; no shared SSO/admin/root/device/backup/credential store; key channel and floor signer/head ownership designated; attestation signed or acknowledged by both operators (detached signatures or separate recorded acknowledgements naming its SHA-256) | Fixture uses temp directories/processes under one user; no independence | [ ] | [ ] | [x] | `designation-attestation.txt`, `designation-attestation.sha256`, `designation-attestation.a.sig`, `designation-attestation.b.sig` (or `operator-a-ack.txt`, `operator-b-ack.txt`) |
 | CUST-02 | B verifier host preflight: separate admin/network domain; measured absence of cloudflared/Wrangler/Cloudflare env names/config/credentials; outbound network blocked or isolated with recorded mechanism/attestation; private B-owned 0700 head directory; tool/source hashes and operator/date recorded; no A-writable verifier/key path | Source scan/monkeypatched fetch in fixture tests only; no real host preflight | [ ] | [ ] | [x] | `verifier-preflight.txt`, `network-isolation.txt` |
 | CUST-03 | #456 hard gate: durable authoritative store evidence accepted for commit/restart/machine-loss/reset; durable frozen cut, writer generation fence and stop evidence exist and match the cut; unresolved work preserved by operation ID; PGlite/reset losses not accepted | Fixture freeze receipt/stop evidence are caller-created synthetic records; #456 negative evidence recorded | [ ] | [ ] | [x] | `gates-check.txt`, `freeze-digests.sha256`, #456 evidence reference |
 | CUST-04 | #459 ledger/accounting contract present in exported cut: receipt/unknown/hold high-water, no release on missing acknowledgement, no fabricated receipt; digests recorded | Synthetic ledger fields in fixture only | [ ] | [ ] | [x] | `gates-check.txt`, `ledger-contract-digest.txt` |
@@ -526,9 +613,9 @@ fixture evidence.
 
 | ID | Check and expected | Known locally/fixture only (synthetic; does not qualify) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CUST-09 | Encrypted archive + manifest and non-secret export records delivered through channel 1 from A/archive to B; transfer receipt, destination digest and custodian/time recorded; archive path contains no recovery key or floor signing key; destination not shared with key/head storage | Fixture files written in local temp archive directory; not separate channels | [ ] | [ ] | [x] | `channels-attestation.txt`, `channel-1-receipt.txt`, `export-digests.sha256` |
-| CUST-10 | Recovery/archive key delivered through channel 2 genuinely distinct from channel 1 (different medium/account/courier/device); key file strictly `keyID` + base64 32-byte key, mode 0600, outside `$EVIDENCE`; key absent from archive/manifest/receipt/floor/head/log/argv/environment | Fixture local key/wrong-key temp files in one test host; CLI reads only `--key-file` and source scan shows no env use | [ ] | [ ] | [x] | `channels-attestation.txt`, `channel-2-receipt.txt`, `key-handling-attestation.txt` |
-| CUST-11 | Verifier-owned floor signing key and monotonic head live only on B's independent host/offline device; runtime/archive/A receive only public verification anchors or contract; trust anchors distinct across four roles; head private 0700 owned B; no shared key/head path | Fixture signing keys in test source and head in temp dir; duplicate-anchor refusal and 0700 head checks pass in fixture tests | [ ] | [ ] | [x] | `channels-attestation.txt`, `verifier-preflight.txt`, `trust-anchor-hashes.txt` |
+| CUST-09 | Encrypted archive + manifest and non-secret export records delivered through channel 1 from A/archive to B; transfer receipt, destination digest and custodian/time recorded; archive path contains no per-archive archive key, recovery key or floor signing key; destination not shared with key/head storage | Fixture files written in local temp archive directory; not separate channels | [ ] | [ ] | [x] | `channels-attestation.txt`, `channel-1-receipt.txt`, `export-digests.sha256` |
+| CUST-10 | Per-archive archive key delivered through channel 2 genuinely distinct from channel 1 (different medium/account/courier/device); fixture key file strictly `keyID` + base64 32-byte per-archive archive key, mode 0600, outside `$EVIDENCE`; production #461 key envelope wraps the per-archive data key under the separately held recovery key, never held by runtime/archive/A; key material absent from archive/manifest/receipt/floor/head/log/argv/environment | Fixture local raw archive-key/wrong-key temp files on one test host; #461 wrapping/recovery key not implemented; CLI reads only `--key-file` and source scan shows no env use | [ ] | [ ] | [x] | `channels-attestation.txt`, `channel-2-receipt.txt`, `key-handling-attestation.txt` |
+| CUST-11 | Verifier-owned floor signing key and monotonic head live only on B's independent host/offline device; runtime/archive/A receive only public verification anchors or contract; trust anchors distinct across four roles; head private 0700 owned B; no shared key/head path | Fixture signing keys live in test source and head store in temp dir; duplicate-anchor refusal is covered by fixture test; `openFloorHeadStore` enforces owned private 0700 regular head directory in code, but no fixture negative test covers wrong mode/owner/symlink head directory | [ ] | [ ] | [x] | `channels-attestation.txt`, `verifier-preflight.txt`, `trust-anchor-hashes.txt` |
 | CUST-12 | Signed floor/freeze/mapping/lineage/authorization, distinct trust anchors and external head sequence/digest pin delivered via trusted channel 3 out of band; hashes and channel recorded; pin not taken from an untrusted/replaced local head | Fixture records written to local archive temp dir and trusted anchors in verifier temp dir; not out-of-band | [ ] | [ ] | [x] | `channels-attestation.txt`, `trust-anchor-hashes.txt`, `head-pin.txt` |
 
 ### C. Offline verification and refusal matrix
@@ -536,8 +623,8 @@ fixture evidence.
 | ID | Check and expected | Known locally/fixture only (synthetic; does not qualify) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | CUST-13 | Offline verify on B with network/Cloudflare denied accepts the authorized cut: exit 0, verified report with sequence/digest/bounds/checkpoint/keyID/reconciliation; head appends once (or idempotent same floor with `headUpdated: false`); empty stderr; no key in output; no Cloudflare symbols | Fixture verifier/CLI tests verify synthetic cuts and head append; CLI labels every report `synthetic: true` | [ ] | [ ] | [x] | `verify-report.json`, `network-isolation.txt`, `head-before-after.txt` |
-| CUST-14 | Absent-head/TOFU: empty head without explicit `--trust-on-first-use` refuses with zero writes; explicit TOFU recorded with its joint-rollback/truncation residual and real first use anchored by out-of-band root/pin attestation; no silent reset/re-TOFU after first use | Fixture tests cover absent-head refusal, TOFU acceptance, unpinned truncated/replaced head negative boundary | [ ] | [ ] | [x] | `refusals/tofu-root.json`, `first-use-attestation.txt` |
-| CUST-15 | Signature/root/timeline negatives: tampered floor/mapping/lineage/authorization signatures, duplicate trust anchor across roles, future-issued/checked timestamps, freeze/stop/mapping/lineage/authorization ordering violations, missing chain root all refuse with zero writes | Fixture tests cover these refusals and zero destination writes | [ ] | [ ] | [x] | `refusals/signature-root-timeline.json` |
+| CUST-14 | Absent-head/TOFU and pin conditionality: empty head without explicit `--trust-on-first-use` refuses with zero writes; pin flags on absent head refuse `external head pin requires an existing verifier floor head` even with TOFU; genuine first use omits both pin flags with `--trust-on-first-use` and recorded explicit first-use decision/out-of-band root attestation; subsequent existing-head invocation supplies both pin flags; TOFU joint-rollback/truncation residual recorded; no silent reset/re-TOFU after first use | Fixture tests cover absent-head/no-pin refusal, explicit TOFU acceptance, one-of-two pin refusal and unpinned truncated/replaced head boundary; pin-on-absent-head refusal is enforced in `custody-floor.mjs` but not exercised by a fixture test | [ ] | [ ] | [x] | `verify-first-use.json`, `verify-report.json`, `refusals/tofu-root.json`, `refusals/pin-without-head.json`, `first-use-attestation.txt` |
+| CUST-15 | Signature/root/timeline negatives: tampered floor/mapping/lineage/authorization signatures, duplicate trust anchor across roles, future-issued/checked timestamps, missing chain root, freeze/stop/mapping ordering violations, late-lineage ordering and early authorization all refuse with zero writes | Fixture tests cover tampered signatures, duplicate anchor, future-issued/checked timestamps, missing-chain-root, late freeze/stop/mapping and early authorization with zero destination writes; late-lineage ordering (`key lineage issued after floor record`) is enforced in `custody-floor.mjs` but not exercised by a fixture test | [ ] | [ ] | [x] | `refusals/signature-root-timeline.json` |
 | CUST-16 | Key negatives: wrong key material, wrong key ID, inactive/revoked lineage, malformed/extra-fields key file, key ID mismatch across mapping/lineage/manifest/authorization refuse with zero writes; no key in report/head | Fixture tests cover wrong key/keyID/revoked lineage/key mismatch; key stays out of head/report | [ ] | [ ] | [x] | `refusals/wrong-key.json` |
 | CUST-17 | Scope negatives: wrong tenant, workspace, ledger scope, archive namespace or restore principal refuses with zero writes | Fixture tests cover wrong tenant/workspace/scope/namespace/principal | [ ] | [ ] | [x] | `refusals/wrong-tenant.json` |
 | CUST-18 | Expiry negatives: expired floor/retention bound, expired authorization or tenant mapping, and not-yet-valid timestamps refuse with zero writes | Fixture tests cover expiry and future timestamps | [ ] | [ ] | [x] | `refusals/expired.json` |
@@ -578,7 +665,7 @@ fixture evidence.
 | --- | --- | --- | --- | --- | --- | --- |
 | CUST-34 | Evidence completeness: private 0700 evidence contains UTC timestamps, roles/operators (no private hostnames/account identifiers/local paths in public evidence), commands/outputs/hashes, channel/designation attestations, head before/after, pass/fail/not-run marks, failures/skips and blocked-row limitations | This procedure only; no real evidence yet | [ ] | [ ] | [x] | `evidence-index.txt`, `designation-attestation.txt` |
 | CUST-35 | Redaction and key hygiene: `grep -a` scan finds no key material, private-key markers or key/token fields in evidence/logs/reports; key absent from archive/manifest/receipt/floor/head/log/argv/environment; key file outside evidence; binary/archive/key/backup files and dirs rejected from evidence; pre/post scan passes | Fixture CLI tests assert key absent from stdout/stderr/head and source has no network/env; no real host scan executed | [ ] | [ ] | [x] | `redaction-check.txt`, `key-absence-check.txt`, `key-handling-attestation.txt` |
-| CUST-36 | Key/head loss/theft and retention handling: documented response for lost/stolen recovery key, floor signing key, verifier head/offline media; fail closed with no silent head reset/re-TOFU; key rotation/revocation via #461; head backup/offline copy held only by B; near-byte-bound/live-lock manual intervention; key staging retention/destruction recorded; no real loss drill executed | Fixture has no loss/rotation/compaction path; documented limit only | [ ] | [ ] | [x] | `loss-response-plan.txt`, `key-retention-note.txt` |
+| CUST-36 | Key/head loss/theft and retention handling: documented response for lost/stolen recovery key, per-archive archive key/wrapped envelope, floor signing key, verifier head/offline media; fail closed with no silent head reset/re-TOFU; key rotation/revocation via #461; head backup/offline copy held only by B; near-byte-bound/live-lock manual intervention; key staging retention/destruction recorded; no real loss drill executed | Fixture has no loss/rotation/compaction path; documented limit only | [ ] | [ ] | [x] | `loss-response-plan.txt`, `key-retention-note.txt` |
 | CUST-37 | Completion review and gate record: every required row observed Pass with evidence or Fail fixed and rerun; blocked/optional rows remain Not run with reason; Migration + Security and user review/sign-off recorded; register/roadmap updated only from observed real evidence and no gate transition without separate approval; #456 hard hold remains; this procedure grants no qualification/activation/deployment/spending | Document/procedure only; all real rows Not run | [ ] | [ ] | [x] | `review-signoff.txt`, register/roadmap update reference |
 
 ## Threat, rollback and explicit limits
@@ -602,10 +689,11 @@ legitimate first restore from joint rollback). This model has no threshold
 quorum: B plus the separate key channel is separation of duties, not 2-of-3
 key splitting. Threshold custody remains deferred behind #461.
 
-**Key and head loss limits.** Losing the recovery key makes the archive
-unrecoverable; there is no backdoor in the fixture or this procedure. Losing or
-theft of the floor signing key requires revocation/rotation and new trust
-anchors under #461, with B's head chain preserved. Losing B's head or offline
+**Key and head loss limits.** Losing the recovery key or the per-archive
+archive key (or its only wrapped envelope copy) makes the archive unrecoverable;
+there is no backdoor in the fixture or this procedure. Losing or theft of the
+floor signing key requires revocation/rotation and new trust anchors under #461,
+with B's head chain preserved. Losing B's head or offline
 media fails closed: never silently reset or re-TOFU after first use. The current
 fixture has no head compaction/rotation path, so a near-byte-bound head refuses
 further append until manual archival; live lock/PID reuse or a leftover recovery
