@@ -334,3 +334,105 @@ parsed with four jobs (`check`, `guest-reset`, `container-smoke`,
   injection, kill between SQLite commit and the production directory fsync,
   backup/restore with an unresolved hold, arm64 and independent custody
   remain pending. #456 stays a hard authority gate; no cutover is authorized.
+
+## Bounded fault acceptance, 2026-12-18 (local only)
+
+**Scope:** branch `delivery/456-faults` on base `ab9d4448`. This slice adds
+test-only fault injection and evidence; it changes no production behavior,
+default, schema, roadmap gate or hosted CI result. The existing module-only
+barrier seam in [the standalone ledger](../../scripts/standalone-workspace-ledger.ts)
+gained a `beforeCommit` hook so a fault can be injected after writes and before
+`COMMIT`; there is still no environment switch or production configuration.
+#456 remains a hard authority gate and the current store stays authoritative.
+The earlier guest-reset evidence remains rehearsal-level only.
+
+### What was added and proved locally
+
+- [Barrier tests](../../tests/standalone-workspace-ledger-barrier.test.ts):
+  - Injected `ENOSPC` and `EIO` errors (Node errors carrying the errno code)
+    from the test-only `beforeCommit` hook roll back the pending writes,
+    call no directory barrier, do not poison the handle, preserve earlier
+    rows, allow a later commit, and reopen with `PRAGMA quick_check` = `ok`,
+    mode `0600` and no SQLite sidecars.
+  - Injected `ENOSPC` and `EIO` errors after SQLite `COMMIT` at directory
+    open, pre-sync, sync and close for every transaction produce typed
+    `STANDALONE_LEDGER_COMMIT_UNCERTAIN`, preserve the original errno code as
+    the cause, poison the handle, refuse queued and later reads/writes without
+    running callbacks, never roll back or retry the committed operation, and
+    reopen with the committed receipt/wake and existing baseline row readable
+    and integrity intact.
+  - The same injected codes during provisioning fail closed with a typed
+    provisioning uncertainty error; a repeat provision refuses and leaves the
+    database bytes unchanged; the database passes `PRAGMA quick_check`.
+  - A real child process uses the production ledger and blocks in the
+    `beforeDirectorySync` test hook after SQLite `COMMIT`. The parent
+    `SIGKILL`s the child before the directory fsync completes and observes no
+    acknowledgement file or stdout ACK. Reopening shows the committed baseline,
+    operation receipt and wake; replaying the same operation intent returns the
+    original row without a duplicate, a different intent is refused, the row
+    count stays unchanged, and the database integrity check passes.
+- [Custody restore tests](../../bench/hybrid/storage/custody-floor.test.mjs):
+  restoring the synthetic archive preserves the unresolved held and unknown
+  operations exactly, does not report them as acknowledged receipts, keeps the
+  receipt bound unchanged, writes exactly the snapshot objects, leaves restored
+  writer owner and queue empty, and leaves the reconciliation and destination
+  unchanged on repeated verification and resumed restore. No release, resend,
+  settlement or fabricated usage is produced.
+
+### Simulated faults vs real operating-system faults
+
+The `ENOSPC` and `EIO` cases above inject errno-coded JavaScript errors at the
+test-only ledger hooks. They prove the production ledger's error propagation,
+poisoning, no-retry/no-rollback and reopen/reconciliation state machine. They do
+not exercise the Linux kernel, ext4 or SQLite VFS reporting a real capacity or
+I/O error, including partial writes or filesystem-specific error timing. The
+existing [tmpfs SQLite capacity probe](../../bench/hybrid/standalone/pglite/volume/README.md#sqlite-controller-at-capacity)
+(2026-12-13, older base) observed real `SQLITE_FULL` recovery on a Linux tmpfs
+fixture, but it was not rerun here and does not qualify the current production
+directory barrier.
+
+The kill test is a local process kill between SQLite commit and directory
+fsync. It proves no acknowledgement is emitted and local reopen/reconciliation
+is correct; it does not prove the directory entry survives guest reset or
+physical loss, because the host page cache survives a process kill. The existing
+Linux `guest-reset` CI job was not extended in this slice: this host has no
+QEMU/Linux sysroot to verify a new guest profile, and adding unexecuted boots
+would lengthen the 20-minute job without establishing the missing proof. A
+bounded Linux fault profile remains the next step for real kernel/storage
+error injection and guest kill windows.
+
+### Local checks on Darwin (not hosted CI, guest reset or physical proof)
+
+Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. Only disposable temporary
+directories and synthetic rows were used.
+
+| Check | Result |
+| --- | --- |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts` | 9 pass, 0 fail (53 assertions) |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger-barrier.test.ts` | 27 pass, 0 fail (314 assertions) |
+| Combined ledger, barrier and standalone conversation storage | 41 pass, 0 fail (388 assertions) |
+| `bun --no-env-file --no-install test bench/hybrid/storage/backup.test.mjs bench/hybrid/storage/custody-floor.test.mjs bench/hybrid/storage/custody-floor-cli.test.mjs bench/hybrid/storage/workspace-check.test.mjs bench/hybrid/storage/workspace-cancel.test.mjs bench/hybrid/storage/workspace-release.test.mjs` | 44 pass, 0 fail (563 assertions) |
+| `cd bench/hybrid/standalone/pglite/vm && python3 -B -m unittest discover` | 18 tests OK |
+| Scoped ESLint on the three changed source/test files | 0 errors, 0 warnings |
+| `bunx tsc -p tsconfig.tests.json --noEmit` | pass |
+| `bun run check:lint-ratchet` | pass: 1609 files, 868 existing identities, no new debt |
+| `bun run check:strict-types` after generated probes | pass: 189 existing diagnostics, no new debt |
+| `bun run check:dry` | pass: 51/30 clones, 433/270 duplicated lines |
+| `bun run check:telemetry`, `check:file-size`, `check:config`, `git diff --check` | pass |
+
+The local Darwin `restore/restore.test.ts` remains Linux-only (it requires
+`/usr/bin/flock` and fails here with the existing dispatch-disabled guard);
+it was not modified by this slice.
+
+### Still pending before any authority transfer
+
+- Real Linux x64 Bun 1.4.5 ext4 guest-reset with the production directory
+  barrier and injected kernel/storage `ENOSPC`/`EIO`, plus a kill window
+  between SQLite commit and directory fsync across resets.
+- Physical storage/power loss and host-crash behavior; local `fsync` ordering
+  on macOS is not a device-cache barrier guarantee.
+- arm64 target qualification, independent host/custody, backup freshness and
+  encrypted restore with independent keys; the synthetic custody fixture is not
+  independent custody.
+- Hosted CI evidence for this branch. #456 remains a hard gate; no cutover,
+  dispatch or authority change is authorized.

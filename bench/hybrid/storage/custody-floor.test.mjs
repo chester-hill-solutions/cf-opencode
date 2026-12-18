@@ -211,6 +211,59 @@ test("restore preserves held and unknown work, exact round-trip and no restored 
   expect(roundTrip).toEqual(cuts.b.snapshot)
 })
 
+test("unresolved holds and unknowns survive restore without release, resend or fabricated receipts", async () => {
+  const dir = await newHeadDir()
+  const headStore = openFloorHeadStore(dir)
+  await verifyCustody(verificationInput(cuts.a, { headStore, trustOnFirstUse: true }))
+  const destination = memoryCustodyApi()
+  const result = await verifyAndRestoreCustody({
+    ...verificationInput(cuts.b, { headStore }), destination,
+  })
+  const held = {
+    operationID: "op-held-synthetic-1", status: "held",
+    heldAt: FIXTURE_TIMES.issuedAt - 5000, reason: "synthetic hold awaiting independent receipt",
+  }
+  const unknown = {
+    operationID: "op-unknown-synthetic-1", status: "unknown",
+    detectedAt: FIXTURE_TIMES.issuedAt - 4000, kind: "synthetic-unclassified",
+  }
+  expect(result.reconciliation.holds).toEqual([held])
+  expect(result.reconciliation.unknowns).toEqual([unknown])
+  expect(result.reconciliation.holds[0]).toEqual(held)
+  expect(result.reconciliation.unknowns[0]).toEqual(unknown)
+  expect(result.reconciliation.acknowledgedReceipts).toEqual([FIXTURE_IDS.receipt1, FIXTURE_IDS.receipt2])
+  expect(result.reconciliation.acknowledgedReceipts).not.toContain(held.operationID)
+  expect(result.reconciliation.acknowledgedReceipts).not.toContain(unknown.operationID)
+  expect(result.bounds.receiptBound).toBe(2)
+  expect(result.restored.restoredObjects).toBe(cuts.b.snapshot.objects.length)
+  expect(result.restored.restoredBytes).toBe(
+    cuts.b.snapshot.objects.reduce((sum, object) => sum + Buffer.from(object.data, "base64").byteLength, 0),
+  )
+  expect(destination.createCount()).toBe(1)
+  expect(destination.writeCount()).toBe(cuts.b.snapshot.objects.length)
+  expect([...destination.objects.keys()].sort()).toEqual(cuts.b.snapshot.objects.map(object => object.key).sort())
+  expect(await readWorkspaceHead(destination)).toEqual({ revisionID: FIXTURE_IDS.revisionB })
+  const writers = await readWorkspaceWriters(destination)
+  expect(writers.owner).toBeNull()
+  expect(writers.queue).toEqual([])
+
+  // A later read-only verification and a repeated restore resume must not release,
+  // resend, settle or fabricate anything for the held or unknown operations.
+  const writesBefore = destination.writeCount()
+  const verifiedAgain = await verifyCustody(verificationInput(cuts.b, { headStore }))
+  expect(verifiedAgain.reconciliation).toEqual(result.reconciliation)
+  expect(verifiedAgain.bounds.receiptBound).toBe(2)
+  expect(destination.writeCount()).toBe(writesBefore)
+  const resumed = await verifyAndRestoreCustody({
+    ...verificationInput(cuts.b, { headStore }), destination, resume: true,
+  })
+  expect(resumed.reconciliation.holds).toEqual([held])
+  expect(resumed.reconciliation.unknowns).toEqual([unknown])
+  expect(resumed.reconciliation.acknowledgedReceipts).toEqual([FIXTURE_IDS.receipt1, FIXTURE_IDS.receipt2])
+  expect(destination.writeCount()).toBe(writesBefore)
+  expect(destination.objects.size).toBe(cuts.b.snapshot.objects.length)
+})
+
 test("deletion omission, expiry omission, ledger regression and receipt bounds refuse; missing receipts stay visible", async () => {
   const deletion = {
     deletionID: FIXTURE_IDS.deletionID, target: "ledger-operation-deleted-synthetic",

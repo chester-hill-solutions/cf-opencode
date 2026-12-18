@@ -43,6 +43,7 @@ export interface StandaloneLedgerBarrierContext {
 
 /** Test-only fault injection seam. Production code never reads hooks or environment switches. */
 export interface StandaloneLedgerBarrierHooks {
+  readonly beforeCommit?: (context: StandaloneLedgerBarrierContext) => void
   readonly beforeDirectoryOpen?: (context: StandaloneLedgerBarrierContext) => void
   readonly beforeDirectorySync?: (context: StandaloneLedgerBarrierContext) => void
   readonly directorySync?: (context: StandaloneLedgerBarrierContext, sync: () => void) => void
@@ -138,6 +139,10 @@ function closeOpenedDirectory(
   const close = () => closeSync(fd)
   if (hooks?.directoryClose) hooks.directoryClose(context, close)
   else close()
+}
+
+function runBeforeCommitHook(directory: string): void {
+  testBarrierHooks?.beforeCommit?.({ phase: "transaction", directory })
 }
 
 // SQLite DELETE/FULL fsyncs the journal and database but omits a post-unlink
@@ -388,6 +393,7 @@ export async function openStandaloneWorkspaceLedger(stateDirectory: string): Pro
       active = false
       // Retirement can run in a microtask after the last awaited write.
       if (current && !current()) throw new Error("Standalone transaction owner retired")
+      runBeforeCommitHook(root.path)
       db.exec("COMMIT")
       committed = true
       syncStateDirectory(root, "transaction")
