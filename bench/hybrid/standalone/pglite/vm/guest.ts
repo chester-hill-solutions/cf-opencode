@@ -1,4 +1,3 @@
-import { PGlite } from '@electric-sql/pglite'
 import { Database } from 'bun:sqlite'
 import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, writeSync } from 'node:fs'
 
@@ -19,8 +18,7 @@ function parameters() {
 
 const { engine, phase, id } = parameters()
 if (!engine || !/^(pg-default|pg-fsync|pg-syncfs|sqlite-full|sqlite-extra|sqlite-dir)$/.test(engine)) throw new Error('Unknown profile')
-const pkg = JSON.parse(readFileSync(import.meta.dir + '/node_modules/@electric-sql/pglite/package.json', 'utf8'))
-if (Bun.version !== '1.4.5' || pkg.version !== '0.6.3') throw new Error('Wrong fixture version')
+if (Bun.version !== '1.4.5') throw new Error('Wrong fixture version')
 
 const directory = seed ? process.cwd() : '/data'
 const schema = 'CREATE TABLE receipts(id text PRIMARY KEY); CREATE TABLE wakes(id text PRIMARY KEY);'
@@ -37,7 +35,15 @@ function report(result: unknown = null): never {
   throw new Error('Interrupted observer')
 }
 
+async function pglite() {
+  const { PGlite } = await import('@electric-sql/pglite')
+  const pkg = JSON.parse(readFileSync(import.meta.dir + '/node_modules/@electric-sql/pglite/package.json', 'utf8'))
+  if (pkg.version !== '0.6.3') throw new Error('Wrong fixture version')
+  return PGlite
+}
+
 async function pg() {
+  const PGlite = await pglite()
   const explicit = engine !== 'pg-default'
   const db = await PGlite.create(directory + '/pg', {
     relaxedDurability: false,

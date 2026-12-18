@@ -16,10 +16,12 @@ libs+=(/lib/x86_64-linux-gnu/libgcc_s.so.1 /lib/x86_64-linux-gnu/libstdc++.so.6)
 cp -L --parents "${libs[@]}" root/
 xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/block/virtio_blk.ko.xz >root/virtio_blk.ko
 if [[ "${2:-}" != transfer ]]; then
-  cp -RL "$src/../node_modules/@electric-sql/pglite" root/work/node_modules/@electric-sql/
   cp "$src/guest.ts" root/work/
 fi
-if [[ "${2:-}" == journal-dir || "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then
+if [[ "${2:-}" == all || "${2:-}" == pg-default || "${2:-}" == pg-fsync || "${2:-}" == pg-syncfs ]]; then
+  cp -RL "$src/../node_modules/@electric-sql/pglite" root/work/node_modules/@electric-sql/
+fi
+if [[ "${2:-}" == journal-dir || "${2:-}" == ledger-barrier || "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then
   dest=root/bench/hybrid/standalone/pglite
   mkdir -p "$dest"/{vm,journal} root/scripts
   cp "$src/journal.ts" "$dest/vm/"

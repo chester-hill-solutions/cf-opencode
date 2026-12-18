@@ -75,6 +75,22 @@ class Oracle(unittest.TestCase):
         self.assertEqual(boot.ENGINES, ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir"))
         self.assertFalse(boot.journal_pair(None, None))
 
+    def test_ledger_barrier_profile_uses_exact_journal_pair_without_owner_handoff(self):
+        entry = dict(key="op-1", intent="reserve-1", receipt="receipt-1", wake="wake-1", state="held")
+        data = dict(before=[entry], lookup=entry, replay=entry, conflict=True, after=[entry])
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage") as stage, \
+                patch("boot.boot", side_effect=["seed", entry, data]) as run:
+            with redirect_stdout(StringIO()):
+                self.assertTrue(boot.trial(None, Path(name), "ledger-barrier"))
+            self.assertEqual(stage.call_count, 1)
+            self.assertEqual(stage.call_args.args[-1], "ledger-barrier")
+            self.assertEqual(run.call_count, 3)
+            self.assertIsNone(run.call_args.args[-1])
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
+                patch("boot.boot", side_effect=["seed", entry, data | {"after": []}]):
+            with redirect_stdout(StringIO()):
+                self.assertFalse(boot.trial(None, Path(name), "ledger-barrier"))
+
     def test_complete_lines_only(self):
         reader, writer = os.pipe()
         with os.fdopen(reader, 'rb') as stream:

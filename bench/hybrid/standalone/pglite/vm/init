@@ -30,7 +30,7 @@ if grep -q 'oracle=transfer,' /proc/cmdline; then
   echo TRANSFER-END
   exec poweroff -f
 fi
-if grep -Eq 'oracle=journal-(dir|owner),' /proc/cmdline; then
+if grep -Eq 'oracle=(journal-dir|journal-owner|ledger-barrier),' /proc/cmdline; then
   if grep -q 'oracle=journal-owner,read,' /proc/cmdline; then
     # Receive the killed owner's generation over serial, off the test disk.
     stty -echo icanon

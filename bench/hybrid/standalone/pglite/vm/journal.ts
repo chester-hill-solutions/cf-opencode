@@ -5,11 +5,13 @@ import { openAuthority, provision } from '../journal/authority'
 // This entry runs only as init in the guest. Keep the real fixture guard:
 // the guest's dedicated ext4 disk is mounted directly at /tmp.
 if (process.pid !== 1 || process.cwd() !== '/work' || Bun.version !== '1.4.5') throw new Error('Guest only')
-const match = /\boracle=(journal-dir|journal-owner),(bootstrap|write|read),([a-f0-9]{32})\b/.exec(readFileSync('/proc/cmdline', 'utf8'))
+const match = /\boracle=(journal-dir|journal-owner|ledger-barrier),(bootstrap|write|read),([a-f0-9]{32})\b/.exec(readFileSync('/proc/cmdline', 'utf8'))
 if (!match) throw new Error('Missing journal oracle')
 const [, engine, phase, token] = match
 const root = '/tmp/port-journal-' + token
-const options = { directorySync: true }
+// ledger-barrier relies only on the production ledger's own checked directory
+// barrier; journal-dir and journal-owner keep the prototype controller flush.
+const options = { directorySync: engine !== 'ledger-barrier' }
 
 function report(kind: string, result?: unknown): never {
   const payload = result === undefined ? '' : ' ' + JSON.stringify(result)
