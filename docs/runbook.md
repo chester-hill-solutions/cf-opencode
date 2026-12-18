@@ -211,7 +211,9 @@ first-token version `v2.8.4`. The CI step also runs
 adaptation is checked instead of skipped.
 
 The rehearsal generates an offline RSA CA and leaf certificate with only DNS
-SAN `localhost` and serverAuth EKU, installs the exact staged `Caddyfile` and
+SAN `localhost` and serverAuth EKU, installs the exact staged `Caddyfile`
+(HTTP/1.1 and HTTP/2 only; HTTP/3 is disabled so Caddy opens no UDP/QUIC
+listener) and
 root-owned files at `/etc/aboiteau/tls/localhost.crt` (0644 root:root) and
 `/etc/aboiteau/tls/localhost.key` (0640 root:<temporary Caddy group>), and
 runs the pinned Caddy binary as the separate unprivileged temporary account
@@ -231,8 +233,10 @@ arrival timestamp measured from stream open and required to fall between 10
 and 20 seconds (the expected 15-second cadence, proof the stream survived
 Bun's default 10-second cutoff window); disconnecting leaves the accepted turn
 running; the Caddy admin port 2019 is closed; and captured Caddy output must
-be exactly the pinned startup-only sequence ending in `redirected default
-logger` with `from: stderr` and `to: discard` (any other line fails closed),
+begin with the exact pinned 3-line startup sequence ending in `redirected
+default logger` with `from: stderr` and `to: discard`, followed only by
+allowlisted `info`-level Caddy shutdown lines if any (any other line fails
+closed),
 while Caddy output and its private home contain no request paths, queries,
 bearer tokens, access log or persisted autosave config. The listener sets
 `idleTimeout` to 60 seconds (four 15-second heartbeat intervals) so the

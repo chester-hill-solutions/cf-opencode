@@ -44,6 +44,8 @@ test("the proxy file has one manual TLS listener, no redirect or issuance path a
   expect(file).toContain("https://localhost:8443")
   expect(file).not.toMatch(/trusted_proxies|tls internal|acme|on_demand|redir|:80\b|admin\s+localhost/i)
   expect(file).toContain("output discard")
+  expect(file).toContain("protocols h1 h2")
+  expect(file).not.toMatch(/\bh3\b/)
 })
 
 test.skipIf(!Bun.which("caddy"))("stock Caddy adapts one manual TLS listener and one private upstream", () => {
@@ -56,7 +58,7 @@ test.skipIf(!Bun.which("caddy"))("stock Caddy adapts one manual TLS listener and
   })
   expect(config.admin.disabled).toBe(true)
   expect(Object.values(config.apps.http.servers)).toMatchObject([{
-    listen: ["127.0.0.1:8443"], automatic_https: { disable: true },
+    listen: ["127.0.0.1:8443"], automatic_https: { disable: true }, protocols: ["h1", "h2"],
   }])
   expect(config.apps.tls).toMatchObject({
     disable_ocsp_stapling: true,
