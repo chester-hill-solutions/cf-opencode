@@ -132,8 +132,9 @@ The Linux rehearsal statically validates the rendered unit (field checks plus
 and records the result truthfully in its JSON receipt, and qualifies the
 equivalent supervised foreground lifecycle from the unit's
 `ExecStart`/`WorkingDirectory`/`UMask`/`STATE_DIRECTORY`: start, health and SSE,
-a second concurrent instance exiting before any maintenance write while the
-running instance stays healthy and retains its turn, SIGTERM exit 0, restart
+a second concurrent instance exiting on the state-directory PID lock before
+listening or any maintenance write while the running instance stays healthy
+and retains its turn, SIGTERM exit 0, restart
 preserving state and inode, and teardown leaving no listener or child. It does
 not start a real systemd unit, so host unit activation remains open.
 

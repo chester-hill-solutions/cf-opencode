@@ -1,4 +1,6 @@
-import { resolve } from "node:path"
+import { randomUUID } from "node:crypto"
+import { open as openFile, readFile, unlink } from "node:fs/promises"
+import { join, resolve } from "node:path"
 import { planDailySchedule } from "../../src/automation-schedule"
 import { verificationEmail, type EmailSender } from "../../src/email"
 import type { RequestTrace } from "../../src/fetch-router"
@@ -145,15 +147,47 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
   }
 }
 
+function lockHolderAlive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false
+  try { process.kill(pid, 0); return true } catch (probe) { return (probe as { code?: string }).code === "EPERM" }
+}
+
+async function acquireInstanceLock(state: string) {
+  const path = join(state, "serve.lock")
+  const token = process.pid + " " + randomUUID() + "\n"
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const handle = await openFile(path, "wx", 0o600)
+      try { await handle.writeFile(token) } finally { await handle.close() }
+      return {
+        async release() {
+          if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
+        },
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error
+      const holder = Number((await readFile(path, "utf8").catch(() => "")).split(" ")[0])
+      if (lockHolderAlive(holder)) throw new Error("Another instance owns this state directory")
+      await unlink(path).catch(() => undefined)
+    }
+  }
+  throw new Error("Could not acquire the service instance lock")
+}
+
 export async function serve(state: string) {
   const trace = ({ requestID, status }: RequestTrace) => console.log(JSON.stringify({ requestID, status }))
   const fixture = process.env[fixtureEnvironment] === "1"
+  // One owner per state directory, independent of platform socket semantics.
+  const lock = await acquireInstanceLock(state)
   let host: Awaited<ReturnType<typeof openStandaloneFetch>> | undefined
   // Claim the single loopback listener before opening storage or running
   // maintenance, so a duplicate instance exits without touching live state.
-  const server = listen({ async fetch(request) {
-    return host ? host.fetch(request) : new Response(null, { status: 503 })
-  } })
+  let server: ReturnType<typeof listen>
+  try {
+    server = listen({ async fetch(request) {
+      return host ? host.fetch(request) : new Response(null, { status: 503 })
+    } })
+  } catch (error) { await lock.release(); throw error }
   let startup: Awaited<ReturnType<typeof maintain>>
   try {
     host = fixture
@@ -163,6 +197,7 @@ export async function serve(state: string) {
   } catch (error) {
     await server.stop(true)
     await host?.close().catch(() => undefined)
+    await lock.release()
     throw error
   }
   const activeHost = host
@@ -179,6 +214,7 @@ export async function serve(state: string) {
     await server.stop(true)
     await pending
     await activeHost.close()
+    await lock.release()
   }
   process.once("SIGTERM", stop)
   process.once("SIGINT", stop)
