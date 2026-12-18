@@ -1,3 +1,4 @@
+import { utcDayWindow } from "../../src/tenancy-quota-contract"
 import {
   all, asRecord, at, numberField, or, resolveSeams, waitForPoll,
   type SuiteContext,
@@ -37,8 +38,12 @@ export async function insertUsage(ctx: SuiteContext, input: {
 export async function insertInterval(ctx: SuiteContext, input: {
   id: string; tenantID: string; agentID: string; minutes: number; endedAt?: number
 }): Promise<void> {
-  const end = input.endedAt ?? Date.now()
-  const start = end - input.minutes * 60_000
+  // Daily projections clip at UTC midnight. Seed a full synthetic interval
+  // in today's window even when fewer than two minutes have elapsed.
+  const now = Date.now()
+  const duration = input.minutes * 60_000
+  const end = input.endedAt ?? Math.max(now, utcDayWindow(now).startMs + duration)
+  const start = end - duration
   await ctx.db.prepare(
     `INSERT INTO container_minute_intervals
        (interval_id, lease_id, tenant_id, agent_id, started_at, ended_at, duration_ms, recorded_at)
