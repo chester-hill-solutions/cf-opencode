@@ -326,7 +326,10 @@ function validateWorkspaceRestore(snapshot, checkpoint) {
   return { workspaceID, revisionID, sha256 }
 }
 
-/** Verify snapshot, checkpoint digest, head and ancestry inputs without creating or writing a destination. */
+/** Verify snapshot, checkpoint digest, workspace head and format without creating or writing a destination.
+ * This does not verify destination object ancestry: ancestry is checked during staging after content
+ * verification and before publishing workspace/head, so a caller with a forged checkpoint digest still
+ * needs the restore path (or independent ancestry verification) before treating the cut as complete. */
 export async function verifyWorkspaceSnapshot(snapshot, checkpoint) {
   const checked = validateWorkspaceRestore(snapshot, checkpoint)
   const prepared = await prepareObjectSet(snapshot, checked)
@@ -340,7 +343,10 @@ export async function restoreWorkspaceObjects(api, snapshot, checkpoint) {
   return stageObjectSet(api, prepared, false)
 }
 
-/** Resume an interrupted staging attempt into the same destination without duplicate keys or premature head publication. */
+/** Resume an interrupted staging attempt into the same destination without duplicate keys or premature head publication.
+ * Existing destination keys must match the snapshot exactly; unexpected or altered bytes refuse.
+ * Missing content is written before content verification, ancestry verification and the final head put.
+ * An already-published head with missing content is refused, never repaired in place. */
 export async function restoreWorkspaceObjectsResuming(api, snapshot, checkpoint) {
   const checked = validateWorkspaceRestore(snapshot, checkpoint)
   const prepared = await prepareObjectSet(snapshot, checked)

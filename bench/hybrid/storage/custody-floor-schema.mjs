@@ -18,6 +18,7 @@ export const CUSTODY_FORMATS = Object.freeze({
   payload: "aboiteau-custody-export-payload",
   head: "aboiteau-custody-floor-head",
   headEntry: "aboiteau-custody-floor-head-entry",
+  headLock: "aboiteau-custody-floor-head-lock",
 })
 export const CUSTODY_SIGNATURE_TYPES = Object.freeze({
   floor: "aboiteau-custody-floor-v1",
@@ -157,14 +158,23 @@ export function validateScopeFields(value, label) {
   idValue(value.ledgerScope, `${label} ledgerScope`)
 }
 
+function publicKeyBody(anchor, field) {
+  if (typeof anchor !== "string" || anchor.length < 64 || anchor.length > 4096) refuse(`trust anchor ${field} is invalid`)
+  const lines = anchor.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (lines.length < 3 || lines[0] !== "-----BEGIN PUBLIC KEY-----" ||
+    lines[lines.length - 1] !== "-----END PUBLIC KEY-----") refuse(`trust anchor ${field} is invalid`)
+  const body = lines.slice(1, -1).join("")
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) refuse(`trust anchor ${field} is invalid`)
+  return body
+}
+
 export function validateTrustAnchors(value) {
   exact(value, TRUST_FIELDS, "trust anchors")
+  const seen = new Map()
   for (const field of TRUST_FIELDS) {
-    const anchor = value[field]
-    if (typeof anchor !== "string" || anchor.length < 64 || anchor.length > 4096 ||
-      !anchor.startsWith("-----BEGIN PUBLIC KEY-----") || !anchor.endsWith("-----END PUBLIC KEY-----")) {
-      refuse(`trust anchor ${field} is invalid`)
-    }
+    const body = publicKeyBody(value[field], field)
+    if (seen.has(body)) refuse(`trust anchors must be distinct across roles (${seen.get(body)} and ${field})`)
+    seen.set(body, field)
   }
   return value
 }
@@ -227,12 +237,15 @@ function validateStopEvidence(value) {
   literal(value.version, 1, "stop evidence version")
   integerValue(value.generation, "stop evidence generation", 1)
   integerValue(value.checkedAt, "stop evidence checkedAt", 0)
-  if (!Array.isArray(value.stoppedWriters) || value.stoppedWriters.length > MAX_STOP_WRITERS) refuse("stop evidence writer list is invalid")
+  if (!Array.isArray(value.stoppedWriters) || value.stoppedWriters.length === 0 || value.stoppedWriters.length > MAX_STOP_WRITERS) {
+    refuse("stop evidence must list at least one stopped writer within the bounded limit")
+  }
   const seen = new Set()
   for (const writer of value.stoppedWriters) {
     exact(writer, ["writerID", "fence", "evidenceSHA256"], "stopped writer")
     uuidValue(writer.writerID, "stopped writer ID")
     integerValue(writer.fence, "stopped writer fence", 1)
+    if (writer.fence < value.generation) refuse("stopped writer fence precedes stop evidence generation")
     hashValue(writer.evidenceSHA256, "stopped writer evidence")
     if (seen.has(writer.writerID)) refuse("stop evidence repeats a writer")
     seen.add(writer.writerID)
@@ -316,13 +329,13 @@ function validateDeletionEntries(list, label) {
   return list
 }
 
-function validateDeletionInventory(list, bound) {
+export function validateDeletionInventory(list, bound) {
   validateDeletionEntries(list, "deletion inventory")
   if (list.length !== bound) refuse("deletion inventory does not match deletion bound")
   return list
 }
 
-function validateReceiptIDs(list, bound) {
+export function validateReceiptIDs(list, bound) {
   if (!Array.isArray(list) || list.length > MAX_COLLECTION) refuse("acknowledged receipt inventory is invalid")
   if (list.length !== bound) refuse("acknowledged receipt inventory does not match receipt bound")
   const seen = new Set()
@@ -332,6 +345,23 @@ function validateReceiptIDs(list, bound) {
     seen.add(id)
   }
   return list
+}
+
+export function assertDeletionInventoryMonotonic(next, previous, label) {
+  const nextByID = new Map(next.map(item => [item.deletionID, item]))
+  for (const prior of previous) {
+    const current = nextByID.get(prior.deletionID)
+    if (!current || canonicalCustodyJson(current) !== canonicalCustodyJson(prior)) {
+      refuse(`${label} deletion inventory drops or replaces a prior entry`)
+    }
+  }
+}
+
+export function assertReceiptIDsMonotonic(next, previous, label) {
+  const nextIDs = new Set(next)
+  for (const id of previous) {
+    if (!nextIDs.has(id)) refuse(`${label} acknowledged receipt inventory drops or replaces a prior ID`)
+  }
 }
 
 export function validateFloor(value) {
@@ -595,7 +625,8 @@ export function validateParts(manifestParts, payloadParts) {
 export function validateHeadEntry(value) {
   exact(value, [
     "format", "version", "tenantID", "workspaceID", "ledgerScope", "sequence", "floorDigest",
-    "previousFloorDigest", "bounds", "acceptedAt", "previousEntryDigest",
+    "previousFloorDigest", "bounds", "deletionInventory", "acknowledgedReceiptIDs", "acceptedAt",
+    "previousEntryDigest",
   ], "floor head entry")
   literal(value.format, CUSTODY_FORMATS.headEntry, "floor head entry format")
   literal(value.version, 1, "floor head entry version")
@@ -604,6 +635,8 @@ export function validateHeadEntry(value) {
   hashValue(value.floorDigest, "floor head digest")
   if (value.previousFloorDigest !== null) hashValue(value.previousFloorDigest, "floor head previous digest")
   validateBounds(value.bounds)
+  validateDeletionInventory(value.deletionInventory, value.bounds.deletionBound)
+  validateReceiptIDs(value.acknowledgedReceiptIDs, value.bounds.receiptBound)
   integerValue(value.acceptedAt, "floor head acceptedAt", 0)
   if (value.previousEntryDigest !== null) hashValue(value.previousEntryDigest, "floor head previous entry digest")
   return value
@@ -634,6 +667,8 @@ export function validateHeadState(value) {
         refuse("verifier floor head sequence or floor chain is broken")
       }
       assertBoundsMonotonic(entry.bounds, prior.bounds, "verifier floor head")
+      assertDeletionInventoryMonotonic(entry.deletionInventory, prior.deletionInventory, "verifier floor head")
+      assertReceiptIDsMonotonic(entry.acknowledgedReceiptIDs, prior.acknowledgedReceiptIDs, "verifier floor head")
     }
     scopes.set(key, entry)
     previousDigest = custodyDigest(entry)

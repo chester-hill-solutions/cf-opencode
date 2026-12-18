@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { readFile, mkdtemp, rm, stat } from "node:fs/promises"
+import { readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { exportWorkspaceObjects } from "./backup.mjs"
 import { restoreFrozenWorkspace } from "./cold-restore.mjs"
 import {
-  CUSTODY_SYNTHETIC_LABEL, admitCustodyWriterOperation, openFloorHeadStore, verifyAndRestoreCustody, verifyCustody,
+  CUSTODY_FORMATS, CUSTODY_SYNTHETIC_LABEL, admitCustodyWriterOperation, custodyDigest, openFloorHeadStore,
+  verifyAndRestoreCustody, verifyCustody,
 } from "./custody-floor.mjs"
 import {
   FIXTURE_ARCHIVE_KEY_BASE64, FIXTURE_IDS, FIXTURE_TIMES, FIXTURE_TRUST_ANCHORS, buildFixtureCut,
@@ -17,6 +18,12 @@ import { readWorkspaceHead, readWorkspaceWriters } from "./workspace.mjs"
 let cuts
 const tempRoots = []
 const clone = value => structuredClone(value)
+const tamperSignature = record => {
+  const copy = clone(record)
+  const last = copy.signature.slice(-1)
+  copy.signature = `${copy.signature.slice(0, -1)}${last === "A" ? "B" : "A"}`
+  return copy
+}
 
 async function newHeadDir() {
   const dir = await mkdtemp(join(tmpdir(), "custody-floor-"))
@@ -88,9 +95,7 @@ test("signature, trust root, expiry, chain-root and first-use failures refuse wi
   const badSignature = clone(cuts.a.floor)
   badSignature.issuedAt += 1
   await expectRefusal(cuts.a, { floor: badSignature }, /floor record signature (?:is invalid|does not cover)/)
-  await expectRefusal(cuts.a, {
-    trustAnchors: { ...FIXTURE_TRUST_ANCHORS, floorSignerSPKI: FIXTURE_TRUST_ANCHORS.mappingSignerSPKI },
-  }, /floor record signature is invalid/)
+  await expectRefusal(cuts.a, { floor: tamperSignature(cuts.a.floor) }, /floor record signature is invalid/)
   await expectRefusal(cuts.a, { now: FIXTURE_TIMES.expiresAt }, /floor record is expired/)
 
   const expiredAuthorization = await buildFixtureCut({
@@ -274,14 +279,14 @@ test("key material stays separate, trust anchors stay distinct and verifier has 
   const wrongKeyId = await buildFixtureCut({ variant: "A", mappingKeyID: "archive-key-synthetic-other" })
   await expectRefusal(wrongKeyId, {}, /key ID differs across mapping, lineage, manifest and authorization/)
   await expectRefusal(cuts.a, {
-    trustAnchors: { ...FIXTURE_TRUST_ANCHORS, operatorAuthorizerSPKI: FIXTURE_TRUST_ANCHORS.mappingSignerSPKI },
-  }, /restore authorization signature is invalid/)
-  await expectRefusal(cuts.a, {
     trustAnchors: { ...FIXTURE_TRUST_ANCHORS, mappingSignerSPKI: FIXTURE_TRUST_ANCHORS.floorSignerSPKI },
-  }, /tenant mapping signature is invalid/)
+  }, /trust anchors must be distinct across roles/)
   await expectRefusal(cuts.a, {
-    trustAnchors: { ...FIXTURE_TRUST_ANCHORS, keyAuthoritySPKI: FIXTURE_TRUST_ANCHORS.floorSignerSPKI },
-  }, /key lineage signature is invalid/)
+    trustAnchors: { ...FIXTURE_TRUST_ANCHORS, operatorAuthorizerSPKI: FIXTURE_TRUST_ANCHORS.keyAuthoritySPKI },
+  }, /trust anchors must be distinct across roles/)
+  await expectRefusal(cuts.a, { mapping: tamperSignature(cuts.a.mapping) }, /tenant mapping signature is invalid/)
+  await expectRefusal(cuts.a, { keyLineage: tamperSignature(cuts.a.keyLineage) }, /key lineage signature is invalid/)
+  await expectRefusal(cuts.a, { authorization: tamperSignature(cuts.a.authorization) }, /restore authorization signature is invalid/)
 
   const coreSource = await readFile(new URL("./custody-floor.mjs", import.meta.url), "utf8")
   const cliSource = await readFile(new URL("./custody-floor-cli.mjs", import.meta.url), "utf8")
@@ -338,6 +343,164 @@ test("interrupted staging leaves no head and one retry resumes without duplicate
   const again = await verifyAndRestoreCustody({ ...input, destination, resume: true })
   expect(again.restored.resumedObjects).toBe(cuts.a.snapshot.objects.length)
   expect(destination.writeCount()).toBe(cuts.a.snapshot.objects.length)
+})
+
+test("verifier head persists deletion and receipt inventories and refuses same-bound replacement", async () => {
+  const dir = await newHeadDir()
+  const headStore = openFloorHeadStore(dir)
+  await verifyCustody(verificationInput(cuts.a, { headStore, trustOnFirstUse: true }))
+  await verifyCustody(verificationInput(cuts.b, { headStore }))
+  const originalDeletion = cuts.b.floor.deletionInventory[0]
+  const replacementDeletion = {
+    deletionID: "d5d5d5d5-5555-4555-8555-555555555555",
+    target: "ledger-operation-replaced-synthetic",
+    deletedAt: FIXTURE_TIMES.issuedAt - 2000,
+  }
+  const common = {
+    sequence: 3, generation: 3, previousFloorDigest: cuts.b.floorDigest, ledgerHighWater: 3,
+    receiptIDs: cuts.b.floor.acknowledgedReceiptIDs,
+  }
+  const replacedDeletion = await buildFixtureCut({
+    ...common, variant: "D", revisionID: "d6d6d6d6-6666-4666-8666-666666666666",
+    workspaceData: "cut D replacement\n", deletionInventory: [replacementDeletion],
+  })
+  await expectHeadRefusal(headStore, dir, replacedDeletion, {}, /deletion inventory drops or replaces a prior entry/)
+
+  const replacementReceipt = "abababab-1111-4111-8111-111111111111"
+  const replacedReceipt = await buildFixtureCut({
+    ...common, variant: "E", revisionID: "d7d7d7d7-7777-4777-8777-777777777777",
+    workspaceData: "cut E replacement\n", receiptIDs: [FIXTURE_IDS.receipt1, replacementReceipt],
+    deletionInventory: cuts.b.floor.deletionInventory,
+  })
+  await expectHeadRefusal(headStore, dir, replacedReceipt, {}, /acknowledged receipt inventory drops or replaces a prior ID/)
+
+  const superset = await buildFixtureCut({
+    ...common, variant: "F", revisionID: "d8d8d8d8-8888-4888-8888-888888888888",
+    workspaceData: "cut F superset\n", deletionInventory: [originalDeletion, replacementDeletion],
+    receiptIDs: [FIXTURE_IDS.receipt1, FIXTURE_IDS.receipt2, replacementReceipt],
+  })
+  const accepted = await verifyCustody(verificationInput(superset, { headStore }))
+  expect(accepted.status).toBe("verified")
+  expect(accepted.floorSequence).toBe(3)
+  expect(accepted.headUpdated).toBe(true)
+  const head = JSON.parse(await readFile(join(dir, "floor-head.json"), "utf8"))
+  expect(head.entries.map(entry => entry.sequence)).toEqual([1, 2, 3])
+  expect(head.entries[2].deletionInventory.map(entry => entry.deletionID)).toEqual([
+    FIXTURE_IDS.deletionID, replacementDeletion.deletionID,
+  ])
+  expect(head.entries[2].acknowledgedReceiptIDs).toEqual([
+    FIXTURE_IDS.receipt1, FIXTURE_IDS.receipt2, replacementReceipt,
+  ])
+})
+
+test("external head pin refuses truncated or replaced head while unpinned rollback stays documented boundary", async () => {
+  const dir = await newHeadDir()
+  const headStore = openFloorHeadStore(dir)
+  await verifyCustody(verificationInput(cuts.a, { headStore, trustOnFirstUse: true }))
+  await verifyCustody(verificationInput(cuts.b, { headStore }))
+  const headPath = join(dir, "floor-head.json")
+  const fullHead = JSON.parse(await readFile(headPath, "utf8"))
+  expect(fullHead.entries.length).toBe(2)
+  const [entryA, entryB] = fullHead.entries
+  const pinB = { expectedHeadSequence: entryB.sequence, expectedHeadDigest: custodyDigest(entryB) }
+  const pinnedReplay = await verifyCustody(verificationInput(cuts.b, { headStore, ...pinB }))
+  expect(pinnedReplay.status).toBe("verified")
+  expect(pinnedReplay.headUpdated).toBe(false)
+  await expectRefusal(cuts.a, { expectedHeadSequence: 2 }, /external head pin requires both/)
+  await expectRefusal(cuts.a, { expectedHeadDigest: pinB.expectedHeadDigest }, /external head pin requires both/)
+
+  await writeFile(headPath, `${JSON.stringify({ format: fullHead.format, version: fullHead.version, entries: [entryA] })}\n`)
+  const truncatedBytes = await readFile(headPath, "utf8")
+  const unpinnedDestination = memoryCustodyApi()
+  const unpinned = await verifyAndRestoreCustody({
+    ...verificationInput(cuts.a, { headStore }), destination: unpinnedDestination,
+  })
+  expect(unpinned.status).toBe("verified")
+  expect(unpinned.floorSequence).toBe(1)
+  expect(unpinnedDestination.objects.size).toBeGreaterThan(0)
+
+  const pinnedDestination = memoryCustodyApi()
+  await expect(verifyAndRestoreCustody({
+    ...verificationInput(cuts.a, { headStore, ...pinB }), destination: pinnedDestination,
+  })).rejects.toThrow(/does not match the external pin/)
+  expect(pinnedDestination.createCount()).toBe(0)
+  expect(pinnedDestination.writeCount()).toBe(0)
+  expect(await readFile(headPath, "utf8")).toBe(truncatedBytes)
+
+  const replacement = { ...entryA, acceptedAt: entryA.acceptedAt + 1 }
+  await writeFile(headPath, `${JSON.stringify({ format: fullHead.format, version: fullHead.version, entries: [replacement] })}\n`)
+  const replacedDestination = memoryCustodyApi()
+  await expect(verifyAndRestoreCustody({
+    ...verificationInput(cuts.a, { headStore, ...pinB }), destination: replacedDestination,
+  })).rejects.toThrow(/does not match the external pin/)
+  expect(replacedDestination.createCount()).toBe(0)
+  expect(replacedDestination.writeCount()).toBe(0)
+})
+
+test("floor head lock refuses live owners and recovers stale dead-pid locks", async () => {
+  const dir = await newHeadDir()
+  const headStore = openFloorHeadStore(dir)
+  const lockPath = join(dir, "floor-head.lock")
+  await writeFile(lockPath, JSON.stringify({
+    format: CUSTODY_FORMATS.headLock, version: 1, pid: process.pid,
+    token: "lock-token-synthetic", acquiredAt: FIXTURE_TIMES.now,
+  }), { mode: 0o600 })
+  const blockedDestination = memoryCustodyApi()
+  await expect(verifyAndRestoreCustody({
+    ...verificationInput(cuts.a, { headStore, trustOnFirstUse: true }), destination: blockedDestination,
+  })).rejects.toThrow(/locked by another process/)
+  expect(blockedDestination.createCount()).toBe(0)
+  expect(blockedDestination.writeCount()).toBe(0)
+  expect(await readFile(lockPath, "utf8")).toContain("lock-token-synthetic")
+
+  await rm(lockPath)
+  await writeFile(lockPath, JSON.stringify({
+    format: CUSTODY_FORMATS.headLock, version: 1, pid: 2147483647,
+    token: "stale-token-synthetic", acquiredAt: FIXTURE_TIMES.now,
+  }), { mode: 0o600 })
+  const recovered = await verifyCustody(verificationInput(cuts.a, { headStore, trustOnFirstUse: true }))
+  expect(recovered.status).toBe("verified")
+  expect(recovered.headUpdated).toBe(true)
+  await expect(stat(lockPath)).rejects.toThrow()
+  const head = JSON.parse(await readFile(join(dir, "floor-head.json"), "utf8"))
+  expect(head.entries.length).toBe(1)
+})
+
+test("stop evidence fences and record timelines are strictly ordered", async () => {
+  const staleFence = await buildFixtureCut({ variant: "A", sequence: 1, generation: 2, stoppedWriterFence: 1 })
+  await expectRefusal(staleFence, {}, /stopped writer fence precedes stop evidence generation/)
+  const emptyStopped = await buildFixtureCut({ variant: "A", emptyStoppedWriters: true })
+  await expectRefusal(emptyStopped, {}, /stop evidence must list at least one stopped writer/)
+  const futureFloor = await buildFixtureCut({ variant: "A", issuedAt: FIXTURE_TIMES.now + 1000 })
+  await expectRefusal(futureFloor, {}, /floor record is not yet valid/)
+  const futureLineage = await buildFixtureCut({ variant: "A", lineageIssuedAt: FIXTURE_TIMES.now + 1000 })
+  await expectRefusal(futureLineage, {}, /key lineage is not yet valid/)
+  const futureFreeze = await buildFixtureCut({ variant: "A", freezeIssuedAt: FIXTURE_TIMES.now + 1000 })
+  await expectRefusal(futureFreeze, {}, /freeze receipt is not yet valid/)
+  const futureStop = await buildFixtureCut({ variant: "A", stopCheckedAt: FIXTURE_TIMES.now + 1000 })
+  await expectRefusal(futureStop, {}, /stop evidence is not yet valid/)
+  const futureMapping = await buildFixtureCut({
+    variant: "A", mappingIssuedAt: FIXTURE_TIMES.now + 1000, mappingExpiresAt: FIXTURE_TIMES.expiresAt,
+  })
+  await expectRefusal(futureMapping, {}, /tenant mapping is not yet valid/)
+  const futureAuthorization = await buildFixtureCut({
+    variant: "A", authorizationIssuedAt: FIXTURE_TIMES.now + 1000,
+    authorizationExpiresAt: FIXTURE_TIMES.expiresAt,
+  })
+  await expectRefusal(futureAuthorization, {}, /restore authorization is not yet valid/)
+  const lateFreeze = await buildFixtureCut({ variant: "A", freezeIssuedAt: FIXTURE_TIMES.issuedAt + 500 })
+  await expectRefusal(lateFreeze, {}, /freeze receipt issued after floor record/)
+  const lateStop = await buildFixtureCut({ variant: "A", stopCheckedAt: FIXTURE_TIMES.issuedAt - 500 })
+  await expectRefusal(lateStop, {}, /stop evidence checked after freeze receipt/)
+  const lateMapping = await buildFixtureCut({
+    variant: "A", mappingIssuedAt: FIXTURE_TIMES.issuedAt + 100, mappingExpiresAt: FIXTURE_TIMES.expiresAt,
+  })
+  await expectRefusal(lateMapping, {}, /tenant mapping issued after floor record/)
+  const earlyAuthorization = await buildFixtureCut({
+    variant: "A", authorizationIssuedAt: FIXTURE_TIMES.issuedAt - 100,
+    authorizationExpiresAt: FIXTURE_TIMES.expiresAt,
+  })
+  await expectRefusal(earlyAuthorization, {}, /restore authorization issued before floor record/)
 })
 
 test("negative boundary: A+A after B is accepted only without independent head; monotonic head refuses", async () => {

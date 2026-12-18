@@ -217,6 +217,10 @@ export async function buildFixtureCut(options = {}) {
   const previousFloorDigest = options.previousFloorDigest ?? null
   const lineageState = options.lineageState ?? "active"
   const mappingKeyID = options.mappingKeyID ?? FIXTURE_IDS.keyID
+  const floorIssuedAt = options.issuedAt ?? FIXTURE_TIMES.issuedAt
+  const freezeIssuedAt = options.freezeIssuedAt ?? FIXTURE_TIMES.issuedAt - 1000
+  const stopCheckedAt = options.stopCheckedAt ?? FIXTURE_TIMES.issuedAt - 2000
+  const lineageIssuedAt = options.lineageIssuedAt ?? FIXTURE_TIMES.issuedAt - 20000
   const archiveKey = await importFixtureArchiveKey(options.archiveKeyBase64, options.archiveKeyID ?? FIXTURE_IDS.keyID)
   const api = memoryCustodyApi()
   const created = await createWorkspace(api, [{ path: "state.txt", data: workspaceData }], revisionID)
@@ -241,7 +245,7 @@ export async function buildFixtureCut(options = {}) {
     tenantID: FIXTURE_IDS.tenantID, workspaceID: FIXTURE_IDS.workspaceID, ledgerScope: FIXTURE_IDS.ledgerScope,
     purpose: "archive-encryption", algorithm: "ABO1-AES-256-GCM", state: lineageState,
     supersedes: null, revokedAt: lineageState === "revoked" ? FIXTURE_TIMES.issuedAt - 100 : null,
-    issuedAt: FIXTURE_TIMES.issuedAt - 20000,
+    issuedAt: lineageIssuedAt,
   }
   const keyLineage = await signRecord(lineagePayload, FIXTURE_SIGNING_KEYS.keyAuthority.privatePem, CUSTODY_SIGNATURE_TYPES.lineage)
 
@@ -251,10 +255,13 @@ export async function buildFixtureCut(options = {}) {
   }
   const stopEvidence = {
     format: CUSTODY_FORMATS.stopEvidence, version: 1, generation,
-    checkedAt: FIXTURE_TIMES.issuedAt - 2000,
-    stoppedWriters: [{
-      writerID: FIXTURE_IDS.stoppedWriter, fence: generation,
-      evidenceSHA256: custodyDigest({ synthetic: true, writerID: FIXTURE_IDS.stoppedWriter, generation }),
+    checkedAt: stopCheckedAt,
+    stoppedWriters: options.emptyStoppedWriters ? [] : [{
+      writerID: FIXTURE_IDS.stoppedWriter,
+      fence: options.stoppedWriterFence ?? generation,
+      evidenceSHA256: custodyDigest({
+        synthetic: true, writerID: FIXTURE_IDS.stoppedWriter, fence: options.stoppedWriterFence ?? generation,
+      }),
     }],
   }
   const freezeReceipt = {
@@ -262,7 +269,7 @@ export async function buildFixtureCut(options = {}) {
     receiptID: isB ? FIXTURE_IDS.freezeReceiptB : FIXTURE_IDS.freezeReceiptA,
     tenantID: FIXTURE_IDS.tenantID, workspaceID: FIXTURE_IDS.workspaceID, ledgerScope: FIXTURE_IDS.ledgerScope,
     cutDigest: custodyDigest(cut), generation, writerStoppedGeneration: generation,
-    stopEvidence, stopEvidenceDigest: custodyDigest(stopEvidence), issuedAt: FIXTURE_TIMES.issuedAt - 1000,
+    stopEvidence, stopEvidenceDigest: custodyDigest(stopEvidence), issuedAt: freezeIssuedAt,
   }
   const ledger = {
     ledgerHighWater: archiveLedgerHighWater,
@@ -293,7 +300,7 @@ export async function buildFixtureCut(options = {}) {
     archiveNamespace: FIXTURE_IDS.archiveNamespace, keyID: FIXTURE_IDS.keyID,
     keyLineageDigest: custodyDigest(keyLineage), cutDigest: custodyDigest(cut), checkpoint,
     expiry: {
-      issuedAt: options.issuedAt ?? FIXTURE_TIMES.issuedAt,
+      issuedAt: floorIssuedAt,
       expiresAt: options.expiresAt ?? FIXTURE_TIMES.expiresAt,
       retentionExpiresAt: FIXTURE_TIMES.retentionExpiresAt,
     },
@@ -313,7 +320,7 @@ export async function buildFixtureCut(options = {}) {
     checkpoint, archiveDigest: manifest.archive.sha256, manifestDigest: custodyDigest(manifest),
     freezeReceiptDigest: custodyDigest(freezeReceipt), freezeGeneration: generation,
     stopEvidenceDigest: freezeReceipt.stopEvidenceDigest, bounds, deletionInventory, acknowledgedReceiptIDs: receiptIDs,
-    issuedAt: options.issuedAt ?? FIXTURE_TIMES.issuedAt,
+    issuedAt: floorIssuedAt,
     expiresAt: options.expiresAt ?? FIXTURE_TIMES.expiresAt,
   }
   const floor = await signRecord(floorPayload, FIXTURE_SIGNING_KEYS.floor.privatePem, CUSTODY_SIGNATURE_TYPES.floor)

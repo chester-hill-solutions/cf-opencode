@@ -19,6 +19,7 @@ export interface WorkspaceRestoreResult {
 
 export function readWorkspaceCheckpoint(api: WorkspaceObjectAPI, workspaceID: string): Promise<WorkspaceCheckpoint>
 export function exportWorkspaceObjects(api: WorkspaceObjectAPI, revisionID: string, workspaceID?: string): Promise<unknown>
+/** Verifies snapshot/checkpoint/head format only; destination ancestry is checked during staged restore before head publication. */
 export function verifyWorkspaceSnapshot(snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>
 export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>
 export function restoreWorkspaceObjectsResuming(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>

@@ -2,23 +2,27 @@
 // No production runtime wiring, Cloudflare surface, network call or independent custody claim.
 import { randomUUID } from "node:crypto"
 import {
-  closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
+  closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
 import { decryptBytes } from "../../../src/archive-crypto.ts"
 import { restoreWorkspaceObjects, restoreWorkspaceObjectsResuming, verifyWorkspaceSnapshot } from "./backup.mjs"
 import {
   CUSTODY_FORMATS, CUSTODY_SIGNATURE_TYPES, CUSTODY_SYNTHETIC_LABEL, HEAD_FILE, MAX_HEAD_BYTES, assertBoundsMonotonic,
-  canonicalCustodyJson, custodyDigest, decoder, exact, hashValue, idValue, integerValue, isRecord, refuse, scopeOf,
-  validateAuthorization, validateBounds, validateCut, validateEnvelope, validateExpected, validateFloor,
-  validateFreezeReceipt, validateHeadState, validateKeyLineage, validateParts, validatePayload, validateScopeFields,
-  validateTenantMapping, validateTrustAnchors, verifySignature,
+  assertDeletionInventoryMonotonic, assertReceiptIDsMonotonic, canonicalCustodyJson, custodyDigest, decoder, exact,
+  hashValue, idValue, integerValue, isRecord, literal, refuse, scopeOf, validateAuthorization, validateCut,
+  validateEnvelope, validateExpected, validateFloor, validateFreezeReceipt, validateHeadEntry, validateHeadState,
+  validateKeyLineage, validateParts, validatePayload, validateScopeFields, validateTenantMapping, validateTrustAnchors,
+  verifySignature,
 } from "./custody-floor-schema.mjs"
 
 export {
   CUSTODY_SYNTHETIC_LABEL, CUSTODY_FORMATS, CUSTODY_SIGNATURE_TYPES, CustodyRefusalError,
   canonicalCustodyJson, custodyDigest,
 } from "./custody-floor-schema.mjs"
+
+const HEAD_LOCK_FILE = "floor-head.lock"
+const MAX_LOCK_BYTES = 512
 
 function readHeadFile(file) {
   const stat = lstatSync(file, { throwIfNoEntry: false })
@@ -51,6 +55,86 @@ function writeHeadFile(root, file, state) {
   }
 }
 
+function errorCode(error) {
+  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined
+}
+
+function readLockFile(path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (!stat) return null
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.uid !== process.getuid?.() ||
+    (stat.mode & 0o077) !== 0 || stat.size > MAX_LOCK_BYTES) refuse("verifier floor head lock is unsafe")
+  let parsed
+  try { parsed = JSON.parse(decoder.decode(readFileSync(path))) }
+  catch { refuse("verifier floor head lock is malformed") }
+  exact(parsed, ["format", "version", "pid", "token", "acquiredAt"], "verifier floor head lock")
+  literal(parsed.format, CUSTODY_FORMATS.headLock, "verifier floor head lock format")
+  literal(parsed.version, 1, "verifier floor head lock version")
+  integerValue(parsed.pid, "verifier floor head lock pid", 1)
+  idValue(parsed.token, "verifier floor head lock token")
+  integerValue(parsed.acquiredAt, "verifier floor head lock acquiredAt", 0)
+  return { ...parsed, dev: stat.dev, ino: stat.ino }
+}
+
+function processIsAlive(pid) {
+  if (pid === process.pid) return true
+  try { process.kill(pid, 0); return true }
+  catch (error) { return errorCode(error) === "EPERM" }
+}
+
+function acquireHeadLock(root) {
+  const lockPath = join(root, HEAD_LOCK_FILE)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = randomUUID()
+    const body = JSON.stringify({
+      format: CUSTODY_FORMATS.headLock, version: 1, pid: process.pid, token, acquiredAt: Date.now(),
+    })
+    try {
+      writeFileSync(lockPath, body, { flag: "wx", mode: 0o600 })
+      try {
+        const descriptor = openSync(lockPath, "r")
+        try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+      } catch {
+        rmSync(lockPath, { force: true })
+        refuse("verifier floor head lock could not be persisted")
+      }
+      return { lockPath, token }
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") refuse("verifier floor head lock could not be created")
+      const existing = readLockFile(lockPath)
+      if (!existing) continue
+      if (processIsAlive(existing.pid)) refuse("verifier floor head is locked by another process")
+      const current = readLockFile(lockPath)
+      if (!current || current.token !== existing.token || current.pid !== existing.pid ||
+        current.dev !== existing.dev || current.ino !== existing.ino) {
+        refuse("verifier floor head lock changed during stale recovery")
+      }
+      try { unlinkSync(lockPath) } catch { refuse("stale verifier floor head lock could not be removed") }
+      syncDirectory(root)
+    }
+  }
+  refuse("verifier floor head is locked")
+}
+
+function releaseHeadLock(root, lockPath, token) {
+  const current = readLockFile(lockPath)
+  if (!current || current.token !== token || current.pid !== process.pid) {
+    refuse("verifier floor head lock ownership was lost")
+  }
+  try { unlinkSync(lockPath) } catch { refuse("verifier floor head lock could not be released") }
+  syncDirectory(root)
+}
+
+function withHeadLock(root, operation) {
+  const lock = acquireHeadLock(root)
+  let result
+  let failure
+  try { result = operation() } catch (error) { failure = error }
+  try { releaseHeadLock(root, lock.lockPath, lock.token) } catch (error) { if (!failure) failure = error }
+  if (failure) throw failure
+  return result
+}
+
 /** Open the verifier-owned append-only floor head; the directory must already be private. */
 export function openFloorHeadStore(root) {
   if (typeof root !== "string" || root.length === 0) refuse("verifier floor head directory is required")
@@ -70,21 +154,29 @@ export function openFloorHeadStore(root) {
       const candidate = {
         format: CUSTODY_FORMATS.headEntry, version: 1, tenantID: entry.tenantID, workspaceID: entry.workspaceID,
         ledgerScope: entry.ledgerScope, sequence: entry.sequence, floorDigest: entry.floorDigest,
-        previousFloorDigest: entry.previousFloorDigest, bounds: entry.bounds, acceptedAt: entry.acceptedAt,
+        previousFloorDigest: entry.previousFloorDigest, bounds: entry.bounds,
+        deletionInventory: entry.deletionInventory, acknowledgedReceiptIDs: entry.acknowledgedReceiptIDs,
+        acceptedAt: entry.acceptedAt,
       }
-      validateScopeFields(candidate, "floor head entry")
-      integerValue(candidate.sequence, "floor head sequence", 1)
-      hashValue(candidate.floorDigest, "floor head digest")
-      if (candidate.previousFloorDigest !== null) hashValue(candidate.previousFloorDigest, "floor head previous digest")
-      validateBounds(candidate.bounds)
-      integerValue(candidate.acceptedAt, "floor head acceptedAt", 0)
-      const state = readHeadFile(file)
-      const previousEntryDigest = state.entries.length === 0 ? null : custodyDigest(state.entries[state.entries.length - 1])
-      const next = { ...candidate, previousEntryDigest }
-      const nextState = { format: CUSTODY_FORMATS.head, version: 1, entries: [...state.entries, next] }
-      validateHeadState(nextState)
-      writeHeadFile(root, file, nextState)
-      return next
+      validateHeadEntry({ ...candidate, previousEntryDigest: null })
+      return withHeadLock(root, () => {
+        const state = readHeadFile(file)
+        const existingLatest = [...state.entries].reverse().find(item => scopeOf(item) === scopeOf(candidate))
+        if (existingLatest && existingLatest.floorDigest === candidate.floorDigest &&
+          existingLatest.sequence === candidate.sequence &&
+          existingLatest.previousFloorDigest === candidate.previousFloorDigest &&
+          custodyDigest(existingLatest.bounds) === custodyDigest(candidate.bounds) &&
+          custodyDigest(existingLatest.deletionInventory) === custodyDigest(candidate.deletionInventory) &&
+          custodyDigest(existingLatest.acknowledgedReceiptIDs) === custodyDigest(candidate.acknowledgedReceiptIDs)) {
+          return { entry: existingLatest, appended: false }
+        }
+        const previousEntryDigest = state.entries.length === 0 ? null : custodyDigest(state.entries[state.entries.length - 1])
+        const next = { ...candidate, previousEntryDigest }
+        const nextState = { format: CUSTODY_FORMATS.head, version: 1, entries: [...state.entries, next] }
+        validateHeadState(nextState)
+        writeHeadFile(root, file, nextState)
+        return { entry: next, appended: true }
+      })
     },
   }
 }
@@ -98,14 +190,34 @@ function decideHeadAction(found, floor, floorDigest) {
   if (!found) return { append: true }
   if (floorDigest === found.floorDigest) {
     if (floor.sequence !== found.sequence || floor.previousFloorDigest !== found.previousFloorDigest ||
-      custodyDigest(floor.bounds) !== custodyDigest(found.bounds)) refuse("verifier floor head conflicts with replay")
+      custodyDigest(floor.bounds) !== custodyDigest(found.bounds) ||
+      custodyDigest(floor.deletionInventory) !== custodyDigest(found.deletionInventory) ||
+      custodyDigest(floor.acknowledgedReceiptIDs) !== custodyDigest(found.acknowledgedReceiptIDs)) {
+      refuse("verifier floor head conflicts with replay")
+    }
     return { append: false }
   }
   if (floor.sequence <= found.sequence) refuse("stale floor replay or joint rollback against verifier head")
   if (floor.sequence !== found.sequence + 1) refuse("floor sequence is not monotonic against verifier head")
   if (floor.previousFloorDigest !== found.floorDigest) refuse("floor chain does not link to verifier head")
   assertBoundsMonotonic(floor.bounds, found.bounds, "floor record")
+  assertDeletionInventoryMonotonic(floor.deletionInventory, found.deletionInventory, "floor record")
+  assertReceiptIDsMonotonic(floor.acknowledgedReceiptIDs, found.acknowledgedReceiptIDs, "floor record")
   return { append: true }
+}
+
+function validateRecordTimelines({ floor, freezeReceipt, mapping, keyLineage, authorization, now }) {
+  if (floor.issuedAt > now) refuse("floor record is not yet valid")
+  if (freezeReceipt.issuedAt > now) refuse("freeze receipt is not yet valid")
+  if (freezeReceipt.stopEvidence.checkedAt > now) refuse("stop evidence is not yet valid")
+  if (keyLineage.issuedAt > now) refuse("key lineage is not yet valid")
+  if (mapping.issuedAt > now) refuse("tenant mapping is not yet valid")
+  if (authorization.issuedAt > now) refuse("restore authorization is not yet valid")
+  if (keyLineage.issuedAt > floor.issuedAt) refuse("key lineage issued after floor record")
+  if (mapping.issuedAt > floor.issuedAt) refuse("tenant mapping issued after floor record")
+  if (freezeReceipt.stopEvidence.checkedAt > freezeReceipt.issuedAt) refuse("stop evidence checked after freeze receipt")
+  if (freezeReceipt.issuedAt > floor.issuedAt) refuse("freeze receipt issued after floor record")
+  if (authorization.issuedAt < floor.issuedAt) refuse("restore authorization issued before floor record")
 }
 
 function verifyScopesAndBindings({ envelope, floor, freezeReceipt, mapping, keyLineage, authorization, expected, now }) {
@@ -154,8 +266,7 @@ function verifyScopesAndBindings({ envelope, floor, freezeReceipt, mapping, keyL
   }
   validateFloorTimestampAndBounds(floor, now)
   if (now >= authorization.expiresAt || now >= mapping.expiresAt) refuse("restore authorization or tenant mapping is expired")
-  if (authorization.issuedAt > now) refuse("restore authorization is not yet valid")
-  if (mapping.issuedAt > now) refuse("tenant mapping is not yet valid")
+  validateRecordTimelines({ floor, freezeReceipt, mapping, keyLineage, authorization, now })
   return manifest
 }
 
@@ -218,7 +329,17 @@ async function prepareCustody(options) {
   const {
     envelope, floor, freezeReceipt, mapping, keyLineage, authorization, trustAnchors, archiveKey,
     expected, headStore, now = Date.now(), trustOnFirstUse = false,
+    expectedHeadSequence, expectedHeadDigest,
   } = options
+  const pinSupplied = expectedHeadSequence !== undefined || expectedHeadDigest !== undefined
+  if ((expectedHeadSequence === undefined) !== (expectedHeadDigest === undefined)) {
+    refuse("external head pin requires both expectedHeadSequence and expectedHeadDigest")
+  }
+  let externalPin = null
+  if (pinSupplied) {
+    integerValue(expectedHeadSequence, "expected head sequence", 1)
+    externalPin = { sequence: expectedHeadSequence, digest: hashValue(expectedHeadDigest, "expected head digest") }
+  }
   validateTrustAnchors(trustAnchors)
   validateExpected(expected)
   validateFreezeReceipt(freezeReceipt)
@@ -241,17 +362,26 @@ async function prepareCustody(options) {
   const manifest = verifyScopesAndBindings({ envelope, floor, freezeReceipt, mapping, keyLineage, authorization, expected, now })
   const floorDigest = custodyDigest(floor)
   const found = headStore.read(expected)
+  if (externalPin) {
+    if (!found) refuse("external head pin requires an existing verifier floor head")
+    if (found.sequence !== externalPin.sequence || custodyDigest(found) !== externalPin.digest) {
+      refuse("verifier floor head does not match the external pin (truncation or replacement)")
+    }
+  }
   if (!found && !trustOnFirstUse) refuse("verifier floor head is absent; explicit trust-on-first-use is required")
   if (!found && (floor.sequence !== 1 || floor.previousFloorDigest !== null)) refuse("floor chain does not start at sequence 1")
   validateFloorTimestampAndBounds(floor, now)
   const decision = decideHeadAction(found, floor, floorDigest)
   const { snapshot, ledger, missingAcknowledgedReceipts } = await decryptAndValidatePayload(ciphertext, archiveKey, manifest, floor, mapping)
+  let headUpdated = false
   if (decision.append) {
-    headStore.append({
+    const appended = headStore.append({
       tenantID: floor.tenantID, workspaceID: floor.workspaceID, ledgerScope: floor.ledgerScope,
       sequence: floor.sequence, floorDigest, previousFloorDigest: floor.previousFloorDigest,
-      bounds: floor.bounds, acceptedAt: now,
+      bounds: floor.bounds, deletionInventory: floor.deletionInventory,
+      acknowledgedReceiptIDs: floor.acknowledgedReceiptIDs, acceptedAt: now,
     })
+    headUpdated = appended.appended
   }
   return {
     snapshot,
@@ -265,7 +395,7 @@ async function prepareCustody(options) {
       bounds: { ...floor.bounds },
       checkpoint: { ...floor.checkpoint },
       keyID: floor.keyID,
-      headUpdated: decision.append,
+      headUpdated,
       reconciliation: {
         acknowledgedReceipts: ledger.receipts.map(receipt => receipt.receiptID),
         missingAcknowledgedReceipts,

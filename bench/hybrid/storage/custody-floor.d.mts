@@ -187,6 +187,10 @@ export interface CustodyFloorHeadEntryV1 extends CustodyScopeFields {
   floorDigest: string
   previousFloorDigest: string | null
   bounds: CustodyBoundsV1
+  /** Persisted accepted deletion inventory; later floors must supersede it without drops or replacements. */
+  deletionInventory: CustodyDeletionV1[]
+  /** Persisted accepted acknowledged-receipt IDs; later floors must supersede them without drops or replacements. */
+  acknowledgedReceiptIDs: string[]
   acceptedAt: number
   previousEntryDigest: string | null
 }
@@ -194,7 +198,10 @@ export interface CustodyFloorHeadEntryV1 extends CustodyScopeFields {
 export interface CustodyFloorHeadStore {
   readonly root: string
   read(scope: CustodyScopeFields): CustodyFloorHeadEntryV1 | null
-  append(entry: Omit<CustodyFloorHeadEntryV1, "format" | "version" | "previousEntryDigest">): CustodyFloorHeadEntryV1
+  /** Owner-locked append under a private lock file; same-floor concurrent appends are idempotent. */
+  append(
+    entry: Omit<CustodyFloorHeadEntryV1, "format" | "version" | "previousEntryDigest">,
+  ): { entry: CustodyFloorHeadEntryV1; appended: boolean }
 }
 
 export interface CustodyVerificationInput {
@@ -210,6 +217,14 @@ export interface CustodyVerificationInput {
   headStore: CustodyFloorHeadStore
   now?: number
   trustOnFirstUse?: boolean
+  /**
+   * Optional out-of-band pin of the current verifier head entry: sequence plus
+   * SHA-256 of canonical head-entry JSON. Refuses a missing, truncated or
+   * replaced verifier head. Without it, a rewritten older valid head remains
+   * inside the documented TOFU/no-external-pin negative boundary.
+   */
+  expectedHeadSequence?: number
+  expectedHeadDigest?: string
 }
 
 export interface CustodyReconciliation {

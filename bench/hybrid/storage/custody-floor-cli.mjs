@@ -7,7 +7,7 @@ const REQUIRED = [
   "envelope", "floor", "freeze", "mapping", "lineage", "authorization", "trust-anchors",
   "key-file", "tenant", "workspace", "ledger-scope", "namespace", "head-dir",
 ]
-const FLAGS = new Set([...REQUIRED, "now", "trust-on-first-use", "help"])
+const FLAGS = new Set([...REQUIRED, "now", "trust-on-first-use", "expected-head-sequence", "expected-head-digest", "help"])
 
 function fail(message) {
   throw new Error(message)
@@ -64,6 +64,9 @@ function usage() {
     "Usage: custody-floor-cli.mjs verify --envelope F --floor F --freeze F --mapping F --lineage F",
     "  --authorization F --trust-anchors F --key-file F --tenant UUID --workspace UUID",
     "  --ledger-scope ID --namespace NAME --head-dir DIR [--now EPOCH_MS] [--trust-on-first-use]",
+    "  [--expected-head-sequence N --expected-head-digest SHA256_OF_CANONICAL_HEAD_ENTRY]",
+    "External head pin refuses a truncated or replaced head. Without it, a fresh/truncated",
+    "verifier head still follows the documented TOFU/no-external-pin negative boundary.",
     "Key material is read only from --key-file and is never accepted in argv or environment.",
   ].join("\n")
 }
@@ -83,6 +86,16 @@ async function run(argv) {
     if (!/^\d+$/.test(args.now)) fail("--now must be a non-negative integer epoch in ms")
     now = Number(args.now)
     if (!Number.isSafeInteger(now)) fail("--now is out of range")
+  }
+  let expectedHeadSequence
+  if (args["expected-head-sequence"] !== undefined) {
+    if (!/^\d+$/.test(args["expected-head-sequence"])) fail("--expected-head-sequence must be a positive integer")
+    expectedHeadSequence = Number(args["expected-head-sequence"])
+    if (!Number.isSafeInteger(expectedHeadSequence) || expectedHeadSequence < 1) fail("--expected-head-sequence is out of range")
+  }
+  const expectedHeadDigest = args["expected-head-digest"]
+  if ((expectedHeadSequence === undefined) !== (expectedHeadDigest === undefined)) {
+    fail("--expected-head-sequence and --expected-head-digest must be supplied together")
   }
   const headStore = openFloorHeadStore(args["head-dir"])
   const archiveKey = await readArchiveKey(args["key-file"])
@@ -104,6 +117,7 @@ async function run(argv) {
     headStore,
     now,
     trustOnFirstUse: args["trust-on-first-use"] === true,
+    ...(expectedHeadSequence === undefined ? {} : { expectedHeadSequence, expectedHeadDigest }),
   })
   process.stdout.write(`${JSON.stringify({ ...result, synthetic: true, label: CUSTODY_SYNTHETIC_LABEL })}\n`)
 }
