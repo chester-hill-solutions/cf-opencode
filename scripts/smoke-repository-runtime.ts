@@ -1,14 +1,20 @@
+import { randomBytes } from "node:crypto"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
+import { createObjectiveControllerClient } from "./repository-runtime/controller-client"
+import { startObjectiveControllerService } from "./repository-runtime/controller-service"
 import { openContinuity, type Recovery } from "./repository-runtime/continuity"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
-import { admitObjectiveStore } from "./repository-runtime/store-map"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const controller = join(scratch, "controller")
 await mkdir(controller, { mode: 0o700 })
+// Synthetic reference controller service, owned by this local host process.
+const controllerToken = randomBytes(32).toString("base64url")
+const controllerService = await startObjectiveControllerService({ controller, token: controllerToken })
+const controllerClient = createObjectiveControllerClient({ endpoint: controllerService.endpoint, token: controllerToken })
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
@@ -113,14 +119,28 @@ async function recoverStored(request: Recovery & { identity: unknown; binding: u
   return reader.recover({ snapshot, selection, patch })
 }
 
+type ExchangeCommand = {
+  pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
+  advance?: boolean; recover?: Recovery & { identity: unknown; binding: unknown }
+  admit?: { identity: unknown; repository: unknown }
+  resolve?: { identity: unknown; binding: unknown }
+  replace?: { identity: unknown; binding: unknown; storeID: unknown; authorization: unknown }
+  associations?: boolean
+}
+
+async function controllerCommand(command: ExchangeCommand) {
+  if (command.admit) return { value: await controllerClient.admit(command.admit) }
+  if (command.resolve) return { value: await controllerClient.resolve(command.resolve) }
+  if (command.replace) return { value: await controllerClient.replace(command.replace) }
+  if (command.associations) return { value: await controllerClient.associations() }
+  return undefined
+}
+
 async function exchange(request: Request) {
-  const command = await request.json() as {
-    pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
-    advance?: boolean; recover?: Recovery & { identity: unknown; binding: unknown }
-    admit?: { identity: unknown; repository: unknown }
-  }
+  const command = await request.json() as ExchangeCommand
   if (active) return continueActive(command)
-  if (command.admit) return admitObjectiveStore(controller, command.admit)
+  const controller = await controllerCommand(command)
+  if (controller) return controller.value
   if (continuity && command.advance) {
     const head = await continuity.advance()
     await continuity.close()
@@ -156,6 +176,7 @@ try {
   if (await child.exited !== 0) throw new Error("Repository runtime rehearsal failed")
 } finally {
   await server.stop(true)
+  await controllerService.close()
   await active?.close()
   await continuity?.close()
   await reader?.close()
