@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { coldRestoreWorkspace, restoreFrozenWorkspace } from "./cold-restore.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
 import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreObjects, restoreWorkspaceObjects } from "./backup.mjs"
 import {
@@ -31,7 +32,7 @@ function memoryApi() {
     },
     async get(key) {
       const row = objects.get(key)
-      if (!row) throw new Error(`not found: ${key}`)
+      if (!row) throw Object.assign(new Error(`not found: ${key}`), { status: 404 })
       return { data: new Uint8Array(row.data), etag: row.etag, contentType: row.contentType, metadata: row.metadata }
     },
     async list(cursor) {
@@ -188,4 +189,75 @@ test("same revision UUID cannot substitute another workspace or different commit
   const good = memoryApi()
   await restoreWorkspaceObjects(good, { ...current, objects: [...current.objects].reverse() }, checkpoint)
   assert.deepEqual(await exportWorkspaceObjects(good, revisionID, workspaceID), current)
+})
+
+test("frozen restore needs a current independent pin even when archive and supplied pin agree", async () => {
+  const source = memoryApi()
+  const cut = { tenantID: crypto.randomUUID(), workspaceID, generation: 2, deletionBound: 4, receiptBound: 7 }
+  async function capture() {
+    const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+    const snapshot = await exportWorkspaceObjects(source, checkpoint.revisionID, workspaceID)
+    return { cut: { ...cut }, checkpoint, snapshot }
+  }
+  const a = await createWorkspace(source, [{ path: "file", data: "A" }])
+  const old = await capture()
+  const b = await applyWorkspaceEdits(source, a.revisionID, [{ path: "file", data: "B" }])
+  assert.equal(b.status, "committed")
+  const held = {
+    authenticated: true, cut: { ...cut }, writerStoppedGeneration: cut.generation,
+    checkpoint: await readWorkspaceCheckpoint(source, workspaceID),
+  }
+  const latest = await capture()
+  const destination = memoryApi()
+  let creates = 0
+  const create = destination.create
+  destination.create = async () => { creates++; await create() }
+  const restore = (name, payload) => workspacePhase(destination, name, payload)
+  const inspect = async (...args) => {
+    assert.deepEqual(await restoreFrozenWorkspace(restore, ...args), { status: "inspection_only" })
+  }
+
+  // Give A even the current cut labels. Its own valid pin must not authorize it.
+  await inspect(old, held, cut)
+  await inspect({ ...latest, ...held }, undefined, cut)
+  await inspect(latest, { ...held, checkpoint: undefined }, cut)
+  for (const field of ["deletionBound", "receiptBound"]) {
+    const incomplete = { ...cut, [field]: undefined }
+    await inspect({ ...latest, cut: incomplete }, { ...held, cut: incomplete }, incomplete)
+  }
+  await inspect(latest, held, undefined)
+  await inspect(latest, { ...held, authenticated: false }, cut)
+  for (const writerStoppedGeneration of [undefined, 1]) {
+    await inspect(latest, { ...held, writerStoppedGeneration }, cut)
+  }
+  for (const change of [
+    { tenantID: crypto.randomUUID() }, { workspaceID: crypto.randomUUID() },
+    { generation: 1 }, { deletionBound: 3 }, { receiptBound: 6 },
+  ]) {
+    const stale = { ...cut, ...change }
+    await inspect({ ...latest, cut: stale }, held, cut)
+    await inspect(latest, { ...held, cut: stale }, cut)
+    await inspect({ ...latest, cut: stale }, { ...held, cut: stale }, cut)
+  }
+  await inspect({ ...latest, checkpoint: { ...latest.checkpoint, sha256: "0".repeat(64) } }, held, cut)
+  await assert.rejects(restoreFrozenWorkspace(restore, { ...latest, snapshot: old.snapshot }, held, cut), /head differs/)
+  const changed = structuredClone(latest)
+  changed.snapshot.objects.find(object => object.key === HEAD).metadata = { altered: "true" }
+  await assert.rejects(restoreFrozenWorkspace(restore, changed, held, cut), /digest differs/)
+  assert.equal(creates, 0)
+  assert.equal(destination.writeCount(), 0)
+
+  await restoreFrozenWorkspace(restore, latest, held, cut)
+  assert.equal(creates, 1)
+  assert.deepEqual(await exportWorkspaceObjects(destination, b.revisionID, workspaceID), latest.snapshot)
+})
+
+test("cold rehearsal restores the frozen concurrent edit through authenticated transport", async () => {
+  function host() {
+    const api = memoryApi()
+    return (name, payload) => workspacePhase(api, name, payload)
+  }
+  const result = await coldRestoreWorkspace(host(), host(), host())
+  assert.equal(result.restoredRevision, result.advancedHead)
+  assert.equal(result.exactObjectSetRestored, true)
 })
