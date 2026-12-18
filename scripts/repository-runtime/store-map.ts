@@ -280,7 +280,10 @@ export async function admitObjectiveStore(controller: string, input: { identity:
   return withMapLock(controller, async () => {
     const map = await loadMap(controller) ?? emptyMap()
     const existing = currentFor(map, key)
-    if (existing) return { storeID: existing.storeID, associationSHA256: existing.associationSHA256, created: false }
+    if (existing) {
+      await requireStore(controller, existing.storeID)
+      return { storeID: existing.storeID, associationSHA256: existing.associationSHA256, created: false }
+    }
     if (map.entries.length + 1 > objectiveStoreMapLimit) throw refused("mapping capacity reached")
     const created = await createAssociation(controller, map, verified, bound)
     await created.store.close()

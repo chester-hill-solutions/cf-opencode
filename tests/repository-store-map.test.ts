@@ -397,6 +397,8 @@ test("refuses capacity overflow before writing the map or creating a store", () 
   await writeFile(mapFile, JSON.stringify(map))
   const beforeMap = await readFile(mapFile, "utf8")
   await expect(provisionObjectiveStore(controller, identity(), binding())).rejects.toThrow(/mapping capacity reached/)
+  await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+    .rejects.toThrow(/mapping capacity reached/)
   expect(await readdir(controller)).toEqual(["store-map.json"])
   expect(await readFile(mapFile, "utf8")).toBe(beforeMap)
   // Replacement at the cap also refuses before writing.
