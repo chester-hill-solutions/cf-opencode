@@ -128,6 +128,7 @@ TLS_DIR=/etc/aboiteau/tls
 CA=$TLS_DIR/offline-ca.crt
 UNRELATED_CA=$STAGE/unrelated-ca.crt
 NEG=/opt/aboiteau-neg
+NEG_INCOMPAT=/opt/aboiteau-neg-incompatible
 RUN=/var/tmp/aboiteau-run
 EVIDENCE=/var/tmp/aboiteau-acceptance-$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP=/var/tmp/aboiteau-backup-$(date -u +%Y%m%dT%H%M%SZ)
@@ -210,7 +211,7 @@ install -d -m 0700 -o root -g root "$EVIDENCE"
               /etc/systemd/system/aboiteau.service.d \
               /etc/systemd/system/multi-user.target.wants/aboiteau.service \
               /etc/systemd/system/multi-user.target.wants/aboiteau-caddy.service \
-              /var/lib/aboiteau-caddy /var/lib/aboiteau /opt/aboiteau-neg; do
+              /var/lib/aboiteau-caddy /var/lib/aboiteau "$NEG" "$NEG_INCOMPAT"; do
     if [ -e "$path" ] || [ -L "$path" ]; then echo "CONFLICT $path"; fi
   done
   # Outbound-network isolation evidence (record one or an operator attestation):
@@ -1109,7 +1110,6 @@ stage_negative() {
 
 # 1. Incompatible data version: the valid signed bundle must pass attestation
 #    and be refused by its data range before any pointer/state change.
-NEG_INCOMPAT=/opt/aboiteau-neg-incompatible
 install -d -m 0700 -o aboiteau -g aboiteau "$NEG_INCOMPAT"
 as_ab "$BUNDLE/bin/aboiteau" install "$NEG_INCOMPAT" "$BUNDLE" \
   "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" >/dev/null
@@ -1137,19 +1137,15 @@ grep -F 'size or SHA-256 mismatch' "$EVIDENCE/negative-corrupt.json"
 test "$(readlink "$NEG/current")" = "releases/0.1.0"
 test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
 
-# 3. Same-version changed contents: a host-mutated manifest is refused by the
-#    detached signature subject digest before activation. Exercising the
-#    release version/content comparison itself needs a builder-signed alternate
-#    bundle; local release tests cover that path, so record this host refusal
-#    honestly and leave CH-20 limited to local release-test coverage.
+# 3. Same-version changed contents: append whitespace/newline to manifest.json
+#    only, so strict manifest/document validation still passes and the raw-byte
+#    detached signature subject digest check is reached and refuses before
+#    activation. Exercising the release version/content comparison itself needs
+#    a builder-signed alternate bundle; local release tests cover that path, so
+#    record this host refusal honestly and leave CH-20 limited to local
+#    release-test coverage.
 SAME=$(stage_negative same-version)
-printf '\n' >> "$SAME/components.json"
-bytes=$(stat -c '%s' "$SAME/components.json")
-hash=$(sha256sum "$SAME/components.json" | cut -d' ' -f1)
-jq --arg path components.json --argjson bytes "$bytes" --arg sha "$hash" \
-  '(.files[] | select(.path == $path)) |= (.bytes = $bytes | .sha256 = $sha)' \
-  "$SAME/manifest.json" > "$SAME/manifest.json.tmp"
-mv "$SAME/manifest.json.tmp" "$SAME/manifest.json"
+printf '\n' >> "$SAME/manifest.json"
 chown root:root "$SAME/manifest.json"; chmod 0644 "$SAME/manifest.json"
 if as_ab "$SAME/bin/aboiteau" install "$NEG" "$SAME" \
   "$STAGE/manifest.sig.json" "$STAGE/release-trust.json" \
@@ -1506,11 +1502,12 @@ rmdir "$TLS_DIR" /etc/aboiteau 2>/dev/null || true
 # If the CA was installed into the OS trust store, remove that exact file and
 # rerun update-ca-certificates; do not remove unrelated trust anchors.
 
-# Destructive: remove Caddy, install root (including state), negative-control
-# root, staging and scratch only after approved backups/evidence are retained
-# elsewhere as required. BACKUP is separate; retain/archive/remove it per the
-# recorded retention decision and never add it to EVIDENCE.
-rm -rf "$CADDY_ROOT" "$ROOT" "$NEG" "$STAGE" "$RUN"
+# Destructive: remove Caddy, install root (including state), both
+# negative-control roots (including their state/releases), staging and scratch
+# only after approved backups/evidence are retained elsewhere as required.
+# BACKUP is separate; retain/archive/remove it per the recorded retention
+# decision and never add it to EVIDENCE.
+rm -rf "$CADDY_ROOT" "$ROOT" "$NEG" "$NEG_INCOMPAT" "$STAGE" "$RUN"
 
 # Remove only accounts created by this procedure if still unused:
 userdel aboiteau-caddy
@@ -1535,7 +1532,7 @@ if ss -lnup | grep -E '[:.](8787|8443|2019)[[:space:]]'; then
 fi
 for path in /etc/aboiteau /etc/aboiteau/Caddyfile "$TLS_DIR" /etc/systemd/system/aboiteau.service \
             /etc/systemd/system/aboiteau-caddy.service /etc/systemd/system/aboiteau.service.d \
-            /var/lib/aboiteau-caddy /var/lib/aboiteau "$CADDY_ROOT" "$ROOT" "$NEG" "$STAGE" "$RUN"; do
+            /var/lib/aboiteau-caddy /var/lib/aboiteau "$CADDY_ROOT" "$ROOT" "$NEG" "$NEG_INCOMPAT" "$STAGE" "$RUN"; do
   if [ -e "$path" ] || [ -L "$path" ]; then echo "FAIL: remains: $path"; exit 1; fi
 done
 for link in /etc/systemd/system/multi-user.target.wants/aboiteau.service \
@@ -1558,8 +1555,9 @@ Teardown is measured, not assumed: record absence of units (load state
 `not-found`, no enable links under `/etc/systemd/system/multi-user.target.wants`),
 the drop-in directory, exact certificate/key/config/account/group/root/work
 entries, `/var/lib/aboiteau-caddy` and, when CH-05 was used,
-`/var/lib/aboiteau`, no matching process and no TCP/UDP listener
-on 8787, 8443 or 2019. Never remove pre-existing accounts or artifacts, never
+`/var/lib/aboiteau`, both negative-control roots `$NEG` and `$NEG_INCOMPAT`
+(with no leftover owner-only root/state/releases trees), no matching process
+and no TCP/UDP listener on 8787, 8443 or 2019. Never remove pre-existing accounts or artifacts, never
 delete while unit state is unconfirmed, and preserve an interrupted
 `.release-lock` or partial cleanup for operator review. Keep evidence per the
 approved retention policy; handle `$BACKUP` separately; remove synthetic
@@ -1574,8 +1572,8 @@ for each checklist row, plus hashes and limitations. Suggested contents:
 - `preflight.txt`: date, OS/kernel, architecture, systemd PID 1/version
   `>=249`, cgroup2/BPF evidence, explicit absent/CONFLICT markers for
   Cloudflare tooling/env/config, outbound-network isolation evidence or
-  operator attestation, listener baseline, drop-in/enable-link conflict checks
-  and host revision/operator.
+  operator attestation, listener baseline, drop-in/enable-link and
+  negative-control-root conflict checks and host revision/operator.
 - `inputs.sha256`, `bundle.sha256`, `manifest-summary.json`,
   `components.json` digest, `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md`
   digest or validation summary, signed build receipt reference, public trust
@@ -1635,7 +1633,7 @@ fixture.
 
 | ID | Check and expected | Known locally/CI (not host) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
+| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths including both negative-control roots `$NEG` and `$NEG_INCOMPAT` | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
 | CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [ ] | [ ] | [x] | account/stat/find outputs |
 | CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor; five-argument attested first/repeat `install` is used; tampered manifest/signature, unsigned/missing sidecar, wrong-key and expired trust are refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, five-argument attested CLI install/refusal, symlink/alias/hardlink containment, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `attestation-inputs.sha256`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json`, `negative-unsigned.json`, `negative-tampered-signature.json`, `negative-wrong-key.json`, `negative-expired-trust.json` |
 | CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [ ] | [ ] | [x] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
@@ -1654,14 +1652,14 @@ fixture.
 | CH-17 | Rollback while stopped: ok true, links swap, re-render unit compared and daemon-reload only if changed, inspect/check pass, start with bounded health, retained turn and SQLite inode unchanged | Release/rollback tests; loopback rollback rehearsal | [ ] | [ ] | [x] | `rollback.json`, links, `unit-sync.txt`, `check-rollback.json`, `inspect-rollback.json`, `controller-active-rollback.txt`, `health-rollback.txt`, `turn-rollback.json`, inode |
 | CH-18 | Negative control (incompatible data version): a valid signed bundle installed against a separate state marker `data-version`=2 is refused with `Incompatible data version` before pointer switch; current, marker and SQLite inode remain unchanged | Release tests cover incompatible refusal locally; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-incompatible.json` |
 | CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation even with the valid detached signature/trust; current, state and inode remain unchanged | Manifest/release tests; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-corrupt.json` |
-| CH-20 | Negative control (same-version changed contents): host-mutated manifest with original signature is refused by detached attestation `subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; host procedure records attestation refusal before the release comparison | [ ] | [ ] | [x] | `negative-same-version.json` |
+| CH-20 | Negative control (same-version changed contents): appending whitespace/newline to `manifest.json` only keeps strict manifest/document validation passing, then the raw-byte detached attestation refuses with `Release attestation refused: subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; attested CLI whitespace-manifest refusal covered locally; host procedure records attestation refusal before the release comparison | [ ] | [ ] | [x] | `negative-same-version.json` |
 | CH-21 | Negative control (live/interrupted `.release-lock`): five-argument attested install and rollback are refused (`Release writer active or interrupted`), pointer/state/inode remain unchanged, no new lock is created and the known synthetic lock remains present; only that synthetic lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [ ] | [ ] | [x] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
 | CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [ ] | [ ] | [x] | `state-archive-sha256.txt`, `state-archive-list.txt`, `state-before-backup.txt`, quick_check |
 | CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [ ] | [ ] | [x] | `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` |
 | CH-24 | Unresolved-hold backup/restore — Not run (blocked until a hold-bearing standalone release exists): hold-bearing state preserves unresolved holds/unknowns/receipts exactly or semantically, never auto-releases/zeroes/settles/dispatches, fails closed when holds cannot be verified | Offline fixture has no production accounting/hold surface; blocked pending hold-bearing release | [ ] | [ ] | [x] | blocked/limitation note; never pass from synthetic turn |
 | CH-25 | Fresh-host restore if performed (otherwise record Not run/not applicable): matching verified bundle into new empty root, quiescent state restored owner-only, inspect/check pass, retained records and hold rule verified; same-host copy is not independent custody | Procedure only; no fresh-host restore evidence | [ ] | [ ] | [x] | fresh-host transcript or not-run reason |
 | CH-26 | Overlay removal clean baseline: fixture drop-in/dir and `fixture-binding.json` removed; synthetic conversation no longer served (`no_binding_code` != 200); pre-teardown redaction check passed; daemon-reload/restart with bounded health; DropInPaths/Environment absent; persisted state remains on disk | No real-host baseline claim yet | [ ] | [ ] | [x] | `overlay-removed.txt`, `overlay-probe.txt`, `redaction-check-pre.txt`, health |
-| CH-27 | Measured teardown/deletion bounds after approval: both units disabled/stopped confirmed inactive with MainPID 0 before deletion; enable links/drop-in dir/unit files removed and LoadState not-found; guarded removal and absence of `/var/lib/aboiteau-caddy` with expected owner/mode/no unexpected files and, if CH-05 was used, guarded removal/absence of `/var/lib/aboiteau`; certificate/key/config/CA/Caddy/root/neg/stage/scratch removed only if created; accounts removed only if created; no process; no TCP/UDP listeners on 8787/8443/2019; no pre-existing artifacts or real interrupted lock deleted; backup handled per retention; post-teardown redaction scan passed | Temporary-account activation/TLS teardown rehearsals; persistent-host teardown unproven | [ ] | [ ] | [x] | teardown outputs, `teardown-listeners.txt`, `teardown-unit-leftovers.txt`, `redaction-check.txt`, directory/account/process checks |
+| CH-27 | Measured teardown/deletion bounds after approval: both units disabled/stopped confirmed inactive with MainPID 0 before deletion; enable links/drop-in dir/unit files removed and LoadState not-found; guarded removal and absence of `/var/lib/aboiteau-caddy` with expected owner/mode/no unexpected files and, if CH-05 was used, guarded removal/absence of `/var/lib/aboiteau`; certificate/key/config/CA/Caddy/root, both negative-control roots `$NEG` and `$NEG_INCOMPAT` (including state/releases), stage/scratch removed only if created; accounts removed only if created; no process; no TCP/UDP listeners on 8787/8443/2019; no pre-existing artifacts or real interrupted lock deleted; backup handled per retention; post-teardown redaction scan passed | Temporary-account activation/TLS teardown rehearsals; persistent-host teardown unproven | [ ] | [ ] | [x] | teardown outputs, absence checks for both negative-control roots, `teardown-listeners.txt`, `teardown-unit-leftovers.txt`, `redaction-check.txt`, directory/account/process checks |
 | CH-28 | Evidence completeness/redaction: commands, outputs, hashes, pass/fail/not-run marks, failures/skips and limitations recorded; `grep -a` redaction scan finds no `$DEV`/`$READER`, token field, private-key marker, SQLite/archive/binary/backup artifact or raw backup/profile in `$EVIDENCE` before and after teardown; no secrets/private keys/content in public evidence; `$BACKUP` separate outside `$EVIDENCE` | Procedure defined only | [ ] | [ ] | [x] | evidence review, `redaction-check-pre.txt`, `redaction-check.txt` |
 
 ## Failure and stop rules

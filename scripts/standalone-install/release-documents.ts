@@ -30,6 +30,9 @@ export const standalonePackageEntries: ReadonlySet<string> = new Set(
   standalonePackages.map(item => `${item.name}@${item.version} ${item.license}`),
 )
 
+const sbomScope = "offline standalone release bundle: compiled executable, builder runtime and reviewed package inventory"
+const sbomLimits = "Package hashes cover package.json metadata; SQLite hash is not recorded; Bun third-party notices review pending; compiled binary is not rescanned"
+
 const label = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$/)
 const hex64 = z.string().regex(/^[0-9a-f]{64}$/)
 const revision = z.string().regex(/^[0-9a-f]{40}$/)
@@ -223,8 +226,8 @@ export function generateSBOM(options: {
         properties: [{ name: "aboiteau:role", value: "standalone-release" }],
       },
       properties: [
-        { name: "aboiteau:scope", value: "offline standalone release bundle: compiled executable, builder runtime and reviewed package inventory" },
-        { name: "aboiteau:limits", value: "Package hashes cover package.json metadata; SQLite hash is not recorded; Bun third-party notices review pending; compiled binary is not rescanned" },
+        { name: "aboiteau:scope", value: sbomScope },
+        { name: "aboiteau:limits", value: sbomLimits },
         { name: "aboiteau:target", value: `linux/${releaseTarget.arch}` },
       ],
     },
@@ -410,54 +413,66 @@ function componentByRef(sbom: ReleaseSbom, ref: string) {
   return sbom.components.find(component => component["bom-ref"] === ref)
 }
 
-function sameNames(actual: readonly string[], expected: readonly string[]) {
-  if (actual.length !== expected.length) return false
-  const sortedActual = [...actual].sort()
-  const sortedExpected = [...expected].sort()
-  return sortedActual.every((name, index) => name === sortedExpected[index])
+type ExpectedProperty = { name: string; value: string }
+
+function propertiesExact(properties: readonly { name: string; value: string }[] | undefined,
+  expected: readonly ExpectedProperty[]) {
+  if (!properties || properties.length !== expected.length) return false
+  const values = new Map<string, string>()
+  for (const entry of properties) {
+    if (values.has(entry.name)) return false
+    values.set(entry.name, entry.value)
+  }
+  return expected.every(item => values.get(item.name) === item.value)
 }
 
-function propertiesMatch(component: ReleaseSbom["components"][number] | undefined, expected: readonly string[]) {
-  return sameNames(component?.properties?.map(entry => entry.name) ?? [], expected)
+function propertiesMatch(component: ReleaseSbom["components"][number] | undefined,
+  expected: readonly ExpectedProperty[]) {
+  return propertiesExact(component?.properties, expected)
 }
 
 function checkSbomProperties(sbom: ReleaseSbom, manifest: ReleaseManifestView, errors: string[]) {
-  const names = sbom.metadata.properties.map(item => item.name)
-  if (!sameNames(names, ["aboiteau:limits", "aboiteau:scope", "aboiteau:target"])) errors.push("sbom properties")
+  const target = `linux/${manifest.target.arch}`
+  const expected: ExpectedProperty[] = [
+    { name: "aboiteau:scope", value: sbomScope },
+    { name: "aboiteau:limits", value: sbomLimits },
+    { name: "aboiteau:target", value: target },
+  ]
+  if (!propertiesExact(sbom.metadata.properties, expected)) errors.push("sbom properties")
   const targetProperty = sbom.metadata.properties.find(item => item.name === "aboiteau:target")
-  if (targetProperty?.value !== `linux/${manifest.target.arch}`) errors.push("sbom target")
-  for (const required of ["aboiteau:scope", "aboiteau:limits"]) {
-    if (!sbom.metadata.properties.some(item => item.name === required && item.value.length > 0)) errors.push("sbom " + required)
-  }
+  if (targetProperty?.value !== target) errors.push("sbom target")
 }
 
 function checkSbomGenerator(sbom: ReleaseSbom, errors: string[]) {
   const generator = sbom.metadata.tools.components[0]
   const valid = sbom.metadata.tools.components.length === 1 && generator?.name === "aboiteau-standalone-builder" &&
-    generator.version === "1" && generator.type === "application" &&
-    propertiesMatch(generator, ["aboiteau:generator"])
+    generator.version === "1" && generator.type === "application" && generator.hashes === undefined &&
+    propertiesMatch(generator, [{ name: "aboiteau:generator", value: "standalone-install/release-documents" }])
   if (!valid) errors.push("sbom generator")
 }
 
 function checkSbomHead(sbom: ReleaseSbom, manifest: ReleaseManifestView) {
   const errors: string[] = []
   const releaseMatches = sbom.metadata.component.version === manifest.version &&
-    sbom.metadata.component.name === "aboiteau"
+    sbom.metadata.component.name === "aboiteau" && sbom.metadata.component.hashes === undefined
   if (!releaseMatches) errors.push("sbom release")
-  if (!propertiesMatch(sbom.metadata.component, ["aboiteau:role"])) errors.push("sbom component properties")
+  if (!propertiesMatch(sbom.metadata.component, [{ name: "aboiteau:role", value: "standalone-release" }])) {
+    errors.push("sbom component properties")
+  }
   checkSbomProperties(sbom, manifest, errors)
   checkSbomGenerator(sbom, errors)
   return errors
 }
 
 function builderMatches(component: ReleaseSbom["components"][number] | undefined,
-  expected: { name: string; version: string; license: string; hash?: string; properties: readonly string[] }) {
+  expected: { name: string; version: string; license: string; hash?: string; properties: readonly ExpectedProperty[] }) {
   const { name, version, license, hash, properties } = expected
   if (!component || component.name !== name || component.version !== version || firstLicense(component) !== license) {
     return false
   }
   if (!propertiesMatch(component, properties)) return false
-  return hash === undefined || component.hashes?.[0]?.content === hash
+  if (hash === undefined) return component.hashes === undefined
+  return component.hashes?.length === 1 && component.hashes[0]?.content === hash
 }
 
 function checkSbomBuilder(sbom: ReleaseSbom, provenance: ReleaseProvenance, components: ReleaseComponents) {
@@ -466,12 +481,18 @@ function checkSbomBuilder(sbom: ReleaseSbom, provenance: ReleaseProvenance, comp
   const sqlite = componentByRef(sbom, "library/sqlite")
   const bunMatches = builderMatches(bun, {
     name: "Bun", version: components.bun.version, license: components.bun.license, hash: components.bun.sha256,
-    properties: ["aboiteau:role", "aboiteau:thirdPartyNotices"],
+    properties: [
+      { name: "aboiteau:role", value: "builder-runtime" },
+      { name: "aboiteau:thirdPartyNotices", value: components.bun.thirdPartyNotices },
+    ],
   })
   if (!bunMatches) errors.push("sbom bun")
   const sqliteMatches = builderMatches(sqlite, {
     name: "SQLite", version: components.sqlite.version, license: components.sqlite.license,
-    properties: ["aboiteau:hash", "aboiteau:role"],
+    properties: [
+      { name: "aboiteau:role", value: "embedded-database" },
+      { name: "aboiteau:hash", value: "not-recorded" },
+    ],
   })
   if (!sqliteMatches) errors.push("sbom sqlite")
   if (provenance.builder.bun.version !== bun?.version || provenance.builder.sqlite.version !== sqlite?.version) {
@@ -483,12 +504,14 @@ function checkSbomBuilder(sbom: ReleaseSbom, provenance: ReleaseProvenance, comp
 function packageComponentMatches(component: ReleaseSbom["components"][number] | undefined,
   item: StandalonePackage, components: ReleaseComponents) {
   const key = `${item.name}@${item.version}`
-  const matches = builderMatches(component, {
+  return builderMatches(component, {
     name: item.name, version: item.version, license: item.license,
-    properties: ["aboiteau:hashScope", "aboiteau:releaseInput"],
+    hash: components.packageHashes[key],
+    properties: [
+      { name: "aboiteau:hashScope", value: "package.json" },
+      { name: "aboiteau:releaseInput", value: "standalone-package-pin" },
+    ],
   })
-  if (!matches) return false
-  return component?.hashes?.[0]?.content === components.packageHashes[key]
 }
 
 function matrixPinMatches(item: StandalonePackage, pin: string | undefined) {
@@ -518,7 +541,8 @@ function executableMatches(component: ReleaseSbom["components"][number] | undefi
   executable: ReleaseManifestView["files"][number] | undefined, releaseVersion: string) {
   if (!component || !executable) return false
   return component.name === "aboiteau" && component.version === releaseVersion &&
-    component.hashes?.[0]?.content === executable.sha256 && propertiesMatch(component, ["aboiteau:path"])
+    component.hashes?.length === 1 && component.hashes[0]?.content === executable.sha256 &&
+    propertiesMatch(component, [{ name: "aboiteau:path", value: "bin/aboiteau" }])
 }
 
 function checkSbomComponents(sbom: ReleaseSbom, manifest: ReleaseManifestView, provenance: ReleaseProvenance,

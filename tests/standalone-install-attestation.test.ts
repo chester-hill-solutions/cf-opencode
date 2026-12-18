@@ -352,6 +352,14 @@ test("provenance, SBOM, components and release notes reject strict schema and co
     { metadata: { ...bundle.sbom.metadata, properties: bundle.sbom.metadata.properties.filter(item => item.name !== "aboiteau:limits") } },
     { metadata: { ...bundle.sbom.metadata, properties: [...bundle.sbom.metadata.properties, ...bundle.sbom.metadata.properties.slice(0, 1)] } },
     { metadata: { ...bundle.sbom.metadata, properties: [...bundle.sbom.metadata.properties, { name: "aboiteau:extra", value: "extra" }] } },
+    { metadata: { ...bundle.sbom.metadata, properties: bundle.sbom.metadata.properties.map(item =>
+      item.name === "aboiteau:scope" ? { ...item, value: "altered scope" } : item) } },
+    { metadata: { ...bundle.sbom.metadata, properties: bundle.sbom.metadata.properties.map(item =>
+      item.name === "aboiteau:limits" ? { ...item, value: "altered limits" } : item) } },
+    { metadata: { ...bundle.sbom.metadata, component: { ...bundle.sbom.metadata.component,
+      properties: [{ name: "aboiteau:role", value: "altered-role" }] } } },
+    { metadata: { ...bundle.sbom.metadata, component: { ...bundle.sbom.metadata.component,
+      hashes: [{ alg: "SHA-256", content: hash("release") }] } } },
     { components: bundle.sbom.components.slice(0, -1) },
     { components: bundle.sbom.components.map((component, index) => index === bundle.sbom.components.length - 1
       ? { ...component, version: "9.9.9" } : component) },
@@ -365,6 +373,21 @@ test("provenance, SBOM, components and release notes reject strict schema and co
     { components: bundle.sbom.components.map((component, index) => index === 0
       ? { ...component, properties: [...(component.properties ?? []), { name: "aboiteau:extra", value: "extra" }] }
       : component) },
+    { components: bundle.sbom.components.map(component => component["bom-ref"] === "bin/aboiteau"
+      ? { ...component, properties: [{ name: "aboiteau:path", value: "bin/other" }] } : component) },
+    { components: bundle.sbom.components.map(component => component["bom-ref"] === "builder/bun"
+      ? { ...component, properties: component.properties?.map(item => item.name === "aboiteau:thirdPartyNotices"
+        ? { ...item, value: "reviewed" } : item) } : component) },
+    { components: bundle.sbom.components.map(component => component["bom-ref"] === "library/sqlite"
+      ? { ...component, hashes: [{ alg: "SHA-256", content: hash("sqlite") }] } : component) },
+    { components: bundle.sbom.components.map(component => component["bom-ref"] === "library/sqlite"
+      ? { ...component, properties: component.properties?.map(item => item.name === "aboiteau:hash"
+        ? { ...item, value: "recorded" } : item) } : component) },
+    { components: bundle.sbom.components.map(component => component["bom-ref"] === "pkg/jose@6.2.17"
+      ? { ...component, properties: [
+        { name: "aboiteau:hashScope", value: "binary" },
+        { name: "aboiteau:releaseInput", value: "standalone-package-pin" },
+      ] } : component) },
   ]) {
     expect(sbom(change).ok).toBe(false)
   }
@@ -560,6 +583,13 @@ test("five-argument CLI install verifies attestation and refuses before any stat
     expect(refused.exit).toBe(1)
     await expect(lstat(freshRoot)).rejects.toThrow()
   }
+  await writeFile(join(bundle.dir, "manifest.json"), bundle.manifestText + "\n")
+  const whitespaceRefusal = await releaseCli(["install", root, bundle.dir, signaturePath, trustPath])
+  expect(whitespaceRefusal.exit).toBe(1)
+  expect(whitespaceRefusal.err).toContain("Release attestation refused: subject digest mismatch")
+  expect(await readlink(join(root, "current"))).toBe(current)
+  expect((await lstat(database)).ino).toBe(inode)
+  await expect(lstat(join(root, ".release-lock"))).rejects.toThrow()
 }, 30000)
 
 test("signed documented bundles still activate through the release lifecycle", async () => {
