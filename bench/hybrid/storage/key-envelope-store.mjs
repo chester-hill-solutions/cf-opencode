@@ -1,18 +1,13 @@
-// Synthetic file-backed lineage/archive stores, serialized revision CAS and crash-resumable
-// rewrap workflow for the #461 key-envelope reference fixture. No production wiring or custody claim.
-import { randomUUID } from "node:crypto"
-import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
-  rmSync, unlinkSync, writeFileSync,
-} from "node:fs"
+import { rmSync } from "node:fs"
 import { join } from "node:path"
+import { CustodyRefusalError, idValue, integerValue, refuse } from "./custody-floor-schema.mjs"
 import {
-  CustodyRefusalError, exact, idValue, integerValue, literal, refuse,
-} from "./custody-floor-schema.mjs"
+  assertPrivateDirectory, readJsonFile, syncDirectory, withFileLock, writeJsonAtomic,
+} from "./key-envelope-store-io.mjs"
 import {
   KEY_ENVELOPE_FORMATS, KEY_ENVELOPE_SYNTHETIC_LABEL, bytesDigest, custodyDigest,
   decryptStoredArchiveRecord, encodeBase64, restoreStoredArchiveRecord, validateArchiveRecord,
-  validateArchiveStore, validateLineageLog, validateRewrapJournal, verifyKeyEnvelope, verifyKeyLineage,
+  validateArchiveStore, validateLineageLogShape, validateRewrapJournal, verifyKeyEnvelope, verifyKeyLineage,
 } from "./key-envelope.mjs"
 
 export const KEY_LINEAGE_STORE_FILE = "key-lineage.json"
@@ -21,9 +16,6 @@ export const REWRAP_JOURNAL_FILE = "archive-rewrap.json"
 
 const LINEAGE_LOCK_FILE = ".key-lineage.lock"
 const ARCHIVE_LOCK_FILE = ".archive-store.lock"
-const LOCK_MAX_BYTES = 512
-const LOCK_TIMEOUT_MS = 5_000
-const MAX_STORE_BYTES = 8 * 1024 * 1024
 
 export class FixtureInterruptionError extends Error {
   constructor(window) {
@@ -35,160 +27,6 @@ export class FixtureInterruptionError extends Error {
 }
 
 function fixtureCrash(window) { throw new FixtureInterruptionError(window) }
-
-function assertPrivateDirectory(root, label) {
-  if (typeof root !== "string" || root.length === 0) refuse(`${label} directory is required`)
-  const stat = lstatSync(root, { throwIfNoEntry: false })
-  if (!stat || stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== process.getuid?.() ||
-    (stat.mode & 0o077) !== 0) refuse(`${label} directory must be an owned private directory`)
-}
-
-function syncDirectory(path) {
-  const descriptor = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-  try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
-}
-
-/** Open a private file with O_NOFOLLOW and validate the opened inode via fstat before reading. */
-function readPrivateText(file, label, maxBytes) {
-  let descriptor
-  try {
-    descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW)
-  } catch (error) {
-    if (error?.code === "ENOENT") return null
-    refuse(`${label} file is unavailable or unsafe`)
-  }
-  try {
-    const stat = fstatSync(descriptor)
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 ||
-      stat.size > maxBytes) refuse(`${label} file is unsafe`)
-    try {
-      return readFileSync(descriptor, "utf8")
-    } catch {
-      refuse(`${label} file is malformed`)
-    }
-  } finally {
-    closeSync(descriptor)
-  }
-}
-
-function readJsonFile(file, label) {
-  const text = readPrivateText(file, label, MAX_STORE_BYTES)
-  if (text === null) return null
-  try { return JSON.parse(text) } catch { refuse(`${label} file is malformed`) }
-}
-
-function writeJsonAtomic(root, file, value, label) {
-  assertPrivateDirectory(root, label)
-  const body = `${JSON.stringify(value)}\n`
-  const temporary = join(root, `.${label}-${process.pid}-${randomUUID()}.tmp`)
-  writeFileSync(temporary, body, { flag: "wx", mode: 0o600 })
-  const descriptor = openSync(temporary, "r")
-  try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
-  try {
-    renameSync(temporary, file)
-    syncDirectory(root)
-  } finally {
-    rmSync(temporary, { force: true })
-  }
-}
-
-function lockBody(token) {
-  return JSON.stringify({ version: 1, pid: process.pid, token, acquiredAt: Date.now() })
-}
-
-function parseLockMetadata(text, label) {
-  let parsed
-  try { parsed = JSON.parse(text) }
-  catch { refuse(`${label} lock is malformed`) }
-  exact(parsed, ["version", "pid", "token", "acquiredAt"], `${label} lock`)
-  literal(parsed.version, 1, `${label} lock version`)
-  integerValue(parsed.pid, `${label} lock pid`, 1)
-  idValue(parsed.token, `${label} lock token`)
-  integerValue(parsed.acquiredAt, `${label} lock acquiredAt`, 0)
-  return parsed
-}
-
-function readLockMetadata(lockPath, label) {
-  const text = readPrivateText(lockPath, `${label} lock`, LOCK_MAX_BYTES)
-  return text === null ? null : parseLockMetadata(text, label)
-}
-
-function processIsAlive(pid) {
-  if (pid === process.pid) return true
-  try { process.kill(pid, 0); return true }
-  catch (error) { return error?.code === "EPERM" }
-}
-
-async function recoverStaleLock(root, lockPath, existing, label) {
-  const guardPath = `${lockPath}.recovery`
-  try {
-    mkdirSync(guardPath, { mode: 0o700 })
-    writeFileSync(join(guardPath, "owner.json"), lockBody(randomUUID()), { flag: "wx", mode: 0o600 })
-  } catch (error) {
-    if (error?.code === "EEXIST") {
-      let owner = null
-      try {
-        const text = readPrivateText(join(guardPath, "owner.json"), `${label} lock recovery`, LOCK_MAX_BYTES)
-        owner = text === null ? null : parseLockMetadata(text, label)
-      } catch { owner = null }
-      if (owner && !processIsAlive(owner.pid)) {
-        rmSync(guardPath, { recursive: true, force: true })
-        syncDirectory(root)
-      }
-      return false
-    }
-    refuse(`${label} lock recovery guard could not be created`)
-  }
-  try {
-    assertPrivateDirectory(root, label)
-    const current = readLockMetadata(lockPath, label)
-    if (!current) return true
-    if (current.token !== existing.token || current.pid !== existing.pid) return true
-    try { unlinkSync(lockPath) }
-    catch (error) { if (error?.code !== "ENOENT") refuse(`${label} stale lock could not be removed`) }
-    syncDirectory(root)
-    return true
-  } finally {
-    rmSync(guardPath, { recursive: true, force: true })
-    syncDirectory(root)
-  }
-}
-
-async function withFileLock(root, lockName, label, operation) {
-  assertPrivateDirectory(root, label)
-  const lockPath = join(root, lockName)
-  const token = randomUUID()
-  const body = lockBody(token)
-  const deadline = Date.now() + LOCK_TIMEOUT_MS
-  for (;;) {
-    try {
-      writeFileSync(lockPath, body, { flag: "wx", mode: 0o600 })
-      break
-    } catch (error) {
-      if (error?.code !== "EEXIST") refuse(`${label} lock could not be created`)
-      const existing = readLockMetadata(lockPath, label)
-      if (existing && !processIsAlive(existing.pid)) {
-        const recovered = await recoverStaleLock(root, lockPath, existing, label)
-        if (recovered) continue
-      }
-      if (Date.now() > deadline) refuse(`${label} is locked by another operation`)
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-  }
-  try {
-    return await operation()
-  } finally {
-    let current = null
-    try { current = readLockMetadata(lockPath, label) } catch { current = null }
-    if (current && current.token === token && current.pid === process.pid) {
-      try { unlinkSync(lockPath) }
-      catch (error) { if (error?.code !== "ENOENT") refuse(`${label} lock could not be released`) }
-      syncDirectory(root)
-    } else if (current) {
-      refuse(`${label} lock ownership was lost`)
-    }
-  }
-}
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value))
@@ -210,7 +48,7 @@ export async function openKeyLineageStore(root) {
   function readUnlocked() {
     const parsed = readJsonFile(file, "key lineage store")
     if (!parsed) return null
-    validateLineageLog(parsed)
+    validateLineageLogShape(parsed)
     return { log: parsed, digest: custodyDigest(parsed) }
   }
 
@@ -245,7 +83,7 @@ export async function openKeyLineageStore(root) {
         refuse("stale key lineage revision")
       }
       const nextLog = await update(current?.log ?? null)
-      validateLineageLog(nextLog)
+      validateLineageLogShape(nextLog)
       const resolvedPurpose = purpose ?? nextLog.records[0]?.purpose
       await verifyKeyLineage(nextLog, {
         trustAnchors, expected, now, ...(resolvedPurpose ? { purpose: resolvedPurpose } : {}),
@@ -469,44 +307,42 @@ export async function openArchiveStore(root) {
     return [...store.active, ...store.backups]
   }
 
-  async function putActive(record, options = {}) {
+  function applyAddActive(store, record) {
+    const existing = store.active.find(item => item.archiveID === record.archiveID)
+    if (existing) {
+      if (custodyDigest(existing) === custodyDigest(record)) return store
+      refuse("active archive already exists with different contents")
+    }
+    store.active.push(cloneJson(record))
+    store.head.push(headEntryOf(record))
+    return store
+  }
+
+  /** Public protected write: requires a lineage fence and holds archive->lineage locks across verify+commit. */
+  async function putActive(record, options) {
     validateArchiveRecord(record)
-    return withFileLock(root, ARCHIVE_LOCK_FILE, "archive store", async () => {
-      if (options?.lineageStore !== undefined) {
-        if (!options.trustAnchors || !options.expected || options.now === undefined) {
-          refuse("archive write lineage fence is malformed")
-        }
-        const verifyWrite = async lineageLog => {
-          await verifyKeyEnvelope({
-            envelope: record.envelope, lineage: lineageLog, trustAnchors: options.trustAnchors,
-            expected: options.expected, now: options.now, mode: "write",
-          })
-        }
-        if (typeof options.lineageStore.withLock === "function") {
-          await options.lineageStore.withLock(lockedLineage => {
-            const snapshot = lockedLineage.read()
-            if (!snapshot) refuse("key lineage store is empty")
-            return verifyWrite(snapshot.log)
-          })
-        } else {
-          const snapshot = options.lineageStore.read()
-          if (!snapshot) refuse("key lineage store is empty")
-          await verifyWrite(snapshot.log)
-        }
-      }
-      return commitUnlocked({
-        update: store => {
-          const existing = store.active.find(item => item.archiveID === record.archiveID)
-          if (existing) {
-            if (custodyDigest(existing) === custodyDigest(record)) return store
-            refuse("active archive already exists with different contents")
-          }
-          store.active.push(cloneJson(record))
-          store.head.push(headEntryOf(record))
-          return store
-        },
-      })
-    })
+    if (!options || options.lineageStore === undefined || !options.trustAnchors ||
+      !options.expected || options.now === undefined) {
+      refuse("archive write lineage fence is required")
+    }
+    if (typeof options.lineageStore.withLock !== "function") refuse("archive write lineage fence is malformed")
+    return withFileLock(root, ARCHIVE_LOCK_FILE, "archive store", () =>
+      options.lineageStore.withLock(async lockedLineage => {
+        const snapshot = lockedLineage.read()
+        if (!snapshot) refuse("key lineage store is empty")
+        await verifyKeyEnvelope({
+          envelope: record.envelope, lineage: snapshot.log, trustAnchors: options.trustAnchors,
+          expected: options.expected, now: options.now, mode: "write",
+        })
+        return commitUnlocked({ update: store => applyAddActive(store, record) })
+      }))
+  }
+
+  /** Explicit test-only setup write bypassing the protected lineage fence. */
+  async function seedActiveRecordForTest(record) {
+    validateArchiveRecord(record)
+    return withFileLock(root, ARCHIVE_LOCK_FILE, "archive store", () =>
+      commitUnlocked({ update: store => applyAddActive(store, record) }))
   }
 
   async function markVerified(input = {}) {
@@ -555,7 +391,8 @@ export async function openArchiveStore(root) {
 
   return Object.freeze({
     root, file, journalFile, read, commit, getActive, getBackup, listBackups, listRetainedRecords,
-    putActive, markVerified, releaseBackup, readJournal, writeJournal, clearJournal, withExclusive,
+    putActive, seedActiveRecordForTest, markVerified, releaseBackup, readJournal, writeJournal,
+    clearJournal, withExclusive,
   })
 }
 
@@ -597,16 +434,21 @@ async function readCurrentLineage(deps) {
   return snapshot.log
 }
 
-async function verifyStagedJournal(deps, journal, lineage) {
-  const verified = await verifyKeyEnvelope({
-    envelope: journal.stagedRecord.envelope, lineage, trustAnchors: deps.trustAnchors,
-    expected: deps.expected, now: deps.now, mode: "write",
-  })
+function assertJournalLineageBinding(journal, verified) {
   if (verified.keyID !== journal.stagedRecord.envelope.keyID ||
     verified.lineageDigest !== journal.lineageDigest ||
     verified.lineageRevision !== journal.lineageRevision) {
-    refuse("archive rewrap journal lineage binding differs from active lineage")
+    refuse("archive rewrap journal lineage binding differs from verified lineage")
   }
+}
+
+async function verifyStagedJournal(deps, journal, lineage, mode) {
+  if (!["read", "write"].includes(mode)) refuse("staged journal verification mode is unsupported")
+  const verified = await verifyKeyEnvelope({
+    envelope: journal.stagedRecord.envelope, lineage, trustAnchors: deps.trustAnchors,
+    expected: deps.expected, now: deps.now, mode,
+  })
+  assertJournalLineageBinding(journal, verified)
   let decrypted
   try {
     decrypted = await decryptStoredArchiveRecord({
@@ -623,9 +465,18 @@ async function verifyStagedJournal(deps, journal, lineage) {
   return decrypted.plaintext
 }
 
+async function verifyStagedWriteEligibility(deps, journal, lineage) {
+  const verified = await verifyKeyEnvelope({
+    envelope: journal.stagedRecord.envelope, lineage, trustAnchors: deps.trustAnchors,
+    expected: deps.expected, now: deps.now, mode: "write",
+  })
+  assertJournalLineageBinding(journal, verified)
+}
+
 async function completePublishedRewrap(deps, journal, resumed) {
   const lineage = await readCurrentLineage(deps)
-  const plaintext = await verifyStagedJournal(deps, journal, lineage)
+  // Publication already happened: read-mode semantics allow an authenticated rotated key.
+  const plaintext = await verifyStagedJournal(deps, journal, lineage, "read")
   const { store } = deps.locked.read()
   const active = store.active.find(record => record.archiveID === journal.archiveID)
   if (!active || active.revisionNumber !== journal.toRevision ||
@@ -661,41 +512,70 @@ async function publishStagedRewrap(deps, journal, resumed) {
       plaintextSHA256: bytesDigest(current.plaintext), changed: false, alreadyComplete: true,
     }
   }
-  // Re-verify staged signature/scope/expiry/revocation/active-write-lineage and decrypt before any write.
-  await verifyStagedJournal(deps, journal, lineage)
   const alreadyPublished = Boolean(active && active.revisionNumber === journal.toRevision &&
     custodyDigest(active) === custodyDigest(journal.stagedRecord))
-  if (!alreadyPublished) {
-    if (!active || active.revisionNumber !== journal.fromRevision) {
-      refuse("archive store state is incompatible with the staged rewrap journal")
+  if (alreadyPublished) {
+    // Crash after archive commit before journal phase update: read-mode verification reconciles it.
+    await verifyStagedJournal(deps, journal, lineage, "read")
+    if (journal.phase === "staged") {
+      const published = { ...journal, phase: "published", updatedAt: deps.now }
+      validateRewrapJournal(published)
+      await deps.locked.writeJournal(published)
+      if (deps.crashHook) await deps.crashHook("after-publish")
+      return completePublishedRewrap(deps, published, resumed)
     }
-    if (journal.phase === "published") refuse("archive store state is incompatible with the published rewrap journal")
-    if (deps.crashHook) await deps.crashHook("before-publish")
-    await deps.locked.commit({
-      update: candidate => {
-        const oldActive = candidate.active.find(record => record.archiveID === journal.archiveID)
-        if (!oldActive || oldActive.revisionNumber !== journal.fromRevision) {
-          refuse("archive rewrap source revision changed before publication")
-        }
-        if (!candidate.backups.some(record =>
-          record.archiveID === journal.archiveID && record.revisionNumber === oldActive.revisionNumber)) {
-          candidate.backups.push(cloneJson(oldActive))
-        }
-        candidate.active = candidate.active.filter(record => record.archiveID !== journal.archiveID)
-        candidate.active.push(cloneJson(journal.stagedRecord))
-        candidate.head = candidate.head.filter(entry => entry.archiveID !== journal.archiveID)
-        candidate.head.push(headEntryOf(journal.stagedRecord))
-        return candidate
-      },
-    })
+    return completePublishedRewrap(deps, journal, resumed)
   }
-  if (journal.phase === "staged") {
-    const published = { ...journal, phase: "published", updatedAt: deps.now }
-    validateRewrapJournal(published)
-    await deps.locked.writeJournal(published)
-    if (deps.crashHook) await deps.crashHook("after-publish")
+  if (!active || active.revisionNumber !== journal.fromRevision) {
+    refuse("archive store state is incompatible with the staged rewrap journal")
   }
-  return completePublishedRewrap(deps, { ...journal, phase: "published" }, resumed)
+  if (journal.phase !== "staged") refuse("archive store state is incompatible with the published rewrap journal")
+  // Read-mode verification catches tamper/expiry/revocation with zero writes before any transition.
+  await verifyStagedJournal(deps, journal, lineage, "read")
+  try {
+    await verifyStagedWriteEligibility(deps, journal, lineage)
+  } catch (error) {
+    if (error instanceof CustodyRefusalError && /not active for new writes/.test(error.message)) {
+      // Lineage rotated away from the staged key; discard the stale unpublished journal only after
+      // confirming the retained active revision is still readable.
+      const current = await decryptStoredArchiveRecord({
+        record: active, lineage, trustAnchors: deps.trustAnchors, expected: deps.expected,
+        now: deps.now, unwrapDataKey: deps.unwrapDataKey,
+      })
+      await deps.locked.clearJournal()
+      return {
+        status: "already-complete", synthetic: true, label: KEY_ENVELOPE_SYNTHETIC_LABEL,
+        archiveID: journal.archiveID, revisionNumber: active.revisionNumber, keyID: active.envelope.keyID,
+        archiveDigest: active.envelope.archive.sha256, envelopeDigest: custodyDigest(active.envelope),
+        plaintextSHA256: bytesDigest(current.plaintext), changed: false, alreadyComplete: true,
+        staleJournalDiscarded: true,
+      }
+    }
+    throw error
+  }
+  if (deps.crashHook) await deps.crashHook("before-publish")
+  await deps.locked.commit({
+    update: candidate => {
+      const oldActive = candidate.active.find(record => record.archiveID === journal.archiveID)
+      if (!oldActive || oldActive.revisionNumber !== journal.fromRevision) {
+        refuse("archive rewrap source revision changed before publication")
+      }
+      if (!candidate.backups.some(record =>
+        record.archiveID === journal.archiveID && record.revisionNumber === oldActive.revisionNumber)) {
+        candidate.backups.push(cloneJson(oldActive))
+      }
+      candidate.active = candidate.active.filter(record => record.archiveID !== journal.archiveID)
+      candidate.active.push(cloneJson(journal.stagedRecord))
+      candidate.head = candidate.head.filter(entry => entry.archiveID !== journal.archiveID)
+      candidate.head.push(headEntryOf(journal.stagedRecord))
+      return candidate
+    },
+  })
+  const published = { ...journal, phase: "published", updatedAt: deps.now }
+  validateRewrapJournal(published)
+  await deps.locked.writeJournal(published)
+  if (deps.crashHook) await deps.crashHook("after-publish")
+  return completePublishedRewrap(deps, published, resumed)
 }
 
 /**
@@ -787,7 +667,7 @@ export async function resumeArchiveRewrap(options = {}) {
       plaintextDigest: bytesDigest(oldDecrypted.plaintext), updatedAt: now,
     }
     validateRewrapJournal(journal)
-    await verifyStagedJournal(deps, journal, lineage)
+    await verifyStagedJournal(deps, journal, lineage, "write")
     await locked.writeJournal(journal)
     if (crashHook) await crashHook("after-stage-write")
     return publishStagedRewrap(deps, journal, false)

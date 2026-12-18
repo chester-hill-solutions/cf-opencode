@@ -352,7 +352,11 @@ export function generateFreshArchiveDataKey(): Promise<CryptoKey>
 export function validateKeyWrap(value: unknown): KeyWrapV1
 export function validateKeyEnvelope(value: unknown): ArchiveKeyEnvelopeV1
 export function validateLegacyKeyMapping(value: unknown): LegacyKeyMappingV1
-export function validateLineageLog(value: unknown): KeyLineageLogV1
+export function validateLineageLog(
+  value: unknown,
+  expectedPurpose?: "archive-encryption" | "vault-credential-encryption",
+): KeyLineageLogV1
+export function validateLineageLogShape(value: unknown): KeyLineageLogV1
 export function validateArchiveRecord(value: unknown): EnvelopeArchiveRecordV1
 export function validateArchiveStore(value: unknown): ArchiveStoreV1
 export function validateRewrapJournal(value: unknown): RewrapJournalV1

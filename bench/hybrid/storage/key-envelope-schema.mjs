@@ -182,17 +182,27 @@ export function validateLegacyKeyMapping(value) {
   return value
 }
 
-export function validateLineageLog(value, expectedPurpose) {
+function validateLineageLogRecords(value, validateRecord) {
   exact(value, ["format", "version", "records"], "key lineage log")
   literal(value.format, KEY_ENVELOPE_FORMATS.lineageLog, "key lineage log format")
   literal(value.version, 1, "key lineage log version")
   if (!Array.isArray(value.records) || value.records.length === 0 ||
     value.records.length > KEY_ENVELOPE_LIMITS.maxRecords) refuse("key lineage log records are invalid")
-  for (const record of value.records) {
-    if (expectedPurpose === undefined) validateKeyLineageShape(record)
-    else validateKeyLineage(record, expectedPurpose)
-  }
+  for (const record of value.records) validateRecord(record)
   return value
+}
+
+/** Purpose-scoped lineage log validation defaulting to archive purpose. */
+export function validateLineageLog(value, expectedPurpose = "archive-encryption") {
+  if (expectedPurpose !== "archive-encryption" && expectedPurpose !== "vault-credential-encryption") {
+    refuse("key lineage required purpose is unsupported")
+  }
+  return validateLineageLogRecords(value, record => validateKeyLineage(record, expectedPurpose))
+}
+
+/** Explicit shape-only lineage log validation for storage reads before purpose verification. */
+export function validateLineageLogShape(value) {
+  return validateLineageLogRecords(value, validateKeyLineageShape)
 }
 
 export function validateArchiveRecord(value) {

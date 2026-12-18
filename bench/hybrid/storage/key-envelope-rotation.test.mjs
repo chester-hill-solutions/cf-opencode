@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { readFile, rename, stat, symlink, writeFile } from "node:fs/promises"
+import { readFile, readdir, rename, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
   custodyDigest, decryptStoredArchiveRecord, verifyKeyLineage,
@@ -33,7 +33,9 @@ async function setupStoredStack(prefix, options = {}) {
   const archiveStore = await openArchiveStore(stack.archiveRoot)
   const plaintext = options.plaintext ?? enc.encode("stored synthetic archive payload")
   const sealed = await createSealedArchiveRecord(stack, { plaintext })
-  await archiveStore.putActive(sealed.record)
+  await archiveStore.putActive(sealed.record, {
+    lineageStore, trustAnchors: stack.trustAnchors, expected: scope, now,
+  })
   return { stack, lineageStore, archiveStore, sealed, plaintext, initial: lineageStore.read() }
 }
 
@@ -404,7 +406,8 @@ test("T9 tampered, expired, revoked or rotated staged journals refuse with byte-
   expect(await readFile(revoked.archiveStore.file)).toEqual(revokedStoreBefore)
   expect(await readFile(revoked.archiveStore.journalFile)).toEqual(revokedJournalBefore)
 
-  // Lineage rotated from B to C between staging and resume.
+  // Lineage rotated from B to C between staging and resume: stale unpublished journal is discarded
+  // only after confirming the retained active revision is still readable.
   const rotated = await stageRewrapWithCrash("ke-t9-journal-rotated-")
   const rotatedDigest = rotated.lineageStore.read().digest
   await rotateKeyLineage({
@@ -413,16 +416,22 @@ test("T9 tampered, expired, revoked or rotated staged journals refuse with byte-
     trustAnchors: rotated.stack.trustAnchors, expected: scope, now,
   })
   const rotatedStoreBefore = await readFile(rotated.archiveStore.file)
-  const rotatedJournalBefore = await readFile(rotated.archiveStore.journalFile)
-  await expect(resumeArchiveRewrap({
+  const rotatedResult = await resumeArchiveRewrap({
     archiveStore: rotated.archiveStore, lineageStore: rotated.lineageStore,
     authority: rotated.stack.authority, trustAnchors: rotated.stack.trustAnchors,
     expected: scope, now, unwrapDataKey: rotated.stack.recoveryCustody.unwrapDataKey,
     archiveID: KEY_FIXTURE_IDS.archiveID, envelopeExpiresAt: rotated.expiresAt,
-  })).rejects.toThrow(/not active for new writes|rotated/)
+  })
+  expect(rotatedResult.status).toBe("already-complete")
+  expect(rotatedResult.revisionNumber).toBe(1)
+  expect(rotatedResult.keyID).toBe(KEY_FIXTURE_IDS.keyA)
+  expect(rotatedResult.staleJournalDiscarded).toBe(true)
+  expect(rotated.archiveStore.readJournal()).toBeNull()
   expect(await readFile(rotated.archiveStore.file)).toEqual(rotatedStoreBefore)
-  expect(await readFile(rotated.archiveStore.journalFile)).toEqual(rotatedJournalBefore)
-  expect(rotated.archiveStore.getActive(KEY_FIXTURE_IDS.archiveID).revisionNumber).toBe(1)
+  const rotatedOldActive = rotated.archiveStore.getActive(KEY_FIXTURE_IDS.archiveID)
+  expect(rotatedOldActive.revisionNumber).toBe(1)
+  expect((await decryptRecord(rotated.stack, rotated.lineageStore.read().log, rotatedOldActive)).plaintext)
+    .toEqual(rotated.plaintext)
 })
 
 test("fresh first-run rewrap reports resumed false while persisted journal paths report resumed true", async () => {
@@ -660,4 +669,120 @@ test("stale dead-pid locks recover and symlinked private store files are refused
   await rename(lineageStore.file, moved)
   await symlink(moved, lineageStore.file)
   expect(() => lineageStore.read()).toThrow(/file is unavailable or unsafe/)
+})
+
+test("after-publish crash remains resumable after B to C rotation and allows old key retirement", async () => {
+  const scenario = await setupStoredStack("ke-t10-after-publish-rotate-", {
+    plaintext: enc.encode("after publish rotated lineage payload"),
+  })
+  await rotateToB(scenario)
+  const crash = await resumeArchiveRewrap({
+    archiveStore: scenario.archiveStore, lineageStore: scenario.lineageStore,
+    authority: scenario.stack.authority, trustAnchors: scenario.stack.trustAnchors,
+    expected: scope, now, unwrapDataKey: scenario.stack.recoveryCustody.unwrapDataKey,
+    archiveID: KEY_FIXTURE_IDS.archiveID, envelopeExpiresAt: scenario.stack.times.expiresAt,
+    crashHook: async window => { if (window === "after-publish") throw new FixtureInterruptionError(window) },
+  }).catch(error => error)
+  expect(crash).toBeInstanceOf(FixtureInterruptionError)
+  expect(scenario.archiveStore.readJournal().phase).toBe("published")
+  const digestBeforeRotation = scenario.lineageStore.read().digest
+  await rotateKeyLineage({
+    store: scenario.lineageStore, authority: scenario.stack.authority,
+    expectedDigest: digestBeforeRotation, newKeyID: KEY_FIXTURE_IDS.keyC,
+    issuedAt: KEY_FIXTURE_TIMES.secondRotationAt, trustAnchors: scenario.stack.trustAnchors,
+    expected: scope, now,
+  })
+  const resumed = await resumeArchiveRewrap({
+    archiveStore: scenario.archiveStore, lineageStore: scenario.lineageStore,
+    authority: scenario.stack.authority, trustAnchors: scenario.stack.trustAnchors,
+    expected: scope, now, unwrapDataKey: scenario.stack.recoveryCustody.unwrapDataKey,
+    archiveID: KEY_FIXTURE_IDS.archiveID, envelopeExpiresAt: scenario.stack.times.expiresAt,
+  })
+  expect(resumed.status).toBe("verified")
+  expect(resumed.resumed).toBe(true)
+  expect(resumed.toRevision).toBe(2)
+  expect(resumed.toKeyID).toBe(KEY_FIXTURE_IDS.keyB)
+  expect(scenario.archiveStore.readJournal()).toBeNull()
+  const active = scenario.archiveStore.getActive(KEY_FIXTURE_IDS.archiveID)
+  expect(active.revisionNumber).toBe(2)
+  expect(active.envelope.keyID).toBe(KEY_FIXTURE_IDS.keyB)
+  const released = await scenario.archiveStore.releaseBackup({
+    archiveID: KEY_FIXTURE_IDS.archiveID, revisionNumber: 1,
+  })
+  expect(released.changed).toBe(true)
+  const retired = await retireKeyLineage({
+    lineageStore: scenario.lineageStore, archiveStore: scenario.archiveStore,
+    authority: scenario.stack.authority, expectedDigest: scenario.lineageStore.read().digest,
+    keyID: KEY_FIXTURE_IDS.keyA, issuedAt: now, revokedAt: now,
+    trustAnchors: scenario.stack.trustAnchors, expected: scope, now,
+  })
+  expect(retired.changed).toBe(true)
+  const finalLineage = await scenario.lineageStore.readVerified({
+    trustAnchors: scenario.stack.trustAnchors, expected: scope, now,
+  })
+  expect(finalLineage.activeKeyID).toBe(KEY_FIXTURE_IDS.keyC)
+  expect(finalLineage.chain.find(entry => entry.keyID === KEY_FIXTURE_IDS.keyA)?.state).toBe("revoked")
+  expect(finalLineage.chain.find(entry => entry.keyID === KEY_FIXTURE_IDS.keyB)?.state).toBe("rotated")
+  expect((await decryptRecord(scenario.stack, finalLineage.log, active)).plaintext).toEqual(scenario.plaintext)
+})
+
+test("putActive requires the lineage fence and refuses when rotation wins before its commit", async () => {
+  const noFence = await setupStoredStack("ke-t9-put-no-fence-")
+  const extraRecord = await createSealedArchiveRecord(noFence.stack, {
+    plaintext: noFence.plaintext, lineageLog: noFence.lineageStore.read().log,
+    issuedAt: KEY_FIXTURE_TIMES.secondEnvelopeIssuedAt, archiveID: "archive-synthetic-extra",
+  })
+  await expect(noFence.archiveStore.putActive(extraRecord.record))
+    .rejects.toThrow(/archive write lineage fence is required/)
+  expect(noFence.archiveStore.getActive("archive-synthetic-extra")).toBeNull()
+
+  const race = await setupStoredStack("ke-t9-put-rotate-race-")
+  await rotateToB(race)
+  const raceRecord = await createSealedArchiveRecord(race.stack, {
+    plaintext: race.plaintext, lineageLog: race.lineageStore.read().log,
+    issuedAt: KEY_FIXTURE_TIMES.secondEnvelopeIssuedAt,
+    archiveID: "archive-synthetic-rotate-fence",
+  })
+  const [rotateOutcome, putOutcome] = await Promise.allSettled([
+    rotateKeyLineage({
+      store: race.lineageStore, authority: race.stack.authority,
+      expectedDigest: race.lineageStore.read().digest, newKeyID: KEY_FIXTURE_IDS.keyC,
+      issuedAt: KEY_FIXTURE_TIMES.secondRotationAt, trustAnchors: race.stack.trustAnchors,
+      expected: scope, now,
+    }),
+    race.archiveStore.putActive(raceRecord.record, {
+      lineageStore: race.lineageStore, trustAnchors: race.stack.trustAnchors,
+      expected: scope, now,
+    }),
+  ])
+  expect(rotateOutcome.status).toBe("fulfilled")
+  expect(putOutcome.status).toBe("rejected")
+  expect(putOutcome.reason.message).toMatch(/not active for new writes|rotated|revoked/)
+  expect(race.archiveStore.getActive("archive-synthetic-rotate-fence")).toBeNull()
+  const rotatedLineage = await race.lineageStore.readVerified({
+    trustAnchors: race.stack.trustAnchors, expected: scope, now,
+  })
+  expect(rotatedLineage.activeKeyID).toBe(KEY_FIXTURE_IDS.keyC)
+  expect(rotatedLineage.chain.find(entry => entry.keyID === KEY_FIXTURE_IDS.keyB)?.state).toBe("rotated")
+})
+
+test("empty malformed lock fails closed, manual removal recovers and lock temps are cleaned", async () => {
+  const stack = await createEnvelopeStack(roots, { prefix: "ke-t9-malformed-lock-" })
+  const lineageStore = await openKeyLineageStore(stack.lineageRoot)
+  const lockPath = join(stack.lineageRoot, ".key-lineage.lock")
+  await writeFile(lockPath, "", { mode: 0o600 })
+  await expect(initializeKeyLineageStore({
+    store: lineageStore, records: stack.lineage.records, trustAnchors: stack.trustAnchors,
+    expected: scope, now,
+  })).rejects.toThrow(/lock is malformed/)
+  expect(await readFile(lockPath, "utf8")).toBe("")
+  await unlink(lockPath)
+  await initializeKeyLineageStore({
+    store: lineageStore, records: stack.lineage.records, trustAnchors: stack.trustAnchors,
+    expected: scope, now,
+  })
+  expect(lineageStore.read().log.records).toHaveLength(1)
+  const entries = await readdir(stack.lineageRoot)
+  expect(entries.filter(name => name.startsWith(".lock-") && name.endsWith(".tmp"))).toEqual([])
+  expect(entries).not.toContain(".key-lineage.lock")
 })

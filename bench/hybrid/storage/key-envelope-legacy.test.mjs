@@ -13,7 +13,7 @@ import {
 import {
   readLegacyVaultSecret, restoreLegacyArchive, verifyLegacyKeyMapping,
 } from "./key-envelope-legacy.mjs"
-import { memoryArchiveDestination } from "./key-envelope.mjs"
+import { memoryArchiveDestination, validateLineageLog, validateLineageLogShape } from "./key-envelope.mjs"
 import {
   initializeKeyLineageStore, openKeyLineageStore, rotateKeyLineage,
 } from "./key-envelope-store.mjs"
@@ -317,6 +317,21 @@ test("legacy Vault read decrypts the verified snapshot once and ignores later st
     trustAnchors: FIXTURE_TRUST_ANCHORS, expected: legacyScope, now,
     legacyMaster: legacyVault.legacyMaster,
   })).rejects.toThrow(/legacy vault ciphertext digest differs from key mapping/)
+})
+
+test("validateLineageLog defaults to archive purpose and exposes explicit shape-only validation", async () => {
+  const stack = await createEnvelopeStack(roots, { prefix: "ke-legacy-log-api-" })
+  const legacyVault = await buildLegacyVaultFixture({ authority: stack.authority })
+  expect(() => validateLineageLog(legacyVault.lineageLog))
+    .toThrow(/key lineage purpose differs from required purpose/)
+  expect(() => validateLineageLog(legacyVault.lineageLog, "archive-encryption"))
+    .toThrow(/key lineage purpose differs from required purpose/)
+  expect(validateLineageLog(legacyVault.lineageLog, "vault-credential-encryption"))
+    .toBe(legacyVault.lineageLog)
+  expect(validateLineageLogShape(legacyVault.lineageLog)).toBe(legacyVault.lineageLog)
+  expect(() => validateLineageLog(legacyVault.lineageLog, "unknown-purpose"))
+    .toThrow(/required purpose is unsupported/)
+  expect(validateLineageLog(stack.lineage)).toBe(stack.lineage)
 })
 
 test("T10 credential catalog names, validation, v2 encoding and broker redaction survive migrated legacy record", async () => {

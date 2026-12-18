@@ -288,7 +288,7 @@ test("T6 incompatible envelope or mapping refuses before destination activation 
   const stack = await createEnvelopeStack(roots, { prefix: "ke-t6-" })
   const sealed = await createSealedArchiveRecord(stack, { plaintext: enc.encode("T6 protected payload") })
   const archiveStore = await openArchiveStore(stack.archiveRoot)
-  await archiveStore.putActive(sealed.record)
+  await archiveStore.seedActiveRecordForTest(sealed.record)
   const storeBefore = await readFile(archiveStore.file)
   const journalBefore = await stat(archiveStore.journalFile).catch(() => null)
   expect(journalBefore).toBeNull()
@@ -453,7 +453,7 @@ test("T8 protected path refuses missing/wrong/revoked keys and plaintext archive
   expectZeroDestination(revokedDestination)
   // HEAD/backup bytes stay identical on refusal when a store-backed record is present.
   const archiveStore = await openArchiveStore(stack.archiveRoot)
-  await archiveStore.putActive(sealed.record)
+  await archiveStore.seedActiveRecordForTest(sealed.record)
   const before = await readFile(archiveStore.file)
   await expect(restoreStoredArchiveRecord({
     record: sealed.record, lineage: revoked.log, trustAnchors: stack.trustAnchors,

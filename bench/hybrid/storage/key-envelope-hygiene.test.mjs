@@ -80,7 +80,9 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
     expected: scope, now,
   })
   const archiveStore = await openArchiveStore(stack.archiveRoot)
-  await archiveStore.putActive(sealed.record)
+  await archiveStore.putActive(sealed.record, {
+    lineageStore, trustAnchors: stack.trustAnchors, expected: scope, now,
+  })
   const initial = lineageStore.read()
   await rotateKeyLineage({
     store: lineageStore, authority: stack.authority, expectedDigest: initial.digest,
@@ -112,8 +114,12 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
     plaintext: enc.encode("T11 published journal payload"), dataKeyBytes,
     archiveID: "archive-synthetic-t11-published",
   })
-  await journalArchive.putActive(journalStagedRecord.record)
-  await journalArchive.putActive(journalPublishedRecord.record)
+  await journalArchive.putActive(journalStagedRecord.record, {
+    lineageStore: journalLineage, trustAnchors: journalStack.trustAnchors, expected: scope, now,
+  })
+  await journalArchive.putActive(journalPublishedRecord.record, {
+    lineageStore: journalLineage, trustAnchors: journalStack.trustAnchors, expected: scope, now,
+  })
   const journalInitial = journalLineage.read()
   await rotateKeyLineage({
     store: journalLineage, authority: journalStack.authority, expectedDigest: journalInitial.digest,

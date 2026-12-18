@@ -96,7 +96,9 @@ export interface ArchiveStore {
   getBackup(archiveID: string, revisionNumber: number): EnvelopeArchiveRecordV1 | null
   listBackups(archiveID: string): EnvelopeArchiveRecordV1[]
   listRetainedRecords(): EnvelopeArchiveRecordV1[]
-  putActive(record: EnvelopeArchiveRecordV1, options?: PutActiveLineageFence): Promise<ArchiveStoreCommitResult>
+  putActive(record: EnvelopeArchiveRecordV1, options: PutActiveLineageFence): Promise<ArchiveStoreCommitResult>
+  /** Explicit test-only setup write bypassing the protected lineage fence. */
+  seedActiveRecordForTest(record: EnvelopeArchiveRecordV1): Promise<ArchiveStoreCommitResult>
   markVerified(input: { archiveID: string; revisionNumber: number }): Promise<ArchiveStoreCommitResult>
   releaseBackup(input: { archiveID: string; revisionNumber: number }): Promise<ArchiveStoreCommitResult>
   readJournal(): RewrapJournalV1 | null
@@ -189,6 +191,7 @@ export interface RewrapAlreadyCompleteResult {
   plaintextSHA256: string
   changed: false
   alreadyComplete: true
+  staleJournalDiscarded?: boolean
 }
 
 export type RewrapResumeResult = RewrapVerifiedResult | RewrapAlreadyCompleteResult

@@ -12,8 +12,8 @@ import {
   KEY_ENVELOPE_ALGORITHMS, KEY_ENVELOPE_FORMATS, KEY_ENVELOPE_LIMITS, KEY_ENVELOPE_SIGNATURE_TYPES,
   KEY_ENVELOPE_SYNTHETIC_LABEL, KEY_LINEAGE_RECORD_FORMAT, KEY_LINEAGE_SIGNATURE_TYPE,
   bytesDigest, canonicalRecordJson, decodeCanonicalBase64, encodeBase64, recordDigest, validateArchiveRecord,
-  validateKeyEnvelope, validateKeyWrap, validateLegacyKeyMapping, validateLineageLog, validateRewrapJournal,
-  validateArchiveStore,
+  validateKeyEnvelope, validateKeyWrap, validateLegacyKeyMapping, validateLineageLog, validateLineageLogShape,
+  validateRewrapJournal, validateArchiveStore,
 } from "./key-envelope-schema.mjs"
 import { canonicalCustodyJson, custodyDigest } from "./custody-floor-schema.mjs"
 
@@ -23,7 +23,7 @@ export {
   KEY_LINEAGE_RECORD_FORMAT, KEY_LINEAGE_SIGNATURE_TYPE, KEY_LINEAGE_PURPOSES, keyLineageAlgorithmFor,
   bytesDigest, canonicalCustodyJson, canonicalRecordJson, custodyDigest, decodeCanonicalBase64, encodeBase64,
   recordDigest, validateArchiveRecord, validateKeyEnvelope, validateKeyWrap, validateLegacyKeyMapping,
-  validateLineageLog, validateRewrapJournal, validateArchiveStore,
+  validateLineageLog, validateLineageLogShape, validateRewrapJournal, validateArchiveStore,
 }
 
 const encoder = new TextEncoder()
