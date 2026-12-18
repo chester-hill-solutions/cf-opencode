@@ -15,6 +15,54 @@ import {
   type ConversationTelemetryEventName,
   type ConversationTelemetryResult,
 } from "./telemetry"
+import {
+  recordPermissionDecision,
+  type PermissionDecision,
+  type PermissionDecisionOutcome,
+  type PermissionDecisionReceiptInput,
+  type PermissionDecisionStorage,
+} from "../accountability/permission-receipts"
+import { actionLabel, bounded } from "../accountability/redact"
+import {
+  UNKNOWN_APPROVAL, approvalContextForBrowser, type PermissionApprovalContext,
+} from "./approval-context"
+export { approvalContextFromRequest } from "./approval-context"
+
+type NormalPermissionDecision = "once" | "always" | "reject"
+
+interface PermissionReplyOutcome {
+  response?: Response
+  outcome: PermissionDecisionOutcome
+  reasonCode: string
+  action: string | null
+}
+
+interface PermissionDecisionDetail {
+  outcome: PermissionDecisionOutcome
+  reasonCode: string
+  action: string | null
+  sessionID?: string
+  turnID?: string
+}
+
+interface DecisionSnapshot {
+  settingsVersion: number | null
+  turnID: string | null
+  sessionID: string | null
+}
+
+function safeSettingsVersion(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function decisionValue(decision: Decision): PermissionDecision {
+  if (decision === "once") return "allow_once"
+  if (decision === "always") return "allow_always"
+  if (decision === "reject") return "deny"
+  if (decision === ALLOW_REPOSITORY_INSPECTION) return "allow_repository_inspection"
+  if (decision === USE_REPOSITORY_TOOLS) return "use_repository_tools"
+  return "unknown"
+}
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 
@@ -188,8 +236,15 @@ export class ConversationControlPlane {
     this.repositoryInspection = new ConversationRepositoryInspection(options)
   }
 
-  applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean> {
-    return this.repositoryInspection.apply({ sessionID, turnID }, request)
+  async applyRepositoryInspectionGrant(sessionID: string, turnID: string, request: RepositoryPermissionSummary): Promise<boolean> {
+    const applied = await this.repositoryInspection.apply({ sessionID, turnID }, request)
+    if (applied && request.action === REPOSITORY_INSPECTION) {
+      await this.recordDecision({ requestID: request.id, decision: ALLOW_REPOSITORY_INSPECTION }, UNKNOWN_APPROVAL, {
+        outcome: "sent", reasonCode: "repository_inspection_grant_applied",
+        action: actionLabel(request.action), sessionID, turnID,
+      })
+    }
+    return applied
   }
 
   private emitPermissionTelemetry(
@@ -300,19 +355,49 @@ export class ConversationControlPlane {
     const owner = { sessionID: state.sessionID, turnID: input.turnID, browser }
     try {
       if (input.kind === "repository_inspection") {
-        if (!input.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
-        return await this.repositoryInspection.answer({ sessionID: state.sessionID, turnID: input.turnID, browser: !!browser }, requestID, input.decision)
+        return await this.answerRepositoryInspection({ requestID, input, sessionID: state.sessionID, turnID: input.turnID, browser })
       }
       if (input.kind === "permission") {
-        const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner)
+        const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner, approvalContextForBrowser(browser))
         if (!response.ok) return response
       } else {
         await this.replyOwnedForm(owner, requestID, input.answer)
       }
       return new Response(null, { status: 204 })
     } catch (error) {
+      await this.recordConflictReceipt({ requestID, input, sessionID: state.sessionID, browser, error })
       return answerError(error)
     }
+  }
+
+  private async answerRepositoryInspection(args: {
+    requestID: string
+    input: Extract<QuestionAnswer, { kind: "repository_inspection" }>
+    sessionID: string
+    turnID?: string
+    browser?: BrowserQuestionAccess
+  }): Promise<Response> {
+    if (!args.turnID) return Response.json({ error: "turnID is required for repository inspection decisions" }, { status: 400 })
+    const response = await this.repositoryInspection.answer(
+      { sessionID: args.sessionID, turnID: args.turnID, browser: !!args.browser }, args.requestID, args.input.decision)
+    const reasonCode = response.ok ? "repository_inspection_answer" : "scoped_inspection_refused"
+    await this.recordDecision({ requestID: args.requestID, decision: args.input.decision }, approvalContextForBrowser(args.browser), {
+      outcome: response.ok ? "sent" : "blocked", reasonCode, action: null, sessionID: args.sessionID, turnID: args.turnID,
+    })
+    return response
+  }
+
+  private async recordConflictReceipt(args: {
+    requestID: string
+    input: QuestionAnswer
+    sessionID: string
+    browser?: BrowserQuestionAccess
+    error: unknown
+  }): Promise<void> {
+    if (!(args.error instanceof QuestionConflict) || args.input.kind === "question") return
+    await this.recordDecision({ requestID: args.requestID, decision: args.input.decision }, approvalContextForBrowser(args.browser), {
+      outcome: "blocked", reasonCode: args.error.code, action: null, sessionID: args.sessionID, turnID: args.input.turnID,
+    })
   }
 
   /** `warm` reads on the runtime that is already running instead of preparing one. */
@@ -433,97 +518,232 @@ export class ConversationControlPlane {
     return pending
   }
 
-  private async browserRefusal(owner: QuestionOwner | undefined, live: PendingInteractionSummary, decision: Decision) {
-    if (!owner?.browser) return
+  private async browserRefusal(owner: QuestionOwner | undefined, live: PendingInteractionSummary, decision: Decision): Promise<Conflict | undefined> {
+    if (!owner?.browser) return undefined
     const state = await this.options.store.get()
     assertQuestionOwner(state, owner)
-    if (state.pending[live.id] !== owner.sessionID) return questionConflict("not_pending")
+    if (state.pending[live.id] !== owner.sessionID) return "not_pending"
     const { options } = browserPermission(live, permissionScope(state, owner.browser))
-    return options.includes(decision) ? undefined : questionConflict("stale")
+    return options.includes(decision) ? undefined : "stale"
   }
 
   /** A local pending entry may outlive the runtime's reply acknowledgement.
    * Check the exact request on the same borrowed runtime before sending any
    * decision. Only a typed missing request is authoritative after a failure. */
-  private async replyIfPending(input: PermissionRequest, sessionID: string, owner?: QuestionOwner): Promise<Response | undefined> {
+  private async replyIfPending(input: PermissionRequest, sessionID: string, owner?: QuestionOwner): Promise<PermissionReplyOutcome> {
     const { requestID, decision } = input
-    if (decision !== "once" && decision !== "always" && decision !== "reject") return questionConflict("stale")
+    if (decision !== "once" && decision !== "always" && decision !== "reject") {
+      return { response: questionConflict("stale"), outcome: "blocked", reasonCode: "invalid_decision", action: null }
+    }
     try {
-      return await this.options.withClient(async client => {
-        const signal = AbortSignal.timeout(10_000)
-        const live = await client.permission.get({ sessionID, requestID }, { signal })
-        if (!matchesPermission(live, sessionID, requestID)) return questionsUnavailable()
-        if (decision === "always" && live.action === REPOSITORY_INSPECTION) {
-          this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
-          return questionConflict("repository_inspection_requires_turn_grant")
-        }
-        const blocked = await this.browserRefusal(owner, live, decision)
-        if (blocked) return blocked
-        // A bare reject would end the turn instead of reporting a denied tool result.
-        const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
-        const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
-        if (decision === "reject") {
-          await send()
-          return undefined
-        }
-        const outcome = await dispatchApproval(this.options.storage, await this.options.store.get(), { sessionID, requestID }, send)
-        if (outcome === "blocked") return questionConflict("not_pending")
-        if (outcome === "unknown") {
-          this.emitPermissionTelemetry("permission.reply.failed", "failed", "dispatch_unknown")
-          return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
-        }
-        return undefined
-      }, false)
+      const normal: PermissionRequest & { decision: NormalPermissionDecision } = { ...input, decision }
+      return await this.options.withClient(
+        (client) => this.replyLive(client, normal, sessionID, owner), false)
     } catch (error) {
-      if (error instanceof QuestionConflict) return questionConflict(error.code)
+      if (error instanceof QuestionConflict) {
+        return { response: questionConflict(error.code), outcome: "blocked", reasonCode: error.code, action: null }
+      }
       if (isPermissionNotFoundError(error) && error.requestID === requestID) {
         await this.options.store.clearPermission(requestID, sessionID)
-        return questionConflict("not_pending")
+        return { response: questionConflict("not_pending"), outcome: "blocked", reasonCode: "not_pending", action: null }
       }
       this.emitPermissionTelemetry("permission.reply.failed", "failed", "upstream_rejected")
-      return questionsUnavailable()
+      return { response: questionsUnavailable(), outcome: "failed", reasonCode: "upstream_rejected", action: null }
     }
   }
 
-  async onPermission(input: PermissionRequest, owner?: QuestionOwner): Promise<Response> {
-    const scopedDecision = input.decision === ALLOW_REPOSITORY_INSPECTION || input.decision === USE_REPOSITORY_TOOLS ? input.decision : undefined
-    if (scopedDecision) {
-      // Slack carries no client turnID; derive the owner from current state
-      // and let the grant answer re-fence phase, session, turn, binding and
-      // pending-request ownership under its own admission lock. (Taking the
-      // lock here first would deadlock: the grant answer acquires it too.)
-      // HTTP callers use answerQuestion, which routes here equivalently.
-      const resolved = await this.permissionSessionOrRefusal(input, owner)
-      if ("response" in resolved) return resolved.response
-      const current = await this.options.store.get()
-      const response = await this.repositoryInspection.answer(
-        { sessionID: resolved.sessionID, turnID: current.turnID ?? "" }, input.requestID, scopedDecision)
-      this.emitPermissionTelemetry("permission.resolved", response.ok ? "approved" : "blocked",
-        response.ok ? undefined : "scoped_inspection_refused")
-      return response.ok ? Response.json({ ok: true }) : response
+  private async replyLive(
+    client: OpenCodeClient,
+    input: PermissionRequest & { decision: NormalPermissionDecision },
+    sessionID: string,
+    owner?: QuestionOwner,
+  ): Promise<PermissionReplyOutcome> {
+    const { requestID, decision } = input
+    const signal = AbortSignal.timeout(10_000)
+    const live = await client.permission.get({ sessionID, requestID }, { signal })
+    const action = actionLabel(live.action)
+    if (!matchesPermission(live, sessionID, requestID)) {
+      return { response: questionsUnavailable(), outcome: "failed", reasonCode: "live_permission_mismatch", action }
     }
+    if (decision === "always" && live.action === REPOSITORY_INSPECTION) {
+      this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "repository_inspection_requires_turn_grant")
+      return { response: questionConflict("repository_inspection_requires_turn_grant"), outcome: "blocked",
+        reasonCode: "repository_inspection_requires_turn_grant", action }
+    }
+    const blocked = await this.browserRefusal(owner, live, decision)
+    if (blocked) return { response: questionConflict(blocked), outcome: "blocked", reasonCode: blocked, action }
+    return this.deliverReply(client, input, sessionID, action)
+  }
+
+  private async deliverReply(
+    client: OpenCodeClient,
+    input: PermissionRequest & { decision: NormalPermissionDecision },
+    sessionID: string,
+    action: string | null,
+  ): Promise<PermissionReplyOutcome> {
+    const { requestID, decision } = input
+    const signal = AbortSignal.timeout(10_000)
+    const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
+    const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
+    if (decision === "reject") {
+      await send()
+      return { outcome: "sent", reasonCode: "operator_deny", action }
+    }
+    const outcome = await dispatchApproval(this.options.storage, await this.options.store.get(), { sessionID, requestID }, send)
+    return this.approvalOutcome(outcome, input, action)
+  }
+
+  private approvalOutcome(
+    outcome: "sent" | "blocked" | "unknown",
+    input: PermissionRequest & { decision: NormalPermissionDecision },
+    action: string | null,
+  ): PermissionReplyOutcome {
+    if (outcome === "blocked") {
+      return { response: questionConflict("not_pending"), outcome: "blocked", reasonCode: "not_pending", action }
+    }
+    if (outcome === "unknown") {
+      this.emitPermissionTelemetry("permission.reply.failed", "failed", "dispatch_unknown")
+      return { response: Response.json({ error: "permission_dispatch_unknown" }, { status: 503 }),
+        outcome: "unknown", reasonCode: "dispatch_unknown", action }
+    }
+    const reasonCode = input.decision === "always" ? "operator_allow_always" : "operator_allow_once"
+    return { outcome: "sent", reasonCode, action }
+  }
+
+  private async decisionSnapshot(): Promise<DecisionSnapshot> {
+    try {
+      const state = await this.options.store.get()
+      return {
+        settingsVersion: safeSettingsVersion(state.settingsVersion),
+        turnID: bounded(state.turnID),
+        sessionID: bounded(state.sessionID),
+      }
+    } catch {
+      return { settingsVersion: null, turnID: null, sessionID: null }
+    }
+  }
+
+  private async authorizedPermissionSession(
+    input: PermissionRequest,
+    owner: QuestionOwner | undefined,
+    context: PermissionApprovalContext,
+  ): Promise<{ sessionID: string } | { response: Response }> {
+    let resolved: { sessionID: string } | { response: Response }
+    try {
+      resolved = await this.permissionSessionOrRefusal(input, owner)
+    } catch (error) {
+      if (error instanceof QuestionConflict) {
+        await this.recordDecision(input, context, {
+          outcome: "blocked", reasonCode: error.code, action: null,
+          sessionID: owner?.sessionID ?? input.sessionID, turnID: owner?.turnID,
+        })
+      }
+      throw error
+    }
+    if (!("response" in resolved)) return resolved
+    await this.recordDecision(input, context, {
+      outcome: "blocked", reasonCode: "unknown_request", action: null, sessionID: owner?.sessionID ?? input.sessionID,
+    })
+    return { response: resolved.response }
+  }
+
+  private async recordDecision(
+    input: PermissionRequest,
+    context: PermissionApprovalContext,
+    detail: PermissionDecisionDetail,
+  ): Promise<void> {
+    const conversationID = this.options.conversationID ? bounded(this.options.conversationID) : null
+    const requestID = bounded(input.requestID)
+    if (!conversationID || !requestID) return
+    const snapshot = await this.decisionSnapshot()
+    const receipt: PermissionDecisionReceiptInput = {
+      conversationID,
+      requestID,
+      turnID: bounded(detail.turnID) ?? snapshot.turnID,
+      sessionID: bounded(detail.sessionID) ?? snapshot.sessionID,
+      decision: decisionValue(input.decision),
+      outcome: detail.outcome,
+      reasonCode: detail.reasonCode,
+      action: detail.action,
+      actor: context.actor,
+      route: context.route,
+      policyRevision: { settingsVersion: snapshot.settingsVersion, policyDigest: null },
+    }
+    await this.persistDecision(receipt)
+  }
+
+  private async persistDecision(receipt: PermissionDecisionReceiptInput): Promise<void> {
+    try {
+      await recordPermissionDecision(this.options.storage as PermissionDecisionStorage, receipt)
+    } catch {
+      this.emitPermissionTelemetry("permission.reply.failed", "failed", "receipt_persistence_failed")
+    }
+  }
+
+  async onPermission(
+    input: PermissionRequest,
+    owner?: QuestionOwner,
+    context: PermissionApprovalContext = UNKNOWN_APPROVAL,
+  ): Promise<Response> {
+    const scopedDecision = input.decision === ALLOW_REPOSITORY_INSPECTION || input.decision === USE_REPOSITORY_TOOLS ? input.decision : undefined
+    if (scopedDecision) return this.scopedPermission(input, owner, context, scopedDecision)
     return this.options.withAdmissionLock(async () => {
       if (await this.options.hasPendingRuntimeUpgrade()) {
         this.emitPermissionTelemetry("permission.reply.blocked", "blocked", "runtime_upgrade_pending")
+        await this.recordDecision(input, context, { outcome: "blocked", reasonCode: "runtime_upgrade_pending", action: null,
+          sessionID: owner?.sessionID ?? input.sessionID })
         return Response.json({ error: "runtime upgrade is pending" }, { status: 409 })
       }
-      const resolved = await this.permissionSessionOrRefusal(input, owner)
+      const resolved = await this.authorizedPermissionSession(input, owner, context)
       if ("response" in resolved) return resolved.response
-      const sessionID = resolved.sessionID
-      const refusal = await this.replyIfPending(input, sessionID, owner)
-      if (refusal) return refusal
+      const refusal = await this.replyIfPending(input, resolved.sessionID, owner)
+      const detail: PermissionDecisionDetail = {
+        outcome: refusal.outcome, reasonCode: refusal.reasonCode, action: refusal.action, sessionID: resolved.sessionID,
+      }
+      if (refusal.response) {
+        await this.recordDecision(input, context, detail)
+        return refusal.response
+      }
       try {
-        await this.options.store.clearPermission(input.requestID, sessionID)
+        await this.options.store.clearPermission(input.requestID, resolved.sessionID)
       } catch (error) {
         this.emitPermissionTelemetry("permission.reply.failed", "failed", "local_clear_failed")
+        await this.recordDecision(input, context, {
+          outcome: "unknown", reasonCode: "local_clear_failed", action: refusal.action, sessionID: resolved.sessionID,
+        })
         throw error
       }
+      await this.recordDecision(input, context, detail)
       this.emitPermissionTelemetry(
         "permission.resolved",
         input.decision === "reject" ? "denied" : "approved",
       )
       return Response.json({ ok: true })
     })
+  }
+
+  private async scopedPermission(
+    input: PermissionRequest,
+    owner: QuestionOwner | undefined,
+    context: PermissionApprovalContext,
+    scopedDecision: RepositoryInspectionDecision,
+  ): Promise<Response> {
+    // Slack carries no client turnID; derive the owner from current state and
+    // let the grant answer re-fence phase, session, turn, binding and pending
+    // ownership under its own admission lock.
+    const resolved = await this.authorizedPermissionSession(input, owner, context)
+    if ("response" in resolved) return resolved.response
+    const current = await this.options.store.get()
+    const response = await this.repositoryInspection.answer(
+      { sessionID: resolved.sessionID, turnID: current.turnID ?? "" }, input.requestID, scopedDecision)
+    const reasonCode = response.ok ? "repository_inspection_answer" : "scoped_inspection_refused"
+    await this.recordDecision(input, context, {
+      outcome: response.ok ? "sent" : "blocked", reasonCode, action: null,
+      sessionID: resolved.sessionID, turnID: current.turnID,
+    })
+    this.emitPermissionTelemetry("permission.resolved", response.ok ? "approved" : "blocked",
+      response.ok ? undefined : "scoped_inspection_refused")
+    return response.ok ? Response.json({ ok: true }) : response
   }
 }
 

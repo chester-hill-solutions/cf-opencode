@@ -7,6 +7,7 @@ import { TURN_DEADLINE_CLOCK_KEY } from "./turn-deadline-clock"
 import { QUOTA_STOP_PENDING } from "./quota-stop"
 import { SESSION_RECHECK } from "./session-recheck"
 import { TURN_ARCHIVE_PREFIXES } from "../turn-receipts"
+import { PERMISSION_DECISION_PREFIX } from "../accountability/permission-receipts"
 import { ConversationStore, type ConversationState } from "../state"
 import { LEGACY_ALARM_MIGRATION_KEY, type LegacyAlarmMigration } from "./job-state"
 import { logEvent } from "../log"
@@ -15,7 +16,7 @@ import { withSpan } from "../telemetry"
 const POLL_MS = 2000
 const CHECKPOINT_RETRY_MS = 30_000
 const RESET_CLOCK_KEYS = new Set(["containerIdle", TURN_DEADLINE_CLOCK_KEY, SESSION_RECHECK, QUOTA_STOP_PENDING])
-const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES, ...CONTROL_PREFIXES]
+const RESET_KEY_PREFIXES = ["tombstones:", ...TURN_ARCHIVE_PREFIXES, ...CONTROL_PREFIXES, PERMISSION_DECISION_PREFIX]
 
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainWork = (payload: ConversationJobPayload) => Promise<DomainOutcome>

@@ -1,0 +1,347 @@
+import { describe, expect, it, vi } from "vitest"
+import { env, runInDurableObject } from "cloudflare:test"
+import { ConversationControlPlane } from "../src/conversation/control-plane"
+import { ConversationStore } from "../src/state"
+import type { makeClient } from "../src/opencode"
+import {
+  permissionDecisionReceiptSchema, recordPermissionDecision, type PermissionDecisionReceipt,
+} from "../src/accountability/permission-receipts"
+import {
+  API_APPROVAL_HEADERS, APPROVAL_ACTOR_HEADER, APPROVAL_ROUTE_HEADER, SLACK_APPROVAL_HEADERS,
+} from "../src/conversation/approval-context"
+import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { driveConversationJobs } from "./helpers/conversation-jobs"
+import {
+  ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS,
+} from "../src/repository-inspection"
+
+type Client = ReturnType<typeof makeClient>
+
+const controlRoutes: Record<string, unknown> = {
+  "/status": { initialized: true }, "/configure": { ok: true }, "/start": accountingPolicyStart,
+}
+const apiRoutes: Record<string, unknown> = {
+  "/api/config": accountingPolicyConfig, "/api/session": { data: { id: "ses_1" } }, "/api/session/ses_1/prompt": { data: {} },
+  "/api/session/ses_1/context": { data: [{ id: "u1", type: "user", content: [{ type: "text", text: "hello" }] }] },
+  "/api/session/ses_1/permission": { data: [{ id: "req_1", action: "shell", resources: ["rm -rf /"] }] },
+}
+
+function fakeContainer(replies: Array<Record<string, unknown>>) {
+  async function permission(request: Request, path: string) {
+    const requestPath = "/api/session/ses_1/permission/req_1"
+    if (path === requestPath) return Response.json({ data: { id: "req_1", sessionID: "ses_1", action: "shell" } })
+    if (path !== requestPath + "/reply") return new Response(null, { status: 404 })
+    replies.push(await request.json<Record<string, unknown>>())
+    return new Response(null, { status: 204 })
+  }
+  return (port: number) => ({
+    async fetch(input: Request | string | URL): Promise<Response> {
+      const request = input instanceof Request ? input : new Request(input)
+      const url = new URL(request.url)
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
+      if (port === 4001) return json(controlRoutes[url.pathname] ?? { error: "not found" }, controlRoutes[url.pathname] ? 200 : 404)
+      if (url.pathname === "/api/session/ses_1/model") return new Response(null, { status: 204 })
+      if (url.pathname.startsWith("/api/session/ses_1/permission/")) return permission(request, url.pathname)
+      if (url.pathname === "/api/event") return new Response("", { status: 200 })
+      if (url.pathname in apiRoutes) return json(apiRoutes[url.pathname])
+      return json({ error: "not found" }, 404)
+    },
+  })
+}
+
+function fakeClient(replies: Array<Record<string, unknown>>, actions: Record<string, string>): Client {
+  return {
+    permission: {
+      get: async ({ requestID }: { sessionID: string; requestID: string }) => ({
+        id: requestID, sessionID: "ses_1", action: actions[requestID] ?? "shell",
+      }),
+      reply: async (body: Record<string, unknown>) => { replies.push(body) },
+    },
+  } as unknown as Client
+}
+
+function controlFor(
+  runtime: DurableObjectState,
+  conversationID: string,
+  client: Client,
+  storage: DurableObjectStorage = runtime.storage,
+) {
+  const store = new ConversationStore(runtime.storage)
+  const control = new ConversationControlPlane({
+    conversationID,
+    storage,
+    store,
+    withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
+    withWarmClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
+    withAdmissionLock: async <T>(task: () => Promise<T>) => task(),
+    hasPendingRuntimeUpgrade: async () => false,
+    scheduleObservation: async () => {},
+    writeSecret: async () => {},
+  })
+  return { store, control }
+}
+
+function makeControl(runtime: DurableObjectState, conversationID: string, replies: Array<Record<string, unknown>>) {
+  return controlFor(runtime, conversationID, fakeClient(replies, { req_1: "shell", req_2: "edit" }))
+}
+
+function inspectionClient(requests: Record<string, unknown>, replies: Array<Record<string, unknown>>): Client {
+  return {
+    permission: {
+      get: async ({ requestID }: { sessionID: string; requestID: string }) =>
+        requests[requestID] ?? { id: requestID, sessionID: "ses_1", action: "shell" },
+      reply: async (body: Record<string, unknown>) => { replies.push(body) },
+    },
+  } as unknown as Client
+}
+
+async function seedRepositoryInspection(runtime: DurableObjectState) {
+  const now = Date.now()
+  const bindingID = "11111111-1111-4111-8111-111111111111"
+  await runtime.storage.put("state", {
+    phase: "running", sessionID: "ses_1", turnID: "turn_1", settingsVersion: 4,
+    workspaceRepository: {
+      schemaVersion: 1, bindingID, repository: "https://github.com/example/repo", baseBranch: "main",
+      workingBranch: "work/test", status: "bound", baseCommit: "a".repeat(40),
+    },
+    pending: { req_allow: "ses_1", req_tools: "ses_1", req_refuse: "ses_1", req_grant: "ses_1" },
+    seen: [],
+    turns: [{
+      id: "turn_1", state: "running", acceptedAt: now, sessionID: "ses_1", delivery: "queue", digest: "digest",
+      repositoryInspection: { bindingID, sessionID: "ses_1", grantedAt: now, expiresAt: now + 60_000, uses: [] },
+    }],
+  })
+}
+
+async function storedReceipts(runtime: DurableObjectState): Promise<PermissionDecisionReceipt[]> {
+  const rows = await runtime.storage.list({ prefix: "permissionDecision:", limit: 128 })
+  return [...rows.values()].map((value) => permissionDecisionReceiptSchema.parse(value))
+}
+
+async function seedPending(runtime: DurableObjectState) {
+  await runtime.storage.put("state", {
+    phase: "running",
+    sessionID: "ses_1",
+    turnID: "turn_1",
+    settingsVersion: 4,
+    pending: { req_1: "ses_1", req_2: "ses_1" },
+    seen: [],
+    turns: [{
+      id: "turn_1", state: "running", acceptedAt: Date.now(), sessionID: "ses_1",
+      delivery: "queue", digest: "digest",
+    }],
+  })
+}
+
+describe("permission decision receipts", () => {
+  it("records a real browser answer once and preserves unknown HTTP or Slack context", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-receipts")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedPending(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const { control } = makeControl(runtime, runtime.id.toString(), replies)
+      const first = await control.answerQuestion("req_1", { turnID: "turn_1", decision: "once" }, "work")
+      const duplicate = await control.answerQuestion("req_1", { turnID: "turn_1", decision: "once" }, "work")
+      const http = await control.answerQuestion("req_2", { decision: "reject" })
+      const unknown = await control.onPermission(
+        { requestID: "missing", decision: "reject" },
+        undefined,
+        { route: "slack", actor: { kind: "slack_user", id: null } },
+      )
+      return {
+        statuses: [first.status, duplicate.status, http.status, unknown.status],
+        receipts: await storedReceipts(runtime),
+        replies,
+        pending: (await new ConversationStore(runtime.storage).get()).pending,
+      }
+    })
+    expect(result.statuses).toEqual([204, 409, 204, 404])
+    expect(result.replies.map((reply) => reply.decision)).toEqual(["once", "reject"])
+    expect(result.pending).toEqual({})
+    expect(result.receipts.length).toBe(3)
+    const browser = result.receipts.find((row) => row.requestID === "req_1")
+    expect(browser).toMatchObject({
+      decision: "allow_once", outcome: "sent", reasonCode: "operator_allow_once", action: "shell",
+      route: "browser", actor: { kind: "session", id: null }, turnID: "turn_1", sessionID: "ses_1",
+      policyRevision: { settingsVersion: 4, policyDigest: null },
+    })
+    const http = result.receipts.find((row) => row.requestID === "req_2")
+    expect(http).toMatchObject({
+      decision: "deny", outcome: "sent", reasonCode: "operator_deny", action: "edit",
+      route: "http", actor: { kind: "unknown", id: null },
+    })
+    const unknown = result.receipts.find((row) => row.requestID === "missing")
+    expect(unknown).toMatchObject({
+      decision: "deny", outcome: "blocked", reasonCode: "unknown_request",
+      route: "slack", actor: { kind: "slack_user", id: null },
+    })
+  })
+
+  it("records repository-inspection answers and refusals", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-inspection-answers")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedRepositoryInspection(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const client = inspectionClient({
+        req_allow: { id: "req_allow", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" } },
+        req_tools: { id: "req_tools", sessionID: "ses_1", action: "shell", resources: ["rm -rf /"] },
+        req_refuse: { id: "req_refuse", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" } },
+      }, replies)
+      const { control } = controlFor(runtime, runtime.id.toString(), client)
+      const allow = await control.answerQuestion("req_allow", { turnID: "turn_1", decision: ALLOW_REPOSITORY_INSPECTION }, "work")
+      const tools = await control.answerQuestion("req_tools", { turnID: "turn_1", decision: USE_REPOSITORY_TOOLS }, "work")
+      const refused = await control.answerQuestion("req_refuse", { turnID: "turn_1", decision: USE_REPOSITORY_TOOLS }, "work")
+      return { statuses: [allow.status, tools.status, refused.status], replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.statuses).toEqual([204, 204, 409])
+    expect(result.replies.length).toBe(2)
+    expect(result.receipts.find((row) => row.requestID === "req_allow")).toMatchObject({
+      decision: "allow_repository_inspection", outcome: "sent", reasonCode: "repository_inspection_answer",
+      route: "browser", actor: { kind: "session", id: null }, turnID: "turn_1", sessionID: "ses_1", action: null,
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_tools")).toMatchObject({
+      decision: "use_repository_tools", outcome: "sent", reasonCode: "repository_inspection_answer",
+      route: "browser", actor: { kind: "session", id: null },
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_refuse")).toMatchObject({
+      decision: "use_repository_tools", outcome: "blocked", reasonCode: "scoped_inspection_refused",
+      route: "browser", actor: { kind: "session", id: null },
+    })
+  })
+
+  it("records QuestionConflict refusal receipts", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-conflict-receipts")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedPending(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const { control } = makeControl(runtime, runtime.id.toString(), replies)
+      const missing = await control.answerQuestion("req_missing", { turnID: "turn_1", decision: "once" }, "work")
+      const foreign = await control.answerQuestion("req_1", { turnID: "turn_other", decision: "once" }, "work")
+      return { statuses: [missing.status, foreign.status], replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.statuses).toEqual([409, 409])
+    expect(result.replies).toEqual([])
+    expect(result.receipts.find((row) => row.requestID === "req_missing")).toMatchObject({
+      decision: "allow_once", outcome: "blocked", reasonCode: "not_pending", route: "browser",
+      actor: { kind: "session", id: null }, turnID: "turn_1", sessionID: "ses_1",
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_1")).toMatchObject({
+      decision: "allow_once", outcome: "blocked", reasonCode: "foreign_turn", route: "browser",
+      actor: { kind: "session", id: null }, turnID: "turn_other", sessionID: "ses_1",
+    })
+  })
+
+  it("records native repository-inspection grant receipts", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-native-grant")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedRepositoryInspection(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const client = inspectionClient({ req_grant: {
+        id: "req_grant", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" },
+      } }, replies)
+      const { control } = controlFor(runtime, runtime.id.toString(), client)
+      const applied = await control.applyRepositoryInspectionGrant("ses_1", "turn_1", {
+        id: "req_grant", action: REPOSITORY_INSPECTION, resources: ["README.md"], sessionID: "ses_1", metadata: { operation: "read" },
+      })
+      return { applied, replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.applied).toBe(true)
+    expect(result.replies.length).toBe(1)
+    expect(result.receipts.length).toBe(1)
+    expect(result.receipts[0]).toMatchObject({
+      requestID: "req_grant", decision: "allow_repository_inspection", outcome: "sent",
+      reasonCode: "repository_inspection_grant_applied", action: "repository_inspection",
+      route: "unknown", actor: { kind: "unknown", id: null }, sessionID: "ses_1", turnID: "turn_1",
+    })
+  })
+
+  it("emits telemetry when receipt persistence fails and keeps the decision result", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-receipt-telemetry")
+    const logs: string[] = []
+    const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")) })
+    try {
+      const result = await runInDurableObject(stub, async (_instance, runtime) => {
+        await seedPending(runtime)
+        const replies: Array<Record<string, unknown>> = []
+        const failing = {
+          get: runtime.storage.get.bind(runtime.storage), put: runtime.storage.put.bind(runtime.storage),
+          delete: runtime.storage.delete.bind(runtime.storage), list: runtime.storage.list.bind(runtime.storage),
+          transaction: async () => { throw new Error("receipt storage unavailable") },
+        } as unknown as DurableObjectStorage
+        const { control } = controlFor(runtime, runtime.id.toString(), fakeClient(replies, { req_1: "shell" }), failing)
+        const response = await control.answerQuestion("req_1", { turnID: "turn_1", decision: "once" }, "work")
+        return { status: response.status, replies, receipts: await storedReceipts(runtime) }
+      })
+      expect(result.status).toBe(204)
+      expect(result.replies.length).toBe(1)
+      expect(result.receipts).toEqual([])
+      expect(logs.some((line) => line.includes('"event":"permission.reply.failed"') &&
+        line.includes('"reasonCode":"receipt_persistence_failed"'))).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it("declares the exact trusted provenance header names and producer values", () => {
+    expect(APPROVAL_ROUTE_HEADER).toBe("x-aboiteau-approval-route")
+    expect(APPROVAL_ACTOR_HEADER).toBe("x-aboiteau-approval-actor")
+    expect(API_APPROVAL_HEADERS).toEqual({
+      "x-aboiteau-approval-route": "api", "x-aboiteau-approval-actor": "api_key",
+    })
+    expect(SLACK_APPROVAL_HEADERS).toEqual({
+      "x-aboiteau-approval-route": "slack", "x-aboiteau-approval-actor": "slack_user",
+    })
+  })
+
+  const provenanceCases: Array<{ label: string; headers: Record<string, string>; route: string; actor: string }> = [
+    { label: "trusted api", headers: { ...API_APPROVAL_HEADERS }, route: "api", actor: "api_key" },
+    { label: "trusted slack", headers: { ...SLACK_APPROVAL_HEADERS }, route: "slack", actor: "slack_user" },
+    { label: "absent headers", headers: {}, route: "unknown", actor: "unknown" },
+    { label: "unknown values", headers: { [APPROVAL_ROUTE_HEADER]: "forged", [APPROVAL_ACTOR_HEADER]: "admin" }, route: "unknown", actor: "unknown" },
+    { label: "mismatched pair", headers: { [APPROVAL_ROUTE_HEADER]: "slack", [APPROVAL_ACTOR_HEADER]: "api_key" }, route: "unknown", actor: "unknown" },
+    { label: "non-producer pair", headers: { [APPROVAL_ROUTE_HEADER]: "browser", [APPROVAL_ACTOR_HEADER]: "session" }, route: "unknown", actor: "unknown" },
+  ]
+
+  it.each(provenanceCases)("records /permission provenance for $label", async ({ label, headers, route, actor }) => {
+    const stub = env.CONVERSATION.getByName("C1:permission-headers-" + label.replaceAll(" ", "-"))
+    const receipt = await runInDurableObject(stub, async (instance, runtime) => {
+      const replies: Array<Record<string, unknown>> = []
+      instance.transport = fakeContainer(replies)
+      const sent = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "hello" }),
+      }))
+      expect(sent.status).toBe(200)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const response = await instance.fetch(new Request("https://conversation/permission", {
+        method: "POST", headers: { ...headers }, body: JSON.stringify({ requestID: "req_1", decision: "once" }),
+      }))
+      expect(response.status).toBe(200)
+      expect(replies).toEqual([{ decision: "once" }])
+      const receipts = await storedReceipts(runtime)
+      expect(receipts.length).toBe(1)
+      return receipts[0]
+    })
+    expect(receipt).toMatchObject({ route, actor: { kind: actor, id: null }, decision: "allow_once", outcome: "sent" })
+  })
+
+  it.each(["reset", "delete"] as const)("clears source-owned receipts on %s", async (action) => {
+    const stub = env.CONVERSATION.getByName(`C1:accountability-receipts-${action}`)
+    const result = await runInDurableObject(stub, async (instance, runtime) => {
+      await recordPermissionDecision(runtime.storage, {
+        conversationID: runtime.id.toString(), requestID: "req-clean", turnID: null, sessionID: "ses_1",
+        decision: "allow_once", outcome: "sent", reasonCode: "operator_allow_once", action: "shell",
+        actor: { kind: "unknown", id: null }, route: "unknown",
+        policyRevision: { settingsVersion: null, policyDigest: null },
+      })
+      const before = (await storedReceipts(runtime)).length
+      const response = await instance.fetch(new Request(`https://conversation/${action}`, {
+        method: action === "reset" ? "POST" : "DELETE",
+      }))
+      return { before, status: response.status, after: (await storedReceipts(runtime)).length }
+    })
+    expect(result.before).toBe(1)
+    expect(result.status).toBe(200)
+    expect(result.after).toBe(0)
+  })
+})

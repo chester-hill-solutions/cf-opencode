@@ -9,6 +9,7 @@ import { handleSlackInteraction } from "./slack-interactivity"
 import { acknowledgeSlackReceipt } from "./slack-receipt"
 import { conversationKey, resolveChannelAgent } from "./tenancy"
 import { conversationStub, KEY_PATTERN, settingsDo } from "./worker-routes"
+import { SLACK_APPROVAL_HEADERS } from "./conversation/approval-context"
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { handleWorkspaceAccessAction, isWorkspaceAccessAction } from "./workspace-access-ingress"
 
@@ -218,6 +219,7 @@ function handleInteraction(body: string, env: Env, ctx: ExecutionContext): Respo
     env,
     dispatch: (key, path, value) => conversationStub(env, key).fetch(`https://conversation${path}`, {
       method: "POST", body: JSON.stringify(value),
+      headers: SLACK_APPROVAL_HEADERS,
     }),
   }))
   return ok()

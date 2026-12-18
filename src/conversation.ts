@@ -13,7 +13,7 @@ import { ConversationRuntimeAccess } from "./conversation/runtime-access"
 import { ConversationUsage } from "./conversation/usage"
 import { NativeExecutionUsage } from "./conversation/native-execution-usage"
 import { ConversationRecoveryActions } from "./conversation/recovery-actions"
-import { ConversationControlPlane, type PermissionRequest, type SlackFormRequest } from "./conversation/control-plane"
+import { ConversationControlPlane, approvalContextFromRequest, type PermissionRequest, type SlackFormRequest } from "./conversation/control-plane"
 import { ConversationImages, imageSettings } from "./conversation/images"
 import { ConversationLease } from "./conversation/lease"
 import { ConversationQuota, QuotaStopPendingError } from "./conversation/quota"
@@ -732,7 +732,7 @@ export class Conversation extends DurableObject<Env> {
       }
       return this.slackAdapter.onEvent(input)
     }
-    if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest)
+    if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest, undefined, approvalContextFromRequest(request))
     if (url.pathname === "/form" && request.method === "POST") return this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest)
     if (url.pathname === "/events") return this.eventStream.open(request)
     if (url.pathname === "/context") return this.onContext()
