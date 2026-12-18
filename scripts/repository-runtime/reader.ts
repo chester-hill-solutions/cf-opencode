@@ -17,9 +17,11 @@ function refuse(id: unknown, error: unknown) {
 }
 
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-lines.on("line", async line => {
+let closed = false
+async function handle(line: string) {
   let id: unknown
   try {
+    if (closed) throw new Error("Objective reader is closed")
     const message = JSON.parse(line) as { id?: unknown; op?: unknown; identity?: unknown; binding?: unknown; recovery?: unknown }
     id = message.id
     if (message.op === "open") {
@@ -33,7 +35,11 @@ lines.on("line", async line => {
       await reader?.close()
       reader = undefined
       reply(id, { closed: true })
+      closed = true
       lines.close()
     } else throw new Error("Unexpected objective reader command")
   } catch (error) { refuse(id, error) }
-})
+}
+// Serialize pipelined commands so replies preserve order and close is final.
+let queue = Promise.resolve()
+lines.on("line", line => { queue = queue.then(() => handle(line)) })

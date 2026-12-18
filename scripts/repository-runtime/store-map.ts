@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { lstat, mkdir, open as openFile, readFile, rename, unlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, open as openFile, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import { openObjectiveStow, verifyObjectiveStoreOwner } from "../../bench/hybrid/storage/objective-stow.mjs"
@@ -32,8 +32,10 @@ export type ObjectiveStoreIdentity = z.infer<typeof storeIdentitySchema>
 export const storeBindingSchema = z.strictObject({
   bindingID: uuid,
   repository: z.string().min(1).max(512),
+  baseBranch: z.string().min(1).max(512),
   workingBranch: z.string().min(1).max(512),
   baseCommit: commit,
+  expectedBaseCommit: commit.nullable(),
 })
 export type ObjectiveStoreBinding = z.infer<typeof storeBindingSchema>
 
@@ -49,10 +51,12 @@ const associationSchema = z.strictObject({
 })
 type Association = z.infer<typeof associationSchema>
 
+export const objectiveStoreMapLimit = 256
+
 const mapSchema = z.strictObject({
   schemaVersion: z.literal(1),
   sequence: z.int().nonnegative(),
-  entries: z.array(associationSchema).max(64),
+  entries: z.array(associationSchema).max(objectiveStoreMapLimit),
   entriesSHA256: hex64,
 })
 type StoreMap = z.infer<typeof mapSchema>
@@ -64,8 +68,9 @@ export type ReplacementAuthorization = z.infer<typeof replacementSchema>
 export function storeBinding(receipt: WorkspaceRepositoryReceipt): ObjectiveStoreBinding {
   const binding = parseWorkspaceRepositoryReceipt(receipt)
   return storeBindingSchema.parse({
-    bindingID: binding.bindingID, repository: binding.repository,
+    bindingID: binding.bindingID, repository: binding.repository, baseBranch: binding.baseBranch,
     workingBranch: binding.workingBranch, baseCommit: binding.baseCommit,
+    expectedBaseCommit: binding.expectedBaseCommit ?? null,
   })
 }
 
@@ -79,8 +84,9 @@ const orderedIdentity = (identity: ObjectiveStoreIdentity): ObjectiveStoreIdenti
   turnID: identity.turnID, approvalSHA256: identity.approvalSHA256,
 })
 const orderedBinding = (binding: ObjectiveStoreBinding): ObjectiveStoreBinding => ({
-  bindingID: binding.bindingID, repository: binding.repository,
+  bindingID: binding.bindingID, repository: binding.repository, baseBranch: binding.baseBranch,
   workingBranch: binding.workingBranch, baseCommit: binding.baseCommit,
+  expectedBaseCommit: binding.expectedBaseCommit,
 })
 const orderedEntry = (entry: Association): Association => ({
   state: entry.state, identity: orderedIdentity(entry.identity), binding: orderedBinding(entry.binding),
@@ -101,6 +107,14 @@ function checked<T>(schema: { safeParse(value: unknown): { success: true; data: 
   return parsed.data
 }
 
+function validatedMap(raw: unknown): StoreMap {
+  const map = mapSchema.safeParse(raw)
+  if (!map.success) throw refused("mapping is malformed")
+  if (entriesDigest(map.data.sequence, map.data.entries) !== map.data.entriesSHA256) throw refused("mapping digest changed")
+  validateChain(map.data.entries)
+  return map.data
+}
+
 async function loadMap(controller: string): Promise<StoreMap | undefined> {
   let text: string
   try { text = await readFile(mapPath(controller), "utf8") }
@@ -111,11 +125,7 @@ async function loadMap(controller: string): Promise<StoreMap | undefined> {
   let raw: unknown
   try { raw = JSON.parse(text) }
   catch { throw refused("mapping is malformed") }
-  const map = mapSchema.safeParse(raw)
-  if (!map.success) throw refused("mapping is malformed")
-  if (entriesDigest(map.data.sequence, map.data.entries) !== map.data.entriesSHA256) throw refused("mapping digest changed")
-  validateChain(map.data.entries)
-  return map.data
+  return validatedMap(raw)
 }
 
 // Every association keeps its own digest, and a replacement links the prior
@@ -142,7 +152,7 @@ function checkedPriorLink(entry: Association, byDigest: Map<string, Association>
 function checkedNextLink(entry: Association, byDigest: Map<string, Association>) {
   if (entry.replacedBy === null) return
   const next = byDigest.get(entry.replacedBy)
-  if (!next || next.replaces !== entry.associationSHA256 || next.state !== "current") throw refused("mapping is malformed")
+  if (!next || next.replaces !== entry.associationSHA256) throw refused("mapping is malformed")
 }
 
 function validateChain(entries: Association[]) {
@@ -155,24 +165,33 @@ async function saveMap(controller: string, map: StoreMap) {
   await mkdir(controller, { recursive: true, mode: 0o700 })
   const path = mapPath(controller)
   const temporary = path + ".tmp-" + randomUUID()
-  await writeFile(temporary, JSON.stringify(map) + "\n", { flag: "wx", mode: 0o600 })
-  await rename(temporary, path)
+  try {
+    await writeFile(temporary, JSON.stringify(map) + "\n", { flag: "wx", mode: 0o600 })
+    await rename(temporary, path)
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined)
+    throw error
+  }
 }
 
 async function withMapLock<T>(controller: string, task: () => Promise<T>): Promise<T> {
   await mkdir(controller, { recursive: true, mode: 0o700 })
   const path = join(controller, "store-map.lock")
+  const token = process.pid + " " + randomUUID() + "\n"
   for (let attempt = 0; ; attempt++) {
     try {
       const handle = await openFile(path, "wx", 0o600)
-      try { await handle.writeFile(String(process.pid) + "\n") } finally { await handle.close() }
+      try { await handle.writeFile(token) } finally { await handle.close() }
       break
     } catch (error) {
       if (!isCode(error, "EEXIST") || attempt >= 100) throw refused("mapping is busy")
       await new Promise(resolve => setTimeout(resolve, 20))
     }
   }
-  try { return await task() } finally { await unlink(path).catch(() => undefined) }
+  try { return await task() } finally {
+    // Release only our own lock; a lock replaced by another owner is left alone.
+    if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
+  }
 }
 
 async function requireDirectory(path: string, reason: string) {
@@ -194,6 +213,17 @@ function currentFor(map: StoreMap, key: string) {
   return matches[0]
 }
 
+function nextMap(map: StoreMap, entries: Association[]): StoreMap {
+  if (entries.length > objectiveStoreMapLimit) throw refused("mapping capacity reached")
+  const sequence = map.sequence + 1
+  return validatedMap({ schemaVersion: 1, sequence, entries, entriesSHA256: entriesDigest(sequence, entries) })
+}
+
+async function confirmSaved(controller: string, next: StoreMap, raced: string) {
+  const stored = await loadMap(controller)
+  if (!stored || stored.sequence !== next.sequence || stored.entriesSHA256 !== next.entriesSHA256) throw refused(raced)
+}
+
 /** Record one association at approval time. An existing association is never overwritten. */
 export async function provisionObjectiveStore(controller: string, identity: unknown, binding: unknown) {
   const verified = checked(storeIdentitySchema, identity)
@@ -202,27 +232,42 @@ export async function provisionObjectiveStore(controller: string, identity: unkn
   return withMapLock(controller, async () => {
     const map = await loadMap(controller) ?? { schemaVersion: 1, sequence: 0, entries: [], entriesSHA256: entriesDigest(0, []) }
     if (currentFor(map, key)) throw refused("association already exists")
+    if (map.entries.length + 1 > objectiveStoreMapLimit) throw refused("mapping capacity reached")
     await mkdir(storesPath(controller), { recursive: true, mode: 0o700 })
     const storeID = randomUUID()
     const directory = join(storesPath(controller), storeID)
     await mkdir(directory, { mode: 0o700 })
-    const store = await openObjectiveStow(directory, storeID)
+    let persisted = false
+    let store: Awaited<ReturnType<typeof openObjectiveStow>> | undefined
     try {
+      store = await openObjectiveStow(directory, storeID)
       const recordedAt = Date.now()
       const recorded = { identity: verified, binding: bound, storeID, recordedAt, replaces: null }
       const entry: Association = { ...recorded, state: "current", associationSHA256: associationDigest(recorded), replacedBy: null }
-      const entries = [...map.entries, entry]
-      const sequence = map.sequence + 1
-      const next: StoreMap = { schemaVersion: 1, sequence, entries, entriesSHA256: entriesDigest(sequence, entries) }
+      const next = nextMap(map, [...map.entries, entry])
       await saveMap(controller, next)
-      const stored = await loadMap(controller)
-      if (!stored || stored.sequence !== sequence || stored.entriesSHA256 !== next.entriesSHA256) throw refused("association raced")
+      persisted = true
+      await confirmSaved(controller, next, "association raced")
       return { storeID, associationSHA256: entry.associationSHA256, store }
     } catch (error) {
-      await store.close().catch(() => undefined)
+      await store?.close().catch(() => undefined)
+      if (!persisted) await rm(directory, { recursive: true, force: true }).catch(() => undefined)
       throw error
     }
   })
+}
+
+/** Resume an existing association for the same verified identity, or provision it once. */
+export async function ensureObjectiveStore(controller: string, identity: unknown, binding: unknown) {
+  try { return await provisionObjectiveStore(controller, identity, binding) }
+  catch (error) {
+    if (!(error instanceof Error) || error.message !== refused("association already exists").message) throw error
+  }
+  const verified = checked(storeIdentitySchema, identity)
+  const bound = checked(storeBindingSchema, binding)
+  const resolved = await resolveObjectiveStore(controller, verified, bound)
+  const store = await openObjectiveStow(resolved.directory, resolved.storeID)
+  return { storeID: resolved.storeID, associationSHA256: resolved.associationSHA256, store }
 }
 
 /** Resolve only from the verified identity and repository binding. Never scan. */
@@ -260,11 +305,9 @@ export async function replaceObjectiveStore(controller: string, input: {
     const entry: Association = { ...recorded, state: "current", associationSHA256: associationDigest(recorded), replacedBy: null }
     const prior: Association = { ...current, state: "replaced", replacedBy: entry.associationSHA256 }
     const entries = map.entries.map(row => row.associationSHA256 === current.associationSHA256 ? prior : row).concat(entry)
-    const sequence = map.sequence + 1
-    const next: StoreMap = { schemaVersion: 1, sequence, entries, entriesSHA256: entriesDigest(sequence, entries) }
+    const next = nextMap(map, entries)
     await saveMap(controller, next)
-    const stored = await loadMap(controller)
-    if (!stored || stored.sequence !== sequence || stored.entriesSHA256 !== next.entriesSHA256) throw refused("replacement raced")
+    await confirmSaved(controller, next, "replacement raced")
     return { storeID, associationSHA256: entry.associationSHA256, priorAssociationSHA256: prior.associationSHA256 }
   })
 }

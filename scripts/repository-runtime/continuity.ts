@@ -9,7 +9,7 @@ import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import type { SourceReviewPlan } from "./check"
 import { verifyStowSource } from "./stow-source"
 import {
-  provisionObjectiveStore, resolveObjectiveStore, storeBinding, storeIdentitySchema,
+  ensureObjectiveStore, resolveObjectiveStore, storeBinding, storeIdentitySchema,
   type ObjectiveStoreIdentity,
 } from "./store-map"
 
@@ -98,9 +98,13 @@ function planIdentity(plan: SourceReviewPlan): ObjectiveStoreIdentity {
 // The controller, not the launcher, records which retained store belongs to
 // the verified approval and repository binding before any launch state is read.
 export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
-  const { store } = await provisionObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
+  // Read the source before recording anything so a missing or unsafe source
+  // leaves no association behind. An existing association may be resumed only
+  // for the exact verified identity and binding.
+  const sourceFiles = await files(join(run, "source"))
+  const { store } = await ensureObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
   const operationID = plan.turnID + ":patch_contract"
-  const parent = await store.seed(await files(join(run, "source"))).catch(async error => {
+  const parent = await store.seed(sourceFiles).catch(async error => {
     await store.close()
     throw error
   })
@@ -146,6 +150,7 @@ export async function openRecovery(controller: string, identity: unknown, bindin
         runID: snapshot.objectiveID, branch: snapshot.branch, assignment: snapshot.assignment,
         criteria: snapshot.criteria, objectiveRevision: snapshot.objectiveRevision,
         turnID: snapshot.turnID, approvalSHA256: snapshot.approvalSHA256,
+        key: verified.key, ownerHash: verified.ownerHash,
       }
       const operationID = snapshot.turnID + ":patch_contract"
       const before = await store.writes()
