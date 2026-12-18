@@ -1,8 +1,9 @@
 # Clean-host provisioning and qualification acceptance (#475)
 
 > Status: 2026-12-18 · procedure defined, not executed on a designated host.
-> This document defines the repeatable acceptance run for a fresh, dedicated,
-> non-Cloudflare Linux host. It does not qualify a host, change a roadmap gate,
+> Base: `e9ea464` (branch `delivery/475-clean-host` was initially created from
+> `ab9d4448` and includes `e9ea464`). This document defines the repeatable
+> acceptance run for a fresh, dedicated, non-Cloudflare Linux host. It does not qualify a host, change a roadmap gate,
 > authorize deployment or replace the staged rehearsal evidence in
 > [runbook.md](runbook.md). Until a designated host run records evidence for
 > every required row, every real-host checklist row is **Not run**.
@@ -62,9 +63,10 @@ policy; and any live or Cloudflare change.
   `/etc/aboiteau` path may conflict; record or correct conflicts rather than
   reusing pre-existing artifacts.
 - Tools on the host: `systemctl`, `journalctl`, `curl` with HTTP/2 support,
-  `openssl`, `jq`, `sha256sum`, `stat`, `find`, `getent`, `useradd`,
-  `groupadd`, `install`, `tar`, `ss` (iproute2), `cmp`, `readlink`,
-  `pgrep`; optional `systemd-analyze` and `sqlite3`. If a tool is absent,
+  `openssl`, `jq`, `sha256sum`, `sha512sum`, `stat`, `find`, `getent`,
+  `useradd`, `groupadd`, `install`, `tar`, `ss` (iproute2), `cmp`,
+  `readlink`, `pgrep`, `awk`, `grep`, `mktemp`, `ip`, and `timeout`
+  (coreutils); optional `systemd-analyze`, `sqlite3`, `nft`, and `iptables`. If a required tool is absent,
   record that check as Not run; do not substitute an unverified claim.
 
 ### Trusted inputs, staged outside the install root
@@ -76,19 +78,23 @@ policy; and any live or Cloudflare change.
   and empty dependency list are part of that receipt. Self-verification detects
   corruption, not a substituted publisher, so compare against the receipt
   before running the installer.
-- The official pinned Caddy 2.8.4 binary for the host architecture, verified
-  against the pinned SHA-256 and SHA-512 in
-  [scripts/standalone-install/caddy-release.ts](../scripts/standalone-install/caddy-release.ts).
-  `caddy version` must report exact first token `v2.8.4`. Do not use a
-  package-manager Caddy of another version.
+- The official pinned Caddy 2.8.4 release archive for the host architecture.
+  [scripts/standalone-install/caddy-release.ts](../scripts/standalone-install/caddy-release.ts)
+  pins the **downloaded tarball's** SHA-256 and SHA-512 (not the extracted
+  binary's hash). Verify the archive bytes against both pins before extracting,
+  or generate and retain the script's JSON receipt; then verify the extracted
+  `caddy` file is a regular, single-link, non-empty file and `caddy version`
+  reports exact first token `v2.8.4`. Record the extracted binary's own
+  SHA-256 separately. Do not use a package-manager Caddy of another version.
 - The exact [deploy/standalone/Caddyfile](../deploy/standalone/Caddyfile)
   (HTTP/1.1 and HTTP/2 only; no HTTP/3/UDP/QUIC, admin off, autosave off, access
   log discarded, no automatic HTTPS or issuance).
 - An offline CA certificate and leaf certificate/key for DNS SAN
   `localhost` only, with `serverAuth` EKU, generated or transferred from a
-  trusted offline authority. Keep the CA private key off the host. Generate a
-  separate unrelated CA or keep an empty untrusted bundle for the negative
-  trust check. Manual rotation is required; no ACME or network fetch is used.
+  trusted offline authority. Keep the CA private key off the host. Supply a
+  separate unrelated CA certificate (not the offline CA) for the explicit
+  `--cacert` negative trust check. Manual rotation is required; no ACME or
+  network fetch is used.
 
 Use these shell variables throughout; override only to documented absolute
 paths. Commands below are run as root unless prefixed with
@@ -103,13 +109,20 @@ CADDY_ROOT=/opt/aboiteau-caddy
 CADDY_BIN=$CADDY_ROOT/caddy
 TLS_DIR=/etc/aboiteau/tls
 CA=$TLS_DIR/offline-ca.crt
+UNRELATED_CA=$STAGE/unrelated-ca.crt
+NEG=/opt/aboiteau-neg
 RUN=/var/tmp/aboiteau-run
 EVIDENCE=/var/tmp/aboiteau-acceptance-$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP=/var/tmp/aboiteau-backup-$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
 `RUN` is a private scratch directory for the service account. `EVIDENCE` is
 root-owned 0700 and must contain no secret values; see
-[Evidence collection](#evidence-collection).
+[Evidence collection](#evidence-collection). `BACKUP` is a **separate**
+root-owned 0700 directory outside `$EVIDENCE` for raw state archives, which
+can contain synthetic tokens and SQLite content; never move or copy its raw
+files into `$EVIDENCE` or the repository. Run the procedure in one persistent
+root shell so variables and the `wait_health` helper defined below persist.
 
 ## Host provisioning
 
@@ -126,21 +139,59 @@ install -d -m 0700 -o root -g root "$EVIDENCE"
   cat /etc/os-release
   test -d /run/systemd/system && echo "systemd-pid1=yes"
   systemctl --version | head -n1
+  systemd_version=$(systemctl --version | awk 'NR==1 {print $2}')
+  echo "systemd-version=${systemd_version:-unknown}"
+  [ "${systemd_version:-0}" -ge 249 ] &&
+    echo "systemd>=249=yes" || echo "CONFLICT systemd<249"
+  test -f /sys/fs/cgroup/cgroup.controllers &&
+    echo "cgroup2-controllers=yes" || echo "CONFLICT cgroup2-missing"
+  mount | grep ' on /sys/fs/cgroup type cgroup2 ' || echo "CONFLICT cgroup2-not-mounted"
+  # Kernel BPF/cgroup evidence; if config is hidden, record the absence and
+  # verify the runtime SocketBind/IPAddress properties after unit start.
+  ( zcat /proc/config.gz 2>/dev/null ||
+    cat "/boot/config-$(uname -r)" 2>/dev/null ) |
+    grep -E '^CONFIG_CGROUP_BPF=y$' || echo "CONFIG_CGROUP_BPF not visible"
   getent hosts localhost
   getent passwd aboiteau || true
   getent passwd aboiteau-caddy || true
   getent group aboiteau || true
   getent group aboiteau-caddy || true
+  command -v cloudflared && echo "CONFLICT cloudflared present" || true
+  command -v wrangler && echo "CONFLICT wrangler present" || true
+  # List variable names only; never print credential values into evidence.
+  env | cut -d= -f1 |
+    grep -Ei '^(CLOUDFLARE_|CF_API|CF_ACCOUNT|WRANGLER_|NODE_AUTH_TOKEN)' |
+    sed 's/^/CONFLICT cloudflare-env-name=/' || echo "cloudflare-env=none"
+  find /etc /root /home /opt /srv -maxdepth 4 \
+    \( -name 'wrangler.toml' -o -name 'wrangler.jsonc' -o -name '.wrangler' \
+       -o -name 'cloudflared*' \) -print 2>/dev/null | head -50
   for p in 8787 8443 2019; do ss -lntup | grep -E "[:.]${p}[[:space:]]" || true; done
-  for path in "$ROOT" "$STAGE" "$CADDY_ROOT" /etc/aboiteau /etc/systemd/system/aboiteau.service /etc/systemd/system/aboiteau-caddy.service; do
-    test -e "$path" && echo "CONFLICT $path" || true
+  for path in "$ROOT" "$STAGE" "$CADDY_ROOT" /etc/aboiteau \
+              /etc/systemd/system/aboiteau.service \
+              /etc/systemd/system/aboiteau-caddy.service \
+              /etc/systemd/system/aboiteau.service.d \
+              /etc/systemd/system/multi-user.target.wants/aboiteau.service \
+              /etc/systemd/system/multi-user.target.wants/aboiteau-caddy.service \
+              /var/lib/aboiteau-caddy /var/lib/aboiteau /opt/aboiteau-neg; do
+    if [ -e "$path" ] || [ -L "$path" ]; then echo "CONFLICT $path"; fi
   done
+  # Outbound-network isolation evidence (record one or an operator attestation):
+  echo "--- network isolation ---"
+  ip route 2>/dev/null || true
+  cat /etc/resolv.conf 2>/dev/null || true
+  ( nft list ruleset 2>/dev/null || iptables -S 2>/dev/null || true ) | head -80
 } | tee "$EVIDENCE/preflight.txt"
 ```
 
-Require no conflict lines, no existing `aboiteau`/`aboiteau-caddy` entries and
-no listeners on 8787, 8443 or 2019 (TCP or UDP). Fail the run if the host
-already carries production state or unrelated `/etc/aboiteau` content.
+Require no conflict lines, no existing `aboiteau`/`aboiteau-caddy` entries,
+no drop-in directory or enable links, no listeners on 8787, 8443 or 2019
+(TCP or UDP), and no Cloudflare tooling or environment/config. The outbound
+network must be blocked/isolated (no default route), or record an operator
+attestation naming the isolation mechanism and date. Record systemd version
+`>=249`, cgroup2, and BPF evidence; if the kernel config is not visible,
+record that and verify runtime `SocketBind*`/`IPAddress*` properties after
+start. Fail the run if the host already carries production state or unrelated
+`/etc/aboiteau` content.
 
 ### 2. Accounts, directories and file modes
 
@@ -186,7 +237,13 @@ BUNDLE="$STAGE/0.1.0"
 install -d -m 0755 -o root -g root "$BUNDLE"
 cp -a /path/to/verified/bundle/. "$BUNDLE/"
 chown -R root:root "$BUNDLE"
-chmod -R a+rX "$BUNDLE"
+# Staging is a root-owned read-only input, not the installed release tree.
+# Set exact modes rather than preserving transfer/setuid bits or using a
+# blanket a+rX: directories 0755, regular files 0644, binary 0755, no links.
+test -z "$(find "$BUNDLE" -type l -print -quit)"
+find "$BUNDLE" -type d -exec chmod 0755 {} +
+find "$BUNDLE" -type f ! -path "$BUNDLE/bin/aboiteau" -exec chmod 0644 {} +
+chmod 0755 "$BUNDLE/bin/aboiteau"
 sha256sum "$BUNDLE/manifest.json" "$BUNDLE/bin/aboiteau" \
   "$BUNDLE/components.json" | tee "$EVIDENCE/bundle.sha256"
 jq '{version, target, data, capabilities, dependencies,
@@ -198,30 +255,81 @@ Compare the manifest and executable digests, version, target architecture,
 data range, capability list and empty dependency list with the independently
 authenticated build receipt. The installer re-verifies the manifest, file
 sizes/SHA-256, real-file and single-link rules and package pins; a mismatch
-must stop here, before any file executes. Keep approved copies readable only
-by the operator/service account as needed; do not leave writable bundles in
-the install root.
+must stop here, before any file executes. `$STAGE` is root-owned 0755 and
+readable but not writable by `aboiteau`; the installer later copies files into
+the owner-only `$ROOT/releases/<version>` tree as `aboiteau:aboiteau`
+directories 0700, files 0600, executable 0700. Do not leave writable bundles
+in the install root.
 
 ### 4. Caddy binary, Caddyfile, offline certificate and trust
 
-Install the pinned Caddy binary, the unchanged Caddyfile, and only the leaf
-certificate/key plus public CA certificate. Keep the CA private key off the
-host.
+Install the pinned Caddy release only after verifying its **archive** digests,
+then verify the extracted binary itself, install the exact reviewed Caddyfile,
+and install only the leaf certificate/key plus public CA certificates. Keep
+the CA private key off the host.
+
+The pins in
+[scripts/standalone-install/caddy-release.ts](../scripts/standalone-install/caddy-release.ts)
+are for the official `caddy_2.8.4_linux_<arch>.tar.gz` archive. Use one of
+these two paths and record the result:
 
 ```sh
+# Option A (recommended): on the trusted Linux staging builder, run the
+# repository downloader. It verifies archive SHA-256 and SHA-512 before
+# extraction, requires extracted caddy to be a regular, single-link, non-empty
+# file, and checks exact v2.8.4 first-token output. Transfer the extracted
+# caddy and its JSON receipt intact.
+#   install -d -m 0700 "$STAGE/caddy-release"
+#   bun --no-env-file --no-install scripts/standalone-install/caddy-release.ts \
+#     "$STAGE/caddy-release" | tee "$EVIDENCE/caddy-release-receipt.json"
+#
+# Option B (offline archive): verify both archive digests BEFORE extracting.
+# The expected values are the host-architecture pins from caddy-release.ts.
+case "$(uname -m)" in
+  x86_64)
+    EXPECTED_SHA256=a7e8306c54138cf88e371c5ec0caf7baf142ecc1d60a30897dfb67d65d3748c8
+    EXPECTED_SHA512=b8bec15d14fb033562af9f207850027bcbaa1f891edc9efe00d38bf39e1bf9944f8b6b8eba041ddd4c171cd70c905174c704d705be2f23bc678fe1eaf37a2485
+    CADDY_ARCH=amd64 ;;
+  aarch64|arm64)
+    EXPECTED_SHA256=93a3eb31883d678c6590c6d823eb6bb9f7a3af66dcd9d53df3eb2c7528b2af05
+    EXPECTED_SHA512=5466234be3e988071cef937aedbdd94c15b6f75cf7307397e67c2641219ac9bfe2c2bb3b31fc05bc68d3b6398bbe50abfa16ccf3b127318ccac31115ad26507c
+    CADDY_ARCH=arm64 ;;
+  *) echo "Unsupported Caddy architecture"; exit 1 ;;
+esac
+CADDY_ARCHIVE=/path/to/caddy_2.8.4_linux_${CADDY_ARCH}.tar.gz
+printf '%s  %s\n' "$EXPECTED_SHA256" "$CADDY_ARCHIVE" | sha256sum -c -
+printf '%s  %s\n' "$EXPECTED_SHA512" "$CADDY_ARCHIVE" | sha512sum -c -
+# Extract only after both archive checks pass:
+mkdir -m 0700 -p "$RUN/caddy-extract"
+tar --no-same-owner -xzf "$CADDY_ARCHIVE" -C "$RUN/caddy-extract" caddy
+
+# For Option A use CADDY_CANDIDATE="$STAGE/caddy-release/caddy"; for Option B:
+CADDY_CANDIDATE="$RUN/caddy-extract/caddy"
+test "$(stat -c '%F' "$CADDY_CANDIDATE")" = "regular file"
+test "$(stat -c '%h' "$CADDY_CANDIDATE")" = "1"
+test -s "$CADDY_CANDIDATE"
 install -d -m 0755 -o root -g root "$CADDY_ROOT"
-install -m 0755 -o root -g root /path/to/caddy "$CADDY_BIN"
-install -m 0644 -o root -g root /path/to/reviewed/Caddyfile "$STAGE/Caddyfile"
+install -m 0755 -o root -g root "$CADDY_CANDIDATE" "$CADDY_BIN"
 "$CADDY_BIN" version | tee "$EVIDENCE/caddy-version.txt"
-sha256sum "$CADDY_BIN" "$STAGE/Caddyfile" | tee "$EVIDENCE/caddy.sha256"
-# Compare the staged Caddyfile digest to the reviewed deploy/standalone/Caddyfile
-# receipt/source digest before installing it.
+test "$(awk 'NR==1 {print $1}' "$EVIDENCE/caddy-version.txt")" = "v2.8.4"
+sha256sum "$CADDY_BIN" | tee "$EVIDENCE/caddy-binary.sha256"
+
+# The reviewed commit's Caddyfile is staged as Caddyfile.expected from a
+# trusted checkout, e.g.:
+#   git -C /path/to/reviewed-checkout show <reviewed-sha>:deploy/standalone/Caddyfile > Caddyfile.expected
+install -m 0644 -o root -g root /path/to/staged/Caddyfile.expected "$STAGE/Caddyfile.expected"
+install -m 0644 -o root -g root /path/to/staged/Caddyfile "$STAGE/Caddyfile"
+sha256sum "$STAGE/Caddyfile.expected" "$STAGE/Caddyfile" | tee "$EVIDENCE/caddyfile.sha256"
+cmp -s "$STAGE/Caddyfile.expected" "$STAGE/Caddyfile" ||
+  { echo "Caddyfile differs from reviewed deploy/standalone/Caddyfile"; exit 1; }
 
 install -d -m 0755 -o root -g root /etc/aboiteau "$TLS_DIR"
 install -m 0644 -o root -g root /path/to/offline/localhost.crt "$TLS_DIR/localhost.crt"
 install -m 0640 -o root -g aboiteau-caddy /path/to/offline/localhost.key "$TLS_DIR/localhost.key"
 install -m 0644 -o root -g root /path/to/offline/ca.crt "$CA"
+install -m 0644 -o root -g root /path/to/unrelated-ca.crt "$UNRELATED_CA"
 install -m 0644 -o root -g root "$STAGE/Caddyfile" /etc/aboiteau/Caddyfile
+cmp -s "$STAGE/Caddyfile" /etc/aboiteau/Caddyfile
 ```
 
 The Caddyfile is the complete stock configuration: it binds
@@ -254,14 +362,16 @@ installs it into the OS trust store (`/usr/local/share/ca-certificates` plus
 use an unrelated untrusted CA or bundle for the negative trust check. Trust
 rotates manually; no certificate is fetched automatically.
 
-Install the operator-provided Caddy unit below at
-`/etc/systemd/system/aboiteau-caddy.service` (0644 `root:root`). This unit is
-a clean-host provisioning artifact, not a repository template; record its
-SHA-256 and verify the paths, account, pre-start directory and restrictions
-match. It runs Caddy as `aboiteau-caddy`, gives it only `127.0.0.1:8443`
-binding and loopback egress, and keeps systemd hardening on.
+Write the operator-provided Caddy unit below and install it at
+`/etc/systemd/system/aboiteau-caddy.service` with explicit `0644`
+`root:root` ownership and mode. This unit is a clean-host provisioning
+artifact, not a repository template; record its SHA-256 and verify the paths,
+account, pre-start directory and restrictions match. It runs Caddy as
+`aboiteau-caddy`, gives it only `127.0.0.1:8443` binding and loopback
+egress, and keeps systemd hardening on.
 
-```ini
+```sh
+cat > /etc/systemd/system/aboiteau-caddy.service <<'UNIT'
 [Unit]
 Description=Aboiteau offline TLS proxy
 After=local-fs.target aboiteau.service
@@ -303,6 +413,11 @@ SocketBindAllow=ipv4:tcp:8443
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+chown root:root /etc/systemd/system/aboiteau-caddy.service
+chmod 0644 /etc/systemd/system/aboiteau-caddy.service
+stat -c '%a %U %G %n' /etc/systemd/system/aboiteau-caddy.service  # 644 root root
+sha256sum /etc/systemd/system/aboiteau-caddy.service | tee "$EVIDENCE/caddy-unit.sha256"
 ```
 
 ### 5. Install the bundle and render/install the controller unit
@@ -394,7 +509,6 @@ layout was used; do not hand-edit one unit into the other.
 Validate and install both units with systemd:
 
 ```sh
-sha256sum /etc/systemd/system/aboiteau-caddy.service | tee "$EVIDENCE/caddy-unit.sha256"
 systemd-analyze verify /etc/systemd/system/aboiteau.service \
   /etc/systemd/system/aboiteau-caddy.service 2>&1 | tee "$EVIDENCE/systemd-analyze.txt" || true
 systemctl daemon-reload
@@ -410,20 +524,38 @@ makes the unit persistent for future boots; record whether a reboot was
 actually tested or leave that optional check Not run.
 
 ```sh
+# Bounded health retry used after every controller start/restart/upgrade/restore.
+wait_health() {
+  for i in $(seq 1 100); do
+    if curl --noproxy '*' -fsS --max-time 1 http://127.0.0.1:8787/health \
+      2>/dev/null | grep -qx ok; then return 0; fi
+    sleep 0.2
+  done
+  echo "Controller did not become healthy on 127.0.0.1:8787" >&2
+  return 1
+}
 ss -lntup | grep -E '[:.]8787[[:space:]]' && { echo "8787 already in use"; exit 1; }
 systemctl enable --now aboiteau.service
 systemctl is-enabled aboiteau.service | tee "$EVIDENCE/enabled.txt"   # enabled
 systemctl is-active aboiteau.service | tee "$EVIDENCE/active.txt"     # active
+wait_health
+curl --noproxy '*' -fsS http://127.0.0.1:8787/health | tee "$EVIDENCE/health-direct.txt"  # ok
 systemctl show --no-pager -p ActiveState -p SubState -p MainPID -p User -p Group \
   -p WorkingDirectory -p Environment -p ProtectSystem -p ProtectHome \
-  -p NoNewPrivileges -p Restart -p FragmentPath -p DropInPaths aboiteau.service \
+  -p NoNewPrivileges -p Restart -p FragmentPath -p DropInPaths \
+  -p IPAddressDeny -p IPAddressAllow -p SocketBindDeny -p SocketBindAllow aboiteau.service \
   | tee "$EVIDENCE/aboiteau-show.txt"
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health | tee "$EVIDENCE/health-direct.txt"  # ok
+# Verify the runtime accepted the BPF-backed address/socket limits:
+test "$(systemctl show -p IPAddressDeny --value aboiteau.service)" = any
+test "$(systemctl show -p IPAddressAllow --value aboiteau.service)" = 127.0.0.1/32
+test "$(systemctl show -p SocketBindDeny --value aboiteau.service)" = any
+test "$(systemctl show -p SocketBindAllow --value aboiteau.service)" = ipv4:tcp:8787
 PID=$(systemctl show -p MainPID --value aboiteau.service)
 grep -E '^(Uid|Gid|Groups|Umask):' "/proc/$PID/status" | tee "$EVIDENCE/process.txt"
 # Expected: Uid/Gid aboiteau, no supplementary privileges, Umask 0077.
 stat -c '%a %U %G %n' "$ROOT/state/serve.lock"
-head -c 32 "$ROOT/state/serve.lock"; echo
+awk 'NR==1 {print "lock-pid=" $1}' "$ROOT/state/serve.lock" | tee "$EVIDENCE/lock-pid.txt"
+test "$(awk 'NR==1 {print $1}' "$ROOT/state/serve.lock")" = "$PID"
 ss -lntup | tee "$EVIDENCE/listeners-baseline.txt"
 # Expected: only 127.0.0.1:8787 TCP for aboiteau; no 8787 UDP, no 8443/2019 yet.
 journalctl -u aboiteau.service --no-pager -o cat | tail -n 20 | tee "$EVIDENCE/journal-start.txt"
@@ -485,11 +617,18 @@ conversation key is
 `tenant%3Arehearsal%3Aagent%3Adefault%3Aportable%3Asession`.
 
 ```sh
+stat -c '%a %U %G %n' "$ROOT/state/fixture-binding.json"  # 600 aboiteau aboiteau
 ENC='tenant%3Arehearsal%3Aagent%3Adefault%3Aportable%3Asession'
 DIRECT=http://127.0.0.1:8787
+WRONG_BEARER=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 # Missing/wrong bearer and reader write refusal on the direct adapter:
-curl --noproxy '*' -sS -D - -o "$RUN/unauth.json" "$DIRECT/api/conversations/$ENC/events"
+curl --noproxy '*' -sS -D "$RUN/unauth.headers" -o "$RUN/unauth.json" \
+  "$DIRECT/api/conversations/$ENC/events"
 # Expected: 401 JSON {"error":"access denied"}, no text/event-stream.
+curl --noproxy '*' -sS -D "$RUN/wrong-bearer.headers" -o "$RUN/wrong-bearer.json" \
+  -H "authorization: Bearer $WRONG_BEARER" "$DIRECT/api/conversations/$ENC/events"
+# Expected: 401 JSON {"error":"access denied"}, no text/event-stream.
+! grep -qi '^content-type:.*event-stream' "$RUN/unauth.headers" "$RUN/wrong-bearer.headers"
 curl --noproxy '*' -sS -o /dev/null -w '%{http_code}\n' -X POST \
   -H "authorization: Bearer $READER" -H 'content-type: application/json' \
   --data '{"text":"synthetic prompt","idempotencyKey":"direct-reader"}' \
@@ -530,16 +669,22 @@ Keep one consistent `curl` variable so the Origin and headers are not lost:
 ```sh
 BASE=https://localhost:8443
 tls_curl() { curl --noproxy '*' -sS --cacert "$CA" --resolve localhost:8443:127.0.0.1 "$@"; }
+# Bounded TLS readiness retry after Caddy starts/restarts:
+for i in $(seq 1 100); do
+  if tls_curl --max-time 1 "$BASE/health" 2>/dev/null | grep -qx ok; then break; fi
+  sleep 0.2
+done
 tls_curl -o "$RUN/health" -w '%{http_code} %{http_version}\n' "$BASE/health"
 cat "$RUN/health" # 200 ok
 tls_curl --http2 -o /dev/null -w 'h2=%{http_version} status=%{http_code}\n' "$BASE/health"
 tls_curl --http1.1 -o /dev/null -w 'h1.1=%{http_version} status=%{http_code}\n' "$BASE/health"
 # Both HTTP/2 and HTTP/1.1 must succeed; there must be no HTTP/3/UDP listener.
 
-# Untrusted client (no CA, or an unrelated CA) must fail certificate verification:
-if curl --noproxy '*' --resolve localhost:8443:127.0.0.1 -sS -o /dev/null \
-  "$BASE/health" 2>"$EVIDENCE/untrusted.err"; then
-  echo "FAIL: trusted without offline CA"; exit 1
+# Untrusted client using an unrelated CA bundle must fail certificate verify:
+if curl --noproxy '*' --resolve localhost:8443:127.0.0.1 -sS \
+  --cacert "$UNRELATED_CA" -o /dev/null "$BASE/health" \
+  2>"$EVIDENCE/untrusted.err"; then
+  echo "FAIL: trusted with unrelated CA"; exit 1
 fi
 grep -Ei 'certificate|verify|self.signed|unable' "$EVIDENCE/untrusted.err"
 
@@ -578,6 +723,19 @@ head -n1 "$RUN/tls-unauth.headers"; cat "$RUN/tls-unauth.json"
 # Admin endpoint closed:
 curl --noproxy '*' -sS --max-time 2 http://127.0.0.1:2019/config/ >/dev/null 2>&1 \
   && { echo "FAIL: Caddy admin port reachable"; exit 1; } || true
+
+# Caddy restart: new MainPID, bounded TLS health, still no admin/UDP listener.
+CADDY_PID1=$(systemctl show -p MainPID --value aboiteau-caddy.service)
+systemctl restart aboiteau-caddy.service
+for i in $(seq 1 100); do
+  CADDY_PID2=$(systemctl show -p MainPID --value aboiteau-caddy.service)
+  if [ -n "$CADDY_PID2" ] && [ "$CADDY_PID2" != 0 ] && [ "$CADDY_PID2" != "$CADDY_PID1" ] &&
+     tls_curl --max-time 1 "$BASE/health" 2>/dev/null | grep -qx ok; then break; fi
+  sleep 0.2
+done
+systemctl is-active aboiteau-caddy.service
+ss -lntup | grep -E '[:.]2019[[:space:]]' && { echo "FAIL: admin port open"; exit 1; } || true
+ss -lnup | grep -E '[:.]8443[[:space:]]' && { echo "FAIL: UDP 8443 open"; exit 1; } || true
 ```
 
 ### 9. Accepted turn, rate limit, SSE heartbeat and disconnect retention
@@ -602,8 +760,10 @@ TURN_ENC=$(printf '%s' "$TURN" | jq -sRr @uri)
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
 
-# Authorized SSE through Caddy: capture arrival times. Expected heartbeat
-# arrival is 10-20 s after stream open (15 s cadence); a 10 s cutoff fails.
+# Authorized SSE through Caddy: capture client-measured arrival times. The
+# leading number is the loop's elapsed-ms prefix (NOT a server timestamp);
+# the server emits ': heartbeat' frames at the 15 s cadence. Expected elapsed
+# prefix for ': heartbeat' is 10000-20000 ms; a 10 s cutoff fails.
 START=$(date +%s%3N)
 timeout 25s curl --noproxy '*' -sS -N --cacert "$CA" \
   --resolve localhost:8443:127.0.0.1 \
@@ -612,8 +772,10 @@ timeout 25s curl --noproxy '*' -sS -N --cacert "$CA" \
   while IFS= read -r line; do
     printf '%s %s\n' "$(( $(date +%s%3N) - START ))" "$line"
   done | tee "$EVIDENCE/sse-timing.txt"
-# Required: a ': connected' frame and a ': heartbeat' frame with its ms value
-# between 10000 and 20000. The timeout/disconnect is expected after capture.
+# Required: a line containing ': connected' and a line containing
+# ': heartbeat' whose leading client-measured elapsed-ms prefix is between
+# 10000 and 20000. The server emits only ': heartbeat' (no timestamp or ms
+# value). The timeout/disconnect is expected after capture.
 
 # Disconnect did not cancel the accepted turn:
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
@@ -659,11 +821,11 @@ for i in $(seq 1 100); do
   sleep 0.2
 done
 systemctl is-active aboiteau.service
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health
+wait_health
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
 [ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
-head -c 32 "$ROOT/state/serve.lock"; echo
+test "$(awk 'NR==1 {print $1}' "$ROOT/state/serve.lock")" = "$PID2"
 
 # SIGKILL the main process only after confirming unit/PID identity:
 systemctl show --no-pager -p ActiveState -p SubState -p MainPID aboiteau.service
@@ -675,11 +837,11 @@ for i in $(seq 1 125); do
   sleep 0.2
 done
 systemctl show --no-pager -p ActiveState -p SubState -p MainPID -p NRestarts -p Result aboiteau.service
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health
+wait_health
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
 [ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
-head -c 32 "$ROOT/state/serve.lock"; echo   # reclaimed lock names new PID
+test "$(awk 'NR==1 {print $1}' "$ROOT/state/serve.lock")" = "$PID3"   # reclaimed lock names new PID
 
 # Graceful stop:
 systemctl stop aboiteau.service
@@ -699,15 +861,31 @@ about 25 seconds after SIGKILL with `NRestarts >= 1`; `StartLimitBurst=3` in
 MainPID 0, stop and investigate; do not delete the root, unit or account while
 systemd state is unconfirmed.
 
-### 11. Upgrade and rollback preserving state and inode
+### 11. Upgrade, rollback and negative controls
 
 Stage the next verified bundle version (for example `$STAGE/0.1.1`, same
 reviewed source/data version) and follow the same digest/receipt comparison
 and staging steps as section 3. Never overwrite a version directory already
 present under `$ROOT/releases`; differing contents for the same version are
-refused.
+refused. After each selection, re-render the unit from the selected release,
+compare it with the installed unit, and `daemon-reload` only if it changed.
 
 ```sh
+render_and_sync_unit() {
+  sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
+    "$APP" service "$ROOT" | jq -r .unit > "$RUN/aboiteau.service.desired"
+  if cmp -s "$RUN/aboiteau.service.desired" /etc/systemd/system/aboiteau.service; then
+    echo "unit unchanged" | tee -a "$EVIDENCE/unit-sync.txt"
+  else
+    install -m 0644 -o root -g root "$RUN/aboiteau.service.desired" \
+      /etc/systemd/system/aboiteau.service
+    sha256sum /etc/systemd/system/aboiteau.service | tee -a "$EVIDENCE/unit.sha256"
+    systemctl daemon-reload
+    systemctl show --no-pager -p ActiveState -p MainPID aboiteau.service
+    echo "unit updated and daemon-reloaded" | tee -a "$EVIDENCE/unit-sync.txt"
+  fi
+}
+
 NEXT="$STAGE/0.1.1"
 # (Stage and verify NEXT as in section 3; record its manifest and binary hashes.)
 PREV=$(readlink "$ROOT/current" | sed 's#^releases/##')
@@ -718,6 +896,7 @@ sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
 # Expected: ok true, changed true, version 0.1.1
 readlink "$ROOT/current"; readlink "$ROOT/previous"
 # Expected: releases/0.1.1 and releases/$PREV
+render_and_sync_unit
 
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
   "$APP" inspect "$ROOT" | tee "$EVIDENCE/inspect-upgrade.json"
@@ -727,11 +906,11 @@ sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
 [ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
 
 systemctl start aboiteau.service
-# Wait active/healthy, then verify the retained turn, health and inode:
 systemctl is-active aboiteau.service
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health
+wait_health
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
+[ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
 
 # Rollback:
 systemctl stop aboiteau.service
@@ -740,6 +919,7 @@ sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
   "$APP" rollback "$ROOT" | tee "$EVIDENCE/rollback.json"   # {"ok":true}
 readlink "$ROOT/current"; readlink "$ROOT/previous"
 # Expected: current releases/$PREV, previous releases/0.1.1
+render_and_sync_unit
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
   "$APP" inspect "$ROOT" | tee "$EVIDENCE/inspect-rollback.json"
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
@@ -747,17 +927,106 @@ sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
 [ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
 systemctl start aboiteau.service
 systemctl is-active aboiteau.service
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health
+wait_health
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
+[ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
 ```
 
-Also record the refusal behavior if testing negative controls: an incompatible
-data version, corrupted bundle, changed contents for an existing version, or
-a live/interrupted `.release-lock` must fail before switching. Never delete an
-interrupted `.release-lock` automatically; preserve it and the installation
-for operator review. Data version remains 1 here; schema migration is not
-proven.
+#### Negative controls (use a separate temporary root)
+
+Run these against a separate owner-only `$NEG` root so failed assertions cannot
+damage the main acceptance root. All must refuse before pointer switch; the
+synthetic interrupted lock must survive the refusal and be removed only
+after recording that fact (never remove a real interrupted lock automatically).
+
+```sh
+NEG=/opt/aboiteau-neg
+as_ab() {
+  sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" "$@"
+}
+install -d -m 0700 -o aboiteau -g aboiteau "$NEG"
+as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" >/dev/null
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+NEG_INO=$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")
+
+stage_negative() {
+  local name="$1" dest="$STAGE/negative-$name"
+  install -d -m 0755 -o root -g root "$dest"
+  cp -a "$BUNDLE/." "$dest/"
+  chown -R root:root "$dest"
+  find "$dest" -type d -exec chmod 0755 {} +
+  find "$dest" -type f ! -path "$dest/bin/aboiteau" -exec chmod 0644 {} +
+  chmod 0755 "$dest/bin/aboiteau"
+  printf '%s\n' "$dest"
+}
+
+# 1. Incompatible data version: manifest self-verifies, but data range excludes 1.
+INCOMPAT=$(stage_negative incompatible)
+jq '.data = {min: 2, max: 2}' "$INCOMPAT/manifest.json" > "$INCOMPAT/manifest.json.tmp"
+mv "$INCOMPAT/manifest.json.tmp" "$INCOMPAT/manifest.json"
+chown root:root "$INCOMPAT/manifest.json"; chmod 0644 "$INCOMPAT/manifest.json"
+if as_ab "$INCOMPAT/bin/aboiteau" install "$NEG" "$INCOMPAT" \
+  > "$EVIDENCE/negative-incompatible.json" 2>&1; then
+  echo "FAIL: incompatible data version was accepted"; exit 1
+fi
+grep -F 'Incompatible data version' "$EVIDENCE/negative-incompatible.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+
+# 2. Corrupted bundle: changed bytes fail manifest verification before activation.
+CORRUPT=$(stage_negative corrupt)
+printf '\n' >> "$CORRUPT/components.json"
+if as_ab "$CORRUPT/bin/aboiteau" install "$NEG" "$CORRUPT" \
+  > "$EVIDENCE/negative-corrupt.json" 2>&1; then
+  echo "FAIL: corrupted bundle was accepted"; exit 1
+fi
+grep -F 'size or SHA-256 mismatch' "$EVIDENCE/negative-corrupt.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+
+# 3. Same version with valid manifest but different contents: existing release
+#    must not be replaced or switched.
+SAME=$(stage_negative same-version)
+printf '\n' >> "$SAME/components.json"
+bytes=$(stat -c '%s' "$SAME/components.json")
+hash=$(sha256sum "$SAME/components.json" | cut -d' ' -f1)
+jq --arg path components.json --argjson bytes "$bytes" --arg sha "$hash" \
+  '(.files[] | select(.path == $path)) |= (.bytes = $bytes | .sha256 = $sha)' \
+  "$SAME/manifest.json" > "$SAME/manifest.json.tmp"
+mv "$SAME/manifest.json.tmp" "$SAME/manifest.json"
+chown root:root "$SAME/manifest.json"; chmod 0644 "$SAME/manifest.json"
+if as_ab "$SAME/bin/aboiteau" install "$NEG" "$SAME" \
+  > "$EVIDENCE/negative-same-version.json" 2>&1; then
+  echo "FAIL: changed same-version contents were accepted"; exit 1
+fi
+grep -F 'Release version already has different contents' "$EVIDENCE/negative-same-version.json"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+
+# 4. Live or interrupted release lock: refuse before pointer switch and
+#    preserve the lock. Remove only this known synthetic test lock after
+#    recording that it survived; never auto-delete a real lock.
+install -d -m 0700 -o aboiteau -g aboiteau "$NEG/.release-lock"
+if as_ab "$BUNDLE/bin/aboiteau" install "$NEG" "$BUNDLE" \
+  > "$EVIDENCE/negative-lock.json" 2>&1; then
+  echo "FAIL: install ran with an existing release lock"; exit 1
+fi
+grep -F 'Release writer active or interrupted' "$EVIDENCE/negative-lock.json"
+test -d "$NEG/.release-lock"
+test "$(readlink "$NEG/current")" = "releases/0.1.0"
+test "$(stat -c '%i' "$NEG/state/workspace-tools.sqlite")" = "$NEG_INO"
+# Rollback shares the same writer lock and must also refuse without touching it.
+if as_ab "$BUNDLE/bin/aboiteau" rollback "$NEG" \
+  > "$EVIDENCE/negative-lock-rollback.json" 2>&1; then
+  echo "FAIL: rollback ran with an existing release lock"; exit 1
+fi
+grep -F 'Release writer active or interrupted' "$EVIDENCE/negative-lock-rollback.json"
+test -d "$NEG/.release-lock"
+echo "release lock preserved as required" | tee "$EVIDENCE/negative-lock-preserved.txt"
+rmdir "$NEG/.release-lock"
+```
+
+Data version remains 1 here; schema migration is not proven. Record every
+negative control result in the checklist (Pass/Fail/Not run); do not mark a
+negative-control row pass from static tests alone.
 
 ### 12. Backup, restore and unresolved-hold handling
 
@@ -770,25 +1039,40 @@ systemctl stop aboiteau.service
 systemctl stop aboiteau-caddy.service
 test "$(systemctl show -p ActiveState --value aboiteau.service)" = inactive
 test "$(systemctl show -p ActiveState --value aboiteau-caddy.service)" = inactive
+ss -lntup | grep -E '[:.](8787|8443|2019)[[:space:]]' && { echo "FAIL: listener remains"; exit 1; } || true
 
-BACKUP="$EVIDENCE/backup"
+# BACKUP is a separate root-only 0700 directory outside EVIDENCE; it contains
+# raw state (synthetic fixture tokens in fixture-binding.json and SQLite
+# content) and must never be placed in or copied verbatim into EVIDENCE.
+case "$BACKUP" in "$EVIDENCE"/*) echo "FAIL: BACKUP inside EVIDENCE"; exit 1 ;; esac
 install -d -m 0700 -o root -g root "$BACKUP"
 tar --numeric-owner --xattrs --acls -cpf "$BACKUP/state.tar" -C "$ROOT" state
-sha256sum "$BACKUP/state.tar" | tee "$BACKUP/state.tar.sha256"
+sha256sum "$BACKUP/state.tar" > "$BACKUP/state.tar.sha256"
+cp "$BACKUP/state.tar.sha256" "$EVIDENCE/backup-state.tar.sha256"
 tar -tvf "$BACKUP/state.tar" > "$BACKUP/state.list"
+cp "$BACKUP/state.list" "$EVIDENCE/backup-state.list"   # names/modes/sizes only
 stat -c '%i %s %a %U %G %n' "$ROOT/state"/* | tee "$EVIDENCE/state-before-backup.txt"
-printf 'recorded-inode=%s\n' "$INO" | tee "$BACKUP/state-inode.txt"
+printf 'recorded-inode=%s\n' "$INO" > "$BACKUP/state-inode.txt"
+cp "$BACKUP/state-inode.txt" "$EVIDENCE/state-inode.txt"
 if command -v sqlite3 >/dev/null 2>&1; then
   sqlite3 "file:$ROOT/state/workspace-tools.sqlite?mode=ro" 'PRAGMA quick_check;' \
     | tee "$EVIDENCE/sqlite-quick-check.txt"
 else
   echo "sqlite3 absent: quick_check not run" | tee "$EVIDENCE/sqlite-quick-check.txt"
 fi
-# Optional sealed copy of config metadata/hashes: unit, drop-in, Caddyfile,
-# TLS public certificate/CA fingerprint (never print private key or tokens).
+# Config hashes only: unit, drop-in, Caddyfile, TLS public certificate/CA
+# fingerprint (never print private key or tokens).
 sha256sum /etc/systemd/system/aboiteau.service /etc/systemd/system/aboiteau-caddy.service \
-  /etc/aboiteau/Caddyfile "$TLS_DIR/localhost.crt" "$CA" | tee "$BACKUP/config.sha256"
+  /etc/aboiteau/Caddyfile "$TLS_DIR/localhost.crt" "$CA" > "$BACKUP/config.sha256"
+cp "$BACKUP/config.sha256" "$EVIDENCE/backup-config.sha256"
 ```
+
+`$BACKUP` retention and cleanup: it is root-only 0700 and outside
+`$EVIDENCE`, git and shared storage. Keep it only for the approved restore
+drill/retention window; after the restore is verified and before handoff or
+teardown, either remove it or archive it only to approved encrypted offline
+custody and record the action. Never archive `$BACKUP` with evidence; only its
+hash/inventory/inode metadata above may enter `$EVIDENCE`.
 
 Same-host restore drill (this tests the procedure and state integrity; it does
 not prove independent custody or host-loss recovery):
@@ -806,6 +1090,11 @@ sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
 # Expected: ok true, database private, compatible data version.
 systemctl start aboiteau.service aboiteau-caddy.service
 systemctl is-active aboiteau.service aboiteau-caddy.service
+wait_health
+for i in $(seq 1 100); do
+  if tls_curl --max-time 1 "$BASE/health" 2>/dev/null | grep -qx ok; then break; fi
+  sleep 0.2
+done
 curl --noproxy '*' -fsS http://127.0.0.1:8787/health
 tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/$TURN_ENC" \
   | jq -e --arg id "$TURN" '.turn.id == $id and .turn.state == "running"'
@@ -817,6 +1106,7 @@ test "$(systemctl show -p ActiveState --value aboiteau.service)" = inactive
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
   "$APP" check "$ROOT" | tee "$EVIDENCE/check-restore.json"
 rm -rf "$ROOT/state.before-restore"
+test ! -e "$ROOT/state.before-restore"
 ```
 
 Unresolved-hold rule (required before any hold-bearing release can qualify a
@@ -830,9 +1120,11 @@ holds cannot be enumerated and verified, restore fails closed and blocks
 deletion/cutover for operator review. The offline fixture used here has no
 production accounting/hold surface (the manifest disables accounts, providers,
 executor and related capabilities): this drill can prove retention of the
-synthetic running turn only. **Unresolved-hold backup/restore must be recorded
-Not run and remains blocked until a hold-bearing standalone release exposes
-verifiable hold records; do not mark it pass from a synthetic turn.**
+synthetic running turn only. **Unresolved-hold backup/restore — Not run
+(blocked until a hold-bearing standalone release exists).** Do not mark it
+pass from a synthetic turn; record it as Not run and keep hold-bearing
+restoration/cutover gated until a later release exposes verifiable hold
+records and a host run passes that row.
 
 A fresh-host restore uses the same rule with a new empty root: install the
 matching verified bundle, restore the quiescent state under owner-only
@@ -846,30 +1138,71 @@ tear down only if the host is disposable or the operator has recorded the
 retention decision for evidence/backups.
 
 ```sh
-# Remove the synthetic binding before any baseline handoff:
+# Remove the synthetic drop-in first and restart into the baseline (no
+# ABOITEAU_FIXTURE_BINDING), then confirm the synthetic conversation is no
+# longer served while the synthetic tokens are still available for the probe.
 rm -f /etc/systemd/system/aboiteau.service.d/10-fixture.conf
 rmdir /etc/systemd/system/aboiteau.service.d 2>/dev/null || true
-rm -f "$ROOT/state/fixture-binding.json"
-unset DEV READER
 systemctl daemon-reload
 systemctl restart aboiteau.service
 systemctl is-active aboiteau.service
-curl --noproxy '*' -fsS http://127.0.0.1:8787/health   # ok; synthetic binding absent
-systemctl show --no-pager -p DropInPaths -p Environment aboiteau.service
+wait_health
+systemctl show --no-pager -p DropInPaths -p Environment aboiteau.service | tee "$EVIDENCE/overlay-removed.txt"
+# Expected: no drop-in and no ABOITEAU_FIXTURE_BINDING in Environment.
+NO_BINDING_CODE=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
+  -H "authorization: Bearer $READER" \
+  "http://127.0.0.1:8787/api/conversations/tenant%3Arehearsal%3Aagent%3Adefault%3Aportable%3Asession/events")
+[ "$NO_BINDING_CODE" != 200 ] || { echo "FAIL: synthetic binding still served"; exit 1; }
+rm -f "$ROOT/state/fixture-binding.json"
+
+# Before archiving evidence and before unsetting the synthetic tokens, require
+# no token values, token fields, private keys or raw backups/profiles in EVIDENCE:
+redaction_fail=0
+for secret in "$DEV" "$READER"; do
+  if [ -n "$secret" ] && grep -RIlF -- "$secret" "$EVIDENCE" >/dev/null 2>&1; then
+    echo "REDACTION FAIL: token value found in EVIDENCE"; redaction_fail=1
+  fi
+done
+if grep -RIlE -- '-----BEGIN [A-Z ]*PRIVATE KEY-----|"(developerToken|readerToken)"[[:space:]]*:' \
+  "$EVIDENCE" >/dev/null 2>&1; then
+  echo "REDACTION FAIL: key/token field found in EVIDENCE"; redaction_fail=1
+fi
+if [ -e "$EVIDENCE/backup" ] || [ -L "$EVIDENCE/backup" ]; then
+  echo "REDACTION FAIL: backup directory found inside EVIDENCE"; redaction_fail=1
+fi
+if find "$EVIDENCE" \( -name 'state.tar' -o -name 'fixture-binding.json' \) -print -quit |
+   grep -q .; then
+  echo "REDACTION FAIL: raw backup/profile found in EVIDENCE"; redaction_fail=1
+fi
+[ "$redaction_fail" = 0 ] || exit 1
+echo "redaction check passed" | tee "$EVIDENCE/redaction-check.txt"
+unset DEV READER
 ```
 
 A clean baseline must have no drop-in and no fixture-binding file; a synthetic
 conversation is no longer served, and the persisted state remains on disk.
 
-Full teardown template (only after evidence is archived and deletion/retention
-is approved; fail closed if any precondition is false):
+Full teardown template (only after evidence is archived, the redaction check
+passed and deletion/retention is approved; fail closed if any precondition is
+false):
 
 ```sh
 systemctl disable --now aboiteau-caddy.service aboiteau.service
 # Confirm both units are inactive with MainPID 0 before deleting anything:
-systemctl show --no-pager -p ActiveState -p SubState -p MainPID aboiteau.service
-systemctl show --no-pager -p ActiveState -p SubState -p MainPID aboiteau-caddy.service
-# If either is not inactive/MainPID 0, STOP and investigate.
+for unit in aboiteau.service aboiteau-caddy.service; do
+  systemctl show --no-pager -p ActiveState -p SubState -p MainPID "$unit"
+  test "$(systemctl show -p ActiveState --value "$unit")" = inactive
+  test "$(systemctl show -p MainPID --value "$unit")" = 0
+done
+# If either check fails, STOP and investigate before removing anything.
+
+# Confirm enable links are gone before deleting unit files:
+for link in /etc/systemd/system/multi-user.target.wants/aboiteau.service \
+            /etc/systemd/system/multi-user.target.wants/aboiteau-caddy.service; do
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    echo "FAIL: enable link remains: $link"; exit 1
+  fi
+done
 
 rm -f /etc/systemd/system/aboiteau.service \
       /etc/systemd/system/aboiteau-caddy.service
@@ -880,15 +1213,30 @@ systemctl show --no-pager -p LoadState --value aboiteau.service
 systemctl show --no-pager -p LoadState --value aboiteau-caddy.service
 # Expected: not-found for both.
 
+# Guarded removal of Caddy's systemd StateDirectory. Remove it only after both
+# units are inactive/MainPID 0, with expected owner/mode and no unexpected files.
+if [ -e /var/lib/aboiteau-caddy ] || [ -L /var/lib/aboiteau-caddy ]; then
+  test "$(stat -c '%F' /var/lib/aboiteau-caddy)" = directory
+  test "$(stat -c '%U:%G %a' /var/lib/aboiteau-caddy)" = "aboiteau-caddy:aboiteau-caddy 700"
+  if find -P /var/lib/aboiteau-caddy -mindepth 1 -print -quit | grep -q .; then
+    echo "STOP: unexpected files in /var/lib/aboiteau-caddy"; exit 1
+  fi
+  rm -rf /var/lib/aboiteau-caddy
+fi
+test ! -e /var/lib/aboiteau-caddy && test ! -L /var/lib/aboiteau-caddy
+
 # Remove only TLS/config artifacts created for this run:
-rm -f "$TLS_DIR/localhost.crt" "$TLS_DIR/localhost.key" "$CA" /etc/aboiteau/Caddyfile
+rm -f "$TLS_DIR/localhost.crt" "$TLS_DIR/localhost.key" "$CA" \
+      "$UNRELATED_CA" /etc/aboiteau/Caddyfile
 rmdir "$TLS_DIR" /etc/aboiteau 2>/dev/null || true
 # If the CA was installed into the OS trust store, remove that exact file and
 # rerun update-ca-certificates; do not remove unrelated trust anchors.
 
-# Destructive: remove Caddy, install root (including state), staging and scratch
-# only after approved backups/evidence are retained elsewhere as required.
-rm -rf "$CADDY_ROOT" "$ROOT" "$STAGE" "$RUN"
+# Destructive: remove Caddy, install root (including state), negative-control
+# root, staging and scratch only after approved backups/evidence are retained
+# elsewhere as required. BACKUP is separate; retain/archive/remove it per the
+# recorded retention decision and never add it to EVIDENCE.
+rm -rf "$CADDY_ROOT" "$ROOT" "$NEG" "$STAGE" "$RUN"
 
 # Remove only accounts created by this procedure if still unused:
 userdel aboiteau-caddy
@@ -897,22 +1245,45 @@ userdel aboiteau
 groupdel aboiteau
 
 for name in aboiteau aboiteau-caddy; do
-  getent passwd "$name" && echo "FAIL: passwd $name remains"
-  getent group "$name" && echo "FAIL: group $name remains"
+  if getent passwd "$name" >/dev/null; then echo "FAIL: passwd $name remains"; exit 1; fi
+  if getent group "$name" >/dev/null; then echo "FAIL: group $name remains"; exit 1; fi
 done
-pgrep -af '(/opt/aboiteau/|/opt/aboiteau-caddy/)' || true
-ss -lntup | grep -E '[:.](8787|8443|2019)[[:space:]]' || echo "ports closed"
-find /etc/aboiteau "$ROOT" "$CADDY_ROOT" "$STAGE" -maxdepth 1 2>/dev/null || true
+if pgrep -af '(/opt/aboiteau/|/opt/aboiteau-caddy/|/opt/aboiteau-neg)' >/dev/null; then
+  echo "FAIL: matching process remains"; pgrep -af '(/opt/aboiteau/|/opt/aboiteau-caddy/|/opt/aboiteau-neg)'
+  exit 1
+fi
+ss -lntup | tee "$EVIDENCE/teardown-listeners.txt"
+if ss -lntup | grep -E '[:.](8787|8443|2019)[[:space:]]'; then
+  echo "FAIL: TCP listener remains"; exit 1
+fi
+if ss -lnup | grep -E '[:.](8787|8443|2019)[[:space:]]'; then
+  echo "FAIL: UDP listener remains"; exit 1
+fi
+for path in /etc/aboiteau /etc/aboiteau/Caddyfile "$TLS_DIR" /etc/systemd/system/aboiteau.service \
+            /etc/systemd/system/aboiteau-caddy.service /etc/systemd/system/aboiteau.service.d \
+            /var/lib/aboiteau-caddy "$CADDY_ROOT" "$ROOT" "$NEG" "$STAGE" "$RUN"; do
+  if [ -e "$path" ] || [ -L "$path" ]; then echo "FAIL: remains: $path"; exit 1; fi
+done
+for link in /etc/systemd/system/multi-user.target.wants/aboiteau.service \
+            /etc/systemd/system/multi-user.target.wants/aboiteau-caddy.service; do
+  if [ -e "$link" ] || [ -L "$link" ]; then echo "FAIL: enable link remains: $link"; exit 1; fi
+done
+if find /etc/systemd/system -maxdepth 3 -name '*aboiteau*' -print | tee "$EVIDENCE/teardown-unit-leftovers.txt" |
+   grep -q .; then
+  echo "FAIL: unit leftover remains"; exit 1
+fi
 ```
 
 Teardown is measured, not assumed: record absence of units (load state
 `not-found`, no enable links under `/etc/systemd/system/multi-user.target.wants`),
-exact certificate/key/config/account/group/root/work entries, no matching
-process and no TCP/UDP listener on 8787, 8443 or 2019. Never remove
-pre-existing accounts or artifacts, never delete while unit state is
-unconfirmed, and preserve an interrupted `.release-lock` or partial cleanup
-for operator review. Keep evidence/backups per the approved retention policy
-and remove synthetic tokens and private keys from scratch locations.
+the drop-in directory, exact certificate/key/config/account/group/root/work
+entries, `/var/lib/aboiteau-caddy`, no matching process and no TCP/UDP listener
+on 8787, 8443 or 2019. Never remove pre-existing accounts or artifacts, never
+delete while unit state is unconfirmed, and preserve an interrupted
+`.release-lock` or partial cleanup for operator review. Keep evidence per the
+approved retention policy; handle `$BACKUP` separately; remove synthetic
+tokens/keys/private key material from staging and scratch, and verify the
+final `$EVIDENCE` redaction scan before archiving.
 
 ## Evidence collection
 
@@ -920,31 +1291,42 @@ Record a private, root-owned 0700 directory containing commands and outputs
 for each checklist row, plus hashes and limitations. Suggested contents:
 
 - `preflight.txt`, `environment.txt`: date, OS/kernel, architecture, systemd
-  version, cgroup/BPF confirmation, listener baseline, host revision/operator.
+  version `>=249`, cgroup2/BPF evidence, absent Cloudflare tooling/env/config,
+  outbound-network isolation evidence or operator attestation, listener
+  baseline, drop-in/enable-link conflict checks and host revision/operator.
 - `inputs.sha256`, `bundle.sha256`, `manifest-summary.json`,
-  `components.json` digest, signed build receipt reference, Caddy version and
-  binary/Caddyfile SHA-256/SHA-512.
+  `components.json` digest, signed build receipt reference, Caddy archive
+  digest verification or `caddy-release-receipt.json`, extracted binary
+  regular/single-link/version checks and separate `caddy-binary.sha256`,
+  explicit Caddyfile `cmp` against reviewed `deploy/standalone/Caddyfile`.
 - `unit.sha256`, `caddy-unit.sha256`, `fixture-dropin.sha256`, installed
-  unit/drop-in comparisons, `systemd-analyze.txt`.
+  unit/drop-in comparisons, `systemd-analyze.txt`, `unit-sync.txt`.
 - TLS public certificate subject/issuer/serial/dates/SAN/fingerprint, CA
   certificate fingerprint and trust method, file mode/owner listing; never
   the private key or CA key.
 - State tree listing with owner/mode, `data-version`, SQLite inode before and
   after each lifecycle step, optional read-only `PRAGMA quick_check;` result.
-- Probe outputs for health, trust/refusal, origin/headers, auth, submit/turn
-  retention, rate-limit headers, SSE frame timestamps/heartbeat ms, restart,
-  SIGKILL, stop, upgrade/rollback, backup/restore, overlay removal and
-  teardown; keep failures and skipped checks visible with their reason.
+- Probe outputs for direct/proxied health, trust/refusal with unrelated CA,
+  origin/headers, auth, submit/turn retention, rate-limit headers, SSE frame
+  elapsed timestamps/heartbeat, Caddy restart, controller restart, SIGKILL,
+  stop, upgrade/rollback, negative controls, backup/restore, overlay removal
+  and teardown; keep failures and skipped checks visible with their reason.
 - Sanitized journal excerpts proving no request paths, query strings, bearer
   tokens, conversation content, access logs or persisted Caddy autosave.
+- Redaction check output (`redaction-check.txt`) showing no `$DEV`, `$READER`,
+  token-field, private-key marker or raw `state.tar`/`fixture-binding.json`
+  present in `$EVIDENCE`; `$BACKUP` remains outside and separate.
 - Limitations: local vs PR CI vs merged vs real host vs live; what was not
   run (including unresolved-hold restoration, data migration, independent
-  custody, host-loss, public DNS/cert issuance/rotation, reboot if skipped,
-  and any optional tool absent).
+  custody, host-loss, public DNS/cert issuance/rotation, staged relative
+  StateDirectory layout if unused, fresh-host restore if unused, reboot if
+  skipped, and any optional tool absent).
 
 Never put bearer/fixture tokens, private keys, CA key, `fixture-binding.json`
 contents, raw state database rows, conversation content or credentials into
-evidence, commit history, registers or public notes. On public evidence omit
+evidence, commit history, registers or public notes. Keep `$BACKUP` raw
+archives root-only 0700 outside `$EVIDENCE`; before archiving evidence run
+the redaction scan in section 13 and require no hits. On public evidence omit
 account identifiers, hostnames and private local paths; refer to artifacts by
 digest or synthetic label. A green local/CI check cannot establish live host
 behavior, and this document's definition grants no deployment, spending,
@@ -954,12 +1336,57 @@ publication or gate approval.
 
 Copy this table to the host evidence. For each row check exactly one of Pass,
 Fail or Not run with the command/artifact reference. **As recorded on
-2026-12-18 from base `ab9d4448` (docs-only change), every row is Not run on a
-real host**; no host qualification is claimed. The "Known locally/CI" column
-describes rehearsal coverage only, not host evidence.
+2026-12-18 on base `e9ea464` (branch delivery/475-clean-host was initially
+created from `ab9d4448` and includes `e9ea464`; docs-only change), every row
+is Not run on a real host**; no host qualification is claimed. The
+"Known locally/CI" column describes rehearsal coverage only, not host
+evidence. Optional rows (CH-05 if the staged relative layout is not chosen,
+CH-25 if fresh-host restore is not performed) must still record their scope
+and status; CH-24 must remain `Not run (blocked until a hold-bearing
+standalone release exists)` and can never be marked pass from this offline
+fixture.
 
 | ID | Check and expected | Known locally/CI (not host) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host; systemd PID 1 249+ with cgroup BPF; no cloudflared/Cloudflare credentials; ports 8787/8443/2019 free; no conflicting accounts/units/paths | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
+| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, no cloudflared/Wrangler/Cloudflare env or config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt`, `environment.txt` |
 | CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [ ] | [ ] | [x] | account/stat/find outputs |
-| CH-03 | Bundle hashes match independently authenticated receipt; manifest self-verification and pinned capabilities/dependencies pass; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | Build/manifest/release tests; Ubuntu CI step wired | [ ] | [ ] | [x] | `bundle.sha256`, `install-*.json`, `inspect-initial.json` |
+| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification passes; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | Build/manifest/release tests; Ubuntu CI step wired | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `install-*.json`, `inspect-initial.json` |
+| CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [ ] | [ ] | [x] | `unit.sha256`, unit diff |
+| CH-05 | Staged relative StateDirectory variant (only if chosen; otherwise record Not run/not applicable): checked-in template retains `StateDirectory=aboiteau`, `StateDirectoryMode=0700`, `WorkingDirectory=/var/lib/aboiteau` with no `Environment`/`ReadWritePaths`; not mixed with installer-root state | Static tests only; no packaged path initializes `/var/lib/aboiteau` | [ ] | [ ] | [x] | template hash/layout choice note |
+| CH-06 | Controller enable/start/check: `enable --now` reports enabled/active, bounded health retry returns 200 `ok`, `check` reports health 200/syntheticLimit 429/expected recovered/maintenance, process `aboiteau:aboiteau` with umask 0077, `serve.lock` 0600 naming live PID, listener only 127.0.0.1:8787 TCP (no UDP/root service), direct foreign Host/Origin/address claims 403, logs sanitized | Direct loopback/supervised lifecycle tests; temporary-account activation rehearsal | [ ] | [ ] | [x] | `enabled.txt`, `active.txt`, `check-*.json`, `process.txt`, listeners, lock, journal |
+| CH-07 | Synthetic fixture overlay: drop-in 0644 root:root and `fixture-binding.json` 0600 `aboiteau:aboiteau` in owner-only state; daemon-reload/restart shows environment/drop-in; no real credentials; explicit opt-in enforced | Fixture validation/loopback tests; activation/TLS rehearsal | [ ] | [ ] | [x] | `fixture-dropin.sha256`, `systemctl show`, stat |
+| CH-08 | Direct fixture auth/refusal probes: missing and wrong bearer SSE return 401 JSON without event-stream; reader POST returns 403; unknown conversation returns 404; synthetic binding requires explicit opt-in and owner-only files | Fixture validation/loopback tests; activation/TLS rehearsal | [ ] | [ ] | [x] | direct probe headers/bodies |
+| CH-09 | Pinned Caddy provisioning: archive SHA-256 and SHA-512 verified against `caddy-release.ts` pins before extraction (or `caddy-release.ts` receipt recorded); extracted `caddy` is regular, single-link, non-empty and exact `v2.8.4` first token; separate binary SHA-256 recorded; staged/installed Caddyfile `cmp` equal to reviewed commit's `deploy/standalone/Caddyfile`; certificate SAN DNS:localhost/modes valid; Caddy unit installed 0644 root:root; separate Caddy account; enable/start succeeds with bounded TLS readiness | Caddy release pin/adaptation/TLS rehearsal scripts; CI-wired, latest hosted run not observed | [ ] | [ ] | [x] | archive/binary hashes, receipt, cmp, stat, `caddy-unit.sha256`, `caddy-show.txt` |
+| CH-10 | Caddy TLS trust/refusal/admin/UDP/log checks: offline-CA health succeeds over HTTP/1.1 and HTTP/2; unrelated `--cacert` client is rejected; plain HTTP on 8443 returns 400 with no redirect/Location; exact and absent Origin return 200, foreign Origins and `Forwarded`/`X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP` return empty 403; unauthenticated SSE returns 401 JSON; admin port 2019 closed; `ss` shows no UDP/QUIC 8443; no autosave/log files; Caddy output is startup-only discard plus allowlisted shutdown lines with no paths/tokens/access log | Caddyfile/static tests, TLS rehearsal probes; no explicit CI UDP listener probe | [ ] | [ ] | [x] | `untrusted.err`, `listeners-tls.txt`, origin/header outputs, headers, logs, Caddy home listing |
+| CH-11 | TLS accepted work, rate limit, SSE heartbeat and disconnect retention: authenticated submit is 200 running and retained; SSE through Caddy produces `: connected` and `: heartbeat` with the client loop's leading elapsed-ms prefix between 10000 and 20000 (server emits `: heartbeat` only; 15 s cadence, survives idle timeout); disconnect retains the running turn; after submit 59 GETs succeed and 60th GET returns 429 `RATE_LIMITED` with `RateLimit-Limit: 60`, `RateLimit-Remaining: 0`, `Retry-After: 60`; separate credential still 200 | TLS rehearsal probes plus local idle-timeout fix tests | [ ] | [ ] | [x] | `submit.json`, `sse-timing.txt`, turn reads, rate-limit headers/body |
+| CH-12 | Caddy restart/stop behavior: restart produces a new MainPID, bounded TLS health succeeds, admin 2019 remains closed and no UDP 8443 listener; stop makes unit inactive and closes 8443/2019 with only allowlisted shutdown log lines | Temporary-account TLS rehearsal only | [ ] | [ ] | [x] | show output, listener checks, Caddy journal |
+| CH-13 | `systemctl restart aboiteau.service` produces new MainPID, bounded health returns ok, retained turn and SQLite inode are unchanged and `serve.lock` names the new PID | Supervised/activation rehearsal | [ ] | [ ] | [x] | `inode-initial.txt`, show output, turn, lock |
+| CH-14 | Root-signalled SIGKILL of confirmed active MainPID triggers `Restart=on-failure` new MainPID within about 25 seconds, `NRestarts>=1`, bounded health/turn/inode retained and stale lock reclaimed | Activation rehearsal in CI-wired step | [ ] | [ ] | [x] | show output, turn, inode, lock |
+| CH-15 | `systemctl stop aboiteau.service` exits gracefully: inactive/dead, MainPID 0, ExecMainStatus 0, Result success; 8787 closed; `serve.lock` removed; state privacy/inode unchanged | Supervised/activation rehearsal | [ ] | [ ] | [x] | `stop-show.txt`, listener/lock/state checks |
+| CH-16 | Upgrade while stopped to next verified compatible version: changed true, current/previous links correct, inspect/check recovered true, re-render unit compared and daemon-reload only if changed, start with bounded health, retained turn and SQLite inode unchanged | Release tests; loopback upgrade rehearsal | [ ] | [ ] | [x] | `upgrade.json`, links, `unit-sync.txt`, `check-upgrade.json`, inode |
+| CH-17 | Rollback while stopped: ok true, links swap, re-render unit compared and daemon-reload only if changed, inspect/check pass, start with bounded health, retained turn and SQLite inode unchanged | Release/rollback tests; loopback rollback rehearsal | [ ] | [ ] | [x] | `rollback.json`, links, `unit-sync.txt`, `check-rollback.json`, inode |
+| CH-18 | Negative control (incompatible data version): manifest data range excluding installed data version is refused with `Incompatible data version` before pointer switch; current remains unchanged | Release tests cover incompatible refusal locally | [ ] | [ ] | [x] | `negative-incompatible.json` |
+| CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation; current and state remain unchanged | Manifest/release tests | [ ] | [ ] | [x] | `negative-corrupt.json` |
+| CH-20 | Negative control (same-version changed contents): valid manifest with different contents for existing version is refused (`Release version already has different contents`) before pointer switch; installed release remains intact | Release tests | [ ] | [ ] | [x] | `negative-same-version.json` |
+| CH-21 | Negative control (live/interrupted `.release-lock`): install and rollback are refused (`Release writer active or interrupted`), pointer/state remain unchanged, lock remains present and is recorded; only the known synthetic test lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [ ] | [ ] | [x] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
+| CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [ ] | [ ] | [x] | `backup-state.tar.sha256`, `backup-state.list`, `state-before-backup.txt`, quick_check |
+| CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [ ] | [ ] | [x] | `inspect-restore.json`, turn read, `check-restore.json` |
+| CH-24 | Unresolved-hold backup/restore — Not run (blocked until a hold-bearing standalone release exists): hold-bearing state preserves unresolved holds/unknowns/receipts exactly or semantically, never auto-releases/zeroes/settles/dispatches, fails closed when holds cannot be verified | Offline fixture has no production accounting/hold surface; blocked pending hold-bearing release | [ ] | [ ] | [x] | blocked/limitation note; never pass from synthetic turn |
+| CH-25 | Fresh-host restore if performed (otherwise record Not run/not applicable): matching verified bundle into new empty root, quiescent state restored owner-only, inspect/check pass, retained records and hold rule verified; same-host copy is not independent custody | Procedure only; no fresh-host restore evidence | [ ] | [ ] | [x] | fresh-host transcript or not-run reason |
+| CH-26 | Overlay removal clean baseline: fixture drop-in/dir and `fixture-binding.json` removed; synthetic conversation no longer served; redaction check passed; daemon-reload/restart with bounded health; DropInPaths/Environment absent; persisted state remains on disk | No real-host baseline claim yet | [ ] | [ ] | [x] | `overlay-removed.txt`, `redaction-check.txt`, health |
+| CH-27 | Measured teardown/deletion bounds after approval: both units disabled/stopped confirmed inactive with MainPID 0 before deletion; enable links/drop-in dir/unit files removed and LoadState not-found; guarded removal and absence of `/var/lib/aboiteau-caddy` with expected owner/mode/no unexpected files; certificate/key/config/CA/Caddy/root/neg/stage/scratch removed only if created; accounts removed only if created; no process; no TCP/UDP listeners on 8787/8443/2019; no pre-existing artifacts or real interrupted lock deleted; backup handled per retention | Temporary-account activation/TLS teardown rehearsals; persistent-host teardown unproven | [ ] | [ ] | [x] | teardown outputs, `teardown-listeners.txt`, `teardown-unit-leftovers.txt`, directory/account/process checks |
+| CH-28 | Evidence completeness/redaction: commands, outputs, hashes, pass/fail/not-run marks, failures/skips and limitations recorded; redaction scan finds no `$DEV`/`$READER`, token field, private-key marker or raw backup/profile in `$EVIDENCE`; no secrets/private keys/content in public evidence; `$BACKUP` separate | Procedure defined only | [ ] | [ ] | [x] | evidence review, `redaction-check.txt` |
+
+## Failure and stop rules
+
+- Stop immediately on an unexpected privilege, ownership, unit, listener,
+  certificate, state privacy or secret-leak finding; preserve the installation
+  and any `.release-lock` for operator review rather than deleting state.
+- Never bypass the dedicated account, run the controller or Caddy as root, add
+  credentials/Cloudflare services, disable hardening to make a probe pass, or
+  treat an HTTP 200 from a different port/path as acceptance.
+- Record every failed or skipped check and every absent optional tool. A row
+  with no observed result is **Not run**, not pass.
+- Only after a designated host run completes all required rows with evidence
+  may the owning team update the register and roadmap gate evidence; this
+  document and local checks do not mark the host qualified.
