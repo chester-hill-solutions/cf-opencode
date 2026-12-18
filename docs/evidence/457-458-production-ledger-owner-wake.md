@@ -15,12 +15,12 @@ ran for this revision.
 - `scripts/standalone-workspace-ledger.ts` now gives an exclusive owner lease to
   one process per database directory. Handles in the same process share that
   lease and fence; closing the last handle releases ownership. On Linux with
-  `/usr/bin/flock` it takes a non-blocking `flock(2)` on the verified state
-  directory descriptor, so provisioning holds the same exclusive lock before
-  the database exists; otherwise it falls back to the existing PID-token lock
-  protocol (now shared with the packaged host lock), with in-process live
-  tokens refused rather than reclaimed. Refusal happens before SQLite opens
-  the database.
+  `/usr/bin/flock` it takes a non-blocking `flock(2)` on the verified SQLite
+  database descriptor; provisioning creates the private database file with
+  `O_CREAT|O_EXCL` and locks that same descriptor before initializing it.
+  Otherwise it falls back to the existing PID-token lock protocol (now shared
+  with the packaged host lock), with in-process live tokens refused rather
+  than reclaimed. Refusal happens before SQLite opens an existing database.
 - Persistent owner metadata is stored in the owned schema version 1 record
   (`\u0001standalone-ledger:owner`) inside the existing `kv` table, hidden
   from transaction `get/list`, rejected as a user key and validated on open.

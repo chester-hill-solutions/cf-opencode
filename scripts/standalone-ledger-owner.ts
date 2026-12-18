@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { createHash, randomUUID } from "node:crypto"
-import { closeSync, constants, fstatSync, openSync, statSync } from "node:fs"
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, statSync } from "node:fs"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, resolve } from "node:path"
 import { acquireStateLock } from "./standalone-state-lock"
@@ -145,7 +145,32 @@ function hasLinuxFlock(): boolean {
   try { return statSync("/usr/bin/flock").isFile() } catch { return false }
 }
 
-function flockDescriptor(fd: number): void {
+function verifyDirectoryIdentity(root: StateDirectory): void {
+  const directory = openSync(root.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  try { verifyOpenedDirectory(directory, root) } finally { closeSync(directory) }
+}
+
+type FileIdentity = { dev: number; ino: number; uid: number; nlink: number; mode: number }
+function privateRegularFile(info: FileIdentity, regular: boolean): boolean {
+  return regular && info.uid === currentUID() && isPrivate(info.mode) && info.nlink === 1
+}
+function sameFileIdentity(left: FileIdentity, right: FileIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.uid === right.uid &&
+    left.nlink === right.nlink && left.mode === right.mode
+}
+function verifyLockedDatabasePath(fd: number, databasePath: string): void {
+  const held = fstatSync(fd)
+  if (!privateRegularFile(held, held.isFile())) {
+    throw new Error("Standalone ledger database must be a private, owned, regular file without aliases")
+  }
+  const pathInfo = lstatSync(databasePath)
+  if (pathInfo.isSymbolicLink() || !privateRegularFile(pathInfo, pathInfo.isFile()) ||
+    !sameFileIdentity(pathInfo, held)) {
+    throw new Error("Standalone ledger database identity changed")
+  }
+}
+
+function flockDatabase(fd: number): void {
   const result = Bun.spawnSync(["/usr/bin/flock", "-n", "0"], {
     stdin: fd, stdout: "ignore", stderr: "ignore", timeout: 5000,
   })
@@ -153,15 +178,18 @@ function flockDescriptor(fd: number): void {
   if (!result.success) throw new Error("Cannot lock the standalone ledger. Check Linux flock and the active owner.")
 }
 
-function acquireFlockDirectory(root: StateDirectory): { release(): Promise<void> } {
-  // Lock the verified state directory itself so provisioning can hold the
-  // same exclusive lock before the database file exists.
-  const fd = openSync(root.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+function acquireFlockDatabase(root: StateDirectory, databasePath: string, create: boolean): { release(): Promise<void>; createdDatabase: boolean } {
+  const fd = create
+    ? openSync(databasePath, constants.O_CREAT | constants.O_EXCL | constants.O_RDONLY | constants.O_NOFOLLOW, 0o600)
+    : openSync(databasePath, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
-    verifyOpenedDirectory(fd, root)
-    flockDescriptor(fd)
+    if (create) chmodSync(databasePath, 0o600)
+    verifyLockedDatabasePath(fd, databasePath)
+    flockDatabase(fd)
+    verifyDirectoryIdentity(root)
     return {
       async release() { closeSync(fd) },
+      createdDatabase: create,
     }
   } catch (error) {
     try { closeSync(fd) } catch { /* preserve lock failure */ }
@@ -169,14 +197,16 @@ function acquireFlockDirectory(root: StateDirectory): { release(): Promise<void>
   }
 }
 
-export async function acquireLedgerLock(root: StateDirectory): Promise<{ release(): Promise<void> }> {
+export async function acquireLedgerLock(root: StateDirectory, databasePath: string, create = false): Promise<{ release(): Promise<void>; createdDatabase: boolean }> {
   try {
-    if (hasLinuxFlock()) return acquireFlockDirectory(root)
-    return await acquireStateLock(root.path, OWNER_LOCK_NAME, {
+    if (hasLinuxFlock()) return acquireFlockDatabase(root, databasePath, create)
+    const lock = await acquireStateLock(root.path, OWNER_LOCK_NAME, {
       label: "Standalone ledger",
       removedMessage: "Standalone ledger is owned by another process",
     })
+    return { ...lock, createdDatabase: false }
   } catch (error) {
+    if (create && (error as { code?: string }).code === "EEXIST") throw error
     throw new StandaloneLedgerOwnedError(undefined, { cause: error })
   }
 }
@@ -202,7 +232,7 @@ type DatabaseValidator = (db: Database) => void
 function openLease(root: StateDirectory, databasePath: string, validateDatabase: DatabaseValidator): Promise<LedgerLease> {
   const key = root.dev + ":" + root.ino
   return (async () => {
-    const lock = await acquireLedgerLock(root)
+    const lock = await acquireLedgerLock(root, databasePath)
     let db: Database | undefined
     try {
       db = new Database(databasePath, { create: false, readwrite: true })

@@ -320,10 +320,10 @@ export async function provisionStandaloneWorkspaceLedger(stateDirectory: string,
   const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
   const databasePath = join(root.path, DATABASE_NAME)
-  const lock = ownership === "exclusive" ? await acquireLedgerLock(root) : undefined
+  await requireNoSidecars(databasePath)
+  const lock = ownership === "exclusive" ? await acquireLedgerLock(root, databasePath, true) : undefined
   try {
-    await requireNoSidecars(databasePath)
-    await createPrivateDatabase(databasePath)
+    if (!lock?.createdDatabase) await createPrivateDatabase(databasePath)
     let db: Database | undefined
     try {
       db = new Database(databasePath, { create: false, readwrite: true })
