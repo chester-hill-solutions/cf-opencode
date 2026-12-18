@@ -650,6 +650,7 @@ export function importedRepositoryIdentity(state: ConversationState) {
   }
 }
 
-export function stateTurns(state: ConversationState): TurnRecord[] {
-  return Array.isArray(state.turns) ? state.turns : []
+export function stateTurns(state: ConversationState): { turns: TurnRecord[]; invalid: boolean } {
+  if (state.turns === undefined) return { turns: [], invalid: false }
+  return Array.isArray(state.turns) ? { turns: state.turns, invalid: false } : { turns: [], invalid: true }
 }

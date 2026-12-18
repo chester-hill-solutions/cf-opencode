@@ -500,6 +500,43 @@ test("strict check/review lists and booleans become invalid gaps", async () => {
   }
 })
 
+test("non-array conversation collections and state.turns become invalid gaps", async () => {
+  const collections = ["decisionReceipts", "checks", "publications", "reviewEvidence"] as const
+  for (const key of collections) {
+    const fixture = accountabilityFixture()
+    Object.assign(fixture.conversation, { [key]: {} })
+    const bundle = await exportAccountabilityBundle(fixture)
+    expect(bundle.bundle.complete, key).toBe(false)
+    expect(bundle.bundle.gaps.map((gap) => gap.reasonCode), key).toContain("conversation_source_record_invalid")
+    expect((await verifyAccountabilityBundle(bundle)).ok, key).toBe(true)
+  }
+  const turnsFixture = accountabilityFixture()
+  Object.assign(turnsFixture.conversation.state, { turns: {} })
+  const turnsBundle = await exportAccountabilityBundle(turnsFixture)
+  expect(turnsBundle.bundle.complete).toBe(false)
+  expect(turnsBundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect(turnsBundle.records.some((record) => record.kind === "turn.lifecycle")).toBe(false)
+  expect((await verifyAccountabilityBundle(turnsBundle)).ok).toBe(true)
+})
+
+test("malformed legacyOpening becomes an invalid settings gap rather than null", async () => {
+  const fixture = accountabilityFixture()
+  const row = required(fixture.settings.usageRows?.[0], "usage row")
+  Object.assign(row.row, { legacyOpening: { costUSD: -1, input: 1, output: 2 } })
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
+  expect(bundle.records.some((record) => record.kind === "usage.aggregate" && record.recordID.endsWith(row.date))).toBe(false)
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+  const valid = accountabilityFixture()
+  const validRow = required(valid.settings.usageRows?.[0], "usage row")
+  Object.assign(validRow.row, { legacyOpening: { costUSD: 0.2, input: 2, output: 3 } })
+  const validBundle = await exportAccountabilityBundle(valid)
+  const aggregate = required(validBundle.records.find((record) =>
+    record.kind === "usage.aggregate" && record.recordID.endsWith(row.date)), "aggregate row")
+  expect(aggregate.kind === "usage.aggregate" && aggregate.payload.legacyOpening).toEqual({ costUSD: 0.2, input: 2, output: 3 })
+})
+
 test("verifier rejects out-of-range embedded timestamps and missing metadata action markers", async () => {
   const ranged = await rangedBundle()
   const policyTamper = structuredClone(ranged)
@@ -518,6 +555,18 @@ test("verifier rejects out-of-range embedded timestamps and missing metadata act
   const settlementResult = await verifyAccountabilityBundle(settlementTamper)
   expect(settlementResult.ok).toBe(false)
   expect(settlementResult.ok === false && settlementResult.errors.map((error) => error.code)).toContain("record_out_of_range")
+  const policyMismatch = structuredClone(ranged)
+  recordOfKind(policyMismatch, "policy.snapshot").occurredAt = "2026-12-18T12:10:00.000Z"
+  await resignBundle(policyMismatch)
+  const policyMismatchResult = await verifyAccountabilityBundle(policyMismatch)
+  expect(policyMismatchResult.ok).toBe(false)
+  expect(policyMismatchResult.ok === false && policyMismatchResult.errors.map((error) => error.code)).toContain("record_timestamp_inconsistent")
+  const settlementMismatch = structuredClone(ranged)
+  recordOfKind(settlementMismatch, "usage.settlement").occurredAt = "2026-12-18T12:00:10.000Z"
+  await resignBundle(settlementMismatch)
+  const settlementMismatchResult = await verifyAccountabilityBundle(settlementMismatch)
+  expect(settlementMismatchResult.ok).toBe(false)
+  expect(settlementMismatchResult.ok === false && settlementMismatchResult.errors.map((error) => error.code)).toContain("record_timestamp_inconsistent")
   const markerMissing = structuredClone(await metadataBundle())
   recordOfKind(markerMissing, "decision.permission").redactions = []
   await resignBundle(markerMissing)

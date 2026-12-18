@@ -134,6 +134,26 @@ function embeddedTimes(record: AccountabilityRecord): string[] {
   return times
 }
 
+function firstTime(values: Array<string | null | undefined>): string | null {
+  for (const value of values) {
+    if (typeof value === "string") return value
+  }
+  return null
+}
+
+/** Same occurrence precedence as the exporter, so range and consistency checks cannot drift. */
+function expectedOccurredAt(record: AccountabilityRecord): string | null | undefined {
+  if (record.kind === "policy.snapshot") return record.payload.updatedAt
+  if (record.kind === "usage.settlement") {
+    const progress = record.payload.progress
+    return firstTime([
+      progress?.pausedAt, progress?.lastAttemptAt, progress?.nextRetryAt,
+      record.payload.closedTurn?.at, record.payload.operatorReconciliation?.createdAt,
+    ])
+  }
+  return undefined
+}
+
 function checkRecordTimes(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const range: TimeRange = { from: envelope.bundle.filters.from, to: envelope.bundle.filters.to }
   for (const record of envelope.records) {
@@ -148,11 +168,15 @@ function checkRecordTimes(envelope: AccountabilityEnvelope, errors: Verification
       errors.push(error("record_out_of_range", "Embedded record timestamp is outside the bundle range"))
       continue
     }
-    if (record.occurredAt === null && payloadDate(record) === null) {
-      if (!isTimelessRecord(record)) errors.push(error("record_timestamp_missing", "Record has no source timestamp or date"))
-      else if (embedded.length > 0) {
-        errors.push(error("record_timestamp_inconsistent", "Timeless record carries an embedded timestamp without occurredAt"))
+    const expected = expectedOccurredAt(record)
+    if (expected !== undefined) {
+      if (record.occurredAt !== expected) {
+        errors.push(error("record_timestamp_inconsistent", "Record occurredAt does not match the embedded source timestamp"))
       }
+      continue
+    }
+    if (record.occurredAt === null && payloadDate(record) === null && !isTimelessRecord(record)) {
+      errors.push(error("record_timestamp_missing", "Record has no source timestamp or date"))
     }
   }
 }

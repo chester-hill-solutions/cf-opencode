@@ -62,7 +62,7 @@ function validSettlementState(state: ConversationState): boolean {
   if (!validOptionalField(state.settlementProgress, validSettlementProgress)) return false
   if (!validOptionalField(state.closedTurn, validClosedTurn)) return false
   if (!validOptionalField(state.operatorReconciliation, validSettlementMarker)) return false
-  const active = state.turnID ? stateTurns(state).find((turn) => isRecord(turn) && turn.id === state.turnID) : undefined
+  const active = state.turnID ? stateTurns(state).turns.find((turn) => isRecord(turn) && turn.id === state.turnID) : undefined
   return !active || validOptionalBoolean(active.repositoryUsageUnknown)
 }
 
@@ -114,7 +114,7 @@ function settlementReconciliation(marker: ConversationState["operatorReconciliat
 }
 
 function settlementRepositoryUsageUnknown(state: ConversationState): boolean {
-  const active = state.turnID ? stateTurns(state).find((turn) => isRecord(turn) && turn.id === state.turnID) : undefined
+  const active = state.turnID ? stateTurns(state).turns.find((turn) => isRecord(turn) && turn.id === state.turnID) : undefined
   return isRecord(active) && active.repositoryUsageUnknown === true
 }
 

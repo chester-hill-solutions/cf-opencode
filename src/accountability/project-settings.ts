@@ -121,10 +121,14 @@ function validUsageSourceRow(row: AccountabilityUsageSourceRow["row"]): boolean 
   return amounts && kind && validOptionalSourceTexts(row) && validOptionalSeq(row.seq) && validOptionalTimestamp(row.updatedAt)
 }
 
+function validLegacyOpening(value: unknown): boolean {
+  return value === undefined || value === null || openingAmounts(value) !== null
+}
+
 function validUsageAggregateRow(row: AccountabilityUsageAggregateRow["row"]): boolean {
   const amounts = validOptionalAmount(row.costUSD) && validOptionalAmount(row.input) && validOptionalAmount(row.output)
   const sourced = row.sourced === undefined || typeof row.sourced === "boolean"
-  return amounts && sourced && validOptionalTimestamp(row.updatedAt)
+  return amounts && sourced && validOptionalTimestamp(row.updatedAt) && validLegacyOpening(row.legacyOpening)
 }
 
 function usageSourceRecord(ctx: ProjectionContext, entry: AccountabilityUsageSourceRow): AccountabilityRecord | null {

@@ -324,8 +324,9 @@ function turnPayload(turn: TurnEntry, acceptedAt: string, id: string, state: Tur
 
 export function projectTurns(ctx: ProjectionContext, state: ConversationState): { records: AccountabilityRecord[]; invalid: number } {
   const records: AccountabilityRecord[] = []
-  let invalid = 0
-  for (const [index, turn] of stateTurns(state).entries()) {
+  const collected = stateTurns(state)
+  let invalid = collected.invalid ? 1 : 0
+  for (const [index, turn] of collected.turns.entries()) {
     if (!validTurn(turn)) {
       invalid++
       continue
@@ -362,6 +363,7 @@ export function projectPermissionDecisions(
   ctx: ProjectionContext,
   receipts: readonly PermissionDecisionReceipt[],
 ): { records: AccountabilityRecord[]; invalid: number } {
+  if (!Array.isArray(receipts)) return { records: [], invalid: 1 }
   const records: AccountabilityRecord[] = []
   let invalid = 0
   for (const raw of receipts) {

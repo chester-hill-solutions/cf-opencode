@@ -141,12 +141,16 @@ function buildGaps(
   counts: InvalidCounts,
 ): AccountabilityGap[] {
   const gaps: AccountabilityGap[] = []
-  for (const entry of input.conversation.unavailable ?? []) {
+  const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
+  const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
+  const conversationTruncated = Array.isArray(input.conversation.truncated) ? input.conversation.truncated : []
+  const settingsTruncated = Array.isArray(input.settings.truncated) ? input.settings.truncated : []
+  for (const entry of conversationUnavailable) {
     gaps.push({ source: entry.source, kind: "source_unavailable", reasonCode: entry.reasonCode, from: range.from, to: range.to })
   }
-  pushGapList({ gaps, source: "settings", kind: "source_unavailable", reasonCodes: (input.settings.unavailable ?? []).map((entry) => entry.reasonCode), range })
-  pushGapList({ gaps, source: "conversation", kind: "truncated", reasonCodes: input.conversation.truncated ?? [], range })
-  pushGapList({ gaps, source: "settings", kind: "truncated", reasonCodes: input.settings.truncated ?? [], range })
+  pushGapList({ gaps, source: "settings", kind: "source_unavailable", reasonCodes: settingsUnavailable.map((entry) => entry.reasonCode), range })
+  pushGapList({ gaps, source: "conversation", kind: "truncated", reasonCodes: conversationTruncated, range })
+  pushGapList({ gaps, source: "settings", kind: "truncated", reasonCodes: settingsTruncated, range })
   if (counts.conversation > 0) {
     gaps.push({ source: "conversation", kind: "invalid_source_record", reasonCode: "conversation_source_record_invalid", from: range.from, to: range.to })
   }
@@ -204,6 +208,11 @@ async function collectPolicyRecords(
   }
 }
 
+function snapshotCollection<T>(value: T[] | undefined): { items: T[]; invalid: boolean } {
+  if (value === undefined) return { items: [], invalid: false }
+  return Array.isArray(value) ? { items: value, invalid: false } : { items: [], invalid: true }
+}
+
 function collectConversationRecords(
   input: AccountabilityExportInput,
   ctx: ProjectionContext,
@@ -214,12 +223,18 @@ function collectConversationRecords(
   const binding = safely(() => projectRepositoryBinding(ctx, state))
   const settlement = safely(() => projectSettlement(ctx, state))
   const turns = projectTurns(ctx, state)
-  const receipts = projectPermissionDecisions(ctx, conversation.decisionReceipts ?? [])
-  const checks = (conversation.checks ?? []).map((check, index) => safely(() => projectCheck(ctx, check, index)))
-  const publications = (conversation.publications ?? []).map((item, index) => safely(() => projectPublication(ctx, item, index)))
-  const reviews = (conversation.reviewEvidence ?? []).map((item, index) => safely(() => projectReviewEvidence(ctx, item, index)))
+  const receiptInput = snapshotCollection(conversation.decisionReceipts)
+  const checkInput = snapshotCollection(conversation.checks)
+  const publicationInput = snapshotCollection(conversation.publications)
+  const reviewInput = snapshotCollection(conversation.reviewEvidence)
+  const receipts = projectPermissionDecisions(ctx, receiptInput.items)
+  const checks = checkInput.items.map((check, index) => safely(() => projectCheck(ctx, check, index)))
+  const publications = publicationInput.items.map((item, index) => safely(() => projectPublication(ctx, item, index)))
+  const reviews = reviewInput.items.map((item, index) => safely(() => projectReviewEvidence(ctx, item, index)))
   records.push(...turns.records, ...receipts.records)
-  let invalid = turns.invalid + receipts.invalid
+  let invalid = turns.invalid + receipts.invalid +
+    Number(receiptInput.invalid) + Number(checkInput.invalid) +
+    Number(publicationInput.invalid) + Number(reviewInput.invalid)
   invalid += collectProjected(records, [binding, settlement])
   invalid += collectProjected(records, checks)
   invalid += collectProjected(records, publications)
@@ -288,7 +303,7 @@ function readAtFor(value: string | undefined, fallback: string): string {
 }
 
 function listLength(values: readonly unknown[] | undefined): number {
-  return values ? values.length : 0
+  return Array.isArray(values) ? values.length : 0
 }
 
 function conversationWatermark(input: AccountabilityExportInput): string {
