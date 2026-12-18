@@ -2,7 +2,8 @@ import { lstat, realpath } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { inspectInstall } from "./diagnostics"
 import { checkHost, serve } from "./host"
-import { verifyBundle } from "./manifest"
+import { assertOutsideBundle, readSignatureFile, readTrustFile } from "./attestation"
+import { verifyBundle, verifyReleaseAttestation } from "./manifest"
 import { activateRelease, initialDataVersion, rollbackRelease, stateVersion } from "./release"
 import { renderUnit } from "./service"
 
@@ -49,13 +50,47 @@ async function start() {
   return serve(state)
 }
 
+async function attested(bundle: string, signaturePath: string, trustPath: string) {
+  const manifest = await verifyBundle(bundle)
+  await assertOutsideBundle(bundle, signaturePath, "signature")
+  await assertOutsideBundle(bundle, trustPath, "trust")
+  const signature = await readSignatureFile(signaturePath)
+  const trust = await readTrustFile(trustPath)
+  return verifyReleaseAttestation({ bundleDir: bundle, manifest, signature, trust })
+}
+
+function requireAbsolute(...paths: string[]) {
+  if (!paths.every(path => isAbsolute(path))) throw new Error("Absolute paths required")
+}
+
+async function verifyCommand(args: string[]) {
+  const [, bundleDir = "", signaturePath = "", trustPath = ""] = args
+  requireAbsolute(bundleDir, signaturePath, trustPath)
+  return attested(bundleDir, signaturePath, trustPath)
+}
+
+async function installAttested(root: string, bundle: string, signaturePath: string, trustPath: string) {
+  requireAbsolute(bundle, signaturePath, trustPath)
+  await attested(bundle, signaturePath, trustPath)
+  return install(root, bundle)
+}
+
+async function installCommand(args: string[], root: string, bundle: string) {
+  requireAbsolute(bundle)
+  if (args.length === 3) return install(root, bundle)
+  if (args.length !== 5) throw new Error("Invalid arguments")
+  const [, , , signaturePath = "", trustPath = ""] = args
+  return installAttested(root, bundle, signaturePath, trustPath)
+}
+
 async function run(args: string[]) {
   const [command, root = "", bundle = ""] = args
   if (command === undefined) return start()
+  if (command === "verify") return args.length === 4 ? verifyCommand(args) : Promise.reject(new Error("Invalid arguments"))
   if (!isAbsolute(root)) throw new Error("Absolute root required")
   if (args.length === 2) return operate(command, root)
-  if (args.length === 3 && command === "install" && isAbsolute(bundle)) return install(root, bundle)
-  throw new Error("Invalid arguments")
+  if (command !== "install") throw new Error("Invalid arguments")
+  return installCommand(args, root, bundle)
 }
 
 try {

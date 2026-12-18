@@ -2,7 +2,13 @@ import { createHash } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, open, readdir } from "node:fs/promises"
 import { basename, join, resolve } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { graphs, verifyMatrix } from "../portability/packages"
+import { validateReleaseSignature, verifyReleaseSignature } from "./attestation"
+import {
+  componentsPath, notesPath, provenancePath, releaseDocumentPaths, sbomPath, validateReleaseDocuments,
+  type ReleaseDocumentValidation,
+} from "./release-documents"
 
 type Artifact = { path: string; version: string; license: string }
 export type BundleSpec = {
@@ -112,6 +118,38 @@ function checkPin(file: Artifact, sha256: string) {
   }
 }
 
+async function readDocument(root: string, path: string, maxBytes: number) {
+  return withFile(join(root, path), async (file, bytes) => {
+    check(bytes <= maxBytes, "document size")
+    return file.readFile("utf8")
+  })
+}
+
+async function readDocumentJson(root: string, path: string, maxBytes: number) {
+  const text = await readDocument(root, path, maxBytes)
+  try { return JSON.parse(text) as unknown }
+  catch { throw new Error("Invalid offline bundle: release document") }
+}
+
+async function validateBundleDocuments(root: string, manifest: BundleManifest, required = false) {
+  const present = releaseDocumentPaths.filter(path => manifest.files.some(file => file.path === path))
+  if (!present.length) {
+    check(!required, "release documents")
+    return undefined
+  }
+  check(present.length === releaseDocumentPaths.length, "release documents")
+  check(manifest.files.some(file => file.path === componentsPath), "release documents")
+  const [provenance, sbom, components, notes] = await Promise.all([
+    readDocumentJson(root, provenancePath, 64 * 1024),
+    readDocumentJson(root, sbomPath, 256 * 1024),
+    readDocumentJson(root, componentsPath, 64 * 1024),
+    readDocument(root, notesPath, 16 * 1024),
+  ])
+  const result = validateReleaseDocuments({ manifest, provenance, sbom, components, notes })
+  check(result.ok, "release documents: " + (result.errors[0] ?? "invalid"))
+  return result
+}
+
 async function measure(root: string, spec: BundleSpec | BundleManifest, verify: boolean): Promise<BundleManifest> {
   verifyMatrix(graphs)
   const header = metadata(spec)
@@ -134,7 +172,9 @@ async function measure(root: string, spec: BundleSpec | BundleManifest, verify: 
   }
   check(paths.size === 0, "undeclared file")
   files.sort((a, b) => a.path < b.path ? -1 : 1)
-  return { schemaVersion: 1, ...header, files }
+  const manifest: BundleManifest = { schemaVersion: 1, ...header, files }
+  await validateBundleDocuments(root, manifest)
+  return manifest
 }
 
 /** Measure a private staging directory. The caller writes the returned manifest.json. */
@@ -154,4 +194,70 @@ export async function verifyBundle(bundleDir: string, arch: string = process.arc
   fields(saved, "capabilities data dependencies files schemaVersion target version")
   check(saved.schemaVersion === 1 && saved.target?.arch === arch, "schema or architecture")
   return measure(root, saved, true)
+}
+
+/** Read the exact manifest bytes after integrity verification for detached attestation checks. */
+export async function readManifestBytes(bundleDir: string, manifest: BundleManifest) {
+  const root = resolve(bundleDir)
+  check((await lstat(root)).isDirectory(), "bundle root")
+  const raw = await withFile(join(root, "manifest.json"), async (file, size) => {
+    check(size <= 1024 * 1024, "manifest size")
+    return file.readFile()
+  })
+  let parsed: unknown
+  try { parsed = JSON.parse(raw.toString("utf8")) }
+  catch { throw new Error("Invalid offline bundle: manifest") }
+  check(isDeepStrictEqual(parsed, manifest), "manifest changed during verification")
+  return new Uint8Array(raw)
+}
+
+export type ReleaseAttestationReport = {
+  ok: true
+  schemaVersion: 1
+  version: string
+  target: BundleSpec["target"]
+  keyId: string
+  algorithm: "ES256"
+  issuedAt: string
+  subjectDigest: string
+  payloadDigest: string
+  provenanceSha256: string
+  sbomSha256: string
+  notesSha256: string
+}
+
+/** Verify release integrity plus detached ES256 attestation and strict release documents. */
+export async function verifyReleaseAttestation(options: {
+  bundleDir: string
+  manifest: BundleManifest
+  signature: unknown
+  trust: unknown
+  now?: number
+}): Promise<ReleaseAttestationReport> {
+  const { bundleDir, manifest, signature, trust } = options
+  check(!!manifest && typeof manifest === "object" && (manifest.target?.arch === "x64" || manifest.target?.arch === "arm64"),
+    "manifest")
+  const verified = await verifyBundle(bundleDir, manifest.target.arch)
+  if (!isDeepStrictEqual(verified, manifest)) throw new Error("Release attestation refused: manifest mismatch")
+  validateReleaseSignature(signature)
+  const bytes = await readManifestBytes(bundleDir, verified)
+  const signed = await verifyReleaseSignature({
+    manifestBytes: bytes, signature, trust, ...(options.now === undefined ? {} : { now: options.now }),
+  })
+  const root = resolve(bundleDir)
+  const validation: ReleaseDocumentValidation | undefined = await validateBundleDocuments(root, verified, true) as
+    ReleaseDocumentValidation | undefined
+  const provenance = validation?.provenance
+  if (!provenance) throw new Error("Release attestation refused: missing release documents")
+  const digestOf = (path: string) => {
+    const file = verified.files.find(entry => entry.path === path)
+    if (!file) throw new Error("Release attestation refused: missing release documents")
+    return file.sha256
+  }
+  return {
+    ok: true, schemaVersion: 1, version: verified.version, target: { ...verified.target },
+    keyId: signed.keyId, algorithm: signed.algorithm, issuedAt: signed.issuedAt, subjectDigest: signed.subjectDigest,
+    payloadDigest: provenance.integrity.payload.digest,
+    provenanceSha256: digestOf(provenancePath), sbomSha256: digestOf(sbomPath), notesSha256: digestOf(notesPath),
+  }
 }
