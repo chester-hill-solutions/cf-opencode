@@ -1,0 +1,332 @@
+import {
+  bundleDigest, canonicalJson, canonicalRecordsText, recordsByteLength, recordsDigest, utf8ByteLength,
+} from "./canonical"
+import { containsForbiddenContent, deriveUnknowns, isBlockingGap } from "./redact"
+import { compareAccountabilityRecords } from "./export"
+import {
+  accountabilityEnvelopeSchema, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
+  ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, type AccountabilityEnvelope,
+  type AccountabilityGap, type AccountabilityRecord, type AccountabilityUnknowns,
+} from "./schema"
+
+export interface VerificationError {
+  code: string
+  message: string
+}
+
+export interface VerificationSuccess {
+  ok: true
+  digest: string
+  manifest: {
+    schemaVersion: 1
+    exportID: string
+    generatedAt: string
+    complete: boolean
+    recordCount: number
+    sourceCount: number
+    gaps: AccountabilityGap[]
+    unknowns: AccountabilityUnknowns
+  }
+}
+
+export interface VerificationFailure {
+  ok: false
+  digest?: string
+  errors: VerificationError[]
+}
+
+export type VerificationResult = VerificationSuccess | VerificationFailure
+
+export interface VerifyOptions {
+  expected?: Partial<{
+    tenantID: string
+    agentID: string
+    conversationKey: string
+    accountingConversationID: string
+  }>
+  pinnedDigest?: string
+  canaries?: readonly string[]
+}
+
+const SHA256 = /^[0-9a-f]{64}$/
+
+function error(code: string, message: string): VerificationError {
+  return { code, message }
+}
+
+function failure(errors: VerificationError[], digest?: string): VerificationFailure {
+  return { ok: false, ...(digest ? { digest } : {}), errors }
+}
+
+function schemaErrors(value: unknown): { envelope?: AccountabilityEnvelope; errors: VerificationError[] } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { errors: [error("schema_invalid", "Bundle must be a JSON object")] }
+  }
+  const records = (value as { records?: unknown }).records
+  if (Array.isArray(records) && records.length > ACCOUNTABILITY_MAX_RECORDS) {
+    return { errors: [error("bounds_exceeded", "Record count exceeds the bundle limit")] }
+  }
+  const parsed = accountabilityEnvelopeSchema.safeParse(value)
+  if (parsed.success) return { envelope: parsed.data, errors: [] }
+  const errors = parsed.error.issues.slice(0, 8).map((issue) =>
+    error("schema_invalid", "Invalid " + (issue.path.join(".") || "bundle") + ": " + issue.code))
+  return { errors: errors.length ? errors : [error("schema_invalid", "Bundle schema is invalid")] }
+}
+
+function checkRange(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const { from, to } = envelope.bundle.filters
+  if (!from || !to) return
+  const span = new Date(to).getTime() - new Date(from).getTime()
+  if (span < 0) errors.push(error("invalid_range", "Bundle time range is inverted"))
+  else if (span > ACCOUNTABILITY_MAX_RANGE_MS) errors.push(error("range_too_wide", "Bundle time range exceeds the limit"))
+}
+
+function checkExpectedScope(
+  envelope: AccountabilityEnvelope,
+  expected: VerifyOptions["expected"],
+  errors: VerificationError[],
+): void {
+  if (!expected) return
+  const filters = envelope.bundle.filters
+  for (const key of ["tenantID", "agentID", "conversationKey", "accountingConversationID"] as const) {
+    const value = expected[key]
+    if (value !== undefined && value !== filters[key]) errors.push(error("scope_mismatch", "Bundle " + key + " does not match the expected scope"))
+  }
+}
+
+function checkRecordScope(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const filters = envelope.bundle.filters
+  for (const record of envelope.records) {
+    const matches = record.scope.tenantID === filters.tenantID && record.scope.agentID === filters.agentID &&
+      record.scope.conversationKey === filters.conversationKey &&
+      record.scope.accountingConversationID === filters.accountingConversationID
+    if (!matches) errors.push(error("scope_mismatch", "Record scope does not match bundle filters"))
+  }
+}
+
+function checkRecordTimes(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const { from, to } = envelope.bundle.filters
+  for (const record of envelope.records) {
+    if (record.occurredAt === null) continue
+    if ((from && record.occurredAt < from) || (to && record.occurredAt > to)) {
+      errors.push(error("record_out_of_range", "Record timestamp is outside the bundle range"))
+    }
+  }
+}
+
+function checkRecords(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const records = envelope.records
+  const ids = new Set<string>()
+  for (const record of records) {
+    if (ids.has(record.recordID)) errors.push(error("duplicate_record_id", "Record identifiers must be unique"))
+    ids.add(record.recordID)
+  }
+  const sorted = [...records].sort(compareAccountabilityRecords)
+  if (sorted.some((record, index) => record.recordID !== records[index]?.recordID)) {
+    errors.push(error("record_order_invalid", "Records are not in canonical order"))
+  }
+  if (records.length !== envelope.bundle.records.count) errors.push(error("record_count_mismatch", "Record count does not match the manifest"))
+  if (recordsByteLength(records) !== envelope.bundle.records.bytes) errors.push(error("record_bytes_mismatch", "Record bytes do not match the manifest"))
+}
+
+async function sourceDigestErrors(
+  envelope: AccountabilityEnvelope,
+  source: AccountabilityEnvelope["bundle"]["sources"][number],
+  records: AccountabilityEnvelope["records"],
+): Promise<VerificationError[]> {
+  const errors: VerificationError[] = []
+  const selected = records.filter((record) => record.source.store === source.source)
+  if (selected.length !== source.recordCount) errors.push(error("source_count_mismatch", "Source record count does not match"))
+  if (await recordsDigest(selected) !== source.digest) errors.push(error("source_digest_mismatch", "Source digest does not match"))
+  if (source.source === "conversation" && source.scope !== envelope.bundle.filters.conversationKey) {
+    errors.push(error("scope_mismatch", "Conversation source scope does not match the conversation key"))
+  }
+  if (source.source === "settings" && source.scope !== envelope.bundle.filters.accountingConversationID) {
+    errors.push(error("scope_mismatch", "Settings source scope does not match the accounting conversation ID"))
+  }
+  return errors
+}
+
+async function checkDigests(envelope: AccountabilityEnvelope, errors: VerificationError[]): Promise<void> {
+  const records = envelope.records
+  if (await recordsDigest(records) !== envelope.bundle.records.sha256) {
+    errors.push(error("records_digest_mismatch", "Records digest does not match the manifest"))
+  }
+  const sources = envelope.bundle.sources
+  const names = new Set(sources.map((source) => source.source))
+  if (names.size !== sources.length) errors.push(error("duplicate_source", "Manifest source entries must be unique"))
+  const results = await Promise.all(sources.map((source) => sourceDigestErrors(envelope, source, records)))
+  for (const result of results) errors.push(...result)
+  if (records.some((record) => !names.has(record.source.store))) {
+    errors.push(error("missing_source", "Record references a source absent from the manifest"))
+  }
+}
+
+function checkRedactionPolicy(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const { redactionPolicy, filters } = envelope.bundle
+  if (redactionPolicy.contentMode !== filters.contentMode) {
+    errors.push(error("redaction_mode_mismatch", "Redaction policy mode does not match filters"))
+  }
+  const hasMetadata = redactionPolicy.classes.includes("metadata")
+  if (!hasMetadata || !redactionPolicy.rules.includes("omit_secrets_and_content")) {
+    errors.push(error("redaction_policy_invalid", "Redaction policy lacks required declarations"))
+  }
+}
+
+function checkSourceGaps(
+  source: AccountabilityEnvelope["bundle"]["sources"][number],
+  gaps: AccountabilityEnvelope["bundle"]["gaps"],
+  errors: VerificationError[],
+): void {
+  const expectedCodes = gaps.filter((gap) => gap.source === source.source).map((gap) => gap.reasonCode).slice(0, 32)
+  if (JSON.stringify(source.gapCodes) !== JSON.stringify(expectedCodes)) {
+    errors.push(error("gap_codes_mismatch", "Source gap codes do not match declared gaps"))
+  }
+  if (source.status === "unavailable" && source.recordCount > 0) {
+    errors.push(error("source_status_conflict", "Unavailable source claims records"))
+  }
+}
+
+function checkCompleteness(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const { sources, gaps, complete } = envelope.bundle
+  checkRedactionPolicy(envelope, errors)
+  const expectedComplete = sources.every((source) => source.status === "ok") && !gaps.some(isBlockingGap)
+  if (complete !== expectedComplete) errors.push(error("completeness_mismatch", "Complete flag does not match declared sources and gaps"))
+  for (const gap of gaps) {
+    if (!sources.some((source) => source.source === gap.source)) {
+      errors.push(error("gap_source_missing", "Gap references a source absent from the manifest"))
+    }
+  }
+  for (const source of sources) checkSourceGaps(source, gaps, errors)
+}
+
+function checkUnknowns(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const expected = deriveUnknowns(envelope.records)
+  const actual = envelope.bundle.unknowns
+  if (actual.unknownCostCount !== expected.unknownCostCount ||
+    actual.unresolvedHoldCount !== expected.unresolvedHoldCount ||
+    actual.unreconciledFlag !== expected.unreconciledFlag) {
+    errors.push(error("unknowns_mismatch", "Unknown counters do not match the records"))
+  }
+}
+
+function resolveField(record: AccountabilityRecord, field: string): unknown {
+  let current: unknown = record
+  for (const part of field.split(".")) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return undefined
+    current = (current as Record<string, unknown>)[part]
+  }
+  return current
+}
+
+function metadataPolicyLeak(record: Extract<AccountabilityRecord, { kind: "policy.snapshot" }>): string[] {
+  const leaks: string[] = []
+  if (record.payload.permissions.lists !== null) leaks.push("payload.permissions.lists")
+  if (record.payload.internet.hosts !== null) leaks.push("payload.internet.hosts")
+  return leaks
+}
+
+function metadataReviewLeak(record: Extract<AccountabilityRecord, { kind: "evidence.review" }>): string[] {
+  const checksLeak = record.payload.checks.some((check) => check.argv !== null)
+  if (record.payload.pullRequest.url === null && record.payload.commentURL === null && !checksLeak) return []
+  return ["payload.decision_fields"]
+}
+
+function metadataDecisionLeaks(record: AccountabilityRecord): string[] {
+  if (record.kind === "policy.snapshot") return metadataPolicyLeak(record)
+  if (record.kind === "evidence.check" && record.payload.argv !== null) return ["payload.argv"]
+  if (record.kind === "publication.receipt" && record.payload.pullRequest.url !== null) return ["payload.pullRequest.url"]
+  if (record.kind === "evidence.review") return metadataReviewLeak(record)
+  return []
+}
+
+function checkRedactions(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const metadata = envelope.bundle.filters.contentMode === "metadata"
+  for (const record of envelope.records) {
+    const redactions = record.redactions ?? []
+    if (new Set(redactions.map((entry) => entry.field)).size !== redactions.length) {
+      errors.push(error("redaction_duplicate", "Redaction declarations must be unique per field"))
+    }
+    for (const entry of redactions) {
+      const value = resolveField(record, entry.field)
+      if (value !== undefined && value !== null) errors.push(error("redaction_conflict", "Declared omitted field is still present"))
+    }
+    if (metadata && metadataDecisionLeaks(record).length > 0) {
+      errors.push(error("metadata_leak", "Metadata bundle contains a decision-class field"))
+    }
+  }
+}
+
+function checkRequiredRedactions(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  if (envelope.bundle.filters.contentMode !== "metadata") return
+  for (const record of envelope.records) {
+    if (record.kind === "policy.snapshot" && !(record.redactions ?? []).some((entry) => entry.field === "payload.permissions.lists")) {
+      errors.push(error("redaction_missing", "Metadata policy snapshot must declare omitted permission patterns"))
+    }
+    if (record.kind === "evidence.check" && record.payload.argv === null &&
+      !(record.redactions ?? []).some((entry) => entry.field === "payload.argv")) {
+      errors.push(error("redaction_missing", "Metadata check record must declare omitted argv"))
+    }
+  }
+}
+
+function checkBounds(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const text = canonicalJson(envelope)
+  if (utf8ByteLength(text) > ACCOUNTABILITY_MAX_BUNDLE_BYTES) errors.push(error("bounds_exceeded", "Canonical bundle exceeds the size limit"))
+  if (envelope.bundle.records.bytes > ACCOUNTABILITY_MAX_RECORD_BYTES) errors.push(error("bounds_exceeded", "Records exceed the byte limit"))
+  if (utf8ByteLength(canonicalRecordsText(envelope.records)) !== envelope.bundle.records.bytes) {
+    errors.push(error("record_bytes_mismatch", "Record bytes do not match canonical NDJSON"))
+  }
+}
+
+function checkPinned(envelope: AccountabilityEnvelope, digest: string, options: VerifyOptions, errors: VerificationError[]): void {
+  if (options.pinnedDigest === undefined) return
+  if (!SHA256.test(options.pinnedDigest)) {
+    errors.push(error("pinned_digest_invalid", "Pinned digest must be a SHA-256 hex string"))
+    return
+  }
+  if (options.pinnedDigest !== digest) errors.push(error("pinned_digest_mismatch", "Bundle digest does not match the pinned digest"))
+}
+
+function checkForbidden(envelope: AccountabilityEnvelope, options: VerifyOptions, errors: VerificationError[]): void {
+  if (containsForbiddenContent(canonicalJson(envelope), options.canaries ?? [])) {
+    errors.push(error("forbidden_content", "Bundle contains forbidden content"))
+  }
+}
+
+/** Pure offline verifier. Returns typed refusals without echoing bundle content. */
+export async function verifyAccountabilityBundle(value: unknown, options: VerifyOptions = {}): Promise<VerificationResult> {
+  const parsed = schemaErrors(value)
+  if (!parsed.envelope) return failure(parsed.errors)
+  const envelope = parsed.envelope
+  const errors: VerificationError[] = []
+  checkBounds(envelope, errors)
+  checkRange(envelope, errors)
+  checkExpectedScope(envelope, options.expected, errors)
+  checkRecordScope(envelope, errors)
+  checkRecordTimes(envelope, errors)
+  checkRecords(envelope, errors)
+  await checkDigests(envelope, errors)
+  checkCompleteness(envelope, errors)
+  checkUnknowns(envelope, errors)
+  checkRedactions(envelope, errors)
+  checkRequiredRedactions(envelope, errors)
+  checkForbidden(envelope, options, errors)
+  const digest = await bundleDigest(envelope)
+  checkPinned(envelope, digest, options, errors)
+  if (errors.length) return failure(errors, digest)
+  return {
+    ok: true,
+    digest,
+    manifest: {
+      schemaVersion: envelope.bundle.schemaVersion,
+      exportID: envelope.bundle.exportID,
+      generatedAt: envelope.bundle.generatedAt,
+      complete: envelope.bundle.complete,
+      recordCount: envelope.records.length,
+      sourceCount: envelope.bundle.sources.length,
+      gaps: envelope.bundle.gaps,
+      unknowns: envelope.bundle.unknowns,
+    },
+  }
+}

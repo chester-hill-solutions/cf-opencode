@@ -232,6 +232,7 @@ async function permissionRoute(
   record()
   const res = await conversation.fetch("https://conversation/permission", {
     method: "POST",
+    headers: { "x-aboiteau-approval-route": "api", "x-aboiteau-approval-actor": "api_key" },
     body: JSON.stringify({ requestID, ...body } satisfies PermissionRequest),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })

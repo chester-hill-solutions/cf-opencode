@@ -218,6 +218,7 @@ function handleInteraction(body: string, env: Env, ctx: ExecutionContext): Respo
     env,
     dispatch: (key, path, value) => conversationStub(env, key).fetch(`https://conversation${path}`, {
       method: "POST", body: JSON.stringify(value),
+      headers: { "x-aboiteau-approval-route": "slack", "x-aboiteau-approval-actor": "slack_user" },
     }),
   }))
   return ok()
