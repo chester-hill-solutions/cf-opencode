@@ -572,3 +572,146 @@ existing host tests ran. The harness enforces Bun 1.4.5 inside the guest.
   arm64, independent host/custody and backup freshness.
 - #456 remains a hard authority gate; no cutover, dispatch, production
   default or authority change is authorized.
+
+## Linux guest block-device EIO profile, 2026-12-18 (checked in; hosted pending)
+
+**Scope:** branch `delivery/456-guest-eio` on base `316815bd3638852751893c8580ef8aa520f90dca`, rebased onto `7d514cf922d4fb72ed7e205edc2799abb1cb0964`. This slice adds a bounded real block-device EIO profile to the Linux x64 QEMU abrupt-reset harness and the existing CI `guest-reset` job. It changes no production ledger behavior, default, schema, roadmap gate or Cloudflare surface; #456 remains a hard authority gate and the current store remains authoritative. The profile has **not** run in Linux/QEMU on this macOS host; hosted CI execution and artifact inspection remain pending.
+
+### Feasibility finding
+
+The checked pinned Debian 13 cloud kernel package
+(`linux-image-6.12.117+deb13-cloud-amd64=6.12.117-1`, SHA-256
+`e9893e5295d0549b8852611f12a4b8b5f6cc4b8128dcc2086b9847793b904ab7`)
+contains `kernel/drivers/md/dm-mod.ko.xz` and
+`kernel/drivers/md/dm-flakey.ko.xz` (and no `dm-error.ko.xz`).
+`dm-mod` has no module dependencies; `dm-flakey` depends only on
+`dm-mod`. Debian trixie provides `dmsetup=2:1.02.205-2` and
+`libdevmapper1.02.1=2:1.02.205-2`; their package SHA-256 digests are now
+verified in `stage-ubuntu.sh` before extraction into the sysroot.
+`libdevmapper` links `libselinux`, `libudev` and `libm`; the
+standard Ubuntu 24.04 base/QEMU runner closure supplies them, no extra apt
+package is added, and `pack.sh` fails fast if `ldd` reports an unresolved
+`dmsetup` dependency. Real block-device EIO is therefore achievable in the
+guest without mocking errno or adding a host `dmsetup` package.
+
+### What was added
+
+- [`vm/eio.ts`](../../bench/hybrid/standalone/pglite/vm/eio.ts) runs the
+  production [standalone ledger](../../scripts/standalone-workspace-ledger.ts)
+  on one fresh 32 MiB ext4 disk (`mkfs.ext4 -m 0`, `cache=writeback`)
+  across five abrupt QEMU resets. The guest loads `dm-mod.ko`,
+  `dm-flakey.ko` and the pinned Debian `dmsetup` userland, maps
+  `/dev/vda` through a healthy device-mapper linear table, and mounts the
+  mapped ext4 volume. The write-error table is
+  `0 <sectors> flakey /dev/vda 0 0 1 1 error_writes`: the Linux kernel
+  fails every write bio with EIO while reads continue.
+- `ledger-eio` phases:
+  - `seed`: provision the private ledger through the production
+    directory barrier, commit and acknowledge the synthetic `op-1`
+    receipt/wake pair, then let the observer kill QEMU.
+  - `precommit`: verify the acknowledged baseline, stage the inactive
+    dm-flakey `error_writes` table with `dmsetup reload`, then activate it
+    with `dmsetup suspend --nolockfs --noflush` and `resume`; attempt an
+    `op-2` transaction twice on the same handle with no test hooks. Both
+    callbacks must run
+    and both attempts must fail with typed SQLite `SQLITE_IOERR*`
+    (disk I/O error), never `SQLITE_FULL` or a simulated uncertain error;
+    no ACK is emitted. Production rolls back the pre-commit failure without
+    poisoning, and the observer kills QEMU on `FAULT`.
+  - `read-precommit`: a fresh kernel mounts a healthy linear table,
+    reopens the ledger and must read exactly the acknowledged `op-1` pair
+    with no `op-2` key, half pair or duplicate after replay.
+  - `barrier`: open the ledger and stage the inactive error table with
+    `dmsetup reload` before the transaction; the test-only
+    `beforeDirectorySync` hook only calls `activateErrorTable()` (suspend
+    with `--nolockfs --noflush` and resume) to switch to `error_writes`
+    after SQLite `COMMIT` and before the production directory fsync. The
+    hook never throws an EIO or errno; the kernel `fsyncSync` of the
+    directory must fail with real `EIO`. The
+    production ledger must return typed
+    `STANDALONE_LEDGER_COMMIT_UNCERTAIN` with cause code `EIO`, poison
+    and close the handle, refuse queued and later transactions without
+    running callbacks, and emit no ACK; the observer kills QEMU on
+    `POISON`.
+  - `read-barrier`: a fresh kernel reopens with integrity validation and
+    requires exact `op-1`, `op-3` either as a complete receipt/wake pair
+    or completely absent (never half), no queued/later keys and
+    no-duplicate replay. The final row records whether the uncertain
+    post-commit pair was present or absent.
+- [`vm/stage-ubuntu.sh`](../../bench/hybrid/standalone/pglite/vm/stage-ubuntu.sh)
+  downloads and SHA-256-verifies the three pinned Debian packages and checks
+  the staged `virtio_blk`, `dm-mod` and `dm-flakey` modules plus
+  `dmsetup`/`libdevmapper`. [`vm/pack.sh`](../../bench/hybrid/standalone/pglite/vm/pack.sh)
+  stages those modules and the `dmsetup` ldd closure into the initramfs;
+  [`vm/init`](../../bench/hybrid/standalone/pglite/vm/init) loads the
+  device-mapper modules and control node for `ledger-eio` only.
+- [`vm/boot.py`](../../bench/hybrid/standalone/pglite/vm/boot.py) adds the
+  opt-in `--engine ledger-eio` orchestration, event parsing, strict
+  per-phase payload oracles and final PASS/FAIL report.
+  [`vm/test_boot.py`](../../bench/hybrid/standalone/pglite/vm/test_boot.py)
+  adds eight deterministic host observer/oracle tests for opt-in profile
+  parsing, 32 MiB empty-ext4 staging, event checks, SQLite IOERR pre-commit
+  assertions, barrier EIO/poison/refusal assertions, complete-or-absent
+  readback and five-boot trial orchestration.
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs
+  `ledger-eio` once after `ledger-faults`, validates its five phases and
+  exact PASS checks in JSONL, and preserves `ledger-eio.jsonl` in the
+  existing `guest-reset-evidence` artifact. Existing `ledger-barrier`,
+  `ledger-faults` and `sqlite-full` jobs are unchanged. Total QEMU boots
+  rise from 18 to 23; the step timeout of 15 minutes and job timeout of 20
+  minutes are unchanged (the current main `guest-reset` job completes in
+  under two minutes).
+
+### Exact EIO oracle limits
+
+- No errno mock is used for either EIO phase. The pre-commit phase uses no
+  hooks; the post-commit phase's test-only hook only switches the
+  device-mapper table so the kernel block layer, not JavaScript, produces
+  the `EIO` returned by `fsyncSync`. The oracle requires cause code
+  `EIO` and a matching I/O-error message, not a string-only label.
+- The pre-commit path does not poison the handle; the profile requires the
+  second callback to run and fail again with `SQLITE_IOERR*`. Poisoned
+  handle refusal is proved by the post-commit barrier EIO phase with
+  queued and later callbacks refused, plus fresh-kernel reopen readback.
+- The barrier readback accepts either an exact complete `op-3` pair or
+  consistent absence because the barrier failed after SQLite returned
+  commit and this is a guest reset, not a host/device power-loss attestation.
+  A half pair, queued/later row or duplicate replay fails.
+- The profile does not establish physical power loss, host crash, target
+  device-cache behavior, cache modes other than `cache=writeback`, other
+  filesystems, arm64 or independent custody.
+
+### Local checks on Darwin (not Linux/QEMU proof, hosted CI pending)
+
+Environment: macOS arm64, Bun 1.4.4, Python 3.15.2. No QEMU or Linux guest
+is available on this host, so `ledger-eio` was **not** executed here; only
+host Python observer tests, syntax/type checks, repository quality checks
+and existing host tests ran.
+
+| Check | Result |
+| --- | --- |
+| `cd bench/hybrid/standalone/pglite/vm && python3 -B -m unittest discover` | 35 tests OK (8 new EIO observer/oracle tests) |
+| `bash -n stage-ubuntu.sh pack.sh` and `sh -n init` | pass |
+| `python3 -m py_compile boot.py test_boot.py` | pass |
+| `bun build bench/hybrid/standalone/pglite/vm/eio.ts --target=bun` | bundled successfully |
+| Direct strict `tsc --noEmit` scoped to `vm/eio.ts` | 0 diagnostics in `eio.ts` |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts` | 36 pass, 0 fail (373 assertions) |
+| `bun --no-env-file --no-install test tests/work-register.test.ts` | 5 pass, 0 fail (1967 assertions) |
+| `bun run check:dry` | pass (51/30 clones, 433/270 duplicated lines) |
+| `bun run check:config` | pass |
+| `bun run check:lint-ratchet` | pass: 1640 files, 868 existing identities, no new debt |
+| `bun run check:telemetry` | pass: 8 required spans, 38 lifecycle event names, no Sentry |
+| `bun run check:file-size` | pass (4 existing files over 800 lines, no growth) |
+| Scoped ESLint on `eio.ts` | pass |
+| `git diff --check` | pass |
+| Simulated unresolved `ldd` (`libudev.so.1 => not found`) against the exact `pack.sh` `ledger-eio` snippet with fake `ldd` | exits 1, prints `Unresolved dmsetup dependency:` and the unresolved line |
+
+### Still pending before any authority transfer
+
+- Hosted `guest-reset` execution and artifact evidence for `ledger-eio`
+  on the exact PR head; hosted Linux validation remains pending and is not
+  claimed here.
+- Physical storage/power loss, host-crash behavior, target cache modes,
+  arm64, independent host/custody and backup freshness.
+- #456 remains a hard authority gate; no cutover, dispatch, production
+  default or authority change is authorized.

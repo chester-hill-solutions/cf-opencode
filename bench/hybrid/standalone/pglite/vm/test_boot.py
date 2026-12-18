@@ -330,6 +330,201 @@ class Oracle(unittest.TestCase):
             self.assertEqual(row["status"], "FAIL")
             self.assertIn("Unexpected serial event ACK", row["error"])
 
+    def test_eio_profile_is_opt_in(self):
+        self.assertEqual(boot.ENGINES, ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir"))
+        self.assertEqual(boot.FAULTS, ("ledger-faults",))
+        self.assertEqual(boot.EIOS, ("ledger-eio",))
+        self.assertEqual(boot.EIO_KINDS, {
+            "seed": "ACK", "precommit": "FAULT", "read-precommit": "READ",
+            "barrier": "POISON", "read-barrier": "READ"})
+
+    def test_eio_stage_uses_small_empty_ext4(self):
+        with tempfile.TemporaryDirectory() as name, patch("boot.sp.run") as run:
+            root = Path(name)
+            boot.stage(root, root, "ledger-eio")
+            self.assertEqual((root / "disk.raw").stat().st_size, 32 * 1024 * 1024)
+            run.assert_called_once()
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("-m") + 1], "0")
+            self.assertEqual(args[-2:], ["seed", "disk.raw"])
+
+    def test_eio_boot_rejects_unexpected_event_and_requires_kill(self):
+        token = "f" * 32
+        with tempfile.TemporaryDirectory() as name, patch("boot.sp.Popen") as launch:
+            root = Path(name)
+            (root / "boot").mkdir()
+            (root / "boot/vmlinuz-test").touch()
+            child = launch.return_value.__enter__.return_value
+            child.wait.return_value = -9
+            with patch("boot.observe_event", return_value=("ACK", {"operation": "op-2"})):
+                with self.assertRaises(boot.UnexpectedEvent):
+                    boot.boot(root, root, "ledger-eio", "precommit", token)
+            child.kill.assert_called()
+            append = launch.call_args.args[0][launch.call_args.args[0].index("-append") + 1]
+            self.assertIn(f"oracle=ledger-eio,precommit,{token}", append)
+            child.wait.return_value = 0
+            with patch("boot.observe_event", return_value=("FAULT", {"operation": "op-2"})):
+                with self.assertRaisesRegex(RuntimeError, "Unconfirmed"):
+                    boot.boot(root, root, "ledger-eio", "precommit", token)
+            child.wait.return_value = -9
+            with patch("boot.observe_event", return_value=("FAULT", {"operation": "op-2"})):
+                self.assertEqual(boot.boot(root, root, "ledger-eio", "precommit", token), {"operation": "op-2"})
+
+    def test_eio_precommit_oracle_requires_real_sqlite_ioerr(self):
+        valid = {
+            "operation": "op-2", "acknowledged": False,
+            "firstCallbackRan": True, "secondCallbackRan": True,
+            "errorCode": "SQLITE_IOERR_WRITE", "errorMessage": "disk I/O error",
+            "repeatErrorCode": "SQLITE_IOERR_FSYNC", "repeatMessage": "disk I/O error",
+        }
+        self.assertTrue(boot.eio_precommit(valid))
+        self.assertTrue(boot.eio_precommit(valid | {
+            "errorCode": "SQLITE_IOERR", "repeatErrorCode": "SQLITE_IOERR_DIR_FSYNC"}))
+        for change in (
+            {"acknowledged": True}, {"firstCallbackRan": False}, {"secondCallbackRan": False},
+            {"firstCallbackRan": 1}, {"errorCode": "SQLITE_FULL"},
+            {"errorCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN"},
+            {"errorMessage": "database or disk is full"}, {"repeatErrorCode": "SQLITE_IOERR_NOMEM"},
+            {"repeatErrorCode": "SQLITE_FULL"}, {"repeatMessage": "other"},
+            {"operation": "op-3"},
+        ):
+            self.assertFalse(boot.eio_precommit(valid | change))
+        self.assertFalse(boot.eio_precommit(valid | {"extra": 1}))
+
+    def test_eio_read_precommit_oracle_rejects_attempted_rows(self):
+        valid = {"operation": "read-precommit", "state": dict(boot.BASELINE),
+                 "replay": dict(boot.BASELINE), "stateAfter": dict(boot.BASELINE)}
+        self.assertTrue(boot.eio_read_precommit(valid))
+        for change in (
+            {"state": {}}, {"state": {"receipt/op-1": "receipt-1"}},
+            {"state": dict(boot.BASELINE) | {"receipt/op-2": "receipt-2"}},
+            {"state": dict(boot.BASELINE) | {"wake/op-2": "wake-2"}},
+            {"replay": {}}, {"stateAfter": {}},
+            {"stateAfter": dict(boot.BASELINE) | {"receipt/op-2": "receipt-2"}},
+            {"operation": "other"},
+        ):
+            self.assertFalse(boot.eio_read_precommit(valid | change))
+        self.assertFalse(boot.eio_read_precommit(valid | {"extra": 1}))
+
+    def test_eio_barrier_oracle_requires_kernel_eio_poison_and_refusals(self):
+        valid = {
+            "operation": "op-3", "acknowledged": False, "typedError": True,
+            "errorName": "StandaloneLedgerCommitUncertainError",
+            "errorCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "errorMessage": "Commit uncertain. Inspect the original operation and reopen the standalone ledger before retrying.",
+            "causeCode": "EIO", "causeMessage": "EIO: i/o error, fsync",
+            "queuedTypedError": True, "queuedCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "queuedMessage": "Commit uncertain. The standalone ledger handle is poisoned after a failed directory barrier; reopen and inspect the original operation before retrying.",
+            "queuedCauseCode": "EIO", "queuedRan": False,
+            "laterTypedError": True, "laterCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "laterMessage": "Commit uncertain. The standalone ledger handle is poisoned after a failed directory barrier; reopen and inspect the original operation before retrying.",
+            "laterCauseCode": "EIO", "laterRan": False,
+            "firstCallbackRuns": 1, "hookSwitched": True,
+        }
+        self.assertTrue(boot.eio_barrier(valid))
+        for change in (
+            {"acknowledged": True}, {"typedError": False}, {"errorName": "Error"},
+            {"errorCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN_X"}, {"errorMessage": "failed"},
+            {"causeCode": "ENOSPC"}, {"causeCode": "SQLITE_FULL"}, {"causeCode": None},
+            {"causeMessage": "database or disk is full"}, {"causeMessage": "injected EIO"},
+            {"queuedTypedError": False}, {"queuedCode": "SQLITE_FULL"},
+            {"queuedMessage": "closed"}, {"queuedCauseCode": "EIO_X"}, {"queuedRan": True},
+            {"laterTypedError": False}, {"laterCode": "SQLITE_FULL"},
+            {"laterMessage": "failed"}, {"laterCauseCode": "SQLITE_IOERR"}, {"laterRan": True},
+            {"firstCallbackRuns": 2}, {"firstCallbackRuns": True}, {"hookSwitched": False},
+        ):
+            self.assertFalse(boot.eio_barrier(valid | change))
+        self.assertFalse(boot.eio_barrier(valid | {"extra": 1}))
+
+    def test_eio_read_barrier_oracle_accepts_only_complete_or_absent_pair(self):
+        absent = {"operation": "read-barrier", "state": dict(boot.BASELINE),
+                  "replay": dict(boot.BASELINE), "stateAfter": dict(boot.BASELINE)}
+        self.assertTrue(boot.eio_read_barrier(absent))
+        present_state = dict(boot.BASELINE) | dict(boot.EIO_PAIR)
+        present = {"operation": "read-barrier", "state": present_state,
+                   "replay": present_state, "stateAfter": present_state}
+        self.assertTrue(boot.eio_read_barrier(present))
+        for data in (
+            absent | {"state": dict(boot.BASELINE) | {"receipt/op-3": "receipt-3"}},
+            present | {"state": dict(boot.BASELINE) | {"receipt/op-3": "receipt-3"}},
+            present | {"state": present_state | {"queued": "must-not-exist"}},
+            present | {"state": present_state | {"later": "must-not-exist"}},
+            present | {"state": present_state | {"wake/op-3": "wrong"}},
+            absent | {"state": {}},
+            present | {"replay": dict(boot.BASELINE)},
+            present | {"stateAfter": dict(boot.BASELINE)},
+            absent | {"operation": "read-precommit"},
+        ):
+            self.assertFalse(boot.eio_read_barrier(data))
+        self.assertFalse(boot.eio_read_barrier(absent | {"extra": 1}))
+
+    def test_eio_trial_runs_five_boots_and_requires_every_oracle(self):
+        seed = {"operation": "op-1", "receipt": "receipt-1", "wake": "wake-1"}
+        precommit = {
+            "operation": "op-2", "acknowledged": False,
+            "firstCallbackRan": True, "secondCallbackRan": True,
+            "errorCode": "SQLITE_IOERR_WRITE", "errorMessage": "disk I/O error",
+            "repeatErrorCode": "SQLITE_IOERR_WRITE", "repeatMessage": "disk I/O error",
+        }
+        read_precommit = {"operation": "read-precommit", "state": dict(boot.BASELINE),
+                          "replay": dict(boot.BASELINE), "stateAfter": dict(boot.BASELINE)}
+        barrier = {
+            "operation": "op-3", "acknowledged": False, "typedError": True,
+            "errorName": "StandaloneLedgerCommitUncertainError",
+            "errorCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "errorMessage": "Commit uncertain. Inspect the original operation and reopen the standalone ledger before retrying.",
+            "causeCode": "EIO", "causeMessage": "EIO: i/o error, fsync",
+            "queuedTypedError": True, "queuedCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "queuedMessage": "Commit uncertain. The standalone ledger handle is poisoned after a failed directory barrier; reopen and inspect the original operation before retrying.",
+            "queuedCauseCode": "EIO", "queuedRan": False,
+            "laterTypedError": True, "laterCode": "STANDALONE_LEDGER_COMMIT_UNCERTAIN",
+            "laterMessage": "Commit uncertain. The standalone ledger handle is poisoned after a failed directory barrier; reopen and inspect the original operation before retrying.",
+            "laterCauseCode": "EIO", "laterRan": False,
+            "firstCallbackRuns": 1, "hookSwitched": True,
+        }
+        read_barrier = {"operation": "read-barrier", "state": dict(boot.BASELINE),
+                        "replay": dict(boot.BASELINE), "stateAfter": dict(boot.BASELINE)}
+        events = [seed, precommit, read_precommit, barrier, read_barrier]
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage") as stage, \
+                patch("boot.boot", side_effect=events) as run:
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertTrue(boot.eio_trial(None, Path(name), "ledger-eio"))
+            self.assertEqual(stage.call_args.args[-1], "ledger-eio")
+            self.assertEqual([call.args[3] for call in run.call_args_list],
+                             ["seed", "precommit", "read-precommit", "barrier", "read-barrier"])
+            self.assertEqual(len({call.args[4] for call in run.call_args_list}), 1)
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(rows[-1]["status"], "PASS")
+            self.assertEqual(rows[-1]["observed"], {"barrier": "absent", "checks": {
+                "seed": True, "precommit": True, "readPrecommit": True,
+                "barrier": True, "readBarrier": True}})
+        present_state = dict(boot.BASELINE) | dict(boot.EIO_PAIR)
+        present_events = [seed, precommit, read_precommit, barrier,
+                          {"operation": "read-barrier", "state": present_state,
+                           "replay": present_state, "stateAfter": present_state}]
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
+                patch("boot.boot", side_effect=present_events):
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertTrue(boot.eio_trial(None, Path(name), "ledger-eio"))
+            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["observed"]["barrier"], "present")
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
+                patch("boot.boot", side_effect=[seed, precommit | {"errorCode": "SQLITE_FULL"},
+                                                *events[2:]]):
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertFalse(boot.eio_trial(None, Path(name), "ledger-eio"))
+            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["status"], "FAIL")
+        with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
+                patch("boot.boot", side_effect=[boot.UnexpectedEvent("Unexpected serial event ACK for ledger-eio precommit")]):
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertFalse(boot.eio_trial(None, Path(name), "ledger-eio"))
+            row = json.loads(output.getvalue().splitlines()[-1])
+            self.assertEqual(row["status"], "FAIL")
+            self.assertIn("Unexpected serial event ACK", row["error"])
+
     def test_fault_profile_is_opt_in(self):
         self.assertEqual(boot.ENGINES, ("pg-default", "pg-fsync", "sqlite-full", "sqlite-extra", "sqlite-dir"))
         self.assertEqual(boot.FAULTS, ("ledger-faults",))

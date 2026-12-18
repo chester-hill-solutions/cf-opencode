@@ -201,6 +201,23 @@ jobs:
             "seed": True, "enospc": True, "readEnospc": True, "kill": True,
             "readKill": True, "poison": True, "readPoison": True}, rows
           ' "$evidence/ledger-faults.jsonl"
+          python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine ledger-eio \
+            | tee "$evidence/ledger-eio.jsonl"
+          python3 -c '
+          import json, sys
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          phases = [row.get("phase") for row in rows if "phase" in row]
+          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier"], rows
+          assert [row["acknowledged"] for row in rows
+                  if row.get("phase") in {"precommit", "barrier"}] == [False, False], rows
+          results = [row for row in rows if "status" in row]
+          assert len(results) == 1 and results[0]["status"] == "PASS", rows
+          observed = results[0]["observed"]
+          assert observed["barrier"] in {"present", "absent"}, rows
+          assert observed["checks"] == {
+            "seed": True, "precommit": True, "readPrecommit": True,
+            "barrier": True, "readBarrier": True}, rows
+          ' "$evidence/ledger-eio.jsonl"
           set +e
           python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine sqlite-full \
             > "$evidence/sqlite-full.jsonl" 2> "$evidence/sqlite-full.stderr"
