@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { independentChecker } from "./repository-runtime/check"
 import { openContinuity, type Recovery } from "./repository-runtime/continuity"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
+import { admitObjectiveStore } from "./repository-runtime/store-map"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const controller = join(scratch, "controller")
@@ -116,8 +117,10 @@ async function exchange(request: Request) {
   const command = await request.json() as {
     pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
     advance?: boolean; recover?: Recovery & { identity: unknown; binding: unknown }
+    admit?: { identity: unknown; repository: unknown }
   }
   if (active) return continueActive(command)
+  if (command.admit) return admitObjectiveStore(controller, command.admit)
   if (continuity && command.advance) {
     const head = await continuity.advance()
     await continuity.close()
