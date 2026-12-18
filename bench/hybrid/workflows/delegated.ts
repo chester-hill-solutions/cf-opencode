@@ -91,12 +91,13 @@ const dependencies = [
   "workspace-review-changes", "workspace-source-checkpoint", "workspace-check-request", "workspace-github-ci",
   "github-review-preview-contract", "slack-automation-destination-contract", "workspace-automation",
   "api-key-scope", "api-keys", "workspace-permissions", "workspace-features", "worker-routes",
-  "agent-name-route", "agent-tool-route", "provider-channel/routes", "conversation/workspace-github-ci", "conversation/workspace-check-dispatcher",
+  "agent-name-route", "agent-tool-route", "provider-channel/routes", "provider-channel/modes", "conversation/workspace-github-ci", "conversation/workspace-check-dispatcher",
 ]
 
 // These decisions include returns and alias comparisons outside ordinary route guards.
 const policyFunctions: Record<string, string[]> = {
   "provider-channel/keys": ["enabledModes", "brokerEnabled", "isolatedKey", "usable", "authorize", "authenticateProvider", "issue", "providerKeyStore"],
+  "provider-channel/modes": ["enabledModes", "brokerEnabled"],
   "provider-channel/routes": ["providerChannel"],
   "api-key-http": ["apiKeyPreferencesRoute"],
   "request-middleware": ["preConversationRoute", "isAgentPreferencesPath"],
