@@ -11,6 +11,14 @@ export interface WorkspaceCheckpoint {
   sha256: string
 }
 
+export interface WorkspaceRestoreResult {
+  restoredObjects: number
+  restoredBytes: number
+  resumedObjects?: number
+}
+
 export function readWorkspaceCheckpoint(api: WorkspaceObjectAPI, workspaceID: string): Promise<WorkspaceCheckpoint>
 export function exportWorkspaceObjects(api: WorkspaceObjectAPI, revisionID: string, workspaceID?: string): Promise<unknown>
-export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<{ restoredObjects: number; restoredBytes: number }>
+export function verifyWorkspaceSnapshot(snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>
+export function restoreWorkspaceObjects(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>
+export function restoreWorkspaceObjectsResuming(api: RestoreDestination, snapshot: unknown, checkpoint: WorkspaceCheckpoint): Promise<WorkspaceRestoreResult>
