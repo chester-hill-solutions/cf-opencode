@@ -539,9 +539,11 @@ async function runPostCommitBarrierFault(stage: BarrierFaultStage, code: FaultCo
     await opened.transaction(transaction => transaction.put("baseline", { status: "held" }))
     const failure = codedFault(code, `injected ${code} ${stage} failure`)
     setStandaloneLedgerBarrierHooksForTests(hooksForBarrierStage(stage, "transaction", failure))
+    let firstCallbackRuns = 0
     let queuedCallbackRan = false
     try {
       const first = opened.transaction(async transaction => {
+        firstCallbackRuns++
         await transaction.put("receipt", { status: "held" })
         await transaction.put("wake", "receipt")
         return "must-not-acknowledge"
@@ -558,6 +560,7 @@ async function runPostCommitBarrierFault(stage: BarrierFaultStage, code: FaultCo
       const queuedError = await expectUncertain(queued)
       expect(queuedError.message).toMatch(/poisoned/i)
       expect(queuedCallbackRan).toBe(false)
+      expect(firstCallbackRuns).toBe(1)
       await expect(opened.transaction(transaction => transaction.get("receipt"))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
       await expect(opened.ledger.transaction(transaction => transaction.put("later", true))).rejects.toThrow(/poisoned/i)
       await opened.close()
@@ -666,7 +669,7 @@ function spawnInterruptedCommit(readyPath: string, ackPath: string, directory: s
   ], { stdout: "pipe", stderr: "pipe" })
 }
 
-test("SIGKILL between SQLite commit and the directory fsync emits no ACK and reconciles on reopen", async () => {
+test("SIGKILL between SQLite commit and the directory fsync emits no ACK and preserves committed rows for readback", async () => {
   const directory = await privateDirectory()
   const markerDirectory = await privateDirectory()
   const readyPath = join(markerDirectory, "after-commit-before-directory-sync")
@@ -705,18 +708,16 @@ test("SIGKILL between SQLite commit and the directory fsync emits no ACK and rec
         entries: (await transaction.list()).size,
       }))
       expect(state).toEqual({ baseline: { status: "held" }, entry: heldEntry, wake: "receipt-1", entries: 3 })
-      const replay = await reopened.transaction(async transaction => {
-        const existing = await transaction.get<HeldEntry>("op/op-1")
-        if (!existing) throw new Error("committed operation is missing after reopen")
-        if (existing.intent !== heldEntry.intent) throw new Error("Request conflict. Inspect the original request.")
-        return existing
+      const replayed = await reopened.transaction(async transaction => {
+        await transaction.put("op/op-1", heldEntry)
+        await transaction.put("wake/wake-1", heldEntry.receipt)
+        return {
+          entry: await transaction.get("op/op-1"),
+          wake: await transaction.get("wake/wake-1"),
+          entries: (await transaction.list()).size,
+        }
       })
-      expect(replay).toEqual(heldEntry)
-      await expect(reopened.transaction(async transaction => {
-        const existing = await transaction.get<HeldEntry>("op/op-1")
-        if (existing?.intent === heldEntry.intent) throw new Error("Request conflict. Inspect the original request.")
-      })).rejects.toThrow(/conflict/i)
-      expect((await reopened.transaction(transaction => transaction.list())).size).toBe(3)
+      expect(replayed).toEqual({ entry: heldEntry, wake: "receipt-1", entries: 3 })
     } finally {
       await reopened.close()
     }

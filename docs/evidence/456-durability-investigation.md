@@ -337,7 +337,7 @@ parsed with four jobs (`check`, `guest-reset`, `container-smoke`,
 
 ## Bounded fault acceptance, 2026-12-18 (local only)
 
-**Scope:** branch `delivery/456-faults` on base `ab9d4448`. This slice adds
+**Scope:** branch `delivery/456-faults` on base `e9ea464` (starting base `ab9d4448`, rebased). This slice adds
 test-only fault injection and evidence; it changes no production behavior,
 default, schema, roadmap gate or hosted CI result. The existing module-only
 barrier seam in [the standalone ledger](../../scripts/standalone-workspace-ledger.ts)
@@ -358,9 +358,10 @@ The earlier guest-reset evidence remains rehearsal-level only.
     open, pre-sync, sync and close for every transaction produce typed
     `STANDALONE_LEDGER_COMMIT_UNCERTAIN`, preserve the original errno code as
     the cause, poison the handle, refuse queued and later reads/writes without
-    running callbacks, never roll back or retry the committed operation, and
-    reopen with the committed receipt/wake and existing baseline row readable
-    and integrity intact.
+    running callbacks, run the original callback exactly once (no internal
+    retry), never roll back the committed operation, and reopen with the
+    committed receipt/wake and existing baseline row readable and integrity
+    intact.
   - The same injected codes during provisioning fail closed with a typed
     provisioning uncertainty error; a repeat provision refuses and leaves the
     database bytes unchanged; the database passes `PRAGMA quick_check`.
@@ -368,22 +369,26 @@ The earlier guest-reset evidence remains rehearsal-level only.
     `beforeDirectorySync` test hook after SQLite `COMMIT`. The parent
     `SIGKILL`s the child before the directory fsync completes and observes no
     acknowledgement file or stdout ACK. Reopening shows the committed baseline,
-    operation receipt and wake; replaying the same operation intent returns the
-    original row without a duplicate, a different intent is refused, the row
-    count stays unchanged, and the database integrity check passes.
+    operation receipt and wake; re-putting the same key/value preserves the
+    original row and leaves the row count unchanged without a duplicate, and the
+    database integrity check passes. The production ledger is a key/value store
+    with no operation-conflict policy, so this test claims readback and
+    no-duplicate behavior only.
 - [Custody restore tests](../../bench/hybrid/storage/custody-floor.test.mjs):
-  restoring the synthetic archive preserves the unresolved held and unknown
-  operations exactly, does not report them as acknowledged receipts, keeps the
-  receipt bound unchanged, writes exactly the snapshot objects, leaves restored
-  writer owner and queue empty, and leaves the reconciliation and destination
-  unchanged on repeated verification and resumed restore. No release, resend,
-  settlement or fabricated usage is produced.
+  fixture-level reconciliation returns the unresolved held and unknown
+  operations exactly, does not report them as acknowledged receipts or
+  fabricate receipts, keeps the receipt bound unchanged, writes exactly the
+  snapshot objects, leaves restored writer owner and queue empty, and leaves
+  the reconciliation and destination unchanged on repeated verification and
+  resumed restore with no additional destination writes. The fixture has no
+  release or resend API; this establishes returned reconciliation and no-write
+  behavior only.
 
 ### Simulated faults vs real operating-system faults
 
 The `ENOSPC` and `EIO` cases above inject errno-coded JavaScript errors at the
 test-only ledger hooks. They prove the production ledger's error propagation,
-poisoning, no-retry/no-rollback and reopen/reconciliation state machine. They do
+poisoning, no-retry/no-rollback and reopen readback state machine. They do
 not exercise the Linux kernel, ext4 or SQLite VFS reporting a real capacity or
 I/O error, including partial writes or filesystem-specific error timing. The
 existing [tmpfs SQLite capacity probe](../../bench/hybrid/standalone/pglite/volume/README.md#sqlite-controller-at-capacity)
@@ -392,9 +397,10 @@ fixture, but it was not rerun here and does not qualify the current production
 directory barrier.
 
 The kill test is a local process kill between SQLite commit and directory
-fsync. It proves no acknowledgement is emitted and local reopen/reconciliation
-is correct; it does not prove the directory entry survives guest reset or
-physical loss, because the host page cache survives a process kill. The existing
+fsync. It proves no acknowledgement is emitted and local reopen readback and
+no-duplicate replay are correct; it does not prove the directory entry
+survives guest reset or physical loss, because the host page cache survives a
+process kill. The existing
 Linux `guest-reset` CI job was not extended in this slice: this host has no
 QEMU/Linux sysroot to verify a new guest profile, and adding unexecuted boots
 would lengthen the 20-minute job without establishing the missing proof. A
@@ -409,8 +415,9 @@ directories and synthetic rows were used.
 | Check | Result |
 | --- | --- |
 | `bun --no-env-file --no-install test tests/standalone-workspace-ledger.test.ts` | 9 pass, 0 fail (53 assertions) |
-| `bun --no-env-file --no-install test tests/standalone-workspace-ledger-barrier.test.ts` | 27 pass, 0 fail (314 assertions) |
-| Combined ledger, barrier and standalone conversation storage | 41 pass, 0 fail (388 assertions) |
+| `bun --no-env-file --no-install test tests/standalone-workspace-ledger-barrier.test.ts` | 27 pass, 0 fail (320 assertions) |
+| Combined ledger, barrier and standalone conversation storage | 41 pass, 0 fail (394 assertions) |
+| Five-file focused suite (ledger, barrier, backup, custody-floor, custody-floor-cli) | 64 pass, 0 fail (936 assertions) |
 | `bun --no-env-file --no-install test bench/hybrid/storage/backup.test.mjs bench/hybrid/storage/custody-floor.test.mjs bench/hybrid/storage/custody-floor-cli.test.mjs bench/hybrid/storage/workspace-check.test.mjs bench/hybrid/storage/workspace-cancel.test.mjs bench/hybrid/storage/workspace-release.test.mjs` | 44 pass, 0 fail (563 assertions) |
 | `cd bench/hybrid/standalone/pglite/vm && python3 -B -m unittest discover` | 18 tests OK |
 | Scoped ESLint on the three changed source/test files | 0 errors, 0 warnings |

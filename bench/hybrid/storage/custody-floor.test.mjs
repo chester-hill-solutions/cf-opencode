@@ -211,7 +211,7 @@ test("restore preserves held and unknown work, exact round-trip and no restored 
   expect(roundTrip).toEqual(cuts.b.snapshot)
 })
 
-test("unresolved holds and unknowns survive restore without release, resend or fabricated receipts", async () => {
+test("custody restore reconciliation returns unresolved holds and unknowns without fabricating receipts or rewriting the destination", async () => {
   const dir = await newHeadDir()
   const headStore = openFloorHeadStore(dir)
   await verifyCustody(verificationInput(cuts.a, { headStore, trustOnFirstUse: true }))
@@ -247,8 +247,8 @@ test("unresolved holds and unknowns survive restore without release, resend or f
   expect(writers.owner).toBeNull()
   expect(writers.queue).toEqual([])
 
-  // A later read-only verification and a repeated restore resume must not release,
-  // resend, settle or fabricate anything for the held or unknown operations.
+  // Fixture-level reconciliation and no-write behavior only: repeated verification
+  // and resumed restore return the same holds/unknowns without adding destination writes.
   const writesBefore = destination.writeCount()
   const verifiedAgain = await verifyCustody(verificationInput(cuts.b, { headStore }))
   expect(verifiedAgain.reconciliation).toEqual(result.reconciliation)
