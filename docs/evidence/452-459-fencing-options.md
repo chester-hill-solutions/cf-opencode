@@ -7,10 +7,17 @@ qualification claim. The canonical plan remains [the roadmap](../roadmap.md#hybr
 the live task list remains [the register](../../TODO.md), and the capability
 inventory remains [the sovereignty exit map](../sovereignty-exit-map.md).
 [#456](https://github.com/chester-hill-solutions/cf-opencode/issues/456) is still
-the hard authority-transfer gate: the new checked directory-fsync ledger barrier
-and the passing `guest-reset` CI profile do not establish ENOSPC/EIO, kill
-between SQLite `COMMIT` and the production directory fsync, host crash,
-physical/power loss, backup freshness or arm64 semantics. The current store
+the hard authority-transfer gate. The checked directory-fsync ledger barrier
+from [PR #783](https://github.com/chester-hill-solutions/cf-opencode/pull/783)
+reports its `guest-reset` job succeeded in
+[CI run 50225820384](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50225820384)
+for the `ledger-barrier` profile (three fresh-ext4 resets with the `sqlite-full`
+negative control). The existing `PORT-0-RESET-CI` register row still records
+hosted CI pending for its earlier base; this docs/TODO-only brief neither edits
+that row nor changes the gate. That run is evidence for one Ubuntu/fresh-ext4/
+QEMU profile and does not establish ENOSPC/EIO, kill between SQLite `COMMIT`
+and the production directory fsync, host crash, physical/power loss, backup
+freshness or arm64 semantics. The current store
 stays authoritative, dispatch stays disabled, and [#457](https://github.com/chester-hill-solutions/cf-opencode/issues/457)
 stays gated.
 
@@ -38,7 +45,7 @@ stays gated.
 
 | Surface | Established now | Scope and limit |
 | --- | --- | --- |
-| Checked directory-fsync ledger | [`scripts/standalone-workspace-ledger.ts`](../../scripts/standalone-workspace-ledger.ts) opens an owned private state directory with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, verifies original dev/ino/uid/mode, fsyncs the directory after provisioning and after every serialized `COMMIT`, before ACK. A barrier failure throws typed `StandaloneLedgerCommitUncertainError`, closes and poisons the handle (including queued work) and refuses retry until reopen/inspection. Test hooks inject open/sync/close/identity faults; [`tests/standalone-workspace-ledger-barrier.test.ts`](../../tests/standalone-workspace-ledger-barrier.test.ts) covers ordering, rollback, poisoning, reopen and directory replacement. | SQLite DELETE/FULL with explicit directory barrier. Local tests are Darwin; the current `guest-reset` CI profile passes three fresh-ext4 resets for `ledger-barrier` and rejects the `sqlite-full` control. ENOSPC/EIO, kill between commit and sync, host crash, physical loss, backup freshness and arm64 remain unproven. |
+| Checked directory-fsync ledger | [`scripts/standalone-workspace-ledger.ts`](../../scripts/standalone-workspace-ledger.ts) opens an owned private state directory with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, verifies original dev/ino/uid/mode, fsyncs the directory after provisioning and after every serialized `COMMIT`, before ACK. A barrier failure throws typed `StandaloneLedgerCommitUncertainError`, closes and poisons the handle (including queued work) and refuses retry until reopen/inspection. Test hooks inject open/sync/close/identity faults; [`tests/standalone-workspace-ledger-barrier.test.ts`](../../tests/standalone-workspace-ledger-barrier.test.ts) covers ordering, rollback, poisoning, reopen and directory replacement. | SQLite DELETE/FULL with explicit directory barrier. Local tests are Darwin; [PR #783](https://github.com/chester-hill-solutions/cf-opencode/pull/783) [CI run 50225820384](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50225820384) reports the `guest-reset` job succeeded for three fresh-ext4 resets of `ledger-barrier` and rejection of the `sqlite-full` control; the existing `PORT-0-RESET-CI` row still says hosted CI pending on its earlier base. ENOSPC/EIO, kill between commit and sync, host crash, physical loss, backup freshness and arm64 remain unproven. |
 | Single-owner PGlite journal fixture | [`bench/hybrid/standalone/pglite/journal/authority.ts`](../../bench/hybrid/standalone/pglite/journal/authority.ts) stores bounded operations, receipts and wakes in one checked-ledger transaction; [`controller.ts`](../../bench/hybrid/standalone/pglite/journal/controller.ts) fences one controller with a Linux `flock` on an inherited directory descriptor plus an in-process UUID generation token; [`contender.ts`](../../bench/hybrid/standalone/pglite/journal/contender.ts) and [`projection.ts`](../../bench/hybrid/standalone/pglite/journal/projection.ts) run kill/rebuild fixtures. Repeated ext4 reset/controller trials recorded for `journal-owner` and `journal-dir` passed. | The generation is a per-open in-memory `randomUUID` token, not a persisted monotonic generation. `flock` is a same-host advisory liveness lock that ends on close/death and can be bypassed by a process that never takes it. The journal has ten synthetic ops only; no Settings, workspace, identity, host-loss or rollback proof. |
 | Fixture owner generation and drain | [`bench/hybrid/storage/workspace-lifetime.ts`](../../bench/hybrid/storage/workspace-lifetime.ts) acquires a generation by compare-and-swap in a transaction, binds guarded transactions with a stale-generation check, drains pending edits to `released`, and serializes handoff with dispatch through `effect()`. [`portable-turn-controller.mjs`](../../bench/hybrid/standalone/portable-turn-controller.mjs) and [`portable-locked-turn.mjs`](../../bench/hybrid/standalone/portable-locked-turn.mjs) show stale generation `409`, stale current-ETag PUT refused, two SIGKILLs, retained conflict, zero recovery PUTs. | Fixture-only SQLite/PGlite KV and synthetic admission. Generation is not persisted by production admission or Settings, is not tied to a tenant/ledger scope, and does not cover already-dispatched external effects. Linux `flock` path is required; Darwin rejects it by design. |
 | Managed Stow editing and conflict recovery | [`runtime/stow/workspace-writers.mjs`](../../runtime/stow/workspace-writers.mjs) uses HEAD conditional ETag CAS, a monotonic workspace `nextFence`, FIFO writer owner/queue/completed receipts, durable native cancel intents/decisions and stop-evidence checks. [`reconcileWorkspaceEdit`](../../runtime/stow/workspace-writers.mjs) classifies `committed`, `conflict`, `queued` or `unknown` by head/revision ancestry and blob lengths, without reissuing writes. #464 evidence records stale-ETag refusal, conflict retention and zero recovery PUTs. | Fencing stops at one mutable workspace object store/HEAD. It does not fence conversation state, Settings holds, usage or wakes, and it is not atomic with them. Reconciliation exists for workspace candidates, not for prompts, provider charges or arbitrary effects. Stow v1 has no tenant namespace or trusted latest floor. |
@@ -126,7 +133,7 @@ custody.
 | Window | What may happen | Required durable state / response |
 | --- | --- | --- |
 | **W0 · before intent/reserve commit** | Crash or stale owner before any durable record. | No effect sent, no hold to preserve. Retry under a fresh generation is safe only after normal admission; do not reuse an uncommitted identity as if it existed. |
-| **W1 · after reserve/fence commit, before dispatch intent** | Hold/intent exists, no external call sent. | Successor sweeps record, proves "not dispatched" from durable state, may release the hold or dispatch under the original/fenced protocol. Never create a second owner generation for the same effect. |
+| **W1 · after reserve/fence commit, before dispatch intent** | Hold/intent exists, no external call sent. | Successor sweeps record, proves "not dispatched" from durable state, may release the hold or dispatch under the original/fenced protocol. Never create a second owner generation for the scope; the effect keeps its original operation/effect identity. |
 | **W2 · after dispatch marker, during/after send, before external acceptance is known** | Marker says dispatcher may have sent; outcome unknown to authority. | The marker must be durably committed and directory-fsynced *before* the external call. On owner loss the only safe state is `dispatched/unknown`; successor reconciles, does not resend. |
 | **W3 · external adapter accepted, before local completion/usage commit** | Upstream prompt/charge/write exists; authority has no receipt. | Hold stays visible. Reconcile by stable operation/effect ID and adapter idempotency/readback (Settings row, Stow ancestry, OpenCode `msg_<reservationID>`, provider receipt if available). Commit original result once; unknown stays held if proof is absent. |
 | **W4 · local completion commit, before client ACK** | Authoritative receipt/settlement/wake committed; caller did not receive reply. | Successor reads committed record and replays the exact receipt/result; no second effect, usage or wake. Poisoned handle after uncertain barrier forces reopen/inspect original key first. |
@@ -135,6 +142,7 @@ custody.
 | **W7 · stale HEAD/ETag or workspace candidate** | Old writer publishes against old parent or drains queued edit after takeover. | Conditional HEAD CAS refuses stale PUT; candidate stays readable as conflict; writer fence/generation binds to current owner. No recovery PUTs; parent/conflict retained. |
 | **W8 · late Settings usage/release or UTC rollover** | Old report arrives on next day or after retirement; wrong-date release; duplicate source. | Date is bound to original grant; wrong-date/wrong-attempt release `409`; retired key immutable; identical source/amount updates once; unknown holds not released. Add fence generation check at commit to stop stale generation mutations. |
 | **W9 · rollback/restore, host crash or physical loss** | Older disk image or backup with older valid generation is activated; or disk loses acknowledged writes. | Local fence cannot detect both. Requires #456 target-storage proof and #455 independent monotonic floor/freeze/keys/verifier outside the runtime host. |
+| **W10 · cross-store takeover/fence application ordering** | Successor advances generation in a control ledger while a separate Settings or Stow store still accepts the old generation; or successor crashes after control takeover and before advancing the separate store's fence. A paused old owner can then mutate the separate store even though the ledger says it is retired. | The selected design puts all fenced state, including Settings accounting, in one checked-ledger transaction. For an unmigrated separate store, a token passed from the control ledger is not authority: either that store persists/owns the current generation and participates in an explicit freeze/generation-advance ordering with documented takeover crash recovery, or it remains only precondition+reconciliation fenced and cannot refuse stale generations at commit. |
 
 ## 4. Invariant definition for durable generation/owner fencing
 
@@ -175,7 +183,10 @@ custody.
   `request.fence === current active owner` **and** its application precondition
   (revision/parent/ETag, reservation ID/date/amount, expected state) inside the
   same transaction at the linearization point. A check performed only before
-  an await/dispatch is not a fence.
+  an await/dispatch is not a fence. This is a requirement on a fenced
+  authority/store; a separate store that neither owns the current generation
+  nor shares the transaction is covered only by F9 precondition+reconciliation
+  until migrated (W10).
 - **F4 — Durable intent before effect.** For every non-transactional external
   effect, the intent and `dispatched` marker are committed before the adapter
   call. State + wake + reservation/fence that must survive together commit in
@@ -213,27 +224,38 @@ custody.
 
 ### Atomic commit boundaries
 
-1. **Same-authority atomic transaction:** owner generation/fence, effect
-   intent/dispatch marker, reservation/hold, conversation state and wake should
-   commit together when they live in one checked ledger. The checked directory
-   fsync is part of ACK, not an afterthought.
-2. **External effect boundary:** OpenCode prompt, provider usage/charge and
-   Stow publication cannot join that SQLite transaction. They are governed by
-   (a) durable pre-dispatch marker in the authority, (b) adapter precondition or
-   idempotency key, and (c) reconciliation after owner loss. Stow's HEAD ETag
-   CAS is already the right shape for conditional commit; Settings reservation/
-   usage/release can check the fence inside its transaction if the generation
-   is present in the same authority or passed and validated by it.
-3. **No cross-store claim:** if conversation/Settings/workspace stay in
-   separate stores, report them as fenced by precondition + reconciliation, not
-   as one atomic transaction. A single portable decision ledger is the clean
-   way to get joint commit; adapters then reference its effect IDs.
+1. **Selected design — one checked-ledger authority transaction.** All fenced
+   state for a scope lives in one checked-ledger transaction: owner generation/
+   fence, effect intent/dispatch marker/receipt, conversation state and wakes,
+   and the scoped Settings accounting rows (reservation holds, usage sources/
+   aggregates, retirements, leases). There is one reservation/hold owner; the
+   existing Settings accounting handler logic is reused against this authority
+   rather than kept as a second hold authority. The checked directory fsync is
+   part of ACK, not an afterthought.
+2. **External effect boundary (Stow, OpenCode, provider).** These cannot join
+   the SQLite transaction. They are governed by (a) a durable pre-dispatch
+   marker in the authority, (b) an adapter precondition or idempotency key, and
+   (c) reconciliation after owner loss. Stow's HEAD ETag CAS is a conditional
+   commit precondition; to refuse stale generations it must also carry and
+   check the owner generation (option 2), otherwise it is only precondition+
+   reconciliation fenced. **A fence token passed to a separate Settings handler
+   is not authority unless Settings persists/owns the current generation or
+   shares the authority transaction.** A separate store that merely receives a
+   token can still accept an old generation; that is W10.
+3. **Unmigrated separate stores are not generation-fenced.** If conversation/
+   Settings/workspace stay in separate stores and neither owns the current
+   generation nor shares a transaction, report them only as precondition +
+   reconciliation fenced; they cannot refuse stale generations at commit until
+   migrated into the selected authority or given their own persisted generation
+   freeze/advance protocol with defined takeover ordering and crash recovery.
+   The selected portable design is the single checked ledger; adapters then
+   reference its effect IDs.
 
 ## 5. Candidate designs, ranked by effort and risk
 
 | Rank | Option | Mechanism and fit | Effort / risk | Hard limits |
 | --- | --- | --- | --- | --- |
-| **1 (recommended reference first)** | **Fenced control/effect ledger on the checked SQLite ledger** | Extend/reuse [`scripts/standalone-workspace-ledger.ts`](../../scripts/standalone-workspace-ledger.ts) (DELETE/FULL, checked directory fsync, poisoning) and scoped storage [`scripts/standalone-conversation-storage.ts`](../../scripts/standalone-conversation-storage.ts) with versioned owner/fence, effect intent/dispatch/receipt, reservation/hold and wake records in one serialized transaction. Validate fence + preconditions at commit; use existing fault hooks; add adapters for Settings/Stow/OpenCode with explicit unknown reconciliation. Best portable embedded fit; no service dependency; testable with two real processes and fault injection. | **M / M** — schema and versioning, effect state machine, adapter readback and crash-window tests; poisoning/uncertainty semantics need careful proof. | Single physical host; requires #456 target-storage qualification before authority; no physical/power/host-loss/rollback protection; cross-host needs parity/adapter work; cannot make non-idempotent external effects exactly-once; backup/restore must preserve and validate generation/freshness. |
+| **1 (recommended reference first)** | **Fenced authority ledger on the checked SQLite ledger (selected: all fenced state in one transaction)** | Extend/reuse [`scripts/standalone-workspace-ledger.ts`](../../scripts/standalone-workspace-ledger.ts) (DELETE/FULL, checked directory fsync, poisoning) and scoped storage [`scripts/standalone-conversation-storage.ts`](../../scripts/standalone-conversation-storage.ts) with versioned owner/fence, effect intent/dispatch/receipt, conversation state/wakes and scoped Settings accounting rows (reservation holds, usage sources/aggregates, retirements, leases) in one serialized transaction. There is one reservation/hold owner: existing Settings accounting handler logic is reused against this ledger authority, not kept as a second hold authority. Validate fence + preconditions at commit; **a passed token is not authority in a separate Settings handler unless Settings persists/owns the current generation or shares the authority transaction**. Use existing fault hooks; Stow/OpenCode/provider remain external adapters with precondition/idempotency and explicit unknown reconciliation. Best portable embedded fit; no service dependency; testable with two real processes and fault injection. | **M / M** — schema and versioning, effect state machine, Settings-accounting migration to the ledger, adapter readback and crash-window tests; poisoning/uncertainty semantics need careful proof. | Single physical host; requires #456 target-storage qualification before authority; no physical/power/host-loss/rollback protection; cross-host needs parity/adapter work; cannot make non-idempotent external effects exactly-once; backup/restore must preserve and validate generation/freshness; existing production Settings/Stow paths remain separate/unfenced until integrated. |
 | **2** | **Bind Stow HEAD CAS writer fence to owner generation (workspace adapter)** | Reuse/extend [`runtime/stow/workspace-writers.mjs`](../../runtime/stow/workspace-writers.mjs): include owner generation in writer identity/HEAD state, require it on staged/published candidates and drain, keep conditional ETag CAS, cancellation intents and stop evidence. Already proven shape for stale ETag refusal and zero recovery PUTs; good as the workspace adapter in option 1. | **S–M / M** — mostly head/writer schema and generation plumbing; must not break #464 recovery fixtures. | Fences workspace objects only; mutable HEAD is not an accounting/wake authority; not atomic with conversation/Settings; Stow v1 has no tenant namespace/freshness floor; native/writer stop evidence still required. Not sufficient alone for #452/#459. |
 | **3** | **Real PostgreSQL service behind the same authority port** | Same owner/effect schema using PostgreSQL row locking/transactions with `fsync=on`, real WAL/directory sync, multi-process access; service supervision, auth, backup/replication discipline. | **L / M–H** — packaging, initdb/auth/socket isolation, upgrades, backup/restore, WAL retention and target-storage qualification. | New service burden on standalone host; still requires #456 qualification and #455 independent custody/freshness; no authority from "real DB" alone; operational complexity; consider only if embedded SQLite fails or service is explicitly acceptable. |
 | **4** | **Subordinate durable outbox/witness log** | Separate append/temp+fsync+rename+dir-fsync log (pattern already used by managed-Stow authority/snapshot store) for external effect evidence or late receipts, subordinate to one authority with bounded compaction. | **M–H / M–H** — two authorities unless clearly derived; replay/compaction/repair and ordering against main ledger. | Cannot be the primary fence without duplicating authority; stale/divergent outbox risk; same host doesn't resist rollback/physical loss; only worthwhile for external operator evidence/audit or as #455 bridge. |
@@ -241,12 +263,14 @@ custody.
 | **6** | **Independent custody / external monotonic authority (#455/#456)** | Separately held signed/append-only tenant freshness floor, freeze receipt, stopped-writer generation, keys and verifier; paired/offline host; required alongside any local authority for host loss, rollback and authority transfer. See [custody options](455-custody-options.md). | **L / M–H operational** — two-channel/offline or paired-host operations, key custody and independent holder trust. | Not implementable as a local test; synthetic floor is not independent custody; #456 target storage and #459/#460/#461 contracts gate real use. Required before any cutover or recovery claim. |
 
 **Recommendation.** Specify and qualify option 1 as the portable fenced
-authority contract using the checked SQLite ledger, with option 2 as the
-workspace adapter precondition and Settings fence checked inside the accounting
-transaction. Keep option 5 only as liveness defense. Keep options 3/4 as
-fallbacks until option 1's protocol and crash matrix are proven. Treat option 6
-as a hard dependency for real host-loss/rollback/cutover authority, not
-something a local slice can qualify.
+authority contract using the checked SQLite ledger, with all fenced state —
+including scoped Settings accounting — in one checked-ledger transaction so
+there is one reservation/hold owner. Stow is the external workspace adapter;
+option 2 binds its writer/HEAD fence to owner generation, and until then Stow
+is only precondition+reconciliation fenced. Keep option 5 only as liveness
+defense. Keep options 3/4 as fallbacks until option 1's protocol and crash
+matrix are proven. Treat option 6 as a hard dependency for real host-loss/
+rollback/cutover authority, not something a local slice can qualify.
 
 ## 6. Reconciliation protocol for already-dispatched effects
 
@@ -395,15 +419,36 @@ change, no authority or roadmap claim).
 
 | ID | Scenario | Required assertions |
 | --- | --- | --- |
-| **F1 · allocation & monotonicity** | Two processes contend to open/claim one scope; close and reopen; attempt reuse/lower/foreign generation. | Exactly one generation advances per contested step; loser gets typed stale/busy refusal with zero mutations; reopen allocates successor without reset; ledger/owner record and directory fsync ordering recorded via hooks. |
-| **F2 · crash/pause at every window** | Child killed at W0–W5: before intent commit, after reserve/fence commit before dispatch marker, after dispatch marker before adapter call, after synthetic adapter accepts before completion commit, after completion commit before ACK; successor opens. | No duplicate prompt/usage/PUT/wake; committed operations replay exact result; unknown dispatched effects remain held with original operation ID; accepted usage counts once on original date; Stow HEAD/ancestry has one logical effect; wake survives/rearms as specified. |
-| **F3 · stale generation direct-writer refusal** | Old generation process is paused after capturing a valid-looking fence token, ETag, operation ID and date; successor takes generation+1; old process bypasses helpers and attempts ledger transaction, Settings `/usage` and `/release`, Stow HEAD PUT and prompt. | Every stale write is refused by authority/adapter precondition with typed stale error; ledger bytes, Settings scoped accounting inventory, Stow HEAD/objects and prompt count are unchanged; replacement state/receipt/hold unchanged; read-only lookup of original operation still works. |
-| **F4 · late ack and retired accounting** | Old dispatched request resolves after takeover; duplicate usage replay; wrong-date/wrong-generation release; unknown cost. | Late reply cannot mutate replacement state/wake/hold; successor reconciles original evidence once; duplicate source counts once on original day; wrong-date/wrong-generation release refused with unchanged inventory; unknown price remains held and visible after reopen. |
-| **F5 · startup sweep without traffic** | Reopen a ledger containing committed, not-started and unknown dispatched effects. | Sweep sends zero HTTP writes, zero prompts and zero workspace PUTs; classifies committed and reconciles idempotently; proves not-started only when adapter contract guarantees it; unknown stays unknown; zero duplicate reservation/usage/retirement or recovery PUTs. |
-| **F6 · barrier fault/poison** | Inject directory fsync failure after commit on fence allocation, dispatch marker and completion; inject pre-commit error and simulated ENOSPC/EIO. | Post-commit failure poisons handle and refuses queued callbacks/reads/writes without retry; reopen preserves committed intent/unknown and reconciles once; pre-commit error rolls back with no effect; no automatic retry; real Linux ENOSPC/EIO remains #456 work. |
-| **F7 · clock/lease/PID negatives** | Jump wall clock backward/forward, pause owner beyond any lease TTL, reuse PID/stale lock file, expire lease candidate. | Old generation still refused at commit; lease/time/PID alone can never create second active owner or authorize effect; only durable generation CAS does; two active owners are unreachable by construction and test. |
-| **F8 · stale snapshot local negative** | Restore a copied older ledger directory with valid old generation; compare against a locally supplied higher expected generation/floor fixture. | With no external floor, local snapshot can appear valid (declared negative boundary); with a newer expected floor supplied, activation/effect refuses before ACK/writes; no claim that this replaces #455 independent custody or #456 durability. |
-| **F9 · adapter unknown boundary** | Synthetic provider adapter has no idempotent readback and crashes after accept. | Effect stays unknown and held after takeover; no auto-resend, no release, no double charge; operator-visible record names original operation; an adapter with idempotent readback resolves to one committed result. |
+| **T1 · allocation & monotonicity** | Two processes contend to open/claim one scope; close and reopen; attempt reuse/lower/foreign generation. | Exactly one generation advances per contested step; loser gets typed stale/busy refusal with zero mutations; reopen allocates successor without reset; ledger/owner record and directory fsync ordering recorded via hooks. |
+| **T2 · crash/pause at every window** | Child killed at W0–W5: before intent commit, after reserve/fence commit before dispatch marker, after dispatch marker before adapter call, after synthetic adapter accepts before completion commit, after completion commit before ACK; successor opens. | No duplicate prompt/usage/PUT/wake; committed operations replay exact result; unknown dispatched effects remain held with original operation ID; accepted usage counts once on original date; Stow HEAD/ancestry has one logical effect; wake survives/rearms as specified. |
+| **T3 · stale generation direct-writer refusal in reference contract** | Exercises the reference authority/adapter contract only, using synthetic adapters or explicitly wrapped handlers. Old generation process pauses after capturing a valid-looking fence token, ETag, operation ID and date; successor takes generation+1; old process bypasses convenience helpers and directly invokes the reference authority's public commit/transaction API plus wrapped synthetic Settings `/usage`/`/release`, Stow HEAD PUT and prompt with the old token. "Bypasses helpers" means bypassing in-process convenience wrappers, not the commit-time guard; a raw unwrapped ledger write is outside this contract and remains unfenced. Include a negative control showing an unwrapped separate store without persisted generation/shared transaction accepts the old generation (W10). | Reference ledger wrapper/adapters refuse every stale write at commit/precondition with typed stale error; reference ledger bytes, synthetic Settings accounting inventory, Stow fixture HEAD/objects and prompt count are unchanged; replacement state/receipt/hold unchanged; read-only lookup of original operation still works. Production Settings handler, Stow writer and raw standalone-workspace-ledger remain unfenced in production until integrated. |
+| **T4 · late ack and retired accounting** | Old dispatched request resolves after takeover; duplicate usage replay; wrong-date/wrong-generation release; unknown cost. | Late reply cannot mutate replacement state/wake/hold; successor reconciles original evidence once; duplicate source counts once on original day; wrong-date/wrong-generation release refused with unchanged inventory; unknown price remains held and visible after reopen. |
+| **T5 · startup sweep without traffic** | Reopen a ledger containing committed, not-started and unknown dispatched effects. | Sweep sends zero HTTP writes, zero prompts and zero workspace PUTs; classifies committed and reconciles idempotently; proves not-started only when adapter contract guarantees it; unknown stays unknown; zero duplicate reservation/usage/retirement or recovery PUTs. |
+| **T6 · barrier fault/poison** | Inject directory fsync failure after commit on fence allocation, dispatch marker and completion; inject pre-commit error and simulated ENOSPC/EIO. | Post-commit failure poisons handle and refuses queued callbacks/reads/writes without retry; reopen preserves committed intent/unknown and reconciles once; pre-commit error rolls back with no effect; no automatic retry; real Linux ENOSPC/EIO remains #456 work. |
+| **T7 · clock/lease/PID negatives** | Jump wall clock backward/forward, pause owner beyond any lease TTL, reuse PID/stale lock file, expire lease candidate. | Old generation still refused at commit; lease/time/PID alone can never create second active owner or authorize effect; only durable generation CAS does; two active owners are unreachable by construction and test. |
+| **T8 · stale snapshot local negative** | Restore a copied older ledger directory with valid old generation; compare against a locally supplied higher expected generation/floor fixture. | With no external floor, local snapshot can appear valid (declared negative boundary); with a newer expected floor supplied, activation/effect refuses before ACK/writes; no claim that this replaces #455 independent custody or #456 durability. |
+| **T9 · adapter unknown boundary** | Synthetic provider adapter has no idempotent readback and crashes after accept. | Effect stays unknown and held after takeover; no auto-resend, no release, no double charge; operator-visible record names original operation; an adapter with idempotent readback resolves to one committed result. |
+
+The reference slice exercises only its reference authority/adapter contract
+with synthetic adapters or explicitly wrapped handlers. Production Settings
+handlers and the Stow writer have no owner-generation check today, and the raw
+`standalone-workspace-ledger` has no owner-generation concept; the reference
+ledger wrapper enforces the fence at commit.
+
+### Invariant-to-test mapping
+
+| Invariant | Acceptance tests |
+| --- | --- |
+| F1 single active owner | T1, T7 |
+| F2 monotonic durable allocation | T1, T8 |
+| F3 commit-time generation check | T2, T3, T4, T7 |
+| F4 durable intent before effect | T2, T5, T9 |
+| F5 stale refusal and read-only evidence | T3, T4, T5 |
+| F6 idempotent completion | T2, T4, T5, T9 |
+| F7 takeover preserves uncertainty | T2, T4, T5, T9 |
+| F8 no clock or lease authority | T7, T8 |
+| F9 adapter obligation | T2, T3, T5, T9 |
+| F10 uncertainty is sticky | T2, T6 |
 
 **Expected local commands for the slice (when implemented):**
 `bun test tests/standalone-workspace-ledger.test.ts tests/standalone-workspace-ledger-barrier.test.ts <new fenced-reference tests>`
@@ -424,9 +469,11 @@ transition follows from local passes.
   defeat a compromised OS/root. #456 and #455 remain required for those.
 - `flock`, PID files, systemd single-instance and wall-clock TTL leases are
   not safety fences; keep them as liveness defense only.
-- Separate conversation/Settings/workspace stores cannot be atomic without a
-  unified authority or explicit adapter condition + reconciliation. Be explicit
-  about which boundary is being relied on.
+- Selected design places scoped Settings accounting with conversation/wake/
+  effect/owner state in one checked ledger, so there is one reservation/hold
+  owner and one commit boundary. Any unmigrated separate store is only
+  precondition+reconciliation fenced and cannot refuse stale generations at
+  commit until it owns the current generation or shares the transaction (W10).
 - No production runtime/schema/default/dispatch change, no fleet or hosted
   claim, no roadmap gate change in this investigation. #456 remains hard hold;
   #457 stays gated; current store remains authoritative.
@@ -437,8 +484,10 @@ transition follows from local passes.
 
 **Open decisions for #452/#459 leads**
 
-1. Choose option 1 (unified checked SQLite ledger) as the reference authority
-   contract, or explicitly select a PostgreSQL service/profile first.
+1. Confirm option 1 (all fenced state, including scoped Settings accounting,
+   in the single checked SQLite ledger) as the reference authority contract,
+   or record a separate decision selecting a PostgreSQL service/profile as the
+   target authority.
 2. Fix the fence scope granularity: per tenant/agent Settings ledger,
    per conversation, per workspace, or hierarchical scope with explicit
    parent/child generation rules.
