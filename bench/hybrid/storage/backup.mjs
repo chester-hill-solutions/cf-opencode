@@ -220,7 +220,7 @@ export async function restoreObjects(api, snapshot) {
   return restoreObjectSet(api, snapshot)
 }
 
-async function restoreObjectSet(api, snapshot, checkpoint) {
+async function prepareObjectSet(snapshot, checkpoint) {
   const headKey = checkpoint ? WORKSPACE_HEAD_KEY : HEAD_KEY
   if (!isRecord(snapshot) || snapshot.format !== FORMAT || snapshot.version !== VERSION || !Array.isArray(snapshot.objects)) {
     invalid("unsupported snapshot format")
@@ -244,32 +244,71 @@ async function restoreObjectSet(api, snapshot, checkpoint) {
     const { workspaceID, revisionID, sha256 } = checkpoint
     if (await workspaceDigest(workspaceID, revisionID, encoded) !== sha256) invalid("workspace digest differs from expected checkpoint")
   }
-
   if (headKey !== WORKSPACE_HEAD_KEY && objects.some(value => value.key === WORKSPACE_HEAD_KEY)) {
     invalid("workspace head requires checkpoint-verified restore")
   }
-  await api.create()
-  if ((await listed(api)).length !== 0) invalid("destination is not empty")
-
   const ordered = [...objects].sort((left, right) => Number(left.key === headKey) - Number(right.key === headKey) || left.key.localeCompare(right.key))
-  const content = ordered.filter((value) => value.key !== headKey)
-  const head = ordered.find((value) => value.key === headKey)
+  return {
+    headKey,
+    objects,
+    content: ordered.filter((value) => value.key !== headKey),
+    head: ordered.find((value) => value.key === headKey),
+    checkpoint,
+  }
+}
+
+async function verifyWorkspaceAncestry(api, objects, checkpoint) {
+  if (!checkpoint) return
+  const expected = await workspaceRestoreKeySet(api, checkpoint.revisionID)
+  const keys = objects.map(value => value.key).sort()
+  if (JSON.stringify(expected.keys) !== JSON.stringify(keys)) invalid("workspace ancestry key set differs from the selected revision")
+}
+
+async function stageObjectSet(api, prepared, resume) {
+  const { objects, content, head, checkpoint } = prepared
+  const existing = new Set()
+  if (resume) {
+    if (typeof api.list !== "function") invalid("resumable destination must support listing")
+    const keys = await listed(api)
+    for (const key of keys) {
+      const expected = objects.find(value => value.key === key)
+      if (!expected) invalid(`destination contains unexpected key ${key}`)
+      compareObject(await api.get(key), expected)
+      existing.add(key)
+    }
+  } else {
+    await api.create()
+    if ((await listed(api)).length !== 0) invalid("destination is not empty")
+  }
+  if (resume && head && existing.has(head.key)) {
+    await verifyObjects(api, [...content, head])
+    await verifyWorkspaceAncestry(api, objects, checkpoint)
+    return { restoredObjects: objects.length, restoredBytes: objects.reduce((sum, value) => sum + value.data.byteLength, 0), resumedObjects: existing.size }
+  }
   for (const value of content) {
+    if (existing.has(value.key)) continue
     await api.put(value.key, value.data, { ifNoneMatch: "*", contentType: value.contentType, metadata: value.metadata })
   }
   await verifyObjects(api, content)
-  if (checkpoint) {
-    const expected = await workspaceRestoreKeySet(api, checkpoint.revisionID)
-    const keys = objects.map(value => value.key).sort()
-    if (JSON.stringify(expected.keys) !== JSON.stringify(keys)) invalid("workspace ancestry key set differs from the selected revision")
+  await verifyWorkspaceAncestry(api, objects, checkpoint)
+  if (head) {
+    if (existing.has(head.key)) compareObject(await api.get(head.key), head)
+    else await api.put(head.key, head.data, { ifNoneMatch: "*", contentType: head.contentType, metadata: head.metadata })
   }
-  if (head) await api.put(head.key, head.data, { ifNoneMatch: "*", contentType: head.contentType, metadata: head.metadata })
   await verifyObjects(api, head ? [...content, head] : content)
-  return { restoredObjects: objects.length, restoredBytes: objects.reduce((sum, value) => sum + value.data.byteLength, 0) }
+  return {
+    restoredObjects: objects.length,
+    restoredBytes: objects.reduce((sum, value) => sum + value.data.byteLength, 0),
+    resumedObjects: existing.size,
+  }
 }
 
-/** Compare the caller's independently retained checkpoint before creating any destination. */
-export async function restoreWorkspaceObjects(api, snapshot, checkpoint) {
+async function restoreObjectSet(api, snapshot, checkpoint) {
+  const prepared = await prepareObjectSet(snapshot, checkpoint)
+  return stageObjectSet(api, prepared, false)
+}
+
+function validateWorkspaceRestore(snapshot, checkpoint) {
   const { workspaceID, revisionID, sha256 } = checkpoint ?? {}
   if (typeof workspaceID !== "string" || !WRITER_UUID.test(workspaceID) ||
     typeof revisionID !== "string" || !WRITER_UUID.test(revisionID) ||
@@ -284,7 +323,34 @@ export async function restoreWorkspaceObjects(api, snapshot, checkpoint) {
   if (!isRecord(head) || Object.keys(head).length !== 2 || head.schemaVersion !== WORKSPACE_VERSION ||
     typeof head.revisionID !== "string" || !/^[0-9a-f-]{36}$/i.test(head.revisionID)) invalid("workspace head is unsupported")
   if (head.revisionID !== revisionID) invalid("workspace head differs from expected checkpoint")
-  return restoreObjectSet(api, snapshot, { workspaceID, revisionID, sha256 })
+  return { workspaceID, revisionID, sha256 }
+}
+
+/** Verify snapshot, checkpoint digest, workspace head and format without creating or writing a destination.
+ * This does not verify destination object ancestry: ancestry is checked during staging after content
+ * verification and before publishing workspace/head, so a caller with a forged checkpoint digest still
+ * needs the restore path (or independent ancestry verification) before treating the cut as complete. */
+export async function verifyWorkspaceSnapshot(snapshot, checkpoint) {
+  const checked = validateWorkspaceRestore(snapshot, checkpoint)
+  const prepared = await prepareObjectSet(snapshot, checked)
+  return { restoredObjects: prepared.objects.length, restoredBytes: prepared.objects.reduce((sum, value) => sum + value.data.byteLength, 0) }
+}
+
+/** Compare the caller's independently retained checkpoint before creating any destination. */
+export async function restoreWorkspaceObjects(api, snapshot, checkpoint) {
+  const checked = validateWorkspaceRestore(snapshot, checkpoint)
+  const prepared = await prepareObjectSet(snapshot, checked)
+  return stageObjectSet(api, prepared, false)
+}
+
+/** Resume an interrupted staging attempt into the same destination without duplicate keys or premature head publication.
+ * Existing destination keys must match the snapshot exactly; unexpected or altered bytes refuse.
+ * Missing content is written before content verification, ancestry verification and the final head put.
+ * An already-published head with missing content is refused, never repaired in place. */
+export async function restoreWorkspaceObjectsResuming(api, snapshot, checkpoint) {
+  const checked = validateWorkspaceRestore(snapshot, checkpoint)
+  const prepared = await prepareObjectSet(snapshot, checked)
+  return stageObjectSet(api, prepared, true)
 }
 
 async function verifyObjects(api, expected) {

@@ -2,15 +2,26 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { coldRestoreWorkspace, restoreFrozenWorkspace } from "./cold-restore.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
-import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreObjects, restoreWorkspaceObjects } from "./backup.mjs"
 import {
-  applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision, readWorkspaceWriters,
-  reserveNativeWorkspaceWriter,
+  exportWorkspaceObjects, readWorkspaceCheckpoint, restoreObjects, restoreWorkspaceObjects,
+  restoreWorkspaceObjectsResuming, verifyWorkspaceSnapshot,
+} from "./backup.mjs"
+import {
+  applyWorkspaceEdits, createWorkspace, digest, jsonBytes, readWorkspaceHead, readWorkspaceRevision,
+  readWorkspaceWriters, reserveNativeWorkspaceWriter,
 } from "./workspace.mjs"
 
 const workspaceID = crypto.randomUUID()
 const HEAD = "workspace/head"
 const decoder = new TextDecoder()
+
+async function snapshotDigest(forWorkspaceID, revisionID, snapshot) {
+  const entries = snapshot.objects.map(({ key, data, contentType, metadata }) => [
+    key, data, contentType ?? null, Object.keys(metadata ?? {}).sort().map(name => [name, metadata[name]]),
+  ])
+  entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+  return digest(jsonBytes(["aboiteau-logical-object-set", 1, forWorkspaceID, revisionID, entries]))
+}
 
 function memoryApi() {
   const objects = new Map()
@@ -250,6 +261,80 @@ test("frozen restore needs a current independent pin even when archive and suppl
   await restoreFrozenWorkspace(restore, latest, held, cut)
   assert.equal(creates, 1)
   assert.deepEqual(await exportWorkspaceObjects(destination, b.revisionID, workspaceID), latest.snapshot)
+})
+
+test("verifyWorkspaceSnapshot checks bytes and checkpoint but does not check destination ancestry", async () => {
+  const { source, selected } = await fixture()
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
+  const verified = await verifyWorkspaceSnapshot(snapshot, checkpoint)
+  assert.equal(verified.restoredObjects, snapshot.objects.length)
+  assert.ok(verified.restoredBytes > 0)
+  const corrupt = structuredClone(snapshot)
+  const blob = corrupt.objects.find(object => object.key.startsWith("workspace/blobs/"))
+  blob.data = `${blob.data.slice(0, -4)}AAAA`
+  await assert.rejects(verifyWorkspaceSnapshot(corrupt, checkpoint), /workspace digest differs/)
+  await assert.rejects(verifyWorkspaceSnapshot(snapshot, { ...checkpoint, sha256: "0".repeat(64) }), /workspace digest differs/)
+
+  const forged = structuredClone(snapshot)
+  const revisionObject = forged.objects.find(object => object.key === `workspace/revisions/${selected.revisionID}`)
+  const revision = JSON.parse(Buffer.from(revisionObject.data, "base64").toString("utf8"))
+  revision.parentRevision = null
+  revisionObject.data = Buffer.from(JSON.stringify(revision)).toString("base64")
+  const forgedCheckpoint = { ...checkpoint, sha256: await snapshotDigest(workspaceID, checkpoint.revisionID, forged) }
+  const forgedVerified = await verifyWorkspaceSnapshot(forged, forgedCheckpoint)
+  assert.equal(forgedVerified.restoredObjects, forged.objects.length, "verifyWorkspaceSnapshot has no ancestry check")
+  const destination = memoryApi()
+  await assert.rejects(restoreWorkspaceObjectsResuming(destination, forged, forgedCheckpoint), /workspace ancestry key set differs/)
+  assert.equal(destination.objects.has(HEAD), false, "ancestry refusal must precede head publication")
+})
+
+test("resume refuses unexpected destination keys and altered previously staged bytes", async () => {
+  const { source, selected } = await fixture()
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
+
+  const extra = memoryApi()
+  await extra.create()
+  await extra.put("unexpected/extra", new TextEncoder().encode("extra"), { contentType: "text/plain", metadata: {} })
+  const extraWrites = extra.writeCount()
+  await assert.rejects(restoreWorkspaceObjectsResuming(extra, snapshot, checkpoint), /unexpected key/)
+  assert.equal(extra.writeCount(), extraWrites)
+  assert.equal(extra.objects.has(HEAD), false)
+
+  const staged = memoryApi()
+  let puts = 0
+  const interrupted = {
+    ...staged,
+    put: async (...args) => {
+      if (++puts === 2) throw new Error("interrupted before head")
+      return staged.put(...args)
+    },
+  }
+  await assert.rejects(restoreWorkspaceObjects(interrupted, snapshot, checkpoint), /interrupted before head/)
+  assert.equal(staged.objects.has(HEAD), false)
+  const stagedKey = [...staged.objects.keys()][0]
+  staged.objects.get(stagedKey).data[0] ^= 0xff
+  const stagedWrites = staged.writeCount()
+  await assert.rejects(restoreWorkspaceObjectsResuming(staged, snapshot, checkpoint), /verification failed/)
+  assert.equal(staged.writeCount(), stagedWrites)
+  assert.equal(staged.objects.has(HEAD), false)
+})
+
+test("resume refuses an already-published head with missing content and never repairs it in place", async () => {
+  const { source, selected } = await fixture()
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
+  const destination = memoryApi()
+  await destination.create()
+  const head = snapshot.objects.find(object => object.key === HEAD)
+  await destination.put(head.key, Uint8Array.from(atob(head.data), character => character.charCodeAt(0)), {
+    contentType: head.contentType, metadata: head.metadata,
+  })
+  const writes = destination.writeCount()
+  await assert.rejects(restoreWorkspaceObjectsResuming(destination, snapshot, checkpoint), /destination key set differs from snapshot/)
+  assert.equal(destination.writeCount(), writes)
+  assert.equal(destination.objects.has(HEAD), true)
 })
 
 test("cold rehearsal restores the frozen concurrent edit through authenticated transport", async () => {
