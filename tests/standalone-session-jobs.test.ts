@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
-import type { ConversationJobKind } from "../src/conversation/job-descriptors"
-import { sessionJobCapabilities, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
+import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
+import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
 import { newTurn } from "../src/turns"
@@ -46,6 +46,47 @@ test("standalone admission wake commits with state, survives reopen and fences a
     expect(await jobs.acknowledge(next.kind, next.token)).toBe(true)
     expect(await jobs.next()).toBeUndefined()
     await expect(jobs.schedule("container:idle", 0)).rejects.toThrow("Unsupported standalone session job")
+  } finally {
+    await opened?.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("standalone session jobs refuse every unclassified descriptor and ignore foreign wake rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "session-policy-"))
+  let opened
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    opened = await openStandaloneConversationStorage(directory, "conversation")
+    const storage = { ...opened.storage, transaction: opened.transaction }
+    const jobs = standaloneSessionJobs(storage)
+    const kinds = Object.keys(sessionJobPolicies) as ConversationJobKind[]
+    expect(kinds.filter(kind => sessionJobCapabilities[kind])).toEqual(["turn:observe", "admission:retry", "recovery:wake"])
+    const time = Date.now() + 60_000
+    for (const kind of kinds) {
+      const policy = sessionJobPolicies[kind]
+      if (policy.supported) {
+        expect(policy).toEqual({ supported: true })
+        continue
+      }
+      await expect(jobs.schedule(kind, time)).rejects.toThrow(
+        `Unsupported standalone session job: ${kind} (${policy.code}: ${policy.requires})`,
+      )
+      // A structurally valid legacy or foreign wake is inert even when present.
+      await opened.storage.put("sessionJob:" + kind, {
+        version: 1, kind, fn: conversationJobDescriptor(kind).fn, token: crypto.randomUUID(), time, payload: { dueAt: time },
+      })
+    }
+    expect(await jobs.pending()).toEqual([])
+    expect(await jobs.next()).toBeUndefined()
+    expect((await opened.transaction(tx => tx.list({ prefix: "sessionJob:" }))).size).toBe(10)
+    await jobs.schedule("turn:observe", time, { sessionID: "session" })
+    const wake = await jobs.next()
+    if (!wake) throw new Error("missing observation wake")
+    expect(wake).toMatchObject({ kind: "turn:observe", time, payload: { sessionID: "session", dueAt: time } })
+    expect((await jobs.pending()).map(row => row.kind)).toEqual(["turn:observe"])
+    expect(await jobs.acknowledge(wake.kind, wake.token)).toBe(true)
+    expect(await jobs.next()).toBeUndefined()
   } finally {
     await opened?.close()
     await rm(directory, { recursive: true, force: true })

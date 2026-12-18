@@ -6,16 +6,35 @@ import {
 } from "../src/conversation/job-descriptors"
 
 // #487 owns lifecycle handlers. A new descriptor must be classified before it builds.
-export const sessionJobCapabilities = {
-  "turn:observe": true, "admission:retry": true, "recovery:wake": true,
-  "checkpoint:retry": false, "legacy:bootstrap": false, "lease:renew": false, "container:idle": false,
-  "check:notify": false, "reply:deliver": false, "workspace:sync": false, "automation:run": false,
-  "github-review:run": false, "harness-feedback:verify": false,
-} as const satisfies Record<ConversationJobKind, boolean>
+// Each refusal names the portable host or producer that is still missing; none is authority.
+export type SessionJobRefusalCode = "host-only" | "dependency-blocked" | "delivery-unported" | "provider-unported"
+export type SessionJobPolicy =
+  | { readonly supported: true }
+  | { readonly supported: false; readonly code: SessionJobRefusalCode; readonly requires: string }
 
-type SessionJobKind = { [K in ConversationJobKind]: typeof sessionJobCapabilities[K] extends true ? K : never }[ConversationJobKind]
-const kinds = (Object.keys(sessionJobCapabilities) as ConversationJobKind[])
-  .filter((kind): kind is SessionJobKind => sessionJobCapabilities[kind])
+export const sessionJobPolicies = {
+  "turn:observe": { supported: true },
+  "admission:retry": { supported: true },
+  "recovery:wake": { supported: true },
+  "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "trusted checkpoint retry producer, durable checkpoint store and #456/#458 integration" },
+  "legacy:bootstrap": { supported: false, code: "host-only", requires: "Worker legacy alarm migration; standalone has no legacy alarm to migrate" },
+  "lease:renew": { supported: false, code: "host-only", requires: "container lease authority and quota renewal host binding" },
+  "container:idle": { supported: false, code: "host-only", requires: "managed container idle-close, quiescence proof and shutdown host" },
+  "check:notify": { supported: false, code: "delivery-unported", requires: "workspace check delivery outbox and Slack notify host" },
+  "reply:deliver": { supported: false, code: "delivery-unported", requires: "Slack final-reply outbox and Slack delivery host" },
+  "workspace:sync": { supported: false, code: "delivery-unported", requires: "bound repository sync control and GitHub credential host" },
+  "automation:run": { supported: false, code: "delivery-unported", requires: "automation rule store, wake restoration, delivery host and #160 terminal receipts" },
+  "github-review:run": { supported: false, code: "provider-unported", requires: "GitHub review journal, provider credential and accounting host" },
+  "harness-feedback:verify": { supported: false, code: "provider-unported", requires: "GitHub feedback approval lookup and assistant tool host" },
+} as const satisfies Record<ConversationJobKind, SessionJobPolicy>
+
+export const sessionJobCapabilities = Object.fromEntries(
+  Object.entries(sessionJobPolicies).map(([kind, policy]) => [kind, policy.supported]),
+) as { readonly [K in ConversationJobKind]: typeof sessionJobPolicies[K]["supported"] }
+
+type SessionJobKind = { [K in ConversationJobKind]: typeof sessionJobPolicies[K] extends { readonly supported: true } ? K : never }[ConversationJobKind]
+const kinds = (Object.keys(sessionJobPolicies) as ConversationJobKind[])
+  .filter((kind): kind is SessionJobKind => sessionJobPolicies[kind].supported)
 type JobStorage = KeyValueStorage & Partial<Pick<ConversationTransactionStorage, "transaction">>
 
 export interface StandaloneSessionWake {
@@ -28,7 +47,8 @@ export interface StandaloneSessionWake {
 }
 
 function jobKey(kind: ConversationJobKind): string {
-  if (!kinds.some(supported => supported === kind)) throw new Error(`Unsupported standalone session job: ${kind}`)
+  const policy = sessionJobPolicies[kind]
+  if (!policy.supported) throw new Error(`Unsupported standalone session job: ${kind} (${policy.code}: ${policy.requires})`)
   return "sessionJob:" + kind
 }
 
