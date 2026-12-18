@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { open as openFile, readFile, unlink } from "node:fs/promises"
+import { link, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { planDailySchedule } from "../../src/automation-schedule"
 import { verificationEmail, type EmailSender } from "../../src/email"
@@ -147,29 +147,61 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
   }
 }
 
-function lockHolderAlive(pid: number) {
-  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false
+export function lockHolderAlive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false
   try { process.kill(pid, 0); return true } catch (probe) { return (probe as { code?: string }).code === "EPERM" }
 }
 
-async function acquireInstanceLock(state: string) {
+// Move a dead-owner lock aside, then verify the moved bytes are the lock we
+// tested. If a fresh owner published in between, restore its lock and refuse.
+async function reclaimStaleLock(state: string, path: string, observed: string) {
+  const quarantine = join(state, "serve.lock.stale-" + randomUUID())
+  try { await rename(path, quarantine) }
+  catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return true
+    throw error
+  }
+  const moved = await readFile(quarantine, "utf8").catch(() => undefined)
+  if (moved !== observed) {
+    await link(quarantine, path).catch(() => undefined)
+    await unlink(quarantine).catch(() => undefined)
+    return false
+  }
+  await unlink(quarantine).catch(() => undefined)
+  return true
+}
+
+// Publish the complete token atomically with link(2); a concurrent reader
+// never observes an empty or partial lock file.
+async function publishLockToken(state: string, path: string, token: string) {
+  const temporary = join(state, "serve.lock.tmp-" + randomUUID())
+  try {
+    await writeFile(temporary, token, { flag: "wx", mode: 0o600 })
+    await link(temporary, path)
+    return true
+  } catch (error) {
+    if ((error as { code?: string }).code === "EEXIST") return false
+    throw error
+  } finally { await unlink(temporary).catch(() => undefined) }
+}
+
+export async function acquireInstanceLock(state: string) {
   const path = join(state, "serve.lock")
   const token = process.pid + " " + randomUUID() + "\n"
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const handle = await openFile(path, "wx", 0o600)
-      try { await handle.writeFile(token) } finally { await handle.close() }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (await publishLockToken(state, path, token)) {
       return {
         async release() {
           if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
         },
       }
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EEXIST") throw error
-      const holder = Number((await readFile(path, "utf8").catch(() => "")).split(" ")[0])
-      if (lockHolderAlive(holder)) throw new Error("Another instance owns this state directory")
-      await unlink(path).catch(() => undefined)
     }
+    const existing = await readFile(path, "utf8").catch(() => undefined)
+    if (existing === undefined) continue
+    const parsed = /^(\d+) [0-9a-f-]{36}\n$/.exec(existing)
+    if (!parsed) throw new Error("Service instance lock is busy or unreadable")
+    if (lockHolderAlive(Number(parsed[1]))) throw new Error("Another instance owns this state directory")
+    if (!await reclaimStaleLock(state, path, existing)) throw new Error("Service instance lock changed during reclaim")
   }
   throw new Error("Could not acquire the service instance lock")
 }
