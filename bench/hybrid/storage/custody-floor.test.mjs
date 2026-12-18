@@ -20,8 +20,11 @@ const tempRoots = []
 const clone = value => structuredClone(value)
 const tamperSignature = record => {
   const copy = clone(record)
-  const last = copy.signature.slice(-1)
-  copy.signature = `${copy.signature.slice(0, -1)}${last === "A" ? "B" : "A"}`
+  // Change a middle character so changed base64 bits are significant (the
+  // final character's low padding bits are ignored by decoding).
+  const index = Math.floor(copy.signature.length / 2)
+  const current = copy.signature[index]
+  copy.signature = `${copy.signature.slice(0, index)}${current === "A" ? "B" : "A"}${copy.signature.slice(index + 1)}`
   return copy
 }
 
