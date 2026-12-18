@@ -130,7 +130,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - name: Build, audit and rehearse the packaged Linux installer without sockets
+      - name: Build, audit and rehearse the packaged Linux installer
         run: |
           set -euo pipefail
           umask 077
@@ -140,6 +140,7 @@ jobs:
           bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/first" 0.1.0
           bun --no-env-file --no-install scripts/standalone-install/build.ts "$stage/next" 0.1.1
           bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" offline
+          bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$stage/first" "$stage/next" loopback
 
   container-smoke:
     runs-on: ubuntu-latest

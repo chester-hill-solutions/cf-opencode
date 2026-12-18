@@ -33,10 +33,14 @@ bun --no-env-file --no-install scripts/standalone-install/rehearse.ts "$first" "
 The two fixture versions use the same source and state format. The first
 rehearsal uses the [socket-denial guard](../scripts/portability/offline-network.c)
 for each install, check and switch, with fresh working, home and cache
-directories. The second additionally starts and stops the executable on
-127.0.0.1:8787; reserve that port in an isolated loopback-only environment.
-Both run sequentially against two empty roots, verify executable digests and
-check the SQLite inode and maintenance cursor after each change.
+directories. The second keeps that guard for install, check, switch and
+rollback, and starts the executable on 127.0.0.1:8787 under the
+[loopback guard](../scripts/portability/loopback-network.c), which allows
+inbound loopback sockets and response writes but denies `connect`, `sendmmsg`,
+`io_uring_setup` and datagram sockets. Reserve port 8787 in an isolated
+loopback-only environment. Both run sequentially against two empty roots,
+verify executable digests and check the SQLite inode and maintenance cursor
+after each change.
 
 `manifest.json` covers every payload file. `components.json` records the
 builder Bun digest, SQLite version and bundled package versions/licenses.
@@ -57,6 +61,7 @@ Use a new empty 0700 root. The executable embeds Bun and the package matrix.
 app=$root/current/bin/aboiteau
 "$app" inspect "$root"
 "$app" check "$root"
+"$app" service "$root"                           # rendered systemd unit (JSON)
 STATE_DIRECTORY="$root/state" "$app"             # foreground; stop with Ctrl-C
 "$next/bin/aboiteau" install "$root" "$next"
 "$app" check "$root"                            # recovered: true
@@ -80,6 +85,51 @@ Only the exact authority is accepted; no client address claims are trusted.
 Inspect local stdout for generated request IDs and HTTP status only. See the
 [staged systemd and TLS policy](../deploy/standalone/README.md) for the
 separate service layout. Do not install those templates during rehearsal.
+
+### Loopback listener and service lifecycle
+
+The loopback rehearsal writes an owner-only `fixture-binding.json` inside the
+temporary state root and opts in with `ABOITEAU_FIXTURE_BINDING=1`. That profile
+is rehearsal-only: it binds one synthetic `rehearsal` tenant, never a
+production identity, and is refused unless the file is regular, unlinked,
+owned by the current user, mode 0600 and inside the state root. The packaged
+binary must serve `GET /health` as 200 `ok`; reject a foreign Host, foreign
+Origin and address-claim headers with 403; return 401 without opening an event
+stream for a missing or wrong bearer token; refuse the reader token on
+`POST /messages` with 403; return 404 for an unknown conversation; stream
+`: connected` and keepalives to an authorized reader; and retain an accepted
+turn across SSE disconnect, SIGTERM (exit 0) and restart, with the SQLite inode
+unchanged and no listener left behind.
+
+`aboiteau service <root>` renders the installed systemd unit from the same
+template as `deploy/standalone/aboiteau.service`: non-root `aboiteau:aboiteau`,
+`StateDirectory=aboiteau`, `WorkingDirectory=/var/lib/aboiteau`,
+`ExecStart=/opt/aboiteau/current/bin/aboiteau` (no arguments),
+`Restart=on-failure`, `TimeoutStopSec=30s`, and systemd address/socket limits
+for loopback `127.0.0.1:8787` only. On a host, install the rendered unit as
+`/etc/systemd/system/aboiteau.service`, run `systemctl daemon-reload` and
+`systemctl enable --now aboiteau.service`; check with
+`systemctl status aboiteau.service` (or `is-active`) and
+`journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
+`systemctl restart`. The process reads `STATE_DIRECTORY` from systemd and
+never puts credentials in argv, unit text or logs. Keep the listener on
+127.0.0.1 only; direct local callers can bypass TLS, so do not expose it.
+
+The Linux rehearsal statically validates the rendered unit (field checks plus
+`systemd-analyze verify` when present), probes `systemctl`/systemd availability
+and records the result truthfully in its JSON receipt, and qualifies the
+equivalent supervised foreground lifecycle from the unit's
+`ExecStart`/`WorkingDirectory`/`UMask`/`STATE_DIRECTORY`: start, health and SSE,
+a second concurrent instance refused with no second listener, SIGTERM exit 0,
+restart preserving state and inode, and teardown leaving no listener or child.
+It does not start a real systemd unit, so host unit activation remains open.
+
+Qualified so far: macOS unit tests cover the fixture profile validation,
+loopback listener contract and unit rendering; the packaged-Linux loopback and
+supervised-lifecycle run is wired into Ubuntu CI and has not been verified on
+a real host here. Still open: real systemd activation on a host, TLS/Caddy
+termination, proxy-scoped rate limits and upgrades on a real host, plus #452
+restart/charge, #462, #465, #467, #456 authority and #194 handover.
 
 Outbound services: none. No account creation, real email, provider calls,
 telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,

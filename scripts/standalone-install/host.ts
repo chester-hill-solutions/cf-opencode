@@ -1,8 +1,16 @@
+import { resolve } from "node:path"
 import { planDailySchedule } from "../../src/automation-schedule"
 import { verificationEmail, type EmailSender } from "../../src/email"
+import type { RequestTrace } from "../../src/fetch-router"
+import type { makeClient } from "../../src/opencode"
 import { enforceRateLimit, RATE_LIMIT_MAX } from "../../src/rate-limit"
+import { handleSettingsAccountingRequest } from "../../src/settings-usage-ledger"
+import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { openStandaloneConversationStorage } from "../standalone-conversation-storage"
 import { openStandaloneFetch, principalLimit } from "../standalone-fetch"
+import {
+  fixtureAgent, fixtureEnvironment, fixtureLocalName, readFixtureProfile, type FixtureProfile,
+} from "./fixture"
 
 const authority = "127.0.0.1:8787"
 const origin = `http://${authority}`
@@ -60,20 +68,91 @@ export async function checkHost(state: string) {
   }
 }
 
-export async function serve(state: string) {
-  const startup = await maintain(state)
-  const host = await openStandaloneFetch({
-    origin, bindings: [], settings: new Map(),
-    trace: ({ requestID, status }) => console.log(JSON.stringify({ requestID, status })),
-  })
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 8787, development: false, maxRequestBodySize: 4096,
+/** Exact authority only. Rejects foreign Host headers before the private Fetch adapter sees the request. */
+export function listen(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>>, "fetch">, address = authority) {
+  const separator = address.lastIndexOf(":")
+  const hostname = address.slice(0, separator)
+  const port = Number(address.slice(separator + 1))
+  if (!hostname || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid listener address")
+  return Bun.serve({
+    hostname, port, development: false, maxRequestBodySize: 4096,
     fetch(request) {
-      if (request.headers.get("host") !== authority) return new Response(null, { status: 403 })
+      if (request.headers.get("host") !== address) return new Response(null, { status: 403 })
       return host.fetch(request)
     },
     error: () => new Response(null, { status: 503 }),
   })
+}
+
+function fixtureSession(directory: string) {
+  const unavailable = () => { throw new Error("Fixture OpenCode observation is unavailable") }
+  return {
+    stateDirectory: directory,
+    workspaceDirectory: directory,
+    observation: {
+      client: unavailable as unknown as () => ReturnType<typeof makeClient>,
+      verifyWorkspace: async () => true,
+    },
+    openCode: {
+      async createSession() { return { id: "ses_rehearsal" } },
+      async getSession(id: string) { return { id } },
+      async context() { return [] },
+      async prompt() { return { accepted: true } },
+    },
+    async beforeDispatch() {},
+    recovery: {
+      active: () => false, pumping: () => false,
+      pendingUpgrade: async () => false, providerRepairPending: async () => false,
+      workspacePending: async () => false, upgradePending: async () => false,
+    },
+  }
+}
+
+export interface FixtureHostOptions { trace?(entry: RequestTrace): void; address?: string }
+
+/** Rehearsal-only synthetic binding inside the private state root. Never used for a real identity or provider. */
+export async function openFixtureHost(state: string, profile: FixtureProfile, options: FixtureHostOptions = {}) {
+  const { trace, address = authority } = options
+  const directory = resolve(state)
+  const name = agentSettingsName(fixtureAgent)
+  const ledger = await openStandaloneConversationStorage(directory, name)
+  const settings = new Map<string, SettingsHandle>([[name, {
+    async fetch(url, init) {
+      return await handleSettingsAccountingRequest(new Request(String(url), init), {
+        transaction: run => ledger.transaction(tx => run({ ...tx, async delete(key) { await tx.delete(key) } })),
+      }, {}) ?? new Response(null, { status: 404 })
+    },
+  }]])
+  let host: Awaited<ReturnType<typeof openStandaloneFetch>>
+  try {
+    host = await openStandaloneFetch({
+      origin: `http://${address}`, trace, settings,
+      bindings: [{
+        agent: fixtureAgent, localName: fixtureLocalName,
+        developerToken: profile.developerToken, readerToken: profile.readerToken,
+        session: fixtureSession(directory),
+      }],
+    })
+  } catch (error) {
+    await ledger.close().catch(() => {})
+    throw error
+  }
+  return {
+    ...host,
+    async close() {
+      try { await host.close() } finally { await ledger.close() }
+    },
+  }
+}
+
+export async function serve(state: string) {
+  const startup = await maintain(state)
+  const trace = ({ requestID, status }: RequestTrace) => console.log(JSON.stringify({ requestID, status }))
+  const fixture = process.env[fixtureEnvironment] === "1"
+  const host = fixture
+    ? await openFixtureHost(state, await readFixtureProfile(state), { trace })
+    : await openStandaloneFetch({ origin, bindings: [], settings: new Map(), trace })
+  const server = listen(host)
   let pending: Promise<unknown> | undefined
   const timer = setInterval(() => {
     pending ??= maintain(state).catch(() => {
@@ -90,5 +169,5 @@ export async function serve(state: string) {
   }
   process.once("SIGTERM", stop)
   process.once("SIGINT", stop)
-  console.log(JSON.stringify({ listening: authority, ...startup }))
+  console.log(JSON.stringify({ listening: authority, ...startup, fixture }))
 }

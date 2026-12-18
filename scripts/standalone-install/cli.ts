@@ -4,6 +4,7 @@ import { inspectInstall } from "./diagnostics"
 import { checkHost, serve } from "./host"
 import { verifyBundle } from "./manifest"
 import { activateRelease, initialDataVersion, rollbackRelease, stateVersion } from "./release"
+import { renderUnit } from "./service"
 
 declare const INSTALL_VERSION: string
 
@@ -26,6 +27,11 @@ async function operate(command: string, root: string) {
   if (command === "rollback") {
     await rollbackRelease(root)
     return { ok: true }
+  }
+  if (command === "service") {
+    const report = await inspectInstall(root)
+    if (!report.ok) throw new Error("Invalid installation")
+    return { ok: true, unit: renderUnit({ root }) }
   }
   if (command !== "check" && command !== "inspect") throw new Error("Unknown operation")
   const report = await inspectInstall(root)
