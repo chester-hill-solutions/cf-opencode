@@ -26,19 +26,19 @@ if [[ "${2:-}" == journal-dir || "${2:-}" == ledger-barrier || "${2:-}" == journ
   mkdir -p "$dest"/{vm,journal} root/scripts
   cp "$src/journal.ts" "$dest/vm/"
   cp "$src/../journal/authority.ts" "$dest/journal/"
-  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
+  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" "$src/../../../../../scripts/standalone-ledger-owner.ts" "$src/../../../../../scripts/standalone-state-lock.ts" root/scripts/
 fi
 if [[ "${2:-}" == ledger-faults ]]; then
   dest=root/bench/hybrid/standalone/pglite
   mkdir -p "$dest"/vm root/scripts
   cp "$src/faults.ts" "$dest/vm/"
-  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
+  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" "$src/../../../../../scripts/standalone-ledger-owner.ts" "$src/../../../../../scripts/standalone-state-lock.ts" root/scripts/
 fi
 if [[ "${2:-}" == ledger-eio ]]; then
   dest=root/bench/hybrid/standalone/pglite
   mkdir -p "$dest"/vm root/scripts root/usr/sbin root/usr/lib/x86_64-linux-gnu
   cp "$src/eio.ts" "$dest/vm/"
-  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" root/scripts/
+  cp "$src/../../../../../scripts/standalone-workspace-ledger.ts" "$src/../../../../../scripts/standalone-ledger-owner.ts" "$src/../../../../../scripts/standalone-state-lock.ts" root/scripts/
   xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-mod.ko.xz >root/dm-mod.ko
   xz -dc "$sys"/usr/lib/modules/*/kernel/drivers/md/dm-flakey.ko.xz >root/dm-flakey.ko
   # Pinned Debian dmsetup (extracted by stage-ubuntu.sh) plus its ldd dependencies.

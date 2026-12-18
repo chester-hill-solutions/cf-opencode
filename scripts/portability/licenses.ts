@@ -6,6 +6,8 @@ import { graphs, verifyGraph, verifyMatrix } from "./packages"
 const sources = [
   "scripts/portability/offline-child.ts",
   "scripts/standalone-conversation-storage.ts",
+  "scripts/standalone-ledger-owner.ts",
+  "scripts/standalone-state-lock.ts",
   "scripts/standalone-workspace-ledger.ts",
 ]
 const builtins = ["node:crypto", "node:fs", "node:fs/promises", "node:path", "bun:sqlite"]
@@ -26,7 +28,7 @@ export function auditBundle(meta: string) {
       }
     }
   }
-  console.log("[bundle] 3 first-party sources, MIT, no npm runtime dependency. LICENSE=" + document("LICENSE"))
+  console.log("[bundle] 5 first-party sources, MIT, no npm runtime dependency. LICENSE=" + document("LICENSE"))
   console.log("[inspection] Bun " + Bun.version + " MIT, SQLite " + process.versions.sqlite +
     " public domain. Bun third-party notices require review.")
 }
