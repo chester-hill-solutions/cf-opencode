@@ -175,15 +175,21 @@ modes; and the `serve.lock` PID. It runs `systemctl restart` and verifies the
 turn and SQLite inode survive; sends SIGKILL to the main PID and verifies
 `Restart=on-failure` starts a new PID after `RestartSec=5s`, reclaims the stale
 lock and retains the turn; then runs `systemctl stop` and verifies exit 0 with
-no listener or lock. Teardown stops, disables and removes only the artifacts it
-actually created, treats not-loaded/not-found unit responses as benign during
-cleanup, explicitly removes any enable symlink and staging work tree, removes the
-temporary `aboiteau` user and group, reloads systemd and measures that the unit
-is not-found, no enable symlink, root, work tree, user or group remains, no
-process carries the ExecStart path and the listener is closed. The receipt
-records the account, unit and drop-in SHA-256 digests, lifecycle results and
-measured teardown results. It does not qualify TLS/Caddy, proxy-scoped rate
-limits, SSE heartbeat keepalives or upgrades.
+no listener or lock. Teardown stops and disables the unit only after a privileged `systemctl show`
+confirms `ActiveState=inactive` and `MainPID=0`; if the unit cannot be confirmed
+inactive, destructive removal of the root, work tree and account is refused and
+reported. It removes only artifacts it actually created, treats
+not-loaded/not-found unit responses as benign during cleanup, explicitly removes
+any enable symlink and staging work tree, reconciles partially created account
+entries against the provisioned identity before removing the temporary
+`aboiteau` user and group without deleting pre-existing entries, reloads
+systemd and measures that the unit is not-found, no enable symlink, root, work
+tree, user or group remains, no process carries the ExecStart path and the
+listener is closed. Root, state-tree, lock and database checks run through
+privileged `sudo -n stat/find/cat` commands and refuse missing-or-permission
+ambiguity. The receipt records the account, unit and drop-in SHA-256 digests,
+lifecycle results and measured teardown results. It does not qualify TLS/Caddy,
+proxy-scoped rate limits, SSE heartbeat keepalives or upgrades.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
 loopback listener contract, unit rendering, dedicated account plan/validation,
@@ -200,7 +206,9 @@ TLS/Caddy termination, proxy-scoped rate limits, SSE heartbeat keepalives and
 upgrades on a real host, plus #452 restart/charge, #462, #465, #467, #456
 authority and #194 handover.
 
-Outbound services: none. No account creation, real email, provider calls,
+Outbound services: none. No external or cloud account creation (the Linux
+activation rehearsal creates and removes a temporary local `aboiteau` system
+account and group only when absent), real email, provider calls,
 telemetry export, executor, OpenCode, native images, Stow, PGlite, pgvector,
 cloudflared or browser handover. The [pin inventory](../scripts/portability/matrix.json)
 records separate probe assets, not installed services. This does not qualify

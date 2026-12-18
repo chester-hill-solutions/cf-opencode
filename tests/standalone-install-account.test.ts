@@ -19,7 +19,10 @@ test("the dedicated account plan creates a system non-login user and group and r
     removeUser: ["userdel", "aboiteau"],
     removeGroup: ["groupdel", "aboiteau"],
   })
-  for (const [user, group] of [["root", "aboiteau"], ["aboiteau", "root"], ["bad user", "aboiteau"], ["aboiteau", "bad group"]]) {
+  for (const [user, group] of [
+    ["root", "aboiteau"], ["aboiteau", "root"], ["bad user", "aboiteau"], ["aboiteau", "bad group"],
+    ["-aboiteau", "aboiteau"], ["aboiteau", "--help"],
+  ]) {
     expect(() => serviceAccountPlan(user, group)).toThrow()
   }
   expect(safeAccountName("aboiteau")).toBe("aboiteau")

@@ -1,6 +1,6 @@
 /** One source for the installed controller's systemd unit and the supervised foreground rehearsal. */
 import { userInfo } from "node:os"
-import { isAccountName, safeAccountName } from "./account"
+import { isAccountName, safeAccountName, serviceAccountName } from "./account"
 
 export function currentIdentity() {
   const user = userInfo().username
@@ -47,7 +47,7 @@ ReadWritePaths=${statePath}`
 
 function stateBlock(options: ServiceUnitOptions) {
   if (options.statePath !== undefined) return explicitStateBlock(options, options.statePath)
-  const stateDirectory = named(options.stateDirectory ?? "aboiteau", "state directory")
+  const stateDirectory = named(options.stateDirectory ?? serviceAccountName, "state directory")
   if (!directoryName.test(stateDirectory)) throw new Error("Unsafe state directory")
   const workingDirectory = absolute(options.workingDirectory ?? "/var/lib/" + stateDirectory, "working directory")
   return `StateDirectory=${stateDirectory}
@@ -57,8 +57,8 @@ WorkingDirectory=${workingDirectory}`
 
 export function renderUnit(options: ServiceUnitOptions) {
   const root = absolute(options.root, "installation root")
-  const user = named(options.user ?? "aboiteau", "service user")
-  const group = named(options.group ?? "aboiteau", "service group")
+  const user = named(options.user ?? serviceAccountName, "service user")
+  const group = named(options.group ?? serviceAccountName, "service group")
   if (user === "root" || group === "root") throw new Error("Unprivileged service account required")
   return `[Unit]
 Description=Aboiteau private Fetch controller

@@ -13,6 +13,10 @@ export function safeAccountName(value: string, label = "service account") {
   return value
 }
 
+export function isNonLoginShell(shell: string) {
+  return nonLoginShell.test(shell)
+}
+
 export interface ServiceAccountPlan {
   user: string
   group: string
@@ -81,7 +85,7 @@ function identityFindings(passwd: PasswdEntry, entry: GroupEntry, user: string, 
   if (passwd.uid === 0) findings.push("Service user must be unprivileged")
   if (passwd.gid === 0 || entry.gid === 0) findings.push("Service group must be unprivileged")
   if (passwd.gid !== entry.gid) findings.push("Service user primary group mismatch")
-  if (!nonLoginShell.test(passwd.shell)) findings.push("Service user must be non-login")
+  if (!isNonLoginShell(passwd.shell)) findings.push("Service user must be non-login")
   return findings
 }
 
