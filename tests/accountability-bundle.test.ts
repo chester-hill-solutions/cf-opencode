@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { canonicalJson, bundleDigest, recordsByteLength, recordsDigest } from "../src/accountability/canonical"
+import { canonicalJson, bundleDigest, compareCodeUnits, recordsByteLength, recordsDigest } from "../src/accountability/canonical"
 import { AccountabilityExportError, type AccountabilityExportErrorCode } from "../src/accountability/errors"
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
@@ -176,6 +176,9 @@ test("canonical JSON is deterministic and rejects non-canonical values", () => {
   sparse.length = 2
   sparse[1] = 1
   expect(() => canonicalJson(sparse)).toThrow()
+  const mixed = ["a", "B", "A", "b", "z", "é"]
+  expect([...mixed].sort(compareCodeUnits)).toEqual(["A", "B", "a", "b", "z", "é"])
+  expect(compareCodeUnits("B", "a")).toBe(-1)
 })
 
 test("decisions bundle is deterministic, verifies with a pinned digest and preserves unknowns", async () => {
@@ -272,6 +275,11 @@ test("verifier refuses metadata leaks, out-of-range records and canaries without
   const leakedResult = await verifyAccountabilityBundle(leaked)
   expect(leakedResult.ok).toBe(false)
   expect(leakedResult.ok === false && leakedResult.errors.map((e) => e.code)).toContain("metadata_leak")
+  const actionLeak = structuredClone(metadata)
+  recordOfKind(actionLeak, "decision.permission").payload.action = "shell"
+  const actionResult = await verifyAccountabilityBundle(actionLeak)
+  expect(actionResult.ok).toBe(false)
+  expect(actionResult.ok === false && actionResult.errors.map((e) => e.code)).toContain("metadata_leak")
 
   const ranged = await rangedBundle()
   expect((await verifyAccountabilityBundle(ranged)).ok).toBe(true)
@@ -396,6 +404,22 @@ test("malformed source fields become invalid-record gaps instead of aborting exp
   expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
 })
 
+test("long and slash identifiers become invalid-record gaps", async () => {
+  const fixture = accountabilityFixture()
+  const source = required(fixture.settings.usageSources?.[0], "usage source")
+  source.sessionID = "s".repeat(250)
+  source.sourceID = "x".repeat(250)
+  const check = required(fixture.conversation.checks?.[0]?.intent, "check intent")
+  check.requestID = "bad/id"
+  const bundle = await exportAccountabilityBundle(fixture)
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
+  expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("settings_source_record_invalid")
+  expect(bundle.records.some((record) => record.kind === "usage.model_call")).toBe(false)
+  expect(bundle.records.some((record) => record.kind === "evidence.check")).toBe(false)
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
 test("verifier enforces status invariants and exporter refuses silent gap clipping", async () => {
   const base = await decisionsBundle()
   const inconsistent = structuredClone(base)
@@ -416,6 +440,13 @@ test("verifier enforces status invariants and exporter refuses silent gap clippi
     source: "conversation", reasonCode: "gap_" + index,
   }))
   await expectsCode(exportAccountabilityBundle(overflow), "bounds_exceeded")
+  const totalOverflow = accountabilityFixture()
+  totalOverflow.conversation.unavailable = [
+    ...Array.from({ length: 32 }, (_, index) => ({ source: "conversation" as const, reasonCode: "conv_" + index })),
+    { source: "objective" as const, reasonCode: "objective_gap" },
+  ]
+  totalOverflow.settings.unavailable = Array.from({ length: 32 }, (_, index) => ({ reasonCode: "settings_" + index }))
+  await expectsCode(exportAccountabilityBundle(totalOverflow), "bounds_exceeded")
 })
 
 test("source gaps and invalid records are explicit and make completeness false", async () => {

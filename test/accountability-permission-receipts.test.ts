@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
@@ -11,6 +11,9 @@ import {
 } from "../src/conversation/approval-context"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
+import {
+  ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS,
+} from "../src/repository-inspection"
 
 type Client = ReturnType<typeof makeClient>
 
@@ -58,12 +61,16 @@ function fakeClient(replies: Array<Record<string, unknown>>, actions: Record<str
   } as unknown as Client
 }
 
-function makeControl(runtime: DurableObjectState, conversationID: string, replies: Array<Record<string, unknown>>) {
+function controlFor(
+  runtime: DurableObjectState,
+  conversationID: string,
+  client: Client,
+  storage: DurableObjectStorage = runtime.storage,
+) {
   const store = new ConversationStore(runtime.storage)
-  const client = fakeClient(replies, { req_1: "shell", req_2: "edit" })
   const control = new ConversationControlPlane({
     conversationID,
-    storage: runtime.storage,
+    storage,
     store,
     withClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
     withWarmClient: async <T>(fn: (value: Client) => Promise<T>): Promise<T> => fn(client),
@@ -73,6 +80,38 @@ function makeControl(runtime: DurableObjectState, conversationID: string, replie
     writeSecret: async () => {},
   })
   return { store, control }
+}
+
+function makeControl(runtime: DurableObjectState, conversationID: string, replies: Array<Record<string, unknown>>) {
+  return controlFor(runtime, conversationID, fakeClient(replies, { req_1: "shell", req_2: "edit" }))
+}
+
+function inspectionClient(requests: Record<string, unknown>, replies: Array<Record<string, unknown>>): Client {
+  return {
+    permission: {
+      get: async ({ requestID }: { sessionID: string; requestID: string }) =>
+        requests[requestID] ?? { id: requestID, sessionID: "ses_1", action: "shell" },
+      reply: async (body: Record<string, unknown>) => { replies.push(body) },
+    },
+  } as unknown as Client
+}
+
+async function seedRepositoryInspection(runtime: DurableObjectState) {
+  const now = Date.now()
+  const bindingID = "11111111-1111-4111-8111-111111111111"
+  await runtime.storage.put("state", {
+    phase: "running", sessionID: "ses_1", turnID: "turn_1", settingsVersion: 4,
+    workspaceRepository: {
+      schemaVersion: 1, bindingID, repository: "https://github.com/example/repo", baseBranch: "main",
+      workingBranch: "work/test", status: "bound", baseCommit: "a".repeat(40),
+    },
+    pending: { req_allow: "ses_1", req_tools: "ses_1", req_refuse: "ses_1", req_grant: "ses_1" },
+    seen: [],
+    turns: [{
+      id: "turn_1", state: "running", acceptedAt: now, sessionID: "ses_1", delivery: "queue", digest: "digest",
+      repositoryInspection: { bindingID, sessionID: "ses_1", grantedAt: now, expiresAt: now + 60_000, uses: [] },
+    }],
+  })
 }
 
 async function storedReceipts(runtime: DurableObjectState): Promise<PermissionDecisionReceipt[]> {
@@ -137,6 +176,111 @@ describe("permission decision receipts", () => {
       decision: "deny", outcome: "blocked", reasonCode: "unknown_request",
       route: "slack", actor: { kind: "slack_user", id: null },
     })
+  })
+
+  it("records repository-inspection answers and refusals", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-inspection-answers")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedRepositoryInspection(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const client = inspectionClient({
+        req_allow: { id: "req_allow", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" } },
+        req_tools: { id: "req_tools", sessionID: "ses_1", action: "shell", resources: ["rm -rf /"] },
+        req_refuse: { id: "req_refuse", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" } },
+      }, replies)
+      const { control } = controlFor(runtime, runtime.id.toString(), client)
+      const allow = await control.answerQuestion("req_allow", { turnID: "turn_1", decision: ALLOW_REPOSITORY_INSPECTION }, "work")
+      const tools = await control.answerQuestion("req_tools", { turnID: "turn_1", decision: USE_REPOSITORY_TOOLS }, "work")
+      const refused = await control.answerQuestion("req_refuse", { turnID: "turn_1", decision: USE_REPOSITORY_TOOLS }, "work")
+      return { statuses: [allow.status, tools.status, refused.status], replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.statuses).toEqual([204, 204, 409])
+    expect(result.replies.length).toBe(2)
+    expect(result.receipts.find((row) => row.requestID === "req_allow")).toMatchObject({
+      decision: "allow_repository_inspection", outcome: "sent", reasonCode: "repository_inspection_answer",
+      route: "browser", actor: { kind: "session", id: null }, turnID: "turn_1", sessionID: "ses_1", action: null,
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_tools")).toMatchObject({
+      decision: "use_repository_tools", outcome: "sent", reasonCode: "repository_inspection_answer",
+      route: "browser", actor: { kind: "session", id: null },
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_refuse")).toMatchObject({
+      decision: "use_repository_tools", outcome: "blocked", reasonCode: "scoped_inspection_refused",
+      route: "browser", actor: { kind: "session", id: null },
+    })
+  })
+
+  it("records QuestionConflict refusal receipts", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-conflict-receipts")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedPending(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const { control } = makeControl(runtime, runtime.id.toString(), replies)
+      const missing = await control.answerQuestion("req_missing", { turnID: "turn_1", decision: "once" }, "work")
+      const foreign = await control.answerQuestion("req_1", { turnID: "turn_other", decision: "once" }, "work")
+      return { statuses: [missing.status, foreign.status], replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.statuses).toEqual([409, 409])
+    expect(result.replies).toEqual([])
+    expect(result.receipts.find((row) => row.requestID === "req_missing")).toMatchObject({
+      decision: "allow_once", outcome: "blocked", reasonCode: "not_pending", route: "browser",
+      actor: { kind: "session", id: null }, turnID: "turn_1", sessionID: "ses_1",
+    })
+    expect(result.receipts.find((row) => row.requestID === "req_1")).toMatchObject({
+      decision: "allow_once", outcome: "blocked", reasonCode: "foreign_turn", route: "browser",
+      actor: { kind: "session", id: null }, turnID: "turn_other", sessionID: "ses_1",
+    })
+  })
+
+  it("records native repository-inspection grant receipts", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-native-grant")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      await seedRepositoryInspection(runtime)
+      const replies: Array<Record<string, unknown>> = []
+      const client = inspectionClient({ req_grant: {
+        id: "req_grant", sessionID: "ses_1", action: REPOSITORY_INSPECTION, resources: ["README.md"], metadata: { operation: "read" },
+      } }, replies)
+      const { control } = controlFor(runtime, runtime.id.toString(), client)
+      const applied = await control.applyRepositoryInspectionGrant("ses_1", "turn_1", {
+        id: "req_grant", action: REPOSITORY_INSPECTION, resources: ["README.md"], sessionID: "ses_1", metadata: { operation: "read" },
+      })
+      return { applied, replies, receipts: await storedReceipts(runtime) }
+    })
+    expect(result.applied).toBe(true)
+    expect(result.replies.length).toBe(1)
+    expect(result.receipts.length).toBe(1)
+    expect(result.receipts[0]).toMatchObject({
+      requestID: "req_grant", decision: "allow_repository_inspection", outcome: "sent",
+      reasonCode: "repository_inspection_grant_applied", action: "repository_inspection",
+      route: "unknown", actor: { kind: "unknown", id: null }, sessionID: "ses_1", turnID: "turn_1",
+    })
+  })
+
+  it("emits telemetry when receipt persistence fails and keeps the decision result", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-receipt-telemetry")
+    const logs: string[] = []
+    const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(" ")) })
+    try {
+      const result = await runInDurableObject(stub, async (_instance, runtime) => {
+        await seedPending(runtime)
+        const replies: Array<Record<string, unknown>> = []
+        const failing = {
+          get: runtime.storage.get.bind(runtime.storage), put: runtime.storage.put.bind(runtime.storage),
+          delete: runtime.storage.delete.bind(runtime.storage), list: runtime.storage.list.bind(runtime.storage),
+          transaction: async () => { throw new Error("receipt storage unavailable") },
+        } as unknown as DurableObjectStorage
+        const { control } = controlFor(runtime, runtime.id.toString(), fakeClient(replies, { req_1: "shell" }), failing)
+        const response = await control.answerQuestion("req_1", { turnID: "turn_1", decision: "once" }, "work")
+        return { status: response.status, replies, receipts: await storedReceipts(runtime) }
+      })
+      expect(result.status).toBe(204)
+      expect(result.replies.length).toBe(1)
+      expect(result.receipts).toEqual([])
+      expect(logs.some((line) => line.includes('"event":"permission.reply.failed"') &&
+        line.includes('"reasonCode":"receipt_persistence_failed"'))).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it("declares the exact trusted provenance header names and producer values", () => {

@@ -97,31 +97,36 @@ source-owned receipt in the Conversation Durable Object:
 ## Tests and checks (local)
 
 - `bun test tests/accountability-bundle.test.ts tests/accountability-permission-receipts.test.ts`:
-  19 passed (259 assertions) — deterministic canonical bytes/digests including
-  dangerous keys/sparse arrays, pinned verifier, tamper/reorder/truncation/
-  wrong-version/extra-field/missing-part/wrong-scope/wrong-pin/one-sided-range
-  refusal, positive fixture marker-secret injection with absence scans,
-  metadata/decisions redaction declarations including permission action,
-  out-of-range occurredAt and null-occurredAt payload-date re-sign refusal,
-  metadata-leak/canary and multiple FORBIDDEN-marker refusals without echo,
-  scope relabeling/embedded-ID binding, duplicate-ID conflict counting,
-  malformed-field invalid gaps, status/completeness invariant and gap-overflow
-  refusals, unknown cost/hold/unreconciled fidelity, bounded readers including
-  malformed permission/publication/review/check rows and over-limit history,
-  inventory refusal, transactional/idempotent concurrent receipt writes,
-  malformed prune, outside-window refusal, default 64-receipt/30-day bounds,
-  strict action schema, and offline CLI valid/wrong-pin/scope/tampered/invalid
-  JSON behavior.
+  21 passed (277 assertions) — deterministic canonical bytes/digests including
+  dangerous keys/sparse arrays and code-unit-vs-locale ordering, pinned
+  verifier, tamper/reorder/truncation/wrong-version/extra-field/missing-part/
+  wrong-scope/wrong-pin/one-sided-range refusal, positive fixture marker-secret
+  injection with absence scans, metadata/decisions redaction declarations
+  including permission action and verifier rejection of non-null metadata
+  payload action, out-of-range occurredAt and null-occurredAt payload-date
+  re-sign refusal, metadata-leak/canary and multiple FORBIDDEN-marker refusals
+  without echo, scope relabeling/embedded-ID binding, duplicate-ID conflict
+  counting, malformed-field and long/slash-ID invalid gaps,
+  status/completeness invariant and per-source/64-total gap-overflow refusals,
+  unknown cost/hold/unreconciled fidelity, bounded readers including
+  malformed permission/publication/review/check rows, over-limit history and
+  >10 check intents/executions plus >8 review-evidence entries, inventory
+  refusal, transactional/idempotent concurrent receipt writes, malformed prune,
+  outside-window refusal, default 64-receipt/30-day bounds, strict action
+  schema, and offline CLI valid/wrong-pin/scope/tampered/invalid JSON behavior.
 - Worker (`bunx vitest run test/accountability-permission-receipts.test.ts
   test/permission-reply.test.ts test/control-plane.test.ts
   test/questions.test.ts test/reset.test.ts test/interactivity.test.ts
-  test/repository-inspection.test.ts`): 60 passed (7 files) — genuine browser/
-  HTTP/unknown answer receipt contents, duplicate no-op, trusted header
+  test/repository-inspection.test.ts`): 64 passed (7 files) — genuine browser/
+  HTTP/unknown answer receipt contents, duplicate no-op, repository-inspection
+  allow/tools/refusal receipts, QuestionConflict refusal receipts, native
+  repository-inspection grant receipts, receipt-persistence failure telemetry
+  (`permission.reply.failed` / `receipt_persistence_failed`), trusted header
   provenance at the DO `/permission` route (api/api_key, slack/slack_user,
   absent/unknown/mismatched/non-producer headers), reset/delete receipt
   cleanup, existing control-plane permission/reset/repository-inspection
   behavior, reset coverage and Slack interactivity.
-- `bun test tests/work-register.test.ts`: 5 passed.
+- `bun test tests/work-register.test.ts`: 5 passed (separate focused register check).
 - `bun run check:strict-types`: 189 existing gold compiler diagnostics, no new
   debt (after installing locked runtime dependencies and generating the two
   local probe bundles; local-only).

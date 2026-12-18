@@ -204,6 +204,40 @@ test("conversation reader collects source-owned receipts and reports unavailable
   expect(degraded.unavailable?.map((entry) => entry.reasonCode)).toContain("checks_unavailable")
 })
 
+test("conversation reader counts over-limit check intents, executions and review evidence", async () => {
+  const fixture = accountabilityFixture()
+  const state = fixture.conversation.state
+  const baseCheck = firstOf(fixture.conversation.checks, "check")
+  const intent = baseCheck.intent
+  const execution = baseCheck.execution
+  if (!intent || !execution) throw new Error("fixture missing check records")
+  const intentStorage = memoryStorage()
+  for (let index = 0; index < 11; index++) {
+    const requestID = crypto.randomUUID()
+    intentStorage.entries.set("workspaceCheck:" + requestID, { ...intent, requestID })
+  }
+  const intentSnapshot = await readConversationAccountabilitySource(intentStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(intentSnapshot.checks?.length).toBe(10)
+  expect(intentSnapshot.invalidRecords).toBe(1)
+  const executionStorage = memoryStorage()
+  for (let index = 0; index < 11; index++) {
+    const requestID = crypto.randomUUID()
+    const cloned = structuredClone(execution)
+    cloned.requestID = requestID
+    if (cloned.receipt) cloned.receipt.request.requestID = requestID
+    executionStorage.entries.set("workspaceCheckExecution:" + requestID, cloned)
+  }
+  const executionSnapshot = await readConversationAccountabilitySource(executionStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(executionSnapshot.checks?.length).toBe(10)
+  expect(executionSnapshot.invalidRecords).toBe(1)
+  const reviewStorage = memoryStorage()
+  const review = firstOf(fixture.conversation.reviewEvidence, "review evidence")
+  reviewStorage.entries.set("workspaceReviewEvidence", Array.from({ length: 9 }, () => structuredClone(review)))
+  const reviewSnapshot = await readConversationAccountabilitySource(reviewStorage, state, { now: ACCOUNTABILITY_T0 + 1000 })
+  expect(reviewSnapshot.reviewEvidence?.length).toBe(8)
+  expect(reviewSnapshot.invalidRecords).toBe(1)
+})
+
 test("conversation reader counts malformed records and over-limit publication history", async () => {
   const storage = memoryStorage()
   storage.entries.set("permissionDecision:0000000000000001:broken", { schemaVersion: 1, bad: true })
