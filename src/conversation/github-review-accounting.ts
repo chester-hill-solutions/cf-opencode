@@ -1,4 +1,16 @@
-import { z } from "zod"
+import {
+  parseSpendCatalog,
+  reservationUSDForBound,
+  worstCaseBound,
+  type HoldPricing,
+  type SpendCatalogEntry,
+} from "../spend-catalog"
+import {
+  recordSettingsUsage,
+  releaseSettingsHold,
+  reserveSettingsHold,
+  type SettingsHoldFetch,
+} from "../settings-hold-client"
 
 export interface GitHubReviewProviderConfig {
   model: string
@@ -13,21 +25,16 @@ export interface GitHubReviewUsage {
   prompt_tokens_details?: { cached_tokens?: number } | null
 }
 
-type SettingsFetch = {
-  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>
-}
+export const gitHubReviewInputTokenLimit = 140_000
+export const gitHubReviewOutputTokenLimit = 4_096
+const PRICE_VERSION_PREFIX = "github-review-env-2026-12-18"
 
 const MAX_CONFIG_LENGTH = 512
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const DATE = z.iso.date()
 const CONFIG_KEYS = new Set(["model", "inputUSDPerMillion", "cachedInputUSDPerMillion", "outputUSDPerMillion"])
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function validDate(value: unknown): value is string {
-  return DATE.safeParse(value).success
 }
 
 function validRate(value: unknown, allowZero = false): value is number {
@@ -63,8 +70,69 @@ export function parseGitHubReviewProviderConfig(raw: string | undefined): GitHub
   }
 }
 
+function reviewCatalogValue(config: GitHubReviewProviderConfig) {
+  const priceVersion = [
+    PRICE_VERSION_PREFIX, config.model, config.inputUSDPerMillion,
+    config.cachedInputUSDPerMillion ?? "-", config.outputUSDPerMillion,
+  ].join("/")
+  return {
+    schemaVersion: 1 as const,
+    catalogVersion: "github-review-env-2026-12-18.1",
+    entries: [{
+      schemaVersion: 1 as const,
+      priceVersion,
+      providerID: "openai",
+      modelID: config.model,
+      currency: "USD" as const,
+      source: "operator-override" as const,
+      sourceRef: "GITHUB_REVIEW_PROVIDER",
+      ratesPerMillionTokens: {
+        input: config.inputUSDPerMillion,
+        ...(config.cachedInputUSDPerMillion === undefined ? {} : { cachedInput: config.cachedInputUSDPerMillion }),
+        output: config.outputUSDPerMillion,
+      },
+      limits: { contextWindow: gitHubReviewInputTokenLimit, maxOutputTokens: gitHubReviewOutputTokenLimit },
+    }],
+  }
+}
+
+export interface GitHubReviewPricing {
+  entry: SpendCatalogEntry
+  priceVersion: string
+  worstCaseUSD: number
+  reservedUSD: number
+  pricing: HoldPricing
+}
+
+/** Map deployment review rates into a versioned catalog entry; malformed or unknown fails closed. */
+export function gitHubReviewPricing(config: GitHubReviewProviderConfig): GitHubReviewPricing | undefined {
+  const parsed = parseSpendCatalog(reviewCatalogValue(config))
+  if (!parsed.ok) return undefined
+  const entry = parsed.catalog.entries[0]
+  if (!entry) return undefined
+  const bound = worstCaseBound(entry)
+  if (bound.kind !== "bounded") return undefined
+  const reservedUSD = reservationUSDForBound(bound.worstCaseUSD)
+  return {
+    entry,
+    priceVersion: entry.priceVersion,
+    worstCaseUSD: bound.worstCaseUSD,
+    reservedUSD,
+    pricing: {
+      kind: "github-review",
+      guarantee: "broker-pre-call",
+      model: "openai/" + config.model,
+      priceVersion: entry.priceVersion,
+      worstCaseUSD: bound.worstCaseUSD,
+      basis: "catalog-worst-case-v1",
+    },
+  }
+}
+
 export function gitHubReviewReserveCost(config: GitHubReviewProviderConfig): number {
-  return (140_000 * config.inputUSDPerMillion + 4_096 * config.outputUSDPerMillion) / 1_000_000
+  const pricing = gitHubReviewPricing(config)
+  if (!pricing) throw new RangeError("GitHub review pricing is invalid")
+  return pricing.reservedUSD
 }
 
 export function gitHubReviewUsageCost(
@@ -75,7 +143,7 @@ export function gitHubReviewUsageCost(
   const output = usage.completion_tokens
   const cachedInput = usage.prompt_tokens_details?.cached_tokens ?? 0
   if (![input, output, cachedInput].every((count) => Number.isSafeInteger(count) && count >= 0) ||
-    cachedInput > input) {
+    cachedInput > input || input > gitHubReviewInputTokenLimit || output > gitHubReviewOutputTokenLimit) {
     throw new RangeError("GitHub review token usage is invalid")
   }
   const uncachedInput = input - cachedInput
@@ -89,73 +157,26 @@ export function gitHubReviewUsageCost(
   return { costUSD, input, output }
 }
 
-type UsageAmounts = { costUSD: number; input: number; output: number }
-
-function validUsageAmounts(amounts: UsageAmounts): boolean {
-  return [amounts.costUSD, amounts.input, amounts.output].every((value) =>
-    typeof value === "number" && Number.isFinite(value) && value >= 0)
-}
-
-function atLeast(value: unknown, minimum: number): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= minimum
-}
-
-function usageAcknowledged(body: unknown, amounts: UsageAmounts): boolean {
-  if (!record(body) || body.ok !== true) return false
-  return atLeast(body.costUSD, amounts.costUSD) && atLeast(body.input, amounts.input) &&
-    atLeast(body.output, amounts.output)
-}
-
-function releaseAcknowledged(body: unknown, conversationID: string, reservationID: string, date: string): boolean {
-  if (!record(body) || body.ok !== true || typeof body.released !== "boolean" || !record(body.retirement)) {
-    return false
-  }
-  const retirement = body.retirement
-  return retirement.conversationID === conversationID && retirement.reservationID === reservationID &&
-    retirement.date === date && retirement.reason === "released" &&
-    typeof retirement.retiredAt === "number" && Number.isFinite(retirement.retiredAt)
-}
-
-async function responseJSON(response: Response): Promise<unknown> {
-  return response.json().catch(() => undefined)
-}
-
 /** Settings ledger adapter scoped to a single synthetic GitHub review conversation. */
 export class GitHubReviewAccounting {
   private readonly ledgerConversationID: string
+  private readonly settings: SettingsHoldFetch
 
-  constructor(conversationID: string, private readonly settings: SettingsFetch) {
+  constructor(conversationID: string, settings: SettingsHoldFetch) {
     this.ledgerConversationID = `${conversationID}:github-review`
+    this.settings = settings
   }
 
-  private async post(path: string, body: Record<string, unknown>): Promise<Response | undefined> {
-    try {
-      return await this.settings.fetch(`https://settings${path}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      })
-    } catch {
-      return undefined
-    }
-  }
-
-  async reserve(reservationID: string, costUSD: number): Promise<
-    { kind: "granted"; date: string } | { kind: "denied" } | { kind: "retry" }
+  async reserve(reservationID: string, costUSD: number, pricing?: HoldPricing): Promise<
+    { kind: "granted"; date: string } | { kind: "denied" } | { kind: "invalid_pricing" } | { kind: "retry" }
   > {
-    const response = await this.post("/usage/reserve", {
+    const result = await reserveSettingsHold(this.settings, {
       conversationID: this.ledgerConversationID,
       reservationID,
       costUSD,
+      ...(pricing ? { pricing } : {}),
     })
-    if (!response) return { kind: "retry" }
-    if (response.status === 429) return { kind: "denied" }
-    if (!response.ok) return { kind: "retry" }
-    const body = await responseJSON(response)
-    if (!record(body) || body.ok !== true || body.reservationID !== reservationID || !validDate(body.date)) {
-      return { kind: "retry" }
-    }
-    return { kind: "granted", date: body.date }
+    return result.kind === "granted" ? { kind: "granted", date: result.date } : result
   }
 
   async record(
@@ -163,30 +184,20 @@ export class GitHubReviewAccounting {
     date: string,
     amounts: { costUSD: number; input: number; output: number },
   ): Promise<boolean> {
-    if (!validDate(date) || !validUsageAmounts(amounts)) return false
-    const response = await this.post("/usage", {
+    return recordSettingsUsage(this.settings, {
       conversationID: this.ledgerConversationID,
       sessionID: "github-review",
       sourceID: reservationID,
       date,
-      costUSD: amounts.costUSD,
-      input: amounts.input,
-      output: amounts.output,
+      amounts,
     })
-    if (!response?.ok) return false
-    return usageAcknowledged(await responseJSON(response), amounts)
   }
 
   async release(reservationID: string, date: string): Promise<boolean> {
-    if (!validDate(date)) return false
-    const response = await this.post("/usage/release", {
+    return releaseSettingsHold(this.settings, {
       conversationID: this.ledgerConversationID,
       reservationID,
       date,
     })
-    if (!response?.ok) return false
-    return releaseAcknowledged(
-      await responseJSON(response), this.ledgerConversationID, reservationID, date,
-    )
   }
 }

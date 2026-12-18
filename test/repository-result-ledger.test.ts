@@ -123,6 +123,33 @@ it("preserves an unknown liability after release and refuses a missing, altered 
   expect(await records()).toEqual(before)
 })
 
+it("rejects an active unknown hold with mismatched, malformed or inconsistent pinned pricing", async () => {
+  const { session } = await run(true)
+  const hold = session.calls[2]?.hold
+  if (!hold) throw new Error("Missing hold")
+  const pending = await costs(session)
+  expect(pending.heldUSD).toBe(0.266)
+  const key = "reservation:" + hold.conversationID
+  const stored = (await records()).get(key) as Record<string, unknown> | undefined
+  const pricing = stored?.pricing as Record<string, unknown> | undefined
+  if (!stored || !pricing) throw new Error("Missing pinned pricing")
+  expect(pricing).toMatchObject({
+    kind: "broker-call", guarantee: "broker-pre-call", model: "openai/gpt-6-luna",
+    basis: "catalog-worst-case-v1", worstCaseUSD: 0.265572,
+  })
+  for (const mutation of [
+    { priceVersion: "other/catalog" }, { model: "openai/other" }, { kind: "aux" },
+    { guarantee: "admission-ceiling" }, { basis: "legacy-fixed-hold" }, { worstCaseUSD: 0.5 },
+    { worstCaseUSD: 0.265571 }, { worstCaseUSD: "0.265572" }, { extra: true },
+  ]) {
+    await runInDurableObject(settings(), (_, { storage }) =>
+      storage.put(key, { ...stored, pricing: { ...pricing, ...mutation } }))
+    await expect(costs(session)).rejects.toThrow(unavailable)
+  }
+  await runInDurableObject(settings(), (_, { storage }) => storage.put(key, stored))
+  expect(await costs(session)).toEqual(pending)
+})
+
 it.each([false, true])("does not infer a native charge from an operator decision (unknown=%s)", async unknown => {
   const { host, session } = await run(true)
   const pending = await costs(session)

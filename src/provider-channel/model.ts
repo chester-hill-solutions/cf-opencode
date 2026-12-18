@@ -4,7 +4,8 @@ import type { AgentRef } from "../tenancy"
 import { readBoundedJsonResponse } from "../http-json"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest } from "../provider-egress"
 import { agentSettingsName } from "../vault"
-import { channelCostUSD, channelTokenLimit, outputTokenLimit } from "./pricing"
+import { channelChargeBoundUSD, channelCostUSD, channelHoldPricing, channelTokenLimit, outputTokenLimit } from "./pricing"
+import { reservationUSDForBound } from "../spend-catalog"
 import { openAIKey } from "./keys"
 import { channelModel as MODEL, type ProviderResult, type Charge, type ModelHold } from "./types"
 export type { Charge, ModelHold }
@@ -77,7 +78,7 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number; bef
   return decode(await readBoundedJsonResponse(response, 65_536, 5000).catch(() => null), key)
 }
 
-export const modelReservationUSD = 0.266
+export const modelReservationUSD = reservationUSDForBound(channelChargeBoundUSD())
 
 function ledger(env: Env, agent: AgentRef, path: string, data: object) {
   return env.SETTINGS.getByName(agentSettingsName(agent)).fetch("https://settings/usage" + path,
@@ -90,8 +91,10 @@ export function modelReservation(reservationID: string) {
 
 export async function reserveModel(env: Env, agent: AgentRef, execution: string): Promise<ModelHold | number> {
   const owner = modelReservation(execution)
-  // Reserve above the long-context maximum of 1.05M cache writes + 4096 output.
-  const res = await ledger(env, agent, "/reserve", { ...owner, costUSD: modelReservationUSD })
+  // Reserve at the catalog-derived worst-case bound, pinning its price version.
+  const res = await ledger(env, agent, "/reserve", {
+    ...owner, costUSD: modelReservationUSD, pricing: channelHoldPricing("broker-call"),
+  })
   if (!res.ok) return res.status
   const row = await res.json<{ ok: boolean; date: string; reservationID: string }>()
   if (!row.ok || row.reservationID !== execution || !row.date) throw new Error("Reservation unavailable")

@@ -4,6 +4,7 @@ import { AgentProviderStore, providerRevision } from "../agent-provider-store"
 import type { AuthActor } from "../auth-session"
 import { bytesToHex, constantTimeEqual, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
+import { brokerEnabled, enabledModes } from "./modes"
 import { readBoundedJsonResponse } from "../http-json"
 import { validAgentRef, type AgentRef } from "../tenancy"
 import { agentSettingsName, settingsAgent } from "../vault"
@@ -49,10 +50,7 @@ function aliases(owner: string) {
   return { agent: "aboiteau-agent-" + owner.slice(0, 16), model: "aboiteau-model-" + owner.slice(0, 16) }
 }
 
-export function enabledModes({ PROVIDER_CHANNEL_MODES: value }: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
-  const both = value === "both" || value === "brokered-both"
-  return { model: both || value === "model", agent: both || value === "agent" || value === "brokered-agent" }
-}
+export { brokerEnabled, enabledModes }
 
 function list(ring: Ring, owner: string, body: Management, secret?: string) {
   const keys = ring.keys.map(({ id, alias, mode, name, createdAt, expiresAt, dailyRequests, window, admissions }) => ({
@@ -117,10 +115,6 @@ export async function providerKeyStore(request: Request, ctx: DurableObjectState
   ring.revision = crypto.randomUUID()
   await ctx.storage.put(storageKey, ring)
   return list(ring, owner.hash, body, result.secret)
-}
-
-export function brokerEnabled(env: Pick<Env, "PROVIDER_CHANNEL_MODES">) {
-  return env.PROVIDER_CHANNEL_MODES === "brokered-agent" || env.PROVIDER_CHANNEL_MODES === "brokered-both"
 }
 
 function isolatedKey(mode: string, enabled?: boolean) {

@@ -279,7 +279,7 @@ describe("conversation scope guard and capabilities", () => {
     const allowed = await callApi("/api/usage", bearer(key.token), { SETTINGS: settings })
     expect(allowed.status).toBe(200)
     expect(await allowed.json()).toMatchObject({ calls: 2, budgetUSD: 4 })
-    expect(seen).toEqual([`tenant:${tenantA}:agent:${agentA1}/usage/today`, `tenant:${tenantA}:agent:${agentA1}/get`])
+    expect(seen).toEqual([`tenant:${tenantA}:agent:${agentA1}/usage/today`, `tenant:${tenantA}:agent:${agentA1}/get`, `tenant:${tenantA}:agent:${agentA1}/usage/exposure`])
     const crossAgent = await callApi("/api/usage?agentID=" + agentA2, bearer(key.token), { SETTINGS: settings })
     expect(crossAgent.status).toBe(403)
   })

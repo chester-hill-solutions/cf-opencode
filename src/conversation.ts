@@ -478,7 +478,7 @@ export class Conversation extends DurableObject<Env> {
       schedule: async () => scheduleDeliveryJobs(await this.store.get(), this.scheduler, POLL_MS),
       event: (event) => this.deliver(event, { slack: false }),
     })
-    this.memoryShadow = memoryShadowFor(ctx.storage, env)
+    this.memoryShadow = memoryShadowFor(ctx.storage, env, { conversationID: ctx.id.toString() + ":memory-shadow", settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) } })
     this.slackAdapter = new ConversationSlackAdapter({
       workspaceCommands: {
         enabled: target => Boolean(env.CHECK_SLACK_CHANNEL_ID && target.channel === env.CHECK_SLACK_CHANNEL_ID), reviewEnabled: target => slackChannelAllowlisted(env.SLACK_ALLOWED_CHANNELS, target.channel),

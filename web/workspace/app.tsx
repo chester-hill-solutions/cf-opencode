@@ -20,6 +20,8 @@ import { signOut, useSession, type SessionState } from "../shared/session"
 import { agentKeyPrefix, conversationKey, validAgentRef, type AgentRef } from "../../src/tenancy"
 import { readWorkLink } from "../shared/work-link"
 import { loadOverview, type Conversation, type Overview } from "./data"
+import { connectionMessage } from "./display"
+import { UsageSection } from "./usage-view"
 import { dateTime } from "./work-data"
 import type { BranchReference } from "../../src/workspace-repository"
 import { pendingBranches, type BranchAttempt } from "./branch-recovery"
@@ -66,14 +68,6 @@ function reduceLoad(state: LoadState, event: LoadEvent): LoadState {
 type Selection = { key: string; fresh: boolean; turnID?: string; focusPrompt?: boolean }
 type Recovery = { scope: string | null; entries: WorkSubmission[] }
 const emptyRecovery: Recovery = { scope: null, entries: [] }
-const money = (amount: number) =>
-  new Intl.NumberFormat("en-CA", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 4,
-  }).format(amount)
-
 function newConversation(agent: AgentRef) {
   return conversationKey(agent, `work-${crypto.randomUUID()}`)
 }
@@ -109,14 +103,6 @@ function restoredSelection(entries: WorkSubmission[], agent: AgentRef, autoRecov
  */
 function pressTarget(event: { target: Element }): Element {
   return event.target
-}
-
-function rejectedToken(message: string): boolean {
-  return /token (?:was )?rejected|unauthori[sz]ed|401/i.test(message)
-}
-
-function connectionMessage(message: string): string {
-  return rejectedToken(message) ? "Your session expired. Sign in again." : message
 }
 
 function RecoverRequests({
@@ -167,67 +153,6 @@ function ConnectedRow({
           Sign out
         </Button>
       </div>
-    </section>
-  )
-}
-
-function UsageSection({ data }: { data: Overview }) {
-  const usage = data.usage.kind === "ready" ? data.usage.data : null
-  return (
-    <section className="overview-section" aria-labelledby="usage-heading">
-      <div className="overview-section-heading">
-        <div>
-          <h2 id="usage-heading">Today’s reported usage</h2>
-        </div>
-        <LinkButton href="/settings/#permissions" variant="outline">
-          Review limits
-        </LinkButton>
-      </div>
-      {data.usage.kind === "error" ? (
-        <Alert variant="destructive" role="alert">
-          <AlertTitle>Usage unavailable</AlertTitle>
-          <AlertDescription>{connectionMessage(data.usage.message)}</AlertDescription>
-        </Alert>
-      ) : (
-        usage && (
-          <>
-            <p className="section-description">{usage.date} · UTC day · All amounts in USD</p>
-            <dl className="usage-grid">
-              <div>
-                <dt>Reported spend</dt>
-                <dd>{money(usage.costUSD)}</dd>
-              </div>
-              <div>
-                <dt>Reserved for turns</dt>
-                <dd>{money(usage.reservedUSD)}</dd>
-              </div>
-              <div>
-                <dt>Admitted total</dt>
-                <dd>{money(usage.admittedUSD)}</dd>
-              </div>
-              <div>
-                <dt>Daily admission budget</dt>
-                <dd>{usage.budgetUSD === 0 ? "No limit" : money(usage.budgetUSD)}</dd>
-              </div>
-            </dl>
-            <p className="connection-note">
-              Reported spend and reservations are separate. The daily budget gates new turns; an
-              admitted turn can exceed it.
-            </p>
-            {usage.historicalUsageUnreconciled && (
-              <Alert className="setup-notice" role="status">
-                <AlertTitle>Some usage remains unreconciled</AlertTitle>
-                <AlertDescription>
-                  Reported totals may be incomplete. Unknown costs are not zero.
-                  {usage.unknownReconciliationCount
-                    ? ` ${usage.unknownReconciliationCount} unknown reconciliation receipt(s) recorded.`
-                    : ""}
-                </AlertDescription>
-              </Alert>
-            )}
-          </>
-        )
-      )}
     </section>
   )
 }

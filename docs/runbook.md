@@ -1277,11 +1277,30 @@ exceed the admitted amount. See [branch setup](../integrations/harness/README.md
 {"date":"2026-11-06","costUSD":0.42,"reservedUSD":0.10,"admittedUSD":0.52,"input":120000,"output":8000,"conversations":2,"budgetUSD":5}
 ```
 
-Add `?include=pricing` to get the provider channel's USD rates per million tokens alongside usage.
-The optional `pricing.providerChannelPerMillionTokens` uses the same rate card as settlement for the
-fixed model and brokered channels. It is null when those channels are disabled. Other agent models
-use actual OpenCode usage reports. `pricing.plan` is null because there is no subscription source.
-Reading prices grants no access and creates no reservation.
+`GET /api/usage` also includes an `exposure` block with `actualUSD`, `reservedUSD`,
+`worstCaseReservedUSD`, `admittedUSD`, `overshootUSD` (0 when settled sources recorded hold
+evidence without overshoot; null when no settled source recorded a hold or the exposure view is
+unavailable), `overshootCount`, active hold counts (`holds.priced`/`holds.legacy`, including legacy
+`usage:<date>:reserve:*` rows), pinned `priceVersions`, `unknown.acknowledgedCount`,
+`guarantee` (`level: "admission-gate"` for the agent daily budget, `providerSideCap: "not-attested"`),
+and the `catalogVersion`. It never turns `dailyBudgetUSD=0` into a limit. The generic daily budget
+is an admission gate for trusted OpenCode turns, not a whole-turn or provider spending cap.
+Broker-controlled fixed-model paths (provider channel, repository broker, objective response and
+GitHub review) reserve a versioned catalog worst-case bound before dispatch; the memory shadow
+filter takes a bounded auxiliary admission hold only when `DECISION_PROVIDER_PRICE` is configured,
+otherwise model calls are disabled. An actual may exceed its hold: the full actual is recorded,
+overshoot is shown where reservation evidence exists, and the next hold is refused if headroom is
+insufficient. Unknown usage retains its hold; it is not zero or released by day rollover.
+The tenant D1 USD ceiling remains a separate authority and is not changed by this view.
+
+Add `?include=pricing` to get the provider channel's USD rates per million tokens alongside usage
+and the read-only `pricing.priceCatalog` (`version` and entries with rates, token limits and
+`priceVersion`). The optional `pricing.providerChannelPerMillionTokens` uses the same rate card as
+settlement for the fixed model and brokered channels. It is null when those channels are disabled.
+Other agent models use actual OpenCode usage reports. `pricing.plan` is null because there is no
+subscription source. Reading prices grants no access and creates no reservation. Catalog refresh
+and operator override storage are not yet exposed; built-in channel pricing is pinned in code and
+GitHub review/decision pricing comes from their operator JSON configuration.
 
 The Worker authenticates a browser session and resolves the selected workspace, agent and role
 on each request before reading scoped usage or evaluating features. Signed webhooks, branch
@@ -1323,8 +1342,12 @@ curl -s -H "authorization: Bearer $OPERATOR_TOKEN" \
 
 Set `dailyBudgetUSD` in settings (0 means unlimited: no daily admission cap —
 active-turn holds still bound concurrent exposure). Admission atomically considers actual
-spend and active holds; a budget denial returns `429` with spent/reserved/budget
-figures. Capacity-queued work owns no budget hold until readiness and admission.
+spend and active holds; a budget denial returns `429` with code `budget_exceeded` and
+spent/reserved/budget figures. Ledger is not a provider-side hard cap; configure any
+provider account cap separately (not verified by Aboiteau). GitHub review reserves the
+catalog-derived bound for at most 140,000 input tokens and 4,096 output tokens, checks the
+request byte bound before dispatch, and treats usage above those caps as unknown while
+retaining the hold. Capacity-queued work owns no budget hold until readiness and admission.
 Reset or delete returns `409` while dispatched work or its usage remains unresolved;
 reconcile the turn before retrying the destructive action. A timeout alone does not
 prove that model work stopped.

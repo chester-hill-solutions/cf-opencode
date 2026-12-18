@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { ApiError, api } from "../web/shared/api"
-import { loadOverview, parseConversations, parseUsage } from "../web/workspace/data"
+import { loadOverview, parseConversations, parseUsage, type Overview, type Usage } from "../web/workspace/data"
 import { createQuestionRetrySchedule, readWorkspacePreflight, sendAnswer, submitWork } from "../web/workspace/work-data"
 import { type PendingSubmission, type WorkSubmission, readWorkSubmissions, replaceWorkSubmission, submissionCanReplay, temporaryRecovery, workPromptFingerprint, workSubmissionScope } from "../web/workspace/work-submissions"
 import { readWorkTurnLink, workTurnPath } from "../src/work-turn-link"
@@ -29,6 +29,9 @@ const { QuestionCard } = await import("../web/workspace/question-card" as string
 const { WorkReadiness, readinessFailure } = await import("../web/workspace/work-readiness" as string) as {
   WorkReadiness: (props: { token: string; conversation: string }) => ReactNode
   readinessFailure(cause: unknown): "cold" | "error"
+}
+const { UsageSection } = await import("../web/workspace/usage-view" as string) as {
+  UsageSection: (props: { data: Overview }) => ReactNode
 }
 
 const usage = { date: "2026-11-15", costUSD: 1.25, reservedUSD: 0.2, admittedUSD: 1.45, budgetUSD: 5 }
@@ -77,6 +80,94 @@ describe("workspace API boundary", () => {
     for (const invalid of [null, {}, { ...usage, costUSD: null }, { ...usage, reservedUSD: -1 }, { ...usage, admittedUSD: Infinity }]) {
       expect(() => parseUsage(invalid)).toThrow("Usage totals could not be read")
     }
+  })
+
+  const liveExposure: NonNullable<Usage["exposure"]> = {
+    actualUSD: 1.25, reservedUSD: 0.3, worstCaseReservedUSD: 0.25, admittedUSD: 1.55,
+    overshootUSD: 0.5, overshootCount: 1, holds: { total: 2, priced: 2, legacy: 0 },
+    priceVersions: ["spend-catalog-2026-12-18.1/openai/gpt-6-luna"], exposureStatus: "live",
+    unknown: { acknowledgedCount: 2, historicalUsageUnreconciled: false },
+    guarantee: {
+      level: "admission-gate",
+      label: "Daily admission gate: gates new turns and authorized calls. It is not a provider spending cap; running or unpriced usage can exceed it.",
+      providerSideCap: "not-attested",
+    },
+    catalogVersion: "spend-catalog-2026-12-18.1",
+  }
+
+  function usageWithExposure(exposure: unknown): unknown {
+    return { ...usage, exposure }
+  }
+
+  function renderUsage(value: Usage): string {
+    return renderToStaticMarkup(createElement(UsageSection, {
+      data: { usage: { kind: "ready", data: value }, conversations: { kind: "ready", data: [] } },
+    }))
+  }
+
+  test("parses live, unavailable and legacy exposure while rejecting malformed exposure", () => {
+    const live = parseUsage(usageWithExposure(liveExposure))
+    expect(live.exposure).toEqual(liveExposure)
+    expect(parseUsage(usage)).toEqual(usage)
+    const unavailable = parseUsage(usageWithExposure({
+      ...liveExposure, exposureStatus: "unavailable", overshootUSD: null, overshootCount: null,
+      holds: null, priceVersions: [], worstCaseReservedUSD: 0.3,
+    }))
+    expect(unavailable.exposure).toMatchObject({
+      exposureStatus: "unavailable", overshootUSD: null, overshootCount: null, holds: null,
+      worstCaseReservedUSD: 0.3,
+    })
+    const missingStatus = parseUsage(usageWithExposure({ ...liveExposure, exposureStatus: "other" }))
+    expect(missingStatus.exposure?.exposureStatus).toBe("unavailable")
+    expect(parseUsage(usageWithExposure({ ...liveExposure, holds: null })).exposure?.holds).toBeNull()
+    for (const invalid of [
+      null, {}, { ...liveExposure, actualUSD: "1" }, { ...liveExposure, overshootUSD: -1 },
+      { ...liveExposure, unknown: { acknowledgedCount: "x", historicalUsageUnreconciled: false } },
+      { ...liveExposure, guarantee: { level: "x" } },
+      { ...liveExposure, priceVersions: "not-array" },
+    ]) expect(() => parseUsage(usageWithExposure(invalid))).toThrow("Usage exposure could not be read")
+  })
+
+  test("renders live exposure with worst-case reserved, catalog, unknown count and overshoot", () => {
+    const markup = renderUsage(parseUsage(usageWithExposure(liveExposure)))
+    expect(markup).toContain("Reported spend (actual)")
+    expect(markup).toContain("$1.25")
+    expect(markup).toContain("Reserved (worst-case holds)")
+    expect(markup).toContain("$0.25")
+    expect(markup).toContain("Overshoot above holds")
+    expect(markup).toContain("$0.50")
+    expect(markup).toContain("<dt>Unknown reconciliation receipts</dt><dd>2</dd>")
+    expect(markup).toContain("not a provider spending cap")
+    expect(markup).toContain("Price catalog spend-catalog-2026-12-18.1.")
+    expect(markup).not.toContain("Exposure status unavailable")
+  })
+
+  test("distinguishes no settled hold evidence from zero overshoot and unavailable exposure", () => {
+    const noEvidence = renderUsage(parseUsage(usageWithExposure({ ...liveExposure, overshootUSD: null, overshootCount: 0 })))
+    expect(noEvidence).toContain("Not measured")
+    expect(noEvidence).toContain("No settled source recorded a hold, so overshoot is not measured.")
+    const zeroEvidence = renderUsage(parseUsage(usageWithExposure({ ...liveExposure, overshootUSD: 0, overshootCount: 0 })))
+    expect(zeroEvidence).toContain("$0.00")
+    expect(zeroEvidence).not.toContain("No settled source recorded a hold")
+    const unavailable = renderUsage(parseUsage(usageWithExposure({
+      ...liveExposure, exposureStatus: "unavailable", overshootUSD: null, overshootCount: null,
+      holds: null, priceVersions: [], worstCaseReservedUSD: 0.3,
+    })))
+    expect(unavailable).toContain("Not measured")
+    expect(unavailable).toContain("Reserved (daily hold total)")
+    expect(unavailable).toContain("$0.20")
+    expect(unavailable).not.toContain("Reserved (worst-case holds)")
+    expect(unavailable).not.toContain("$0.30")
+    expect(unavailable).toContain("Exposure status unavailable; showing daily totals only.")
+    expect(unavailable).toContain("Overshoot is unavailable while exposure status is unavailable.")
+    expect(unavailable).not.toContain("No settled source recorded a hold")
+    const legacy = renderUsage(parseUsage(usage))
+    expect(legacy).toContain("Not measured")
+    expect(legacy).toContain("Reserved (daily hold total)")
+    expect(legacy).not.toContain("Reserved (worst-case holds)")
+    expect(legacy).toContain("Daily admission gate")
+    expect(legacy).toContain("Overshoot is not measured for usage without exposure metadata.")
+    expect(legacy).not.toContain("Price catalog")
   })
 
   test("empty registries are valid and known conversations are sorted without changing the response", () => {

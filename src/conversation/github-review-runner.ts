@@ -1,6 +1,7 @@
 import { recheckGitHubReviewSource, runGitHubReviewReport, type GitHubReviewReportOutcome, type GitHubReviewReportSource } from "../github-review-report"
-import { GitHubReviewAccounting, gitHubReviewReserveCost, gitHubReviewUsageCost, type GitHubReviewProviderConfig } from "./github-review-accounting"
+import { GitHubReviewAccounting, gitHubReviewPricing, gitHubReviewReserveCost, gitHubReviewUsageCost, type GitHubReviewProviderConfig } from "./github-review-accounting"
 import { GitHubReviewJournal, sameReviewScope, type PendingReview, type ReviewScope } from "./github-review-journal"
+import { reservationUSDForBound, type HoldPricing } from "../spend-catalog"
 
 const RETRY_MS = 30_000
 const SKIP_REASONS = new Set(["superseded", "base_changed", "draft", "closed", "missing-labels", "rule_or_scope_changed"])
@@ -61,23 +62,30 @@ export class GitHubReviewRunner {
   }
 
   private async admit(run: PendingReview, config: GitHubReviewProviderConfig, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
+    const pricing = run.reservation?.pricing ?? gitHubReviewPricing(config)?.pricing
+    if (!pricing) {
+      admission.reason = "price_unknown"
+      return false
+    }
     const active = await this.options.lock(async () => {
       if (!await this.isCurrent(run)) return undefined
-      const reservation = run.reservation ?? { config, costUSD: gitHubReviewReserveCost(config) }
+      const reservation = run.reservation
+        ? { ...run.reservation, pricing: run.reservation.pricing ?? pricing }
+        : { config, costUSD: gitHubReviewReserveCost(config), pricing }
       return this.options.journal.update(run.runID, { phase: "reserving", reservation })
     })
     if (!active?.reservation) {
       admission.reason = "rule_or_scope_changed"
       return false
     }
-    const result = await this.options.accounting.reserve(active.runID, active.reservation.costUSD)
-    if (result.kind === "retry") throw new Error("GitHub review reservation acknowledgement unavailable")
-    if (result.kind === "denied") {
+    const reserved = await this.reserveReview(active.runID, active.reservation, active.reservation.pricing ?? pricing)
+    if (reserved.kind === "retry") throw new Error("GitHub review reservation acknowledgement unavailable")
+    if (reserved.kind === "denied") {
       admission.reason = "budget_denied"
       await this.options.journal.update(active.runID, { phase: "queued", reservation: undefined })
       return false
     }
-    return this.markDispatch(active, { ...active.reservation, date: result.date }, source, admission)
+    return this.markDispatch(active, { ...reserved.reservation, date: reserved.date }, source, admission)
   }
 
   private async markDispatch(run: PendingReview, reservation: NonNullable<PendingReview["reservation"]>, source: GitHubReviewReportSource, admission: Admission): Promise<boolean> {
@@ -128,22 +136,67 @@ export class GitHubReviewRunner {
     return true
   }
 
+  // A pre-upgrade reservation may carry the old exact cost without pricing and
+  // no Settings hold (crash before reserve). Try the original cost first so an
+  // existing legacy hold is adopted; an invalid-pricing refusal normalizes to
+  // the rounded catalog bound and persists it before retrying once.
+  private async reserveReview(
+    runID: string,
+    reservation: NonNullable<PendingReview["reservation"]>,
+    pricing: HoldPricing,
+  ): Promise<
+    { kind: "granted"; date: string; reservation: NonNullable<PendingReview["reservation"]> }
+    | { kind: "denied" } | { kind: "retry" }
+  > {
+    const prepared = { ...reservation, pricing }
+    const first = await this.options.accounting.reserve(runID, prepared.costUSD, pricing)
+    if (first.kind !== "invalid_pricing") {
+      return this.reserveOutcome(first, prepared)
+    }
+    const required = Math.max(prepared.costUSD, reservationUSDForBound(pricing.worstCaseUSD))
+    if (!Number.isFinite(required) || required === prepared.costUSD) return { kind: "retry" }
+    const normalized = { ...prepared, costUSD: required }
+    await this.options.journal.update(runID, { reservation: normalized })
+    return this.reserveOutcome(await this.options.accounting.reserve(runID, normalized.costUSD, pricing), normalized)
+  }
+
+  private reserveOutcome(
+    result: { kind: "granted"; date: string } | { kind: "denied" } | { kind: "invalid_pricing" } | { kind: "retry" },
+    reservation: NonNullable<PendingReview["reservation"]>,
+  ): { kind: "granted"; date: string; reservation: NonNullable<PendingReview["reservation"]> }
+    | { kind: "denied" } | { kind: "retry" } {
+    if (result.kind === "granted") return { kind: "granted", date: result.date, reservation }
+    if (result.kind === "denied") return { kind: "denied" }
+    return { kind: "retry" }
+  }
+
+  private async reservationDate(run: PendingReview, reservation: NonNullable<PendingReview["reservation"]>): Promise<
+    { kind: "ready"; date: string } | { kind: "retry" } | { kind: "denied" }
+  > {
+    if (reservation.date) return { kind: "ready", date: reservation.date }
+    const pricing = reservation.pricing ?? gitHubReviewPricing(reservation.config)?.pricing
+    if (!pricing) return { kind: "retry" }
+    const recovered = await this.reserveReview(run.runID, reservation, pricing)
+    if (recovered.kind === "retry") return { kind: "retry" }
+    if (recovered.kind === "denied") return { kind: "denied" }
+    await this.options.journal.update(run.runID, { reservation: { ...recovered.reservation, date: recovered.date } })
+    return { kind: "ready", date: recovered.date }
+  }
+
+  private async settledDate(run: PendingReview, outcome: GitHubReviewReportOutcome, reservation: NonNullable<PendingReview["reservation"]>): Promise<boolean> {
+    if (outcome.kind === "blocked" || !outcome.usage) return true
+    const cost = gitHubReviewUsageCost(reservation.config, outcome.usage)
+    if (!reservation.dispatchedDate) return false
+    return this.options.accounting.record(run.runID, reservation.dispatchedDate, cost)
+  }
+
   private async settleReservation(run: PendingReview, outcome: GitHubReviewReportOutcome): Promise<boolean> {
-    const { accounting, journal } = this.options
     const reservation = run.reservation
     if (!reservation) return true
-    let date = reservation.date
-    if (!date) {
-      const recovered = await accounting.reserve(run.runID, reservation.costUSD)
-      if (recovered.kind === "retry") return false
-      if (recovered.kind === "denied") return true
-      date = recovered.date
-      await journal.update(run.runID, { reservation: { ...reservation, date } })
-    }
-    if (outcome.kind !== "blocked" && outcome.usage) {
-      const cost = gitHubReviewUsageCost(reservation.config, outcome.usage)
-      if (!reservation.dispatchedDate || !await accounting.record(run.runID, reservation.dispatchedDate, cost)) return false
-    }
-    return accounting.release(run.runID, date)
+    const state = await this.reservationDate(run, reservation)
+    if (state.kind === "retry") return false
+    if (state.kind === "denied") return true
+    if (!await this.settledDate(run, outcome, reservation)) return false
+    return this.options.accounting.release(run.runID, state.date)
   }
 }

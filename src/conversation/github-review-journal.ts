@@ -3,6 +3,7 @@ import type { ConversationStore } from "../state"
 import { githubReviewOccurrenceIdentity, matchGitHubReview, type GitHubReviewEvent, type GitHubReviewRule } from "../github-review-trigger"
 import type { GitHubReviewReportOutcome, GitHubReviewReportSource } from "../github-review-report"
 import type { GitHubReviewProviderConfig } from "./github-review-accounting"
+import type { HoldPricing } from "../spend-catalog"
 
 const JOURNAL = "githubReviewJournal"
 const QUEUE_LIMIT = 25
@@ -21,6 +22,7 @@ export interface ReviewSettings extends GitHubReviewRule {
 interface ReviewReservation {
   config: GitHubReviewProviderConfig
   costUSD: number
+  pricing?: HoldPricing
   date?: string
   dispatchedDate?: string
 }

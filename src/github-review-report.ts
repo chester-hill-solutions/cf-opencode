@@ -3,6 +3,7 @@ import { readBoundedJsonResponse } from "./http-json"
 import { readGitHubReviewDiff, readGitHubReviewSnapshot, type GithubFetch } from "./github-review-source"
 import { matchGitHubReview, revalidateGitHubReview, type GitHubReviewEvent, type GitHubReviewMatch, type GitHubReviewRule } from "./github-review-trigger"
 import { createProviderProxyGrant, PROVIDER_PROXY_HOST, PROVIDER_PROXY_PATH, proxyProviderRequest, type ProviderProxyPorts } from "./provider-egress"
+import { gitHubReviewInputTokenLimit, gitHubReviewOutputTokenLimit } from "./conversation/github-review-accounting"
 
 type MatchFailure = Extract<GitHubReviewMatch, { matched: false }>["reason"]
 type BlockReason = MatchFailure | "base_changed" | "source_unavailable" | "invalid_brief" | "admission_denied" | "admission_unconfirmed"
@@ -32,6 +33,7 @@ const usageSchema = z.object({
   total_tokens: count,
   prompt_tokens_details: z.object({ cached_tokens: count.optional() }).nullish(),
 }).refine(usage => usage.total_tokens === usage.prompt_tokens + usage.completion_tokens &&
+  usage.prompt_tokens <= gitHubReviewInputTokenLimit && usage.completion_tokens <= gitHubReviewOutputTokenLimit &&
   (usage.prompt_tokens_details?.cached_tokens ?? 0) <= usage.prompt_tokens)
 const choiceSchema = z.object({
   finish_reason: z.literal("stop"),
@@ -65,12 +67,18 @@ const SYSTEM_INSTRUCTIONS = [
   "Follow the review brief where it applies. Make claims that are supported by the supplied diff and cite file paths and changed lines.",
   "Report any review limitations. This task cannot run code, change files, or publish to GitHub.",
 ].join(" ")
+const INPUT_BYTE_SAFETY_MARGIN = 1024
 
 function blocked(reason: BlockReason): Extract<GitHubReviewReportOutcome, { kind: "blocked" }> {
   return { kind: "blocked", reason }
 }
 
 function byteLength(value: string): number { return new TextEncoder().encode(value).byteLength }
+
+function inputWithinCatalogLimit(task: string, content: string): boolean {
+  const bytes = byteLength(SYSTEM_INSTRUCTIONS) + byteLength(task) + byteLength(content)
+  return bytes <= gitHubReviewInputTokenLimit - INPUT_BYTE_SAFETY_MARGIN
+}
 
 function validBrief(intent: GitHubReviewReportIntent, model: string): boolean {
   return Boolean(intent.conversationID) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(model) &&
@@ -170,6 +178,7 @@ export async function runGitHubReviewReport(intent: GitHubReviewReportIntent, po
   const stale = await recheckGitHubReviewSource(intent, prepared.source, ports.github)
   if (stale) return blocked(stale)
 
+  if (!inputWithinCatalogLimit(intent.task, prepared.content)) return blocked("invalid_brief")
   const admitted = await ports.beforeInference(prepared.source).catch(() => undefined)
   if (admitted === undefined) return blocked("admission_unconfirmed")
   if (!admitted) return blocked("admission_denied")

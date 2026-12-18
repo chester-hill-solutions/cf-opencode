@@ -25,6 +25,7 @@ export interface DecisionResult {
   answers: Record<string, DecisionAnswer>
   model?: string
   inputTokens?: number
+  outputTokens?: number
 }
 
 export interface DecisionPort {
@@ -68,16 +69,22 @@ export function systemOneDecision(config: SystemOneConfig): DecisionPort {
   }
 }
 
+function finiteField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
 /** Validate the envelope; an unrecognised answer is absent, never interpreted. */
 export function parseSystemOne(body: unknown): DecisionResult {
   if (!object(body)) throw new DecisionUnavailable("decision response was not an object")
   const usage = object(body.usage) ? body.usage : undefined
   const model = typeof body.model === "string" ? body.model : undefined
-  const inputTokens = typeof usage?.input_tokens === "number" && Number.isFinite(usage.input_tokens) ? usage.input_tokens : undefined
+  const inputTokens = finiteField(usage?.input_tokens)
+  const outputTokens = finiteField(usage?.output_tokens)
   return {
     answers: parseAnswers(body.answers),
     ...(model ? { model } : {}),
     ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
   }
 }
 
