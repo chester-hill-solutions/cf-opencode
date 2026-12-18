@@ -12,7 +12,7 @@ import {
   finalizeRepositoryResult, pinRepositoryCheck, recoverRepositoryResult,
   type RepositoryCheck, type RepositoryProof,
 } from "../src/provider-channel/repository-result"
-import { admitRepository, captureApprovedRepositorySource, readApprovedRepositoryResult, readApprovedRepositorySource, recoverRepository } from "../src/provider-channel/repository-admission"
+import { admitRepository, captureApprovedRepositorySource, readApprovedRepositoryResult, readApprovedRepositorySource, recoverRepository, verifiedRepositoryIdentity } from "../src/provider-channel/repository-admission"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import * as broker from "../src/provider-channel/repository-broker"
 import * as admission from "../src/provider-channel/repository-admission"
@@ -120,11 +120,28 @@ async function execute(mode: Mode, ready: Boot) {
   const { checker, publicKey } = await exchange<{ checker: string; publicKey: string }>({ pin: true })
   const pinned = await pinRepositoryCheck(ready.host, checker, publicKey)
   expect(pinned).toMatchObject({ assignment: plan.assignment, criteria: plan.criteria, checker })
+  const verified = await verifiedRepositoryIdentity(env, {
+    agent: { tenantID: ready.record.tenantID, agentID: ready.record.agentID },
+    userID: ready.userID, objectiveID: plan.runID,
+  })
+  expect(verified).toMatchObject({
+    key: ready.approval.key, ownerHash: ready.approval.ownerHash,
+    objectiveID: plan.runID, turnID: plan.turnID,
+    approvalSHA256: await sha256Hex(JSON.stringify(ready.approval)),
+  })
   const sourcePlan = {
     ...plan, repository: current.repository, objectiveRevision: ready.approval.objectiveRevision,
-    approvalSHA256: await sha256Hex(JSON.stringify(ready.approval)),
-    key: ready.approval.key, ownerHash: ready.approval.ownerHash,
+    approvalSHA256: verified.approvalSHA256, key: verified.key, ownerHash: verified.ownerHash,
   }
+  // The portable controller records the association at admission, before any launch plan reaches continuity.
+  const admitted = await exchange<{ storeID: string; associationSHA256: string; created: boolean }>({
+    admit: { identity: verified, repository: current.repository },
+  })
+  expect(admitted.created).toBe(true)
+  expect(admitted.storeID).toMatch(/^[0-9a-f-]{36}$/)
+  expect(admitted.associationSHA256).toMatch(/^[0-9a-f]{64}$/)
+  const duplicate = await exchange<typeof admitted>({ admit: { identity: verified, repository: current.repository } })
+  expect(duplicate).toEqual({ ...admitted, created: false })
   const start = { ...sourcePlan, mode, sessionID, token }
   let wire = await exchange<Wire>({ start })
   for (let step = 1; step <= 3; step++) {

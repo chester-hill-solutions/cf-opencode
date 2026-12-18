@@ -6,8 +6,8 @@ import { join } from "node:path"
 import { openObjectiveReader, openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
 import { openContinuity } from "../scripts/repository-runtime/continuity"
 import {
-  ensureObjectiveStore, objectiveStoreMapLimit, provisionObjectiveStore, readStoreAssociations,
-  replaceObjectiveStore, resolveObjectiveStore,
+  admitObjectiveStore, objectiveStoreMapLimit, provisionObjectiveStore, readStoreAssociations,
+  replaceObjectiveStore, resolveObjectiveStore, storeBinding,
 } from "../scripts/repository-runtime/store-map"
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -47,6 +47,31 @@ const binding = (overrides: Record<string, string | null> = {}) => ({
   expectedBaseCommit: null,
   ...overrides,
 })
+const repository = (overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: 1 as const,
+  bindingID: crypto.randomUUID(),
+  status: "bound" as const,
+  repository: "https://github.com/example/fixture",
+  baseBranch: "main",
+  workingBranch: "fixture/contract",
+  baseCommit: "a".repeat(40),
+  expectedBaseCommit: "a".repeat(40),
+  ...overrides,
+})
+const planFor = (who: ReturnType<typeof identity>, receipt: ReturnType<typeof repository>) => ({
+  tenantID: who.tenantID, agentID: who.agentID, key: who.key, ownerHash: who.ownerHash,
+  runID: who.objectiveID, turnID: who.turnID, approvalSHA256: who.approvalSHA256,
+  objectiveRevision: 1, branch: receipt.workingBranch, goal: digest("goal"),
+  assignment: digest("assignment"), criteria: digest("criteria"), repository: receipt,
+})
+const planIdentity = (plan: ReturnType<typeof planFor>) => ({
+  key: plan.key, tenantID: plan.tenantID, agentID: plan.agentID, ownerHash: plan.ownerHash,
+  objectiveID: plan.runID, turnID: plan.turnID, approvalSHA256: plan.approvalSHA256,
+})
+async function sourceRun(run: string) {
+  await mkdir(join(run, "source"), { recursive: true, mode: 0o700 })
+  for (const file of files) await writeFile(join(run, "source", file.path), file.data, { mode: file.mode })
+}
 const associationDigest = (record: { identity: Row; binding: Row; storeID: string; recordedAt: number; replaces: null }) =>
   digest(["objective-store-association-v1", record.identity, record.binding, record.storeID, record.recordedAt, record.replaces])
 
@@ -389,18 +414,62 @@ test("refuses capacity overflow before writing the map or creating a store", () 
   expect(await readStoreAssociations(controller)).toMatchObject({ sequence: objectiveStoreMapLimit })
 }), 30_000)
 
+test("records admission once and fails closed when continuity has no registered association", () => controllerFixture(async controller => {
+  const [who, receipt] = [identity(), repository()]
+  const plan = planFor(who, receipt)
+  const run = join(controller, "run")
+  await sourceRun(run)
+  // Continuity never provisions: an absent mapping refuses without creating state.
+  await expect(openContinuity(controller, run, plan, true)).rejects.toThrow(/mapping is absent/)
+  expect(await readdir(controller)).toEqual(["run"])
+  await expect(admitObjectiveStore(controller, { identity: who, repository: { ...receipt, status: "pending", baseCommit: null } }))
+    .rejects.toThrow(/repository binding is malformed/)
+  expect(await readdir(controller)).toEqual(["run"])
+
+  // The approval/admission boundary records exactly one association.
+  const first = await admitObjectiveStore(controller, { identity: who, repository: receipt })
+  expect(first.created).toBe(true)
+  expect(first.associationSHA256).toMatch(/^[0-9a-f]{64}$/)
+  const duplicate = await admitObjectiveStore(controller, { identity: who, repository: receipt })
+  expect(duplicate).toEqual({ ...first, created: false })
+  expect((await readStoreAssociations(controller)).entries).toHaveLength(1)
+  expect(await readdir(join(controller, "stores"))).toEqual([first.storeID])
+
+  // Continuity resolves only the registered identity and binding; lookalikes refuse without effects.
+  const mapFile = join(controller, "store-map.json")
+  const mapBefore = await readFile(mapFile, "utf8")
+  const reader = await openObjectiveReader(join(controller, "stores", first.storeID), first.storeID)
+  try {
+    await expect(openContinuity(controller, run, { ...plan, turnID: "turn_other" }, true)).rejects.toThrow(/mapping is absent/)
+    await expect(openContinuity(controller, run, {
+      ...plan, repository: { ...receipt, bindingID: crypto.randomUUID() },
+    }, true)).rejects.toThrow(/mapping is absent/)
+    expect(await reader.writes()).toBe(0)
+  } finally { await reader.close() }
+  expect(await readFile(mapFile, "utf8")).toBe(mapBefore)
+  expect(await readdir(join(controller, "stores"))).toEqual([first.storeID])
+
+  const opened = await openContinuity(controller, run, plan, true)
+  await opened.close()
+  expect(await readFile(mapFile, "utf8")).toBe(mapBefore)
+  expect((await readStoreAssociations(controller)).entries).toHaveLength(1)
+}), 30_000)
+
 test("refuses a store whose owner marker is missing and resumes only the same association", () => controllerFixture(async controller => {
-  const [who, bound] = [identity(), binding()]
-  const first = await ensureObjectiveStore(controller, who, bound)
-  await first.store.seed(before)
-  await first.store.close()
-  const resumed = await ensureObjectiveStore(controller, who, bound)
-  expect(resumed.storeID).toBe(first.storeID)
-  expect(resumed.associationSHA256).toBe(first.associationSHA256)
-  await resumed.store.close()
-  const other = await ensureObjectiveStore(controller, identity(), bound)
+  const [who, receipt] = [identity(), repository()]
+  const first = await admitObjectiveStore(controller, { identity: who, repository: receipt })
+  expect(first.created).toBe(true)
+  const duplicate = await admitObjectiveStore(controller, { identity: who, repository: receipt })
+  expect(duplicate).toEqual({ ...first, created: false })
+  const bound = storeBinding(receipt)
+  const resolved = await resolveObjectiveStore(controller, who, bound)
+  expect(resolved).toMatchObject({ storeID: first.storeID, associationSHA256: first.associationSHA256 })
+  const store = await openObjectiveStow(resolved.directory, resolved.storeID)
+  await store.seed(before)
+  await store.close()
+  const other = await admitObjectiveStore(controller, { identity: identity(), repository: receipt })
+  expect(other.created).toBe(true)
   expect(other.storeID).not.toBe(first.storeID)
-  await other.store.close()
   const marker = join(controller, "stores", first.storeID, "objective-owner", "owner.json")
   await rm(marker)
   await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/store owner does not match/)
@@ -409,22 +478,11 @@ test("refuses a store whose owner marker is missing and resumes only the same as
 }), 20_000)
 
 test("openContinuity resumes the same association and seed after a restart", () => controllerFixture(async controller => {
-  const [who, bound] = [identity(), binding()]
-  const plan = {
-    tenantID: who.tenantID, agentID: who.agentID, key: who.key, ownerHash: who.ownerHash,
-    runID: who.objectiveID, turnID: who.turnID, approvalSHA256: who.approvalSHA256,
-    objectiveRevision: 1, branch: "fixture/contract", goal: digest("goal"),
-    assignment: digest("assignment"), criteria: digest("criteria"),
-    repository: {
-      schemaVersion: 1 as const, bindingID: bound.bindingID, status: "bound" as const,
-      repository: "https://github.com/chester-hill-solutions/cf-opencode",
-      baseBranch: "main", workingBranch: "fixture/contract",
-      baseCommit: bound.baseCommit, expectedBaseCommit: bound.baseCommit,
-    },
-  }
+  const [who, receipt] = [identity(), repository()]
+  const plan = planFor(who, receipt)
   const run = join(controller, "run")
-  await mkdir(join(run, "source"), { recursive: true, mode: 0o700 })
-  for (const file of files) await writeFile(join(run, "source", file.path), file.data, { mode: file.mode })
+  await sourceRun(run)
+  await admitObjectiveStore(controller, { identity: planIdentity(plan), repository: plan.repository })
   const first = await openContinuity(controller, run, plan, true)
   await first.close()
   // A different source tree under the same association refuses.

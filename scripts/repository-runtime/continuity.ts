@@ -3,14 +3,13 @@ import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { digest } from "../../integrations/harness/objective-git"
 import { orders } from "../../integrations/harness/objective-spec"
-import { openObjectiveReader, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
+import { openObjectiveReader, openObjectiveStow, type Outcome } from "../../bench/hybrid/storage/objective-stow.mjs"
 import type { RepositorySourceSnapshot } from "../../src/provider-channel/repository-source-snapshot"
 import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import type { SourceReviewPlan } from "./check"
 import { verifyStowSource } from "./stow-source"
 import {
-  ensureObjectiveStore, resolveObjectiveStore, storeBinding, storeIdentitySchema,
-  type ObjectiveStoreIdentity,
+  resolveObjectiveStore, storeBinding, storeIdentitySchema, type ObjectiveStoreIdentity,
 } from "./store-map"
 
 type Selection = Omit<Outcome, "status">
@@ -37,7 +36,7 @@ function requireSelection(operationID: string, outcome: Outcome, selection: Sele
   }, "Different selection")
 }
 
-type Store = Awaited<ReturnType<typeof ensureObjectiveStore>>["store"]
+type Store = Awaited<ReturnType<typeof openObjectiveStow>>
 
 // Deliberate competing writes, before the read-only recovery window.
 async function moveHead(store: Store, operationID: string) {
@@ -95,9 +94,9 @@ function planIdentity(plan: SourceReviewPlan): ObjectiveStoreIdentity {
   }
 }
 
-// The controller, not the launcher, records which retained store belongs to
-// the verified approval and repository binding at continuity entry, after the
-// retained source is checked and before any store is seeded.
+// The controller records the association at its verified approval/admission
+// boundary before launch. Continuity resolves only that existing association;
+// an absent or unregistered mapping refuses without creating a store.
 function sameFiles(actual: { path: string; mode: number; data: Uint8Array }[],
   expected: { path: string; mode: number; data: Uint8Array }[]) {
   if (actual.length !== expected.length) return false
@@ -122,11 +121,12 @@ async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof file
 }
 
 export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
-  // Read the source before recording anything so a missing or unsafe source
-  // leaves no association behind. An existing association may be resumed only
-  // for the exact verified identity and binding.
+  // Read the source before touching the store. An existing association may be
+  // resumed only for the exact verified identity and binding; continuity never
+  // provisions a missing association.
   const sourceFiles = await files(join(run, "source"))
-  const { store } = await ensureObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
+  const resolved = await resolveObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
+  const store = await openObjectiveStow(resolved.directory, resolved.storeID)
   const operationID = plan.turnID + ":patch_contract"
   const parent = await seedOrResume(store, sourceFiles).catch(async error => {
     await store.close()

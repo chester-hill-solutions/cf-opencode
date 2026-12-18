@@ -109,5 +109,5 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
     expect(reply.status).toBe(202)
     expect(await reply.json()).toMatchObject({ cancellation: { requested: true, settled: false, observedStop: false } })
   }
-  return { host, token: configure.brokerToken, current, sessionID, cancel, store, record: granted.record, approval }
+  return { host, token: configure.brokerToken, current, sessionID, cancel, store, record: granted.record, approval, userID: granted.userID }
 }

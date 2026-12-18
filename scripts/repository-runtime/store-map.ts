@@ -226,50 +226,66 @@ async function confirmSaved(controller: string, next: StoreMap, raced: string) {
   if (!stored || stored.sequence !== next.sequence || stored.entriesSHA256 !== next.entriesSHA256) throw refused(raced)
 }
 
-/** Record one association at approval time. An existing association is never overwritten. */
+const emptyMap = (): StoreMap => ({
+  schemaVersion: 1, sequence: 0, entries: [], entriesSHA256: entriesDigest(0, []),
+})
+
+async function createAssociation(controller: string, map: StoreMap, verified: ObjectiveStoreIdentity, bound: ObjectiveStoreBinding) {
+  await mkdir(storesPath(controller), { recursive: true, mode: 0o700 })
+  const storeID = randomUUID()
+  const directory = join(storesPath(controller), storeID)
+  await mkdir(directory, { mode: 0o700 })
+  let persisted = false
+  let store: Awaited<ReturnType<typeof openObjectiveStow>> | undefined
+  try {
+    store = await openObjectiveStow(directory, storeID)
+    const recordedAt = Date.now()
+    const recorded = { identity: verified, binding: bound, storeID, recordedAt, replaces: null }
+    const entry: Association = { ...recorded, state: "current", associationSHA256: associationDigest(recorded), replacedBy: null }
+    const next = nextMap(map, [...map.entries, entry])
+    await saveMap(controller, next)
+    persisted = true
+    await confirmSaved(controller, next, "association raced")
+    return { storeID, associationSHA256: entry.associationSHA256, store }
+  } catch (error) {
+    await store?.close().catch(() => undefined)
+    if (!persisted) await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+/** Provision one association explicitly. An existing association is never overwritten. */
 export async function provisionObjectiveStore(controller: string, identity: unknown, binding: unknown) {
   const verified = checked(storeIdentitySchema, identity)
   const bound = checked(storeBindingSchema, binding)
   const key = associationKey(verified, bound)
   return withMapLock(controller, async () => {
-    const map = await loadMap(controller) ?? { schemaVersion: 1, sequence: 0, entries: [], entriesSHA256: entriesDigest(0, []) }
+    const map = await loadMap(controller) ?? emptyMap()
     if (currentFor(map, key)) throw refused("association already exists")
     if (map.entries.length + 1 > objectiveStoreMapLimit) throw refused("mapping capacity reached")
-    await mkdir(storesPath(controller), { recursive: true, mode: 0o700 })
-    const storeID = randomUUID()
-    const directory = join(storesPath(controller), storeID)
-    await mkdir(directory, { mode: 0o700 })
-    let persisted = false
-    let store: Awaited<ReturnType<typeof openObjectiveStow>> | undefined
-    try {
-      store = await openObjectiveStow(directory, storeID)
-      const recordedAt = Date.now()
-      const recorded = { identity: verified, binding: bound, storeID, recordedAt, replaces: null }
-      const entry: Association = { ...recorded, state: "current", associationSHA256: associationDigest(recorded), replacedBy: null }
-      const next = nextMap(map, [...map.entries, entry])
-      await saveMap(controller, next)
-      persisted = true
-      await confirmSaved(controller, next, "association raced")
-      return { storeID, associationSHA256: entry.associationSHA256, store }
-    } catch (error) {
-      await store?.close().catch(() => undefined)
-      if (!persisted) await rm(directory, { recursive: true, force: true }).catch(() => undefined)
-      throw error
-    }
+    return createAssociation(controller, map, verified, bound)
   })
 }
 
-/** Resume an existing association for the same verified identity, or provision it once. */
-export async function ensureObjectiveStore(controller: string, identity: unknown, binding: unknown) {
-  try { return await provisionObjectiveStore(controller, identity, binding) }
-  catch (error) {
-    if (!(error instanceof Error) || !("reason" in error) || (error as { reason?: unknown }).reason !== "association already exists") throw error
-  }
-  const verified = checked(storeIdentitySchema, identity)
-  const bound = checked(storeBindingSchema, binding)
-  const resolved = await resolveObjectiveStore(controller, verified, bound)
-  const store = await openObjectiveStow(resolved.directory, resolved.storeID)
-  return { storeID: resolved.storeID, associationSHA256: resolved.associationSHA256, store }
+/** Portable admission boundary. The verified approval identity and full
+ * repository receipt are recorded exactly once before launch. Repeating the
+ * same admission returns the existing association without creating a store. */
+export async function admitObjectiveStore(controller: string, input: { identity: unknown; repository: unknown }) {
+  const verified = checked(storeIdentitySchema, input.identity)
+  let receipt: WorkspaceRepositoryReceipt
+  try { receipt = parseWorkspaceRepositoryReceipt(input.repository) }
+  catch { throw refused("repository binding is malformed") }
+  const bound = storeBinding(receipt)
+  const key = associationKey(verified, bound)
+  return withMapLock(controller, async () => {
+    const map = await loadMap(controller) ?? emptyMap()
+    const existing = currentFor(map, key)
+    if (existing) return { storeID: existing.storeID, associationSHA256: existing.associationSHA256, created: false }
+    if (map.entries.length + 1 > objectiveStoreMapLimit) throw refused("mapping capacity reached")
+    const created = await createAssociation(controller, map, verified, bound)
+    await created.store.close()
+    return { storeID: created.storeID, associationSHA256: created.associationSHA256, created: true }
+  })
 }
 
 /** Resolve only from the verified identity and repository binding. Never scan. */
