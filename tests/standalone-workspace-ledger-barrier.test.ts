@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
 import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   openStandaloneWorkspaceLedger,
   provisionStandaloneWorkspaceLedger,
@@ -424,5 +425,309 @@ test("a directory close failure fails the barrier, closes the descriptor, and po
     }
   } finally {
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+type BarrierFaultStage = "open" | "before-sync" | "sync" | "close"
+type FaultCode = "ENOSPC" | "EIO"
+type HeldEntry = { key: string; intent: string; receipt: string; wake: string; state: "held" }
+
+const heldEntry: HeldEntry = { key: "op-1", intent: "reserve-1", receipt: "receipt-1", wake: "wake-1", state: "held" }
+const faultStages: readonly BarrierFaultStage[] = ["open", "before-sync", "sync", "close"]
+const faultCodes: readonly FaultCode[] = ["ENOSPC", "EIO"]
+
+function codedFault(code: FaultCode, detail: string): Error {
+  return Object.assign(new Error(detail), { code })
+}
+
+function hooksForBarrierStage(stage: BarrierFaultStage, phase: "provision" | "transaction", failure: Error) {
+  return {
+    beforeDirectoryOpen(context: { phase: string }) {
+      if (context.phase === phase && stage === "open") throw failure
+    },
+    beforeDirectorySync(context: { phase: string }) {
+      if (context.phase === phase && stage === "before-sync") throw failure
+    },
+    directorySync(context: { phase: string }, sync: () => void) {
+      if (context.phase === phase && stage === "sync") throw failure
+      sync()
+    },
+    directoryClose(context: { phase: string }, close: () => void) {
+      close()
+      if (context.phase === phase && stage === "close") throw failure
+    },
+  }
+}
+
+function expectHealthyDatabase(directory: string): void {
+  const databasePath = join(directory, "workspace-tools.sqlite")
+  const probe = new Database(databasePath, { readonly: true })
+  try {
+    const check = probe.query("PRAGMA quick_check").get() as { quick_check?: unknown } | null
+    expect(check?.quick_check).toBe("ok")
+  } finally {
+    probe.close()
+  }
+  expect(lstatSync(databasePath).mode & 0o777).toBe(0o600)
+  for (const suffix of ["-journal", "-wal", "-shm"]) expect(existsSync(databasePath + suffix)).toBe(false)
+}
+
+async function runPreCommitFault(code: FaultCode): Promise<void> {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    await opened.transaction(transaction => transaction.put("baseline", { status: "held" }))
+    const failure = codedFault(code, `injected ${code} pre-commit failure`)
+    let failOnce = true
+    let barriers = 0
+    setStandaloneLedgerBarrierHooksForTests({
+      beforeCommit() {
+        if (!failOnce) return
+        failOnce = false
+        throw failure
+      },
+      beforeDirectorySync() { barriers++ },
+    })
+    try {
+      await expect(opened.transaction(async transaction => {
+        await transaction.put("faulted", "must-roll-back")
+        await transaction.put("wake", "must-roll-back")
+        return "must-not-acknowledge"
+      })).rejects.toBe(failure)
+      expect(barriers).toBe(0)
+      expect(await opened.transaction(transaction => transaction.get("faulted"))).toBeUndefined()
+      expect(await opened.transaction(transaction => transaction.get("baseline"))).toEqual({ status: "held" })
+      await opened.transaction(transaction => transaction.put("after-fault", "committed"))
+      expect(barriers).toBe(3)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        const state = await reopened.transaction(async transaction => ({
+          baseline: await transaction.get("baseline"),
+          faulted: await transaction.get("faulted"),
+          wake: await transaction.get("wake"),
+          afterFault: await transaction.get("after-fault"),
+        }))
+        expect(state).toEqual({
+          baseline: { status: "held" }, faulted: undefined, wake: undefined, afterFault: "committed",
+        })
+      } finally {
+        await reopened.close()
+      }
+      expectHealthyDatabase(directory)
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+for (const code of faultCodes) {
+  test(`${code} before commit rolls back without calling the barrier or poisoning the handle`, async () => {
+    await runPreCommitFault(code)
+  })
+}
+
+async function runPostCommitBarrierFault(stage: BarrierFaultStage, code: FaultCode): Promise<void> {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    await opened.transaction(transaction => transaction.put("baseline", { status: "held" }))
+    const failure = codedFault(code, `injected ${code} ${stage} failure`)
+    setStandaloneLedgerBarrierHooksForTests(hooksForBarrierStage(stage, "transaction", failure))
+    let firstCallbackRuns = 0
+    let queuedCallbackRan = false
+    try {
+      const first = opened.transaction(async transaction => {
+        firstCallbackRuns++
+        await transaction.put("receipt", { status: "held" })
+        await transaction.put("wake", "receipt")
+        return "must-not-acknowledge"
+      })
+      const queued = opened.transaction(async transaction => {
+        queuedCallbackRan = true
+        await transaction.put("queued", true)
+        return "queued"
+      })
+      const error = await expectUncertain(first)
+      expect(error.code).toBe("STANDALONE_LEDGER_COMMIT_UNCERTAIN")
+      expect((error.cause as NodeJS.ErrnoException | undefined)?.code).toBe(code)
+      expect(messageOf(error.cause)).toBe(failure.message)
+      const queuedError = await expectUncertain(queued)
+      expect(queuedError.message).toMatch(/poisoned/i)
+      expect(queuedCallbackRan).toBe(false)
+      expect(firstCallbackRuns).toBe(1)
+      await expect(opened.transaction(transaction => transaction.get("receipt"))).rejects.toBeInstanceOf(StandaloneLedgerCommitUncertainError)
+      await expect(opened.ledger.transaction(transaction => transaction.put("later", true))).rejects.toThrow(/poisoned/i)
+      await opened.close()
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+
+      const reopened = await openStandaloneWorkspaceLedger(directory)
+      try {
+        const state = await reopened.transaction(async transaction => ({
+          baseline: await transaction.get("baseline"),
+          receipt: await transaction.get("receipt"),
+          wake: await transaction.get("wake"),
+          queued: await transaction.get("queued"),
+          later: await transaction.get("later"),
+        }))
+        expect(state).toEqual({
+          baseline: { status: "held" }, receipt: { status: "held" }, wake: "receipt",
+          queued: undefined, later: undefined,
+        })
+      } finally {
+        await reopened.close()
+      }
+      expectHealthyDatabase(directory)
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+for (const code of faultCodes) {
+  for (const stage of faultStages) {
+    test(`a ${code} directory barrier failure at ${stage} after commit poisons the handle and preserves committed rows for reopen`, async () => {
+      await runPostCommitBarrierFault(stage, code)
+    })
+  }
+}
+
+async function runProvisionBarrierFault(stage: BarrierFaultStage, code: FaultCode): Promise<void> {
+  const directory = await privateDirectory()
+  try {
+    const failure = codedFault(code, `injected ${code} provision ${stage} failure`)
+    setStandaloneLedgerBarrierHooksForTests(hooksForBarrierStage(stage, "provision", failure))
+    const error = await expectUncertain(provisionStandaloneWorkspaceLedger(directory))
+    expect(error.code).toBe("STANDALONE_LEDGER_COMMIT_UNCERTAIN")
+    expect(error.message).toMatch(/provision/i)
+    expect((error.cause as NodeJS.ErrnoException | undefined)?.code).toBe(code)
+    expect(messageOf(error.cause)).toBe(failure.message)
+    const databasePath = join(directory, "workspace-tools.sqlite")
+    expect(existsSync(databasePath)).toBe(true)
+    const before = await readFile(databasePath)
+    await expect(provisionStandaloneWorkspaceLedger(directory)).rejects.toThrow()
+    expect((await readFile(databasePath)).equals(before)).toBe(true)
+    expectHealthyDatabase(directory)
+  } finally {
+    setStandaloneLedgerBarrierHooksForTests(undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+for (const code of faultCodes) {
+  for (const stage of faultStages) {
+    test(`a ${code} provisioning barrier failure at ${stage} fails closed without overwriting the database`, async () => {
+      await runProvisionBarrierFault(stage, code)
+    })
+  }
+}
+
+function interruptedCommitChildSource(directory: string, readyPath: string, ackPath: string): string {
+  const moduleURL = pathToFileURL(join(import.meta.dir, "../scripts/standalone-workspace-ledger.ts")).href
+  return `
+    import { writeFileSync } from "node:fs"
+    const ledger = await import(${JSON.stringify(moduleURL)})
+    const directory = ${JSON.stringify(directory)}
+    const readyPath = ${JSON.stringify(readyPath)}
+    const ackPath = ${JSON.stringify(ackPath)}
+    let firstBarrier = true
+    ledger.setStandaloneLedgerBarrierHooksForTests({
+      beforeDirectorySync(context) {
+        if (!firstBarrier || context.phase !== "transaction") return
+        firstBarrier = false
+        writeFileSync(readyPath, "after-commit-before-directory-sync", { mode: 0o600 })
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+      },
+    })
+    const opened = await ledger.openStandaloneWorkspaceLedger(directory)
+    const entry = await opened.transaction(async transaction => {
+      const existing = await transaction.get("op/op-1")
+      if (existing) return existing
+      const value = ${JSON.stringify(heldEntry)}
+      await transaction.put("op/op-1", value)
+      await transaction.put("wake/wake-1", value.receipt)
+      return value
+    })
+    await opened.close()
+    writeFileSync(ackPath, JSON.stringify(entry), { mode: 0o600 })
+    process.stdout.write("ACK " + JSON.stringify(entry) + "\\n")
+  `
+}
+
+function spawnInterruptedCommit(readyPath: string, ackPath: string, directory: string) {
+  return Bun.spawn([
+    process.execPath, "--no-env-file", "--no-install", "--eval",
+    interruptedCommitChildSource(directory, readyPath, ackPath),
+  ], { stdout: "pipe", stderr: "pipe" })
+}
+
+test("SIGKILL between SQLite commit and the directory fsync emits no ACK and preserves committed rows for readback", async () => {
+  const directory = await privateDirectory()
+  const markerDirectory = await privateDirectory()
+  const readyPath = join(markerDirectory, "after-commit-before-directory-sync")
+  const ackPath = join(markerDirectory, "acknowledged")
+  let child: ReturnType<typeof spawnInterruptedCommit> | undefined
+  try {
+    const opened = await provisionAndOpen(directory)
+    await opened.transaction(transaction => transaction.put("baseline", { status: "held" }))
+    await opened.close()
+
+    child = spawnInterruptedCommit(readyPath, ackPath, directory)
+    const deadline = Date.now() + 15_000
+    while (!(await Bun.file(readyPath).exists())) {
+      if (child.exitCode !== null) {
+        throw new Error("transaction child exited before the post-commit barrier: " + await new Response(child.stderr).text())
+      }
+      if (Date.now() > deadline) throw new Error("transaction child did not reach the post-commit barrier")
+      await Bun.sleep(10)
+    }
+    expect(existsSync(ackPath)).toBe(false)
+    expect(child.exitCode).toBeNull()
+    child.kill("SIGKILL")
+    await child.exited
+    expect(child.signalCode).toBe("SIGKILL")
+    const stdout = await new Response(child.stdout).text()
+    expect(stdout).not.toContain("ACK")
+    expect(existsSync(ackPath)).toBe(false)
+    child = undefined
+
+    const reopened = await openStandaloneWorkspaceLedger(directory)
+    try {
+      const state = await reopened.transaction(async transaction => ({
+        baseline: await transaction.get("baseline"),
+        entry: await transaction.get("op/op-1"),
+        wake: await transaction.get("wake/wake-1"),
+        entries: (await transaction.list()).size,
+      }))
+      expect(state).toEqual({ baseline: { status: "held" }, entry: heldEntry, wake: "receipt-1", entries: 3 })
+      const replayed = await reopened.transaction(async transaction => {
+        await transaction.put("op/op-1", heldEntry)
+        await transaction.put("wake/wake-1", heldEntry.receipt)
+        return {
+          entry: await transaction.get("op/op-1"),
+          wake: await transaction.get("wake/wake-1"),
+          entries: (await transaction.list()).size,
+        }
+      })
+      expect(replayed).toEqual({ entry: heldEntry, wake: "receipt-1", entries: 3 })
+    } finally {
+      await reopened.close()
+    }
+    expectHealthyDatabase(directory)
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill("SIGKILL")
+      await child.exited
+    }
+    await rm(directory, { recursive: true, force: true })
+    await rm(markerDirectory, { recursive: true, force: true })
   }
 })
