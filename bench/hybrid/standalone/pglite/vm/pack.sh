@@ -56,7 +56,11 @@ if [[ "${2:-}" == ledger-eio ]]; then
 fi
 if [[ "${2:-}" == journal-owner || "${2:-}" == transfer ]]; then
   cp "$src/../journal/controller.ts" "$dest/journal/"
-  # The controller invokes util-linux by absolute path, not the BusyBox applet.
+fi
+if [[ "${2:-}" == journal-dir || "${2:-}" == ledger-barrier || "${2:-}" == journal-owner || "${2:-}" == transfer || "${2:-}" == ledger-faults || "${2:-}" == ledger-eio ]]; then
+  # The production ledger and controller invoke util-linux flock by absolute
+  # path, not the BusyBox applet. Staging it keeps Linux on the descriptor
+  # flock path instead of a PID-token file that abrupt reset can truncate.
   cp --parents /usr/bin/flock root/
   mapfile -t flock_libs < <(ldd /usr/bin/flock | awk '$1 ~ /^\// { print $1 } $3 ~ /^\// { print $3 }')
   cp -L --parents "${flock_libs[@]}" root/
