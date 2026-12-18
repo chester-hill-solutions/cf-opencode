@@ -1,14 +1,14 @@
 import { Database } from "bun:sqlite"
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { setStandaloneLedgerBarrierHooksForTests } from "../../../scripts/standalone-workspace-ledger.ts"
-import { handleSettingsAccountingRequest } from "../../../src/settings-usage-ledger.ts"
+import { handleSettingsAccountingRequest, validUsageDate } from "../../../src/settings-usage-ledger.ts"
 import { readWorkspaceFile, readWorkspaceHead } from "../../../runtime/stow/workspace.mjs"
 import {
-  StaleFenceError, beginOperation, digestValue, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
-  startupSweep,
+  FencingPreconditionError, StaleFenceError, beginOperation, digestValue, openFencedAuthority,
+  provisionFencedAuthority, reconcileOperation, resolveNotDispatchedOperation, startupSweep,
 } from "./fencing-reference.mjs"
 import {
   createFileWorkspaceApi, createPromptAdapter, createProviderAdapter, createStowAdapter, createUsageAdapter,
@@ -20,11 +20,21 @@ import {
 
 afterEach(async () => {
   setStandaloneLedgerBarrierHooksForTests(undefined)
+  setSystemTime()
   await cleanupRoots()
 })
 
 const TURN_DATE = "2026-12-17"
 const TURN_NOW = Date.parse(TURN_DATE + "T12:00:00.000Z")
+
+// Pin test-process time so Settings usage retention validation cannot depend on real Date.now.
+beforeEach(() => setSystemTime(new Date(TURN_NOW)))
+
+test("fixture clock is pinned for Settings retention validation", () => {
+  expect(Date.now()).toBe(TURN_NOW)
+  expect(validUsageDate(TURN_DATE, Date.now())).toBe(true)
+  expect(validUsageDate(TURN_DATE, TURN_NOW + 365 * 86_400_000)).toBe(false)
+})
 
 function turnUuid(index) {
   return "00000000-0000-4000-8000-" + String(index).padStart(12, "0")
@@ -153,8 +163,12 @@ test("T2 kills a child at W0-W5 and the successor reconciles without duplicate p
       await child.exited
       throw new Error(window + " child failed: " + ready.error + " " + await childStderr(child))
     }
+    expect(ready.clockNow).toBe(TURN_NOW)
     let authority
     let successorFence
+    // W5 pauses the child at the W1 hook (reserve/fence committed before dispatch markers)
+    // while a successor allocates generation+1, then kills it; T3 covers a paused old process
+    // resuming stale writes after takeover.
     if (window === "W5") {
       authority = await openFencedAuthority(stateDir, { scope })
       const owner = await authority.claimOwner({ expectedGeneration: 1, ownerNonce: "successor-W5", now: TURN_NOW + 60000 })
@@ -190,9 +204,21 @@ test("T2 kills a child at W0-W5 and the successor reconciles without duplicate p
       expect(wsApi.state().writes).toBe(writesBeforeSweep)
       expect(promptAdapter.state().prompts).toEqual(promptsBeforeSweep)
 
-      const reconciled = await reconcileOperation(authority, successorFence, adapters, {
-        operationID: "res-t2", conversationID: "conv-t2", now: TURN_NOW + 120000,
-      })
+      let reconciled
+      if (window === "W1" || window === "W5") {
+        reconciled = await resolveNotDispatchedOperation(authority, successorFence, {
+          operationID: "res-t2", conversationID: "conv-t2", now: TURN_NOW + 120000,
+        })
+      } else {
+        if (window === "W2") {
+          await expect(resolveNotDispatchedOperation(authority, successorFence, {
+            operationID: "res-t2", conversationID: "conv-t2", now: TURN_NOW + 120000,
+          })).rejects.toBeInstanceOf(FencingPreconditionError)
+        }
+        reconciled = await reconcileOperation(authority, successorFence, adapters, {
+          operationID: "res-t2", conversationID: "conv-t2", now: TURN_NOW + 120000,
+        })
+      }
       for (const adapter of Object.values(adapters)) expect(adapter.counters().dispatches).toBe(0)
 
       const rows = await authority.readSettingsRows()
@@ -218,24 +244,31 @@ test("T2 kills a child at W0-W5 and the successor reconciles without duplicate p
         expect(wake).toBeNull()
         expect(conversationState).toBeNull()
       } else if (window === "W1" || window === "W5") {
-        expect(sweep.counts).toEqual({ total: 4, committed: 0, notStarted: 3, unknown: 1, failed: 0 })
-        expect(reconciled.changes).toEqual([])
-        expect(reconciled.receipt).toBeNull()
-        expect(effects.every(effect => effect.state === "intent")).toBe(true)
-        expect([...rows.keys()]).toEqual(["reservation:conv-t2"])
-        expect(rows.get("reservation:conv-t2")).toMatchObject({ conversationID: "conv-t2", reservationID: "res-t2", costUSD: 0.1 })
+        expect(sweep.counts).toEqual({ total: 4, committed: 0, notStarted: 0, unknown: 4, failed: 0 })
+        expect(reconciled.changes).toHaveLength(4)
+        expect(reconciled.receipt).not.toBeNull()
+        expect(reconciled.receipt?.settled).toBe(false)
+        expect(reconciled.retirement).not.toBeNull()
+        expect(effects.every(effect => effect.state === "failed" && effect.failure?.provedNotAccepted === true)).toBe(true)
+        expect([...rows.keys()]).toEqual(["reservation-retired:" + JSON.stringify(["conv-t2", "res-t2"])])
+        expect(reconciled.resolved).toBe(true)
         expect(promptCount).toBe(0)
         expect(providerAccepts).toBe(0)
         expect(wsState.writes).toBe(baseWrites)
         expect(head.revisionID).toBe(seed.created.revisionID)
-        expect(wake?.status).toBe("pending")
-        expect(conversationState?.phase).toBe("running")
+        expect(wake?.status).toBe("failed")
+        expect(conversationState?.phase).toBe("failed")
+        const replayResolution = await resolveNotDispatchedOperation(authority, successorFence, {
+          operationID: "res-t2", conversationID: "conv-t2", now: TURN_NOW + 180000,
+        })
+        expect(replayResolution.changes).toEqual([])
+        expect(replayResolution.receipt).toEqual(reconciled.receipt)
+        expect(entries(await authority.readSettingsRows())).toEqual(entries(rows))
       } else if (window === "W2") {
-        expect(sweep.counts).toEqual({ total: 4, committed: 0, notStarted: 3, unknown: 1, failed: 0 })
+        expect(sweep.counts).toEqual({ total: 4, committed: 0, notStarted: 0, unknown: 4, failed: 0 })
         expect(reconciled.changes).toHaveLength(4)
         expect(reconciled.receipt).toBeNull()
-        expect(effects.find(effect => effect.kind === "provider-charge")?.state).toBe("unknown")
-        expect(effects.filter(effect => effect.kind !== "provider-charge").every(effect => effect.state === "failed")).toBe(true)
+        expect(effects.every(effect => effect.state === "unknown")).toBe(true)
         expect([...rows.keys()]).toEqual(["reservation:conv-t2"])
         expect(promptCount).toBe(0)
         expect(providerAccepts).toBe(0)
@@ -313,6 +346,7 @@ test("T3 refuses stale direct writes with typed errors and unchanged inventories
   let authority
   try {
     const ready = await waitForJson(readyPath, child)
+    expect(ready.clockNow).toBe(TURN_NOW)
     expect(ready.fence).toMatchObject({ scope, generation: 1 })
     expect(ready.grant).toMatchObject({ ok: true, reservationID: "res-old" })
     expect(ready.grant.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
@@ -493,7 +527,9 @@ test("T4 rejects late acknowledgements and retired accounting while keeping unkn
     conversationID: "conv-usage", reservationID: "res-usage", costUSD: 0.1,
   }))
   expect(reserve.status).toBe(200)
+  expect(Date.now()).toBe(TURN_NOW)
   const grant = await reserve.json()
+  expect(grant.date).toBe(TURN_DATE)
   const usageBody = {
     conversationID: "conv-usage", sessionID: "ses-usage", sourceID: "evt-usage", date: grant.date,
     costUSD: 0.01, input: 2, output: 1,

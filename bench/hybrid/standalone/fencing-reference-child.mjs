@@ -61,7 +61,7 @@ async function turnWindow(request) {
   const crashWindow = request.window === "W5" ? "W1" : request.window
   const hang = async payload => {
     if (payload.window !== crashWindow) return
-    writeResult(request.readyPath, payload)
+    writeResult(request.readyPath, { ...payload, clockNow: Date.now() })
     await new Promise(() => { setInterval(() => {}, 60000) })
   }
   try {
@@ -100,7 +100,7 @@ async function staleHolder(request) {
     const head = await workspaceApi.get(HEAD_KEY)
     writeResult(request.readyPath, {
       fence: oldFence, grant,
-      headEtag: head.etag, bytes: Array.from(head.data),
+      headEtag: head.etag, bytes: Array.from(head.data), clockNow: Date.now(),
     })
     await waitForFile(request.triggerPath)
     const attempts = []
@@ -167,6 +167,12 @@ async function staleHolder(request) {
 const requestPath = process.argv[2]
 if (!requestPath) throw new Error("child request file is required")
 const request = JSON.parse(readFileSync(requestPath, "utf8"))
+// Pin the fixture clock in the child so Settings retention checks never use real Date.now.
+const fixedClock = request.clockNow ?? request.turn?.now
+if (fixedClock !== undefined) {
+  if (typeof fixedClock !== "number" || !Number.isFinite(fixedClock)) throw new TypeError("fixture child clock is invalid")
+  Date.now = () => fixedClock
+}
 if (request.mode === "claim-contend") await claimContend(request)
 else if (request.mode === "turn-window") await turnWindow(request)
 else if (request.mode === "stale-holder") await staleHolder(request)

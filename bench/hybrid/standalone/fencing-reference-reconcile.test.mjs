@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { afterEach, expect, setSystemTime, test } from "bun:test"
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { copyFile, chmod, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import {
@@ -25,6 +25,9 @@ afterEach(async () => {
 
 const TURN_DATE = "2026-12-17"
 const TURN_NOW = Date.parse(TURN_DATE + "T12:00:00.000Z")
+
+// Pin test-process time so Settings usage retention validation cannot depend on real Date.now.
+beforeEach(() => setSystemTime(new Date(TURN_NOW)))
 
 async function expectUncertain(promise) {
   try {
@@ -262,11 +265,11 @@ test("T6 poisons on post-commit barrier faults, preserves committed state on reo
       const successor = await authority.claimOwner({ expectedGeneration: 1, ownerNonce: "dispatch-successor", now: 2000 })
       const promptAdapter = createPromptAdapter(authority, { directory: adapterRoot })
       const sweep = await startupSweep(authority, fenceOf(successor), { prompt: promptAdapter })
-      expect(sweep.counts).toEqual({ total: 1, committed: 0, notStarted: 1, unknown: 0, failed: 0 })
+      expect(sweep.counts).toEqual({ total: 1, committed: 0, notStarted: 0, unknown: 1, failed: 0 })
       const rec = await reconcileOperation(authority, fenceOf(successor), { prompt: promptAdapter }, {
         operationID: "op-dispatch", now: 3000,
       })
-      expect(rec.effects[0]?.state).toBe("failed")
+      expect(rec.effects[0]?.state).toBe("unknown")
       expect(promptAdapter.counters().dispatches).toBe(0)
       expect(Object.keys(promptAdapter.state().prompts)).toEqual([])
     } finally {

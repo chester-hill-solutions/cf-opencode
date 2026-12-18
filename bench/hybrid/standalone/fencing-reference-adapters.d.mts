@@ -16,7 +16,7 @@ export interface FencingPromptAdapter extends FencingEffectAdapter {
   readonly kind: "prompt"
   readonly capabilities: FencingAdapterCapabilities
   counters(): FencingAdapterCounters
-  state(): { prompts: Record<string, { sessionID: string; textDigest: string; acceptedAt: number }> }
+  state(): { prompts: Record<string, { sessionID: string; textDigest: string; acceptedAt: number; requestDigest: string }> }
 }
 
 export interface FencingProviderAdapter extends FencingEffectAdapter {
@@ -24,8 +24,8 @@ export interface FencingProviderAdapter extends FencingEffectAdapter {
   readonly capabilities: FencingAdapterCapabilities
   counters(): FencingAdapterCounters
   state(): {
-    accepts: Array<{ key: string; receipt: Record<string, unknown>; acceptedAt: number }>
-    byKey: Record<string, { receipt: Record<string, unknown>; acceptedAt: number }>
+    accepts: Array<{ key: string; receipt: Record<string, unknown>; acceptedAt: number; requestDigest: string }>
+    byKey: Record<string, { receipt: Record<string, unknown>; acceptedAt: number; requestDigest: string }>
   }
 }
 

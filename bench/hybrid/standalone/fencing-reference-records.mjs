@@ -433,8 +433,11 @@ export async function settleOperationHold(tx, scope, fenceToken, input, now = Da
   const operationID = boundedString(input.operationID, "operationID")
   const conversationID = boundedString(input.conversationID, "conversationID")
   const effects = await listEffectsForOperation(tx, normalizedScope, operationID)
-  if (effects.length === 0 || !effects.every(effect => effect.state === "committed")) return { retirement: null }
-  if (!effects.some(effect => effect.kind === "usage")) return { retirement: null }
+  if (effects.length === 0) return { retirement: null }
+  const allCommitted = effects.every(effect => effect.state === "committed")
+  const allProvedNotAccepted = effects.every(effect => effect.state === "failed" && effect.failure?.provedNotAccepted === true)
+  if (!allCommitted && !allProvedNotAccepted) return { retirement: null }
+  if (allCommitted && !effects.some(effect => effect.kind === "usage")) return { retirement: null }
   const settings = settingsView(tx, normalizedScope)
   const hold = await settings.get("reservation:" + conversationID)
   if (!isRecord(hold)) {

@@ -109,6 +109,10 @@ export interface FencingEffectIntentInput extends FencingEffectIdentity {
   lookup?: unknown
 }
 
+export interface FencingOperationEffectInput extends Omit<FencingEffectIntentInput, "operationID"> {
+  operationID?: string
+}
+
 export interface FencingReadTransaction {
   get<T = unknown>(key: string): Promise<T | undefined>
   list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>>
@@ -178,6 +182,7 @@ export interface FencingReadbackObservation {
   result?: unknown
   evidence?: unknown
   reason?: string
+  requestDigest?: string
 }
 
 export interface FencingEffectAdapter {
@@ -191,9 +196,9 @@ export interface FencingAuthority {
   readonly scope: string
   readonly label: string
   readonly schemaVersion: 1
-  claimOwner(input?: {
-    expectedGeneration?: number
-    ownerNonce?: string
+  claimOwner(input: {
+    expectedGeneration: number
+    ownerNonce: string
     expectedMinimumGeneration?: number
     now?: number
   }): Promise<FencingOwnerRecord>
@@ -334,7 +339,7 @@ export function beginOperation(
     reservationID: string
     costUSD: number
     budgetUSD: number
-    effects: FencingEffectIntentInput[]
+    effects: FencingOperationEffectInput[]
     sessionID?: string
     wake?: boolean
     state?: false | Record<string, unknown>
@@ -356,3 +361,19 @@ export function reconcileOperation(
   adapters: Readonly<Record<string, FencingEffectAdapter | undefined>>,
   input: { operationID: string; conversationID?: string; now?: number },
 ): Promise<FencingReconcileResult>
+
+export interface FencingResolutionResult {
+  label: string
+  operationID: string
+  resolved: true
+  changes: Array<{ kind: string; operationID: string; state: FencingEffectState }>
+  retirement: unknown
+  receipt: FencingOperationReceipt | null
+  effects: FencingEffectRecord[]
+}
+
+export function resolveNotDispatchedOperation(
+  authority: FencingAuthority,
+  fence: FencingFenceToken,
+  input: { operationID: string; conversationID: string; now?: number },
+): Promise<FencingResolutionResult>

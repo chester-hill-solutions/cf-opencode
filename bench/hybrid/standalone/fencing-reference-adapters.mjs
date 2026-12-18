@@ -3,7 +3,9 @@
 import { closeSync, constants, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { dirname, join } from "node:path"
-import { REVISION_PREFIX, applyWorkspaceEdits, reconcileWorkspaceEdit } from "../../../runtime/stow/workspace.mjs"
+import {
+  REVISION_PREFIX, applyWorkspaceEdits, readWorkspaceRevision, reconcileWorkspaceEdit,
+} from "../../../runtime/stow/workspace.mjs"
 import {
   EffectConflictError, FencingPreconditionError, NoBlindResendError, StaleFenceError, beginOperation,
   buildOperationReceipt, digestValue, listEffectsForOperation, operationStateFromEffects, putConversationState,
@@ -43,6 +45,8 @@ function writeJsonFile(path, value) {
   }
 }
 
+// Point-in-time fence pre-checks cannot prove absence after a stale pause:
+// these synthetic adapters advertise provesNotStarted: false and absence stays unknown.
 export function createPromptAdapter(authority, { directory, file = "prompts.json" } = {}) {
   const path = join(boundedString(directory, "prompt adapter directory"), file)
   const readState = () => readJsonFile(path, { prompts: {} })
@@ -50,7 +54,7 @@ export function createPromptAdapter(authority, { directory, file = "prompts.json
   let readbacks = 0
   return {
     kind: "prompt",
-    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: true }),
+    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: false }),
     counters: () => ({ dispatches, readbacks }),
     async dispatch(fence, effect, payload) {
       await authority.assertFence(fence)
@@ -63,8 +67,9 @@ export function createPromptAdapter(authority, { directory, file = "prompts.json
       const state = readState()
       const existing = state.prompts[messageID]
       if (existing) {
-        if (existing.sessionID !== sessionID || existing.textDigest !== textDigest) {
-          throw new EffectConflictError("Synthetic prompt ID already holds different content.")
+        if (existing.sessionID !== sessionID || existing.textDigest !== textDigest ||
+            existing.requestDigest !== effect.requestDigest) {
+          throw new EffectConflictError("Synthetic prompt ID already holds different content or intent.")
         }
         dispatches++
         return {
@@ -73,7 +78,7 @@ export function createPromptAdapter(authority, { directory, file = "prompts.json
         }
       }
       const acceptedAt = Date.now()
-      state.prompts[messageID] = { sessionID, textDigest, acceptedAt }
+      state.prompts[messageID] = { sessionID, textDigest, acceptedAt, requestDigest: effect.requestDigest }
       writeJsonFile(path, state)
       dispatches++
       return {
@@ -86,10 +91,17 @@ export function createPromptAdapter(authority, { directory, file = "prompts.json
       const messageID = "msg_" + effect.operationID
       const row = readState().prompts[messageID]
       if (!row) return { status: "not-found" }
+      const request = isRecord(effect.request) ? effect.request : null
+      if (!request || request.messageID !== messageID || typeof request.sessionID !== "string" ||
+          typeof request.text !== "string" || row.sessionID !== request.sessionID ||
+          row.textDigest !== digestValue(request.text) || row.requestDigest !== effect.requestDigest) {
+        return { status: "unknown", reason: "prompt readback mismatch" }
+      }
       return {
         status: "committed",
         result: { id: messageID, sessionID: row.sessionID, textDigest: row.textDigest },
         evidence: { source: "synthetic-prompt-store", acceptedAt: row.acceptedAt },
+        requestDigest: row.requestDigest,
       }
     },
     state: readState,
@@ -106,7 +118,7 @@ export function createProviderAdapter(authority, {
   let readbacks = 0
   return {
     kind: "provider-charge",
-    capabilities: Object.freeze({ idempotentReadback, provesNotStarted: idempotentReadback }),
+    capabilities: Object.freeze({ idempotentReadback, provesNotStarted: false }),
     counters: () => ({ dispatches, readbacks }),
     async dispatch(fence, effect, payload) {
       await authority.assertFence(fence)
@@ -114,21 +126,31 @@ export function createProviderAdapter(authority, {
       if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) {
         throw new TypeError("Provider amount must be finite nonnegative")
       }
+      const expectedRequestDigest = digestValue({ amount })
+      if (expectedRequestDigest !== effect.requestDigest) {
+        throw new EffectConflictError("Synthetic provider request differs from the effect digest.")
+      }
       const state = readState()
       const key = effect.idempotencyKey
       if (idempotentReadback && state.byKey[key]) {
+        const existing = state.byKey[key]
+        if (existing.receipt.operationID !== effect.operationID || existing.receipt.amount !== amount ||
+            existing.requestDigest !== effect.requestDigest || expectedRequestDigest !== effect.requestDigest) {
+          throw new EffectConflictError("Synthetic provider idempotency key holds different intent.")
+        }
         dispatches++
         return {
-          result: state.byKey[key].receipt,
-          evidence: { source: "synthetic-provider", chargeID: state.byKey[key].receipt.chargeID },
+          result: existing.receipt,
+          evidence: { source: "synthetic-provider", chargeID: existing.receipt.chargeID },
         }
       }
       const receipt = {
         accepted: true, operationID: effect.operationID, amount,
         chargeID: "charge-" + digestValue([key, amount]).slice(0, 16),
       }
-      state.accepts.push({ key, receipt, acceptedAt: Date.now() })
-      if (!state.byKey[key]) state.byKey[key] = { receipt, acceptedAt: Date.now() }
+      const acceptedAt = Date.now()
+      state.accepts.push({ key, receipt, acceptedAt, requestDigest: effect.requestDigest })
+      if (!state.byKey[key]) state.byKey[key] = { receipt, acceptedAt, requestDigest: effect.requestDigest }
       writeJsonFile(path, state)
       dispatches++
       if (failAfterAccept) throw new Error("synthetic provider connection lost after accept")
@@ -142,10 +164,19 @@ export function createProviderAdapter(authority, {
       if (!idempotentReadback) return { status: "unknown", reason: "provider exposes no idempotent readback" }
       const row = readState().byKey[effect.idempotencyKey]
       if (!row) return { status: "not-found" }
+      const request = isRecord(effect.request) ? effect.request : null
+      const expectedAmount = request?.amount ?? effect.lookup?.amount
+      const observedRequestDigest = digestValue({ amount: row.receipt.amount })
+      if (!request || typeof expectedAmount !== "number" || row.receipt.operationID !== effect.operationID ||
+          row.receipt.amount !== expectedAmount || row.requestDigest !== effect.requestDigest ||
+          observedRequestDigest !== effect.requestDigest) {
+        return { status: "unknown", reason: "provider readback mismatch" }
+      }
       return {
         status: "committed",
         result: row.receipt,
         evidence: { source: "synthetic-provider", chargeID: row.receipt.chargeID },
+        requestDigest: observedRequestDigest,
       }
     },
     state: readState,
@@ -168,6 +199,48 @@ export function createFencedWorkspaceApi(api, authority, fence) {
   }
 }
 
+function editDataBytes(data) {
+  if (typeof data === "string") return Buffer.from(new TextEncoder().encode(data))
+  if (data instanceof Uint8Array) return Buffer.from(data)
+  if (Array.isArray(data) && data.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return Buffer.from(data)
+  }
+  return null
+}
+
+async function manifestMatchesRequest(api, effect, lookup) {
+  const request = isRecord(effect.request) ? effect.request : null
+  if (!request || request.expectedRevision !== lookup.parentRevision ||
+      request.revisionID !== lookup.revisionID || !Array.isArray(request.edits)) return false
+  let parent = null
+  try {
+    parent = lookup.parentRevision === null ? null : await readWorkspaceRevision(api, lookup.parentRevision)
+    const candidate = await readWorkspaceRevision(api, lookup.revisionID)
+    if (candidate.parentRevision !== lookup.parentRevision) return false
+    const expected = new Map((parent?.files ?? []).map(file => [
+      file.path, { data: Buffer.from(file.data), executable: file.executable === true },
+    ]))
+    for (const edit of request.edits) {
+      if (!isRecord(edit) || typeof edit.path !== "string") return false
+      if (edit.delete === true) expected.delete(edit.path)
+      else {
+        const data = editDataBytes(edit.data)
+        if (!data) return false
+        expected.set(edit.path, { data, executable: edit.executable === true })
+      }
+    }
+    if (candidate.files.length !== expected.size) return false
+    for (const file of candidate.files) {
+      const wanted = expected.get(file.path)
+      if (!wanted || wanted.executable !== (file.executable === true) ||
+          !Buffer.from(file.data).equals(wanted.data)) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function createStowAdapter(authority, api) {
   let dispatches = 0
   let readbacks = 0
@@ -182,7 +255,7 @@ export function createStowAdapter(authority, api) {
   }
   return {
     kind: "workspace-edit",
-    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: true }),
+    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: false }),
     counters: () => ({ dispatches, readbacks }),
     async dispatch(fence, effect, payload) {
       await authority.assertFence(fence)
@@ -205,13 +278,19 @@ export function createStowAdapter(authority, api) {
       } catch {
         return { status: "unknown", reason: "workspace object store is unreadable" }
       }
+      if (!await manifestMatchesRequest(api, effect, lookup)) {
+        return { status: "unknown", reason: "workspace readback mismatch" }
+      }
       const reconciled = await reconcileWorkspaceEdit(api, {
         revisionID: lookup.revisionID, parentRevision: lookup.parentRevision,
       })
-      if (reconciled.status === "committed") {
-        return { status: "committed", result: reconciled, evidence: { source: "synthetic-stow" } }
+      if (reconciled.status !== "committed") {
+        return { status: "unknown", reason: "reconcileWorkspaceEdit=" + reconciled.status }
       }
-      return { status: "unknown", reason: "reconcileWorkspaceEdit=" + reconciled.status }
+      return {
+        status: "committed", result: reconciled, evidence: { source: "synthetic-stow" },
+        requestDigest: effect.requestDigest,
+      }
     },
     state: () => api,
   }
@@ -222,7 +301,7 @@ export function createUsageAdapter(authority) {
   let readbacks = 0
   return {
     kind: "usage",
-    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: true }),
+    capabilities: Object.freeze({ idempotentReadback: true, provesNotStarted: false }),
     counters: () => ({ dispatches, readbacks }),
     async dispatch(fence, effect, payload) {
       const body = {
@@ -259,16 +338,25 @@ export function createUsageAdapter(authority) {
         const view = settingsView(tx, authority.scope)
         const source = await view.get(sourceKey)
         if (!source) return { status: "not-found" }
-        if (source.date !== lookup.date) return { status: "unknown", reason: "usage source date differs from the original" }
-        if (typeof lookup.costUSD === "number" && source.costUSD !== lookup.costUSD) {
-          return { status: "unknown", reason: "usage source amount differs from the original" }
+        if (!isRecord(source) || source.date !== lookup.date || source.costUSD !== lookup.costUSD ||
+            source.input !== lookup.input || source.output !== lookup.output || source.sourceKind !== "native" ||
+            (source.assistantMessageID ?? undefined) !== (lookup.assistantMessageID ?? undefined)) {
+          return { status: "unknown", reason: "usage readback mismatch" }
         }
+        const observedRequest = {
+          conversationID: lookup.conversationID, sessionID: lookup.sessionID, sourceID: lookup.sourceID,
+          date: source.date, costUSD: source.costUSD, input: source.input, output: source.output,
+          ...(source.assistantMessageID === undefined ? {} : { assistantMessageID: source.assistantMessageID }),
+        }
+        const requestDigest = digestValue(observedRequest)
+        if (requestDigest !== effect.requestDigest) return { status: "unknown", reason: "usage readback mismatch" }
         const aggregate = await view.get(aggregateKey)
         if (!aggregate) return { status: "unknown", reason: "usage aggregate row is missing" }
         return {
           status: "committed",
           result: { ok: true, costUSD: aggregate.costUSD, input: aggregate.input, output: aggregate.output },
           evidence: { source: "settings-usage-source", sourceKey },
+          requestDigest,
         }
       })
     },
