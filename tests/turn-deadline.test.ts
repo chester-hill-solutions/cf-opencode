@@ -26,7 +26,9 @@ describe("turn deadline authority", () => {
     invalid(() => resolveTurnDeadline({ ...admin, enabled: "true" }), "enabled")
     invalid(() => resolveTurnDeadline({ enabled: true, maxWallMs: 1 }), "maxActiveMs")
     invalid(() => resolveTurnDeadline({ enabled: true, maxActiveMs: 60 * minute }), "maxWallMs")
-    expect(resolveTurnDeadline(admin)).toStrictEqual(defaults)
+    const resolved = resolveTurnDeadline(admin)
+    expect(resolved).toStrictEqual(defaults)
+    expect(Object.isFrozen(resolved)).toBe(true)
   })
 
   it("inherits each field independently and distinguishes omission from opt-out", () => {
@@ -69,13 +71,15 @@ describe("turn deadline authority", () => {
   it("never accepts lower-layer authority, spending controls or unknown fields", () => {
     for (const override of [
       { enabled: true }, { enabled: false }, { maxActiveMs: 1 }, { maxWallMs: 1 },
-      { spendLimitUSD: 0 }, { [untrusted]: untrusted },
+      { spendLimitUSD: 0 }, { maxSpendUSD: 1 }, { extensionMs: 15 * minute },
+      { grantedExtensionMs: 15 * minute }, { [untrusted]: untrusted },
     ]) {
       invalid(() => resolveTurnDeadline(admin, override), "unknown field")
       invalid(() => resolveTurnDeadline(admin, {}, override), "unknown field")
       invalid(() => resolveTurnDeadline({ enabled: false }, {}, override), "unknown field")
     }
     invalid(() => resolveTurnDeadline({ ...admin, [untrusted]: true }), "unknown field")
+    invalid(() => resolveTurnDeadline({ ...admin, extensionMs: 15 * minute }), "unknown field")
     for (const value of [[], untrusted, true, 1]) {
       invalid(() => resolveTurnDeadline(value), "object")
       invalid(() => resolveTurnDeadline(admin, value), "object")
@@ -201,5 +205,25 @@ describe("turn deadline clocks", () => {
     expect(atEdge(10, 10)).toMatchObject({ due: "stop", stopReason: "wall", remainingMs: 0 })
     invalid(() => atEdge(11, 10), "stopAfterMs")
     invalid(() => atEdge(10, 11), "wallAfterMs")
+  })
+
+  it("extends active thresholds only by completed waits and never past the wall ceiling", () => {
+    const policy = resolveTurnDeadline(admin, {}, { wallAfterMs: 45 * minute })
+    const paused = { policy, completedWaitMs: 15 * minute, previousNowMs: start + 30 * minute }
+    const at = (elapsed: number) => preview(elapsed, paused)
+    expect(at(44 * minute + 59_999)).toMatchObject({
+      activeElapsedMs: 30 * minute - 1, wallElapsedMs: 45 * minute - 1, due: "warn", stopReason: null,
+      remainingActiveMs: 10 * minute + 1, remainingWallMs: 1, remainingMs: 1,
+    })
+    expect(at(45 * minute)).toMatchObject({
+      activeElapsedMs: 30 * minute, wallElapsedMs: 45 * minute, due: "stop", stopReason: "wall",
+      remainingActiveMs: 10 * minute, remainingWallMs: 0, remainingMs: 0,
+    })
+    const warnOnly = resolveTurnDeadline(admin, { warnAfterMs: 20 * minute, steerAfterMs: null })
+    const shifted = { policy: warnOnly, completedWaitMs: 10 * minute, previousNowMs: start + 25 * minute }
+    expect(preview(29 * minute + 59_999, shifted)?.due).toBeNull()
+    expect(preview(30 * minute, shifted)?.due).toBe("warn")
+    expect(preview(49 * minute + 59_999, shifted)?.due).toBe("warn")
+    expect(preview(50 * minute, shifted)).toMatchObject({ due: "stop", stopReason: "active", remainingActiveMs: 0 })
   })
 })

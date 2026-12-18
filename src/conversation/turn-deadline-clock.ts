@@ -30,12 +30,27 @@ export type TurnDeadlineBinding = z.infer<typeof identity>
 export type TurnDeadlineSample = z.infer<typeof sampleSchema>
 export type TurnDeadlineClock = z.infer<typeof clockSchema>
 
+const dispatchPolicyFields = ["admin", "agent", "workOrder"]
+
+function dispatchPolicyInput(input: unknown) {
+  if (typeof input !== "object" || input === null) throw new RangeError("Invalid dispatch deadline settings")
+  const prototype = Object.getPrototypeOf(input)
+  if (prototype !== Object.prototype && prototype !== null) throw new RangeError("Invalid dispatch deadline settings")
+  const fields: Record<string, unknown> = Object.create(null)
+  for (const name of Reflect.ownKeys(input)) {
+    if (typeof name !== "string" || !dispatchPolicyFields.includes(name)) {
+      throw new RangeError("Invalid dispatch deadline settings")
+    }
+    fields[name] = Object.getOwnPropertyDescriptor(input, name)?.value
+  }
+  if (!Object.hasOwn(fields, "admin")) throw new RangeError("Invalid dispatch deadline settings")
+  return fields
+}
+
 export function resolveDispatchDeadline(input?: DispatchDeadlinePolicy) {
   if (input === undefined) return null
-  if (!Object.hasOwn(input, "admin") || Object.keys(input).some(key => !["admin", "agent", "workOrder"].includes(key))) {
-    throw new RangeError("Invalid dispatch deadline settings")
-  }
-  return resolveTurnDeadline(input.admin, input.agent, input.workOrder)
+  const fields = dispatchPolicyInput(input)
+  return resolveTurnDeadline(fields.admin, fields.agent, fields.workOrder)
 }
 
 function ownsTurn(state: ConversationState, binding: TurnDeadlineBinding) {
