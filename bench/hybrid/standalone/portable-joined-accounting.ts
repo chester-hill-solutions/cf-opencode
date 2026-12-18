@@ -19,12 +19,18 @@ export type AccountingCounts = { holds: number; usage: number; retirements: numb
 export type ConversationAccountingState = {
   phase?: string
   sessionID?: string
-  budgetReservation?: { reservationID?: string; dispatched?: boolean }
+  budgetReservation?: { reservationID?: string; date?: string; dispatched?: boolean }
 }
 
 const holdFields = ["conversationID", "costUSD", "date", "reservationID"]
 const identityPattern = /^[A-Za-z0-9_.:-]{1,256}$/
 const storedDatePattern = /^\d{4}-\d{2}-\d{2}$/
+
+function validStoredDate(value: string) {
+  if (!storedDatePattern.test(value)) return false
+  const date = new Date(value + "T00:00:00.000Z")
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -56,7 +62,7 @@ function holdValue(value: unknown, conversationID: string): HoldSnapshot {
   assert.equal(typeof value.reservationID, "string", "the hold has a reservation identity")
   assert.match(String(value.reservationID), identityPattern, "the reservation identity is well formed")
   assert.equal(typeof value.date, "string", "the hold has a date")
-  assert.match(String(value.date), storedDatePattern, "the hold date is stored as a calendar date")
+  assert.ok(validStoredDate(String(value.date)), "the hold date is stored as a calendar date")
   const costUSD = value.costUSD
   assert.equal(typeof costUSD, "number", "the hold has a cost")
   const cost = costUSD as number
@@ -115,6 +121,7 @@ export function missingUsageEvidence(input: {
   assert.notEqual(input.state.phase, "idle", "missing terminal usage must not settle the turn")
   assert.ok(reservation, "missing terminal usage must retain the reservation")
   assert.equal(reservation.reservationID, input.hold.reservationID, "the retained reservation matches the hold")
+  assert.equal(reservation.date, input.hold.date, "the retained reservation date matches the hold")
   assert.equal(reservation.dispatched, true, "the retained reservation records dispatch")
   assert.equal(counts.holds, 1, "the Settings hold remains while usage is unresolved")
   assert.equal(counts.usage, 0, "no usage was fabricated")

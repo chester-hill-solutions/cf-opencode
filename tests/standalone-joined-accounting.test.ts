@@ -30,7 +30,7 @@ function accounting(overrides: Partial<AccountingRows> = {}): AccountingRows {
 
 function runningState(overrides: Partial<ConversationAccountingState> = {}): ConversationAccountingState {
   return { phase: "running", sessionID: "ses_joined_fixture",
-    budgetReservation: { reservationID, dispatched: true }, ...overrides }
+    budgetReservation: { reservationID, date: holdRecord.date, dispatched: true }, ...overrides }
 }
 
 test("derives the locked operation identity and prompt id from the single dated Settings hold", () => {
@@ -49,6 +49,8 @@ test("derives the locked operation identity and prompt id from the single dated 
     { ...holdRecord, extra: true }]] }), conversationID)).toThrow("the Settings hold has its dated fields")
   expect(() => holdSnapshot(accounting({ holds: [[`reservation:${conversationID}`,
     { ...holdRecord, date: "12/17/2026" }]] }), conversationID)).toThrow("the hold date is stored as a calendar date")
+  expect(() => holdSnapshot(accounting({ holds: [[`reservation:${conversationID}`,
+    { ...holdRecord, date: "2026-02-30" }]] }), conversationID)).toThrow("the hold date is stored as a calendar date")
 })
 
 test("rejects a Settings hold whose keys or values change across the interrupted turn", () => {
@@ -97,8 +99,10 @@ test("leaves missing terminal usage explicitly unresolved without fabricating us
     .toThrow("missing terminal usage must not settle the turn")
   expect(() => missingUsageEvidence({ state: runningState({ budgetReservation: undefined }), hold, accounting: accounting() }))
     .toThrow("missing terminal usage must retain the reservation")
-  expect(() => missingUsageEvidence({ state: runningState({ budgetReservation: { reservationID: "other", dispatched: true } }),
+  expect(() => missingUsageEvidence({ state: runningState({ budgetReservation: { reservationID: "other", date: holdRecord.date, dispatched: true } }),
     hold, accounting: accounting() })).toThrow("the retained reservation matches the hold")
+  expect(() => missingUsageEvidence({ state: runningState({ budgetReservation: { reservationID, date: "2026-12-18", dispatched: true } }),
+    hold, accounting: accounting() })).toThrow("the retained reservation date matches the hold")
   const usage = accounting({ usage: [["usage:2026-12-17:" + conversationID, { costUSD: 0.25 }]] })
   expect(() => missingUsageEvidence({ state: runningState(), hold, accounting: usage })).toThrow("no usage was fabricated")
   const retired = accounting({ retirements: [["reservation-retired:fixture", { reason: "released" }]] })

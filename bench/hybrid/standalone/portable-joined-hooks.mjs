@@ -29,7 +29,7 @@ export function createJoinedHooks(writeAdmission) {
         assert.ok(state.admission && state.holdBefore, "the Settings hold was written before prompt dispatch")
         assert.equal(state.admission.sessionID, sessionID, "the prompt belongs to the admitted session")
         assert.equal(promptID, operationIdentity(state.holdBefore).promptID, "the prompt id is msg_<reservationID>")
-      } catch (error) { state.failure = error }
+      } catch (error) { state.failure = error; throw error }
     },
   }
 }

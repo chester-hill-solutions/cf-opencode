@@ -16,6 +16,8 @@ const KERNEL = "/Applications/Docker.app/Contents/Resources/linuxkit/kernel"
 const SOURCE_MANIFEST_PATHS = [
   "bench/hybrid/standalone/portable-opencode-plugin.ts",
   "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts",
+  "bench/hybrid/standalone/portable-joined-hooks.mjs",
   "runtime/opencode/server.ts",
   "runtime/opencode/options.ts",
   "runtime/opencode/package.json",
@@ -44,6 +46,7 @@ const SOURCE_FILES = [
   "runtime/opencode/server.ts", "runtime/opencode/options.ts", "runtime/opencode/package.json", "runtime/opencode/bun.lock",
   "stow-workspace.ts", "workspace-repository-import-stow.ts",
   "bench/hybrid/standalone/portable-opencode-plugin.ts", "bench/hybrid/standalone/portable-opencode-verify.mjs",
+  "bench/hybrid/standalone/portable-joined-accounting.ts", "bench/hybrid/standalone/portable-joined-hooks.mjs",
 ]
 const MACHINE_MEMORY = "2048M"
 const VM_TIMEOUT_MS = 600_000
