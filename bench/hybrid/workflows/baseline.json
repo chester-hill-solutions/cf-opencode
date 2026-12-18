@@ -46,7 +46,7 @@
     "src/fetch-router.ts": "858da80a44398feb19d71849",
     "src/conversation.ts": "559b8d421a153bcff91e974f",
     "src/slack-workspace-commands.ts": "74684d0303c2fd1137de64b6",
-    "src/slack-commands.ts": "88d9e34f677641fdb7b99a9f",
+    "src/slack-commands.ts": "ba7943902d9a5258db7698ee",
     "src/conversation/slack-adapter.ts": "8a12dc9c0ddae39881a88ebf",
     "src/branch-status-app.ts": "851961ed9ab808ec1383068c",
     "src/mcp.ts": "66efc598953a729087a6f3e0",

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { handleSlackCommand, type SlackCommandServices } from "../src/slack-commands"
 import type { Form } from "../src/slack-forms"
-import type { MemoryEntry, MemoryScope } from "../src/memory"
+import type { MemoryEntry, MemoryScope, MemorySelection } from "../src/memory"
 import type { ModelSummary, SessionSummary } from "../src/slack-command-format"
 
 const model: ModelSummary = { providerID: "opencode", id: "deepseek-v4.1-flash", type: "chat", enabled: true }
@@ -465,10 +465,10 @@ describe("memory commands", () => {
         else user.push(entry)
         return { ok: true as const, entry }
       },
-      forget: async (scope: MemoryScope, index: number) => {
+      forget: async ({ scope, index, expectedId }: MemorySelection) => {
         const list = scope === "team" ? team : user
         const entry = list[index - 1]
-        if (!entry) return { ok: false as const, error: "no entry at that position" }
+        if (entry?.id !== expectedId) return { ok: false as const, error: "Run !memory again" }
         list.splice(index - 1, 1)
         return { ok: true as const, entry }
       },
@@ -485,7 +485,10 @@ describe("memory commands", () => {
     expect(f.replies[1]).toContain("1. shared")
     expect(f.replies[2]).toContain("DM")
     expect(f.replies[3]).toContain("DM")
-    expect(f.replies[4]).toContain("Forgot: shared")
+    expect(f.replies[4]).toContain("!forget team 1 confirm 2")
+    expect((await memory.context()).team).toHaveLength(1)
+    await handleSlackCommand("!forget team 1 confirm 2", f.service)
+    expect(f.replies[5]).toContain("Forgot: shared")
     expect(f.replies.join(" ")).not.toContain("private-")
     expect(await memory.context()).toMatchObject({ team: [], user: [{ text: "private-marker" }] })
     expect(f.calls).toEqual([])
@@ -515,8 +518,14 @@ describe("memory commands", () => {
     expect(listing).toContain("*You*")
     expect(listing).toContain("1. I like short answers")
     await handleSlackCommand("!forget team 1", f.service)
+    expect(f.replies.at(-1)).toContain("we use bun")
+    expect(f.replies.at(-1)).toContain("!forget team 1 confirm 1")
+    await handleSlackCommand("!forget team 1 confirm 1", f.service)
     expect(f.replies.at(-1)).toContain("Forgot: we use bun")
     await handleSlackCommand("!forget 1", f.service)
+    expect(f.replies.at(-1)).toContain("I like short answers")
+    expect(f.replies.at(-1)).toContain("!forget 1 confirm 2")
+    await handleSlackCommand("!forget 1 confirm 2", f.service)
     expect(f.replies.at(-1)).toContain("Forgot: I like short answers")
   })
 

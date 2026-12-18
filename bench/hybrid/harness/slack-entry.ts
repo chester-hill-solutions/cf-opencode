@@ -4,6 +4,7 @@ import application, { Conversation as Product, Settings as ProductSettings } fro
 import { AgentProviderStore } from "../../../src/agent-provider-store"
 import { DEFAULT_AGENT, agentSettingsName } from "../../../src/vault"
 import { ConversationStore } from "../../../src/state"
+import { memoryServices } from "../../../src/conversation/memory-port"
 import { activeSlackDispatch } from "../../../src/conversation/slack-retrieval"
 import { proveInvocation } from "../../../src/conversation/slack-dispatch-proof"
 import { SESSION_OWNER_KEY } from "../../../src/conversation/session-owner"
@@ -64,6 +65,10 @@ export default {
     if (path === "/slack/events") return application.fetch(request, env, ctx)
     const settings = env.SETTINGS.getByName(agentSettingsName(DEFAULT_AGENT))
     if (path === "/configure") {
+      const memory = memoryServices(() => settings)
+      const team = await memory.remember("team", "synthetic-team-note")
+      const personal = await memory.remember("user", "synthetic-personal-note", "USOURCE")
+      if (!team.ok || !personal.ok) throw new Error("Synthetic memory setup failed")
       const vault = new AgentProviderStore(settings, DEFAULT_AGENT, env.VAULT_MASTER_KEY)
       await vault.save(await vault.load(), "openai", {
         id: "cred_synthetic", integrationID: "openai", active: true, label: "Synthetic", value: { type: "key", key: "synthetic-only" },

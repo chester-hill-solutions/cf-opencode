@@ -1,6 +1,6 @@
 import { makeClient } from "../opencode"
 import type { ConversationEvent } from "../events"
-import { chunkText, mrkdwnEscape } from "../adapters/slack"
+import { chunkText, mrkdwnEscape, stripSlackMention } from "../adapters/slack"
 import { initialSlackHistory, readHistoryResponse, slackHistoryPrompt, type HistoryBudget } from "./slack-history"
 import { slackHistorySource } from "../slack-history-source"
 import { dispatchPromptID } from "./session-host"
@@ -142,7 +142,7 @@ export class ConversationSlackAdapter {
         personal: Boolean(personalUser),
         context: () => scopedMemoryContext(memory, personalUser),
         remember: (scope, text) => memory.remember(scope, text, input.event.user),
-        forget: (scope, index) => memory.forget(scope, index, input.event.user),
+        forget: selection => memory.forget(selection, personalUser),
       } } : {}),
     })
   }
@@ -232,7 +232,7 @@ export class ConversationSlackAdapter {
     const isFileShare = event.subtype === "file_share" && hasImage
     if (event.bot_id || (event.subtype && !isFileShare)) return Response.json({ ok: true })
     if (!event.text && !hasImage) return Response.json({ ok: true })
-    const strippedText = this.stripMention(event.text ?? "")
+    const strippedText = stripSlackMention(event.text ?? "", this.options.env().SLACK_BOT_USER_ID)
     const text = strippedText || (hasImage ? "Describe the attached image." : "")
     if (!text) return Response.json({ ok: true })
     if (await this.options.upgrades.hasPending()) {
@@ -259,18 +259,19 @@ export class ConversationSlackAdapter {
     }
 
     const metadata = this.slackTurnMetadata(input, target, text)
-    let prompt = this.secureAccessBrief(text), sessionID = ""
+    let prepared: { immediate: string; queued: string }
+    let sessionID = ""
     let baseline: string | undefined
     let imageAttachment: SlackImageAttachment | undefined
     let accepted = false
     try {
-      prompt = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: personalMemoryUser(event, target.channel) })
+      prepared = await this.buildPrompt({ channel: event.channel, ts: event.ts, threadTs: event.thread_ts, text, user: personalMemoryUser(event, target.channel) })
     } catch (error) {
       logEvent("admission.failed", { transport: "slack", stage: "context" })
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⚠️ I couldn't prepare that image message. Nothing was sent or reserved; please resend the image.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(this.secureAccessBrief(text), target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued, error), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -281,7 +282,7 @@ export class ConversationSlackAdapter {
       if (hasImage) {
         return this.refuseSlackTurn(target, input.eventID, "⏳ I'm busy with another turn, so I didn't send or queue this image. Please resend it when I'm ready.")
       }
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(prepared.queued, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) await this.postChunked(target.channel, this.queueFailureMessage(queued), target.replyTs).catch(() => {})
       if (!accepted && input.eventID) await this.options.store.releaseEvent(input.eventID).catch(() => {})
@@ -340,7 +341,7 @@ export class ConversationSlackAdapter {
       // Startup failed before any budget hold or provider dispatch. Clear the
       // persisted admission claim before enqueueing so FIFO drain can proceed.
       await this.options.store.patch({ phase: "idle", admissionID: undefined, admissionStartedAt: undefined })
-      const queued = await this.enqueueSlackTurn(prompt, target, metadata)
+      const queued = await this.enqueueSlackTurn(prepared.queued, target, metadata)
       accepted = queued.kind === "enqueued"
       if (!accepted) {
         await this.options.store.advance("idle")
@@ -368,7 +369,7 @@ export class ConversationSlackAdapter {
       await this.options.admissions.resumeDispatched()
       return this.refuseSlackTurn(target, input.eventID, "⚠️ A previous prompt has an unresolved dispatch result. This message was not sent; please retry after it settles.")
     }
-    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prompt, "accepted", metadata)))) {
+    if (!(await this.options.budget.markDispatched(reservation.reservation, baseline, await slackTurn(prepared.immediate, "accepted", metadata)))) {
       imageAttachment = undefined
       this.options.admissions.finishLocal()
       await this.options.store.advance("idle")
@@ -376,7 +377,7 @@ export class ConversationSlackAdapter {
     }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prompt, id: dispatchPromptID(reservation.reservation.reservationID),
+        sessionID, text: prepared.immediate, id: dispatchPromptID(reservation.reservation.reservationID),
         delivery: "queue",
         metadata: this.options.startup?.(sessionID, reservation.reservation.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
@@ -388,7 +389,6 @@ export class ConversationSlackAdapter {
       await this.options.deliver({ type: "error", message: `prompt dispatch outcome is unknown; reservation retained: ${this.errorMessage(error)}` }).catch(() => {})
       return Response.json({ ok: true, unconfirmed: true })
     }
-    accepted = true
     imageAttachment = undefined
     await this.options.admissions.recordAccepted(baseline, "acknowledged")
     if (input.eventID) await this.options.store.markTombstone(input.eventID).catch(() => {})
@@ -504,12 +504,6 @@ export class ConversationSlackAdapter {
     })
   }
 
-  private stripMention(text: string): string {
-    const botUserId = this.options.env().SLACK_BOT_USER_ID
-    if (!botUserId) return text.trim()
-    return text.replace(new RegExp(`<@${botUserId}>`, "g"), "").trim()
-  }
-
   async slack(method: string, body: Record<string, unknown>, attempt = 0, history?: HistoryBudget): Promise<Record<string, any>> {
     const token = this.options.env().SLACK_BOT_TOKEN
     if (!token) throw new Error("SLACK_BOT_TOKEN is not configured")
@@ -616,17 +610,19 @@ export class ConversationSlackAdapter {
     threadTs?: string
     text: string
     user?: string
-  }): Promise<string> {
-    // Memory and Slack context are independent reads; one round trip, not two.
-    const [history, memory] = await Promise.all([
+  }) {
+    const [history, memory, workspace] = await Promise.all([
       initialSlackHistory(input, this.options.env().SLACK_BOT_USER_ID ?? "", this.slack.bind(this)),
       this.memoryContext(input.user),
+      this.workspaceBrief(),
     ])
     const prompt = slackHistoryPrompt(input, history, Boolean(this.options.history))
-    // Soul, then memory, then the workspace brief, then the message: stability
-    // first, so the volatile part of the prompt stays at the end.
-    const remembered = renderMemoryContext(memory)
-    return [remembered, await this.workspaceBrief(), this.secureAccessBrief(prompt)].filter((block) => block.length > 0).join("\n\n")
+    const message = this.secureAccessBrief(prompt)
+    const compose = (notes: MemoryContext | undefined) =>
+      [renderMemoryContext(notes), workspace, message].filter(Boolean).join("\n\n")
+    // FIFO replays the persisted text verbatim. Keep the soul, but never freeze
+    // revocable notes into a queued turn or its digest.
+    return { immediate: compose(memory), queued: compose(memory && { team: [], user: [] }) }
   }
 
   private secureAccessBrief(prompt: string): string {

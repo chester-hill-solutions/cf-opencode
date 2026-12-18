@@ -783,6 +783,10 @@ Slack controls are handled directly, before any model prompt or budget admission
 | `!cancel` | Skip the waiting question |
 | `!setup` / `!connect` | Open provider/account setup; never paste credentials into Slack |
 | `!usage` | Show reported workspace spend, reserved amounts and the daily budget |
+| `!memory` | List team notes and, in a one-to-one DM, your personal notes |
+| `!remember [team] <text>` | Save a personal note in a one-to-one DM or use `team` to share it |
+| `!forget [team] <n>` | Preview the numbered note without deleting it. Personal notes require a one-to-one DM. |
+| `!forget [team] <n> confirm <id>` | Copy the full command from the preview to delete that note. If the position or ID no longer matches, run `!memory` and preview again. |
 
 Unknown `!` commands return help instead of being sent to a model. Model changes
 and session switches wait for unfinished work and usage settlement. Selecting a

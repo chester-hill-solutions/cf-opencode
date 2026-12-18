@@ -171,6 +171,28 @@ function matchesScope(row: SlackContextMessage, scope: SlackHistoryOptions): row
   return row.ts === root || earlier(root, row.ts)
 }
 
+function normalizeSlackText(text: string, mention: string | RegExp | undefined): string {
+  return (mention ? text.replaceAll(mention, "") : text).trim()
+}
+
+export function stripSlackMention(text: string, botUserId: string | undefined): string {
+  return normalizeSlackText(text, botUserId ? `<@${botUserId}>` : undefined)
+}
+
+export interface SlackCommand {
+  name: string
+  args: string
+}
+
+/** Parse a leading bang command; unknown names are retained for safe rejection. */
+export function parseSlackCommand(text: string): SlackCommand | undefined {
+  const match = text.trim().match(/^!([\w.-]+)(?:\s+([\s\S]*))?$/)
+  if (!match) return undefined
+  let name = (match[1] ?? "").toLowerCase()
+  if (name === "help.") name = "help"
+  return { name, args: (match[2] ?? "").trim() }
+}
+
 function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackHistoryOptions) {
   if (row.bot_id || row.subtype || row.user === botUserId) return
   if (scope) {
@@ -178,9 +200,19 @@ function historyLine(row: SlackContextMessage, botUserId: string, scope?: SlackH
     if (!earlier(row.ts, scope.excludeTs)) return
     if (!priorEdit(row.edited, row.ts, scope.excludeTs)) return { partial: true }
   }
-  const text = row.text?.replace(/\s+/g, " ").trim()
+  const text = historyText(row.text)
   if (!text) return
   return { text: text.slice(0, 500), partial: text.length > 500 }
+}
+
+function historyText(raw: string | undefined) {
+  if (!raw) return
+  // We don't know which bot handled an old message. Remove mentions anywhere
+  // for recognition only; live routing still strips just the configured bot.
+  const candidate = normalizeSlackText(raw, /<@[\w-]+(?:\|[^<>]+)?>/g)
+  const command = parseSlackCommand(candidate)
+  if (command && ["remember", "memory", "forget"].includes(command.name)) return
+  return raw.replace(/\s+/g, " ").trim()
 }
 
 function renderHistory(

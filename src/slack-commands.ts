@@ -19,7 +19,7 @@ import {
   type Form,
   type FormAnswer,
 } from "./slack-forms"
-import type { MemoryEntry, MemoryScope } from "./memory"
+import type { MemoryEntry, MemoryScope, MemorySelection } from "./memory"
 import type { TurnObservation } from "./turn-observation"
 import { workAttentionLabel, workProgressLabel, type SettlementStatus, type TurnRetryStatus, type WorkAttention, type WorkProgress } from "./work-progress"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
@@ -72,7 +72,7 @@ export interface SlackCommandServices {
     personal?: boolean
     context(): Promise<{ team: MemoryEntry[]; user: MemoryEntry[] }>
     remember(scope: MemoryScope, text: string): Promise<MemoryResult>
-    forget(scope: MemoryScope, index: number): Promise<MemoryResult>
+    forget(selection: MemorySelection): Promise<MemoryResult>
   }
   reply(text: string): Promise<void>
   setupUrl: string
@@ -105,7 +105,7 @@ const HELP = [
   "• `!leave` — detach this thread; in DMs, use `!new` for a fresh session",
   "• `!usage` — show usage information",
   "• `!remember <text>` — keep a personal note in a DM; `!remember team <text>` keeps it for everyone",
-  "• `!memory` — list what is remembered; `!forget [team] <n>` removes one entry",
+  "• `!memory` — list notes; `!forget [team] <n>` previews a note and gives a confirmation command",
   "• Workspace first — durable projects, scripts, analysis, documents and prototypes may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote.",
   "• `!workspace` — show retention and name; persistent is the default",
   "• `!workspace persistent [name]` / `!workspace disposable [name]` — name or change retention in place; files and session are preserved",
@@ -556,13 +556,13 @@ async function replyMemory(_name: string, _args: string, services: SlackCommandS
   const { team, user } = await memory.context()
   if (!memory.personal) {
     await reply([memorySection("Team", team) || "No team notes yet.",
-      "`!remember team <text>` adds a team note; `!forget team <n>` removes one.", PERSONAL_DM].join("\n"))
+      "`!remember team <text>` adds a team note; `!forget team <n>` previews removal.", PERSONAL_DM].join("\n"))
     return
   }
   const lines = ["*Memory*"]
   if (!team.length && !user.length) lines.push("Nothing is remembered yet.")
   lines.push(memorySection("Team", team), memorySection("You", user))
-  lines.push("`!remember <text>` adds a note; `!remember team <text>` shares it. `!forget <n>` removes one.")
+  lines.push("`!remember <text>` adds a note; `!remember team <text>` shares it. `!forget [team] <n>` previews removal.")
   await reply(lines.filter((line) => line.length > 0).join("\n"))
 }
 
@@ -576,18 +576,26 @@ async function replyForget(_name: string, args: string, services: SlackCommandSe
   const memory = await requireMemory(services, reply, target?.scope ?? "user")
   if (!memory) return
   if (!target) {
-    await reply("Use `!forget <n>` or `!forget team <n>`, where n is the number `!memory` shows.")
+    await reply("Run `!memory` to refresh. Preview with `!forget [team] <n>`, where n is the number shown, then copy the full confirmation command.")
     return
   }
-  const result = await memory.forget(target.scope, target.index)
+  const { scope, index, expectedId } = target
+  if (!expectedId) {
+    const entry = (await memory.context())[scope][index - 1]
+    if (!entry) return reply("No note at that position. Run `!memory` to refresh.")
+    const command = `!forget ${scope === "team" ? "team " : ""}${index} confirm ${entry.id}`
+    return reply(`Remove this ${scope === "team" ? "team" : "personal"} note? ${mrkdwnEscape(entry.text)}\nTo confirm, send \`${command}\`.`)
+  }
+  const result = await memory.forget({ scope, index, expectedId })
   await reply(result.ok ? `🧽 Forgot: ${result.entry.text}` : `⚠️ ${result.error}`)
 }
 
-function forgetTarget(args: string): { scope: MemoryScope; index: number } | undefined {
-  const match = /^(?:(team)\s+)?(\d{1,3})$/i.exec(args.trim())
+function forgetTarget(args: string) {
+  const match = /^(?:(team)\s+)?(\d{1,3})(?:\s+confirm\s+([a-z0-9_-]+))?$/i.exec(args.trim())
   const index = Number(match?.[2])
-  if (!match?.[2] || !Number.isSafeInteger(index) || index < 1) return undefined
-  return { scope: match[1] ? "team" : "user", index }
+  if (!match || index < 1) return undefined
+  const scope: MemoryScope = match[1] ? "team" : "user"
+  return { scope, index, expectedId: match[3] }
 }
 
 async function replyForm(name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {

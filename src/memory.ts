@@ -14,6 +14,7 @@ export type MemoryScope = "team" | "user"
 export interface MemoryStorage {
   get<T>(key: string): Promise<T | undefined>
   put(key: string, value: unknown): Promise<void>
+  transaction?<T>(callback: (txn: MemoryStorage) => Promise<T>): Promise<T>
 }
 
 export interface MemoryEntry {
@@ -57,7 +58,17 @@ export async function readMemory(storage: MemoryStorage): Promise<MemoryStore> {
   }
 }
 
-export async function addMemory(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
+// Input gates protect separate requests, but mutations in one event can overlap.
+// Simple get/put adapters must provide their own single-writer ordering.
+function mutate<T>(storage: MemoryStorage, operation: (txn: MemoryStorage) => Promise<T>): Promise<T> {
+  return storage.transaction ? storage.transaction(operation) : operation(storage)
+}
+
+export function addMemory(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
+  return mutate(storage, txn => appendEntry(txn, input))
+}
+
+async function appendEntry(storage: MemoryStorage, input: MemoryInput): Promise<MemoryEntry> {
   const text = checkedText(input.text)
   const user = scopeUser(input.scope, input.user)
   const store = await readMemory(storage)
@@ -81,17 +92,22 @@ export async function addMemory(storage: MemoryStorage, input: MemoryInput): Pro
   return entry
 }
 
-/** Forget one entry by its 1-based position in the list the user was shown. */
-export async function forgetMemory(
-  storage: MemoryStorage,
-  input: { scope: MemoryScope; index: number; user?: string },
-): Promise<MemoryEntry | undefined> {
+export type MemorySelection = { scope: MemoryScope; index: number; expectedId: string }
+type ForgetInput = MemorySelection & { user?: string }
+const REFRESH_MEMORY = "Note not confirmed. Run `!memory` and preview `!forget` again."
+
+/** Check position and identity together inside the mutation transaction. */
+export function forgetMemory(storage: MemoryStorage, input: ForgetInput): Promise<MemoryEntry | undefined> {
+  return mutate(storage, txn => removeEntry(txn, input))
+}
+
+async function removeEntry(storage: MemoryStorage, input: ForgetInput): Promise<MemoryEntry | undefined> {
   const user = scopeUser(input.scope, input.user)
   const store = await readMemory(storage)
   const target = input.scope === "team" ? store.team : store.users[user] ?? []
   const removed = target[input.index - 1]
-  if (!removed) return undefined
-  const remaining = target.filter((entry) => entry.id !== removed.id)
+  if (!removed || !input.expectedId || removed.id !== input.expectedId) return undefined
+  const remaining = target.filter((_, index) => index !== input.index - 1)
   const next: MemoryStore = input.scope === "team"
     ? { ...store, team: remaining }
     : { ...store, users: { ...store.users, [user]: remaining } }
@@ -170,7 +186,7 @@ function refuseUnsafe(text: string): void {
 
 type MemoryAction =
   | { action: "remember"; scope: MemoryScope; text: string; user?: string; by?: string }
-  | { action: "forget"; scope: MemoryScope; index: number; user?: string }
+  | ({ action: "forget" } & ForgetInput)
 
 /** HTTP surface inside the Settings DO: the only writer of stored memory. */
 export async function memoryRoute(storage: MemoryStorage, request: Request): Promise<Response> {
@@ -178,11 +194,11 @@ export async function memoryRoute(storage: MemoryStorage, request: Request): Pro
   if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 })
   const body = await request.json().catch(() => undefined)
   const action = parseMemoryAction(body)
-  if (!action) return Response.json({ error: "invalid memory request" }, { status: 400 })
+  if (!action) return invalidMemoryRequest(body)
   try {
     if (action.action === "remember") return Response.json({ entry: await addMemory(storage, action) })
     const entry = await forgetMemory(storage, action)
-    return entry ? Response.json({ entry }) : Response.json({ error: "no entry at that position" }, { status: 404 })
+    return entry ? Response.json({ entry }) : Response.json({ error: REFRESH_MEMORY }, { status: 404 })
   } catch (error) {
     if (error instanceof MemoryRejected) return Response.json({ error: error.message }, { status: 400 })
     throw error
@@ -193,6 +209,11 @@ async function memoryView(storage: MemoryStorage, user: string | undefined) {
   const store = await readMemory(storage)
   if (!user || !USER_ID.test(user)) return { team: store.team, user: [] as MemoryEntry[], usage: { team: memoryUsage(store, "team") } }
   return { team: store.team, user: store.users[user] ?? [], usage: { team: memoryUsage(store, "team"), user: memoryUsage(store, "user", user) } }
+}
+
+function invalidMemoryRequest(body: unknown): Response {
+  const error = isRecord(body) && body.action === "forget" ? REFRESH_MEMORY : "invalid memory request"
+  return Response.json({ error }, { status: 400 })
 }
 
 function parseMemoryAction(body: unknown): MemoryAction | undefined {
@@ -206,12 +227,15 @@ function parseMemoryAction(body: unknown): MemoryAction | undefined {
   if (body.action === "remember") {
     return typeof body.text === "string" ? { action: "remember", scope, text: body.text, ...identity } : undefined
   }
-  const index = forgetIndex(body.index)
-  return index === undefined ? undefined : { action: "forget", scope, index, ...identity }
+  const selection = forgetSelection(body, scope)
+  return selection ? { action: "forget", ...selection, ...identity } : undefined
 }
 
-function forgetIndex(value: unknown): number | undefined {
-  return Number.isSafeInteger(value) && (value as number) > 0 ? value as number : undefined
+function forgetSelection(body: Record<string, unknown>, scope: MemoryScope): MemorySelection | undefined {
+  const { action, index, expectedId } = body
+  if (action !== "forget" || typeof expectedId !== "string" || !expectedId) return undefined
+  if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1) return undefined
+  return { scope, index, expectedId }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

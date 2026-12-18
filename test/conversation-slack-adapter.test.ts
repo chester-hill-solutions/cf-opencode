@@ -194,11 +194,11 @@ describe("ConversationSlackAdapter delivery controls", () => {
     const remember = vi.fn(async () => ({ ok: true, entry }))
     const forget = vi.fn(async () => ({ ok: true, entry }))
     const f = fixture({ memory: { context, remember, forget } })
-    for (const text of ["!memory", "!remember personal-marker", "!forget 1"]) {
+    for (const text of ["!memory", "!remember personal-marker", "!forget 1", "!forget 1 confirm u1"]) {
       const input = event(text, text)
       await f.adapter.onEvent({ ...input, event: { ...input.event, user: "U1", channel_type } })
     }
-    expect(f.replies).toHaveLength(3)
+    expect(f.replies).toHaveLength(4)
     expect(f.replies[0]).toContain("team-marker")
     expect(f.replies.join(" ")).not.toContain("personal-marker")
     expect(context).toHaveBeenCalledWith(undefined)
@@ -218,10 +218,10 @@ describe("ConversationSlackAdapter delivery controls", () => {
       type: "message", channel: "D1", channel_type: "im", user: "U1", ts: "2.0", thread_ts: "1.0",
     }
     delete message[missing]
-    for (const [i, text] of ["!memory", "!remember personal-marker", "!forget 1", "hello"].entries()) {
+    for (const [i, text] of ["!memory", "!remember personal-marker", "!forget 1", "!forget 1 confirm u1", "hello"].entries()) {
       await f.adapter.onEvent({ eventID: "event-" + i, event: { ...message, text } })
     }
-    expect(f.replies).toHaveLength(3)
+    expect(f.replies).toHaveLength(4)
     expect(f.replies[0]).toContain("team-marker")
     expect(f.replies.join(" ")).not.toContain("personal-marker")
     expect(remember).not.toHaveBeenCalled()
@@ -233,7 +233,7 @@ describe("ConversationSlackAdapter delivery controls", () => {
   })
 
   test("binds personal commands to the sender and matching DM destination", async () => {
-    const entry = { id: "u1", text: "personal-marker", at: 1 }
+    const entry = { id: crypto.randomUUID(), text: "personal-marker", at: 1 }
     const context = vi.fn(async () => ({ team: [], user: [entry] }))
     const remember = vi.fn(async () => ({ ok: true, entry }))
     const forget = vi.fn(async () => ({ ok: true, entry }))
@@ -244,10 +244,17 @@ describe("ConversationSlackAdapter delivery controls", () => {
     for (const text of ["!remember personal-marker", "!memory", "!forget 1"]) {
       await f.adapter.handleControl(text, input, { channel: "D1" })
     }
+    expect(forget).not.toHaveBeenCalled()
+    const command = f.replies.at(-1)?.match(/`(!forget [^`]+)`/)?.[1]
+    expect(command).toBe(`!forget 1 confirm ${entry.id}`)
     expect(context).toHaveBeenLastCalledWith("U1")
+    context.mockClear()
+    await f.adapter.handleControl(command ?? "", input, { channel: "D1" })
+    expect(context).not.toHaveBeenCalled()
     expect(remember).toHaveBeenCalledWith("user", entry.text, "U1")
-    expect(forget).toHaveBeenCalledWith("user", 1, "U1")
-    expect(f.replies.slice(1).filter(text => text.includes(entry.text))).toHaveLength(3)
+    expect(forget).toHaveBeenCalledTimes(1)
+    expect(forget).toHaveBeenCalledWith({ scope: "user", index: 1, expectedId: entry.id }, "U1")
+    expect(f.replies.slice(1).filter(text => text.includes(entry.text))).toHaveLength(4)
   })
 
   test("puts soul, then team, then user memory ahead of the DM as quoted data", async () => {
@@ -403,7 +410,8 @@ describe("Slack history source on an admitted turn", () => {
 
   test.each(["busy", "startup", "context"])("binds a queued reply to the event on %s fallback", async failure => {
     const owner = "tenant:one:agent:agent:C1:" + root
-    const f = fixture({ conversationKey: () => owner })
+    const memory = { context: async () => ({ team: [{ id: "t", text: "revocable-marker", at: 1 }], user: [] }) }
+    const f = fixture({ conversationKey: () => owner, memory })
     if (failure === "busy") vi.spyOn(f.options.admissions, "claim").mockResolvedValue(false)
     if (failure === "startup") vi.spyOn(f.options.sessions, "ensure").mockRejectedValue(new Error("startup unavailable"))
     if (failure === "context") {
@@ -414,6 +422,7 @@ describe("Slack history source on an admitted turn", () => {
     const result = await f.adapter.onEvent({ ...input, replyTs: root, event: { ...input.event, thread_ts: root } })
     expect(await result.json()).toEqual({ ok: true, queued: true, queueResult: { kind: "enqueued", position: 1, depth: 1, limit: 5 } })
     expect(enqueue).toHaveBeenCalledOnce()
+    expect(enqueue.mock.calls[0]?.[0]).not.toContain("revocable-marker")
     const first = enqueue.mock.calls[0]?.[2]?.turn
     const expected = { ...source, key: owner, threadTs: root }
     expect(first).toHaveProperty("slackHistorySource", expected)
@@ -509,7 +518,8 @@ function historyFixture(respond: (attempt: number) => Response | Promise<Respons
     expect(prompt.split(currentMessage)).toHaveLength(2)
     expect(prompt).toContain(`<message>\n${currentMessage}\n</message>`)
     expect(prompt).toContain(`status="${result}"`)
-    expect(prompt).toContain("Team memory")
+    expect(prompt).toContain("<soul>")
+    expect(prompt.includes("Team memory")).toBe(!queued)
     expect(prompt).not.toContain("personal-marker")
     expect(prompt).toContain("Never ask for them in a Slack message or DM or accept them from conversation history")
     expect(prompt).not.toMatch(/synthetic-token|private failure|slack_history|fetch_slack|can (?:fetch|retrieve) more/i)

@@ -4,8 +4,10 @@ import {
   formatSlackContext,
   formatSlackHistory,
   mrkdwnEscape,
+  stripSlackMention,
   verifySlackSignature,
 } from "../src/adapters/slack"
+import { parseSlackCommand } from "../src/slack-command-format"
 
 async function sign(secret: string, timestamp: string, body: string): Promise<string> {
   const encoder = new TextEncoder()
@@ -98,6 +100,56 @@ describe("text helpers", () => {
 describe("formatSlackHistory", () => {
   const channel = { channel: "C1", botUserId: "UBOT", excludeTs: "10.1" }
   const thread = { ...channel, threadTs: "9.5" }
+
+  test("does not reintroduce memory commands as quoted history", () => {
+    const rows = [
+      { ts: "1", text: "!remember owner-454" },
+      { ts: "2", text: "<@UBOT> !REMEMBER team shared-454" },
+      { ts: "3", text: "!forget 1 confirm private-id" },
+      { ts: "4", text: "ordinary message" },
+    ]
+    expect(formatSlackHistory(rows, channel)).toEqual({ text: "someone: ordinary message", partial: false })
+  })
+
+  test.each(["", "UNEW"])("ignores historical command mentions with current bot %s", botUserId => {
+    const rows = [
+      { ts: "9.5", text: "<@UOLD> !remember team removed-marker" },
+      { ts: "9.6", text: "<@UOLD|previous>\n!REMEMBER personal-marker" },
+      { ts: "9.7", text: "<@UOLD> <@UOTHER> !forget 1 confirm private-id" },
+      { ts: "9.8", text: "<@UOLD> please explain !remember" },
+      { ts: "9.9", text: "<@UOLD> !remembered yesterday" },
+    ]
+    for (const scope of [channel, thread]) {
+      expect(formatSlackHistory(rows, { ...scope, botUserId })).toEqual({
+        text: "someone: <@UOLD> please explain !remember\nsomeone: <@UOLD> !remembered yesterday", partial: false,
+      })
+    }
+  })
+
+  test.each(["!remember team marker", "!REMEMBER private", "!memory", "!forget team 1 confirm note-id", "!forget 1"])(
+    "excludes every live mention position in %s from both history windows", command => {
+      const parsed = parseSlackCommand(command)
+      expect(parsed).toBeDefined()
+      for (let at = 0; at <= command.length; at++) {
+        const text = command.slice(0, at) + "<@UOLD>" + command.slice(at)
+        expect(parseSlackCommand(stripSlackMention(text, "UOLD"))).toEqual(parsed)
+        for (const botUserId of ["", "UNEW", "UOLD"]) {
+          for (const scope of [channel, thread]) {
+            expect(formatSlackHistory([{ ts: "9.6", text }], { ...scope, botUserId })).toEqual({ text: "", partial: false })
+          }
+        }
+      }
+    },
+  )
+
+  test("keeps live targeting exact and preserves prose containing mention-split command examples", () => {
+    const command = "!rem<@UOLD>ember<@UOLD> marker"
+    for (const bot of [undefined, "UNEW"]) {
+      expect(parseSlackCommand(stripSlackMention(command, bot))).toBeUndefined()
+    }
+    const text = "Explain " + command
+    expect(formatSlackHistory([{ ts: "9.6", text }], channel).text).toBe("someone: " + text)
+  })
 
   test("compares seconds and fractions exactly, excluding equivalent timestamps and later messages", () => {
     const rows = [
