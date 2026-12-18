@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
+import { readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { exportWorkspaceObjects } from "./backup.mjs"
@@ -467,6 +467,62 @@ test("floor head lock refuses live owners and recovers stale dead-pid locks", as
   await expect(stat(lockPath)).rejects.toThrow()
   const head = JSON.parse(await readFile(join(dir, "floor-head.json"), "utf8"))
   expect(head.entries.length).toBe(1)
+})
+
+test("head byte bound refuses overflow before replacing a readable near-bound head", async () => {
+  const dir = await newHeadDir()
+  const headStore = openFloorHeadStore(dir)
+  const headPath = join(dir, "floor-head.json")
+  const scope = {
+    tenantID: FIXTURE_IDS.tenantID, workspaceID: FIXTURE_IDS.workspaceID, ledgerScope: FIXTURE_IDS.ledgerScope,
+  }
+  const deletionInventory = Array.from({ length: 64 }, (_, index) => ({
+    deletionID: `d0000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, "0")}`,
+    target: "t".repeat(128),
+    deletedAt: FIXTURE_TIMES.issuedAt - 1000 - index,
+  }))
+  const acknowledgedReceiptIDs = Array.from({ length: 64 }, (_, index) =>
+    `c0000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, "0")}`)
+  const makeEntry = (sequence, previousFloorDigest) => ({
+    tenantID: scope.tenantID, workspaceID: scope.workspaceID, ledgerScope: scope.ledgerScope,
+    sequence, floorDigest: custodyDigest({ syntheticHead: sequence }),
+    previousFloorDigest: sequence === 1 ? null : previousFloorDigest,
+    bounds: {
+      ledgerHighWater: sequence, receiptBound: 64, deletionBound: 64,
+      retentionExpiresAt: FIXTURE_TIMES.retentionExpiresAt,
+    },
+    deletionInventory: clone(deletionInventory), acknowledgedReceiptIDs: [...acknowledgedReceiptIDs],
+    acceptedAt: FIXTURE_TIMES.now + sequence,
+  })
+  let previousFloorDigest = null
+  let accepted = 0
+  let failure
+  for (let sequence = 1; sequence <= 40; sequence++) {
+    const entry = makeEntry(sequence, previousFloorDigest)
+    let bytesBefore = null
+    if (accepted > 0) bytesBefore = await readFile(headPath)
+    try {
+      const result = headStore.append(entry)
+      expect(result.appended).toBe(true)
+      expect(result.entry.sequence).toBe(sequence)
+      previousFloorDigest = entry.floorDigest
+      accepted += 1
+    } catch (error) {
+      failure = error
+      expect(error.message).toMatch(/byte limit/)
+      if (bytesBefore !== null) expect(await readFile(headPath)).toEqual(bytesBefore)
+      break
+    }
+  }
+  expect(failure).toBeDefined()
+  expect(accepted).toBeGreaterThan(1)
+  const headBytes = await readFile(headPath)
+  expect(headBytes.byteLength).toBeLessThanOrEqual(256 * 1024)
+  expect(headBytes.byteLength).toBeGreaterThan(200 * 1024)
+  const parsed = JSON.parse(headBytes.toString("utf8"))
+  expect(parsed.entries.length).toBe(accepted)
+  expect(headStore.read(scope)?.sequence).toBe(accepted)
+  expect(await readdir(dir)).toEqual(["floor-head.json"])
 })
 
 test("stop evidence fences and record timelines are strictly ordered", async () => {

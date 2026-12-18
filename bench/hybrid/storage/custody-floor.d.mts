@@ -198,7 +198,8 @@ export interface CustodyFloorHeadEntryV1 extends CustodyScopeFields {
 export interface CustodyFloorHeadStore {
   readonly root: string
   read(scope: CustodyScopeFields): CustodyFloorHeadEntryV1 | null
-  /** Owner-locked append under a private lock file; same-floor concurrent appends are idempotent. */
+  /** Owner-locked append under a private lock file; same-floor concurrent appends are idempotent.
+   * Refuses before replacement when the serialized head would exceed the 256 KiB byte bound. */
   append(
     entry: Omit<CustodyFloorHeadEntryV1, "format" | "version" | "previousEntryDigest">,
   ): { entry: CustodyFloorHeadEntryV1; appended: boolean }

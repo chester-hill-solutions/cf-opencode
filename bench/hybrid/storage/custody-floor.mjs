@@ -2,7 +2,8 @@
 // No production runtime wiring, Cloudflare surface, network call or independent custody claim.
 import { randomUUID } from "node:crypto"
 import {
-  closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync,
+  writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
 import { decryptBytes } from "../../../src/archive-crypto.ts"
@@ -22,6 +23,7 @@ export {
 } from "./custody-floor-schema.mjs"
 
 const HEAD_LOCK_FILE = "floor-head.lock"
+const HEAD_RECOVERY_FILE = "floor-head.recovery.lock"
 const MAX_LOCK_BYTES = 512
 
 function readHeadFile(file) {
@@ -43,8 +45,12 @@ function syncDirectory(path) {
 
 function writeHeadFile(root, file, state) {
   validateHeadState(state)
+  const body = `${JSON.stringify(state)}\n`
+  if (Buffer.byteLength(body, "utf8") > MAX_HEAD_BYTES) {
+    refuse("verifier floor head would exceed the 256 KiB byte limit")
+  }
   const temporary = join(root, `.floor-head-${process.pid}-${randomUUID()}.tmp`)
-  writeFileSync(temporary, `${JSON.stringify(state)}\n`, { flag: "wx", mode: 0o600 })
+  writeFileSync(temporary, body, { flag: "wx", mode: 0o600 })
   const descriptor = openSync(temporary, "r")
   try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
   try {
@@ -82,47 +88,96 @@ function processIsAlive(pid) {
   catch (error) { return errorCode(error) === "EPERM" }
 }
 
-function acquireHeadLock(root) {
-  const lockPath = join(root, HEAD_LOCK_FILE)
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const token = randomUUID()
-    const body = JSON.stringify({
-      format: CUSTODY_FORMATS.headLock, version: 1, pid: process.pid, token, acquiredAt: Date.now(),
-    })
-    try {
-      writeFileSync(lockPath, body, { flag: "wx", mode: 0o600 })
-      try {
-        const descriptor = openSync(lockPath, "r")
-        try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
-      } catch {
-        rmSync(lockPath, { force: true })
-        refuse("verifier floor head lock could not be persisted")
-      }
-      return { lockPath, token }
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") refuse("verifier floor head lock could not be created")
-      const existing = readLockFile(lockPath)
-      if (!existing) continue
-      if (processIsAlive(existing.pid)) refuse("verifier floor head is locked by another process")
-      const current = readLockFile(lockPath)
-      if (!current || current.token !== existing.token || current.pid !== existing.pid ||
-        current.dev !== existing.dev || current.ino !== existing.ino) {
-        refuse("verifier floor head lock changed during stale recovery")
-      }
-      try { unlinkSync(lockPath) } catch { refuse("stale verifier floor head lock could not be removed") }
-      syncDirectory(root)
-    }
+function writeLockMetadata(path) {
+  const token = randomUUID()
+  const body = JSON.stringify({
+    format: CUSTODY_FORMATS.headLock, version: 1, pid: process.pid, token, acquiredAt: Date.now(),
+  })
+  try {
+    writeFileSync(path, body, { flag: "wx", mode: 0o600 })
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return null
+    refuse("verifier floor head lock could not be created")
   }
-  refuse("verifier floor head is locked")
+  try {
+    const descriptor = openSync(path, "r")
+    try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+  } catch {
+    rmSync(path, { force: true })
+    refuse("verifier floor head lock could not be persisted")
+  }
+  return token
 }
 
-function releaseHeadLock(root, lockPath, token) {
+function releaseVerifiedLock(root, lockPath, token) {
   const current = readLockFile(lockPath)
   if (!current || current.token !== token || current.pid !== process.pid) {
     refuse("verifier floor head lock ownership was lost")
   }
   try { unlinkSync(lockPath) } catch { refuse("verifier floor head lock could not be released") }
   syncDirectory(root)
+}
+
+function withVerifiedLock(root, operation) {
+  const lockPath = join(root, HEAD_RECOVERY_FILE)
+  const token = writeLockMetadata(lockPath)
+  if (!token) refuse("verifier floor head recovery is already in progress; retry later or recover manually")
+  let result
+  let failure
+  try { result = operation() } catch (error) { failure = error }
+  try { releaseVerifiedLock(root, lockPath, token) } catch (error) { if (!failure) failure = error }
+  if (failure) throw failure
+  return result
+}
+
+function recoverStaleHeadLock(root, lockPath, existing) {
+  withVerifiedLock(root, () => {
+    const current = readLockFile(lockPath)
+    if (!current) return
+    if (current.token !== existing.token || current.pid !== existing.pid ||
+      current.dev !== existing.dev || current.ino !== existing.ino) {
+      refuse("stale verifier floor head lock changed before recovery")
+    }
+    const quarantinePath = join(root, `.floor-head-lock-quarantine-${process.pid}-${randomUUID()}`)
+    try { renameSync(lockPath, quarantinePath) }
+    catch (error) {
+      if (errorCode(error) === "ENOENT") return
+      refuse("stale verifier floor head lock could not be quarantined")
+    }
+    let moved
+    try { moved = readLockFile(quarantinePath) }
+    catch { refuse("quarantined verifier floor head lock is malformed; manual intervention required") }
+    if (!moved || moved.token !== existing.token || moved.pid !== existing.pid ||
+      moved.dev !== existing.dev || moved.ino !== existing.ino) {
+      try {
+        linkSync(quarantinePath, lockPath)
+        rmSync(quarantinePath, { force: true })
+        syncDirectory(root)
+      } catch {
+        refuse("quarantined verifier floor head lock differed and could not be restored; manual intervention required")
+      }
+      refuse("stale verifier floor head lock recovery raced with a fresh owner; lock restored")
+    }
+    try { unlinkSync(quarantinePath) } catch { refuse("quarantined stale verifier floor head lock could not be removed") }
+    syncDirectory(root)
+  })
+}
+
+function acquireHeadLock(root) {
+  const lockPath = join(root, HEAD_LOCK_FILE)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const token = writeLockMetadata(lockPath)
+    if (token) return { lockPath, token }
+    const existing = readLockFile(lockPath)
+    if (!existing) continue
+    if (processIsAlive(existing.pid)) refuse("verifier floor head is locked by another process")
+    recoverStaleHeadLock(root, lockPath, existing)
+  }
+  refuse("verifier floor head is locked")
+}
+
+function releaseHeadLock(root, lockPath, token) {
+  releaseVerifiedLock(root, lockPath, token)
 }
 
 function withHeadLock(root, operation) {

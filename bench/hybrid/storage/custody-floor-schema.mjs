@@ -29,6 +29,7 @@ export const CUSTODY_SIGNATURE_TYPES = Object.freeze({
 
 export const HEAD_FILE = "floor-head.json"
 export const MAX_HEAD_BYTES = 256 * 1024
+// Logical entry cap; the writer also enforces MAX_HEAD_BYTES on the serialized head before replacement.
 export const MAX_HEAD_ENTRIES = 256
 const MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
 const MAX_COLLECTION = 64

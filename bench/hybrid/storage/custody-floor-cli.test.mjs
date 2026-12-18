@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
-import { CUSTODY_SYNTHETIC_LABEL, custodyDigest } from "./custody-floor.mjs"
+import { CUSTODY_FORMATS, CUSTODY_SYNTHETIC_LABEL, custodyDigest } from "./custody-floor.mjs"
 import {
   FIXTURE_IDS, FIXTURE_TIMES, FIXTURE_TRUST_ANCHORS, buildFixtureCut, buildTwoCutFixture,
 } from "./custody-floor-fixture.mjs"
@@ -223,4 +223,58 @@ test("concurrent verifier processes serialize competing floor appends without lo
   expect(head.entries.map(entry => entry.sequence)).toEqual([1, 2])
   expect([cuts.b.floorDigest, alternate.floorDigest]).toContain(head.entries[1].floorDigest)
   expect(await readdir(headDir)).toEqual(["floor-head.json"])
+})
+
+test("concurrent stale-lock recovery lets one next floor succeed and refuses the loser cleanly", async () => {
+  const archiveRoot = await newRoot("custody-stale-archive-")
+  const verifierRoot = await newRoot("custody-stale-verifier-")
+  const keyRoot = await newRoot("custody-stale-key-")
+  const cutA = join(archiveRoot, "cut-a")
+  const cutB = join(archiveRoot, "cut-b")
+  const cutAlt = join(archiveRoot, "cut-alt")
+  const alternate = await buildFixtureCut({
+    variant: "B", sequence: 2, generation: 2, previousFloorDigest: cuts.a.floorDigest,
+    revisionID: "e2e2e2e2-2222-4222-8222-222222222222", workspaceData: "cut alternate stale recovery\n",
+  })
+  await writeFixture(cutA, cuts.a)
+  await writeFixture(cutB, cuts.b)
+  await writeFixture(cutAlt, alternate)
+  await writeFile(join(verifierRoot, "trust-anchors.json"), JSON.stringify(FIXTURE_TRUST_ANCHORS))
+  const keyFile = join(keyRoot, "key.json")
+  await writeFile(keyFile, JSON.stringify({ keyID: FIXTURE_IDS.keyID, key: cuts.a.rawArchiveKeyBase64 }))
+  const headDir = join(verifierRoot, "head")
+  await mkdir(headDir, { mode: 0o700 })
+  const headFile = join(headDir, "floor-head.json")
+  const baseOptions = { headDir, keyFile, verifierDir: verifierRoot }
+
+  const acceptA = runCli(cliArgs(cutA, { ...baseOptions, trustOnFirstUse: true }), verifierRoot)
+  expect(acceptA.status).toBe(0)
+  const staleLockPath = join(headDir, "floor-head.lock")
+  await writeFile(staleLockPath, JSON.stringify({
+    format: CUSTODY_FORMATS.headLock, version: 1, pid: 2147483647,
+    token: "stale-recovery-token", acquiredAt: FIXTURE_TIMES.now,
+  }), { mode: 0o600 })
+
+  const [first, second] = await Promise.all([
+    runCliAsync(cliArgs(cutB, baseOptions), verifierRoot),
+    runCliAsync(cliArgs(cutAlt, baseOptions), verifierRoot),
+  ])
+  const statuses = [first.status, second.status].sort((left, right) => left - right)
+  expect(statuses).toEqual([0, 1])
+  const winner = first.status === 0 ? first : second
+  const loser = first.status === 0 ? second : first
+  const winnerFixture = first.status === 0 ? cuts.b : alternate
+  const loserCut = first.status === 0 ? cutAlt : cutB
+  expect(parseReport(winner)).toMatchObject({ status: "verified", floorSequence: 2 })
+  expect(parseReport(loser).status).toBe("refused")
+  const head = JSON.parse(await readFile(headFile, "utf8"))
+  expect(head.entries.map(entry => entry.sequence)).toEqual([1, 2])
+  expect(head.entries[1].floorDigest).toBe(winnerFixture.floorDigest)
+  expect(await readdir(headDir)).toEqual(["floor-head.json"])
+
+  const headAfterWinner = await readFile(headFile, "utf8")
+  const retry = runCli(cliArgs(loserCut, baseOptions), verifierRoot)
+  expect(retry.status).toBe(1)
+  expect(parseReport(retry).reason).toMatch(/stale floor replay|joint rollback|previous|not monotonic/)
+  expect(await readFile(headFile, "utf8")).toBe(headAfterWinner)
 })
