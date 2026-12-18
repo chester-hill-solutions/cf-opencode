@@ -6,6 +6,18 @@ Operational notes for the Cloudflare deployment with strict tenant routing.
 
 ## Private offline installation rehearsal (#475)
 
+For a designated fresh non-Cloudflare Linux host, use the separate
+[clean-host provisioning and qualification acceptance](clean-host-acceptance.md)
+procedure. It defines persistent `aboiteau:aboiteau` account/state
+provisioning, bundle verification/install, rendered versus staged unit
+layouts, Caddy/offline certificate trust, start/enable/check, TLS
+trust/refusal/rate-limit/SSE-heartbeat/disconnect/retention checks,
+restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
+backup/restore with unresolved-hold handling, deletion/teardown, evidence
+collection and the pass/fail/not-run acceptance checklist. That procedure is
+defined now and is **Not run** on a real host until a dedicated host is
+designated and executed.
+
 Use a disposable, unprivileged Linux x64 or arm64 glibc host with egress
 blocked. This fixture serves loopback health and exercises private SQLite
 state. It has **no tenants or accounts**. Stop the foreground process before
@@ -268,7 +280,8 @@ packaged-Linux loopback, supervised lifecycle, systemd activation, dedicated
 and have not been verified on a real host or in hosted CI from this worktree.
 The ordinary test pass still lacks Caddy on `PATH`, so its adapter test skips
 unless the pinned TLS step supplies it. Still open: a hosted-Linux run of the
-activation and Caddy TLS rehearsals, real-host upgrades, plus #452
+activation and Caddy TLS rehearsals, the [real-host clean-host acceptance](clean-host-acceptance.md)
+(persistent account/state, upgrades, backup/restore and teardown), plus #452
 restart/charge, #462, #465, #467, #456 authority and #194 handover.
 
 Outbound services: none during service rehearsal. The bounded CI setup step
