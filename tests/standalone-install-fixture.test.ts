@@ -157,6 +157,8 @@ test("an authorized reader streams SSE, disconnecting and restarting retain acce
     const status = await fetch(listener.conversation + "/turns/" + receipt.turn.id, { headers: reader })
     expect(status.status).toBe(200)
     expect(await status.json()).toMatchObject({ turn: { id: receipt.turn.id, state: "running" } })
+    // Let the observation wake become due so restart exercises the fixture observer client.
+    await new Promise(resolve => setTimeout(resolve, 2200))
     await listener.restart()
     const retained = await fetch(listener.conversation + "/turns/" + receipt.turn.id, { headers: reader })
     expect(retained.status).toBe(200)

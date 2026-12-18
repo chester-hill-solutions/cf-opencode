@@ -86,13 +86,26 @@ export function listen(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>
   })
 }
 
+/** Deterministic idle observation for the synthetic binding: keeps an accepted turn unresolved. */
+function fixtureObservationClient() {
+  const client = {
+    session: {
+      async context() { return [] },
+      async list() { return { data: [] } },
+      async get({ sessionID }: { sessionID: string }) { return { id: sessionID } },
+    },
+    permission: { async list() { return [] } },
+    experimental: { session: { async *log() { yield { type: "log.synced" } } } },
+  }
+  return client as unknown as ReturnType<typeof makeClient>
+}
+
 function fixtureSession(directory: string) {
-  const unavailable = () => { throw new Error("Fixture OpenCode observation is unavailable") }
   return {
     stateDirectory: directory,
     workspaceDirectory: directory,
     observation: {
-      client: unavailable as unknown as () => ReturnType<typeof makeClient>,
+      client: fixtureObservationClient,
       verifyWorkspace: async () => true,
     },
     openCode: {
