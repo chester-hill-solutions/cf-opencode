@@ -103,7 +103,7 @@ const checkExecution: WorkspaceCheckExecution = {
 }
 
 const reviewEvidence: ReviewEvidenceRecord = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   requestID: ACCOUNTABILITY_CHECK_ID,
   repository: "https://github.com/example/repo",
   branch: "work/accountability",
@@ -120,6 +120,7 @@ const reviewEvidence: ReviewEvidenceRecord = {
     provenance: "local_operator", cleanup: "confirmed",
   }],
   delivery: "delivered",
+  failureReason: null,
   commentID: 77,
   commentURL: "https://github.com/example/repo/pull/42#issuecomment-77",
   attempts: 1,
