@@ -211,12 +211,57 @@ trusted controller code rather than a separately signed operator request. The
 map holds at most 256 lifetime associations and replacements; overflow refuses
 before creating a store or writing the map. A stale lock file fails closed
 until cleared.
+
+To keep that mapping out of Worker/DO/D1 and every Cloudflare surface, the
+synthetic local controller exposes it only through
+[`controller-service.ts`](controller-service.ts): a loopback-only
+(`127.0.0.1`) HTTP service started with an explicit controller root and a
+32–256 character bearer token over a per-start random path. Its only
+operations are `POST /admit`, `/resolve`, `/replace` and `/associations`,
+each strict-schema JSON and reusing the store-map functions above. Every
+request requires the bearer token compared by SHA-256 digest in constant
+time; bodies over 64 KiB and responses over 512 KiB are refused; extra
+fields, caller paths, malformed JSON, wrong media types and other paths or
+methods fail closed. Nested identity, binding, repository receipt and
+authorization shapes are validated before dispatch, so malformed nested
+payloads return `400` without touching the mapping or returning a store refusal
+reason; resolve returns only the opaque store ID and association digest, never
+a directory path. Controller refusals return only a bounded reason; unexpected
+errors expose nothing. The service stays a synthetic reference module in this
+rehearsal, not a deployed production service or signing authority.
+
+[`controller-client.ts`](controller-client.ts) is the trusted host/Worker-side
+adapter. It accepts only a validated loopback controller endpoint and token,
+sends one POST per call with manual redirects and a 5 s default (30 s maximum)
+timeout, validates strict response schemas and bounds response bytes, and never
+retries. Every failure throws a typed `ObjectiveControllerError` with a
+discriminated `code` and typed subclasses, so callers can branch without
+matching messages: `ObjectiveControllerConfigurationError` (`invalid_endpoint`,
+`invalid_token`, `invalid_timeout`), `ObjectiveControllerRequestError`
+(`invalid_request`, `request_too_large`), `ObjectiveControllerTimeoutError`,
+`ObjectiveControllerTransportError`, `ObjectiveControllerRedirectError`,
+`ObjectiveControllerStatusError` (carries `status`),
+`ObjectiveControllerResponseError` (`oversized_response`,
+`malformed_response`) and `ObjectiveControllerRefusalError` (carries the bounded
+`reason`, with `Objective store unavailable: <reason>` as its message).
+A timeout or lost reply does not retry and may occur after the controller
+already committed an admit or replace. Safety comes from one bounded attempt,
+idempotent admission returning the existing association (`created: false`) if
+repeated, and replacement requiring explicit authorization of the current
+association digest.
+
 In this synthetic rehearsal the trusted host asks the Worker approval path for
 the verified Conversation identity and sends it with the repository receipt to
-the loopback controller admission command before launch; continuity resolves
-that registered association and refuses when it is absent. The hosted Worker
-adapter does not yet write the controller map because it has no filesystem
-controller binding. Resuming with the same verified identity and binding
+the loopback admission command before launch; the loopback host forwards that
+call through [`controller-client.ts`](controller-client.ts) to the
+authenticated [`controller-service.ts`](controller-service.ts) module owning
+the controller root. Continuity resolves the registered association directly
+from that same controller root and refuses when it is absent. The hosted
+Worker deployment still has no controller filesystem binding and no production
+controller service; the mapping is never stored in Worker, Durable Object or
+D1 storage. Focused checks are `bun test
+tests/repository-controller-service.test.ts tests/repository-store-map.test.ts`.
+Resuming with the same verified identity and binding
 reuses the existing association: seeding reuses an existing HEAD only while it
 equals the original source, an advanced or different tree refuses without
 writes, and an existing conflicting edit intent still fails closed. Resume

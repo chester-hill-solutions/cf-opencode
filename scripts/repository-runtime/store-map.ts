@@ -1,18 +1,25 @@
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, open as openFile, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { z } from "zod"
 import { openObjectiveStow, verifyObjectiveStoreOwner } from "../../bench/hybrid/storage/objective-stow.mjs"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../../src/workspace-repository"
+import {
+  objectiveStoreMapLimit, storeBindingSchema, storeIdentitySchema, storeMapSchema as mapSchema,
+  storeReplacementSchema as replacementSchema, storeUUID as uuid, type ObjectiveStoreAssociation,
+  type ObjectiveStoreBinding, type ObjectiveStoreIdentity, type ObjectiveStoreMap as StoreMap,
+} from "./store-schema"
+
+export { objectiveStoreAssociationSchema, objectiveStoreMapLimit, storeBindingSchema, storeIdentitySchema } from "./store-schema"
+export type {
+  ObjectiveStoreAssociation, ObjectiveStoreBinding, ObjectiveStoreIdentity, ReplacementAuthorization,
+} from "./store-schema"
 
 // The trusted controller owns one durable mapping from the verified
 // Conversation/approval identity and repository binding to the retained
 // Objective store. The mapping names an opaque controller store; it never
 // contains bytes, authority or a caller-supplied path.
 
-const hex64 = z.string().regex(/^[0-9a-f]{64}$/)
-const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+type Association = ObjectiveStoreAssociation
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 type ObjectiveStoreRefusal = Error & { reason: string }
 const refused = (reason: string): ObjectiveStoreRefusal =>
@@ -20,52 +27,7 @@ const refused = (reason: string): ObjectiveStoreRefusal =>
 const isCode = (error: unknown, code: string) =>
   typeof error === "object" && error !== null && "code" in error && error.code === code
 
-export const storeIdentitySchema = z.strictObject({
-  key: z.string().min(1).max(256),
-  tenantID: z.string().min(1).max(128),
-  agentID: z.string().min(1).max(128),
-  ownerHash: hex64,
-  objectiveID: z.string().min(1).max(128),
-  turnID: z.string().regex(/^turn_[a-zA-Z0-9_-]{1,120}$/),
-  approvalSHA256: hex64,
-})
-export type ObjectiveStoreIdentity = z.infer<typeof storeIdentitySchema>
-
-export const storeBindingSchema = z.strictObject({
-  bindingID: uuid,
-  repository: z.string().min(1).max(512),
-  baseBranch: z.string().min(1).max(512),
-  workingBranch: z.string().min(1).max(512),
-  baseCommit: commit,
-  expectedBaseCommit: commit.nullable(),
-})
-export type ObjectiveStoreBinding = z.infer<typeof storeBindingSchema>
-
-const associationSchema = z.strictObject({
-  state: z.enum(["current", "replaced"]),
-  identity: storeIdentitySchema,
-  binding: storeBindingSchema,
-  storeID: uuid,
-  recordedAt: z.int().nonnegative(),
-  associationSHA256: hex64,
-  replaces: hex64.nullable(),
-  replacedBy: hex64.nullable(),
-})
-type Association = z.infer<typeof associationSchema>
-
-export const objectiveStoreMapLimit = 256
-
-const mapSchema = z.strictObject({
-  schemaVersion: z.literal(1),
-  sequence: z.int().nonnegative(),
-  entries: z.array(associationSchema).max(objectiveStoreMapLimit),
-  entriesSHA256: hex64,
-})
-type StoreMap = z.infer<typeof mapSchema>
-
 export type ResolvedObjectiveStore = { storeID: string; directory: string; associationSHA256: string }
-const replacementSchema = z.strictObject({ associationSHA256: hex64 })
-export type ReplacementAuthorization = z.infer<typeof replacementSchema>
 
 export function storeBinding(receipt: WorkspaceRepositoryReceipt): ObjectiveStoreBinding {
   const binding = parseWorkspaceRepositoryReceipt(receipt)
