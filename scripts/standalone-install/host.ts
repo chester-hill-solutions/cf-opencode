@@ -163,12 +163,23 @@ async function reclaimStaleLock(state: string, path: string, observed: string) {
   }
   const moved = await readFile(quarantine, "utf8").catch(() => undefined)
   if (moved !== observed) {
-    await link(quarantine, path).catch(() => undefined)
+    // Never delete a displaced live owner's lock: restore it if the path is
+    // free, otherwise preserve the quarantine file for operator inspection.
+    try { await link(quarantine, path) }
+    catch { throw new Error("Service instance lock changed during reclaim") }
     await unlink(quarantine).catch(() => undefined)
     return false
   }
   await unlink(quarantine).catch(() => undefined)
   return true
+}
+
+async function readExistingLock(path: string) {
+  try { return await readFile(path, "utf8") }
+  catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return undefined
+    throw new Error("Service instance lock is busy or unreadable")
+  }
 }
 
 // Publish the complete token atomically with link(2); a concurrent reader
@@ -189,15 +200,19 @@ export async function acquireInstanceLock(state: string) {
   const path = join(state, "serve.lock")
   const token = process.pid + " " + randomUUID() + "\n"
   for (let attempt = 0; attempt < 4; attempt++) {
-    if (await publishLockToken(state, path, token)) {
-      return {
-        async release() {
-          if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
-        },
+    const existing = await readExistingLock(path)
+    if (existing === undefined) {
+      // Publish only when the lock is absent or after stale reclaim, so a
+      // duplicate holding against a live lock writes nothing to the state dir.
+      if (await publishLockToken(state, path, token)) {
+        return {
+          async release() {
+            if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
+          },
+        }
       }
+      continue
     }
-    const existing = await readFile(path, "utf8").catch(() => undefined)
-    if (existing === undefined) continue
     const parsed = /^(\d+) [0-9a-f-]{36}\n$/.exec(existing)
     if (!parsed) throw new Error("Service instance lock is busy or unreadable")
     if (lockHolderAlive(Number(parsed[1]))) throw new Error("Another instance owns this state directory")

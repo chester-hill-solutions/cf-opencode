@@ -125,7 +125,10 @@ read/execute access to `<root>/current`; then install the rendered unit as
 ownership is not yet rehearsed. `serve` holds an owner-only `serve.lock` in the
 state directory; a dead-holder lock is reclaimed automatically, but if the old
 PID was reused by an unrelated process, remove `serve.lock` only after
-confirming no Aboiteau service is running. The process reads `STATE_DIRECTORY` from
+confirming no Aboiteau service is running. A malformed or unreadable
+`serve.lock` is refused without deletion; crash leftovers named
+`serve.lock.tmp-*` or `serve.lock.stale-*` may be removed once the service is
+stopped. The process reads `STATE_DIRECTORY` from
 the unit and never puts credentials in argv, unit text or logs. Keep the
 listener on 127.0.0.1 only; direct local callers can bypass TLS, so do not
 expose it.

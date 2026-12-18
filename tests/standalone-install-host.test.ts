@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RATE_LIMIT_MAX } from "../src/rate-limit"
@@ -42,6 +42,7 @@ test("the service instance lock refuses a live holder, reclaims a dead one and f
   try {
     await writeFile(path, child.pid + " " + randomUUID() + "\n", { mode: 0o600 })
     await expect(acquireInstanceLock(state)).rejects.toThrow("Another instance owns this state directory")
+    expect(await readdir(state)).toEqual(["serve.lock"])
     child.kill("SIGKILL")
     await child.exited
     const lock = await acquireInstanceLock(state)
@@ -54,6 +55,7 @@ test("the service instance lock refuses a live holder, reclaims a dead one and f
     for (const contents of ["", "not a lock\n", "12 not-a-uuid\n"]) {
       await writeFile(path, contents, { mode: 0o600 })
       await expect(acquireInstanceLock(state)).rejects.toThrow("busy or unreadable")
+      expect(await readdir(state)).toEqual(["serve.lock"])
     }
   } finally {
     child.kill("SIGKILL")
