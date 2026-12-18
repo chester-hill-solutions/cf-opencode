@@ -91,38 +91,48 @@ separate service layout. Do not install those templates during rehearsal.
 The loopback rehearsal writes an owner-only `fixture-binding.json` inside the
 temporary state root and opts in with `ABOITEAU_FIXTURE_BINDING=1`. That profile
 is rehearsal-only: it binds one synthetic `rehearsal` tenant, never a
-production identity, and is refused unless the file is regular, unlinked,
-owned by the current user, mode 0600 and inside the state root. The packaged
+production identity, and is refused unless the state root is a real owner-only
+0700 directory and the file is a regular single-link file owned by the current
+user with mode 0600, opened without following symlinks and rechecked on the
+opened descriptor. The packaged
 binary must serve `GET /health` as 200 `ok`; reject a foreign Host, foreign
 Origin and address-claim headers with 403; return 401 without opening an event
 stream for a missing or wrong bearer token; refuse the reader token on
 `POST /messages` with 403; return 404 for an unknown conversation; stream
-`: connected` and keepalives to an authorized reader; and retain an accepted
+the `: connected` frame (keepalives are not exercised) to an authorized reader; and retain an accepted
 turn across SSE disconnect, SIGTERM (exit 0) and restart, with the SQLite inode
 unchanged and no listener left behind.
 
 `aboiteau service <root>` renders the installed systemd unit from the same
 template as `deploy/standalone/aboiteau.service`: non-root `aboiteau:aboiteau`,
-`StateDirectory=aboiteau`, `WorkingDirectory=/var/lib/aboiteau`,
-`ExecStart=/opt/aboiteau/current/bin/aboiteau` (no arguments),
-`Restart=on-failure`, `TimeoutStopSec=30s`, and systemd address/socket limits
-for loopback `127.0.0.1:8787` only. On a host, install the rendered unit as
+`ExecStart=<root>/current/bin/aboiteau` (no arguments), `Restart=on-failure`,
+`TimeoutStopSec=30s`, and systemd address/socket limits for loopback
+`127.0.0.1:8787` only. For an installer root, `StateDirectory` and
+`WorkingDirectory` are rendered as `<root>/state`, matching the state
+directory the installer initializes; the staged `/opt/aboiteau` template keeps
+`StateDirectory=aboiteau` (`/var/lib/aboiteau`). On a host, provision the
+non-login `aboiteau:aboiteau` account first, install the release tree so that
+account can read and execute `<root>/current`, and ensure `<root>/state` is
+owned by that account; then install the rendered unit as
 `/etc/systemd/system/aboiteau.service`, run `systemctl daemon-reload` and
 `systemctl enable --now aboiteau.service`; check with
 `systemctl status aboiteau.service` (or `is-active`) and
 `journalctl -u aboiteau.service`; stop or restart with `systemctl stop` or
-`systemctl restart`. The process reads `STATE_DIRECTORY` from systemd and
-never puts credentials in argv, unit text or logs. Keep the listener on
-127.0.0.1 only; direct local callers can bypass TLS, so do not expose it.
+`systemctl restart`. Host unit activation with that account and directory
+ownership is not yet rehearsed. The process reads `STATE_DIRECTORY` from
+systemd and never puts credentials in argv, unit text or logs. Keep the
+listener on 127.0.0.1 only; direct local callers can bypass TLS, so do not
+expose it.
 
 The Linux rehearsal statically validates the rendered unit (field checks plus
 `systemd-analyze verify` when present), probes `systemctl`/systemd availability
 and records the result truthfully in its JSON receipt, and qualifies the
 equivalent supervised foreground lifecycle from the unit's
 `ExecStart`/`WorkingDirectory`/`UMask`/`STATE_DIRECTORY`: start, health and SSE,
-a second concurrent instance refused with no second listener, SIGTERM exit 0,
-restart preserving state and inode, and teardown leaving no listener or child.
-It does not start a real systemd unit, so host unit activation remains open.
+a second concurrent instance exiting before any maintenance write while the
+running instance stays healthy and retains its turn, SIGTERM exit 0, restart
+preserving state and inode, and teardown leaving no listener or child. It does
+not start a real systemd unit, so host unit activation remains open.
 
 Qualified so far: macOS unit tests cover the fixture profile validation,
 loopback listener contract and unit rendering; the packaged-Linux loopback and

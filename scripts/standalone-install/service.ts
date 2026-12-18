@@ -32,14 +32,20 @@ function named(value: string, label: string) {
   return value
 }
 
+function stateTarget(value: string) {
+  const target = value.startsWith("/") ? absolute(value, "state directory") : named(value, "state directory")
+  if (!target.startsWith("/") && !directoryName.test(target)) throw new Error("Unsafe state directory")
+  return target
+}
+
 export function renderUnit(options: ServiceUnitOptions) {
   const root = absolute(options.root, "installation root")
   const user = named(options.user ?? "aboiteau", "service user")
   const group = named(options.group ?? "aboiteau", "service group")
-  const stateDirectory = named(options.stateDirectory ?? "aboiteau", "state directory")
-  if (!directoryName.test(stateDirectory)) throw new Error("Unsafe state directory")
+  const stateDirectory = stateTarget(options.stateDirectory ?? "aboiteau")
   if (user === "root" || group === "root") throw new Error("Unprivileged service account required")
-  const workingDirectory = absolute(options.workingDirectory ?? "/var/lib/" + stateDirectory, "working directory")
+  const workingDirectory = absolute(options.workingDirectory ??
+    (stateDirectory.startsWith("/") ? stateDirectory : "/var/lib/" + stateDirectory), "working directory")
   return `[Unit]
 Description=Aboiteau private Fetch controller
 After=local-fs.target
@@ -157,10 +163,14 @@ function accountFindings(entries: UnitEntry[]) {
   return findings
 }
 
+function validStateTarget(state: string) {
+  return state.startsWith("/") ? safePath.test(state) && state !== "/" && !state.endsWith("/") : directoryName.test(state)
+}
+
 function directoryFindings(entries: UnitEntry[], expected: UnitExpectation) {
   const state = single(entries, "Service", "StateDirectory")
-  if (!state || !directoryName.test(state)) return ["Expected StateDirectory name"]
-  const working = expected.workingDirectory ?? "/var/lib/" + state
+  if (!state || !validStateTarget(state)) return ["Expected StateDirectory name or absolute path"]
+  const working = expected.workingDirectory ?? (state.startsWith("/") ? state : "/var/lib/" + state)
   const directory = single(entries, "Service", "WorkingDirectory")
   if (directory !== working || !safePath.test(working)) return ["Expected WorkingDirectory=" + working]
   return []
@@ -199,7 +209,11 @@ export function supervised(unit: string): SupervisedService {
   return {
     executable,
     workingDirectory: checked(single(entries, "Service", "WorkingDirectory"), safePath, "WorkingDirectory"),
-    stateDirectory: checked(single(entries, "Service", "StateDirectory"), directoryName, "StateDirectory"),
+    stateDirectory: (() => {
+      const value = single(entries, "Service", "StateDirectory")
+      if (!value || !validStateTarget(value)) throw new Error("Unsafe StateDirectory")
+      return value
+    })(),
     umask: Number.parseInt(checked(single(entries, "Service", "UMask"), /^0[0-7]{3}$/, "UMask"), 8),
   }
 }

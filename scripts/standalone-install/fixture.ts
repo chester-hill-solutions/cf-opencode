@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
+import { constants } from "node:fs"
 import { writeFileSync } from "node:fs"
-import { lstat, readFile } from "node:fs/promises"
+import { lstat, open } from "node:fs/promises"
 import { resolve } from "node:path"
 import { conversationKey } from "../../src/tenancy"
 
@@ -37,14 +38,26 @@ export function writeFixtureProfile(state: string): FixtureProfile {
   return profile
 }
 
+async function checkedStateDirectory(state: string) {
+  const directory = resolve(state)
+  const entry = await lstat(directory).catch(() => undefined)
+  if (!entry || entry.isSymbolicLink() || !entry.isDirectory() || entry.uid !== process.getuid?.() ||
+    (entry.mode & 0o777) !== 0o700) throw new Error("Unsafe fixture state directory")
+  return directory
+}
+
 /** Load the rehearsal profile only on explicit opt-in from an owner-only file inside the private state directory. */
 export async function readFixtureProfile(state: string): Promise<FixtureProfile> {
   if (process.env[fixtureEnvironment] !== "1") throw new Error("Fixture binding requires explicit rehearsal opt-in")
-  const path = resolve(state, fixtureProfileName)
-  const entry = await lstat(path)
-  if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() ||
-    (entry.mode & 0o7777) !== 0o600 || entry.size > 512) throw new Error("Unsafe fixture profile")
-  const parsed: unknown = JSON.parse(await readFile(path, "utf8"))
-  if (!validProfile(parsed)) throw new Error("Invalid fixture profile")
-  return parsed
+  const path = resolve(await checkedStateDirectory(state), fixtureProfileName)
+  // Open once without following symlinks, then inspect the descriptor.
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => { throw new Error("Unsafe fixture profile") })
+  try {
+    const entry = await handle.stat()
+    if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== process.getuid?.() ||
+      (entry.mode & 0o7777) !== 0o600 || entry.size > 512) throw new Error("Unsafe fixture profile")
+    const parsed: unknown = JSON.parse(await handle.readFile("utf8"))
+    if (!validProfile(parsed)) throw new Error("Invalid fixture profile")
+    return parsed
+  } finally { await handle.close() }
 }

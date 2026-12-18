@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -41,6 +41,20 @@ test("the rehearsal profile is owner-only, opt-in and refuses malformed or unsaf
     await expect(optIn(() => readFixtureProfile(directory))).rejects.toThrow("Invalid")
     await writeFile(path, JSON.stringify({ developerToken: profile.developerToken, readerToken: profile.developerToken }), { mode: 0o600 })
     await expect(optIn(() => readFixtureProfile(directory))).rejects.toThrow("Invalid")
+    await writeFile(path, JSON.stringify(profile), { mode: 0o600 })
+    const duplicate = join(directory, "duplicate.json")
+    await link(path, duplicate)
+    await expect(optIn(() => readFixtureProfile(directory))).rejects.toThrow("Unsafe fixture profile")
+    await rm(duplicate)
+    const target = join(directory, "target.json")
+    await writeFile(target, JSON.stringify(profile), { mode: 0o600 })
+    await rm(path)
+    await symlink(target, path)
+    await expect(optIn(() => readFixtureProfile(directory))).rejects.toThrow("Unsafe fixture profile")
+    await rm(path)
+    await chmod(directory, 0o755)
+    await expect(optIn(() => readFixtureProfile(directory))).rejects.toThrow("Unsafe fixture state directory")
+    await chmod(directory, 0o700)
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 

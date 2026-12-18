@@ -12,6 +12,15 @@ test("the staged systemd unit is exactly the installer's rendered production ser
   expect(unitFindings(staged, { executable: "/opt/aboiteau/current/bin/aboiteau" })).toEqual([])
 })
 
+test("an installer root binds StateDirectory and WorkingDirectory to its state directory", () => {
+  const unit = renderUnit({ root: "/opt/aboiteau", stateDirectory: "/opt/aboiteau/state", workingDirectory: "/opt/aboiteau/state" })
+  expect(unitFindings(unit, { executable: "/opt/aboiteau/current/bin/aboiteau", workingDirectory: "/opt/aboiteau/state" })).toEqual([])
+  expect(supervised(unit).stateDirectory).toBe("/opt/aboiteau/state")
+  expect(unit).toContain("StateDirectory=/opt/aboiteau/state")
+  expect(unit).toContain("WorkingDirectory=/opt/aboiteau/state")
+  expect(() => renderUnit({ root: "/opt/aboiteau", stateDirectory: "/opt/../etc" })).toThrow()
+})
+
 test("the unit runs one direct executable with private state, restart and loopback-only limits", () => {
   const service = supervised(staged)
   expect(service).toEqual({
