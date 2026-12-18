@@ -68,6 +68,8 @@ export interface SlackCommandServices {
   usageText(): Promise<string>
   /** Team and user memory; absent when the harness has no store wired. */
   memory?: {
+    /** Only a one-to-one DM with an identified sender permits personal notes. */
+    personal?: boolean
     context(): Promise<{ team: MemoryEntry[]; user: MemoryEntry[] }>
     remember(scope: MemoryScope, text: string): Promise<MemoryResult>
     forget(scope: MemoryScope, index: number): Promise<MemoryResult>
@@ -102,7 +104,7 @@ const HELP = [
   "• `!new` — start a fresh session",
   "• `!leave` — detach this thread; in DMs, use `!new` for a fresh session",
   "• `!usage` — show usage information",
-  "• `!remember <text>` — keep a note about you; `!remember team <text>` keeps it for everyone",
+  "• `!remember <text>` — keep a personal note in a DM; `!remember team <text>` keeps it for everyone",
   "• `!memory` — list what is remembered; `!forget [team] <n>` removes one entry",
   "• Workspace first — durable projects, scripts, analysis, documents and prototypes may start blank and remain repository-free permanently. Keeping work requires no git initialization, commit or remote.",
   "• `!workspace` — show retention and name; persistent is the default",
@@ -515,9 +517,9 @@ function settlementLines(settlement: SettlementStatus): string[] {
 }
 
 async function replyRemember(_name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const memory = await requireMemory(services, reply)
-  if (!memory) return
   const { scope, text } = rememberScope(args)
+  const memory = await requireMemory(services, reply, scope)
+  if (!memory) return
   if (!text) {
     await reply("Use `!remember <something>` or `!remember team <something>`.")
     return
@@ -530,10 +532,15 @@ async function replyRemember(_name: string, args: string, services: SlackCommand
   await reply(scope === "team" ? `🧠 Remembered for the team: ${result.entry.text}` : `🧠 Noted: ${result.entry.text}`)
 }
 
-/** Memory or an honest refusal; every memory command shares this guard. */
-async function requireMemory(services: SlackCommandServices, reply: Reply): Promise<NonNullable<SlackCommandServices["memory"]> | undefined> {
+const PERSONAL_DM = "Use a one-to-one DM for personal notes."
+
+async function requireMemory(services: SlackCommandServices, reply: Reply, scope: MemoryScope) {
   const memory = services.memory
   if (!memory) await reply("Memory is unavailable here.")
+  else if (scope === "user" && !memory.personal) {
+    await reply(PERSONAL_DM)
+    return
+  }
   return memory
 }
 
@@ -544,9 +551,14 @@ function rememberScope(args: string): { scope: MemoryScope; text: string } {
 }
 
 async function replyMemory(_name: string, _args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const memory = await requireMemory(services, reply)
+  const memory = await requireMemory(services, reply, "team")
   if (!memory) return
   const { team, user } = await memory.context()
+  if (!memory.personal) {
+    await reply([memorySection("Team", team) || "No team notes yet.",
+      "`!remember team <text>` adds a team note; `!forget team <n>` removes one.", PERSONAL_DM].join("\n"))
+    return
+  }
   const lines = ["*Memory*"]
   if (!team.length && !user.length) lines.push("Nothing is remembered yet.")
   lines.push(memorySection("Team", team), memorySection("You", user))
@@ -560,9 +572,9 @@ function memorySection(title: string, entries: MemoryEntry[]): string {
 }
 
 async function replyForget(_name: string, args: string, services: SlackCommandServices, reply: Reply): Promise<void> {
-  const memory = await requireMemory(services, reply)
-  if (!memory) return
   const target = forgetTarget(args)
+  const memory = await requireMemory(services, reply, target?.scope ?? "user")
+  if (!memory) return
   if (!target) {
     await reply("Use `!forget <n>` or `!forget team <n>`, where n is the number `!memory` shows.")
     return

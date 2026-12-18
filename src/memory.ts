@@ -49,7 +49,8 @@ export class MemoryRejected extends Error {}
 const USER_ID = /^[A-Za-z0-9._-]{1,64}$/
 
 export async function readMemory(storage: MemoryStorage): Promise<MemoryStore> {
-  const stored = await storage.get<Partial<MemoryStore>>(MEMORY_KEY).catch(() => undefined)
+  // Only a missing key starts empty. Mutations replace the whole store.
+  const stored = await storage.get<Partial<MemoryStore>>(MEMORY_KEY)
   return {
     team: entries(stored?.team),
     users: usersOf(stored?.users),

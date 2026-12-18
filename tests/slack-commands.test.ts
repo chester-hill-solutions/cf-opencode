@@ -453,10 +453,11 @@ describe("harness-first commands with no execution", () => {
 })
 
 describe("memory commands", () => {
-  const memoryFake = () => {
+  const memoryFake = (personal = true) => {
     const team: MemoryEntry[] = []
     const user: MemoryEntry[] = []
     return {
+      personal,
       context: async () => ({ team, user }),
       remember: async (scope: MemoryScope, text: string) => {
         const entry: MemoryEntry = { id: String(team.length + user.length + 1), text, at: 1 }
@@ -473,6 +474,22 @@ describe("memory commands", () => {
       },
     }
   }
+
+  test("shared commands work cold for team notes and leave personal notes untouched", async () => {
+    const memory = memoryFake(false)
+    await memory.remember("user", "private-marker")
+    const f = fake({ memory, runtime: () => ({ warm: false }) })
+    for (const text of ["!remember team shared", "!memory", "!remember private-new", "!forget 1", "!forget team 1"]) {
+      await handleSlackCommand(text, f.service)
+    }
+    expect(f.replies[1]).toContain("1. shared")
+    expect(f.replies[2]).toContain("DM")
+    expect(f.replies[3]).toContain("DM")
+    expect(f.replies[4]).toContain("Forgot: shared")
+    expect(f.replies.join(" ")).not.toContain("private-")
+    expect(await memory.context()).toMatchObject({ team: [], user: [{ text: "private-marker" }] })
+    expect(f.calls).toEqual([])
+  })
 
   test("stores a personal note by default and a shared one on request", async () => {
     const memory = memoryFake()
