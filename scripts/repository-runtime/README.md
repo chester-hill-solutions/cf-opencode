@@ -222,20 +222,33 @@ each strict-schema JSON and reusing the store-map functions above. Every
 request requires the bearer token compared by SHA-256 digest in constant
 time; bodies over 64 KiB and responses over 512 KiB are refused; extra
 fields, caller paths, malformed JSON, wrong media types and other paths or
-methods fail closed; resolve returns only the opaque store ID and association
-digest, never a directory path. Controller refusals return only a bounded
-reason; unexpected errors expose nothing. The service stays a synthetic
-reference module in this rehearsal, not a deployed production service or
-signing authority.
+methods fail closed. Nested identity, binding, repository receipt and
+authorization shapes are validated before dispatch, so malformed nested
+payloads return `400` without touching the mapping or returning a store refusal
+reason; resolve returns only the opaque store ID and association digest, never
+a directory path. Controller refusals return only a bounded reason; unexpected
+errors expose nothing. The service stays a synthetic reference module in this
+rehearsal, not a deployed production service or signing authority.
 
 [`controller-client.ts`](controller-client.ts) is the trusted host/Worker-side
 adapter. It accepts only a validated loopback controller endpoint and token,
 sends one POST per call with manual redirects and a 5 s default (30 s maximum)
 timeout, validates strict response schemas and bounds response bytes, and never
-retries. A refusal surfaces as `Objective store unavailable: <reason>`;
-timeouts, redirects, non-200 replies, oversized bodies and malformed responses
-throw without side effects. Duplicate admission therefore remains the
-controller's idempotent `created: false` response.
+retries. Every failure throws a typed `ObjectiveControllerError` with a
+discriminated `code` and typed subclasses, so callers can branch without
+matching messages: `ObjectiveControllerConfigurationError` (`invalid_endpoint`,
+`invalid_token`, `invalid_timeout`), `ObjectiveControllerRequestError`
+(`invalid_request`, `request_too_large`), `ObjectiveControllerTimeoutError`,
+`ObjectiveControllerTransportError`, `ObjectiveControllerRedirectError`,
+`ObjectiveControllerStatusError` (carries `status`),
+`ObjectiveControllerResponseError` (`oversized_response`,
+`malformed_response`) and `ObjectiveControllerRefusalError` (carries the bounded
+`reason`, with `Objective store unavailable: <reason>` as its message).
+A timeout or lost reply does not retry and may occur after the controller
+already committed an admit or replace. Safety comes from one bounded attempt,
+idempotent admission returning the existing association (`created: false`) if
+repeated, and replacement requiring explicit authorization of the current
+association digest.
 
 In this synthetic rehearsal the trusted host asks the Worker approval path for
 the verified Conversation identity and sends it with the repository receipt to

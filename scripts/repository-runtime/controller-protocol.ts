@@ -1,6 +1,7 @@
 import { z } from "zod"
 import {
-  objectiveStoreAssociationSchema, objectiveStoreMapLimit, storeHex64, storeUUID,
+  objectiveStoreAssociationSchema, objectiveStoreMapLimit, storeBindingSchema, storeCommit,
+  storeHex64, storeIdentitySchema, storeReplacementSchema, storeUUID,
 } from "./store-schema"
 
 // Bounded contract for the synthetic local Objective-store mapping controller.
@@ -30,19 +31,34 @@ export const objectiveControllerEndpointSchema = z.string().max(256).refine(vali
 export const objectiveControllerOperations = ["admit", "resolve", "replace", "associations"] as const
 export type ObjectiveControllerOperation = (typeof objectiveControllerOperations)[number]
 
+// The repository receipt shape mirrors WorkspaceRepositoryReceipt. The
+// service additionally runs parseWorkspaceRepositoryReceipt before dispatch so
+// branch, URL and commit semantics are rejected as a 400 malformed request.
+export const controllerRepositoryReceiptSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  bindingID: storeUUID,
+  status: z.literal("bound"),
+  repository: z.string().min(1).max(512),
+  baseBranch: z.string().min(1).max(512),
+  workingBranch: z.string().min(1).max(512),
+  baseCommit: storeCommit,
+  expectedBaseCommit: storeCommit.optional(),
+})
+export type ObjectiveControllerRepositoryReceipt = z.infer<typeof controllerRepositoryReceiptSchema>
+
 export const controllerAdmitRequestSchema = z.strictObject({
-  identity: z.unknown(),
-  repository: z.unknown(),
+  identity: storeIdentitySchema,
+  repository: controllerRepositoryReceiptSchema,
 })
 export const controllerResolveRequestSchema = z.strictObject({
-  identity: z.unknown(),
-  binding: z.unknown(),
+  identity: storeIdentitySchema,
+  binding: storeBindingSchema,
 })
 export const controllerReplaceRequestSchema = z.strictObject({
-  identity: z.unknown(),
-  binding: z.unknown(),
-  storeID: z.unknown(),
-  authorization: z.unknown(),
+  identity: storeIdentitySchema,
+  binding: storeBindingSchema,
+  storeID: storeUUID,
+  authorization: storeReplacementSchema,
 })
 export const controllerAssociationsRequestSchema = z.strictObject({})
 

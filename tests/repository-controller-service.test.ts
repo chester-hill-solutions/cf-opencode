@@ -6,7 +6,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
 import {
-  createObjectiveControllerClient, type ObjectiveControllerClient, type ObjectiveControllerFetch,
+  createObjectiveControllerClient, ObjectiveControllerConfigurationError, ObjectiveControllerError,
+  ObjectiveControllerRedirectError, ObjectiveControllerRefusalError, ObjectiveControllerRequestError,
+  ObjectiveControllerResponseError, ObjectiveControllerStatusError, ObjectiveControllerTimeoutError,
+  ObjectiveControllerTransportError, type ObjectiveControllerClient, type ObjectiveControllerErrorCode,
+  type ObjectiveControllerFetch,
 } from "../scripts/repository-runtime/controller-client"
 import {
   objectiveControllerMaxBodyBytes, objectiveControllerMaxResponseBytes,
@@ -165,10 +169,38 @@ test("bounds controller bodies and refuses malformed or path-bearing requests", 
   expect(await readdir(fixture.controller)).toEqual([])
 }), 20_000)
 
+test("refuses malformed nested payloads as bad requests without touching the mapping", () => serviceFixture(async fixture => {
+  const [who, receipt] = [identity(), repository()]
+  const binding = storeBinding(receipt)
+  const storeID = crypto.randomUUID()
+  const cases: Array<[string, unknown]> = [
+    ["/admit", { identity: null, repository: receipt }],
+    ["/admit", { identity: {}, repository: receipt }],
+    ["/admit", { identity: { ...who, extra: true }, repository: receipt }],
+    ["/admit", { identity: who, repository: { ...receipt, bindingID: "not-a-uuid" } }],
+    ["/admit", { identity: who, repository: { ...receipt, extra: true } }],
+    ["/admit", { identity: who, repository: { ...receipt, repository: "not-a-github-url" } }],
+    ["/resolve", { identity: who, binding: [] }],
+    ["/resolve", { identity: who, binding: { ...binding, baseCommit: "short" } }],
+    ["/resolve", { identity: who, binding: { ...binding, extra: true } }],
+    ["/replace", { identity: who, binding, storeID: "not-a-uuid", authorization: { associationSHA256: "a".repeat(64) } }],
+    ["/replace", { identity: who, binding, storeID, authorization: { associationSHA256: "short" } }],
+    ["/replace", { identity: who, binding, storeID, authorization: { associationSHA256: "a".repeat(64), extra: true } }],
+  ]
+  for (const [path, payload] of cases) {
+    const response = await raw(fixture, path, { body: JSON.stringify(payload) })
+    expect(response.status).toBe(400)
+    expect(await response.text()).toBe("")
+  }
+  expect(await readdir(fixture.controller)).toEqual([])
+}), 20_000)
+
 test("refuses absent and substituted associations through the service", () => serviceFixture(async fixture => {
   const [who, receipt] = [identity(), repository()]
   const binding = storeBinding(receipt)
-  await expect(fixture.client.resolve({ identity: who, binding })).rejects.toThrow(/mapping is absent/)
+  const absent = await rejection(fixture.client.resolve({ identity: who, binding }))
+  expect(absent).toBeInstanceOf(ObjectiveControllerRefusalError)
+  expect(absent).toMatchObject({ code: "refusal", status: 409, reason: "mapping is absent" })
   expect(await readdir(fixture.controller)).toEqual([])
   const admitted = await fixture.client.admit({ identity: who, repository: receipt })
   for (const change of [{ tenantID: "other" }, { ownerHash: digest("other") }, { turnID: "turn_other" }]) {
@@ -249,6 +281,24 @@ test("requires explicit authorized replacement and retains the prior association
   expect((await fixture.client.associations()).sequence).toBe(2)
 }), 20_000)
 
+function typedError(error: unknown): ObjectiveControllerError {
+  expect(error).toBeInstanceOf(ObjectiveControllerError)
+  if (!(error instanceof ObjectiveControllerError)) throw new Error("Expected typed controller error")
+  return error
+}
+
+async function rejection(promise: Promise<unknown>): Promise<ObjectiveControllerError> {
+  try { await promise }
+  catch (error) { return typedError(error) }
+  throw new Error("Expected controller rejection")
+}
+
+function thrown(run: () => unknown): ObjectiveControllerError {
+  try { run() }
+  catch (error) { return typedError(error) }
+  throw new Error("Expected controller error")
+}
+
 test("refuses invalid controller service and client configuration", async () => {
   const root = await mkdtemp(join(tmpdir(), "objective-controller-config-"))
   try {
@@ -263,14 +313,17 @@ test("refuses invalid controller service and client configuration", async () => 
     }
   } finally { await rm(root, { recursive: true, force: true }) }
   const endpoint = "http://127.0.0.1:4321/objective-store/v1/" + crypto.randomUUID()
-  for (const options of [
-    { endpoint: endpoint.replace("127.0.0.1", "example.test"), token: "a".repeat(32) },
-    { endpoint: endpoint.replace("http:", "https:"), token: "a".repeat(32) },
-    { endpoint, token: "short" },
-    { endpoint, token: "a".repeat(32), timeoutMs: 0 },
-    { endpoint, token: "a".repeat(32), timeoutMs: 30_001 },
-  ]) {
-    expect(() => createObjectiveControllerClient(options)).toThrow(/configuration is invalid/)
+  const cases = [
+    { options: { endpoint: endpoint.replace("127.0.0.1", "example.test"), token: "a".repeat(32) }, code: "invalid_endpoint", field: "endpoint" },
+    { options: { endpoint: endpoint.replace("http:", "https:"), token: "a".repeat(32) }, code: "invalid_endpoint", field: "endpoint" },
+    { options: { endpoint, token: "short" }, code: "invalid_token", field: "token" },
+    { options: { endpoint, token: "a".repeat(32), timeoutMs: 0 }, code: "invalid_timeout", field: "timeout" },
+    { options: { endpoint, token: "a".repeat(32), timeoutMs: 30_001 }, code: "invalid_timeout", field: "timeout" },
+  ] as const
+  for (const testCase of cases) {
+    const error = thrown(() => createObjectiveControllerClient(testCase.options))
+    expect(error).toBeInstanceOf(ObjectiveControllerConfigurationError)
+    expect(error).toMatchObject({ code: testCase.code, field: testCase.field })
   }
 })
 
@@ -287,21 +340,40 @@ function fakeClient(responder: (url: string, init: Parameters<ObjectiveControlle
   return { client, calls, endpoint, token }
 }
 
+const typedErrors = {
+  transport: ObjectiveControllerTransportError,
+  redirect: ObjectiveControllerRedirectError,
+  status: ObjectiveControllerStatusError,
+  malformed_response: ObjectiveControllerResponseError,
+  oversized_response: ObjectiveControllerResponseError,
+  refusal: ObjectiveControllerRefusalError,
+} as const
+
 test("client validates responses, bounds transfers and never retries", async () => {
   const json = (value: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(value), { status }))
-  const scenarios: Array<{ responder: (url: string, init: Parameters<ObjectiveControllerFetch>[1]) => Promise<Response>; error: RegExp }> = [
-    { responder: () => Promise.reject(new TypeError("network")), error: /Objective controller unavailable/ },
-    { responder: () => Promise.resolve(new Response("no", { status: 500 })), error: /request refused/ },
-    { responder: () => Promise.resolve(new Response("{}", { status: 302, headers: { location: "/other" } })), error: /request refused/ },
-    { responder: () => json("not json"), error: /response was malformed/ },
-    { responder: () => json({ sequence: 0, entries: [], extra: true }), error: /response was malformed/ },
-    { responder: () => json({ message: "wrong refusal" }, 409), error: /response was malformed/ },
-    { responder: () => json({ error: "mapping is absent" }, 409), error: /Objective store unavailable: mapping is absent/ },
-    { responder: () => Promise.resolve(new Response("x".repeat(objectiveControllerMaxResponseBytes + 1))), error: /response is too large/ },
+  type Scenario = {
+    responder: (url: string, init: Parameters<ObjectiveControllerFetch>[1]) => Promise<Response>
+    expected: { code: ObjectiveControllerErrorCode; kind: keyof typeof typedErrors; status?: number; reason?: string }
+  }
+  const scenarios: Scenario[] = [
+    { responder: () => Promise.reject(new TypeError("network")), expected: { code: "transport", kind: "transport" } },
+    { responder: () => Promise.resolve(new Response("no", { status: 500 })), expected: { code: "status", kind: "status", status: 500 } },
+    { responder: () => Promise.resolve(new Response("{}", { status: 302, headers: { location: "/other" } })), expected: { code: "redirect", kind: "redirect" } },
+    { responder: () => json("not json"), expected: { code: "malformed_response", kind: "malformed_response" } },
+    { responder: () => json({ sequence: 0, entries: [], extra: true }), expected: { code: "malformed_response", kind: "malformed_response" } },
+    { responder: () => json({ message: "wrong refusal" }, 409), expected: { code: "malformed_response", kind: "malformed_response" } },
+    { responder: () => json({ error: "mapping is absent" }, 409), expected: { code: "refusal", kind: "refusal", status: 409, reason: "mapping is absent" } },
+    { responder: () => Promise.resolve(new Response("x".repeat(objectiveControllerMaxResponseBytes + 1))), expected: { code: "oversized_response", kind: "oversized_response" } },
   ]
   for (const scenario of scenarios) {
     const fake = fakeClient(scenario.responder)
-    await expect(fake.client.associations()).rejects.toThrow(scenario.error)
+    const error = await rejection(fake.client.associations())
+    expect(error).toBeInstanceOf(typedErrors[scenario.expected.kind])
+    expect(error).toMatchObject({
+      code: scenario.expected.code,
+      status: scenario.expected.status,
+      reason: scenario.expected.reason,
+    })
     expect(fake.calls).toHaveLength(1)
     expect(fake.calls[0]?.url).toBe(fake.endpoint + "/associations")
     expect(fake.calls[0]?.init.headers.authorization).toBe("Bearer " + fake.token)
@@ -311,13 +383,28 @@ test("client validates responses, bounds transfers and never retries", async () 
   const timed = fakeClient((_url, init) => new Promise((_resolve, reject) => {
     init.signal.addEventListener("abort", () => reject(new Error("aborted")))
   }), 10)
-  await expect(timed.client.associations()).rejects.toThrow(/Objective controller unavailable/)
+  const timeout = await rejection(timed.client.associations())
+  expect(timeout).toBeInstanceOf(ObjectiveControllerTimeoutError)
+  expect(timeout.code).toBe("timeout")
   expect(timed.calls).toHaveLength(1)
+  const stalled = fakeClient(() => new Promise<Response>(() => {}), 10)
+  const bounded = await rejection(stalled.client.associations())
+  expect(bounded).toBeInstanceOf(ObjectiveControllerTimeoutError)
+  expect(bounded.code).toBe("timeout")
   const oversized = fakeClient(() => Promise.resolve(new Response("{}")))
-  await expect(oversized.client.admit({
+  const tooLarge = await rejection(oversized.client.admit({
     identity: identity(), repository: { ...repository(), padding: "x".repeat(objectiveControllerMaxBodyBytes) },
-  })).rejects.toThrow(/request is too large/)
+  }))
+  expect(tooLarge).toBeInstanceOf(ObjectiveControllerRequestError)
+  expect(tooLarge.code).toBe("request_too_large")
   expect(oversized.calls).toHaveLength(0)
+  const malformed = fakeClient(() => Promise.resolve(new Response("{}")))
+  const circular: Record<string, unknown> = { key: "tenant:runtime:agent:bound:contract" }
+  circular.self = circular
+  const invalid = await rejection(malformed.client.admit({ identity: circular, repository: repository() }))
+  expect(invalid).toBeInstanceOf(ObjectiveControllerRequestError)
+  expect(invalid.code).toBe("invalid_request")
+  expect(malformed.calls).toHaveLength(0)
   const successful = fakeClient(() => json({ sequence: 0, entries: [] }))
   expect(await successful.client.associations()).toEqual({ sequence: 0, entries: [] })
 })

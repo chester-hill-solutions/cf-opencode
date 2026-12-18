@@ -7,6 +7,7 @@ import {
   objectiveControllerEndpointSchema, objectiveControllerMaxBodyBytes, objectiveControllerMaxResponseBytes,
   objectiveControllerOperations, objectiveControllerTokenSchema, type ObjectiveControllerOperation,
 } from "./controller-protocol"
+import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import {
   admitObjectiveStore, readStoreAssociations, replaceObjectiveStore, resolveObjectiveStore,
 } from "./store-map"
@@ -142,10 +143,16 @@ function parseRequest<T>(schema: {
   return parsed.data
 }
 
+function validateRepositoryReceipt(value: unknown) {
+  try { parseWorkspaceRepositoryReceipt(value) }
+  catch { throw new ServiceRejection(400) }
+}
+
 async function executeOperation(controller: string, operation: ObjectiveControllerOperation, raw: unknown) {
   switch (operation) {
     case "admit": {
       const input = parseRequest(controllerAdmitRequestSchema, raw)
+      validateRepositoryReceipt(input.repository)
       return controllerAdmitResultSchema.parse(await admitObjectiveStore(controller, input))
     }
     case "resolve": {
