@@ -63,7 +63,8 @@ try {
   process.umask(0o077)
   const result = await run(process.argv.slice(2))
   if (result) console.log(JSON.stringify(result))
-} catch {
-  console.error(JSON.stringify({ ok: false, error: "Check command arguments, verified bundle, private state and listener availability." }))
+} catch (error) {
+  const reason = error instanceof Error ? error.message.slice(0, 200) : "unknown failure"
+  console.error(JSON.stringify({ ok: false, error: "Check command arguments, verified bundle, private state and listener availability.", reason }))
   process.exitCode = 1
 }

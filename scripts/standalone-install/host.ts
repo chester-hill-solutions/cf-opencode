@@ -263,7 +263,12 @@ export async function serve(state: string) {
     await activeHost.close()
     await lock.release()
   }
-  process.once("SIGTERM", stop)
-  process.once("SIGINT", stop)
+  let stopping: Promise<void> | undefined
+  const shutdown = () => {
+    stopping ??= stop()
+    void stopping.then(() => process.exit(0), () => process.exit(1))
+  }
+  process.once("SIGTERM", shutdown)
+  process.once("SIGINT", shutdown)
   console.log(JSON.stringify({ listening: authority, ...startup, fixture }))
 }
