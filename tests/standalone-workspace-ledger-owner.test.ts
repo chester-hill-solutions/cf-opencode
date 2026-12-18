@@ -14,6 +14,7 @@ import {
   StandaloneLedgerOwnedError,
   StandaloneLedgerStaleGenerationError,
 } from "../scripts/standalone-workspace-ledger"
+import { acquireStateLock } from "../scripts/standalone-state-lock"
 
 const moduleURL = pathToFileURL(join(import.meta.dir, "../scripts/standalone-workspace-ledger.ts")).href
 type Opened = Awaited<ReturnType<typeof openStandaloneWorkspaceLedger>>
@@ -300,6 +301,18 @@ test("production JSON text preserves order, null, Unicode and byte strings witho
     }
   } finally {
     await opened.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("live PID-token lock refuses a same-process second acquisition without stealing it", async () => {
+  const directory = await privateDirectory()
+  const lock = await acquireStateLock(directory, "owner.lock", { label: "Test lock" })
+  try {
+    await expect(acquireStateLock(directory, "owner.lock", { label: "Test lock" }))
+      .rejects.toThrow("Another instance owns this state directory")
+  } finally {
+    await lock.release()
     await rm(directory, { recursive: true, force: true })
   }
 })

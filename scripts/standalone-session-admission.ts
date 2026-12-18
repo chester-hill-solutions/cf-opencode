@@ -13,6 +13,7 @@ import {
   retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
 import {
   openStandaloneConversationStorage,
 } from "./standalone-conversation-storage"
@@ -643,23 +644,12 @@ async function createSessionHost(
   }
   const shutdown = new AbortController()
   const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due))
-  type Scan = "startup" | "sweep" | "once"
-  let wakeTimer: ReturnType<typeof setTimeout> | undefined
-  function armWake(delay: number | undefined): void {
-    if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined }
-    if (delay === undefined || shutdown.signal.aborted) return
-    wakeTimer = setTimeout(() => {
-      wakeTimer = undefined
-      void scanWakes("sweep").catch(() => {})
-    }, Math.max(0, delay))
-    wakeTimer.unref?.()
-  }
   const actionable = (due: StandaloneSessionWake) => Boolean(observer) || due.kind === "admission:retry"
   async function processWake(due: StandaloneSessionWake): Promise<boolean> {
     if (!await canDispatch(due) || shutdown.signal.aborted) return false
     return dispatchWake(due)
   }
-  async function drainDueWakes(pending: StandaloneSessionWake[], scan: Scan): Promise<boolean> {
+  async function drainDueWakes(pending: StandaloneSessionWake[], scan: WakeScan): Promise<boolean> {
     let progressed = false
     for (const due of pending) {
       if (!actionable(due)) continue
@@ -669,54 +659,35 @@ async function createSessionHost(
     }
     return progressed
   }
+  let scheduler: WakeScheduler
   async function armNextWake(): Promise<void> {
-    if (observer) { armWake(WAKE_INTERVAL_MS); return }
+    if (observer) { scheduler.armWake(WAKE_INTERVAL_MS); return }
     const remaining = await sessionJobs.pending()
     const next = remaining.find(due => actionable(due))
-    armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
+    scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
   }
-  async function runWakes(scan: Scan): Promise<boolean> {
+  async function runWakes(scan: WakeScan): Promise<boolean> {
     const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
     const progressed = await drainDueWakes(pending, scan)
     await armNextWake()
     return !closed && progressed
   }
-  let waking: Promise<boolean> | undefined
-  let rescan = false
-  function scanWakes(scan: Scan): Promise<boolean> {
-    if (shutdown.signal.aborted) return Promise.resolve(false)
-    if (waking) {
-      if (scan !== "startup") rescan = true
-      return Promise.resolve(false)
-    }
-    waking = runWakes(scan).catch(error => {
-      if (closed) return false
-      if (scan === "startup") closed = true
-      else armWake(WAKE_INTERVAL_MS)
-      throw error
-    }).finally(() => {
-      waking = undefined
-      if (rescan && !shutdown.signal.aborted) {
-        rescan = false
-        void scanWakes("sweep").catch(() => {})
-      }
-    })
-    return waking
-  }
+  scheduler = createWakeScheduler(runWakes, {
+    intervalMs: WAKE_INTERVAL_MS,
+    aborted: () => shutdown.signal.aborted,
+    closed: () => closed,
+    onStartupError: () => { closed = true },
+  })
+  const scanWakes = scheduler.scanWakes
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
   function stopWakes() {
     shutdown.abort()
-    rescan = false
-    armWake(undefined)
+    scheduler.stop()
   }
   async function suspendWakes(): Promise<void> {
     stopWakes()
-    if (!waking) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 10_000) })
-    try { await Promise.race([waking.catch(() => {}), deadline]) }
-    finally { clearTimeout(timer) }
+    await scheduler.suspend()
   }
   return {
     isLive: () => !closed,

@@ -51,7 +51,7 @@ const PRODUCT_SOURCE_FILES = [
   "bench/hybrid/standalone/product-source.mjs",
   "bench/hybrid/standalone/portable-native-interruption.mjs",
   "bench/hybrid/standalone/product-session-episode.mjs",
-  "scripts/standalone-session-admission.ts", "scripts/standalone-session-jobs.ts",
+  "scripts/standalone-session-admission.ts", "scripts/standalone-session-wake-scheduler.ts", "scripts/standalone-session-jobs.ts",
   "scripts/standalone-session-recovery.ts",
   "scripts/standalone-session-observer.ts", "scripts/standalone-session-routes.ts",
   "scripts/standalone-edit-decision.ts",

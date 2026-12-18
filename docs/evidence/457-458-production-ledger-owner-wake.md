@@ -57,7 +57,9 @@ normalization parity, and a separate target authority decision.
 - `scripts/standalone-session-admission.ts` decouples wake scanning and the
   host wake timer from the optional observation capability. A host without
   `observation` now drains committed `admission:retry` and reserved recovery
-  wakes; observation wakes remain inert rather than being consumed. A one-shot
+  wakes; observation wakes remain inert rather than being consumed. Wake
+  scheduling/rescan logic lives in `scripts/standalone-session-wake-scheduler.ts`
+  to keep the admission module under the file-size limit. A one-shot
   timer is armed from fresh pending state after each drain for the next
   actionable wake rather than polling a full ledger transaction every second,
   new messages coalesce a scan, and transient sweep errors re-arm instead of
@@ -82,7 +84,7 @@ normalization parity, and a separate target authority decision.
   `tests/standalone-session-routes.test.ts`, `tests/conversation-job-descriptors.test.ts`,
   `tests/standalone-install-host.test.ts`, `tests/standalone-joined-accounting.test.ts`,
   `tests/standalone-fetch.test.ts`, `tests/work-register.test.ts` and the four
-  fencing-reference suites): 133 passed, 0 failed, 3948 assertions across 16 files
+  fencing-reference suites): 134 passed, 0 failed, 3949 assertions across 16 files
   (work-register: 5 passed).
 - `bun run test:workers test/conversation-jobs.test.ts`: 11 passed.
 - `python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm`: 35 passed.
@@ -111,8 +113,9 @@ normalization parity, and a separate target authority decision.
 
 ## Limits and open questions
 
-- Local Darwin exercises the PID-token fallback (including refusal of a live
-  same-process token); the Linux `flock` branch is not locally executable. Physical power loss, abrupt guest resets, arm64 Linux,
+- Local Darwin exercises the PID-token fallback (including the checked-in
+  live same-process token refusal test); the Linux `flock` branch is not
+  locally executable. Physical power loss, abrupt guest resets, arm64 Linux,
   container/independent host and backup/restore with generation floor remain
   unproven; #456 stays negative.
 - The owner lock is per ledger database (shared by handles in one process), not
