@@ -757,6 +757,8 @@ async function sourceManifest() {
     "src/workspace-peer.ts",
     "scripts/managed-workspace-routes.ts",
     "scripts/managed-stow.ts",
+    "scripts/standalone-ledger-owner.ts",
+    "scripts/standalone-state-lock.ts",
     "scripts/standalone-workspace-ledger.ts",
     "scripts/importer-scope.ts",
     "stow-workspace.ts",

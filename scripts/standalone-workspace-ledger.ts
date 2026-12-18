@@ -29,7 +29,7 @@ const DATABASE_NAME = "workspace-tools.sqlite"
 export const STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS = 64
 const transactionTails = new Map<string, Promise<unknown>>()
 const pendingTransactions = new Map<string, number>()
-const nestedTransactions = new AsyncLocalStorage<string>()
+const nestedTransactions = new AsyncLocalStorage<{ key: string; active: boolean }>()
 
 export interface StandaloneWorkspaceLedger {
   ledger: WorkspaceLedger
@@ -224,6 +224,13 @@ function parseListedRows<T>(rows: Array<{ key: unknown; value: unknown }>): Map<
   return result
 }
 
+function adjustPendingTransactions(key: string, delta: 1 | -1): number {
+  const next = (pendingTransactions.get(key) ?? 0) + delta
+  if (next <= 0) pendingTransactions.delete(key)
+  else pendingTransactions.set(key, next)
+  return next
+}
+
 function enqueueDatabaseTransaction<T>(databasePath: string, task: () => Promise<T>): Promise<T> {
   const previous = transactionTails.get(databasePath) ?? Promise.resolve()
   const result = previous.then(task, task)
@@ -313,7 +320,7 @@ export async function provisionStandaloneWorkspaceLedger(stateDirectory: string,
   const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
   const databasePath = join(root.path, DATABASE_NAME)
-  const lock = ownership === "exclusive" ? await acquireLedgerLock(root, databasePath) : undefined
+  const lock = ownership === "exclusive" ? await acquireLedgerLock(root) : undefined
   try {
     await requireNoSidecars(databasePath)
     await createPrivateDatabase(databasePath)
@@ -339,6 +346,7 @@ export async function openStandaloneWorkspaceLedger(
   const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
   const databasePath = join(root.path, DATABASE_NAME)
+  const ledgerKey = `${root.dev}:${root.ino}`
   // Refuse absent or aliased state before SQLite opens it and can recover a hot journal.
   await verifyPrivateDatabase(databasePath)
   await verifySidecars(databasePath)
@@ -439,7 +447,13 @@ export async function openStandaloneWorkspaceLedger(
     let committed = false
     try {
       assertTransactionOwner(db, ownership, previousGeneration, fence)
-      const result = await nestedTransactions.run(databasePath, () => callback(transaction))
+      const context = { key: ledgerKey, active: true }
+      let result: T
+      try {
+        result = await nestedTransactions.run(context, () => callback(transaction))
+      } finally {
+        context.active = false
+      }
       active = false
       // Retirement can run in a microtask after the last awaited write.
       if (current && !current()) throw new Error("Standalone transaction owner retired")
@@ -469,31 +483,22 @@ export async function openStandaloneWorkspaceLedger(
   ): Promise<T> {
     if (poisoned) return Promise.reject(poisonedError())
     if (closed || closing) return Promise.reject(new Error("Standalone ledger is closing or closed"))
-    if (nestedTransactions.getStore() === databasePath) {
-      return Promise.reject(new StandaloneLedgerNestedTransactionError())
-    }
-    const pending = (pendingTransactions.get(databasePath) ?? 0) + 1
-    if (pending > STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS) {
+    const nested = nestedTransactions.getStore()
+    if (nested?.active && nested.key === ledgerKey) return Promise.reject(new StandaloneLedgerNestedTransactionError())
+    if ((pendingTransactions.get(ledgerKey) ?? 0) + 1 > STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS) {
       return Promise.reject(new StandaloneLedgerOverloadError())
     }
-    pendingTransactions.set(databasePath, pending)
+    adjustPendingTransactions(ledgerKey, 1)
     const previous = tail
     const run = () => runTransaction(callback, current, expectedFence)
     let result: Promise<T>
     try {
-      result = enqueueDatabaseTransaction(databasePath, () => previous.then(run, run))
+      result = enqueueDatabaseTransaction(ledgerKey, () => previous.then(run, run))
     } catch (error) {
-      const currentPending = pendingTransactions.get(databasePath) ?? 1
-      if (currentPending <= 1) pendingTransactions.delete(databasePath)
-      else pendingTransactions.set(databasePath, currentPending - 1)
+      adjustPendingTransactions(ledgerKey, -1)
       return Promise.reject(error)
     }
-    const releasePending = () => {
-      const currentPending = pendingTransactions.get(databasePath) ?? 1
-      if (currentPending <= 1) pendingTransactions.delete(databasePath)
-      else pendingTransactions.set(databasePath, currentPending - 1)
-    }
-    void result.then(releasePending, releasePending)
+    void result.then(() => adjustPendingTransactions(ledgerKey, -1), () => adjustPendingTransactions(ledgerKey, -1))
     tail = result.then(() => undefined, () => undefined)
     return result
   }
@@ -515,8 +520,11 @@ export async function openStandaloneWorkspaceLedger(
           await tail
         } finally {
           closed = true
-          closeDatabase()
-          if (lease) await releaseLease(lease)
+          try {
+            closeDatabase()
+          } finally {
+            if (lease) await releaseLease(lease)
+          }
         }
       })()
       return closing

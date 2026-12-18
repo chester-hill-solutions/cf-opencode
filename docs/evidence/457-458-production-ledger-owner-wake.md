@@ -15,10 +15,12 @@ ran for this revision.
 - `scripts/standalone-workspace-ledger.ts` now gives an exclusive owner lease to
   one process per database directory. Handles in the same process share that
   lease and fence; closing the last handle releases ownership. On Linux with
-  `/usr/bin/flock` it takes a non-blocking `flock(2)` on the verified SQLite
-  database descriptor; otherwise it falls back to the existing PID-token lock
-  protocol (now shared with the packaged host lock). Refusal happens before
-  SQLite opens the database.
+  `/usr/bin/flock` it takes a non-blocking `flock(2)` on the verified state
+  directory descriptor, so provisioning holds the same exclusive lock before
+  the database exists; otherwise it falls back to the existing PID-token lock
+  protocol (now shared with the packaged host lock), with in-process live
+  tokens refused rather than reclaimed. Refusal happens before SQLite opens
+  the database.
 - Persistent owner metadata is stored in the owned schema version 1 record
   (`\u0001standalone-ledger:owner`) inside the existing `kv` table, hidden
   from transaction `get/list`, rejected as a user key and validated on open.
@@ -31,9 +33,11 @@ ran for this revision.
   Transactions carrying a stale fence through a current handle refuse with
   `STANDALONE_LEDGER_STALE_GENERATION` before the callback runs and leave rows
   unchanged. Nested awaited transactions refuse immediately with
-  `STANDALONE_LEDGER_NESTED_TRANSACTION`; the process-local waiter queue is
-  bounded to 64 and refuses overload with `STANDALONE_LEDGER_OVERLOAD` without
-  poisoning the handle.
+  `STANDALONE_LEDGER_NESTED_TRANSACTION` using a per-call active context that
+  ends with the transaction; the process-local waiter queue is keyed by the
+  shared lease identity (dev:ino), bounded to 64 and refuses overload with
+  `STANDALONE_LEDGER_OVERLOAD` without poisoning the handle. Close release
+  always runs even if SQLite close throws.
 - `scripts/standalone-ledger-owner.ts` holds reusable owner record, lease, lock
   and fence helpers. `scripts/standalone-state-lock.ts` extracts the existing
   PID-token lock helper from `scripts/standalone-install/host.ts` so host and
@@ -52,8 +56,10 @@ normalization parity, and a separate target authority decision.
 
 - `scripts/standalone-session-admission.ts` decouples wake scanning and the
   host wake timer from the optional observation capability. A host without
-  `observation` now drains committed `admission:retry` (and reserved recovery)
-  wakes; observation wakes remain inert rather than being consumed.
+  `observation` now drains committed `admission:retry` and reserved recovery
+  wakes; observation wakes remain inert rather than being consumed. A one-shot
+  timer is armed only for the next actionable due wake rather than polling a
+  full ledger transaction every second, and new messages trigger a scan.
 - Added fault coverage for corrupt supported wake rows (bad token, kind/payload
   mismatch, extra payload field), observation retry backoff at the bounded 2 s
   cadence with an unknown receipt, and no-observation admission retry startup.
@@ -74,7 +80,7 @@ normalization parity, and a separate target authority decision.
   `tests/standalone-session-routes.test.ts`, `tests/conversation-job-descriptors.test.ts`,
   `tests/standalone-install-host.test.ts`, `tests/standalone-joined-accounting.test.ts`,
   `tests/standalone-fetch.test.ts`, `tests/work-register.test.ts` and the four
-  fencing-reference suites): 133 passed, 0 failed, 3939 assertions across 16 files
+  fencing-reference suites): 133 passed, 0 failed, 3948 assertions across 16 files
   (work-register: 5 passed).
 - `bun run test:workers test/conversation-jobs.test.ts`: 11 passed.
 - `python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm`: 35 passed.
@@ -91,17 +97,20 @@ normalization parity, and a separate target authority decision.
 ## Hosted CI pending
 
 - Linux PR CI `check` now invokes `tests/standalone-workspace-ledger-owner.test.ts`
-  in the controller ownership step; the `guest-reset` job runs the same file on
-  pinned Bun 1.4.5 after the intact `ledger-barrier`, `ledger-faults`,
-  `ledger-eio` and `sqlite-full` controls. Linux `flock` behavior, true
-  two-process refusal/takeover and guest-reset results are pending hosted CI.
+  on the runner in the controller ownership step; the `guest-reset` job runs
+  the same file on pinned Bun 1.4.5 after the intact `ledger-barrier`,
+  `ledger-faults`, `ledger-eio` and `sqlite-full` controls. Guest initramfs
+  profiles now stage `/usr/bin/flock` and its libraries so those profiles use
+  the descriptor flock path rather than the PID-token fallback. Linux `flock`
+  behavior, true two-process refusal/takeover and guest-reset results are
+  pending hosted CI; the owner test runs on the runner, not inside the guest.
 - Worker `test/conversation-jobs.test.ts` passed locally (11 tests); no
   dispatcher/Worker parity change was attempted.
 
 ## Limits and open questions
 
-- Local Darwin exercises the PID-token fallback; the Linux `flock` branch is
-  not locally executable. Physical power loss, abrupt guest resets, arm64 Linux,
+- Local Darwin exercises the PID-token fallback (including refusal of a live
+  same-process token); the Linux `flock` branch is not locally executable. Physical power loss, abrupt guest resets, arm64 Linux,
   container/independent host and backup/restore with generation floor remain
   unproven; #456 stays negative.
 - The owner lock is per ledger database (shared by handles in one process), not

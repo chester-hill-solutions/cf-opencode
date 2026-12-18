@@ -38,6 +38,8 @@ async function readExistingLock(path: string, label: string) {
   }
 }
 
+const activeTokens = new Set<string>()
+
 // Publish the complete token atomically with link(2); a concurrent reader
 // never observes an empty or partial lock file.
 async function publishLockToken(state: string, fileName: string, path: string, token: string) {
@@ -45,11 +47,18 @@ async function publishLockToken(state: string, fileName: string, path: string, t
   try {
     await writeFile(temporary, token, { flag: "wx", mode: 0o600 })
     await link(temporary, path)
+    activeTokens.add(token)
     return true
   } catch (error) {
     if ((error as { code?: string }).code === "EEXIST") return false
     throw error
   } finally { await unlink(temporary).catch(() => undefined) }
+}
+
+function lockIsLive(existing: string, label: string): boolean {
+  const parsed = /^(\d+) [0-9a-f-]{36}\n$/.exec(existing)
+  if (!parsed) throw new Error(label + " lock is busy or unreadable")
+  return activeTokens.has(existing) || lockHolderAlive(Number(parsed[1]))
 }
 
 export interface StateLockOptions {
@@ -70,15 +79,17 @@ export async function acquireStateLock(state: string, fileName: string, options:
       if (await publishLockToken(state, fileName, path, token)) {
         return {
           async release() {
-            if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
+            try {
+              if (await readFile(path, "utf8").catch(() => undefined) === token) await unlink(path).catch(() => undefined)
+            } finally { activeTokens.delete(token) }
           },
         }
       }
       continue
     }
-    const parsed = /^(\d+) [0-9a-f-]{36}\n$/.exec(existing)
-    if (!parsed) throw new Error(label + " lock is busy or unreadable")
-    if (lockHolderAlive(Number(parsed[1]))) throw new Error(options.removedMessage ?? "Another instance owns this state directory")
+    if (lockIsLive(existing, label)) {
+      throw new Error(options.removedMessage ?? "Another instance owns this state directory")
+    }
     if (!await reclaimStaleLock(state, fileName, existing, label)) throw new Error(label + " lock changed during reclaim")
   }
   throw new Error("Could not acquire the " + label.toLowerCase() + " lock")

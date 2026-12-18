@@ -644,16 +644,40 @@ async function createSessionHost(
   const shutdown = new AbortController()
   const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due))
   type Scan = "startup" | "sweep" | "once"
-  async function runWakes(scan: Scan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined
+  function armWake(delay: number | undefined): void {
+    if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined }
+    if (delay === undefined || shutdown.signal.aborted) return
+    wakeTimer = setTimeout(() => {
+      wakeTimer = undefined
+      void scanWakes("sweep").catch(() => {})
+    }, Math.max(0, delay))
+    wakeTimer.unref?.()
+  }
+  const actionable = (due: StandaloneSessionWake) => Boolean(observer) || due.kind === "admission:retry"
+  async function processWake(due: StandaloneSessionWake): Promise<boolean> {
+    if (!await canDispatch(due) || shutdown.signal.aborted) return false
+    return dispatchWake(due)
+  }
+  function nextActionableTime(pending: StandaloneSessionWake[]): number | undefined {
+    const future = pending.find(due => actionable(due) && due.time > Date.now())
+    return future?.time
+  }
+  async function drainDueWakes(pending: StandaloneSessionWake[], scan: Scan): Promise<boolean> {
     let progressed = false
     for (const due of pending) {
+      if (!actionable(due)) continue
       if (due.time > Date.now() || shutdown.signal.aborted) break
-      if (!await canDispatch(due)) continue
-      if (shutdown.signal.aborted) break
-      if (await dispatchWake(due)) progressed = true
+      if (await processWake(due)) progressed = true
       if (scan === "once") break
     }
+    return progressed
+  }
+  async function runWakes(scan: Scan): Promise<boolean> {
+    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
+    const next = nextActionableTime(pending)
+    const progressed = await drainDueWakes(pending, scan)
+    armWake(observer ? WAKE_INTERVAL_MS : next === undefined ? undefined : next - Date.now())
     return !closed && progressed
   }
   let waking: Promise<boolean> | undefined
@@ -668,11 +692,9 @@ async function createSessionHost(
   }
   const wakeOnce = () => scanWakes("once")
   const startup = scanWakes("startup")
-  const wakeTimer = setInterval(() => { void scanWakes("sweep").catch(() => {}) }, WAKE_INTERVAL_MS)
-  wakeTimer.unref?.()
   function stopWakes() {
     shutdown.abort()
-    if (wakeTimer) clearInterval(wakeTimer)
+    armWake(undefined)
   }
   async function suspendWakes(): Promise<void> {
     stopWakes()
@@ -689,7 +711,10 @@ async function createSessionHost(
         return badRequest("conversation unavailable", 404)
       }
       const parsed = ordinaryHttpMessage(input)
-      return parsed instanceof Response ? parsed : pipeline.replay(parsed)
+      if (parsed instanceof Response) return parsed
+      const response = await pipeline.replay(parsed)
+      if (!observer) void scanWakes("once").catch(() => {})
+      return response
     },
     async message(input) {
       if (closed) return badRequest("standalone conversation is closed", 503)
@@ -706,6 +731,7 @@ async function createSessionHost(
       }
       try {
         const response = await pipeline.handle(parsed)
+        if (!observer) void scanWakes("once").catch(() => {})
         return closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },
