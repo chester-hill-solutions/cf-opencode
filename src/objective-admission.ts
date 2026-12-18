@@ -120,13 +120,13 @@ async function confirm({ record, settings, txn, link }: Scope, id: string) {
   return matchesHold(held, hold) ? new Response(null, { status: 204 }) : stale()
 }
 
-function objectivePricingMatches(pricing: StoredReservationHold["pricing"]): boolean {
+export function objectivePricingMatches(pricing: StoredReservationHold["pricing"]): boolean {
   if (pricing === undefined) return true
   if (!validHoldPricing(pricing)) return false
   const expected = channelHoldPricing("objective")
   return pricing.kind === expected.kind && pricing.guarantee === expected.guarantee &&
     pricing.model === expected.model && pricing.priceVersion === expected.priceVersion &&
-    pricing.worstCaseUSD === expected.worstCaseUSD
+    pricing.worstCaseUSD === expected.worstCaseUSD && pricing.basis === expected.basis
 }
 
 function matchesHold(held: StoredReservationHold | undefined, expected: ModelHold) {

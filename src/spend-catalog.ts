@@ -110,6 +110,16 @@ const MODEL_REF = /^[^/\s]+\/[^/\s]+(?:#[\w.-]+)?$/
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}$/
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/
+const ISO_DATETIME = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/
+const TOP_KEYS = ["schemaVersion", "catalogVersion", "entries"]
+const ENTRY_KEYS = [
+  "schemaVersion", "priceVersion", "providerID", "modelID", "variant", "currency", "effectiveFrom",
+  "effectiveTo", "source", "sourceRef", "ratesPerMillionTokens", "limits", "modifiers",
+]
+const RATE_KEYS = ["input", "cachedInput", "cacheWrite", "output", "reasoning", "image", "fixedFee"]
+const LIMIT_KEYS = ["contextWindow", "maxOutputTokens", "maxReasoningTokens", "maxImageTokens"]
+const MODIFIER_KEYS = ["longContext", "markupMultiplier"]
+const LONG_CONTEXT_KEYS = ["aboveInputTokens", "inputMultiplier", "outputUSDPerMillion", "outputMultiplier"]
 
 export const BUILT_IN_CATALOG_VERSION = "spend-catalog-2026-12-18.1"
 export const CHANNEL_MODEL_ID = "gpt-6-luna"
@@ -143,8 +153,12 @@ function finiteNonnegative(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
 }
 
-function positiveNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
+function atLeastOneMultiplier(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: string[]): boolean {
+  return Object.keys(value).every(key => allowed.includes(key))
 }
 
 function positiveInteger(value: unknown): value is number {
@@ -163,28 +177,23 @@ function optionalString(value: unknown, pattern: RegExp): boolean {
   return value === undefined || boundedString(value, pattern)
 }
 
-function optionalNonnegative(value: unknown): boolean {
-  return value === undefined || finiteNonnegative(value)
+const OPTIONAL_RATE_KEYS = ["cachedInput", "cacheWrite", "reasoning", "image", "fixedFee"] as const
+
+function optionalRates(value: Record<string, unknown>): PriceRates | undefined {
+  const rates: PriceRates = { input: value.input as number, output: value.output as number }
+  for (const key of OPTIONAL_RATE_KEYS) {
+    const amount = value[key]
+    if (amount === undefined) continue
+    if (!finiteNonnegative(amount)) return undefined
+    rates[key] = amount
+  }
+  return rates
 }
 
 function parseRates(value: unknown): PriceRates | undefined {
-  if (!isRecord(value)) return undefined
+  if (!isRecord(value) || !hasOnlyKeys(value, RATE_KEYS)) return undefined
   if (!finiteNonnegative(value.input) || !finiteNonnegative(value.output)) return undefined
-  const cachedInput = value.cachedInput
-  const cacheWrite = value.cacheWrite
-  const reasoning = value.reasoning
-  const image = value.image
-  const fixedFee = value.fixedFee
-  if (![cachedInput, cacheWrite, reasoning, image, fixedFee].every(optionalNonnegative)) return undefined
-  return {
-    input: value.input,
-    output: value.output,
-    ...(cachedInput === undefined ? {} : { cachedInput: cachedInput as number }),
-    ...(cacheWrite === undefined ? {} : { cacheWrite: cacheWrite as number }),
-    ...(reasoning === undefined ? {} : { reasoning: reasoning as number }),
-    ...(image === undefined ? {} : { image: image as number }),
-    ...(fixedFee === undefined ? {} : { fixedFee: fixedFee as number }),
-  }
+  return optionalRates(value)
 }
 
 function optionalNonnegativeInteger(value: unknown): boolean {
@@ -192,7 +201,7 @@ function optionalNonnegativeInteger(value: unknown): boolean {
 }
 
 function parseLimits(value: unknown): PriceLimits | undefined {
-  if (!isRecord(value)) return undefined
+  if (!isRecord(value) || !hasOnlyKeys(value, LIMIT_KEYS)) return undefined
   if (!positiveInteger(value.contextWindow) || !positiveInteger(value.maxOutputTokens)) return undefined
   const maxReasoningTokens = value.maxReasoningTokens
   const maxImageTokens = value.maxImageTokens
@@ -206,39 +215,84 @@ function parseLimits(value: unknown): PriceLimits | undefined {
   }
 }
 
+function validOptionalLongContext(value: Record<string, unknown>): boolean {
+  const outputRate = value.outputUSDPerMillion
+  const outputMultiplier = value.outputMultiplier
+  const validRate = outputRate === undefined || finiteNonnegative(outputRate)
+  const validMultiplier = outputMultiplier === undefined || atLeastOneMultiplier(outputMultiplier)
+  return validRate && validMultiplier
+}
+
 function parseLongContext(value: unknown): LongContextModifier | undefined {
-  if (!isRecord(value)) return undefined
-  if (!nonnegativeInteger(value.aboveInputTokens) || !positiveNumber(value.inputMultiplier)) return undefined
-  if (value.outputUSDPerMillion !== undefined && !finiteNonnegative(value.outputUSDPerMillion)) return undefined
-  if (value.outputMultiplier !== undefined && !positiveNumber(value.outputMultiplier)) return undefined
+  if (!isRecord(value) || !hasOnlyKeys(value, LONG_CONTEXT_KEYS)) return undefined
+  if (!nonnegativeInteger(value.aboveInputTokens) || !atLeastOneMultiplier(value.inputMultiplier)) return undefined
+  if (!validOptionalLongContext(value)) return undefined
   return {
     aboveInputTokens: value.aboveInputTokens,
     inputMultiplier: value.inputMultiplier,
-    ...(value.outputUSDPerMillion === undefined ? {} : { outputUSDPerMillion: value.outputUSDPerMillion }),
-    ...(value.outputMultiplier === undefined ? {} : { outputMultiplier: value.outputMultiplier }),
+    ...(value.outputUSDPerMillion === undefined ? {} : { outputUSDPerMillion: value.outputUSDPerMillion as number }),
+    ...(value.outputMultiplier === undefined ? {} : { outputMultiplier: value.outputMultiplier as number }),
   }
 }
 
-function parseModifiers(value: unknown): PriceModifiers | undefined | null {
+function optionalLongContext(value: unknown): LongContextModifier | null | undefined {
+  return value === undefined ? undefined : parseLongContext(value) ?? null
+}
+
+function optionalMarkup(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined
+  return atLeastOneMultiplier(value) ? value : null
+}
+
+function parseModifiers(value: unknown): PriceModifiers | undefined {
   if (value === undefined) return {}
-  if (!isRecord(value)) return undefined
-  const longContext = value.longContext === undefined ? undefined : parseLongContext(value.longContext)
-  if (value.longContext !== undefined && !longContext) return undefined
-  if (value.markupMultiplier !== undefined && !positiveNumber(value.markupMultiplier)) return undefined
+  if (!isRecord(value) || !hasOnlyKeys(value, MODIFIER_KEYS)) return undefined
+  const longContext = optionalLongContext(value.longContext)
+  const markupMultiplier = optionalMarkup(value.markupMultiplier)
+  if (longContext === null || markupMultiplier === null) return undefined
   return {
     ...(longContext ? { longContext } : {}),
-    ...(value.markupMultiplier === undefined ? {} : { markupMultiplier: value.markupMultiplier }),
+    ...(markupMultiplier === undefined ? {} : { markupMultiplier }),
   }
+}
+
+function validIsoDay(value: string): boolean {
+  if (!ISO_DAY.test(value)) return false
+  const parts = value.split("-").map(Number)
+  const year = parts[0]
+  const month = parts[1]
+  const day = parts[2]
+  if (year === undefined || month === undefined || day === undefined) return false
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+}
+
+function inRange(value: number, min: number, max: number): boolean {
+  return Number.isInteger(value) && value >= min && value <= max
+}
+
+function validClock(hour: number, minute: number, second: number): boolean {
+  return inRange(hour, 0, 23) && inRange(minute, 0, 59) && inRange(second, 0, 59)
+}
+
+function validZone(zone: string): boolean {
+  if (zone === "Z") return true
+  const prefix = zone[0]
+  if (prefix !== "+" && prefix !== "-") return false
+  return inRange(Number(zone.slice(1, 3)), 0, 23) && inRange(Number(zone.slice(4, 6)), 0, 59)
+}
+
+function validIsoDateTime(value: string): boolean {
+  const match = ISO_DATETIME.exec(value)
+  if (!match) return false
+  const clockValid = validClock(Number(match[2]), Number(match[3]), Number(match[4]))
+  return validIsoDay(match[1] ?? "") && clockValid && validZone(match[5] ?? "") && Number.isFinite(Date.parse(value))
 }
 
 function parseEffectiveDate(value: unknown): boolean {
   if (value === undefined) return true
   if (typeof value !== "string") return false
-  if (ISO_DAY.test(value)) {
-    const date = new Date(value + "T00:00:00.000Z")
-    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
-  }
-  return Number.isFinite(Date.parse(value)) && value.includes("T")
+  return validIsoDay(value) || validIsoDateTime(value)
 }
 
 function validEntryIdentity(entry: Record<string, unknown>): boolean {
@@ -260,7 +314,7 @@ function validEntryMeta(entry: Record<string, unknown>): boolean {
 }
 
 function buildEntry(entry: Record<string, unknown>): SpendCatalogEntry | undefined {
-  if (!validEntryMeta(entry)) return undefined
+  if (!hasOnlyKeys(entry, ENTRY_KEYS) || !validEntryMeta(entry)) return undefined
   const rates = parseRates(entry.ratesPerMillionTokens)
   const limits = parseLimits(entry.limits)
   const modifiers = parseModifiers(entry.modifiers)
@@ -284,7 +338,7 @@ function buildEntry(entry: Record<string, unknown>): SpendCatalogEntry | undefin
 
 /** Strict parse of an externally supplied catalog. Any malformed entry fails closed. */
 export function parseSpendCatalog(value: unknown): CatalogParseResult {
-  if (!isRecord(value)) return { ok: false, error: "catalog must be an object" }
+  if (!isRecord(value) || !hasOnlyKeys(value, TOP_KEYS)) return { ok: false, error: "catalog must contain only supported fields" }
   if (value.schemaVersion !== 1 || !boundedString(value.catalogVersion, VERSION) || !Array.isArray(value.entries)) {
     return { ok: false, error: "catalog requires schemaVersion 1, catalogVersion and entries" }
   }
@@ -348,7 +402,7 @@ function worstRate(values: Array<number | undefined>, fallback: number): number 
 function inputWorstRate(entry: SpendCatalogEntry): number {
   const { ratesPerMillionTokens: rates, modifiers } = entry
   const base = worstRate([rates.cachedInput, rates.cacheWrite], rates.input)
-  return base * (modifiers?.longContext?.inputMultiplier ?? 1)
+  return base * Math.max(1, modifiers?.longContext?.inputMultiplier ?? 1)
 }
 
 function outputWorstRate(entry: SpendCatalogEntry): number {
@@ -385,7 +439,7 @@ function boundRates(entry: SpendCatalogEntry) {
     reasoningRate: Math.max(outputRate, entry.ratesPerMillionTokens.reasoning ?? 0),
     imageRate: Math.max(outputRate, entry.ratesPerMillionTokens.image ?? 0),
     fixedFeeUSD: entry.ratesPerMillionTokens.fixedFee ?? 0,
-    markupMultiplier: entry.modifiers?.markupMultiplier ?? 1,
+    markupMultiplier: Math.max(1, entry.modifiers?.markupMultiplier ?? 1),
   }
 }
 
@@ -425,7 +479,10 @@ export function worstCaseBound(entry: SpendCatalogEntry, request: BoundRequest =
 export function reservationUSDForBound(worstCaseUSD: number): number {
   if (!Number.isFinite(worstCaseUSD) || worstCaseUSD < 0) return Number.NaN
   if (worstCaseUSD === 0) return 0
-  return Math.ceil(worstCaseUSD * 1000 - 1e-9) / 1000
+  const scaled = worstCaseUSD * 1000
+  if (!Number.isFinite(scaled)) return Number.NaN
+  const tolerance = Math.max(1e-9, Number.EPSILON * Math.abs(scaled) * 4)
+  return Math.max(1, Math.ceil(scaled - tolerance)) / 1000
 }
 
 interface UsageTokens {
@@ -444,7 +501,7 @@ interface ValidUsageTokens {
 
 function validUsageTokens(entry: SpendCatalogEntry, usage: UsageTokens): ValidUsageTokens | undefined {
   if (!nonnegativeInteger(usage.input) || !nonnegativeInteger(usage.output)) return undefined
-  if (usage.input > entry.limits.contextWindow) return undefined
+  if (usage.input > entry.limits.contextWindow || usage.output > entry.limits.maxOutputTokens) return undefined
   const cached = usage.cachedInput ?? 0
   const written = usage.cacheWrite ?? 0
   if (!nonnegativeInteger(cached) || !nonnegativeInteger(written) || cached + written > usage.input) return undefined
@@ -460,7 +517,7 @@ function usageOutputRate(entry: SpendCatalogEntry, input: number): number {
   const rates = entry.ratesPerMillionTokens
   const long = entry.modifiers?.longContext
   if (!long || input <= long.aboveInputTokens) return rates.output
-  return Math.max(rates.output, long.outputUSDPerMillion ?? rates.output, rates.output * (long.outputMultiplier ?? 1))
+  return Math.max(rates.output, long.outputUSDPerMillion ?? rates.output, rates.output * Math.max(1, long.outputMultiplier ?? 1))
 }
 
 function usagePromptRate(entry: SpendCatalogEntry, tokens: ValidUsageTokens): number {
@@ -469,7 +526,7 @@ function usagePromptRate(entry: SpendCatalogEntry, tokens: ValidUsageTokens): nu
     tokens.cached * (rates.cachedInput ?? rates.input) +
     tokens.written * (rates.cacheWrite ?? rates.input)
   const long = entry.modifiers?.longContext
-  return long && longContextApplies(entry, tokens.input) ? prompt * long.inputMultiplier : prompt
+  return long && longContextApplies(entry, tokens.input) ? prompt * Math.max(1, long.inputMultiplier) : prompt
 }
 
 /** Catalog-priced usage (for calls whose provider omits price but reports tokens). */
@@ -478,21 +535,25 @@ export function catalogUsageCostUSD(entry: SpendCatalogEntry, usage: UsageTokens
   if (!tokens) return undefined
   const rates = entry.ratesPerMillionTokens
   const variable = usagePromptRate(entry, tokens) + tokens.output * usageOutputRate(entry, tokens.input)
-  const total = (variable / 1_000_000 + (rates.fixedFee ?? 0)) * (entry.modifiers?.markupMultiplier ?? 1)
+  const total = (variable / 1_000_000 + (rates.fixedFee ?? 0)) * Math.max(1, entry.modifiers?.markupMultiplier ?? 1)
   return Number.isFinite(total) && total >= 0 ? total : undefined
 }
 
 const KINDS: ReservationKind[] = ["turn", "broker-call", "aux", "objective", "github-review", "memory-shadow"]
-const GUARANTEES: GuaranteeLevel[] = ["admission-gate", "admission-ceiling", "broker-pre-call", "provider-attested"]
-const BASES: HoldPricingBasis[] = ["catalog-worst-case-v1", "legacy-fixed-hold"]
+const HOLD_KEYS = ["kind", "guarantee", "model", "priceVersion", "worstCaseUSD", "basis"]
 
-/** Validate hold pricing metadata; unknown or extra shapes fail closed. */
+function validBasisAndGuarantee(basis: unknown, guarantee: unknown): boolean {
+  if (basis === "legacy-fixed-hold") return guarantee === "admission-gate"
+  if (basis === "catalog-worst-case-v1") return guarantee === "admission-ceiling" || guarantee === "broker-pre-call"
+  return false
+}
+
+/** Validate hold pricing metadata; unknown, extra or inconsistent shapes fail closed. */
 export function parseHoldPricing(value: unknown): HoldPricing | undefined {
   if (!isRecord(value)) return undefined
-  const keys = ["kind", "guarantee", "model", "priceVersion", "worstCaseUSD", "basis"]
-  if (Object.keys(value).some(key => !keys.includes(key))) return undefined
-  if (!KINDS.includes(value.kind as ReservationKind) || !GUARANTEES.includes(value.guarantee as GuaranteeLevel)) return undefined
-  if (!BASES.includes(value.basis as HoldPricingBasis)) return undefined
+  if (Object.keys(value).some(key => !HOLD_KEYS.includes(key))) return undefined
+  if (!KINDS.includes(value.kind as ReservationKind)) return undefined
+  if (!validBasisAndGuarantee(value.basis, value.guarantee)) return undefined
   if (typeof value.model !== "string" || !MODEL_REF.test(value.model)) return undefined
   if (!boundedString(value.priceVersion, VERSION)) return undefined
   if (!finiteNonnegative(value.worstCaseUSD)) return undefined
@@ -504,6 +565,16 @@ export function parseHoldPricing(value: unknown): HoldPricing | undefined {
     worstCaseUSD: value.worstCaseUSD,
     basis: value.basis as HoldPricingBasis,
   }
+}
+
+/** A hold must cover the rounded bound it records; legacy exact holds must equal their fixed cost. */
+export function holdPricingCoversCost(pricing: HoldPricing, costUSD: number): boolean {
+  if (!finiteNonnegative(costUSD)) return false
+  if (pricing.basis === "legacy-fixed-hold") {
+    return pricing.guarantee === "admission-gate" && costUSD === pricing.worstCaseUSD
+  }
+  const required = reservationUSDForBound(pricing.worstCaseUSD)
+  return Number.isFinite(required) && costUSD >= required
 }
 
 export function validHoldPricing(value: unknown): value is HoldPricing {

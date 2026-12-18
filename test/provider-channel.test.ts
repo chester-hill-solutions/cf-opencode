@@ -11,6 +11,7 @@ import { applyMigration } from "./helpers/tenancy-schema"
 import { AgentProviderStore } from "../src/agent-provider-store"
 import { agentSettingsName } from "../src/vault"
 import { keyPath, manageProviderKeys } from "../src/provider-channel/keys"
+import { channelPriceVersion } from "../src/provider-channel/pricing"
 
 const db = env.TENANCY as D1Database
 const home = { tenantID: "work", agentID: "primary" }
@@ -119,6 +120,32 @@ it("returns one attributed completion across retries, charges once and applies a
   expect(usage).toMatchObject({ reservedUSD: 0, input: 100, output: 20 })
   expect(usage.costUSD).toBeCloseTo(0.00001625, 9)
 }, 15_000)
+
+it("pins catalog pricing and price version on the provider-channel reserve request", async () => {
+  const { secret, aliases } = await create()
+  vi.stubGlobal("fetch", vi.fn(async () => completion()))
+  const original = Settings.prototype.fetch
+  const reserveBodies: unknown[] = []
+  const spy = vi.spyOn(Settings.prototype, "fetch").mockImplementation(async function (this: Settings, request: Request) {
+    if (new URL(request.url).pathname === "/usage/reserve") reserveBodies.push(await request.clone().json())
+    return original.call(this, request)
+  })
+  try {
+    expect((await send(secret, "chat/completions", {
+      model: aliases.model, messages: [{ role: "user", content: "fixture" }],
+    })).status).toBe(200)
+  } finally {
+    spy.mockRestore()
+  }
+  expect(reserveBodies).toHaveLength(1)
+  expect(reserveBodies[0]).toMatchObject({
+    costUSD: 0.266,
+    pricing: {
+      kind: "broker-call", guarantee: "broker-pre-call", model: "openai/gpt-6-luna",
+      priceVersion: channelPriceVersion, worstCaseUSD: 0.265572, basis: "catalog-worst-case-v1",
+    },
+  })
+})
 
 it("limits Response retrieval to the originating key, including background calls", async () => {
   const a = await create()

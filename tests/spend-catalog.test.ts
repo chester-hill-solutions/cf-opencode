@@ -5,6 +5,7 @@ import {
   GUARANTEE_LABELS,
   builtInSpendCatalog,
   catalogUsageCostUSD,
+  holdPricingCoversCost,
   holdPricingForBound,
   parseHoldPricing,
   parseSpendCatalog,
@@ -45,6 +46,13 @@ describe("spend catalog resolution", () => {
     expect(bound).toMatchObject({ kind: "bounded", worstCaseUSD: 0.265572 })
     expect(reservationUSDForBound(0.265572)).toBe(0.266)
     expect(reservationUSDForBound(0)).toBe(0)
+    for (const tiny of [Number.MIN_VALUE, 1e-12, 1e-6, 0.0001]) {
+      expect(reservationUSDForBound(tiny)).toBe(0.001)
+      expect(reservationUSDForBound(tiny)).toBeGreaterThanOrEqual(tiny)
+    }
+    for (const invalid of [-0.001, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE]) {
+      expect(Number.isNaN(reservationUSDForBound(invalid))).toBe(true)
+    }
   })
 
   test("unknown model, unknown variant and invalid refs fail closed", () => {
@@ -71,6 +79,52 @@ describe("spend catalog resolution", () => {
     expect(resolveSpendEntry(timed, "openai/model-a", Date.parse("2026-12-21T00:00:00Z")))
       .toEqual({ kind: "unresolved", reason: "model_unknown" })
     expect(base.priceVersion).toBe("test-catalog-2026-12-18/openai/model-a")
+  })
+
+  test("effective dates require strict calendar dates and explicit UTC/offset datetimes", () => {
+    const validDates = [
+      "2026-02-28",
+      "2026-12-19T00:00:00Z",
+      "2026-12-19T12:34:56.789+02:30",
+      "2026-12-19T23:59:59-05:00",
+    ]
+    const invalidDates = [
+      "2026-02-30",
+      "2026-02-30T00:00:00Z",
+      "2026-12-18T12:00:00",
+      "2026-12-18 12:00:00Z",
+      "2026-13-01T00:00:00Z",
+      "2026-12-18T24:00:00Z",
+      "2026-12-18T12:60:00Z",
+      "2026-12-18T12:00:60Z",
+      "2026-12-18T12:00:00+25:00",
+      "2026-12-18T12:00:00+02:60",
+    ]
+    for (const date of validDates) {
+      expect(parseSpendCatalog({
+        schemaVersion: 1, catalogVersion: "v", entries: [entry({ effectiveFrom: date })],
+      }).ok).toBe(true)
+    }
+    for (const date of invalidDates) {
+      expect(parseSpendCatalog({
+        schemaVersion: 1, catalogVersion: "v", entries: [entry({ effectiveFrom: date })],
+      }).ok).toBe(false)
+      expect(parseSpendCatalog({
+        schemaVersion: 1, catalogVersion: "v", entries: [entry({ effectiveTo: date })],
+      }).ok).toBe(false)
+    }
+    const item = entry({ effectiveFrom: "2026-12-19T00:00:00+02:00", effectiveTo: "2026-12-20T00:00:00Z" })
+    const catalog = catalogWith([item])
+    expect(resolveSpendEntry(catalog, "openai/model-a", Date.parse("2026-12-18T22:00:00Z")).kind).toBe("priced")
+    expect(resolveSpendEntry(catalog, "openai/model-a", Date.parse("2026-12-18T21:59:59Z")))
+      .toEqual({ kind: "unresolved", reason: "model_unknown" })
+  })
+
+  test("non-finite resolution instants fail closed", () => {
+    const catalog = catalogWith([entry()])
+    for (const at of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(resolveSpendEntry(catalog, "openai/model-a", at)).toEqual({ kind: "unresolved", reason: "model_unknown" })
+    }
   })
 
   test("variant entries resolve only for the matching variant", () => {
@@ -114,6 +168,14 @@ describe("worst-case bounds", () => {
     const free = entry({ ratesPerMillionTokens: { input: 0, output: 0 } })
     expect(worstCaseBound(free)).toMatchObject({ kind: "bounded", worstCaseUSD: 0 })
     expect(worstCaseBound(item, { maxInputTokens: 0 })).toEqual({ kind: "unbounded", reason: "invalid_limits" })
+    const discounted = entry({
+      ratesPerMillionTokens: { input: 10, output: 20 },
+      limits: { contextWindow: 10, maxOutputTokens: 20 },
+      modifiers: { longContext: { aboveInputTokens: 0, inputMultiplier: 0.5 }, markupMultiplier: 0.5 },
+    })
+    const floorBound = worstCaseBound(discounted)
+    expect(floorBound).toMatchObject({ kind: "bounded", worstCaseUSD: (10 * 10 + 20 * 20) / 1_000_000 })
+    expect(catalogUsageCostUSD(discounted, { input: 10, output: 20 })).toBe((10 * 10 + 20 * 20) / 1_000_000)
     const huge = entry({
       ratesPerMillionTokens: { input: 1e308, output: 1 },
       limits: { contextWindow: 1_000_000, maxOutputTokens: 1_000 },
@@ -132,6 +194,10 @@ describe("worst-case bounds", () => {
     expect(catalogUsageCostUSD(channel, { input: 1_050_001, output: 1 })).toBeUndefined()
     expect(catalogUsageCostUSD(channel, { input: 10, output: 1, cachedInput: 11 })).toBeUndefined()
     expect(catalogUsageCostUSD(channel, { input: -1, output: 1 })).toBeUndefined()
+    expect(catalogUsageCostUSD(channel, { input: 10, output: 4_097 })).toBeUndefined()
+    const free = entry({ ratesPerMillionTokens: { input: 0, output: 0 } })
+    expect(catalogUsageCostUSD(free, { input: 1_000, output: 1_000 })).toBe(0)
+    expect(catalogUsageCostUSD(free, { input: 1_000, output: 1_001 })).toBeUndefined()
   })
 })
 
@@ -148,6 +214,15 @@ describe("catalog validation and hold pricing", () => {
     expect(parseSpendCatalog({ ...valid, entries: [entry({ limits: { contextWindow: 0, maxOutputTokens: 1 } })] }).ok).toBe(false)
     expect(parseSpendCatalog({ ...valid, entries: [entry({ limits: { contextWindow: 10, maxOutputTokens: 1, maxReasoningTokens: 11 } })] }).ok).toBe(false)
     expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { markupMultiplier: 0 } })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, extra: true } as never).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [{ ...entry(), extra: true } as never] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ ratesPerMillionTokens: { input: 1, output: 4, cachewrite: 1 } as never })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ limits: { contextWindow: 10, maxOutputTokens: 5, extra: 1 } as never })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { markUpMultiplier: 2 } as never })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { longContext: { aboveInputTokens: 0, inputMultiplier: 1, extra: 1 } as never } })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { longContext: { aboveInputTokens: 0, inputMultiplier: 0.5 } } })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { longContext: { aboveInputTokens: 0, inputMultiplier: 1, outputMultiplier: 0.5 } } })] }).ok).toBe(false)
+    expect(parseSpendCatalog({ ...valid, entries: [entry({ modifiers: { markupMultiplier: 0.5 } })] }).ok).toBe(false)
   })
 
   test("hold pricing metadata is strict, pinned and round-trips", () => {
@@ -164,12 +239,31 @@ describe("catalog validation and hold pricing", () => {
     expect(parseHoldPricing({ ...pricing, priceVersion: "bad space" })).toBeUndefined()
     expect(sameHoldPricing(pricing, { ...pricing, priceVersion: "other" })).toBe(false)
     expect(sameHoldPricing(undefined, pricing)).toBe(false)
+    expect(parseHoldPricing({ ...pricing, guarantee: "admission-gate" })).toBeUndefined()
+    expect(parseHoldPricing({ ...pricing, guarantee: "provider-attested" })).toBeUndefined()
+    expect(parseHoldPricing({ ...pricing, basis: "legacy-fixed-hold" })).toBeUndefined()
+    expect(parseHoldPricing({ ...pricing, basis: "legacy-fixed-hold", guarantee: "admission-gate" })).toBeDefined()
+    expect(parseHoldPricing({ ...pricing, guarantee: "admission-ceiling" })).toBeDefined()
+    expect(holdPricingCoversCost(pricing, reservationUSDForBound(pricing.worstCaseUSD))).toBe(true)
+    expect(holdPricingCoversCost(pricing, reservationUSDForBound(pricing.worstCaseUSD) - 0.001)).toBe(false)
+    expect(holdPricingCoversCost(pricing, Number.NaN)).toBe(false)
+    const legacy = { ...pricing, basis: "legacy-fixed-hold" as const, guarantee: "admission-gate" as const }
+    expect(holdPricingCoversCost(legacy, pricing.worstCaseUSD)).toBe(true)
+    expect(holdPricingCoversCost(legacy, pricing.worstCaseUSD + 0.001)).toBe(false)
+    expect(holdPricingCoversCost({ ...legacy, guarantee: "broker-pre-call" }, pricing.worstCaseUSD)).toBe(false)
   })
 
-  test("guarantee labels never present admission or broker holds as a provider hard cap", () => {
+  test("guarantee labels state the mechanism and never present admission or broker holds as a provider cap", () => {
+    expect(GUARANTEE_LABELS["admission-gate"]).toContain("Daily admission gate")
+    expect(GUARANTEE_LABELS["admission-gate"]).toContain("not a provider spending cap")
+    expect(GUARANTEE_LABELS["admission-ceiling"]).toContain("Admission exposure ceiling")
+    expect(GUARANTEE_LABELS["admission-ceiling"]).toContain("refused before dispatch")
+    expect(GUARANTEE_LABELS["broker-pre-call"]).toContain("broker pre-call gate")
+    expect(GUARANTEE_LABELS["broker-pre-call"]).toContain("before dispatch")
     for (const level of ["admission-gate", "admission-ceiling", "broker-pre-call"] as const) {
-      expect(GUARANTEE_LABELS[level].toLowerCase()).not.toContain("hard cap")
+      expect(GUARANTEE_LABELS[level].toLowerCase()).not.toMatch(/hard cap|guaranteed|provider-side cap/)
     }
     expect(GUARANTEE_LABELS["provider-attested"]).toContain("not verified")
+    expect(GUARANTEE_LABELS["provider-attested"]).toContain("Aboiteau")
   })
 })

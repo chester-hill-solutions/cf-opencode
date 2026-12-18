@@ -7,8 +7,8 @@ import { reservationRetirementKey } from "../settings-reservations"
 import { agentKeyPrefix, type AgentRef } from "../tenancy"
 import { agentSettingsName, settingsAgent } from "../vault"
 import { modelReservation, modelReservationUSD } from "./model"
-import { channelModelRef, channelPriceVersion } from "./pricing"
-import { validHoldPricing } from "../spend-catalog"
+import { channelChargeBoundUSD, channelModelRef, channelPriceVersion } from "./pricing"
+import { holdPricingCoversCost, validHoldPricing } from "../spend-catalog"
 import type { Session } from "./repository-turn"
 
 export const resultLedgerPath = "/repository-result-ledger"
@@ -115,7 +115,9 @@ function validActiveHold(value: unknown): boolean {
   const pricing = parsed.data.pricing
   if (pricing === undefined) return true
   return validHoldPricing(pricing) && pricing.priceVersion === channelPriceVersion &&
-    pricing.model === channelModelRef && pricing.kind === "broker-call" && pricing.guarantee === "broker-pre-call"
+    pricing.model === channelModelRef && pricing.kind === "broker-call" && pricing.guarantee === "broker-pre-call" &&
+    pricing.basis === "catalog-worst-case-v1" && pricing.worstCaseUSD === channelChargeBoundUSD() &&
+    holdPricingCoversCost(pricing, modelReservationUSD)
 }
 
 async function verifyUnknown(txn: DurableObjectTransaction, item: Attempt, rows: Inventory, retirement: unknown) {

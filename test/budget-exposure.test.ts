@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
+import { GitHubReviewAccounting, gitHubReviewPricing } from "../src/conversation/github-review-accounting"
+import { objectivePricingMatches } from "../src/objective-admission"
+import { channelHoldPricing } from "../src/provider-channel/pricing"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const today = () => new Date().toISOString().slice(0, 10)
@@ -87,5 +90,48 @@ describe("budget admission and actual usage exposure", () => {
     })
     expect(invalid.status).toBe(400)
     expect(await invalid.json()).toMatchObject({ code: "invalid_reservation_input" })
+  })
+
+  it("adopts a pre-upgrade GitHub review reservation without wedging replay", async () => {
+    const config = {
+      model: "gpt-review", inputUSDPerMillion: 2, cachedInputUSDPerMillion: 0.5, outputUSDPerMillion: 8,
+    }
+    const quote = gitHubReviewPricing(config)
+    if (!quote) throw new Error("Expected review pricing")
+    expect(quote.reservedUSD).toBe(0.313)
+    const conversationID = "upgrade-review"
+    const ledgerID = conversationID + ":github-review"
+    const reservationID = "review-legacy-1"
+    await runInDurableObject(settings(), async (_instance, state) => {
+      await state.storage.put(`reservation:${ledgerID}`, {
+        conversationID: ledgerID, reservationID, date: today(), costUSD: quote.worstCaseUSD,
+      })
+    })
+    const accounting = new GitHubReviewAccounting(conversationID, settings())
+    expect(await accounting.reserve(reservationID, quote.worstCaseUSD, quote.pricing)).toEqual({
+      kind: "granted", date: today(),
+    })
+    const stored = await runInDurableObject(settings(), async (_instance, state) =>
+      state.storage.get<Record<string, unknown>>(`reservation:${ledgerID}`))
+    expect(stored).toMatchObject({ conversationID: ledgerID, reservationID, costUSD: quote.worstCaseUSD })
+    expect(stored).not.toHaveProperty("pricing")
+    expect(await accounting.release(reservationID, today())).toBe(true)
+  })
+
+  it("requires exact pinned objective pricing metadata for confirmation", () => {
+    const expected = channelHoldPricing("objective")
+    expect(objectivePricingMatches(undefined)).toBe(true)
+    expect(objectivePricingMatches(expected)).toBe(true)
+    for (const patch of [
+      { priceVersion: expected.priceVersion + "-changed" },
+      { worstCaseUSD: expected.worstCaseUSD + 0.001 },
+      { worstCaseUSD: expected.worstCaseUSD - 0.001 },
+      { basis: "legacy-fixed-hold" as const, guarantee: "admission-gate" as const },
+      { kind: "broker-call" as const },
+      { guarantee: "admission-ceiling" as const },
+      { model: "openai/other" },
+      { worstCaseUSD: Number.NaN },
+      { extra: true },
+    ]) expect(objectivePricingMatches({ ...expected, ...patch } as typeof expected)).toBe(false)
   })
 })

@@ -307,6 +307,11 @@ test("portable reservations pin catalog pricing and reject changed or malformed 
       pricing: { ...holdPricing, worstCaseUSD: -1 },
     })
     expect(invalid).toEqual({ kind: "invalid_pricing" })
+    const underfunded = await reserve({
+      conversationID: "priced-underfunded", reservationID: "priced-underfunded-1", costUSD: 0.265, budgetUSD: 10,
+      pricing: holdPricing,
+    })
+    expect(underfunded).toEqual({ kind: "invalid_pricing" })
     await txStorage.transaction(tx => tx.put("reservation:legacy", {
       conversationID: "legacy", reservationID: "legacy-1", date: "2026-12-18", costUSD: 0.1,
     }))
@@ -367,7 +372,7 @@ test("portable exposure reports worst-case holds, pinned versions and settled ov
     expect(legacy?.status).toBe(200)
     const before = await (await fetch("/usage/exposure", "GET"))?.json() as Record<string, unknown>
     expect(before).toMatchObject({
-      reservedUSD: 0.366, worstCaseReservedUSD: 0.365572, overshootUSD: 0, overshootCount: 0,
+      reservedUSD: 0.366, worstCaseReservedUSD: 0.365572, overshootUSD: null, overshootCount: 0,
       holds: { total: 2, priced: 1, legacy: 1 },
       priceVersions: ["test-catalog-2026-12-18/openai/gpt-6-luna"],
     })
@@ -388,6 +393,106 @@ test("portable exposure reports worst-case holds, pinned versions and settled ov
     })
     expect(await txStorage.transaction(tx => tx.get("usage-source:" + JSON.stringify(["provider-call", "call-1", "call-1"]))))
       .toMatchObject({ reservedUSD: 0.266, priceVersion: holdPricing.priceVersion, costUSD: 0.5 })
+  } finally {
+    await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("legacy reservations adopt pinned pricing or stay explicitly legacy without wedging upgrade replay", async () => {
+  const setup = await portableStorage("settings-legacy-pricing-")
+  const { directory, storage, txStorage } = setup
+  try {
+    await txStorage.transaction(tx => tx.put("settings", { dailyBudgetUSD: 10 }))
+    const reserve = (input: Parameters<typeof reserveUsageHold>[1]) => txStorage.transaction(tx => reserveUsageHold(tx, input))
+    await txStorage.transaction(tx => tx.put("reservation:legacy-adopt", {
+      conversationID: "legacy-adopt", reservationID: "legacy-adopt-1", date: "2026-12-18", costUSD: 0.266,
+    }))
+    expect(await reserve({
+      conversationID: "legacy-adopt", reservationID: "legacy-adopt-1", costUSD: 0.266, budgetUSD: 10, pricing: holdPricing,
+    })).toEqual({
+      kind: "granted", reservationID: "legacy-adopt-1", date: "2026-12-18",
+      priceVersion: holdPricing.priceVersion,
+    })
+    expect(await txStorage.transaction(tx => tx.get("reservation:legacy-adopt"))).toEqual({
+      conversationID: "legacy-adopt", reservationID: "legacy-adopt-1", date: "2026-12-18",
+      costUSD: 0.266, pricing: holdPricing,
+    })
+    const reviewPricing = {
+      kind: "github-review" as const, guarantee: "broker-pre-call" as const, model: "openai/gpt-review",
+      priceVersion: "github-review-env-2026-12-18/gpt-review/2/0.5/8", worstCaseUSD: 0.312768,
+      basis: "catalog-worst-case-v1" as const,
+    }
+    await txStorage.transaction(tx => tx.put("reservation:conv:github-review", {
+      conversationID: "conv:github-review", reservationID: "review-1", date: "2026-12-18", costUSD: 0.312768,
+    }))
+    expect(await reserve({
+      conversationID: "conv:github-review", reservationID: "review-1", costUSD: 0.312768, budgetUSD: 10,
+      pricing: reviewPricing,
+    })).toEqual({ kind: "granted", reservationID: "review-1", date: "2026-12-18" })
+    expect(await txStorage.transaction(tx => tx.get("reservation:conv:github-review"))).toEqual({
+      conversationID: "conv:github-review", reservationID: "review-1", date: "2026-12-18", costUSD: 0.312768,
+    })
+    expect(await txStorage.transaction(tx => releaseUsageHold(tx, {
+      conversationID: "conv:github-review", reservationID: "review-1", date: "2026-12-18",
+    }))).toMatchObject({ kind: "released", released: true })
+    expect(await reserve({
+      conversationID: "new-review", reservationID: "review-new", costUSD: 0.312768, budgetUSD: 10,
+      pricing: reviewPricing,
+    })).toEqual({ kind: "invalid_pricing" })
+    expect(await reserve({
+      conversationID: "new-review", reservationID: "review-new", costUSD: 0.313, budgetUSD: 10,
+      pricing: reviewPricing,
+    })).toMatchObject({ kind: "granted", priceVersion: reviewPricing.priceVersion })
+    await txStorage.transaction(tx => tx.put("reservation:bad-cover", {
+      conversationID: "bad-cover", reservationID: "bad-cover-1", date: "2026-12-18", costUSD: 0.1,
+      pricing: holdPricing,
+    }))
+    expect(await reserve({
+      conversationID: "bad-cover", reservationID: "bad-cover-1", costUSD: 0.1, budgetUSD: 10,
+    })).toEqual({ kind: "unavailable" })
+  } finally {
+    await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("exposure includes legacy reserve rows and reports null without evidence versus zero with evidence", async () => {
+  const setup = await portableStorage("settings-exposure-legacy-")
+  const { directory, storage, txStorage } = setup
+  try {
+    await txStorage.transaction(tx => tx.put("settings", { dailyBudgetUSD: 10 }))
+    const today = new Date().toISOString().slice(0, 10)
+    await txStorage.transaction(tx => tx.put(`usage:${today}:reserve:legacy-owner`, { costUSD: 0.05 }))
+    const fetch = (path: string, method: string, body?: unknown) => handleSettingsAccountingRequest(
+      new Request(`https://settings${path}`, {
+        method,
+        ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      }), txStorage, {},
+    )
+    const initial = await (await fetch("/usage/exposure", "GET"))?.json() as Record<string, unknown>
+    expect(initial).toMatchObject({
+      reservedUSD: 0.05, worstCaseReservedUSD: 0.05, overshootUSD: null, overshootCount: 0,
+      holds: { total: 1, priced: 0, legacy: 1 }, priceVersions: [],
+    })
+    expect((await fetch("/usage/reserve", "POST", {
+      conversationID: "under", reservationID: "under-1", costUSD: 0.266, pricing: holdPricing,
+    }))?.status).toBe(200)
+    expect((await fetch("/usage", "POST", {
+      conversationID: "under", sessionID: "under-1", sourceID: "under-1", date: today,
+      costUSD: 0.1, input: 10, output: 2,
+    }))?.status).toBe(200)
+    const withEvidence = await (await fetch("/usage/exposure", "GET"))?.json() as {
+      overshootUSD: number | null; worstCaseReservedUSD: number; [key: string]: unknown
+    }
+    expect(withEvidence.worstCaseReservedUSD).toBeCloseTo(0.315572, 12)
+    expect(withEvidence).toMatchObject({
+      reservedUSD: 0.316, overshootUSD: 0, overshootCount: 0,
+      holds: { total: 2, priced: 1, legacy: 1 },
+      priceVersions: [holdPricing.priceVersion],
+    })
+    await txStorage.transaction(tx => tx.put(`usage:${today}:reserve:bad-legacy`, { costUSD: "0.1" }))
+    expect((await fetch("/usage/exposure", "GET"))?.status).toBe(503)
   } finally {
     await storage.close()
     await rm(directory, { recursive: true, force: true })

@@ -1,5 +1,5 @@
 import { defaultSettings, normalizeSettings, type HarnessSettings, type SettingsDefaults } from "./settings"
-import { parseHoldPricing, sameHoldPricing, validHoldPricing, type HoldPricing } from "./spend-catalog"
+import { holdPricingCoversCost, parseHoldPricing, sameHoldPricing, validHoldPricing, type HoldPricing } from "./spend-catalog"
 
 /** Storage operations available to the portable settings reservation policy. */
 export interface SettingsReservationTransaction {
@@ -94,9 +94,11 @@ export interface StoredReservationHold {
 function validHold(value: unknown): value is StoredReservationHold {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const hold = value as Record<string, unknown>
+  const costUSD = finiteNonnegativeNumber(hold.costUSD)
   if (nonemptyString(hold.conversationID) === undefined || nonemptyString(hold.reservationID) === undefined ||
-    !storedDate(hold.date) || finiteNonnegativeNumber(hold.costUSD) === undefined) return false
-  return hold.pricing === undefined || validHoldPricing(hold.pricing)
+    !storedDate(hold.date) || costUSD === undefined) return false
+  if (hold.pricing === undefined) return true
+  return validHoldPricing(hold.pricing) && holdPricingCoversCost(hold.pricing, costUSD)
 }
 
 export function parseStoredReservationHold(value: unknown): StoredReservationHold | undefined {
@@ -128,16 +130,30 @@ function isListLimitError(error: unknown): boolean {
   return error instanceof Error && /list cap exceeded/i.test(error.message)
 }
 
+type ReserveHoldInput = {
+  conversationID: string; reservationID: string; costUSD: number; budgetUSD: number; pricing?: HoldPricing; now?: number
+}
+
+async function priorOrInvalidPricing(
+  transaction: SettingsReservationTransaction,
+  input: ReserveHoldInput,
+  pricing?: HoldPricing,
+): Promise<ReserveUsageHoldResult | undefined> {
+  const prior = await priorReservation(transaction, { ...input, pricing })
+  if (prior) return prior
+  return pricing && !holdPricingCoversCost(pricing, input.costUSD) ? { kind: "invalid_pricing" } : undefined
+}
+
 /** Run inside the storage transaction that serializes settings and usage writes. */
 export async function reserveUsageHold(
   transaction: SettingsReservationTransaction,
-  input: { conversationID: string; reservationID: string; costUSD: number; budgetUSD: number; pricing?: HoldPricing; now?: number },
+  input: ReserveHoldInput,
 ): Promise<ReserveUsageHoldResult> {
   const now = input.now ?? Date.now()
   const date = new Date(now).toISOString().slice(0, 10)
   const pricing = input.pricing === undefined ? undefined : parseHoldPricing(input.pricing)
   if (input.pricing !== undefined && !pricing) return { kind: "invalid_pricing" }
-  const prior = await priorReservation(transaction, { ...input, pricing })
+  const prior = await priorOrInvalidPricing(transaction, input, pricing)
   if (prior) return prior
   const totals = await reservationTotals(transaction, input.conversationID, date, now)
   if (totals.kind !== "totals") return totals
@@ -161,35 +177,60 @@ function retiredPrior(
   return { kind: "retired", retirement: retired }
 }
 
-function sameExistingHold(
-  existing: StoredReservationHold,
-  input: { costUSD: number; pricing?: HoldPricing },
-): boolean {
-  return existing.costUSD === input.costUSD && sameHoldPricing(existing.pricing, input.pricing)
+type ExistingPriorInput = { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing }
+
+function grantedPrior(existing: StoredReservationHold, input: ExistingPriorInput, priceVersion: string | undefined): ReserveUsageHoldResult {
+  return {
+    kind: "granted", reservationID: input.reservationID, date: existing.date,
+    ...(priceVersion ? { priceVersion } : {}),
+  }
 }
 
-function existingPrior(
+// A hold written before pricing metadata existed can be adopted on replay. If the
+// legacy exact cost already covers the rounded bound, persist the pinned metadata;
+// an unrounded pre-upgrade cost may stay legacy only while it covers the exact bound.
+async function legacyHoldPrior(
+  transaction: SettingsReservationTransaction,
+  existing: StoredReservationHold,
+  input: ExistingPriorInput,
+): Promise<ReserveUsageHoldResult> {
+  const pricing = input.pricing
+  if (pricing === undefined) return grantedPrior(existing, input, undefined)
+  if (holdPricingCoversCost(pricing, input.costUSD)) {
+    await transaction.put(`reservation:${existing.conversationID}`, {
+      conversationID: existing.conversationID, reservationID: existing.reservationID, date: existing.date,
+      costUSD: existing.costUSD, pricing,
+    })
+    return grantedPrior(existing, input, pricing.priceVersion)
+  }
+  if (input.costUSD >= pricing.worstCaseUSD) return grantedPrior(existing, input, undefined)
+  return { kind: "amount_conflict" }
+}
+
+async function existingPrior(
+  transaction: SettingsReservationTransaction,
   existing: unknown,
-  input: { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing },
-): ReserveUsageHoldResult | undefined {
+  input: ExistingPriorInput,
+): Promise<ReserveUsageHoldResult | undefined> {
   if (existing === undefined) return undefined
   if (!validHold(existing)) return { kind: "unavailable" }
   if (existing.conversationID !== input.conversationID || existing.reservationID !== input.reservationID) {
     return { kind: "owner_conflict" }
   }
-  if (!sameExistingHold(existing, input)) return { kind: "amount_conflict" }
-  const priceVersion = existing.pricing?.priceVersion ?? input.pricing?.priceVersion
-  return { kind: "granted", reservationID: input.reservationID, date: existing.date, ...(priceVersion ? { priceVersion } : {}) }
+  if (existing.costUSD !== input.costUSD) return { kind: "amount_conflict" }
+  if (existing.pricing === undefined) return legacyHoldPrior(transaction, existing, input)
+  if (!sameHoldPricing(existing.pricing, input.pricing)) return { kind: "amount_conflict" }
+  return grantedPrior(existing, input, existing.pricing.priceVersion)
 }
 
 async function priorReservation(
   transaction: SettingsReservationTransaction,
-  input: { conversationID: string; reservationID: string; costUSD: number; pricing?: HoldPricing },
+  input: ExistingPriorInput,
 ): Promise<ReserveUsageHoldResult | undefined> {
   const retired = await transaction.get<ReservationRetirement>(retirementKey(input.conversationID, input.reservationID))
   const retiredResult = retiredPrior(retired, input)
   if (retiredResult) return retiredResult
-  return existingPrior(await transaction.get<StoredReservationHold>(`reservation:${input.conversationID}`), input)
+  return existingPrior(transaction, await transaction.get<StoredReservationHold>(`reservation:${input.conversationID}`), input)
 }
 
 type ReservationTotals = { kind: "totals"; actualUSD: number; reservedUSD: number }

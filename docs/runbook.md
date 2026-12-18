@@ -1278,9 +1278,10 @@ exceed the admitted amount. See [branch setup](../integrations/harness/README.md
 ```
 
 `GET /api/usage` also includes an `exposure` block with `actualUSD`, `reservedUSD`,
-`worstCaseReservedUSD`, `admittedUSD`, `overshootUSD` (null when no settled source recorded a
-hold or the exposure view is unavailable), `overshootCount`, active hold counts
-(`holds.priced`/`holds.legacy`), pinned `priceVersions`, `unknown.acknowledgedCount`,
+`worstCaseReservedUSD`, `admittedUSD`, `overshootUSD` (0 when settled sources recorded hold
+evidence without overshoot; null when no settled source recorded a hold or the exposure view is
+unavailable), `overshootCount`, active hold counts (`holds.priced`/`holds.legacy`, including legacy
+`usage:<date>:reserve:*` rows), pinned `priceVersions`, `unknown.acknowledgedCount`,
 `guarantee` (`level: "admission-gate"` for the agent daily budget, `providerSideCap: "not-attested"`),
 and the `catalogVersion`. It never turns `dailyBudgetUSD=0` into a limit. The generic daily budget
 is an admission gate for trusted OpenCode turns, not a whole-turn or provider spending cap.

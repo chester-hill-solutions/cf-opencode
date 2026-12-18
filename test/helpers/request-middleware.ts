@@ -5,6 +5,7 @@ import { revokeAuthBinding } from "../../src/auth-session"
 import type { Env } from "../../src/env"
 import { conversationKey, type AgentRef } from "../../src/tenancy"
 import { agentSettingsName } from "../../src/vault"
+import { BUILT_IN_CATALOG_VERSION } from "../../src/spend-catalog"
 
 type Owner = Parameters<typeof browser>[1] & AgentRef
 const suggestion = "/api/agent/name/suggest"
@@ -67,9 +68,58 @@ async function verifyPricing(env: Env, owner: Owner) {
   const view = await client.read()
   const current = await client.call(view, usage)
   expect(current.headers.get("cache-control")).toContain("no-store")
-  expect(await current.json()).toMatchObject({ costUSD: 0, reservedUSD: 0, budgetUSD: 3, pricing: {
-    currency: "USD", plan: null, providerChannelPerMillionTokens: { model: "gpt-6-luna", input: 0.1, output: 0.5 },
-  } })
+  expect(await current.json()).toMatchObject({
+    costUSD: 0, reservedUSD: 0, budgetUSD: 3,
+    exposure: {
+      actualUSD: 0, reservedUSD: 0, worstCaseReservedUSD: 0, admittedUSD: 0,
+      overshootUSD: null, overshootCount: 0, holds: { total: 0, priced: 0, legacy: 0 },
+      priceVersions: [], exposureStatus: "live",
+      unknown: { acknowledgedCount: 0, historicalUsageUnreconciled: false },
+      guarantee: { level: "admission-gate", providerSideCap: "not-attested" },
+      catalogVersion: BUILT_IN_CATALOG_VERSION,
+    },
+    pricing: {
+      currency: "USD", plan: null, providerChannelPerMillionTokens: { model: "gpt-6-luna", input: 0.1, output: 0.5 },
+      priceCatalog: { version: BUILT_IN_CATALOG_VERSION },
+    },
+  })
+  const today = new Date().toISOString().slice(0, 10)
+  const pricing = {
+    kind: "broker-call", guarantee: "broker-pre-call", model: "openai/gpt-6-luna",
+    priceVersion: BUILT_IN_CATALOG_VERSION + "/openai/gpt-6-luna", worstCaseUSD: 0.265572,
+    basis: "catalog-worst-case-v1",
+  }
+  const hold = await settings.fetch("https://settings/usage/reserve", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ conversationID: "provider-exposure", reservationID: "exposure-1", costUSD: 0.266, pricing }),
+  })
+  expect(hold.status).toBe(200)
+  const report = await settings.fetch("https://settings/usage", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      conversationID: "provider-exposure", sessionID: "exposure-1", sourceID: "exposure-1",
+      date: today, costUSD: 0.5, input: 100, output: 20,
+    }),
+  })
+  expect(report.status).toBe(200)
+  const exposed = await (await client.call(view, usage)).json() as {
+    exposure: { overshootUSD: number | null; guarantee: { label: string } }
+  }
+  expect(exposed).toMatchObject({
+    costUSD: 0.5, reservedUSD: 0.266, admittedUSD: 0.766, budgetUSD: 3,
+    exposure: {
+      actualUSD: 0.5, reservedUSD: 0.266, worstCaseReservedUSD: 0.265572, admittedUSD: 0.766,
+      overshootCount: 1, holds: { total: 1, priced: 1, legacy: 0 }, priceVersions: [pricing.priceVersion],
+      exposureStatus: "live",
+      guarantee: { level: "admission-gate", providerSideCap: "not-attested", label: expect.stringContaining("not a provider spending cap") },
+      catalogVersion: BUILT_IN_CATALOG_VERSION,
+    },
+    pricing: { priceCatalog: { version: BUILT_IN_CATALOG_VERSION, entries: [expect.objectContaining({
+      priceVersion: pricing.priceVersion, limits: { contextWindow: 1_050_000, maxOutputTokens: 4096 },
+    })] } },
+  })
+  expect(exposed.exposure.overshootUSD).toBeCloseTo(0.234, 12)
+  expect(exposed.exposure.guarantee.label).toContain("Daily admission gate")
   expect(await (await disabled.call(view, usage)).json()).toMatchObject({ pricing: { plan: null, providerChannelPerMillionTokens: null } })
   expect(await (await client.call(view, "/api/usage")).json()).not.toHaveProperty("pricing")
   expect((await client.call(view, suggestion, {})).status).toBe(403)

@@ -645,46 +645,68 @@ function validExposureAmount(value: unknown): value is number {
 interface HoldSummary {
   reservedUSD: number
   worstCaseReservedUSD: number
+  total: number
   priced: number
   legacy: number
   versions: Set<string>
 }
 
-function summarizeHolds(holds: Map<string, unknown>): HoldSummary | undefined {
-  const summary: HoldSummary = { reservedUSD: 0, worstCaseReservedUSD: 0, priced: 0, legacy: 0, versions: new Set() }
+function addLegacyReserveRows(summary: HoldSummary, usage: Map<string, UsageRow>): boolean {
+  for (const [key, row] of usage) {
+    if (legacyUsageReservationOwner(key) === undefined) continue
+    const costUSD = row?.costUSD === undefined ? 0 : row.costUSD
+    if (!validExposureAmount(costUSD)) return false
+    summary.total++
+    summary.legacy++
+    summary.reservedUSD += costUSD
+    summary.worstCaseReservedUSD += costUSD
+  }
+  return true
+}
+
+function summarizeHolds(holds: Map<string, unknown>, usage: Map<string, UsageRow>): HoldSummary | undefined {
+  const summary: HoldSummary = {
+    reservedUSD: 0, worstCaseReservedUSD: 0, total: 0, priced: 0, legacy: 0, versions: new Set(),
+  }
   for (const raw of holds.values()) {
     const hold = parseStoredReservationHold(raw)
     if (!hold) return undefined
+    summary.total++
     summary.reservedUSD += hold.costUSD
     summary.worstCaseReservedUSD += hold.pricing?.worstCaseUSD ?? hold.costUSD
     if (!hold.pricing) { summary.legacy++; continue }
     summary.priced++
     summary.versions.add(hold.pricing.priceVersion)
   }
-  return summary
+  return addLegacyReserveRows(summary, usage) ? summary : undefined
 }
 
 function summarizeSources(
   sources: Map<string, UsageSource>,
   date: string,
   versions: Set<string>,
-): { overshootUSD: number; overshootCount: number } | undefined {
+): { overshootUSD: number | null; overshootCount: number } | undefined {
   let overshootUSD = 0
   let overshootCount = 0
+  let evidenceCount = 0
   for (const source of sources.values()) {
     if (source.date !== date || source.reservedUSD === undefined) continue
     if (!validExposureAmount(source.costUSD) || !validExposureAmount(source.reservedUSD)) return undefined
+    evidenceCount++
     const over = Math.max(0, source.costUSD - source.reservedUSD)
     if (over > 0) { overshootUSD += over; overshootCount++ }
     if (source.priceVersion) versions.add(source.priceVersion)
   }
-  return { overshootUSD, overshootCount }
+  return { overshootUSD: evidenceCount === 0 ? null : overshootUSD, overshootCount }
 }
 
 async function buildUsageExposure(transaction: SettingsReservationTransaction, date: string): Promise<UsageExposureResult> {
-  const holds = await boundedList<unknown>(transaction, "reservation:")
-  const summary = summarizeHolds(holds)
-  if (!summary) return { kind: "unavailable", error: "reservation hold is unreadable" }
+  const [holds, usage] = await Promise.all([
+    boundedList<unknown>(transaction, "reservation:"),
+    boundedList<UsageRow>(transaction, "usage:"),
+  ])
+  const summary = summarizeHolds(holds, usage)
+  if (!summary) return { kind: "unavailable", error: "reservation hold or legacy usage is unreadable" }
   const sources = await boundedList<UsageSource>(transaction, "usage-source:")
   const overshoot = summarizeSources(sources, date, summary.versions)
   if (!overshoot) return { kind: "unavailable", error: "usage source is unreadable" }
@@ -693,7 +715,7 @@ async function buildUsageExposure(transaction: SettingsReservationTransaction, d
     value: {
       date, reservedUSD: summary.reservedUSD, worstCaseReservedUSD: summary.worstCaseReservedUSD,
       overshootUSD: overshoot.overshootUSD, overshootCount: overshoot.overshootCount,
-      holds: { total: holds.size, priced: summary.priced, legacy: summary.legacy },
+      holds: { total: summary.total, priced: summary.priced, legacy: summary.legacy },
       priceVersions: [...summary.versions].sort().slice(0, 64),
     },
   }
