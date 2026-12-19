@@ -255,8 +255,9 @@ the verified Conversation identity and sends it with the repository receipt to
 the loopback admission command before launch; the loopback host forwards that
 call through [`controller-client.ts`](controller-client.ts) to the
 authenticated [`controller-service.ts`](controller-service.ts) module owning
-the controller root. Continuity and the fresh reader accept either the local
-trusted-root resolver or the authenticated controller resolver. The
+the controller root. Continuity accepts either the local trusted-root resolver
+or the authenticated controller resolver; the fresh reader requires the
+authenticated controller resolver. The
 authenticated resolver sends only verified identity and binding through
 `controller-client resolve`, accepts only the strict opaque `storeID` and
 association digest (never a directory path), and then opens only

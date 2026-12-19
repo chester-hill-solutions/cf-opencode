@@ -44,7 +44,9 @@ composes existing primitives without adding a parallel authority:
   checkpoint/export at the selected revision before competing identical-content
   writes advance HEAD and keep a readable loser.
 - **Read-only owner recovery after lost acknowledgement and head movement.**
-  The launch directory is deleted before opening a fresh in-process reader handle. Repeated
+  The launch directory is deleted before opening a fresh in-process reader handle
+  (original baseline; superseded by the fresh OS child reader in the follow-on
+  section below). Repeated
   recovery returns the original committed selection with the advanced HEAD,
   `recoveryWrites: 0`, and the original checker verdict. It refuses a
   substituted later revision with identical bytes, wrong operation/parent,
@@ -153,7 +155,7 @@ Follow-on local verification on `0a6a296` (2026-12-18):
   writes, stable repeat, substitution/identity/token refusals and unchanged
   associations; ownership advanced one production ledger generation with the
   stale handle rejected.
-- Focused 10-file Bun suite listed above: 65 pass, 0 fail (2,668 expect calls).
+- Focused 10-file Bun suite listed above: 65 pass, 0 fail (2,683 expect calls).
 - Repository runtime OpenCode/vitest smoke: 6/6 scenarios passed after
   installing cache-backed fixture dependencies; the child reader resolved via
   the authenticated controller client.
