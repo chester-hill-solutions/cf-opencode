@@ -34,14 +34,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      # GitHub Packages needs an explicit token even inside Actions: GITHUB_TOKEN
-      # cannot read these packages unless they are linked to the repository.
       - run: bun install --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - run: bun install --cwd runtime/opencode --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
       - name: Cold-start standalone SQLite storage without network access

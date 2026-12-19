@@ -451,10 +451,7 @@ dependency installed by `bun install --frozen-lockfile`, not a laptop habit, and
 call left in this repo's pipeline. When it can, run `cf migrate` and switch the command to
 `bunx cf@1.1.0 deploy`; `parliament-facts` already deploys that way.
 
-The build configuration carries one environment variable that is not in the repository:
-`NODE_AUTH_TOKEN`, a classic GitHub token with `read:packages`, because
-`@chester-hill-solutions/*` comes from GitHub Packages. Without it the install step fails
-`401 Unauthorized` and the build stops before the deploy.
+Dependency installation uses public npm and the [vendored CHS archives](../tools/vendor/PROVENANCE.md). No GitHub Packages token is required.
 
 The Conversation class declares **two** image references, `base` and `evented`, in different
 repositories of the managed registry. Both need the same digest; building one and repinning both
