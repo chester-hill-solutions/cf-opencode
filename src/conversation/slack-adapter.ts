@@ -377,22 +377,22 @@ export class ConversationSlackAdapter {
       await this.options.store.advance("idle")
       return this.refuseSlackTurn(target, input.eventID, "⚠️ Could not persist dispatch state. No prompt was sent; please retry shortly.")
     }
-    const owner = { sessionID, generation, turnID: turn.id, reservationID: reservation.reservation.reservationID, reservationDate: reservation.reservation.date }
+    const dispatch = { sessionID, generation, turnID: turn.id, reservationID: reservation.reservation.reservationID, reservationDate: reservation.reservation.date }
     try {
       await this.options.withClient((client) => client.session.prompt({
-        sessionID, text: prepared.immediate, id: dispatchPromptID(owner.reservationID),
+        sessionID, text: prepared.immediate, id: dispatchPromptID(dispatch.reservationID),
         delivery: "queue",
-        metadata: this.options.startup?.(sessionID, owner.reservationID, "slack"),
+        metadata: this.options.startup?.(sessionID, dispatch.reservationID, "slack"),
         ...(imageAttachment ? { files: [imageAttachment] } : {}),
       }))
     } catch (error) {
       imageAttachment = undefined
-      if (await this.recordSlackDispatch(owner, baseline, input.eventID, "ambiguous")) await this.ambiguousNotice(owner, error)
+      if (await this.recordSlackDispatch(dispatch, baseline, input.eventID, "ambiguous")) await this.ambiguousNotice(dispatch, error)
       return Response.json({ ok: true, unconfirmed: true })
     }
     imageAttachment = undefined
-    if (await this.recordSlackDispatch(owner, baseline, input.eventID, "acknowledged")) {
-      await this.startSlackStream(owner, sessionID)
+    if (await this.recordSlackDispatch(dispatch, baseline, input.eventID, "acknowledged")) {
+      await this.startSlackStream(dispatch, sessionID)
     }
     return Response.json({ ok: true, sessionID })
   }
