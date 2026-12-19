@@ -213,7 +213,8 @@ async function checkedFixtureDescriptor(info: FixtureStat, destinationDatabasePa
 async function openFixtureDescriptor(path: string, destinationDatabasePath: string): Promise<FixtureDescriptor> {
   let handle: Awaited<ReturnType<typeof open>>
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    // O_NONBLOCK keeps FIFOs, sockets and devices from blocking before fstat rejects them.
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   } catch (error) {
     if ((error as { code?: string }).code === "ELOOP") throw invalidFixture("source must be a real regular file")
     throw invalidFixture("source is unavailable")
@@ -260,6 +261,8 @@ async function readFixtureDescriptor(path: string, destinationDatabasePath: stri
 }
 
 async function stageFixtureCopy(bytes: Buffer): Promise<{ directory: string; path: string }> {
+  // Normal exits and errors remove this private 0600 copy in finally; a hard kill
+  // during a transaction can leave one under os.tmpdir for operator cleanup.
   const directory = await mkdtemp(join(tmpdir(), "standalone-legacy-import-"))
   try {
     const path = join(directory, "legacy.sqlite")

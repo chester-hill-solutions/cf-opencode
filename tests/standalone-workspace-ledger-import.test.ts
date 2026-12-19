@@ -313,6 +313,37 @@ test("legacy fixture validation refuses wrong paths, symlinks, malformed and ove
   }
 }, 60_000)
 
+test("non-regular fixture sources such as FIFOs refuse promptly without writes", async () => {
+  const parent = await privateDirectory()
+  try {
+    const fifoDir = join(parent, "fifo-dir")
+    await mkdir(fifoDir, { mode: 0o700 })
+    const fifoPath = join(fifoDir, "legacy.sqlite")
+    const created = Bun.spawnSync(["mkfifo", fifoPath], { stdout: "ignore", stderr: "ignore" })
+    if (!created.success) return
+    await chmod(fifoPath, 0o600)
+    const destination = await provisionedLedger(parent, "fifo-destination")
+    const opened = await openStandaloneWorkspaceLedger(destination.directory)
+    try {
+      const before = await readFile(destination.databasePath)
+      const outcome = await Promise.race([
+        opened.importLegacyFixture({ sourcePath: fifoPath, fixtureVersion: 1 })
+          .then(() => "resolved", (error: unknown) => error),
+        new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 3000)),
+      ])
+      expect(outcome).not.toBe("timeout")
+      expect(outcome).not.toBe("resolved")
+      expect(outcome).toBeInstanceOf(Error)
+      expect((outcome as Error).message).toMatch(/real regular file/)
+      expect((await readFile(destination.databasePath)).equals(before)).toBe(true)
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+}, 30_000)
+
 test("failed legacy import transactions roll back completely and replay imports once", async () => {
   const parent = await privateDirectory()
   try {
