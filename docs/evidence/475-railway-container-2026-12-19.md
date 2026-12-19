@@ -9,8 +9,14 @@
 
 ## Revision and scope
 
-- Base and packaged source revision (Dockerfile `SOURCE_REVISION`):
-  `1c5770439b7ccf3ae9e2c1ddc411942100b8b36a` (`origin/main` at pickup).
+- Branch base: `8a841eb577e2efbe483137852bea9d6b2a9ab4eb` (`origin/main`,
+  including merged #835); the branch was rebased onto this base and
+  `git diff origin/main..HEAD` contains only the #475 container slice.
+- Packaged source revision and live Railway image
+  (Dockerfile `SOURCE_REVISION`):
+  `1c5770439b7ccf3ae9e2c1ddc411942100b8b36a` (`origin/main` at original
+  pickup; the live observation predates #835 and the Dockerfile pin was not
+  changed by this documentation/container-only rebase).
 - Work branch: `delivery/475-railway-container-p0`.
 - Branch changes for this slice: container profile files under
   [deploy/standalone/container](../../deploy/standalone/container/Dockerfile),
@@ -24,8 +30,9 @@
   Synthetic fixture binding only; no real customer data, production state,
   real credentials, Cloudflare resources or credentials were used.
 - The container files were built from the committed container build context;
-  image build cloned the public repository at the pinned base revision and
-  `build.ts` recorded that revision in `provenance.json`. Image build
+  image build cloned the public repository at the pinned packaged source
+  revision `1c5770439b7ccf3ae9e2c1ddc411942100b8b36a` and `build.ts`
+  recorded that revision in `provenance.json`. Image build
   required network (public source, locked Bun dependencies, Debian packages);
   runtime made no outbound calls.
 
@@ -210,19 +217,18 @@ Gid: 10001 10001 10001 10001
 
 - Focused 14-file Bun suite (`tests/standalone-container.test.ts`,
   `tests/standalone-install-*.test.ts`, `tests/standalone-fetch.test.ts`,
-  `tests/standalone-services.test.ts`, `tests/work-register.test.ts`):
-  96 pass, 1 skip (Caddy adaptation absent on PATH/optional), 0 fail across
-  14 files (3,400 assertions), including new container static contracts and
-  behavioral helper/refusal/redaction tests; post-edit
-  container/fixture/host/register rerun 21 pass (2,403 assertions).
+  `tests/standalone-services.test.ts`, `tests/work-register.test.ts`) on
+  the rebased base `8a841eb`: 96 pass, 1 skip (Caddy adaptation absent on
+  PATH/optional), 0 fail across 97 tests / 14 files (3,409 assertions),
+  including new container static contracts and behavioral
+  helper/refusal/redaction tests.
 - `sh -n deploy/standalone/container/entrypoint.sh` passed; `bunx eslint
-  --no-cache` on the container probe, profile helper and test clean; strict
-  `tsc` on the probe and profile helper clean; `bun run check:config`
-  passed; `bun run check:quality` passed (tenancy 445 files / 14 allowlisted
-  legacy / 0 violations; lint-ratchet 1,703 files / 864 existing identities /
-  no new debt; graders 16 pass / 17 mutations rejected; strict-types 189
-  existing / no new debt; DRY, telemetry and file-size passed);
-  `bun run typecheck` passed; `git diff --check` passed.
+  --no-cache` on the container probe, profile helper and test clean;
+  `bun run check:config` passed; `bun run check:quality` passed on the
+  rebased base (tenancy 452 files / 14 allowlisted legacy / 0 violations;
+  lint-ratchet 1,713 files / 861 existing identities / no new debt; graders
+  16 pass / 17 mutations rejected; strict-types 189 existing / no new debt;
+  DRY, telemetry and file-size passed); `bun run typecheck` passed.
 - Hosted PR CI was not run by this subagent; parent owns PR/CI. These checks
   do not change the Railway runtime evidence or gate status and do not verify
   the post-observation hardening live.
