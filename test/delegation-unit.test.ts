@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { parseDelegationSubmission, delegationPrompt, DELEGATION_POLICY_REVISION, type DelegationEnvelope } from "../src/delegation"
+import {
+  parseDelegationSubmission, delegationPrompt, DELEGATION_POLICY_REVISION,
+  DELEGATION_CONTEXT_LIMIT, DELEGATION_LIST_LIMIT, DELEGATION_ITEM_LIMIT, DELEGATION_LABEL_LIMIT,
+  DELEGATION_REFERENCE_LIMIT, DELEGATION_ACTION_LIMIT, type DelegationEnvelope,
+} from "../src/delegation"
+import { WORK_ORDER_DETAIL_LIMIT } from "../src/work-order"
 import { turnDigest } from "../src/turn-policy"
 import { conversationCapability, mcpToolCapability } from "../src/api-key-scope"
 import { createDelegationRecord, exportDelegationLedger, pruneExpiredDelegationRecords, appendDelegationEvent, listDelegationEvents, parseDelegationRecord } from "../src/delegation-ledger"
@@ -79,6 +84,66 @@ describe("structured delegation envelope", () => {
     expect(parseDelegationSubmission({ text: goal, delegation: { ...valid, policy: { publishing: { authority: "public" } } }, idempotencyKey: "k" })).toEqual({ error: "invalid_delegation" })
   })
 
+
+  it("enforces every envelope bound and rejects disallowed control characters", () => {
+    const parse = (delegation: Record<string, unknown>, text = goal) =>
+      parseDelegationSubmission({ text, delegation, idempotencyKey: "bounds-key" })
+    const contextItem = (overrides: Record<string, unknown> = {}) => ({
+      kind: "caller_note", content: "Synthetic context", ...overrides,
+    })
+    const items = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) => prefix + index)
+
+    expect(parse({ ...valid, context: Array.from({ length: DELEGATION_CONTEXT_LIMIT + 1 }, () => contextItem()) }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, constraints: items("constraint-", DELEGATION_LIST_LIMIT + 1) }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, acceptanceCriteria: items("criterion-", DELEGATION_LIST_LIMIT + 1) }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, constraints: ["x".repeat(DELEGATION_ITEM_LIMIT + 1)] }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, acceptanceCriteria: ["x".repeat(DELEGATION_ITEM_LIMIT + 1)] }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ label: "l".repeat(DELEGATION_LABEL_LIMIT + 1) })] }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ reference: "r".repeat(DELEGATION_REFERENCE_LIMIT + 1) })] }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ content: "c".repeat(WORK_ORDER_DETAIL_LIMIT + 1) })] }))
+      .toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, policy: { actionGrants: Array.from({ length: DELEGATION_ACTION_LIMIT + 1 }, () => "read") } }))
+      .toEqual({ error: "invalid_delegation" })
+
+    const maximum = parse({
+      ...valid,
+      context: Array.from({ length: DELEGATION_CONTEXT_LIMIT }, () => contextItem({
+        label: "l".repeat(DELEGATION_LABEL_LIMIT),
+        reference: "r".repeat(DELEGATION_REFERENCE_LIMIT),
+        content: "c".repeat(WORK_ORDER_DETAIL_LIMIT),
+      })),
+      constraints: items("constraint-", DELEGATION_LIST_LIMIT).map((_, index) =>
+        index === 0 ? "x".repeat(DELEGATION_ITEM_LIMIT) : "constraint-" + index),
+      acceptanceCriteria: items("criterion-", DELEGATION_LIST_LIMIT).map((_, index) =>
+        index === 0 ? "x".repeat(DELEGATION_ITEM_LIMIT) : "criterion-" + index),
+      policy: { actionGrants: Array.from({ length: DELEGATION_ACTION_LIMIT }, () => "read") },
+    })
+    expect(maximum.envelope).toBeDefined()
+    expect(maximum.envelope?.context).toHaveLength(DELEGATION_CONTEXT_LIMIT)
+    expect(maximum.envelope?.constraints).toHaveLength(DELEGATION_LIST_LIMIT)
+    expect(maximum.envelope?.acceptanceCriteria).toHaveLength(DELEGATION_LIST_LIMIT)
+    expect(maximum.envelope?.policy.actionGrants).toEqual(["read"])
+
+    const controlGoal = "Goal\u0007with control"
+    expect(parse({ ...valid, goal: controlGoal }, controlGoal)).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ content: "bad\u0007content" })] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ content: "bad\u007fcontent" })] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ content: "bad\u0085content" })] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ label: "bad\nlabel" })] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ reference: "bad\u0007reference" })] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, constraints: ["bad\u0007constraint"] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, acceptanceCriteria: ["bad\u007fcriterion"] })).toEqual({ error: "invalid_delegation" })
+    expect(parse({ ...valid, context: [contextItem({ content: "line one\nline two\tvalue" })] }).envelope).toBeDefined()
+  })
+
   it("keeps legacy digests byte-compatible and adds the versioned extension only when present", async () => {
     const legacy = await turnDigest({ text: "legacy work", delivery: "queue" })
     const legacyWorkOrder = await turnDigest({ text: "legacy work", delivery: "queue", workOrder: { goal: "legacy work", context: "ctx" } })
@@ -154,9 +219,13 @@ describe("delegation ledger", () => {
     expect(exported.events).toHaveLength(1)
     expect(JSON.stringify(exported)).not.toContain("transcript")
     expect(JSON.stringify(exported)).not.toContain("recovery")
-    // Expiry boundary: at expiresAt the record is pruned; one millisecond earlier it stays.
+    // Expiry boundary: at expiresAt the record and its events are pruned; one millisecond earlier they stay.
     expect(await pruneExpiredDelegationRecords(storage, record.expiresAt - 1)).toBe(0)
+    expect(await listDelegationEvents(storage, "turn_ledger")).toHaveLength(1)
     expect(await pruneExpiredDelegationRecords(storage, record.expiresAt)).toBe(1)
+    expect(await storage.get("delegationRecord:turn_ledger")).toBeUndefined()
+    expect(await listDelegationEvents(storage, "turn_ledger")).toEqual([])
+    expect([...storage.rows.keys()]).toEqual([])
   })
 })
 

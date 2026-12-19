@@ -4,6 +4,7 @@ import { mcpRoute } from "../src/mcp"
 import type { Env } from "../src/env"
 import { defaultConversationKey, defaultTenantKey, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { ConversationStore } from "../src/state"
+import { pruneExpiredDelegationRecords } from "../src/delegation-ledger"
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext
 const allCaps = ["conversations:read", "conversations:submit", "conversations:control"] as const
@@ -104,6 +105,14 @@ async function storageSnapshot(conv: string, turnID: string) {
   })
 }
 
+async function answerStorage(conv: string) {
+  return runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, runtime) => {
+    const receipts = await runtime.storage.list({ prefix: "answerReceipt:" })
+    const state = await runtime.storage.get<{ pending?: Record<string, string> }>("state")
+    return { receipts: [...receipts.keys()], pending: state?.pending ?? {} }
+  })
+}
+
 async function patchState(conv: string, change: (state: Record<string, unknown>) => void) {
   await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, runtime) => {
     const state = await runtime.storage.get<Record<string, unknown>>("state") ?? {}
@@ -112,7 +121,7 @@ async function patchState(conv: string, change: (state: Record<string, unknown>)
   })
 }
 
-async function installRuntime(conv: string, turnID: string) {
+async function installRuntime(conv: string, turnID: string, options: { failReply?: boolean } = {}) {
   const replies: unknown[] = []
   const secretForm = {
     id: "form-secret", sessionID: "ses_q", title: "Credential question",
@@ -124,14 +133,17 @@ async function installRuntime(conv: string, turnID: string) {
   }
   const live = { id: "perm-1", sessionID: "ses_q", action: "shell", resources: ["echo"] }
   await runInDurableObject(env.CONVERSATION.getByName(conv), async (instance, runtime) => {
-    const options = Reflect.get(Reflect.get(instance, "controlPlane"), "options") as {
+    const controlOptions = Reflect.get(Reflect.get(instance, "controlPlane"), "options") as {
       withClient: unknown; withWarmClient: unknown; scheduleObservation: unknown; writeSecret: unknown
     }
     const client = {
       permission: {
         list: async () => [live],
         get: async ({ requestID }: { requestID: string }) => ({ ...live, id: requestID }),
-        reply: async (value: unknown) => { replies.push(value) },
+        reply: async (value: unknown) => {
+          if (options.failReply) throw new Error("synthetic ambiguous permission reply")
+          replies.push(value)
+        },
       },
       session: {
         form: {
@@ -142,10 +154,10 @@ async function installRuntime(conv: string, turnID: string) {
         },
       },
     }
-    options.withClient = async <T>(task: (value: typeof client) => Promise<T>) => task(client)
-    options.withWarmClient = options.withClient
-    options.scheduleObservation = async () => {}
-    options.writeSecret = async () => {}
+    controlOptions.withClient = async <T>(task: (value: typeof client) => Promise<T>) => task(client)
+    controlOptions.withWarmClient = controlOptions.withClient
+    controlOptions.scheduleObservation = async () => {}
+    controlOptions.writeSecret = async () => {}
     const store = new ConversationStore(runtime.storage)
     await store.transitionTurn(turnID, { state: "running", sessionID: "ses_q" })
     await store.patch({ phase: "running", sessionID: "ses_q", turnID, pending: { "perm-1": "ses_q" } })
@@ -313,6 +325,26 @@ describe("structured delegation submit", () => {
     const legacySnapshot = await storageSnapshot(legacyConv, (legacy.turn as { id: string }).id)
     expect(legacySnapshot.record).toBeUndefined()
   }, 15_000)
+
+  it("refuses non-queue, replacement and workOrder conflicts through HTTP and MCP", async () => {
+    const token = await defaultTenantKey(env)
+    const conv = conversation("route-refusals")
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ text: goal, idempotencyKey: "refuse-1", delegation, delivery: "steer" }, "delegation_delivery_unsupported"],
+      [{ text: goal, idempotencyKey: "refuse-2", delegation, replaceQueue: true }, "delegation_delivery_unsupported"],
+      [{ text: goal, idempotencyKey: "refuse-3", delegation, workOrder: { context: "legacy" } }, "delegation_work_order_conflict"],
+    ]
+    for (const [body, code] of cases) {
+      const httpReply = await post(conv, token, "/messages", body)
+      expect(httpReply.status).toBe(400)
+      expect(await httpReply.json()).toEqual({ error: code })
+      const mcpReply = await mcpTool(token, "submit", { conversation: conv, ...body })
+      expect(toolText(mcpReply)).toContain("400 " + code)
+    }
+    const snapshot = await storageSnapshot(conv, "turn_missing")
+    expect(snapshot.state?.queue ?? []).toEqual([])
+    expect(snapshot.state?.turns ?? []).toEqual([])
+  }, 15_000)
 })
 
 describe("cross-surface questions and answers", () => {
@@ -359,6 +391,12 @@ describe("cross-surface questions and answers", () => {
     })
     expect(replies).toHaveLength(1)
 
+    const changedBody = await mcpTool(tokenB, "answer", {
+      conversation: conv, questionID: "perm-1", turn: turnID, decision: "reject", message: "changed after acceptance", idempotencyKey: "answer-http-1",
+    })
+    expect(toolText(changedBody)).toContain("409 idempotency_conflict")
+    expect(replies).toHaveLength(1)
+
     const otherWinner = await mcpTool(tokenA, "answer", {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-other",
     })
@@ -390,6 +428,17 @@ describe("cross-surface questions and answers", () => {
     expect(await stale.json()).toEqual({ error: "stale" })
     expect(replies).toHaveLength(1)
 
+    // A keyed retry still replays its stored ack after session close/reset.
+    const replayAfterReset = await post(conv, tokenB, "/questions/perm-1", {
+      decision: "once", turnID, idempotencyKey: "answer-http-1",
+    })
+    expect(replayAfterReset.status).toBe(200)
+    expect(await replayAfterReset.json()).toMatchObject({
+      ok: true, accepted: true, replayed: true,
+      answer: { digest: firstBody.answer.digest, disposition: "replayed" },
+    })
+    expect(replies).toHaveLength(1)
+
     const snapshot = await storageSnapshot(conv, turnID)
     expect(snapshot.events).toEqual(expect.arrayContaining([
       expect.objectContaining({
@@ -399,6 +448,28 @@ describe("cross-surface questions and answers", () => {
       }),
     ]))
     expect(JSON.stringify(snapshot.events)).not.toContain("echo")
+  }, 15_000)
+
+  it("returns 503 permission_dispatch_unknown without minting a keyed accepted ack", async () => {
+    const conv = conversation("ambiguous-answer")
+    const token = await defaultTenantKey(env, [...allCaps], "ambiguous answer key")
+    const submit = toolValue(await mcpTool(token, "submit", {
+      conversation: conv, text: goal, idempotencyKey: "ambiguous-answer-turn", delegation,
+    }))
+    const turnID = (submit.turn as { id: string }).id
+    const replies = await installRuntime(conv, turnID, { failReply: true })
+    const first = await post(conv, token, "/questions/perm-1", {
+      decision: "once", turnID, idempotencyKey: "ambiguous-answer-1",
+    })
+    expect(first.status).toBe(503)
+    expect(await first.json()).toEqual({ error: "permission_dispatch_unknown" })
+    expect(first.headers.get("x-aboiteau-answer-ack")).toBeNull()
+    const retry = await mcpTool(token, "answer", {
+      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "ambiguous-answer-1",
+    })
+    expect(toolText(retry)).toContain("503 permission_dispatch_unknown")
+    expect(await answerStorage(conv)).toEqual({ receipts: [], pending: { "perm-1": "ses_q" } })
+    expect(replies).toHaveLength(0)
   }, 15_000)
 
   it("reflects cancellation on another client and keeps unknown accounting honest", async () => {
@@ -482,7 +553,16 @@ describe("retention, revocation and host parity", () => {
     const unknown = await http(conv, token, "/turns/turn_missing")
     expect(unknown.status).toBe(404)
     expect(await unknown.json()).toEqual({ error: "unknown_turn" })
-    await runInDurableObject(env.CONVERSATION.getByName(conv), (_instance, runtime) => runtime.storage.delete("delegationRecord:" + turnID))
+    const pruning = await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, runtime) => {
+      const stored = await runtime.storage.get<{ expiresAt: number }>("delegationRecord:" + turnID)
+      if (!stored) throw new Error("missing delegation record")
+      const eventsBefore = await runtime.storage.list({ prefix: "delegationEvent:" + turnID + ":" })
+      const removed = await pruneExpiredDelegationRecords(runtime.storage, stored.expiresAt)
+      const recordAfter = await runtime.storage.get("delegationRecord:" + turnID)
+      const eventsAfter = await runtime.storage.list({ prefix: "delegationEvent:" + turnID + ":" })
+      return { eventsBefore: eventsBefore.size, removed, recordAfter, eventsAfter: eventsAfter.size }
+    })
+    expect(pruning).toEqual({ eventsBefore: 1, removed: 1, recordAfter: undefined, eventsAfter: 0 })
     const pruned = await http(conv, token, `/turns/${turnID}`)
     expect(pruned.status).toBe(404)
     expect(await pruned.json()).toEqual({ error: "unknown_turn" })

@@ -206,7 +206,7 @@ async function waitForTurn(session: McpSession, input: { key: string; turnID: st
 }
 
 function registerSubmitTool(mcp: McpServer, session: McpSession, requestURL?: string): void {
-mcp.registerTool("submit", {
+  mcp.registerTool("submit", {
   title: "Submit a turn",
   description: "Start work in a conversation. Queued work returns a turn for wait or status. Steer and interrupt may return an acknowledgement without a turn.",
   inputSchema: z.object({
@@ -221,7 +221,7 @@ mcp.registerTool("submit", {
     model: z.string().max(192).optional().describe("Optional provider/model for this queued turn"),
   }),
   outputSchema: SUBMIT_ENVELOPE,
-}, async (input) => {
+  }, async (input) => {
   requireToolScope(session, input.conversation, "submit", input.delivery)
   const delegation = parseDelegationSubmission({
     text: input.text, delegation: input.delegation, workOrder: input.workOrder, delivery: input.delivery,
@@ -231,7 +231,7 @@ mcp.registerTool("submit", {
   return structured(submitReceipt(await call(session, {
     tool: "submit", key: input.conversation, path: "/message", body: input, delivery: input.delivery,
   }), input, requestURL))
-})
+  })
 }
 
 function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, requestURL?: string): McpServer {

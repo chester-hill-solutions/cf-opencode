@@ -24,6 +24,7 @@ import {
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import type { WorkOrder } from "./work-order"
 import { deleteDelegationRecord, readDelegationRecord, type DelegationRecord } from "./delegation-ledger"
+import { benignTombstone, hasBenignSlackControlHistory } from "./slack-control-provenance"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
 import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
@@ -43,6 +44,7 @@ import {
   type QueuedMessage,
 } from "./conversation-state"
 export * from "./conversation-state"
+export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./slack-control-provenance"
 
 
 export interface StoredEventEntry {
@@ -61,8 +63,6 @@ export type WorkspaceRepositorySelectionResult = {
   binding?: WorkspaceRepositoryBinding
 }
 
-import { benignTombstone, hasBenignSlackControlHistory } from "./slack-control-provenance"
-export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./slack-control-provenance"
 function activeToolObservationTurn(state: ConversationState, turnID: string, sessionID: string): TurnRecord | undefined {
   if (state.phase !== "running" || state.turnID !== turnID || state.sessionID !== sessionID) return undefined
   const turn = turnByID(state, turnID)

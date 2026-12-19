@@ -361,15 +361,15 @@ export class ConversationControlPlane {
   async answerQuestion(requestID: string, body: unknown, browser?: BrowserQuestionAccess, caller?: TrustedCaller): Promise<Response> {
     const state = await this.options.store.get()
     if (browserBlocked(state, browser)) return slackQuestionsBlocked()
-    if (!state.sessionID) return questionConflict("stale")
     const parsed = answerBody(body, browser)
     if (!parsed.ok) return parsed.response
     const { input, answerKey } = parsed
     const scope = this.options.conversationID ?? "conversation"
     const actor = answerReceiptActor(caller)
     const turnID = input.turnID ?? state.turnID ?? null
-    const prior = await this.priorAnswer({ requestID, answerKey, input, scope, actor, sessionID: state.sessionID, turnID })
+    const prior = await this.priorAnswer({ requestID, answerKey, input, scope, actor })
     if (prior.response) return prior.response
+    if (!state.sessionID) return questionConflict("stale")
     const submitted = await this.submitAnswer(requestID, input, { sessionID: state.sessionID, turnID: input.turnID, browser })
     if (!submitted.ok) return submitted.response
     return finalizeAcceptedAnswer({ storage: this.options.storage, stateTurnID: state.turnID, scope, requestID, turnID,
@@ -377,18 +377,16 @@ export class ConversationControlPlane {
       response: submitted.response, decision: answerDecisionSummary(input) })
   }
   private async priorAnswer(input: {
-    requestID: string; answerKey?: string; input: QuestionAnswer; scope: string;
-    actor: AnswerReceiptActor; sessionID: string; turnID: string | null
+    requestID: string; answerKey?: string; input: QuestionAnswer; scope: string; actor: AnswerReceiptActor
   }): Promise<{ requestDigest?: string; response?: Response }> {
     if (!input.answerKey) return {}
     const [requestDigest, prior] = await Promise.all([
-      answerRequestDigest({ scope: input.scope, requestID: input.requestID, turnID: input.turnID, answer: input.input }),
+      answerRequestDigest({ scope: input.scope, requestID: input.requestID, answer: input.input }),
       readAnswerReceipt(this.options.storage, input.requestID, input.answerKey),
     ])
     if (!prior) return { requestDigest }
     const sameActor = prior.actor.kind === input.actor.kind && prior.actor.id === input.actor.id
-    const sameRequest = sameActor && prior.requestDigest === requestDigest &&
-      prior.sessionID === input.sessionID && prior.turnID === input.turnID
+    const sameRequest = sameActor && prior.requestDigest === requestDigest
     return {
       requestDigest,
       response: sameRequest

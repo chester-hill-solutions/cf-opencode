@@ -66,10 +66,9 @@ function receiptIDFor(requestID: string, idempotencyKey: string): Promise<string
 export function answerRequestDigest(input: {
   scope: string
   requestID: string
-  turnID?: string | null
   answer: unknown
 }): Promise<string> {
-  return sha256Hex(JSON.stringify(["answer-request-v1", input.scope, input.requestID, input.turnID ?? null, canonical(input.answer)]))
+  return sha256Hex(JSON.stringify(["answer-request-v2", input.scope, input.requestID, canonical(input.answer)]))
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

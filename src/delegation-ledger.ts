@@ -258,15 +258,23 @@ async function pruneDelegationEvents(storage: KeyValueStorage, turnID: string): 
 }
 
 /** Remove expired records on the next delegation write; retention is bounded. */
+async function removeExpiredDelegation(storage: KeyValueStorage, key: string, record: DelegationRecord): Promise<boolean> {
+  const events = hasList(storage)
+    ? await storage.list<unknown>({ prefix: DELEGATION_EVENT_PREFIX + record.turnID + ":", limit: DELEGATION_EVENT_LIMIT + 16 })
+    : new Map<string, unknown>()
+  await Promise.all([...events.keys()].map(eventKey => storage.delete(eventKey)))
+  return storage.delete(key)
+}
+
 export async function pruneExpiredDelegationRecords(storage: KeyValueStorage, now = Date.now()): Promise<number> {
   if (!hasList(storage)) return 0
   const rows = await storage.list<unknown>({ prefix: DELEGATION_RECORD_PREFIX, limit: 128 })
   const expired = [...rows.entries()].flatMap(([key, value]) => {
     const record = parseDelegationRecord(value)
-    return record && record.expiresAt <= now ? [key] : []
+    return record && record.expiresAt <= now ? [{ key, record }] : []
   })
-  await Promise.all(expired.map(key => storage.delete(key)))
-  return expired.length
+  const removed = await Promise.all(expired.map(({ key, record }) => removeExpiredDelegation(storage, key, record)))
+  return removed.filter(Boolean).length
 }
 
 /** Bounded #801-facing export: records and events only, never transcripts or recovery data. */
