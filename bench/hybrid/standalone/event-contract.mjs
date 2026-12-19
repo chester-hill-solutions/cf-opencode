@@ -17,8 +17,8 @@ const promptID = "msg_fixture463replay"
 // from the server tree and the transitive packages used by the benchmark SDK.
 export function preflight() {
   const mismatch = structuredClone(graphs)
-  mismatch.find(row => row.root === harness).allowed["@opencode/sdk"] = "2.4.3"
-  assert.throws(() => verifyMatrix(mismatch), /@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+  mismatch.find(row => row.root === harness).allowed["@opencode/sdk"] = "2.6.5"
+  assert.throws(() => verifyMatrix(mismatch), /@opencode\/sdk expected 2\.6\.4, found 2\.6\.5/)
   verifyMatrix(graphs)
   /** @type {Record<string, Record<string, string>>} */
   const versions = {}
@@ -32,7 +32,7 @@ export function preflight() {
     for (const name of packages) {
       const pkg = JSON.parse(readFileSync(join(repoRoot, root, "node_modules", name, "package.json"), "utf8"))
       assert.equal(pkg.name, name)
-      assert.equal(pkg.version, name === "effect" ? "4.1.0" : "2.4.2", `${root}: incompatible ${name}`)
+      assert.equal(pkg.version, name === "effect" ? "4.1.0" : "2.6.4", `${root}: incompatible ${name}`)
       versions[root][name] = pkg.version
     }
   }
@@ -132,7 +132,10 @@ async function drop(client, sessionID) {
     assert.ok(prefix.length <= start.length)
   }
   assert.ok(controller.signal.aborted)
-  assert.equal(prefix.at(-1).type, "session.step.started")
+  // Pinned 2.6.4 publishes session.step.started lazily on first output/tool
+  // activity, so the provider-held prefix stops at inbox.delivered (#463).
+  assert.equal(prefix.length, start.length - 1)
+  assert.equal(prefix.at(-1).type, "session.inbox.delivered")
   return prefix
 }
 
@@ -317,7 +320,7 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
   }
   assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\naccepted\naccepted\napproved\ncontinuation\naccepted\naccepted\n")
   return {
-    schemaVersion: 1, mismatchedSDK: "2.4.3 rejected before startup", compatibility: "blocked",
+    schemaVersion: 1, mismatchedSDK: "2.6.5 rejected before startup", compatibility: "blocked",
     launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
     launchMode: "direct host process", linuxImage: { status: "not-run", referenceImageID: PINNED_CHECKER_IMAGE },
     light: { status: "separate workerd probe; see event-contract.test.ts" },

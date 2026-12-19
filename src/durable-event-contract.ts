@@ -9,9 +9,10 @@ function isRecord(value: unknown): value is UnknownRecord {
 /** Durable event versions this product reader understands. */
 export const SUPPORTED_DURABLE_VERSIONS = new Set([1, 2])
 
-// Pinned @opencode/schema 2.4.2 defines exactly these durable event types at
-// schema version 2 (DurableEventManifest.Durable). The contract test derives
-// the same set from the installed schema so pin drift fails loudly.
+// Pinned @opencode/schema 2.6.4 defines exactly these durable event types at
+// schema version 2 (DurableEventManifest.Durable). session.tool.durable is
+// version 1 in this pin. The contract test derives the same set from the
+// installed schema so pin drift fails loudly.
 const V2_EVENT_TYPES = new Set([
   "session.deleted",
   "session.forked",

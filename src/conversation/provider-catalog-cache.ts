@@ -1,3 +1,4 @@
+import { EXPECTED_OPENCODE_VERSION } from "../accounting-policy"
 import type { AgentIntegration, AgentModel } from "../agent-providers"
 import type { ProviderSnapshot } from "../agent-provider-store"
 import type { ProviderCommand } from "../agent-provider-route"
@@ -38,7 +39,7 @@ export class ProviderCatalogCache {
 
   constructor(private readonly storage?: DurableObjectStorage, private readonly now = Date.now) {}
 
-  private slot(command: Browse) { return "catalog:2.4.2:v1:" + command.operation }
+  private slot(command: Browse) { return `catalog:${EXPECTED_OPENCODE_VERSION}:v1:${command.operation}` }
 
   async read(command: Browse, snapshot: ProviderSnapshot) {
     if (!command.owner || command.refresh) return

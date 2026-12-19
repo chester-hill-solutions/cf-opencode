@@ -12,7 +12,7 @@ const context = { sessionID, messageID: "msg_assistant", id: "call_history" }
 const reservation = { reservationID: "original", date: "2026-12-17", dispatched: false }
 const baseline = 42
 
-// Synthetic OpenCode 2.4.2 log, independent of the tool arguments.
+// Synthetic OpenCode 2.6.4 log, independent of the tool arguments.
 function invocation(text: string, inboxID: string) {
   const step = { assistantMessageID: context.messageID }
   const tool = { ...step, id: context.id }

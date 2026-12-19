@@ -106,7 +106,7 @@ describe("first request at the pinned runtime's synthetic streaming provider", (
   for (const { name, profile, expected } of [
     { name: "ordinary", profile: {}, expected: tools },
     { name: "scoped", profile: scoped, expected: [...tools, ...extra].sort() },
-    { name: "experimental full Code Mode", profile: { OPENCODE_FLAGS: "full_codemode" }, expected: ["execute", "question", "skill"] },
+    { name: "experimental full Code Mode", profile: { OPENCODE_FLAGS: "full_codemode" }, expected: ["cancel", "execute", "question", "skill"] },
   ]) {
     test(name, async () => {
       const root = await mkdtemp(join(tmpdir(), "startup-"))
@@ -178,7 +178,7 @@ test("one consumer prompt carries the same scoped evidence through a permission 
 }, 90_000)
 
 test("Muse and Trinity keep their other instructions without recommending delegation", async () => {
-  for (const [model, retained] of [["muse", "# Tool Use - Parallelism"], ["trinity", "# Tool usage policy"]] as const) {
+  for (const [model, retained] of [["muse", "# Behavior - Truthfulness"], ["trinity", "# Tool usage policy"]] as const) {
     const root = await mkdtemp(join(tmpdir(), "startup-model-"))
     try {
       const { system, names } = await firstRequest(root, { STARTUP_MODEL: model }, "http")

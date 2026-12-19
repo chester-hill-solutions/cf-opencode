@@ -44,10 +44,10 @@ describe("secret request plugin", () => {
 describe("G1-C synthetic fixture plugin", () => {
   test("loads only for the exact staging mode value", () => {
     const enabled: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "g1c-v1", OPENCODE_CONFIG_CONTENT: '{"model":"g1c-fixture/fixture"}' }
-    const content = JSON.parse(serverOptions(enabled, runtimePaths(enabled), "2.4.2").config?.content ?? "{}") as { plugins?: string[] }
+    const content = JSON.parse(serverOptions(enabled, runtimePaths(enabled), "2.6.4").config?.content ?? "{}") as { plugins?: string[] }
     expect(content.plugins?.some(plugin => basename(plugin) === "g1c-fixture")).toBe(true)
     const off: RuntimeEnvironment = { ...base, G1_SYNTHETIC_PROVIDER: "off", OPENCODE_CONFIG_CONTENT: '{"model":"example/model"}' }
-    expect(serverOptions(off, runtimePaths(off), "2.4.2").config?.content).toBe(off.OPENCODE_CONFIG_CONTENT)
+    expect(serverOptions(off, runtimePaths(off), "2.6.4").config?.content).toBe(off.OPENCODE_CONFIG_CONTENT)
   })
 })
 
@@ -128,7 +128,7 @@ describe("evented runtime options", () => {
     const env = { ...base, WORKSPACE: "/workspace", OPENCODE_CONFIG_CONTENT: JSON.stringify({
       automations: true, experimental: { subagent_depth: 3, other: true },
     }) }
-    const content = serverOptions(env, runtimePaths(env), "2.4.2").config?.content
+    const content = serverOptions(env, runtimePaths(env), "2.6.4").config?.content
     expect(content).toEqual(env.OPENCODE_CONFIG_CONTENT)
     expect(JSON.parse(content ?? "{}")).toMatchObject({ automations: true, experimental: { subagent_depth: 0, other: true } })
   })

@@ -28,6 +28,13 @@ describe("durable event contract", () => {
       expect(validateDurableEvent(event(1, type), sessionID).version, type).toBe(2)
     }
     expect(expectedDurableVersion("session.step.ended")).toBe(1)
+    expect(expectedDurableVersion("session.tool.durable")).toBe(1)
+    expect(validateDurableEvent(event(1, "session.tool.durable", {
+      data: { sessionID, assistantMessageID: "msg_1", id: "call_1", data: { handle: "fixture" } },
+    }), sessionID).version).toBe(1)
+    expect(validateDurableEvent(event(1, "session.step.started", {
+      data: { sessionID, assistantMessageID: "msg_1", credentialID: "cred_fixture" },
+    }), sessionID).version).toBe(1)
     expect(validateDurableEvent(event(1, "session.tool.success"), sessionID).version).toBe(2)
   })
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import OpenAI from "../runtime/opencode/node_modules/openai/index.mjs"
 import { ai, tool } from "../runtime/opencode/node_modules/@opencode/ai/dist/index.js"
 import * as chat from "../runtime/opencode/node_modules/@opencode/ai/dist/providers/openai-compatible.js"
-import * as responses from "../runtime/opencode/node_modules/@opencode/ai/dist/providers/openai-compatible-responses.js"
+import * as responses from "../runtime/opencode/node_modules/@opencode/ai/dist/providers/openai-compatible/responses.js"
 import { normalizeProviderRequest, serializeProviderReply } from "../src/provider-channel/protocol"
 import type { ProviderResult } from "../src/provider-channel/types"
 
@@ -35,6 +35,13 @@ async function transport(url: RequestInfo | URL, init?: RequestInit) {
 }
 
 const localFetch = Object.assign(transport, { preconnect() {} })
+
+function assistantText(message: { content: ReadonlyArray<{ type: string; text?: string }> }) {
+  return message.content
+    .filter((part): part is { type: string; text: string } => part.type === "text" && typeof part.text === "string")
+    .map(part => part.text)
+    .join("")
+}
 
 async function sdk() {
   const client = new OpenAI({ apiKey, baseURL, fetch: localFetch, maxRetries: 0 })
@@ -69,20 +76,21 @@ async function sdk() {
 
 async function harness() {
   for (const provider of [chat, responses]) {
-    const target = provider.configure({ baseURL, apiKey }).model(model)
-    const result = await ai.generate({ model: target, prompt: "Hello", fetch: localFetch })
-    assert.equal(result.text, fixture)
+    const target = provider.model(model, { baseURL, apiKey })
+    const result = await ai.generate({ model: target, prompt: "Hello", http: { fetch: localFetch } })
+    assert.equal(assistantText(result.message), fixture)
     let calls = 0
     const status = tool({
       name: "status", description: "Synthetic fixture", input: { type: "object", properties: {} },
       execute: async () => { calls += 1; return "ok" },
     })
     const run = ai.loop({
-      model: target, prompt: "Call status", tools: [status], fetch: localFetch, until: state => state.steps.length >= 3,
+      model: target, prompt: "Call status", tools: [status], http: { fetch: localFetch },
+      until: state => state.steps.length >= 3,
     })
     const outcome = await ai.collect(run)
     assert.equal(calls, 1)
-    assert.equal(outcome.text, fixture)
+    assert.equal(assistantText(outcome.message), fixture)
   }
 }
 

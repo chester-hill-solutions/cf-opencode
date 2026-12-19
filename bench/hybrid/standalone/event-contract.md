@@ -1,7 +1,9 @@
 # PORT-5b.1 · OpenCode durable event contract (#463)
 
-**Result: replay verified locally; cancellation compatibility blocked.** This
-investigation for #483 under #481 does not release the #456 integration hold.
+**Result: replay verified locally on 2.6.4; cancellation compatibility blocked.**
+This investigation for #483 under #481 does not release the #456 integration
+hold. Pinned observations were re-run on OpenCode 2.6.4 on 2026-12-18 (#463);
+see [upgrade evidence](../../../docs/evidence/463-opencode-264-upgrade-2026-12-18.md).
 
 From the repository root, use frozen installs at `.`, `runtime/opencode` and
 `bench/hybrid/harness`. The fixture uses only the local deterministic provider.
@@ -25,15 +27,18 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
 - **Pins.** The [#480 matrix](../../../scripts/portability/packages.ts) checks
   direct dependencies and locks. The probe also reads the installed client,
   server, schema, plugin, util and runtime `@opencode/sdk` explicitly in
-  both trees, the root client and the benchmark SDK (all 2.4.2), and Effect
-  (4.1.0). An injected SDK 2.4.3 fails before either the native server or the
+  both trees, the root client and the benchmark SDK (all 2.6.4), and Effect
+  (4.1.0). An injected SDK 2.6.5 fails before either the native server or the
   Node workerd harness is spawned by the contract tests; no lock or installed
   package is edited.
 - **Native server.** macOS arm64, Bun 1.4.4, `runtime/opencode/server.ts`,
   `events.persist: true` in `runtime/opencode/options.ts`. A fresh session has
   empty history. Submit `msg_fixture463replay` once. Hold the provider after
-  entry to `doStream`, abort the following log at `log.synced` 5, then let the
-  provider finish. Reading `after: 5` yields 6–11 and watermark 11. Restart
+  entry to `doStream`, abort the following log at `log.synced` 4, then let the
+  provider finish. Pinned 2.6.4 publishes `session.step.started` lazily on the
+  first output or tool activity, so the held prefix ends at
+  `session.inbox.delivered`; the released stream continues at sequence 5.
+  Reading `after: 4` yields 5–11 and watermark 11. Restart
   the server on the same state. Full history, IDs, event bodies and the suffix
   match exactly. From prompt submission through the last post-restart suffix
   read, the provider entry log records one invocation. This observation does
@@ -44,9 +49,13 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   `UnknownUsagePriceError`, leaving the cursor unacknowledged so the unknown
   step retains its hold. Product replay and the fixture now share
   `src/durable-event-contract.ts`: supported durable versions are v1/v2,
-  with v2 derived from the pinned `@opencode/schema` 2.4.2 manifest for
+  with v2 derived from the pinned `@opencode/schema` 2.6.4 manifest for
   `session.deleted`, `session.forked`, `session.instructions.updated`,
-  `session.tool.success` and `session.tool.failed`. Event
+  `session.tool.success` and `session.tool.failed`. The 2.6.4 manifest adds
+  `session.tool.durable` at durable version 1 (payload sessionID,
+  assistantMessageID, id and data), so it remains a v1 event; optional
+  `credentialID` fields on `session.step.started` and
+  `session.compaction.ended` stay within their existing versions. Event
   envelopes/IDs/sessions match, sequences are strictly increasing with unique
   event IDs (forward reserved gaps from fork/import/migration are allowed),
   and the final sync marker may be ahead of the last observed event
@@ -61,9 +70,9 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
 - **Light SDK (separate workerd receipt).** The contract test submits
   `msg_aboiteau-hybrid-receipt-probe` once through `OpenCodeHarness`. The
   fixture holds the first provider entry, aborts `session.log({follow:true})`
-  at watermark 5 and releases the model. After the tool round trip finishes,
-  evict the object. A read-only `after: 5` on the new instance must return
-  6–19 plus watermark 19. Compare the joined stream to the original identity
+  at watermark 4 and releases the model. After the tool round trip finishes,
+  evict the object. A read-only `after: 4` on the new instance must return
+  5–19 plus watermark 19. Compare the joined stream to the original identity
   envelopes and match history IDs and both usage records (10/1 each).
   The persisted counters must still show two model calls (one continuation)
   and one tool read. This is an SDK disconnect, not HTTP, an in-flight
@@ -77,7 +86,8 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
 - **Linux image reference only.** The [earlier Linux ARM64 episode](../../../docs/evidence/hybrid-portable-opencode-linux-2026-12-02.json)
   used Bun 1.4.5 on image
   `sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2`.
-  The runtime lock matches; server and options hashes differ. No container
+  That image predates the 2.6.4 repin: the runtime lock, server and options
+  hashes differ, and the image was not rebuilt or rerun. No container
   runtime was available locally. The host test does not exercise image
   staging in `verify-portable-container.mjs` or the ordinary Stow-backed
   verifier invoked by `portable-linux-driver.mjs:50` (with or without
@@ -114,12 +124,13 @@ same cursor suffix, event identities, usage and pending list again.
 
 The rejection control measures only this observation window through the
 post-restart reads. It cannot make a racing late approval safe. The smallest
-open gap on 2.4.2 is that interrupting does not invalidate the pending
+open gap on 2.6.4 is that interrupting does not invalidate the pending
 permission before a late `once` can release the callback.
 
 A terminal log alone cannot certify revocation. Keep this as a blocker for
 effectful integration until cancellation fences pending approvals and late
-callbacks. No upstream pin change is proposed. [Replay discussion](https://github.com/anomalyco/opencode/issues/35015)
+callbacks. The 2.6.4 pin still reproduces raw 1/1/0 and controller-mediated
+1/0/0. No upstream pin change is proposed. [Replay discussion](https://github.com/anomalyco/opencode/issues/35015)
 and [CLI persistence discussion](https://github.com/anomalyco/opencode/issues/42839)
 are context; the measured launch is neither stock CLI nor ACP.
 
@@ -173,7 +184,8 @@ The shared pure validator `src/durable-event-contract.ts` is used by
 `durableUsageEvent`, `replayLogLocked`, the accounting-cutover log preview
 and the fixture's `checkLog` (the fixture separately checks its own exact
 contiguous transcript). It rejects future or type-mismatched durable versions
-(the pinned schema manifest test guards the five v2 types), malformed or
+(the pinned schema manifest test guards the five v2 types and the v1
+`session.tool.durable` event), malformed or
 foreign events, duplicate IDs, non-increasing or duplicate sequences, rows
 after `log.synced`, sync markers behind observed rows, malformed stored
 started/terminal fences, and terminals without a preceding start. Reserved

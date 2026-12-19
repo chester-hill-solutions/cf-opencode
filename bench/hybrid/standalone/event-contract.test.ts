@@ -10,12 +10,12 @@ test("the verifier rejects a mismatched SDK before allocating or launching the s
   const verifier = "./portable-opencode-verify.mjs"
   const launch = spyOn(Bun, "spawn").mockImplementation(() => { throw new Error("unexpected process launch") })
   try {
-    graph.allowed["@opencode/sdk"] = "2.4.3"
+    graph.allowed["@opencode/sdk"] = "2.6.5"
     process.argv = [process.execPath, "portable-opencode-verify.mjs", "--event-contract"]
-    await expect(import(verifier)).rejects.toThrow(/@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+    await expect(import(verifier)).rejects.toThrow(/@opencode\/sdk expected 2\.6\.4, found 2\.6\.5/)
     const lightLaunch = spyOn(Bun, "spawnSync").mockImplementation(() => { throw new Error("unexpected light launch") })
     try {
-      expect(lightReplay).toThrow(/@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+      expect(lightReplay).toThrow(/@opencode\/sdk expected 2\.6\.4, found 2\.6\.5/)
       expect(lightLaunch).not.toHaveBeenCalled()
     } finally {
       lightLaunch.mockRestore()
@@ -27,8 +27,8 @@ test("the verifier rejects a mismatched SDK before allocating or launching the s
     graph.allowed["@opencode/sdk"] = original
   }
   expect(preflight()).toMatchObject({
-    "bench/hybrid/harness": { "@opencode/sdk": "2.4.2" },
-    "runtime/opencode": { "@opencode/sdk": "2.4.2" },
+    "bench/hybrid/harness": { "@opencode/sdk": "2.6.4" },
+    "runtime/opencode": { "@opencode/sdk": "2.6.4" },
   })
 })
 
@@ -97,7 +97,7 @@ test("light workerd resumes a dropped log after eviction without another submiss
   const id = "msg_aboiteau-hybrid-receipt-probe"
   const sessionID = receipt.session
   const request = { id, sessionID, scenario: "light" }
-  expect(cursor).toBe(5)
+  expect(cursor).toBe(4)
   expect(prefix.at(-1)).toEqual({ type: "log.synced", aggregateID: sessionID, seq: cursor })
   const rows = [...prefix.slice(0, -1), ...suffix]
   expect(rows).toEqual(full)

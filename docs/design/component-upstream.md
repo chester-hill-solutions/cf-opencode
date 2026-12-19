@@ -29,7 +29,7 @@ Also checked in the [same source tree](https://github.com/chester-hill-solutions
 
 ## OpenCode coverage and availability
 
-The [project](../../package.json) and [runtime](../../runtime/opencode/package.json) resolve the 2.4.2 line. The browser does not depend on OpenCode's UI packages. Compare [tag 2.4.2, fc31a485](https://github.com/anomalyco/opencode/tree/v2.4.2/packages) and [stable release 2.5.1, d98c6c18, December 9](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). An SDK update alone cannot supply these components.
+The [project](../../package.json) and [runtime](../../runtime/opencode/package.json) now resolve the 2.6.4 line (#463). The browser does not depend on OpenCode's UI packages. The comparison below remains the December 12 review of [tag 2.4.2, fc31a485](https://github.com/anomalyco/opencode/tree/v2.4.2/packages) and [release 2.5.1, d98c6c18, December 9](https://github.com/anomalyco/opencode/releases/tag/v2.5.1); it has not been re-run against 2.6.4. An SDK update alone cannot supply these components.
 
 Denominator for the following inventories is one importable component-family module per explicit TSX target or concrete matching wildcard TSX path, with no duplicate count for members or aliases. Ignore labs, stories, tests, examples and support contexts. Count export-map keys separately for reproducibility. Those keys include CSS, functions, resources and wildcard rules. Source packages can expose internal workspace import paths without a public release.
 
