@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { BudgetReservationResult } from "./budget-reservations"
-import type { ConversationAdmissions } from "./admissions"
+import { ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
 import type { ConversationDeliveryControls, DeliveryControlResult } from "./delivery-controls"
 import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
 import { ConversationStore, type Transport, type SlackTarget, type BudgetReservation, type ConversationState } from "../state"
-import { newTurn, publicTurn, turnDigest, waitingKey, type TurnBeginResult, type TurnRecord } from "../turns"
+import { isTerminalTurn, newTurn, publicTurn, turnByID, turnDigest, waitingKey, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
@@ -44,6 +44,8 @@ interface Session {
   baseline?: string
 }
 
+type HttpDispatch = AcceptedDispatch & Session & { turnID: string }
+
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
 type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder }
 
@@ -70,7 +72,7 @@ export interface ConversationMessagePipelineOptions {
     preflight(): Promise<QuotaAdmissionCheck | { kind: "skipped" }>
   }
   prompt(sessionID: string, text: string, operationID: string): Promise<void>
-  deliver(event: ConversationEvent): Promise<void>
+  deliver(event: ConversationEvent, options: { slackOwner: (state: ConversationState) => boolean }): Promise<void>
   count(name: string): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   startStream(sessionID: string): void
@@ -263,6 +265,7 @@ export class ConversationMessagePipeline {
    * ghost. Nothing is charged until the budget hold is dispatched.
    */
   private async dispatch(message: TurnMessage, turn: TurnRecord): Promise<Response> {
+    const generation = this.options.admissions.generation
     const session = await this.ensureSession(message, turn)
     if (session instanceof Response) return session
     const reservation = await this.options.budget.acquire()
@@ -276,7 +279,10 @@ export class ConversationMessagePipeline {
         { status: 503 },
       )
     }
-    return this.promptTurn(message, turn, session, reservation.reservation.reservationID)
+    return this.promptTurn(message.prompt, {
+      ...session, generation, turnID: turn.id, detachOnAmbiguity: true,
+      reservationID: reservation.reservation.reservationID, reservationDate: reservation.reservation.date,
+    })
   }
 
   private async ensureSession(message: TurnMessage, turn: TurnRecord): Promise<Session | Response> {
@@ -348,47 +354,51 @@ export class ConversationMessagePipeline {
    * The durable dispatch marker is written, so any transport error is ambiguous:
    * keep the hold and never turn it into queueable work.
    */
-  private async promptTurn(message: TurnMessage, turn: TurnRecord, session: Session, operationID: string): Promise<Response> {
+  private async promptTurn(prompt: string, owner: HttpDispatch): Promise<Response> {
     try {
-      await this.options.prompt(session.sessionID, message.prompt, operationID)
+      await this.options.prompt(owner.sessionID, prompt, owner.reservationID)
     } catch (error) {
-      return this.unknownDispatch(message, turn, session, error)
+      return this.unknownDispatch(owner, error)
     }
-    return this.accepted(turn, session.sessionID, session.baseline)
+    return this.accepted(owner)
   }
 
-  private async unknownDispatch(message: TurnMessage, turn: TurnRecord, session: Session, error: unknown): Promise<Response> {
-    await this.options.admissions.recordAccepted(session.baseline, "ambiguous")
-    const unknown = await this.options.store.transitionTurn(turn.id, { state: "unknown", finishedAt: Date.now() })
-    await this.options.store.patch({ turnID: undefined }).catch(() => {})
-    await this.options.deliver({
-      type: "error",
-      message: `prompt dispatch outcome is unknown; reservation retained: ${error instanceof Error ? error.message : String(error)}`,
-    }).catch(() => {})
-    return Response.json(
-      {
-        ok: false,
-        error: "prompt dispatch outcome is unknown; reservation retained",
-        ...(unknown ? { turn: publicTurn(unknown) } : {}),
-      },
-      { status: 502 },
-    )
+  private async unknownDispatch(owner: HttpDispatch, error: unknown): Promise<Response> {
+    const recorded = await this.options.admissions.recordAccepted(owner.baseline, "ambiguous", owner)
+    const slackOwner = (state: ConversationState) => ownsDispatchNotice(state, owner)
+    const current = recorded !== false && slackOwner(await this.options.store.get())
+    const message = current ? "prompt dispatch outcome is unknown; reservation retained" : "prompt dispatch outcome is unknown"
+    if (current) await this.options.deliver({
+      type: "error", turnID: owner.turnID,
+      message: `${message}: ${error instanceof Error ? error.message : String(error)}`,
+    }, { slackOwner }).catch(() => {})
+    const turn = await this.receiptTurn(owner.turnID, current)
+    return Response.json({ ok: false, error: message, turn }, { status: 502 })
   }
 
   /** The prompt is accepted; a bookkeeping or stream failure must not re-enqueue it. */
-  private async accepted(turn: TurnRecord, sessionID: string, baseline?: string): Promise<Response> {
-    await this.options.admissions.recordAccepted(baseline, "acknowledged")
-    // Independent reads: the status projection and the streaming preference.
-    const [accepted, settings] = await Promise.all([
-      this.options.store.getTurn(turn.id),
-      this.options.settings().catch(() => undefined),
-    ])
-    if (settings?.streaming) this.options.startStream(sessionID)
-    return Response.json({
-      ok: true,
-      replayed: false,
-      sessionID,
-      ...(accepted ? { turn: publicTurn(accepted) } : {}),
+  private async accepted(owner: HttpDispatch): Promise<Response> {
+    const current = await this.options.admissions.recordAccepted(owner.baseline, "acknowledged", owner)
+    if (current !== false) {
+      const settings = await this.options.settings().catch(() => undefined)
+      if (settings?.streaming) {
+        await this.options.admissions.startStreamIfCurrent(owner, () => this.options.startStream(owner.sessionID))
+      }
+    }
+    const turn = await this.receiptTurn(owner.turnID, current !== false)
+    return Response.json({ ok: true, replayed: false, sessionID: owner.sessionID, turn })
+  }
+
+  /** A late callback still answers for its own turn, even if another turn now owns the hold. */
+  private async receiptTurn(id: string, current: boolean) {
+    const state = await this.options.store.get()
+    const turn = turnByID(state, id)
+    if (!turn) return undefined
+    if (current && !isTerminalTurn(turn.state)) return publicTurn(turn)
+    return publicTurn(turn, {
+      activeReservationID: state.budgetReservation?.reservationID,
+      nativeExecution: await this.options.nativeUsage?.get(id),
+      completion: state.turnCompletion?.turnID === id ? state.turnCompletion : undefined,
     })
   }
 

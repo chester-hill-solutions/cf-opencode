@@ -117,9 +117,13 @@ function stoppedTurn(state: ConversationState, blocked: QuotaBlock, finishedAt: 
   return transitionedTurn(state, turn.id, { state: cancelled ? "cancelled" : "failed", finishedAt, blocked })
 }
 
+function activeDispatch(state: ConversationState): boolean {
+  return Boolean(state.turnID) || state.phase === "running" || state.phase === "settling" ||
+    (state.phase === "admitting" && state.budgetReservation?.dispatched === true)
+}
+
 function closure(state: ConversationState, blocked: QuotaBlock): ConversationState {
-  const active = state.turnID || state.phase === "running" || state.phase === "settling"
-  if (state.closedTurn || !active) return { ...state, blocked }
+  if (state.closedTurn || !activeDispatch(state)) return { ...state, blocked }
   const at = blocked.at ?? Date.now()
   const moved = stoppedTurn(state, blocked, at)
   // A container shutdown cannot override another turn's evidence or close an unproven owner.

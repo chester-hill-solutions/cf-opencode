@@ -925,7 +925,7 @@ export class Conversation extends DurableObject<Env> {
       prompt: this.host.submit,
       nativeCheckGrants: operatorNativeCheckGrants(this.store),
       nativeUsage: this.nativeUsage,
-      deliver: (event) => this.deliver(event),
+      deliver: (event, options) => this.deliver(event, options),
       count: (name) => this.count(name),
       settings: () => this.settings(),
       startStream: (sessionID) => { this.ctx.waitUntil(this.turnExecution.startStream(sessionID)) },

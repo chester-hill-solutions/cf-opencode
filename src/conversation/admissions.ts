@@ -2,6 +2,7 @@ import { ConversationStore, type KeyValueStorage, type BudgetReservation, type C
 import type { ConversationBudgetReservations, BudgetReservationResult } from "./budget-reservations"
 import type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
 import { mutateConversation, type ConversationMutation, type ConversationTransactionStorage } from "./mutation"
+import { errorMessage } from "./error-message"
 import type { HarnessSettings } from "../settings"
 import type { ConversationEvent } from "../events"
 import { nextBudgetReset } from "../budget"
@@ -17,6 +18,8 @@ import type { WorkOrder } from "../work-order"
 import { queuedSource, type StartupSource } from "./startup-context"
 import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"
 import { blockQueuedQuota, retryQueuedQuotaUnavailable, type QueuedQuotaHost } from "./admission-quota"
+import { acceptedPatch, awaitingAcceptance, ownsDispatchNotice, untrackedDispatch, type AcceptedDispatch } from "./admission-bookkeeping"
+export { ownsDispatchNotice, type AcceptedDispatch } from "./admission-bookkeeping"
 
 const POLL_MS = 2000
 
@@ -71,18 +74,6 @@ export function isBusyPhase(phase: ConversationPhase | undefined): boolean {
   return phase === "admitting" || phase === "running" || phase === "settling" || phase === "queued"
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try { return JSON.stringify(error) } catch { return String(error) }
-}
-
-/** Immediate provider failures still belong to the durable pre-prompt dispatch time. */
-function dispatchedStartTime(state: ConversationState): number {
-  const startedAt = state.runStartedAt
-  if (state.budgetReservation?.dispatched && typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0) return startedAt
-  return Date.now()
-}
-
 export interface AdmissionJobs {
   schedule(kind: ConversationJobKind, at: number, payload?: Omit<ConversationJobPayload, "epoch" | "dueAt">): Promise<void>
 }
@@ -97,6 +88,7 @@ export interface ConversationAdmissionsOptions {
   store: ConversationStore
   budgetReservations: ConversationBudgetReservations
   quota?: {
+    pendingStop?(): Promise<boolean>
     preflight(): Promise<QuotaAdmissionCheck | { kind: "skipped" }>
   }
   session: {
@@ -115,7 +107,7 @@ export interface ConversationAdmissionsOptions {
   prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   delivery: {
-    event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
+    event(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
     postChunked(channel: string, text: string, threadTs?: string, blocks?: SlackNoticeBlocks): Promise<void>
     count(name: string): Promise<void>
   }
@@ -128,6 +120,11 @@ export interface ConversationAdmissionsOptions {
 export class ConversationAdmissions {
   private admissionTail: Promise<unknown> = Promise.resolve()
   private admitting = false
+  private currentGeneration = 0
+  get generation(): number { return this.currentGeneration }
+  private currentClaim(owner?: AcceptedDispatch): boolean {
+    return owner?.generation === undefined || owner.generation === this.generation
+  }
   private readonly host: AdmissionMutation
   private readonly quotaHost: QueuedQuotaHost
   constructor(private readonly options: ConversationAdmissionsOptions) {
@@ -176,6 +173,7 @@ export class ConversationAdmissions {
         console.warn("admission claim was not persisted")
       }
       if (claimed) {
+        this.currentGeneration++
         this.admitting = true
         this.emitLifecycle({ event: "admission.started", result: "started" })
       }
@@ -372,11 +370,12 @@ export class ConversationAdmissions {
     if (this.admitting || this.options.recovery.pumping() || this.options.recovery.active()) return false
     const queued = await this.claimQueueHead()
     if (!queued) return false
+    const generation = this.generation
     this.emitLifecycle({ event: "admission.started", result: "started", reasonCode: "queued_admission" })
     try {
       return await this.drainClaimedQueueHead(queued)
     } finally {
-      this.admitting = false
+      if (generation === this.generation) this.admitting = false
     }
   }
 
@@ -500,6 +499,7 @@ export class ConversationAdmissions {
       const phase = state.phase ?? "idle"
       if (phase === "running" || phase === "settling" || phase === "admitting") return undefined
       await this.options.store.advance("admitting")
+      this.currentGeneration++
       this.admitting = true
       return queued
     })
@@ -642,6 +642,8 @@ export class ConversationAdmissions {
   }
 
   private async dispatchQueued(queued: QueuedMessage, { sessionID, baseline, revision, model }: QueuedSession, reservation: BudgetReservation): Promise<boolean> {
+    const dispatch = { sessionID, reservationID: reservation.reservationID, reservationDate: reservation.date,
+      turnID: queued.turnID, generation: this.generation }
     let marked: boolean | "scope_changed"
     try {
       const verify = revision ? () => this.options.verifyRevision(revision) : undefined
@@ -661,20 +663,25 @@ export class ConversationAdmissions {
     await this.scheduleCurrentQueueHead("queued-after-head-dispatch").catch(() => {
       console.warn("next queued admission wake was not persisted")
     })
+    return this.promptQueued(queued, dispatch, baseline)
+  }
+
+  private async promptQueued(queued: QueuedMessage, dispatch: AcceptedDispatch, baseline?: string): Promise<boolean> {
+    const { sessionID, reservationID } = dispatch
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text, reservation.reservationID, queuedSource(queued))
+      await this.options.prompt(sessionID, queued.text, reservationID, queuedSource(queued))
     } catch (error) {
-      this.admitting = false
-      await this.recordAccepted(baseline, "ambiguous")
+      if (!await this.recordAccepted(baseline, "ambiguous", dispatch)) return false
       void this.options.delivery.count("queue.dispatch_ambiguous")
       this.emitLifecycle({ event: "queue.dispatch_ambiguous", result: "failed", reasonCode: "dispatch_ambiguous" })
+      if (!await this.dispatchCurrent(dispatch)) return false
       await this.options.delivery.event({
-        type: "error",
+        type: "error", turnID: dispatch.turnID,
         message: "queued prompt dispatch outcome is unknown; reservation retained: " + errorMessage(error),
-      }).catch(() => {})
-      if (queued.slack) {
+      }, { slackOwner: state => ownsDispatchNotice(state, dispatch) }).catch(() => {})
+      if (queued.slack && await this.dispatchCurrent(dispatch)) {
         await this.options.delivery.postChunked(
           queued.slack.channel,
           "⚠️ Queued prompt dispatch outcome is unknown; its reservation is retained and it will not be retried automatically.",
@@ -685,13 +692,13 @@ export class ConversationAdmissions {
     }
     // The dispatch marker already consumed this queued item atomically. A new
     // follow-up may have been queued while the provider request was pending.
+    if (!await this.recordAccepted(baseline, "acknowledged", dispatch)) return true
     void this.options.delivery.count("queue.drained")
     this.emitLifecycle({
       event: "queue.drained", attempt: queued.attempts, result: "succeeded", reasonCode: "dispatch_acknowledged",
     })
-    await this.recordAccepted(baseline, "acknowledged")
     const settings = await this.options.settings().catch(() => undefined)
-    if (settings?.streaming) this.options.waitUntil(this.options.startStream(sessionID))
+    if (settings?.streaming) await this.startStreamIfCurrent(dispatch, () => this.options.waitUntil(this.options.startStream(sessionID)))
     return true
   }
 
@@ -699,34 +706,46 @@ export class ConversationAdmissions {
     return this.withLock(async () => await this.options.automation?.scopeMatches(owner) ? mark() : "scope_changed")
   }
 
-  async recordAccepted(
+  recordAccepted(
     baseline: string | undefined,
-    dispatchOutcome?: "acknowledged" | "ambiguous",
-  ): Promise<void> {
-    try {
-      await this.startRun(baseline)
-    } catch {
-      this.emitLifecycle({ event: "turn.start.failed", result: "failed", reasonCode: "bookkeeping_failed" })
-      await this.options.store.patch({ phase: "running", turnBaseline: baseline, lastReply: undefined, lastSlackReply: undefined }).catch(() => {})
-      const state = await this.options.store.get().catch(() => undefined)
-      await this.host.jobs.schedule("turn:observe", Date.now() + POLL_MS, {
-        reservationID: state?.budgetReservation?.reservationID,
-        reservationDate: state?.budgetReservation?.date,
-        sessionID: state?.sessionID,
-        reason: "accepted-turn-bookkeeping-recovery",
-      }).catch(() => {})
-    } finally {
-      if (dispatchOutcome) {
-        const state = await this.options.store.get().catch(() => undefined)
-        this.emitLifecycle({
-          event: "admission.settled",
-          sessionID: state?.sessionID,
-          turnID: state?.budgetReservation?.reservationID,
-          result: "settled",
-          reasonCode: dispatchOutcome === "acknowledged" ? "dispatch_acknowledged" : "dispatch_ambiguous",
+    outcome?: "acknowledged" | "ambiguous",
+    owner?: AcceptedDispatch,
+  ): Promise<boolean | void> {
+    return this.withLock(async () => {
+      if (!this.currentClaim(owner)) return false
+      try {
+        const dispatch = owner ?? untrackedDispatch(await this.options.store.recoveryState())
+        if (!dispatch) return false
+        const detach = outcome === "ambiguous" && dispatch.detachOnAmbiguity === true
+        const run = (recovery: boolean) => this.startRun(dispatch, baseline, detach, recovery)
+        const started = await run(false).catch(() => run(true))
+        if (!started) return false
+        const identity = { sessionID: dispatch.sessionID, turnID: dispatch.reservationID }
+        this.emitLifecycle(started === "recovered"
+          ? { event: "turn.start.failed", result: "failed", reasonCode: "bookkeeping_failed" }
+          : { ...identity, event: "turn.started", result: "started", reasonCode: "dispatch_accepted" })
+        if (outcome) this.emitLifecycle({
+          ...identity, event: "admission.settled", result: "settled",
+          reasonCode: outcome === "acknowledged" ? "dispatch_acknowledged" : "dispatch_ambiguous",
         })
+        return true
+      } finally {
+        this.admitting = false
       }
-    }
+    }).catch(() => false)
+  }
+
+  private async dispatchCurrent(owner: AcceptedDispatch): Promise<boolean> {
+    try {
+      if (!this.currentClaim(owner) || await this.options.quota?.pendingStop?.()) return false
+      return ownsDispatchNotice(await this.options.store.recoveryState(), owner)
+    } catch { return false }
+  }
+
+  startStreamIfCurrent(owner: AcceptedDispatch, start: () => void): Promise<void> {
+    return this.withLock(async () => {
+      if (await this.dispatchCurrent({ ...owner, detachOnAmbiguity: false })) start()
+    }).catch(() => undefined)
   }
 
   async resumeDispatched(scheduleRecovery = true): Promise<void> {
@@ -743,50 +762,17 @@ export class ConversationAdmissions {
     }).catch(() => {})
   }
 
-  async startRun(turnBaseline?: string): Promise<void> {
-    this.admitting = false
-    await mutateConversation(this.options, async ({ store, jobs }) => {
-      const current = await store.get()
-      const dispatchedAt = dispatchedStartTime(current)
-      await store.patch({
-        lastReply: undefined,
-        lastSlackReply: undefined,
-        // Keep the pre-provider durable dispatch time so immediate provider
-        // failure records remain attributable to this accepted turn.
-        runStartedAt: dispatchedAt,
-        turnBaseline,
-        // A new dispatch owns its own observation, whatever closed the last one.
-        closedTurn: undefined,
-        turnCompletion: undefined,
-        turnRetry: undefined,
-        blocked: undefined,
-      })
-      if (!(await store.advance("running"))) {
-        await store.patch({ phase: "running" })
-      }
-      if (current.turnID) {
-        const runtimeGeneration = this.options.runtimeGeneration?.()
-        await store.transitionTurn(current.turnID, {
-          state: "running",
-          startedAt: current.runStartedAt ?? dispatchedAt,
-          ...(current.sessionID ? { sessionID: current.sessionID } : {}),
-          ...(runtimeGeneration ? { runtimeGeneration } : {}),
-        })
-      }
+  private async startRun(owner: AcceptedDispatch, baseline: string | undefined, detach: boolean, recovery: boolean) {
+    if (await this.options.quota?.pendingStop?.()) return false
+    return mutateConversation(this.options, async ({ store, jobs }) => {
+      const current = await store.recoveryState()
+      if (!awaitingAcceptance(current, owner)) return false
+      await store.patch(acceptedPatch(current, baseline, detach, this.options.runtimeGeneration?.()))
       await jobs.schedule("turn:observe", Date.now() + POLL_MS, {
-        sessionID: current.sessionID,
-        reservationID: current.budgetReservation?.reservationID,
-        reservationDate: current.budgetReservation?.date,
-        reason: "turn-started",
+        sessionID: owner.sessionID, reservationID: owner.reservationID, reservationDate: owner.reservationDate,
+        reason: recovery ? "accepted-turn-bookkeeping-recovery" : "turn-started",
       })
-    })
-    const state = await this.options.store.get()
-    this.emitLifecycle({
-      event: "turn.started",
-      sessionID: state.sessionID,
-      turnID: state.budgetReservation?.reservationID,
-      result: "started",
-      reasonCode: "dispatch_accepted",
+      return recovery ? "recovered" : "started"
     })
   }
 }
