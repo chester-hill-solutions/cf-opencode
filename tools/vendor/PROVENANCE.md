@@ -6,12 +6,7 @@ A clean build needs public downloads, but no GitHub Packages token.
 
 ## Public source and tests
 
-| Repository at the verified commit | Packages | Verification |
-| --- | --- | --- |
-| [Vault](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages) | vault 0.9.0, credential-catalog 0.4.0 | `bun run verify` |
-| [Auth](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages) | auth 0.16.0, auth-d1 0.11.1, app-origin 0.2.0 | `bun run verify` |
-| [CHS Foundations](https://github.com/chester-hill-solutions/chs-foundations/tree/a20279a8c1c12eb138011ee62991e979a0cfe234/packages) | encoding 0.1.0, telemetry 0.1.0 | `bun run verify` |
-| [Ratchet Strap](https://github.com/chester-hill-solutions/ratchet-strap/tree/8ba656a6aa6f951838437f57bacb4fea80a3c9a3) | ratchet-strap 0.7.3 (development) | `bun run build`, then compare `dist/` as below |
+See the [pinned source table](#archive-identity) for each package.
 
 For example, to inspect Vault from outside CHS:
 
@@ -24,23 +19,54 @@ bun run typecheck
 bun run test
 ```
 
-The three mirrors share the `aboiteau-75d2f81` tag. Each verifier downloads
+The original three snapshots share the `aboiteau-75d2f81` tag. Each verifier downloads
 the corresponding archives at that Aboiteau revision, checks their SHA-256
 and compares all built JavaScript and declarations byte for byte. This does
 not compare package metadata, gzip headers or test files. The mirrors use
 standalone build manifests. Vault's PostgreSQL test uses a public PGlite
 fixture in place of the upstream test helper.
 
-For Ratchet Strap, check out the linked commit, install with the same frozen
-install command and build. From that checkout, with `ABOITEAU` set to the
-absolute path of this repository, compare the build:
+## Checking and releasing public source
 
-```sh
-archive="$ABOITEAU/tools/vendor/chester-hill-solutions-ratchet-strap-0.7.3.tgz"
-printf '%s  %s\n' 99a67992b769ab70f43dc629f56fc9be04f6ace82c0917df79dc9e66da38815f "$archive" | shasum -a 256 -c - &&
-  (tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
-   tar -xzf "$archive" -C "$tmp" package/dist && diff -qr "$tmp/package/dist" dist)
-```
+Run `python3 -B scripts/public_source.py` with Python 3.10+, Git, Node and
+Bun. CI does this in the `check` job. It installs the tracked Bun locks with
+a fresh home and no inherited credentials, rejects unknown local or remote
+package sources, and builds each pinned public commit. It compares the
+actual vendored archives with those builds, including entry points and all
+`dist/` files. This covers the CHS archives below; public npm packages are
+checked for installability, not independently rebuilt.
+
+To update a mirror:
+
+1. Commit the replacement archives on a public Aboiteau branch. Update
+   package references, overrides, frozen locks and portability pins. Keep
+   the candidate commit reachable so mirror reviewers can fetch its files.
+2. From Aboiteau, supply the full upstream and candidate commit IDs. Example:
+
+   ```sh
+   python3 -B scripts/release-mirror.py vault vault credential-catalog \
+     --upstream ../chester-hill-solutions --source "$CHS_COMMIT" \
+     --aboiteau "$PUBLIC_ARCHIVE_COMMIT"
+   ```
+
+   The first argument is the repository; list only packages being refreshed.
+   The command reads committed source and tests, keeps the public build
+   harness, refreshes the verifier and lock, and checks the whole group
+   against local and public archives. If dependencies or compiler settings
+   changed, adapt the standalone harness before releasing.
+3. Review the printed diff, especially fixtures and tests for private data.
+   Repeat with `--publish-tree <reviewed-tree-id>` to atomically push the
+   mirror commit and `aboiteau-<12-character-candidate-id>` tag. A changed
+   tree or non-fast-forward push stops publication. This is a maintainer
+   command; CI has no mirror write credentials.
+4. Commit the updated `sources.json` and generated table below alongside
+   the dependency change. Run the full check. For Ratchet Strap, which has
+   its own upstream, update its public commit, version and digest directly.
+   To regenerate the table from the repository root:
+
+   ```sh
+   python3 -B scripts/public_source.py --write-table
+   ```
 
 ## Archive identity
 
@@ -55,13 +81,13 @@ When replacing an archive, link its matching public source, update the hash
 and compare its build before changing the application pin. Keep earlier
 source tags available for people reviewing old releases.
 
-| File | Package | Version | SHA-256 |
+| Public source | Package | Version | Archive SHA-256 |
 |---|---|---|---|
-| `chester-hill-solutions-auth-0.16.0.tgz` | `@chester-hill-solutions/auth` | 0.16.0 | `ddf51b8e023aa8bab974d919aaf0be32f14422d18536b38ebdbb4dee458f8145` |
-| `chester-hill-solutions-auth-d1-0.11.1.tgz` | `@chester-hill-solutions/auth-d1` | 0.11.1 | `f75751209413d816b7556f3ff47435d4eea56353cb19430d0ffc873327e793f0` |
-| `chester-hill-solutions-app-origin-0.2.0.tgz` | `@chester-hill-solutions/app-origin` | 0.2.0 | `272d7e3c50c6d4630ce0f8095c2f3e422224eb77e2863e71c87a80f9d595bb2a` |
-| `chester-hill-solutions-telemetry-0.1.0.tgz` | `@chester-hill-solutions/telemetry` | 0.1.0 | `8786c88bc53721a2002c529796e87ff180bdd561030751fabb1a83cdb06fcfaa` |
-| `chester-hill-solutions-credential-catalog-0.4.0.tgz` | `@chester-hill-solutions/credential-catalog` | 0.4.0 | `4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962` |
-| `chester-hill-solutions-encoding-0.1.0.tgz` | `@chester-hill-solutions/encoding` | 0.1.0 | `fe3ad98286923f2e26167ead18020c3a962fa4872cef26285bff00a24e35b90c` |
-| `chester-hill-solutions-vault-0.9.0.tgz` | `@chester-hill-solutions/vault` | 0.9.0 | `17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928` |
-| `chester-hill-solutions-ratchet-strap-0.7.3.tgz` | `@chester-hill-solutions/ratchet-strap` | 0.7.3 | `99a67992b769ab70f43dc629f56fc9be04f6ace82c0917df79dc9e66da38815f` |
+| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/vault) | `@chester-hill-solutions/vault` | 0.9.0 | `17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928` |
+| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/credential-catalog) | `@chester-hill-solutions/credential-catalog` | 0.4.0 | `4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962` |
+| [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/app-origin) | `@chester-hill-solutions/app-origin` | 0.2.0 | `272d7e3c50c6d4630ce0f8095c2f3e422224eb77e2863e71c87a80f9d595bb2a` |
+| [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth) | `@chester-hill-solutions/auth` | 0.16.0 | `ddf51b8e023aa8bab974d919aaf0be32f14422d18536b38ebdbb4dee458f8145` |
+| [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth-d1) | `@chester-hill-solutions/auth-d1` | 0.11.1 | `f75751209413d816b7556f3ff47435d4eea56353cb19430d0ffc873327e793f0` |
+| [chs-foundations @ a20279a8](https://github.com/chester-hill-solutions/chs-foundations/tree/a20279a8c1c12eb138011ee62991e979a0cfe234/packages/encoding) | `@chester-hill-solutions/encoding` | 0.1.0 | `fe3ad98286923f2e26167ead18020c3a962fa4872cef26285bff00a24e35b90c` |
+| [chs-foundations @ a20279a8](https://github.com/chester-hill-solutions/chs-foundations/tree/a20279a8c1c12eb138011ee62991e979a0cfe234/packages/telemetry) | `@chester-hill-solutions/telemetry` | 0.1.0 | `8786c88bc53721a2002c529796e87ff180bdd561030751fabb1a83cdb06fcfaa` |
+| [ratchet-strap @ 8ba656a6](https://github.com/chester-hill-solutions/ratchet-strap/tree/8ba656a6aa6f951838437f57bacb4fea80a3c9a3) | `@chester-hill-solutions/ratchet-strap` | 0.7.3 | `99a67992b769ab70f43dc629f56fc9be04f6ace82c0917df79dc9e66da38815f` |

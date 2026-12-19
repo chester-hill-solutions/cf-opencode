@@ -1,0 +1,54 @@
+{
+  "vault": {
+    "commit": "5c1a53cff78b0789a197d696f609425b03d6a142",
+    "packages": {
+      "vault": {
+        "version": "0.9.0",
+        "sha256": "17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928"
+      },
+      "credential-catalog": {
+        "version": "0.4.0",
+        "sha256": "4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962"
+      }
+    }
+  },
+  "auth": {
+    "commit": "1c082c49b2ba775b9059128dddff2add72f40c11",
+    "packages": {
+      "auth": {
+        "version": "0.16.0",
+        "sha256": "ddf51b8e023aa8bab974d919aaf0be32f14422d18536b38ebdbb4dee458f8145"
+      },
+      "auth-d1": {
+        "version": "0.11.1",
+        "sha256": "f75751209413d816b7556f3ff47435d4eea56353cb19430d0ffc873327e793f0"
+      },
+      "app-origin": {
+        "version": "0.2.0",
+        "sha256": "272d7e3c50c6d4630ce0f8095c2f3e422224eb77e2863e71c87a80f9d595bb2a"
+      }
+    }
+  },
+  "chs-foundations": {
+    "commit": "a20279a8c1c12eb138011ee62991e979a0cfe234",
+    "packages": {
+      "encoding": {
+        "version": "0.1.0",
+        "sha256": "fe3ad98286923f2e26167ead18020c3a962fa4872cef26285bff00a24e35b90c"
+      },
+      "telemetry": {
+        "version": "0.1.0",
+        "sha256": "8786c88bc53721a2002c529796e87ff180bdd561030751fabb1a83cdb06fcfaa"
+      }
+    }
+  },
+  "ratchet-strap": {
+    "commit": "8ba656a6aa6f951838437f57bacb4fea80a3c9a3",
+    "packages": {
+      "ratchet-strap": {
+        "version": "0.7.3",
+        "sha256": "99a67992b769ab70f43dc629f56fc9be04f6ace82c0917df79dc9e66da38815f"
+      }
+    }
+  }
+}
