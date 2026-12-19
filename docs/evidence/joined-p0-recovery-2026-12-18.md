@@ -173,20 +173,28 @@ authoritative).
   reads and updates; terminal release invokes disconnect once; repeated
   disposal is idempotent; active status, read transactions and read-only
   effects issue zero ledger puts and leave the SQLite file bytes unchanged.
-  Pending receipts are tracked in a private pending index under
-  `workspace-lifecycle:v1:pending:` metadata; receipt writes atomically add
-  or remove their index entry in the same ledger transaction, and disposal
-  scans only at most 256 indexed pending receipts rather than all
-  `workspace-tool:v1:` rows, so 257 or more committed receipts no longer
-  block release while 257 pending receipts fail closed without release or
-  disconnect. A legacy ledger without index metadata rebuilds once during
-  its first mutating lifecycle transaction from at most 1,000 receipts and
-  refuses closed above that bound; reads never rebuild or write. Write bounds
+  Pending receipts are tracked in private entries under
+  `workspace-lifecycle:v1:pending:` with metadata key
+  `workspace-lifecycle:v1:pending-meta`; receipt writes through the bound
+  handle atomically add or remove their index entry in the same ledger
+  transaction. Disposal scans only at most 256 indexed pending receipts rather
+  than all `workspace-tool:v1:` rows, so 257 or more committed receipts no
+  longer block release while 257 pending receipts fail closed without release
+  or disconnect. A legacy ledger without metadata rebuilds once during acquire
+  or the first mutating drain (dispose or a draining write transaction), never
+  during a read-only callback, from at most 1,000 receipts; 1,001 receipts
+  refuse with full rollback and exactly 1,000 rebuild and drain. Write bounds
   are explicit: acquire writes one owner row plus pending-index metadata (and
-  one index row per legacy pending receipt on first rebuild); active reads and
-  effects write zero ledger rows; a receipt transaction adds or removes its
-  index entry and a draining transaction writes one owner row only when its
-  last pending receipt releases. The shared owner key is now
+  one index row per legacy pending receipt on first rebuild); status, active
+  reads, effects and read-only callbacks in draining state write zero ledger
+  rows; receipt transactions add or remove their index entry; drain removes
+  stale index entries when present (writes) and writes the owner row only when
+  state changes (active to draining, drain to released). Repeated dispose while
+  draining with no stale index entries is zero-write, and repeated dispose
+  after released is zero-write and zero-disconnect. The pending index is
+  maintained only through the bound handle put wrapper; direct raw production
+  ledger writes under `workspace-tool:v1:` bypass index maintenance, so
+  lifecycle handles are the receipt-write boundary. The shared owner key is now
   `workspace-lifecycle:v1:owner` (renamed from the earlier fixture key
   `fixture:ledger-workspace-owner`); fresh fixtures pass and no migration of
   old fixture owner rows is intended.
@@ -246,7 +254,7 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
 - `tests/repository-store-map.test.ts`,
   `tests/repository-controller-service.test.ts`,
   `tests/ledger-workspace-lifetime.test.ts` and
-  `tests/joined-p0-recovery.test.ts`: 42 pass, 0 fail (510 expect calls).
+  `tests/joined-p0-recovery.test.ts`: 48 pass, 0 fail (569 expect calls).
   New map tests cover
   private canonical writes and fsync barriers, torn temp files,
   injected rename/file-fsync/directory-fsync failures, read-only map and
@@ -254,16 +262,20 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
   symlink/hardlink/traversal/wrong permission/owner refusal (including
   separate controller-root and map-file wrong-owner cases), concurrent
   writers, keyed integrity, wrong/missing key refusal, keyed-reader refusal
-  of an unkeyed map and rotation. Lifecycle tests cover wrapper delegation,
-  stale generation/wrong nonce refusal before callbacks or writes,
-  draining-to-terminal release with one disconnect, idempotent disposal,
-  zero-write active/released read paths, 257 committed receipts releasing,
-  256 pending draining and releasing, 257 pending refusing closed without
-  release/disconnect and legacy pending-index rebuild with 257 committed
-  receipts. Service tests cover concurrent authenticated admissions and keyed
-  map restart/rotation.
+  of an unkeyed map, rotation and cyclic unrooted replacement-chain refusal.
+  Lifecycle tests cover wrapper delegation, stale generation/wrong nonce
+  refusal before callbacks or writes, draining-to-terminal release with one
+  disconnect, idempotent disposal, zero-write active/released/draining read
+  paths, conditional owner-row puts for non-last pending updates and repeated
+  draining dispose, legacy draining read-only zero-write without metadata,
+  257 committed receipts releasing, 256 pending draining and releasing, 257
+  pending refusing closed without release/disconnect, legacy pending-index
+  rebuild with 257 committed and exactly 1,000 receipts, 1,001-legacy refusal
+  with full rollback, long receipt key and callback-failure rollback, and
+  stale pending-index pruning. Service tests cover concurrent authenticated
+  admissions and keyed map restart/rotation.
 - Focused 10-file Bun suite (the 9 repository/controller/ledger/stow files
-  plus `tests/work-register.test.ts`): 81 pass, 0 fail (2,890 expect
+  plus `tests/work-register.test.ts`): 87 pass, 0 fail (2,949 expect
   calls); register alone 5 pass (2,138 expect calls).
 - Repository runtime OpenCode/vitest smoke on the rebased OpenCode 2.6.4 pin:
   6/6 scenarios passed with the smoke service using a local keyed map; fresh
@@ -280,8 +292,10 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
 ## Limits and open questions
 
 - **Synthetic local only.** The fixture uses a loopback controller root with
-  owner-only filesystem permissions, a shared bearer token, unkeyed digests, a
-  local in-process Ed25519 checker and a local pinned Stow process. It is not a
+  owner-only filesystem permissions, a shared bearer token, a local
+  host-keyed HMAC controller map in the joined fixture (unkeyed default in
+  direct local tests), a local in-process Ed25519 checker and a local pinned
+  Stow process. It is not a
   deployed or hosted controller, independent signer/custody, hosted CI, Linux
   guest, QEMU, or whole-host power-loss/power-reset proof. #456 authority,
   #455 custody, #452/#459 fencing and #475 activation holds stand; no gate
@@ -291,10 +305,11 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
   only the returned opaque store ID beneath its locally configured trusted
   stores root; the service returns no path and the map is not read. The trusted
   root's owner-only filesystem ownership and the loopback bearer token remain
-  host configuration trust anchors, not a keyed/MAC controller map or deployed
-  cross-host service. The direct local resolver remains for in-process tests;
-  a production host/service trust model, scoped/rotatable token and keyed map
-  integrity remain open under #456/#475.
+  host configuration trust anchors; optional local host-keyed HMAC-SHA256 map
+  tamper detection now exists in the synthetic local controller, but production
+  key service/custody, scoped/rotatable token, cross-host authenticity and
+  deployed controller trust remain open under #456/#475. The direct local
+  resolver remains for in-process tests.
 - **Synthetic request descriptor.** The `workspace-edit` effect request carries
   the fixture placeholder `parent: "seeded-base"` plus operation ID; the real
   Stow parent/selected revision pair is recorded in the effect completion
@@ -327,10 +342,12 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
   layered over the production ledger fence rather than a production
   admission record; its pending index is bounded to 256 indexed pending
   receipts, a legacy ledger rebuild scans at most 1,000 receipts once and
-  refuses closed above that bound, disconnect runs at most once on terminal
-  release, the `workspace-lifecycle:v1:owner` key rename has no migration
-  for old fixture owner rows, and the legacy `workspace-lifetime.ts` hash
-  and full standalone composer admission/cancellation matrix remain
+  refuses closed above that bound, index entries are maintained only through
+  the bound handle put wrapper (direct raw ledger writes under
+  `workspace-tool:v1:` bypass maintenance), disconnect runs at most once on
+  terminal release, the `workspace-lifecycle:v1:owner` key rename has no
+  migration for old fixture owner rows, and the legacy `workspace-lifetime.ts`
+  hash and full standalone composer admission/cancellation matrix remain
   unchanged/open.
 - **Scope limits retained.** The fixed two-file mills exercise remains
   hard-wired; no symlink/rename/large/binary policy, multi-attempt/multi-result

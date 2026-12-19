@@ -771,3 +771,25 @@ test("refuses hardlinked map or lock files and a keyed reader over an unkeyed ma
   await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
     .resolves.toMatchObject({ created: true })
 }), 30_000)
+
+test("refuses cyclic unrooted replacement chains", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const path = join(controller, "store-map.json")
+  const record = JSON.parse(await readFile(path, "utf8")) as { sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string }
+  const original = record.entries[0]
+  if (!original) throw new Error("Missing association")
+  const cyclicA = {
+    ...original, state: "replaced", replaces: "b".repeat(64), replacedBy: "b".repeat(64), associationSHA256: "a".repeat(64),
+  }
+  const cyclicB = {
+    ...original, storeID: crypto.randomUUID(), state: "replaced", replaces: "a".repeat(64), replacedBy: "a".repeat(64),
+    associationSHA256: "b".repeat(64),
+  }
+  await writeFile(path, JSON.stringify({
+    schemaVersion: 1, sequence: record.sequence, entries: [cyclicA, cyclicB],
+    entriesSHA256: envelope(record.sequence, [cyclicA, cyclicB]),
+  }), { mode: 0o600 })
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+}), 20_000)

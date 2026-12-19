@@ -8,18 +8,27 @@
 // Ledger write bounds:
 // - acquire: 1 owner-row put plus pending-index metadata (and one index row per
 //   legacy pending receipt on the first acquisition of an older ledger).
-// - status and active read-only ledger transactions: 0 ledger puts.
+// - status, active read-only ledger transactions and read-only draining
+//   transactions: 0 ledger puts. Read-only callbacks in draining state do not
+//   run drain or rebuild metadata.
 // - effect: 0 ledger puts; callback runs only while active and guarded.
 // - ledger.transaction: callback writes plus matching pending-index puts or
-//   deletes for workspace-tool receipts, plus at most 1 owner-row put when a
-//   draining workspace observes its last pending receipt and releases.
-// - dispose: 1 owner-row put when transitioning active/draining to draining or
-//   released; idempotent when already released (0 writes, 0 disconnects).
+//   deletes for workspace-tool receipts. When the callback wrote and the
+//   workspace is draining, drain may remove stale index entries (writes) and
+//   writes the owner row only when state changes to released.
+// - dispose: owner-row put only when state changes (for example active to
+//   draining or draining to released); drain may also remove stale index
+//   entries. Idempotent when already released (0 writes, 0 disconnects).
 // - drain reads at most WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT pending index
 //   rows and fails closed above that bound; unrelated committed receipts are
 //   not scanned. A legacy ledger without index metadata is rebuilt once from
-//   at most WORKSPACE_LIFECYCLE_LEGACY_SCAN_LIMIT receipts and refuses closed
-//   above that bound.
+//   at most WORKSPACE_LIFECYCLE_LEGACY_SCAN_LIMIT receipts during acquire or
+//   the first mutating drain (dispose or a draining write transaction), never
+//   during a read-only callback, and refuses closed above that bound.
+// - The pending index is maintained only through the bound handle ledger put
+//   wrapper. Direct raw production-ledger writes under workspace-tool:v1:
+//   bypass index maintenance, so lifecycle handles are the receipt-write
+//   boundary.
 import type { StandaloneLedgerTransaction as Tx } from "./standalone-workspace-ledger"
 import {
   StandaloneLedgerStaleGenerationError, type StandaloneLedgerFence,
@@ -100,6 +109,12 @@ async function ensurePendingIndex(tx: Tx): Promise<void> {
   await tx.put(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY, { version: 1 })
 }
 
+async function requirePendingIndex(tx: Tx): Promise<void> {
+  if (!validPendingIndexMeta(await tx.get<unknown>(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))) {
+    throw new Error("Workspace lifecycle pending index metadata is missing or malformed")
+  }
+}
+
 async function updatePendingIndex(tx: Tx, receiptKey: string, pending: boolean): Promise<void> {
   const indexKey = pendingIndexKey(receiptKey)
   if (pending) await tx.put(indexKey, pendingIndexEntry(receiptKey))
@@ -166,7 +181,7 @@ export function bindWorkspaceLifecycle(
   }
 
   async function drain(tx: Tx, owner: WorkspaceLifecycleOwner) {
-    await ensurePendingIndex(tx)
+    await requirePendingIndex(tx)
     const indexed = await listPendingIndex(tx)
     let pending = false
     for (const [indexKey, entry] of indexed) {
@@ -179,8 +194,13 @@ export function bindWorkspaceLifecycle(
       pending = true
     }
     const state = pending ? "draining" : "released"
-    await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, { ...owner, state })
+    if (owner.state !== state) await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, { ...owner, state })
     return state
+  }
+
+  async function drainMutated(tx: Tx, owner: WorkspaceLifecycleOwner) {
+    await ensurePendingIndex(tx)
+    return drain(tx, owner)
   }
 
   return {
@@ -188,13 +208,14 @@ export function bindWorkspaceLifecycle(
     status: () => guarded(async (_, owner) => owner.state),
     async dispose() {
       const transition = await guarded(async (tx, owner) =>
-        owner.state === "released" ? undefined : drain(tx, owner))
+        owner.state === "released" ? undefined : drainMutated(tx, owner))
       if (transition === "released") disconnect()
       return transition ?? "released"
     },
     ledger: {
       async transaction<T>(callback: (tx: Pick<Tx, "get" | "put">) => Promise<T>) {
         const { result, released } = await guarded(async (tx, owner) => {
+          let changed = false
           const result = await callback({
             get: tx.get,
             async put(name, value) {
@@ -202,12 +223,13 @@ export function bindWorkspaceLifecycle(
                 throw new Error("workspace closing")
               }
               await tx.put(name, value)
+              changed = true
               if (name.startsWith(WORKSPACE_LIFECYCLE_PENDING_PREFIX)) {
                 await updatePendingIndex(tx, name, pendingReceipt(value))
               }
             },
           })
-          const released = owner.state === "draining" && await drain(tx, owner) === "released"
+          const released = owner.state === "draining" && changed && await drainMutated(tx, owner) === "released"
           return { result, released }
         })
         if (released) disconnect()

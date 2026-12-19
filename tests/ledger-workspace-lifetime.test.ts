@@ -16,8 +16,9 @@ import {
 } from "../scripts/standalone-workspace-ledger"
 
 type Opened = Awaited<ReturnType<typeof openStandaloneWorkspaceLedger>>
+type WriteCounts = { puts: string[]; deletes: string[] }
 
-function storeOf(getLedger: () => Opened | undefined): WorkspaceLifecycleStore {
+function storeOf(getLedger: () => Opened | undefined, counts?: WriteCounts): WorkspaceLifecycleStore {
   return {
     get fence(): StandaloneLedgerFence {
       const ledger = getLedger()
@@ -31,7 +32,13 @@ function storeOf(getLedger: () => Opened | undefined): WorkspaceLifecycleStore {
     ) => {
       const ledger = getLedger()
       if (!ledger) throw new Error("Standalone ledger is closed")
-      return ledger.transaction(run, current, expectedFence)
+      if (!counts) return ledger.transaction(run, current, expectedFence)
+      return ledger.transaction(async tx => run({
+        get: tx.get,
+        list: tx.list,
+        put: async (key, value) => { counts.puts.push(key); await tx.put(key, value) },
+        delete: async key => { counts.deletes.push(key); return tx.delete(key) },
+      }), current, expectedFence)
     },
   }
 }
@@ -279,6 +286,202 @@ test("257 pending receipts refuse closed without release or disconnect and recov
     await handle.ledger.transaction(async tx => {
       for (const key of keys) await tx.put(key, { result: { status: "committed" } })
     })
+    expect(await handle.dispose()).toBe("released")
+    expect(disconnects).toBe(1)
+    expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(0)
+  } finally {
+    await ledger?.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("draining read-only transactions and repeated dispose are zero-write", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ledger-workspace-draining-writes-"))
+  let ledger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(directory)
+    ledger = await openStandaloneWorkspaceLedger(directory)
+    const counts: WriteCounts = { puts: [], deletes: [] }
+    const store = storeOf(() => ledger, counts)
+    const acquired = await acquireWorkspaceLifecycle(store)
+    let disconnects = 0
+    const handle = bindWorkspaceLifecycle(store, acquired, () => { disconnects++ })
+    const [first, second] = ["workspace-tool:v1:p1", "workspace-tool:v1:p2"]
+    await handle.ledger.transaction(async tx => {
+      await tx.put(first, { result: { status: "unknown" } })
+      await tx.put(second, { result: { status: "unknown" } })
+    })
+    expect(await handle.dispose()).toBe("draining")
+    expect(disconnects).toBe(0)
+    counts.puts.length = 0
+    counts.deletes.length = 0
+    const databasePath = join(directory, "workspace-tools.sqlite")
+    const drainingDigest = await databaseDigest(databasePath)
+    expect(await handle.ledger.transaction(tx => tx.get(first))).toEqual({ result: { status: "unknown" } })
+    expect(await handle.status()).toBe("draining")
+    expect(counts.puts).toEqual([])
+    expect(counts.deletes).toEqual([])
+    expect(await databaseDigest(databasePath)).toBe(drainingDigest)
+    await handle.ledger.transaction(tx => tx.put(first, { result: { status: "committed" } }))
+    expect(counts.puts).toEqual([first])
+    expect(counts.deletes).toHaveLength(1)
+    expect(await handle.status()).toBe("draining")
+    expect(disconnects).toBe(0)
+    counts.puts.length = 0
+    counts.deletes.length = 0
+    expect(await handle.dispose()).toBe("draining")
+    expect(counts.puts).toEqual([])
+    expect(counts.deletes).toEqual([])
+    expect(disconnects).toBe(0)
+    counts.puts.length = 0
+    counts.deletes.length = 0
+    await handle.ledger.transaction(tx => tx.put(second, { result: { status: "committed" } }))
+    expect(counts.puts).toEqual([second, WORKSPACE_LIFECYCLE_OWNER_KEY])
+    expect(disconnects).toBe(1)
+    expect(await handle.status()).toBe("released")
+    counts.puts.length = 0
+    counts.deletes.length = 0
+    expect(await handle.dispose()).toBe("released")
+    expect(counts.puts).toEqual([])
+    expect(counts.deletes).toEqual([])
+  } finally {
+    await ledger?.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("legacy draining owner without metadata keeps read-only transactions zero-write", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ledger-workspace-legacy-draining-"))
+  let ledger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(directory)
+    ledger = await openStandaloneWorkspaceLedger(directory)
+    const fence = ledger.fence
+    const key = "workspace-tool:v1:legacy-pending"
+    await ledger.transaction(async tx => {
+      await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, { generation: fence.generation, ownerNonce: fence.ownerNonce, state: "draining" })
+      await tx.put(key, { result: { status: "unknown" } })
+    })
+    const counts: WriteCounts = { puts: [], deletes: [] }
+    let disconnects = 0
+    const handle = bindWorkspaceLifecycle(storeOf(() => ledger, counts), fence, () => { disconnects++ })
+    const databasePath = join(directory, "workspace-tools.sqlite")
+    const before = await databaseDigest(databasePath)
+    expect(await handle.status()).toBe("draining")
+    expect(await handle.ledger.transaction(tx => tx.get(key))).toEqual({ result: { status: "unknown" } })
+    expect(counts.puts).toEqual([])
+    expect(counts.deletes).toEqual([])
+    expect(await databaseDigest(databasePath)).toBe(before)
+    expect(await ledger.transaction(tx => tx.get(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))).toBeUndefined()
+    expect(await handle.dispose()).toBe("draining")
+    expect(disconnects).toBe(0)
+    expect(await ledger.transaction(tx => tx.get(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))).toEqual({ version: 1 })
+    await handle.ledger.transaction(tx => tx.put(key, { result: { status: "committed" } }))
+    expect(await handle.status()).toBe("released")
+    expect(disconnects).toBe(1)
+  } finally {
+    await ledger?.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("legacy rebuild refuses 1,001 receipts with full rollback and accepts exactly 1,000", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ledger-workspace-legacy-bound-"))
+  let ledger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(directory)
+    ledger = await openStandaloneWorkspaceLedger(directory)
+    await ledger.transaction(async tx => {
+      for (let index = 0; index < 1001; index++) {
+        await tx.put("workspace-tool:v1:too-many-" + index, { result: { status: "committed" } })
+      }
+    })
+    const store = storeOf(() => ledger)
+    await expect(acquireWorkspaceLifecycle(store)).rejects.toThrow(/legacy receipt scan bound/)
+    expect(await ledger.transaction(tx => tx.get(WORKSPACE_LIFECYCLE_OWNER_KEY))).toBeUndefined()
+    expect(await ledger.transaction(tx => tx.get(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))).toBeUndefined()
+    expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(0)
+    expect(await ledger.transaction(tx => tx.get("workspace-tool:v1:too-many-0"))).toEqual({ result: { status: "committed" } })
+    expect(await ledger.transaction(tx => tx.get("workspace-tool:v1:too-many-1000"))).toEqual({ result: { status: "committed" } })
+  } finally {
+    await ledger?.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+  const exactDirectory = await mkdtemp(join(tmpdir(), "ledger-workspace-legacy-1000-"))
+  let exactLedger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(exactDirectory)
+    exactLedger = await openStandaloneWorkspaceLedger(exactDirectory)
+    const pendingKey = "workspace-tool:v1:legacy-1000-pending"
+    await exactLedger.transaction(async tx => {
+      for (let index = 0; index < 999; index++) {
+        await tx.put("workspace-tool:v1:legacy-1000-" + index, { result: { status: "committed" } })
+      }
+      await tx.put(pendingKey, { result: { status: "unknown" } })
+    })
+    const store = storeOf(() => exactLedger)
+    const acquired = await acquireWorkspaceLifecycle(store)
+    expect(acquired.state).toBe("active")
+    expect(await exactLedger.transaction(tx => tx.get(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))).toEqual({ version: 1 })
+    expect((await exactLedger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(1)
+    let disconnects = 0
+    const handle = bindWorkspaceLifecycle(store, acquired, () => { disconnects++ })
+    expect(await handle.dispose()).toBe("draining")
+    expect(disconnects).toBe(0)
+    await handle.ledger.transaction(tx => tx.put(pendingKey, { result: { status: "committed" } }))
+    expect(await handle.status()).toBe("released")
+    expect(disconnects).toBe(1)
+  } finally {
+    await exactLedger?.close().catch(() => undefined)
+    await rm(exactDirectory, { recursive: true, force: true })
+  }
+}, 45_000)
+
+test("failed receipt transactions roll back receipt and pending index writes", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ledger-workspace-receipt-rollback-"))
+  let ledger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(directory)
+    ledger = await openStandaloneWorkspaceLedger(directory)
+    const store = storeOf(() => ledger)
+    const acquired = await acquireWorkspaceLifecycle(store)
+    let disconnects = 0
+    const handle = bindWorkspaceLifecycle(store, acquired, () => { disconnects++ })
+    const longKey = "workspace-tool:v1:" + "x".repeat(4060)
+    await expect(handle.ledger.transaction(tx => tx.put(longKey, { result: { status: "unknown" } })))
+      .rejects.toThrow(/receipt key exceeds the index bound/)
+    expect(await handle.ledger.transaction(tx => tx.get(longKey))).toBeUndefined()
+    expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(0)
+    const throwKey = "workspace-tool:v1:throw-after-put"
+    await expect(handle.ledger.transaction(async tx => {
+      await tx.put(throwKey, { result: { status: "unknown" } })
+      throw new Error("injected callback failure")
+    })).rejects.toThrow("injected callback failure")
+    expect(await handle.ledger.transaction(tx => tx.get(throwKey))).toBeUndefined()
+    expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(0)
+    expect(await handle.status()).toBe("active")
+    expect(await handle.dispose()).toBe("released")
+    expect(disconnects).toBe(1)
+  } finally {
+    await ledger?.close().catch(() => undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("drain prunes stale pending index entries and releases once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ledger-workspace-stale-index-"))
+  let ledger: Opened | undefined
+  try {
+    await provisionStandaloneWorkspaceLedger(directory)
+    ledger = await openStandaloneWorkspaceLedger(directory)
+    const store = storeOf(() => ledger)
+    const acquired = await acquireWorkspaceLifecycle(store)
+    let disconnects = 0
+    const handle = bindWorkspaceLifecycle(store, acquired, () => { disconnects++ })
+    const key = "workspace-tool:v1:stale"
+    await handle.ledger.transaction(tx => tx.put(key, { result: { status: "unknown" } }))
+    await ledger.transaction(tx => tx.delete(key))
+    expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(1)
     expect(await handle.dispose()).toBe("released")
     expect(disconnects).toBe(1)
     expect((await ledger.transaction(tx => tx.list({ prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX }))).size).toBe(0)

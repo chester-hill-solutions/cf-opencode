@@ -343,7 +343,8 @@ function checkedNextLink(entry: Association, byDigest: Map<string, Association>)
   if (!next || next.replaces !== entry.associationSHA256) throw refused("mapping is malformed")
 }
 
-function validateAcyclicChains(entries: Association[], byDigest: Map<string, Association>) {
+function validateAcyclicChains(entries: Association[]) {
+  const byDigest = new Map(entries.map(entry => [entry.associationSHA256, entry]))
   const visited = new Set<string>()
   for (const entry of entries) {
     if (entry.replaces !== null) continue
@@ -358,6 +359,7 @@ function validateAcyclicChains(entries: Association[], byDigest: Map<string, Ass
 }
 
 function validateChain(entries: Association[]) {
+  validateAcyclicChains(entries)
   const byDigest = indexedAssociations(entries)
   const storeIDs = new Set<string>()
   const currentKeys = new Set<string>()
@@ -372,7 +374,6 @@ function validateChain(entries: Association[]) {
   }
   for (const entry of entries) checkedPriorLink(entry, byDigest)
   for (const entry of entries) checkedNextLink(entry, byDigest)
-  validateAcyclicChains(entries, byDigest)
 }
 
 async function writeTempMapFile(temporary: string, bytes: Buffer): Promise<void> {
