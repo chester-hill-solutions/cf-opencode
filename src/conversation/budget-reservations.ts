@@ -241,6 +241,9 @@ export class ConversationBudgetReservations {
         if (!marked) return false
         const state = await store.get()
         await bindTurnDeadlineClock(storage, state, policy)
+        // The port omits the wake token: this caller cancels the queued admission
+        // inside the same serialized state+wake transaction that just marked the
+        // matching hold dispatched, so no other writer can replace that wake.
         await jobs.cancelQueuedAdmission()
         await jobs.observe(Date.now() + POLL_MS, {
           reservationID: reservation.reservationID,

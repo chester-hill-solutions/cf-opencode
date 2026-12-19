@@ -1,4 +1,9 @@
-/** Host-neutral conversation wake and claim decisions. No runtime dependencies. */
+/**
+ * Pure conversation wake and claim decisions. No runtime dependencies.
+ * Wiring: Worker ConversationScheduler uses decideJobClaim only; standalone
+ * recovery uses decideDueWake/decideUnknownObservation and the wake index uses
+ * decideWakeFence. Worker execution and observation retry remain Worker-owned.
+ */
 
 export type DueWakeDecision = "run" | "wait" | "refused-kind" | "stale-token" | "superseded"
 
@@ -35,7 +40,8 @@ export function decideWakeFence(input: WakeFenceInput): WakeFenceDecision {
 }
 
 export const DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS = 2_000
-export const DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS = 5
+/** Five retry renewals are scheduled; the sixth unresolved observation stops. */
+export const DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES = 5
 
 export type UnknownObservationDecision =
   | { readonly action: "retry"; readonly attempts: number; readonly at: number }
@@ -45,17 +51,17 @@ export interface UnknownObservationInput {
   readonly attempts: number
   readonly now: number
   readonly retryMs?: number
-  readonly maxAttempts?: number
+  readonly maxRetries?: number
 }
 
 /** Unknown receipt retries are bounded for the lifetime of one dispatched hold. */
 export function decideUnknownObservation(input: UnknownObservationInput): UnknownObservationDecision {
   const retryMs = input.retryMs ?? DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS
-  const maxAttempts = input.maxAttempts ?? DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS
+  const maxRetries = input.maxRetries ?? DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES
   if (!Number.isSafeInteger(retryMs) || retryMs < 0) throw new RangeError("Unknown observation retry delay is invalid")
-  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new RangeError("Unknown observation retry cap is invalid")
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 1) throw new RangeError("Unknown observation retry cap is invalid")
   const attempts = Number.isSafeInteger(input.attempts) && input.attempts > 0 ? input.attempts : 0
-  if (attempts >= maxAttempts) return { action: "stop", attempts }
+  if (attempts >= maxRetries) return { action: "stop", attempts }
   return { action: "retry", attempts: attempts + 1, at: input.now + retryMs }
 }
 

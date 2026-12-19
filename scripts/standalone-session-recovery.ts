@@ -197,14 +197,19 @@ async function currentWakeState(tx: KeyValueStorage, due: StandaloneSessionWake)
 export async function retryAdmission(
   storage: ConversationTransactionStorage, due: StandaloneSessionWake, drain: () => Promise<boolean>,
 ) {
-  if (decideDueWake({
-    supported: due.kind === "admission:retry", now: Date.now(), dueAt: due.time, tokenCurrent: true, ownerCurrent: true,
-  }) !== "run") return false
+  if (due.kind !== "admission:retry" || due.time > Date.now()) return false
   const claim = await storage.transaction(async tx => {
-    const state = await currentWakeState(tx, due)
-    if (!state) return false
+    const tokenCurrent = await currentWake(tx, due)
+    const state = tokenCurrent ? await new ConversationStore(tx).recoveryState() : undefined
+    if (!state || state.lifecycleJobsSealed) return false
     const head = state.queue?.[0]
-    if (!head || head.id !== due.payload.queueID) return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    if (!head) return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    const ownerCurrent = head.id === due.payload.queueID
+    const decision = decideDueWake({
+      supported: true, now: Date.now(), dueAt: due.time, tokenCurrent, ownerCurrent,
+    })
+    if (decision === "superseded") return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    if (decision !== "run") return false
     return { turnID: head.turnID, epoch: await tx.get("conversationJobEpoch") }
   })
   if (typeof claim === "boolean") return claim
@@ -223,15 +228,24 @@ export async function retryAdmission(
   })
 }
 
-async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
-  const state = await currentWakeState(tx, due)
-  if (!state) return
-  const owner = {
+function observationOwner(state: ConversationState) {
+  return {
     sessionID: state.sessionID,
     reservationID: state.budgetReservation?.reservationID,
     reservationDate: state.budgetReservation?.date,
   }
-  if (!sameConversationJobOwner(due.payload, owner)) return "superseded"
+}
+
+async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
+  const tokenCurrent = await currentWake(tx, due)
+  const state = tokenCurrent ? await new ConversationStore(tx).recoveryState() : undefined
+  if (!state || state.lifecycleJobsSealed) return
+  const ownerCurrent = sameConversationJobOwner(due.payload, observationOwner(state))
+  const decision = decideDueWake({
+    supported: due.kind === "turn:observe", now: Date.now(), dueAt: due.time, tokenCurrent, ownerCurrent,
+  })
+  if (decision === "superseded") return "superseded"
+  if (decision !== "run") return
   return state
 }
 
@@ -294,10 +308,7 @@ async function lookup(read: ReadContext, sessionID: string, signal: AbortSignal)
 export async function prepareObservation(
   storage: ConversationTransactionStorage, due: StandaloneSessionWake, read: ReadContext, signal: AbortSignal,
 ) {
-  const gate = decideDueWake({
-    supported: due.kind === "turn:observe", now: Date.now(), dueAt: due.time, tokenCurrent: true, ownerCurrent: true,
-  })
-  if (gate !== "run" || signal.aborted) return "stale"
+  if (due.kind !== "turn:observe" || due.time > Date.now() || signal.aborted) return "stale"
   const claim = await storage.transaction(tx => inspect(tx, due))
   if (typeof claim === "string") return claim
   const messages = await lookup(read, claim.sessionID, signal)

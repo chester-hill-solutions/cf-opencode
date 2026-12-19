@@ -9,7 +9,7 @@ import {
 } from "../src/conversation/job-descriptors"
 import {
   decideDueWake, decideJobClaim, decideUnknownObservation, decideWakeFence,
-  DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS,
+  DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES,
 } from "../src/conversation/dispatcher"
 import {
   sessionJobCapabilities, sessionJobPolicies, sessionJobPoliciesExhaustive,
@@ -65,7 +65,7 @@ describe("portable conversation job descriptors", () => {
     }
   })
 
-  test("host-neutral due, token, owner, fence, unknown-cap and claim decisions match both hosts", () => {
+  test("shared due, token, owner, fence, unknown-cap and claim decisions have exact conformance cases", () => {
     const base = { supported: true, now: 100, dueAt: 100, tokenCurrent: true, ownerCurrent: true }
     expect(decideDueWake(base)).toBe("run")
     expect(decideDueWake({ ...base, dueAt: 101 })).toBe("wait")
@@ -75,8 +75,8 @@ describe("portable conversation job descriptors", () => {
     expect(decideWakeFence({ entryGeneration: 2, entryNonce: "owner-2", currentGeneration: 2, currentNonce: "owner-2" })).toBe("current")
     expect(decideWakeFence({ entryGeneration: 1, entryNonce: "owner-1", currentGeneration: 2, currentNonce: "owner-2" })).toBe("stale")
     expect(decideUnknownObservation({ attempts: 0, now: 100, retryMs: 20 })).toEqual({ action: "retry", attempts: 1, at: 120 })
-    expect(decideUnknownObservation({ attempts: DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS, now: 100, retryMs: 20 }))
-      .toEqual({ action: "stop", attempts: DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS })
+    expect(decideUnknownObservation({ attempts: DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES, now: 100, retryMs: 20 }))
+      .toEqual({ action: "stop", attempts: DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES })
     const claim = { epoch: 3, claimID: "claim-1", until: 200 }
     expect(decideJobClaim({ currentEpoch: 3, epoch: 3, sealed: false, claim: undefined, now: 100, claimID: "claim-1", leaseMs: 100 }))
       .toEqual({ kind: "claimed", claim })

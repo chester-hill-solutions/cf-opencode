@@ -117,7 +117,10 @@ async function prioritizeDue<T extends { key: string; stateDirectory: string }>(
     const discovered = await discoverDueStandaloneConversationKeys({
       stateDirectory, authorizedConversationKeys: group.map(entry => entry.key),
     })
-    for (const item of discovered) dueAt.set(item.conversationKey, item.dueAt)
+    for (const item of discovered) {
+      const prior = dueAt.get(item.conversationKey)
+      if (prior === undefined || item.dueAt < prior) dueAt.set(item.conversationKey, item.dueAt)
+    }
   }
   return [...entries].sort((left, right) => {
     const leftAt = dueAt.get(left.key)

@@ -5,7 +5,6 @@ import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/account
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
 import { usageLogResponse } from "./helpers/usage-log"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
-import { decideDueWake, decideJobClaim, decideUnknownObservation, decideWakeFence } from "../src/conversation/dispatcher"
 
 const stateRequest = () => new Request("https://conversation/state")
 
@@ -463,27 +462,5 @@ describe("Conversation Lifecycle job cutover", () => {
     })
     expect(result.state?.queue?.[0]).toBeDefined()
     expect(result.jobTime).toBeGreaterThan(Date.now() + 30_000)
-  })
-})
-
-describe("host-neutral dispatcher conformance", () => {
-  it("matches standalone due, token, owner, fence, unknown-cap and claim decisions", () => {
-    const base = { supported: true, now: 100, dueAt: 100, tokenCurrent: true, ownerCurrent: true }
-    expect(decideDueWake(base)).toBe("run")
-    expect(decideDueWake({ ...base, dueAt: 101 })).toBe("wait")
-    expect(decideDueWake({ ...base, tokenCurrent: false })).toBe("stale-token")
-    expect(decideDueWake({ ...base, ownerCurrent: false })).toBe("superseded")
-    expect(decideDueWake({ ...base, supported: false })).toBe("refused-kind")
-    expect(decideWakeFence({ entryGeneration: 1, entryNonce: "old", currentGeneration: 2, currentNonce: "new" })).toBe("stale")
-    expect(decideWakeFence({ entryGeneration: 2, entryNonce: "new", currentGeneration: 2, currentNonce: "new" })).toBe("current")
-    expect(decideUnknownObservation({ attempts: 5, now: 100, retryMs: 20 })).toEqual({ action: "stop", attempts: 5 })
-    expect(decideUnknownObservation({ attempts: 1, now: 100, retryMs: 20 })).toEqual({ action: "retry", attempts: 2, at: 120 })
-    const claim = { epoch: 3, claimID: "claim-1", until: 200 }
-    expect(decideJobClaim({ currentEpoch: 3, epoch: 3, sealed: false, claim: undefined, now: 100, claimID: "claim-1", leaseMs: 100 }))
-      .toEqual({ kind: "claimed", claim })
-    expect(decideJobClaim({ currentEpoch: 3, epoch: 3, sealed: false, claim, now: 100, claimID: "claim-2", leaseMs: 100 }))
-      .toEqual({ kind: "active", until: 200 })
-    expect(decideJobClaim({ currentEpoch: 3, epoch: 3, sealed: true, claim: undefined, now: 100, claimID: "claim-2", leaseMs: 100 }))
-      .toEqual({ kind: "stale" })
   })
 })

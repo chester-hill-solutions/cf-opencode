@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
-import { DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS } from "../src/conversation/dispatcher"
+import { DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES } from "../src/conversation/dispatcher"
 import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
@@ -746,7 +746,7 @@ test("unknown observation receipt renewal stays at the bounded retry cadence", (
 test("unknown receipt retries reach the explicit lifetime cap without releasing the hold", () =>
   withDispatch(async dispatch => {
     const { storage, store, jobs, hold } = dispatch
-    for (let attempt = 1; attempt <= DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES; attempt++) {
       const pending = await jobs.next()
       if (!pending) throw new Error("missing observation retry")
       await jobs.observe(0, pending.payload)
