@@ -14,14 +14,16 @@ layouts, Caddy/offline certificate trust, start/enable/check, TLS
 trust/refusal/rate-limit/SSE-heartbeat/disconnect/retention checks,
 restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
 backup/restore with unresolved-hold handling, deletion/teardown, evidence
-collection and the pass/fail/not-run acceptance checklist. The first designated-host run on 2026-12-19 did **not** qualify the host:
-[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records
-CH-01 preflight **Fail** (pre-existing unrelated Cloudflare tooling/config in
-an existing user home and a host default route), CH-23 **Fail** (restore passed
-but the restored inode was not recorded by the original procedure, now fixed),
-CH-05/CH-25 **Not run**, CH-24 **Not run (blocked until a hold-bearing
-standalone release exists)**, other rows Pass on the designated Ubuntu 24.04
-systemd host, and measured clean teardown. No host qualification or gate change. The distinct container/PaaS (Railway) profile for the
+collection and the pass/fail/not-run acceptance checklist. The 2026-12-19 designated Ubuntu 24.04 systemd host rerun
+[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records all
+required executable rows Pass after reversible quarantine of the host's
+Cloudflare artifacts into
+`/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+unit-level BPF isolation attestation (no host-level air-gap/firewall claimed);
+CH-23 restored-inode evidence now recorded; CH-05/CH-25 Not run (not chosen);
+CH-24 Not run (blocked until a hold-bearing standalone release exists); measured
+clean teardown. Earlier first run failed CH-01/CH-23 before those fixes and
+quarantine. No roadmap gate change; owning-team review remains separate. The distinct container/PaaS (Railway) profile for the
 synthetic fixture is described in
 [container-profile-acceptance.md](container-profile-acceptance.md); it does
 not qualify the systemd host checklist or claim #456 durability / #455

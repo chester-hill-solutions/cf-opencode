@@ -1,20 +1,22 @@
 # Clean-host provisioning and qualification acceptance (#475)
 
-> Status: 2026-12-19 · first designated Ubuntu systemd host run executed from
-> source revision `1c57704`, branch rebased onto `7b0faaf`; the host is **not qualified** and no roadmap gate changed.
-> [Host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records
-> CH-01 **Fail** (preflight found existing unrelated Cloudflare tooling/config
-> and a host default route on the shared host), CH-23 **Fail** (same-host
-> restore passed but the restored inode was not recorded by the original
-> procedure), CH-05/CH-25 **Not run** (not chosen), CH-24 **Not run (blocked
-> until a hold-bearing standalone release exists)**, and all other rows Pass,
-> followed by measured teardown. Earlier status: 2026-12-18 procedure defined
-> on base `e9ea464`; all rows were Not run before any host run. This document
-> defines the repeatable acceptance run for a fresh, dedicated, non-Cloudflare
-> Linux host. It does not qualify a host, change a roadmap gate, authorize
-> deployment or replace the staged rehearsal evidence in [runbook.md](runbook.md).
-> Until a designated host run records evidence for every required row and
-> failures are reconciled, no host qualification is claimed.
+> Status: 2026-12-19 · designated Ubuntu systemd host rerun completed after
+> reversible quarantine of the host's Cloudflare artifacts into
+> `/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+> unit-level isolation attestation (host-run source revision `e120a412`;
+> branch base `dcaaa97`). [Host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md)
+> records **all required executable rows Pass** (CH-01..CH-28 excluding
+> optional CH-05/CH-25 **Not run**, not chosen, and CH-24 **Not run (blocked
+> until a hold-bearing standalone release exists)**), followed by measured
+> teardown. **No roadmap gate changed**; owning-team gate review remains
+> separate. Earlier status: 2026-12-18 procedure defined on base `e9ea464`
+> (all rows Not run); the first 2026-12-19 attempt on a shared host failed
+> CH-01 (pre-existing unrelated Cloudflare tooling/config and host default
+> route) and CH-23 (restored inode not recorded), which drove the procedure
+> fixes and the authorized quarantine/rerun recorded in the evidence. This
+> document defines the repeatable acceptance run for a fresh, dedicated,
+> non-Cloudflare Linux host. It does not by itself authorize deployment or
+> replace the staged rehearsal evidence in [runbook.md](runbook.md).
 >
 > A distinct, narrower **container/PaaS profile** is defined in
 > [container-profile-acceptance.md](container-profile-acceptance.md) and was
@@ -1694,21 +1696,23 @@ publication or gate approval.
 
 Copy this table to the host evidence. For each row check exactly one of Pass,
 Fail or Not run with the command/artifact reference. **Latest result:
-2026-12-19 first designated Ubuntu 24.04 systemd host run from source revision `1c57704`, branch rebased onto `7b0faaf`;
-the host is not qualified (CH-01 Fail, CH-23 Fail, CH-05/CH-25 Not run,
-CH-24 blocked; all other rows Pass) and no roadmap gate changed.** See
+2026-12-19 designated Ubuntu 24.04 systemd host rerun (host-run source revision
+`e120a412`, branch base `dcaaa97`) after authorized quarantine and unit-level
+isolation attestation: all required executable rows Pass (25), CH-05/CH-25
+Not run (not chosen), CH-24 blocked Not run; no roadmap gate changed.** See
 [host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md). The
 "Known locally/CI" column describes rehearsal coverage only, not host
 evidence. Optional rows (CH-05 if the staged relative layout is not chosen,
 CH-25 if fresh-host restore is not performed) must still record their scope
 and status; CH-24 must remain `Not run (blocked until a hold-bearing
 standalone release exists)` and can never be marked pass from this offline
-fixture. Earlier 2026-12-18 status on base `e9ea464` had every row Not run
-before any designated host execution.
+fixture. Earlier status: 2026-12-18 on base `e9ea464` every row was Not run;
+the first 2026-12-19 attempt on base `1c57704` failed CH-01/CH-23 until
+quarantine/attestation and the restored-inode procedure fix were applied.
 
 | ID | Check and expected | Known locally/CI (not host) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths including both negative-control roots `$NEG` and `$NEG_INCOMPAT` | Prerequisites documented; clean-host OS not tested | [ ] | [x] | [ ] | `preflight.txt` Host run Fail: preflight found existing unrelated Cloudflare tooling/config in user home and a host default route; dedicated paths/accounts/ports free; per-unit BPF operator attestation recorded (`preflight.txt`, evidence doc). |
+| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths including both negative-control roots `$NEG` and `$NEG_INCOMPAT` | Prerequisites documented; clean-host OS not tested | [x] | [ ] | [ ] | `preflight.txt` Host rerun Pass after reversible quarantine of the 10 Cloudflare artifacts to `/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` (post-quarantine find/command/env clean) and owner-authorized unit-level BPF isolation operator attestation (no host-level air-gap/firewall claimed). |
 | CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [x] | [ ] | [ ] | account/stat/find outputs |
 | CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor; five-argument attested first/repeat `install` is used; tampered manifest/signature, unsigned/missing sidecar, wrong-key and expired trust are refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, five-argument attested CLI install/refusal, symlink/alias/hardlink containment, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [x] | [ ] | [ ] | `bundle.sha256`, `manifest-summary.json`, `attestation-inputs.sha256`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json`, `negative-unsigned.json`, `negative-tampered-signature.json`, `negative-wrong-key.json`, `negative-expired-trust.json` |
 | CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [x] | [ ] | [ ] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
@@ -1730,7 +1734,7 @@ before any designated host execution.
 | CH-20 | Negative control (same-version changed contents): appending whitespace/newline to `manifest.json` only keeps strict manifest/document validation passing, then the raw-byte detached attestation refuses with `Release attestation refused: subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; attested CLI whitespace-manifest refusal covered locally; host procedure records attestation refusal before the release comparison | [x] | [ ] | [ ] | `negative-same-version.json` |
 | CH-21 | Negative control (live/interrupted `.release-lock`): five-argument attested install and rollback are refused (`Release writer active or interrupted`), pointer/state/inode remain unchanged, no new lock is created and the known synthetic lock remains present; only that synthetic lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [x] | [ ] | [ ] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
 | CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [x] | [ ] | [ ] | `state-archive-sha256.txt`, `state-archive-list.txt`, `state-before-backup.txt`, quick_check |
-| CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [ ] | [x] | [ ] | `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` Host run Fail: restore/health/turn/check passed, but restored inode was not recorded (procedure gap fixed in section 12 to emit `inode-restored.txt`; rerun required). |
+| CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [x] | [ ] | [ ] | `inode-restored.txt`, `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` Host rerun Pass: restored SQLite inode 10485990 recorded with 600 `aboiteau:aboiteau`; exact synthetic turn retained; pre-restore copy removed. |
 | CH-24 | Unresolved-hold backup/restore — Not run (blocked until a hold-bearing standalone release exists): hold-bearing state preserves unresolved holds/unknowns/receipts exactly or semantically, never auto-releases/zeroes/settles/dispatches, fails closed when holds cannot be verified | Offline fixture has no production accounting/hold surface; blocked pending hold-bearing release | [ ] | [ ] | [x] | blocked/limitation note; never pass from synthetic turn |
 | CH-25 | Fresh-host restore if performed (otherwise record Not run/not applicable): matching verified bundle into new empty root, quiescent state restored owner-only, inspect/check pass, retained records and hold rule verified; same-host copy is not independent custody | Procedure only; no fresh-host restore evidence | [ ] | [ ] | [x] | fresh-host transcript or not-run reason |
 | CH-26 | Overlay removal clean baseline: fixture drop-in/dir and `fixture-binding.json` removed; synthetic conversation no longer served (`no_binding_code` != 200); pre-teardown redaction check passed; daemon-reload/restart with bounded health; DropInPaths/Environment absent; persisted state remains on disk | No real-host baseline claim yet | [x] | [ ] | [ ] | `overlay-removed.txt`, `overlay-probe.txt`, `redaction-check-pre.txt`, health |
