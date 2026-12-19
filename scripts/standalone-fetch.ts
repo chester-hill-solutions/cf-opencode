@@ -7,6 +7,7 @@ import { boundApiRequest } from "../src/request-body"
 import { conversationKey, type AgentRef } from "../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
 import { openFetchHost, type SessionBinding } from "./standalone-fetch-host"
+import { discoverDueStandaloneConversationKeys } from "./standalone-session-wake-index"
 
 interface Binding {
   agent: AgentRef
@@ -104,12 +105,42 @@ function trustedRequest(request: Request, origin: string, url: URL) {
     !["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"].some(name => request.headers.has(name))
 }
 
+async function prioritizeDue<T extends { key: string; stateDirectory: string }>(entries: T[]): Promise<T[]> {
+  const groups = new Map<string, T[]>()
+  for (const entry of entries) {
+    const group = groups.get(entry.stateDirectory)
+    if (group) group.push(entry)
+    else groups.set(entry.stateDirectory, [entry])
+  }
+  const dueAt = new Map<string, number>()
+  for (const [stateDirectory, group] of groups) {
+    const discovered = await discoverDueStandaloneConversationKeys({
+      stateDirectory, authorizedConversationKeys: group.map(entry => entry.key),
+    })
+    for (const item of discovered) {
+      const prior = dueAt.get(item.conversationKey)
+      if (prior === undefined || item.dueAt < prior) dueAt.set(item.conversationKey, item.dueAt)
+    }
+  }
+  return [...entries].sort((left, right) => {
+    const leftAt = dueAt.get(left.key)
+    const rightAt = dueAt.get(right.key)
+    if (leftAt === undefined && rightAt === undefined) return 0
+    if (leftAt === undefined) return 1
+    if (rightAt === undefined) return -1
+    return leftAt - rightAt
+  })
+}
+
 /** Private, explicitly provisioned Fetch adapter. No listener, implicit tenant, MCP or tool routes. */
 export async function openStandaloneFetch(host: Host) {
   const { origin, trace } = host
   if (!/^https?:$/.test(new URL(origin).protocol) || origin !== new URL(origin).origin) throw new Error("Invalid origin")
-  const bindings = host.bindings.map(binding => bind(binding, host.settings))
-  validate(bindings)
+  const bound = host.bindings.map(binding => ({
+    ...bind(binding, host.settings), stateDirectory: binding.session.stateDirectory,
+  }))
+  validate(bound)
+  const bindings = await prioritizeDue(bound)
   const actors = new Map<string, Awaited<ReturnType<typeof bindings[number]["open"]>>>()
   async function close() {
     const opened = [...actors.values()]

@@ -6,6 +6,7 @@ import { openStandaloneConversationStorage, provisionStandaloneConversationStora
 import { openStandaloneFetch } from "../scripts/standalone-fetch"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { prepareObservation } from "../scripts/standalone-session-recovery"
+import { discoverDueStandaloneConversationKeys } from "../scripts/standalone-session-wake-index"
 import { verifySessionOwner } from "../src/conversation/session-owner"
 import { makeClient } from "../src/opencode"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
@@ -21,7 +22,7 @@ const sessionID = "ses_shared"
 const pending = async () => false
 function unexpected(): never { throw new Error("Receipt recovery needs only session history") }
 
-async function seed(directory: string, tenantID: string) {
+async function seed(directory: string, tenantID: string, at = 0) {
   const agent = { tenantID, agentID: "default" }
   const key = conversationKey(agent, localName)
   const ledger = await openStandaloneConversationStorage(directory, key)
@@ -37,7 +38,7 @@ async function seed(directory: string, tenantID: string) {
         turns: [{ ...turn, startedAt: 1, sessionID, reservationID, runtimeGeneration: "original" }],
       })
       const jobs = standaloneSessionJobs(tx)
-      await jobs.observe(0, { sessionID, reservationID, reservationDate: date })
+      await jobs.observe(at, { sessionID, reservationID, reservationDate: date })
       return jobs.next()
     })
     if (!wake) throw new Error("Missing committed observation")
@@ -49,7 +50,7 @@ async function seed(directory: string, tenantID: string) {
 
 type Seed = Awaited<ReturnType<typeof seed>>
 
-function binding(directory: string, { agent }: Pick<Seed, "agent">, context: (id: string) => Promise<unknown[]>) {
+function binding(directory: string, { agent }: Pick<Seed, "agent">, context: (id: string, options?: { signal: AbortSignal }) => Promise<unknown[]>) {
   return {
     agent, localName, developerToken: "fixture-" + agent.tenantID,
     session: {
@@ -489,3 +490,101 @@ async function usageRetirement(cut: UsageCut) {
 for (const cut of ["before dispatch", "after commit", "unconfirmed replay"] as const) {
   test("retired usage reader across sibling failure and reopen: " + cut, () => usageRetirement(cut), 15_000)
 }
+
+test("host startup scans only authorized due index hashes and leaves unregistered wakes untouched", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-index-fetch-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "unregistered")
+    const settings = new Map([a].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const reads: string[] = []
+    const first = binding(directory, a, async id => {
+      reads.push("first:" + id)
+      return [a.receipt]
+    })
+    const host = await openStandaloneFetch({ origin, bindings: [first], settings })
+    try {
+      expect(reads).toEqual(["first:" + sessionID])
+      expect((await inspect(directory, a)).state).toBe("running")
+      expect(await inspect(directory, b)).toEqual({ state: "dispatched", wake: b.wake })
+    } finally {
+      await host.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("Fetch opens authorized due bindings first by due time and leaves an indexed unregistered key untouched", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-index-order-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const now = Date.now()
+    const early = await seed(directory, "due-early", now - 1_000)
+    const later = await seed(directory, "due-later", now - 500)
+    const latest = await seed(directory, "due-latest", now - 100)
+    const future = await seed(directory, "future-broken", now + 60_000)
+    const unregistered = await seed(directory, "unregistered-due", now - 200)
+    const discovered = await discoverDueStandaloneConversationKeys({
+      stateDirectory: directory,
+      authorizedConversationKeys: [future.key, latest.key, later.key, early.key],
+      now,
+    })
+    expect(discovered).toEqual([
+      { conversationKey: early.key, kind: "turn:observe", dueAt: now - 1_000 },
+      { conversationKey: later.key, kind: "turn:observe", dueAt: now - 500 },
+      { conversationKey: latest.key, kind: "turn:observe", dueAt: now - 100 },
+    ])
+    expect(JSON.stringify(discovered)).not.toContain(unregistered.key)
+    const brokenLedger = await openStandaloneConversationStorage(directory, future.key)
+    try {
+      await brokenLedger.storage.put("sessionJob:turn:observe", { version: 0 })
+    } finally {
+      await brokenLedger.close()
+    }
+    const settings = new Map([early, later, latest, future]
+      .map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const reads: string[] = []
+    const releaseEarly = Promise.withResolvers<void>()
+    const earlyBinding = binding(directory, early, async (_id, options) => {
+      reads.push("early")
+      await new Promise<void>(resolve => {
+        const done = () => resolve()
+        void releaseEarly.promise.then(done)
+        if (options?.signal?.aborted) done()
+        else options?.signal?.addEventListener("abort", done, { once: true })
+      })
+      return [early.receipt]
+    })
+    const laterBinding = binding(directory, later, async () => {
+      reads.push("later")
+      return [later.receipt]
+    })
+    const latestBinding = binding(directory, latest, async () => {
+      reads.push("latest")
+      return [latest.receipt]
+    })
+    const futureBinding = binding(directory, future, async () => {
+      reads.push("future")
+      return [future.receipt]
+    })
+    const opening = openStandaloneFetch({
+      origin, bindings: [futureBinding, latestBinding, laterBinding, earlyBinding], settings,
+    })
+    try {
+      const failure = await opening.then(() => undefined, (error: unknown) => error)
+      expect(failure).toBeInstanceOf(Error)
+      expect((failure as Error).message).toContain("Invalid standalone session job")
+      expect([...reads].sort()).toEqual(["early", "later", "latest"])
+      expect(reads.indexOf("later")).toBeLessThan(reads.indexOf("latest"))
+      expect(reads).not.toContain("future")
+      expect(await inspect(directory, unregistered)).toEqual({ state: "dispatched", wake: unregistered.wake })
+    } finally {
+      releaseEarly.resolve()
+      await opening.catch(() => {})
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

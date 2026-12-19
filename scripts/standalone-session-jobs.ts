@@ -4,37 +4,21 @@ import {
   coalescedConversationJobTime, conversationJobDescriptor, parseConversationJobPayload,
   type ConversationJobKind, type ConversationJobPayload,
 } from "../src/conversation/job-descriptors"
+import {
+  isSupportedSessionJobKind, sessionJobPolicies, type SupportedSessionJobKind,
+} from "../src/conversation/job-policies"
+import {
+  validStandaloneWakeToken, WAKE_INDEX_TRANSACTION, type WakeIndexAware,
+} from "./standalone-session-wake-index"
 
-// #487 owns lifecycle handlers. A new descriptor must be classified before it builds.
-// Each refusal names the portable host or producer that is still missing; none is authority.
-export type SessionJobRefusalCode = "host-only" | "dependency-blocked" | "delivery-unported" | "provider-unported"
-export type SessionJobPolicy =
-  | { readonly supported: true }
-  | { readonly supported: false; readonly code: SessionJobRefusalCode; readonly requires: string }
+export {
+  sessionJobCapabilities, sessionJobPolicies, sessionJobPoliciesExhaustive,
+  type SessionJobPolicy, type SessionJobPolicyExhaustive, type SessionJobRefusalCode,
+} from "../src/conversation/job-policies"
 
-export const sessionJobPolicies = {
-  "turn:observe": { supported: true },
-  "admission:retry": { supported: true },
-  "recovery:wake": { supported: true },
-  "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "trusted checkpoint retry producer, durable checkpoint store and #456/#458 integration" },
-  "legacy:bootstrap": { supported: false, code: "host-only", requires: "Worker legacy alarm migration; standalone has no legacy alarm to migrate" },
-  "lease:renew": { supported: false, code: "host-only", requires: "container lease authority and quota renewal host binding" },
-  "container:idle": { supported: false, code: "host-only", requires: "managed container idle-close, quiescence proof and shutdown host" },
-  "check:notify": { supported: false, code: "delivery-unported", requires: "workspace check delivery outbox and Slack notify host" },
-  "reply:deliver": { supported: false, code: "delivery-unported", requires: "Slack final-reply outbox and Slack delivery host" },
-  "workspace:sync": { supported: false, code: "delivery-unported", requires: "bound repository sync control and GitHub credential host" },
-  "automation:run": { supported: false, code: "delivery-unported", requires: "automation rule store, wake restoration, delivery host and #160 terminal receipts" },
-  "github-review:run": { supported: false, code: "provider-unported", requires: "GitHub review journal, provider credential and accounting host" },
-  "harness-feedback:verify": { supported: false, code: "provider-unported", requires: "GitHub feedback approval lookup and assistant tool host" },
-} as const satisfies Record<ConversationJobKind, SessionJobPolicy>
-
-export const sessionJobCapabilities = Object.fromEntries(
-  Object.entries(sessionJobPolicies).map(([kind, policy]) => [kind, policy.supported]),
-) as { readonly [K in ConversationJobKind]: typeof sessionJobPolicies[K]["supported"] }
-
-type SessionJobKind = { [K in ConversationJobKind]: typeof sessionJobPolicies[K] extends { readonly supported: true } ? K : never }[ConversationJobKind]
+type SessionJobKind = SupportedSessionJobKind
 const kinds = (Object.keys(sessionJobPolicies) as ConversationJobKind[])
-  .filter((kind): kind is SessionJobKind => sessionJobPolicies[kind].supported)
+  .filter((kind): kind is SessionJobKind => isSupportedSessionJobKind(kind))
 type JobStorage = KeyValueStorage & Partial<Pick<ConversationTransactionStorage, "transaction">>
 
 export interface StandaloneSessionWake {
@@ -58,7 +42,7 @@ function validTime(time: unknown): time is number {
 
 function validWake(wake: StandaloneSessionWake, kind: ConversationJobKind): boolean {
   return wake.version === 1 && wake.kind === kind && wake.fn === conversationJobDescriptor(kind).fn &&
-    typeof wake.token === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(wake.token) && validTime(wake.time)
+    validStandaloneWakeToken(wake.token) && validTime(wake.time)
 }
 
 async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Promise<StandaloneSessionWake | undefined> {
@@ -72,6 +56,10 @@ async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Pro
   return { ...row, payload }
 }
 
+function wakeIndex(storage: KeyValueStorage) {
+  return (storage as KeyValueStorage & WakeIndexAware)[WAKE_INDEX_TRANSACTION]
+}
+
 /** Bind to the admission transaction, or open a fresh transaction for an independent wake. */
 export function standaloneSessionJobs(storage: JobStorage) {
   const write = <T>(run: (tx: KeyValueStorage) => Promise<T>) =>
@@ -83,7 +71,9 @@ export function standaloneSessionJobs(storage: JobStorage) {
     const prior = await getWake(tx, kind)
     const { fn } = conversationJobDescriptor(kind)
     const time = coalescedConversationJobTime(prior, { fn, time: at, payload }, Date.now())
-    await tx.put(key, { version: 1, kind, fn, token: crypto.randomUUID(), time, payload: { ...payload, dueAt: time } })
+    const token = crypto.randomUUID()
+    await tx.put(key, { version: 1, kind, fn, token, time, payload: { ...payload, dueAt: time } })
+    await wakeIndex(tx)?.write({ kind, token, time })
   })
 
   const pending = () => write(async tx => {
@@ -96,14 +86,22 @@ export function standaloneSessionJobs(storage: JobStorage) {
     pending,
     current: (wake: StandaloneSessionWake) => write(async tx => (await getWake(tx, wake.kind))?.token === wake.token),
     observe: (at: number, payload: ConversationJobPayload) => schedule("turn:observe", at, payload),
-    async cancelQueuedAdmission() { await storage.delete(jobKey("admission:retry")) },
+    async cancelQueuedAdmission(token?: string): Promise<void> {
+      await write(async tx => {
+        const wake = await getWake(tx, "admission:retry")
+        if (!wake || (token !== undefined && wake.token !== token)) return
+        if (await tx.delete(jobKey("admission:retry"))) await wakeIndex(tx)?.remove("admission:retry", wake.token)
+      })
+    },
     /** Reading a wake never consumes it. A replacement or restart can discover the same owner. */
     async next(): Promise<StandaloneSessionWake | undefined> { return (await pending())[0] },
     /** A completed handler cannot remove a wake that another transaction scheduled in the meantime. */
     acknowledge(kind: SessionJobKind, token: string): Promise<boolean> {
       return write(async tx => {
         if ((await getWake(tx, kind))?.token !== token) return false
-        return tx.delete(jobKey(kind))
+        const deleted = await tx.delete(jobKey(kind))
+        if (deleted) await wakeIndex(tx)?.remove(kind, token)
+        return deleted
       })
     },
   }
