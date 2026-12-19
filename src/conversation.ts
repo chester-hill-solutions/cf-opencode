@@ -39,7 +39,7 @@ import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
 import { queueCapacity, queueRetryDelay } from "./queue"
 import { projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
-import { dispatchDeadlinePolicy, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
+import { settingsDispatchDeadline, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
@@ -394,7 +394,7 @@ export class Conversation extends DurableObject<Env> {
       },
       jobs: () => this.scheduler,
       prompt: this.host.submit,
-      settings: async () => ({ streaming: (await this.settings()).streaming }),
+      settings: () => this.settings(),
       delivery: {
         event: (event, options) => this.deliver(event, options),
         postChunked: (channel, text, threadTs, blocks) => this.slackAdapter.postChunked(channel, text, threadTs, blocks),
@@ -905,7 +905,6 @@ export class Conversation extends DurableObject<Env> {
       useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
     })
   }
-
   // --------------------------------------------------------------- HTTP adapter
 
   /** Built on first use: the constructor only wires collaborators. */
@@ -1155,8 +1154,9 @@ export class Conversation extends DurableObject<Env> {
   ): Promise<boolean> {
     await this.scheduler.captureLegacyAlarmMigration(false)
     await this.lifecycle.start()
-    const policy = deadlinePolicy ?? dispatchDeadlinePolicy(await this.settings().catch(() => undefined))
-    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options, policy)
+    const deadline = await settingsDispatchDeadline(deadlinePolicy, () => this.settings())
+    if (!deadline.ok) return false
+    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options, deadline.policy)
   }
 
   /** Release a known hold; keep local ownership unless Settings acknowledges it. */

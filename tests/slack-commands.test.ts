@@ -289,10 +289,11 @@ describe("handleSlackCommand", () => {
     await handleSlackCommand("!status", stop.service)
     const reply = stop.replies[0] ?? ""
     expect(reply).toContain("Deadline preview (read-only; execution is not automatically stopped)")
-    expect(reply).toContain("stop deadline due (active-time limit)")
-    expect(reply).toContain("effective active 41m")
+    expect(reply).toContain("stop deadline due (active time limit)")
+    expect(reply).toContain("active deadline reached (41m elapsed, 0s remaining)")
+    expect(reply).not.toContain("effective active 41m")
     expect(reply).toContain("effective wall 1h 30m")
-    expect(reply).toContain("9m paused")
+    expect(reply).not.toContain("paused")
     for (const hidden of [
       "turnDeadlineClock", "warnAfterMs", "steerAfterMs", "stopAfterMs", "wallAfterMs",
       "completedWaitMs", "previousNowMs", "openQuestions", "openApprovals", "reservationID",
@@ -312,8 +313,24 @@ describe("handleSlackCommand", () => {
     }) })
     await handleSlackCommand("!status", paused.service)
     expect(paused.replies[0]).toContain("within configured deadlines")
+    expect(paused.replies[0]).toContain("effective active 40m")
     expect(paused.replies[0]).toContain("15m remaining")
     expect(paused.replies[0]).toContain("25m paused")
+    const wall = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 20 * 60_000, wallElapsedMs: 90 * 60_000,
+          remainingActiveMs: 20 * 60_000, remainingWallMs: 0, remainingMs: 0, due: "stop", stopReason: "wall",
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", wall.service)
+    expect(wall.replies[0]).toContain("stop deadline due (wall clock limit)")
+    expect(wall.replies[0]).toContain("effective active 40m")
+    expect(wall.replies[0]).toContain("wall deadline reached (1h 30m elapsed, 0s remaining)")
+    expect(wall.replies[0]).not.toContain("paused")
   })
 
   test("new, stop, leave, usage, and callback errors are consumed", async () => {

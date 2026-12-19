@@ -84,6 +84,39 @@ describe("turn deadline settings", () => {
     }
   })
 
+  test("rejects caps or resolved deadlines beyond the usable clock range", () => {
+    for (const extra of [
+      { maxWallMs: 8_640_000_000_000_000 },
+      { maxActiveMs: 8_640_000_000_000_000 },
+    ]) {
+      const error = rejected({ turnDeadline: { ...admin, ...extra } })
+      expect(error).toContain(Object.hasOwn(extra, "maxWallMs") ? "maxWallMs" : "maxActiveMs")
+      expect(error).toContain("usable clock range")
+    }
+    for (const extra of [
+      { wallAfterMs: 8_640_000_000_000_000 },
+      { stopAfterMs: 8_640_000_000_000_000 },
+    ]) {
+      const error = rejected({
+        turnDeadline: { enabled: true, maxActiveMs: 8_640_000_000_000_000 / 2, maxWallMs: 8_640_000_000_000_000 / 2 },
+        turnDeadlineAgent: extra,
+      })
+      expect(error).toContain(Object.hasOwn(extra, "wallAfterMs") ? "wallAfterMs" : "stopAfterMs")
+    }
+  })
+
+  test("requires complete enabled admin limits before validating overrides", () => {
+    for (const malformed of [
+      undefined, null, { enabled: false, maxActiveMs: 60 * minute, maxWallMs: 90 * minute },
+      { enabled: true, maxActiveMs: 60 * minute }, { enabled: true, maxWallMs: 90 * minute },
+      { enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute, extra: 1 },
+    ]) {
+      expect(() => parseTurnDeadlineOverrides({ stopAfterMs: 35 * minute }, malformed)).toThrow(RangeError)
+    }
+    const corrupted = { ...base, turnDeadline: { enabled: true, maxActiveMs: 60 * minute } }
+    expect(rejected({ turnDeadlineAgent: { stopAfterMs: 61 * minute } }, corrupted)).toContain("maxWallMs")
+  })
+
   test("keeps agent overrides inactive and invalid below disabled or missing authority", () => {
     expect(rejected({ turnDeadlineAgent: { warnAfterMs: null } })).toContain("must be enabled")
     expect(rejected({ turnDeadline: { enabled: false }, turnDeadlineAgent: { warnAfterMs: null } })).toContain("must be enabled")

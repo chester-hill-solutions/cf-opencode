@@ -67,6 +67,19 @@ export function dispatchDeadlinePolicy(
   }
 }
 
+/** A missing settings read never downgrades an enabled policy to observation-only dispatch. */
+export async function settingsDispatchDeadline(
+  deadlinePolicy: DispatchDeadlinePolicy | undefined,
+  load: () => Promise<{ turnDeadline?: unknown; turnDeadlineAgent?: unknown }>,
+): Promise<{ ok: true; policy: DispatchDeadlinePolicy | undefined } | { ok: false }> {
+  if (deadlinePolicy !== undefined) return { ok: true, policy: deadlinePolicy }
+  try {
+    return { ok: true, policy: dispatchDeadlinePolicy(await load()) }
+  } catch {
+    return { ok: false }
+  }
+}
+
 function ownsTurn(state: ConversationState, binding: TurnDeadlineBinding) {
   if (!binding.turnID) return true
   const turn = state.turns?.find(item => item.id === binding.turnID)
@@ -201,11 +214,8 @@ export async function hasTurnDeadlineClock(
 ): Promise<boolean> {
   const binding = stateBinding(state)
   if (!binding) return false
-  try {
-    return (await loadTurnDeadlineClock(storage, binding)) !== undefined
-  } catch {
-    return false
-  }
+  // Malformed/mismatched records already load as undefined; storage failures propagate fail-closed.
+  return (await loadTurnDeadlineClock(storage, binding)) !== undefined
 }
 
 function replay(clock: TurnDeadlineClock, sample: TurnDeadlineSample) {

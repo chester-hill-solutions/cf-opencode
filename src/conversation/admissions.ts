@@ -650,7 +650,7 @@ export class ConversationAdmissions {
     let marked: boolean | "scope_changed"
     try {
       const verify = revision ? () => this.options.verifyRevision(revision) : undefined
-      const deadline = dispatchDeadlinePolicy(await this.options.settings().catch(() => undefined))
+      const deadline = dispatchDeadlinePolicy(await this.options.settings())
       const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model }, deadline)
       const owner = queued.automation
       marked = owner ? await this.markAutomationDispatch(owner, mark) : await mark()

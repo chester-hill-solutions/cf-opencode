@@ -410,22 +410,30 @@ function deadlineDuration(ms: number): string {
   return `${seconds}s`
 }
 
+type DeadlinePreview = NonNullable<TurnObservation["deadlinePreview"]>
+
+function deadlineStatus(preview: DeadlinePreview): string {
+  if (preview.due === "warn") return "warning threshold due"
+  if (preview.due === "steer") return "steering threshold due"
+  if (preview.due !== "stop") return "within configured deadlines"
+  return `stop deadline due (${preview.stopReason === "wall" ? "wall clock" : "active time"} limit)`
+}
+
+function deadlineWindow(kind: "active" | "wall", elapsedMs: number, remainingMs: number): string {
+  if (remainingMs === 0) return `${kind} deadline reached (${deadlineDuration(elapsedMs)} elapsed, 0s remaining)`
+  return `effective ${kind} ${deadlineDuration(elapsedMs + remainingMs)} (${deadlineDuration(elapsedMs)} elapsed, ${deadlineDuration(remainingMs)} remaining)`
+}
+
 function deadlinePreviewLines(observation: TurnObservation | undefined): string[] {
   const preview = observation?.deadlinePreview
   if (!preview) return []
-  const status = preview.due === "warn" ? "warning threshold due"
-    : preview.due === "steer" ? "steering threshold due"
-      : preview.due === "stop" ? `stop deadline due (${preview.stopReason === "wall" ? "wall-clock" : "active-time"} limit)`
-        : "within configured deadlines"
-  const pausedMs = Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs)
-  const activeLimitMs = preview.activeElapsedMs + preview.remainingActiveMs
-  const wallLimitMs = preview.wallElapsedMs + preview.remainingWallMs
-  return [
-    `Deadline preview (read-only; execution is not automatically stopped): ${status}; ` +
-    `effective active ${deadlineDuration(activeLimitMs)} (${deadlineDuration(preview.activeElapsedMs)} elapsed, ${deadlineDuration(preview.remainingActiveMs)} remaining), ` +
-    `effective wall ${deadlineDuration(wallLimitMs)} (${deadlineDuration(preview.wallElapsedMs)} elapsed, ${deadlineDuration(preview.remainingWallMs)} remaining), ` +
-    `${deadlineDuration(pausedMs)} paused.`,
-  ]
+  const active = deadlineWindow("active", preview.activeElapsedMs, preview.remainingActiveMs)
+  const wall = deadlineWindow("wall", preview.wallElapsedMs, preview.remainingWallMs)
+  const canShowPaused = preview.remainingActiveMs > 0 && preview.remainingWallMs > 0
+  const paused = canShowPaused
+    ? `, ${deadlineDuration(Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs))} paused`
+    : ""
+  return [`Deadline preview (read-only; execution is not automatically stopped): ${deadlineStatus(preview)}; ${active}, ${wall}${paused}.`]
 }
 
 function problemLines(state: ConversationState): string[] {

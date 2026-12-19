@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
-import { ConversationAdmissions } from "../src/conversation/admissions"
-import { ConversationBudgetReservations } from "../src/conversation/budget-reservations"
+import type { Conversation } from "../src/conversation"
+import type { ConversationAdmissions, ConversationAdmissionsOptions } from "../src/conversation/admissions"
+import type { ConversationMessagePipeline, ConversationMessagePipelineOptions } from "../src/conversation/message-pipeline"
+import type { ConversationSlackAdapter, ConversationSlackAdapterOptions } from "../src/conversation/slack-adapter"
 import { TURN_DEADLINE_CLOCK_KEY, bindTurnDeadlineClock } from "../src/conversation/turn-deadline-clock"
 import { ConversationTurnObservation } from "../src/conversation/turn-observation"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
@@ -31,7 +33,50 @@ function conversation(name: string) {
   return env.CONVERSATION.getByName(conversationKey(agent, "C1:" + name))
 }
 
-const storageKey = <T>(storage: DurableObjectStorage, key: string) => storage.get<T>(key)
+function conversationAdmissions(instance: Conversation): ConversationAdmissions {
+  return Reflect.get(instance, "admissions") as ConversationAdmissions
+}
+
+function admissionsOptions(instance: Conversation): ConversationAdmissionsOptions {
+  return (conversationAdmissions(instance) as unknown as { options: ConversationAdmissionsOptions }).options
+}
+
+function patchQueuedAdmissions(instance: Conversation, store: ConversationStore, prompts: { count: number }) {
+  const options = admissionsOptions(instance)
+  options.session = {
+    ensure: async () => { await store.patch({ sessionID: "ses_queued" }); return "ses_queued" },
+    baseline: async () => undefined, resumeRevision: async id => id,
+  }
+  options.prompt = async () => { prompts.count++ }
+  return options
+}
+
+async function queueHead(store: ConversationStore, automation?: { runID: string; scope: { profileID: string; bindingID: null } }) {
+  const turn = newTurn({ delivery: "queue", state: "queued", digest: "queued-" + crypto.randomUUID() })
+  await store.beginTurn(turn)
+  await store.enqueue({
+    id: "q-" + crypto.randomUUID(), enqueuedAt: 1, source: "http", attempts: 0, text: "queued",
+    turnID: turn.id, nextAttemptAt: 0, ...(automation ? { automation } : {}),
+  }, 10)
+  return turn
+}
+
+function failSettingsGet(instance: Conversation) {
+  type SettingsStub = { fetch(input: Request | string | URL, init?: RequestInit): Promise<Response> }
+  const original = Reflect.get(instance, "settingsDO") as SettingsStub
+  let failures = 0
+  Object.defineProperty(instance, "settingsDO", { configurable: true, value: {
+    fetch(input: Request | string | URL, init?: RequestInit) {
+      const url = new URL(input instanceof Request ? input.url : input instanceof URL ? input.toString() : input)
+      if (url.pathname === "/get") {
+        failures++
+        return Promise.resolve(Response.json({ error: "settings unavailable" }, { status: 503 }))
+      }
+      return original.fetch(input, init)
+    },
+  } })
+  return () => failures
+}
 
 describe("turn deadline policy production wiring", () => {
   it("validates persisted policy and agent bounds through the existing settings routes", async () => {
@@ -64,6 +109,19 @@ describe("turn deadline policy production wiring", () => {
     })
     expect(overCap.status).toBe(400)
     expect(await overCap.json()).toMatchObject({ field: "turnDeadlineAgent" })
+    const beforeClear = await (await settings().fetch("https://settings/get")).json<HarnessSettings>()
+    const cleared = await settings().fetch("https://settings/preferences", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        workspaceRepo: preferences.workspaceRepo, workspaceBranch: preferences.workspaceBranch,
+        model: preferences.model, pollSeconds: preferences.pollSeconds, streaming: false,
+        expectedVersion: beforeClear.version, turnDeadlineAgent: null,
+      }),
+    })
+    expect(cleared.status).toBe(200)
+    expect(await cleared.json()).not.toHaveProperty("turnDeadlineAgent")
+    expect(await (await settings().fetch("https://settings/get")).json<HarnessSettings>()).not.toHaveProperty("turnDeadlineAgent")
+    expect(await (await settings().fetch("https://settings/preferences")).json()).not.toHaveProperty("turnDeadlineAgent")
     for (const invalid of [
       { turnDeadline: { ...admin, spendLimitUSD: 1 } },
       { turnDeadline: { ...admin, extensionMs: 15 * minute } },
@@ -82,6 +140,24 @@ describe("turn deadline policy production wiring", () => {
         workspaceRepo: disabled.workspaceRepo, workspaceBranch: disabled.workspaceBranch,
         model: disabled.model, pollSeconds: disabled.pollSeconds, streaming: false,
         expectedVersion: disabled.version, turnDeadlineAgent: { stopAfterMs: 35 * minute },
+      }),
+    })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ field: "turnDeadlineAgent" })
+  })
+
+  it("fails closed when stored administrator limits are incomplete", async () => {
+    const base = await (await settings().fetch("https://settings/get")).json<HarnessSettings>()
+    await runInDurableObject(settings(), async (_instance, state) => {
+      await state.storage.put("settings", { ...base, turnDeadline: { enabled: true, maxActiveMs: 60 * minute } })
+    })
+    const preferences = await (await settings().fetch("https://settings/preferences")).json() as Record<string, unknown>
+    const rejected = await settings().fetch("https://settings/preferences", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        workspaceRepo: preferences.workspaceRepo, workspaceBranch: preferences.workspaceBranch,
+        model: preferences.model, pollSeconds: preferences.pollSeconds, streaming: preferences.streaming,
+        expectedVersion: preferences.version, turnDeadlineAgent: { stopAfterMs: 61 * minute },
       }),
     })
     expect(rejected.status).toBe(400)
@@ -159,72 +235,270 @@ describe("turn deadline policy production wiring", () => {
     })
   })
 
-  it("passes validated settings through the queued admission path and refuses malformed stored policy", async () => {
+  it("binds real Conversation queued admission paths and refuses malformed stored policy", async () => {
     expect((await configure({ streaming: false, turnDeadline: admin, turnDeadlineAgent: { stopAfterMs: 35 * minute } })).status).toBe(200)
-    const configured = await (await settings().fetch("https://settings/get")).json<HarnessSettings>()
-    const stub = env.CONVERSATION.getByName(conversationKey(agent, "C1:queued-deadline-" + crypto.randomUUID()))
-    const queued = await runInDurableObject(stub, async (_instance, runtime) => {
+    const firstStub = conversation("queued-real-" + crypto.randomUUID())
+    const queued = await runInDurableObject(firstStub, async (instance, runtime) => {
       const store = new ConversationStore(runtime.storage)
-      const queuedSettings = () => env.SETTINGS.getByName(agentSettingsName(agent))
-      const budgetReservations = new ConversationBudgetReservations({
-        conversationID: runtime.id.toString(), storage: runtime.storage, store,
-        settings: queuedSettings,
-        jobs: () => ({ cancelQueuedAdmission: async () => {}, observe: async () => {} }),
-        beforeDispatch: async () => {},
-      })
-      const scheduled: string[] = []
-      let prompts = 0
-      const admissions = new ConversationAdmissions({
-        conversationID: runtime.id.toString(), storage: runtime.storage, store, budgetReservations,
-        session: {
-          ensure: async () => { await store.patch({ sessionID: "ses_queued" }); return "ses_queued" },
-          baseline: async () => undefined, resumeRevision: async id => id,
-        },
-        verifyRevision: async () => {},
-        recovery: { active: () => false, pumping: () => false, pendingUpgrade: async () => false },
-        jobs: () => ({ schedule: async kind => { scheduled.push(kind) } }),
-        prompt: async () => { prompts++ },
-        settings: async () => configured,
-        delivery: { event: async () => {}, postChunked: async () => {}, count: async () => {} },
-        startStream: async () => {}, waitUntil: () => {},
-      })
-      const turn = newTurn({ delivery: "queue", state: "queued", digest: "queued-deadline" })
-      await store.beginTurn(turn)
-      await store.enqueue({ id: "q-deadline", enqueuedAt: 1, source: "http", attempts: 0, text: "queued", turnID: turn.id, nextAttemptAt: 0 }, 10)
-      const drained = await admissions.drainQueue()
+      const prompts = { count: 0 }
+      const options = patchQueuedAdmissions(instance, store, prompts)
+      const adapter = await options.settings()
+      const turn = await queueHead(store)
+      const drained = await conversationAdmissions(instance).drainQueue()
       return {
-        drained, prompts, scheduled, turnID: turn.id, state: await store.get(),
+        adapter, drained, prompts: prompts.count, turnID: turn.id, state: await store.get(),
         clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
       }
+    })
+    expect(queued.adapter).toMatchObject({
+      streaming: false, turnDeadline: admin, turnDeadlineAgent: { stopAfterMs: 35 * minute },
     })
     expect(queued.drained).toBe(true)
     expect(queued.prompts).toBe(1)
     expect(queued.state).toMatchObject({ phase: "running", turnID: queued.turnID })
     expect(queued.clock).toMatchObject({
-      turnID: queued.turnID, policy: { warnAfterMs: 20 * minute, steerAfterMs: 30 * minute, stopAfterMs: 35 * minute, wallAfterMs: 90 * minute },
+      turnID: queued.turnID,
+      policy: { warnAfterMs: 20 * minute, steerAfterMs: 30 * minute, stopAfterMs: 35 * minute, wallAfterMs: 90 * minute },
     })
 
-    const malformedSettings = settings()
-    const base = await (await malformedSettings.fetch("https://settings/get")).json<HarnessSettings>()
-    await runInDurableObject(malformedSettings, async (_instance, state) => {
+    const base = await (await settings().fetch("https://settings/get")).json<HarnessSettings>()
+    await runInDurableObject(settings(), async (_instance, state) => {
       await state.storage.put("settings", { ...base, streaming: false, turnDeadline: { ...admin, spendLimitUSD: 1 } })
     })
-    const malformedStub = env.CONVERSATION.getByName(conversationKey(agent, "C1:malformed-policy-" + crypto.randomUUID()))
+    const malformedStub = conversation("queued-malformed-" + crypto.randomUUID())
     const refused = await runInDurableObject(malformedStub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const prompts = { count: 0 }
+      patchQueuedAdmissions(instance, store, prompts)
+      await queueHead(store)
+      const drained = await conversationAdmissions(instance).drainQueue()
+      const state = await store.get()
+      return {
+        drained, prompts: prompts.count, state,
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(refused.drained).toBe(false)
+    expect(refused.prompts).toBe(0)
+    expect(refused.clock).toBeUndefined()
+    expect(refused.state).toMatchObject({
+      phase: "queued", budgetReservation: { dispatched: false },
+    })
+    expect(refused.state.queue?.[0]?.lastError).toContain("could not persist dispatch state")
+
+    const directStub = conversation("direct-malformed-" + crypto.randomUUID())
+    const directRefused = await runInDurableObject(directStub, async (instance, runtime) => {
       const acquired = await instance.acquireBudgetReservation()
       if (acquired.kind !== "granted") throw new Error("expected granted reservation: " + JSON.stringify(acquired))
       const turn = newTurn({ delivery: "queue", state: "accepted", digest: "malformed-policy" })
       return {
         marked: await instance.markBudgetReservationDispatched(acquired.reservation, "baseline", { turn }),
-        clock: await storageKey(runtime.storage, TURN_DEADLINE_CLOCK_KEY),
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
       }
     })
-    expect(refused.marked).toBe(false)
-    expect(refused.clock).toBeUndefined()
+    expect(directRefused.marked).toBe(false)
+    expect(directRefused.clock).toBeUndefined()
   })
 
-  it("does not let legacy 30-minute close pre-empt a bound policy, while legacy close remains default", async () => {
-    async function runObserver(name: string, withClock: boolean) {
+  it("keeps real Conversation queued dispatch observation-only when disabled or absent", async () => {
+    async function runQueued(name: string) {
+      const stub = conversation(name + "-" + crypto.randomUUID())
+      return runInDurableObject(stub, async (instance, runtime) => {
+        const store = new ConversationStore(runtime.storage)
+        const prompts = { count: 0 }
+        patchQueuedAdmissions(instance, store, prompts)
+        await queueHead(store)
+        const drained = await conversationAdmissions(instance).drainQueue()
+        const status = await (await instance.fetch(new Request("https://conversation/state"))).json() as {
+          turnObservation: Record<string, unknown>
+        }
+        return {
+          drained, prompts: prompts.count, status,
+          state: await store.get(), clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+        }
+      })
+    }
+    expect((await configure({ streaming: false, turnDeadline: { enabled: false } })).status).toBe(200)
+    const disabled = await runQueued("queued-disabled")
+    expect(disabled.drained).toBe(true)
+    expect(disabled.prompts).toBe(1)
+    expect(disabled.clock).toBeUndefined()
+    expect(disabled.state.phase).toBe("running")
+    expect(disabled.status.turnObservation).not.toHaveProperty("deadlinePreview")
+    expect(Object.keys(disabled.status.turnObservation).sort()).toEqual([
+      "elapsedMs", "executionDeadlineEnforced", "overdue", "policy", "runStartedAt",
+      "settlement", "thresholdMs", "timeoutObserved", "timeoutObservedAt",
+    ])
+
+    await runInDurableObject(settings(), async (_instance, state) => state.storage.deleteAll())
+    expect((await configure({ streaming: false })).status).toBe(200)
+    const absent = await runQueued("queued-absent")
+    expect(absent.drained).toBe(true)
+    expect(absent.prompts).toBe(1)
+    expect(absent.clock).toBeUndefined()
+    expect(absent.status.turnObservation).not.toHaveProperty("deadlinePreview")
+    expect(absent.status.turnObservation).toMatchObject({ policy: "observe_and_alert", executionDeadlineEnforced: false })
+  })
+
+  it("binds through direct HTTP, Slack and queued automation dispatch paths", async () => {
+    expect((await configure({
+      streaming: false, turnDeadline: admin, turnDeadlineAgent: { stopAfterMs: 35 * minute },
+    })).status).toBe(200)
+    const expectedClock = {
+      policy: { warnAfterMs: 20 * minute, steerAfterMs: 30 * minute, stopAfterMs: 35 * minute, wallAfterMs: 90 * minute },
+    }
+
+    const httpStub = conversation("direct-http-" + crypto.randomUUID())
+    const http = await runInDurableObject(httpStub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const pipeline = Reflect.get(instance, "messagePipeline") as ConversationMessagePipeline
+      const options = (pipeline as unknown as { options: ConversationMessagePipelineOptions }).options
+      let prompts = 0
+      options.sessions = {
+        ensure: async () => { await store.patch({ sessionID: "ses_http" }); return "ses_http" },
+        baseline: async () => undefined,
+      }
+      options.prompt = async () => { prompts++ }
+      const response = await instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify({ text: "hello" }),
+      }))
+      return {
+        status: response.status, prompts, state: await store.get(),
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(http.status).toBe(200)
+    expect(http.prompts).toBe(1)
+    expect(http.state).toMatchObject({ phase: "running" })
+    expect(http.clock).toMatchObject({ turnID: http.state.turnID, ...expectedClock })
+
+    const slackStub = conversation("direct-slack-" + crypto.randomUUID())
+    const slack = await runInDurableObject(slackStub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
+      const options = (adapter as unknown as { options: ConversationSlackAdapterOptions }).options
+      let prompts = 0
+      options.sessions = {
+        ensure: async () => { await store.patch({ sessionID: "ses_slack" }); return "ses_slack" },
+        baseline: async () => undefined,
+      }
+      options.withClient = (async <T,>(fn: (client: never) => Promise<T>) =>
+        fn({ session: { prompt: async () => { prompts++ } } } as never)) as ConversationSlackAdapterOptions["withClient"]
+      delete options.workspaceCommands
+      options.env = () => ({ SLACK_BOT_USER_ID: "UBOT" }) as never
+      const response = await adapter.onEvent({
+        event: { type: "message", channel: "D1", channel_type: "im", ts: "1.0", text: "hello", user: "U1" },
+      })
+      return {
+        status: response.status, body: await response.json(), prompts, state: await store.get(),
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(slack.status).toBe(200)
+    expect(slack.body).toMatchObject({ ok: true, sessionID: "ses_slack" })
+    expect(slack.prompts).toBe(1)
+    expect(slack.state).toMatchObject({ phase: "running" })
+    expect(slack.clock).toMatchObject({ turnID: slack.state.turnID, ...expectedClock })
+
+    const automationStub = conversation("queued-automation-" + crypto.randomUUID())
+    const automation = await runInDurableObject(automationStub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const prompts = { count: 0 }
+      const options = patchQueuedAdmissions(instance, store, prompts)
+      options.automation = { verify: async () => null, scopeMatches: async () => true, blockOwned: async () => {} }
+      const turn = await queueHead(store, {
+        runID: "run-" + crypto.randomUUID(), scope: { profileID: "profile-a", bindingID: null },
+      })
+      const drained = await conversationAdmissions(instance).drainQueue()
+      return {
+        drained, prompts: prompts.count, turnID: turn.id, state: await store.get(),
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(automation.drained).toBe(true)
+    expect(automation.prompts).toBe(1)
+    expect(automation.state).toMatchObject({ phase: "running", turnID: automation.turnID })
+    expect(automation.clock).toMatchObject({ turnID: automation.turnID, ...expectedClock })
+  })
+
+  it("clears a prior clock when a re-dispatch explicitly opts out", async () => {
+    expect((await configure({ streaming: false, turnDeadline: admin })).status).toBe(200)
+    const stub = conversation("redispatch-optout-" + crypto.randomUUID())
+    const first = await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const acquired = await instance.acquireBudgetReservation()
+      if (acquired.kind !== "granted") throw new Error("expected granted reservation")
+      const turn = newTurn({ delivery: "queue", state: "accepted", digest: "optout-first" })
+      const marked = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline", { turn })
+      const clock = await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY)
+      const released = await instance.releaseBudgetReservation(acquired.reservation)
+      await store.patch({ phase: "idle" })
+      return { marked, clock, released, hold: (await store.get()).budgetReservation }
+    })
+    expect(first).toMatchObject({ marked: true, released: true })
+    expect(first.clock).toBeDefined()
+    expect(first.hold).toBeUndefined()
+
+    expect((await configure({ turnDeadline: { enabled: false } })).status).toBe(200)
+    const second = await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const acquired = await instance.acquireBudgetReservation()
+      if (acquired.kind !== "granted") throw new Error("expected granted reservation")
+      const turn = newTurn({ delivery: "queue", state: "accepted", digest: "optout-second" })
+      const marked = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline", { turn })
+      return {
+        marked, clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+        state: await store.get(),
+      }
+    })
+    expect(second.marked).toBe(true)
+    expect(second.clock).toBeUndefined()
+    expect(second.state).toMatchObject({ phase: "admitting", budgetReservation: { dispatched: true } })
+  })
+
+  it("refuses direct and queued dispatch when the Settings read fails instead of downgrading", async () => {
+    expect((await configure({ streaming: false, turnDeadline: admin })).status).toBe(200)
+    const directStub = conversation("settings-failure-direct-" + crypto.randomUUID())
+    const direct = await runInDurableObject(directStub, async (instance, runtime) => {
+      const acquired = await instance.acquireBudgetReservation()
+      if (acquired.kind !== "granted") throw new Error("expected granted reservation")
+      const failures = failSettingsGet(instance)
+      const turn = newTurn({ delivery: "queue", state: "accepted", digest: "settings-failure" })
+      const marked = await instance.markBudgetReservationDispatched(acquired.reservation, "baseline", { turn })
+      return {
+        marked, failures: failures(), state: await new ConversationStore(runtime.storage).get(),
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(direct.marked).toBe(false)
+    expect(direct.failures).toBeGreaterThan(0)
+    expect(direct.clock).toBeUndefined()
+    expect(direct.state.budgetReservation?.dispatched).toBe(false)
+
+    const queuedStub = conversation("settings-failure-queued-" + crypto.randomUUID())
+    const queued = await runInDurableObject(queuedStub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const prompts = { count: 0 }
+      patchQueuedAdmissions(instance, store, prompts)
+      const failures = failSettingsGet(instance)
+      await queueHead(store)
+      const drained = await conversationAdmissions(instance).drainQueue()
+      const state = await store.get()
+      return {
+        drained, prompts: prompts.count, failures: failures(), state,
+        clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
+      }
+    })
+    expect(queued.drained).toBe(false)
+    expect(queued.prompts).toBe(0)
+    expect(queued.failures).toBeGreaterThan(0)
+    expect(queued.clock).toBeUndefined()
+    expect(queued.state.queue).toHaveLength(1)
+    expect(queued.state.budgetReservation?.dispatched).toBe(false)
+  })
+
+  it("does not let legacy 30-minute close pre-empt a bound policy and falls back only for malformed clocks", async () => {
+    async function runObserver(name: string, mode: "bound" | "legacy" | "malformed" | "storage-error") {
       const stub = env.CONVERSATION.getByName(conversationKey(agent, "C1:" + name))
       return runInDurableObject(stub, async (instance, runtime) => {
         await runtime.storage.deleteAll()
@@ -239,17 +513,25 @@ describe("turn deadline policy production wiring", () => {
           phase: "admitting", sessionID: "ses_observer", runStartedAt, turnID: turn.id,
           budgetReservation: reservation, turns: [turn], seen: [], pending: {},
         }
-        if (withClock) {
+        if (mode === "bound" || mode === "storage-error") {
           const policy = resolveTurnDeadline({ enabled: true, maxActiveMs: 60 * minute, maxWallMs: 90 * minute })
           if (!policy) throw new Error("missing policy")
           await runtime.storage.transaction(tx => bindTurnDeadlineClock(tx, state, policy))
         }
+        if (mode === "malformed") await runtime.storage.put(TURN_DEADLINE_CLOCK_KEY, { schemaVersion: 2 })
         await store.patch({ ...state, phase: "running" })
         const paused: string[] = []
         const finished: string[] = []
         const counts: string[] = []
+        const observerStorage = mode === "storage-error" ? new Proxy(runtime.storage, {
+          get(target, property) {
+            if (property === "transaction") return async () => { throw new Error("synthetic clock storage failure") }
+            const value = Reflect.get(target, property, target)
+            return typeof value === "function" ? value.bind(target) : value
+          },
+        }) : runtime.storage
         const observer = new ConversationTurnObservation({
-          conversationID: runtime.id.toString(), storage: runtime.storage, store,
+          conversationID: runtime.id.toString(), storage: observerStorage, store,
           scheduler: { isCurrent: async () => true, schedule: async () => {} },
           runtimeUpgrades: { hasPending: async () => false },
           recoveryActive: () => false,
@@ -265,32 +547,55 @@ describe("turn deadline policy production wiring", () => {
           settings: async () => defaultSettings({}),
           settleMissingSession: async () => false,
         })
-        await observer.run({
-          epoch: 1, dueAt: Date.now(), sessionID: "ses_observer",
-          reservationID: reservation.reservationID, reservationDate: reservation.date, reason: "timeout-regression",
-        })
+        let failure: string | undefined
+        try {
+          await observer.run({
+            epoch: 1, dueAt: Date.now(), sessionID: "ses_observer",
+            reservationID: reservation.reservationID, reservationDate: reservation.date, reason: "timeout-regression",
+          })
+        } catch (error) {
+          failure = error instanceof Error ? error.message : String(error)
+        }
         const status = await (await instance.fetch(new Request("https://conversation/state"))).json() as {
           turnObservation: { deadlinePreview?: { due: string | null; remainingActiveMs: number } }
         }
         return {
-          paused, finished, counts, status,
+          failure, paused, finished, counts, status,
           timeout: await runtime.storage.get("turnTimeout"),
           clock: await runtime.storage.get(TURN_DEADLINE_CLOCK_KEY),
         }
       })
     }
-    const bound = await runObserver("observer-bound-" + crypto.randomUUID(), true)
+    const bound = await runObserver("observer-bound-" + crypto.randomUUID(), "bound")
+    expect(bound.failure).toBeUndefined()
     expect(bound.timeout).toBeUndefined()
     expect(bound.paused).toEqual([])
     expect(bound.counts).toEqual([])
     expect(bound.clock).toBeDefined()
     expect(bound.status.turnObservation.deadlinePreview).toMatchObject({ enforced: false, due: "steer" })
     expect(bound.status.turnObservation.deadlinePreview?.remainingActiveMs).toBeGreaterThan(8 * minute)
-    const legacy = await runObserver("observer-legacy-" + crypto.randomUUID(), false)
+
+    const malformed = await runObserver("observer-malformed-" + crypto.randomUUID(), "malformed")
+    expect(malformed.failure).toBeUndefined()
+    expect(malformed.timeout).toMatchObject({ sessionID: "ses_observer" })
+    expect(malformed.paused).toHaveLength(1)
+    expect(malformed.counts).toEqual(["turn.timedout"])
+    expect(malformed.status.turnObservation).not.toHaveProperty("deadlinePreview")
+    expect(malformed.clock).toEqual({ schemaVersion: 2 })
+
+    const legacy = await runObserver("observer-legacy-" + crypto.randomUUID(), "legacy")
     expect(legacy.timeout).toMatchObject({ sessionID: "ses_observer" })
     expect(legacy.paused).toHaveLength(1)
     expect(legacy.paused[0]).toContain("time limit")
     expect(legacy.counts).toEqual(["turn.timedout"])
     expect(legacy.status.turnObservation).not.toHaveProperty("deadlinePreview")
+
+    const storageError = await runObserver("observer-storage-error-" + crypto.randomUUID(), "storage-error")
+    expect(storageError.failure).toContain("synthetic clock storage failure")
+    expect(storageError.timeout).toBeUndefined()
+    expect(storageError.paused).toEqual([])
+    expect(storageError.counts).toEqual([])
+    expect(storageError.clock).toBeDefined()
+    expect(storageError.status.turnObservation.deadlinePreview).toMatchObject({ enforced: false })
   })
 })
