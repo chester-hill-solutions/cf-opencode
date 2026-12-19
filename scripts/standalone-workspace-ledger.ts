@@ -6,13 +6,64 @@ import { join } from "node:path"
 import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-file-tools"
 import {
   acquireLease, acquireLedgerLock, assertTransactionOwner, currentUID, isPrivate, normalizeExpectedFence,
-  OWNER_KEY, OWNER_PREFIX, ownershipMode, persistOwnerOnMutation, readOwnerRow, releaseLease,
+  OWNER_PREFIX, ownershipMode, persistOwnerOnMutation, readOwnerRow, releaseLease,
   verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError,
   type StandaloneLedgerFence, type StandaloneLedgerOpenOptions, type StateDirectory,
 } from "./standalone-ledger-owner"
+import {
+  STANDALONE_LEGACY_FIXTURE_VERSION,
+  STANDALONE_LEDGER_IMPORT_KEY,
+  STANDALONE_LEDGER_MIGRATION_PREFIX,
+  STANDALONE_LEDGER_SCHEMA_KEY,
+  encodeSchemaRecord,
+  isDigest,
+  isWritableMetadataKey,
+  parseLedgerMetadataRows,
+  persistSchemaOnMutation,
+  readLedgerMetadata,
+} from "./standalone-ledger-schema"
+import {
+  STANDALONE_LEDGER_MIGRATIONS,
+  assertMigrationDigests,
+  ledgerSchemaVersion,
+  readLegacyFixture,
+  replayLegacyImport,
+  sameLegacyRows,
+  validateMigrationSteps,
+  type LegacyFixtureRow,
+  type StandaloneLedgerMigrateOptions,
+  type StandaloneLedgerMigration,
+  type StandaloneLedgerMigrationResult,
+  type StandaloneLegacyImportOptions,
+  type StandaloneLegacyImportResult,
+} from "./standalone-ledger-migration"
 
 export type { StandaloneLedgerFence, StandaloneLedgerOpenOptions } from "./standalone-ledger-owner"
 export { StandaloneLedgerOwnedError, StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError } from "./standalone-ledger-owner"
+export {
+  STANDALONE_LEDGER_SCHEMA_VERSION,
+  STANDALONE_LEDGER_SCHEMA_KEY,
+  STANDALONE_LEGACY_FIXTURE_VERSION,
+  STANDALONE_LEGACY_MAX_ROWS,
+  STANDALONE_LEGACY_MAX_KEY_LENGTH,
+  STANDALONE_LEGACY_MAX_VALUE_BYTES,
+  STANDALONE_LEGACY_MAX_TOTAL_BYTES,
+  STANDALONE_LEGACY_MAX_FILE_BYTES,
+  type StandaloneLedgerSchemaRecord,
+  type StandaloneLedgerMigrationReceipt,
+  type StandaloneLedgerImportRecord,
+  type StandaloneLedgerMetadata,
+} from "./standalone-ledger-schema"
+export type {
+  LegacyFixtureRow,
+  LegacyFixtureSource,
+  StandaloneLedgerMigrateOptions,
+  StandaloneLedgerMigration,
+  StandaloneLedgerMigrationResult,
+  StandaloneLegacyImportOptions,
+  StandaloneLegacyImportResult,
+} from "./standalone-ledger-migration"
+export { STANDALONE_LEDGER_MIGRATIONS, legacyFixtureDigest } from "./standalone-ledger-migration"
 
 type WorkspaceLedger = WorkspaceToolsPluginOptions["ledger"]
 type LedgerTransaction = {
@@ -40,6 +91,10 @@ export interface StandaloneWorkspaceLedger {
     current?: () => boolean,
     expectedFence?: StandaloneLedgerFence,
   ): Promise<T>
+  /** Apply registered schema migrations exactly once per deterministic ID and digest. */
+  migrate(options?: StandaloneLedgerMigrateOptions): Promise<StandaloneLedgerMigrationResult>
+  /** Explicitly import a versioned legacy SQLite fixture into an empty or identical ledger. */
+  importLegacyFixture(options: StandaloneLegacyImportOptions): Promise<StandaloneLegacyImportResult>
   close(): Promise<void>
 }
 
@@ -93,6 +148,13 @@ let testBarrierHooks: StandaloneLedgerBarrierHooks | undefined
 
 export function setStandaloneLedgerBarrierHooksForTests(hooks: StandaloneLedgerBarrierHooks | undefined): void {
   testBarrierHooks = hooks
+}
+
+let testMigrationSteps: readonly StandaloneLedgerMigration[] | undefined
+
+/** Test-only migration registry seam. Production code never reads hooks or environment switches. */
+export function setStandaloneLedgerMigrationStepsForTests(steps: readonly StandaloneLedgerMigration[] | undefined): void {
+  testMigrationSteps = steps
 }
 
 function barrierError(phase: StandaloneLedgerBarrierPhase, cause: unknown): StandaloneLedgerCommitUncertainError {
@@ -224,6 +286,49 @@ function parseListedRows<T>(rows: Array<{ key: unknown; value: unknown }>): Map<
   return result
 }
 
+interface LedgerInternalAccess {
+  readMetadataRows(): Array<{ key: string; value: string }>
+  writeMetadataRow(key: string, raw: string): void
+  putSerialized(key: string, raw: string): void
+  listUserRows(): LegacyFixtureRow[]
+}
+
+function rawRows(db: Database, query: string, ...params: Array<string | number>): LegacyFixtureRow[] {
+  const rows = db.query(query).all(...params) as Array<{ key: unknown; value: unknown }>
+  return rows.map(row => {
+    if (typeof row.key !== "string" || typeof row.value !== "string") throw new Error("Standalone ledger row is malformed")
+    return { key: row.key, value: row.value }
+  })
+}
+
+function rawMetadataRows(db: Database): Array<{ key: string; value: string }> {
+  return rawRows(db, "SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key", OWNER_PREFIX.length, OWNER_PREFIX)
+}
+
+function rawUserRows(db: Database): LegacyFixtureRow[] {
+  return rawRows(db, "SELECT key, value FROM kv WHERE substr(key, 1, ?) != ? ORDER BY key", OWNER_PREFIX.length, OWNER_PREFIX)
+}
+
+function createInternalAccess(db: Database, markMutated: () => void): LedgerInternalAccess {
+  return {
+    readMetadataRows: () => rawMetadataRows(db),
+    writeMetadataRow(key: string, raw: string) {
+      if (!isWritableMetadataKey(key)) throw new TypeError("Standalone ledger metadata key is invalid")
+      if (typeof raw !== "string") throw new TypeError("Standalone ledger metadata value is invalid")
+      markMutated()
+      db.query("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, raw)
+    },
+    putSerialized(key: string, raw: string) {
+      if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
+      if (typeof raw !== "string") throw new TypeError("Standalone ledger value is invalid")
+      try { JSON.parse(raw) } catch { throw new Error("Standalone ledger row contains malformed JSON") }
+      markMutated()
+      db.query("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, raw)
+    },
+    listUserRows: () => rawUserRows(db),
+  }
+}
+
 function adjustPendingTransactions(key: string, delta: 1 | -1): number {
   const next = (pendingTransactions.get(key) ?? 0) + delta
   if (next <= 0) pendingTransactions.delete(key)
@@ -262,9 +367,7 @@ function validateRows(db: Database): void {
   if (malformedKey) throw new Error("Standalone ledger contains malformed data")
   const malformedValue = db.query("SELECT 1 FROM kv WHERE typeof(value) != 'text' OR json_valid(value) != 1 LIMIT 1").get()
   if (malformedValue) throw new Error("Standalone ledger contains malformed JSON")
-  const reserved = db.query("SELECT 1 FROM kv WHERE substr(key, 1, ?) = ? AND key != ? LIMIT 1")
-    .get(OWNER_PREFIX.length, OWNER_PREFIX, OWNER_KEY)
-  if (reserved) throw new Error("Standalone ledger contains reserved metadata keys")
+  readLedgerMetadata(db)
 }
 
 function validateSchema(db: Database): void {
@@ -327,7 +430,9 @@ export async function provisionStandaloneWorkspaceLedger(stateDirectory: string,
     let db: Database | undefined
     try {
       db = new Database(databasePath, { create: false, readwrite: true })
-      db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE; CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+      db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA journal_mode = DELETE;")
+      db.exec("CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
+      db.query("INSERT INTO kv(key,value) VALUES(?,?)").run(STANDALONE_LEDGER_SCHEMA_KEY, encodeSchemaRecord())
       validateSchema(db)
     } finally {
       db?.close()
@@ -403,7 +508,7 @@ export async function openStandaloneWorkspaceLedger(
   }
 
   async function runTransaction<T>(
-    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+    callback: (transaction: StandaloneLedgerTransaction, internal: LedgerInternalAccess) => Promise<T>,
     current?: () => boolean,
     expectedFence?: StandaloneLedgerFence,
   ): Promise<T> {
@@ -413,6 +518,7 @@ export async function openStandaloneWorkspaceLedger(
     db.exec("BEGIN IMMEDIATE")
     let active = true
     let mutated = false
+    const internal = createInternalAccess(db, () => { mutated = true })
     const transaction: StandaloneLedgerTransaction = {
       async get<TValue = unknown>(key: string): Promise<TValue | undefined> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
@@ -438,8 +544,8 @@ export async function openStandaloneWorkspaceLedger(
       async list<TValue = unknown>(options: { prefix?: string; limit?: number } = {}): Promise<Map<string, TValue>> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         const { prefix, prefixLength, limit } = standaloneListBounds(options)
-        const rows = db.query("SELECT key, value FROM kv WHERE key != ? AND substr(key, 1, ?) = ? ORDER BY key LIMIT ?")
-          .all(OWNER_KEY, prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
+        const rows = db.query("SELECT key, value FROM kv WHERE substr(key, 1, ?) != ? AND substr(key, 1, ?) = ? ORDER BY key LIMIT ?")
+          .all(OWNER_PREFIX.length, OWNER_PREFIX, prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
         if (rows.length > limit) throw new Error(`Standalone conversation list cap exceeded (${limit})`)
         return parseListedRows<TValue>(rows)
       },
@@ -450,13 +556,14 @@ export async function openStandaloneWorkspaceLedger(
       const context = { key: ledgerKey, active: true }
       let result: T
       try {
-        result = await nestedTransactions.run(context, () => callback(transaction))
+        result = await nestedTransactions.run(context, () => callback(transaction, internal))
       } finally {
         context.active = false
       }
       active = false
       // Retirement can run in a microtask after the last awaited write.
       if (current && !current()) throw new StandaloneLedgerTransactionRetiredError()
+      persistSchemaOnMutation(db, mutated)
       persistOwnerOnMutation(db, mutated, ownership, fence)
       runBeforeCommitHook(root.path)
       db.exec("COMMIT")
@@ -476,8 +583,8 @@ export async function openStandaloneWorkspaceLedger(
     }
   }
 
-  function schedule<T>(
-    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+  function scheduleInternal<T>(
+    callback: (transaction: StandaloneLedgerTransaction, internal: LedgerInternalAccess) => Promise<T>,
     current?: () => boolean,
     expectedFence?: StandaloneLedgerFence,
   ): Promise<T> {
@@ -503,6 +610,68 @@ export async function openStandaloneWorkspaceLedger(
     return result
   }
 
+  function schedule<T>(
+    callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
+    current?: () => boolean,
+    expectedFence?: StandaloneLedgerFence,
+  ): Promise<T> {
+    return scheduleInternal(transaction => callback(transaction), current, expectedFence)
+  }
+
+  async function migrate(options: StandaloneLedgerMigrateOptions = {}): Promise<StandaloneLedgerMigrationResult> {
+    const steps = testMigrationSteps ?? STANDALONE_LEDGER_MIGRATIONS
+    validateMigrationSteps(steps)
+    const preflight = await scheduleInternal(async (_transaction, internal) => {
+      const metadata = parseLedgerMetadataRows(internal.readMetadataRows())
+      assertMigrationDigests(metadata, steps)
+      return new Set(metadata.migrations.keys())
+    }, options.current, options.expectedFence)
+    const applied: string[] = []
+    for (const step of steps) {
+      if (preflight.has(step.id)) continue
+      const didApply = await scheduleInternal(async (transaction, internal) => {
+        const metadata = parseLedgerMetadataRows(internal.readMetadataRows())
+        assertMigrationDigests(metadata, [step])
+        if (metadata.migrations.has(step.id)) return false
+        await step.apply(transaction)
+        internal.writeMetadataRow(STANDALONE_LEDGER_MIGRATION_PREFIX + step.id, JSON.stringify({
+          migrationID: step.id, digest: step.digest, appliedAt: Date.now(),
+        }))
+        return true
+      }, options.current, options.expectedFence)
+      if (didApply) applied.push(step.id)
+    }
+    return { applied, schemaVersion: ledgerSchemaVersion(), fence }
+  }
+
+  async function importLegacyFixture(options: StandaloneLegacyImportOptions): Promise<StandaloneLegacyImportResult> {
+    if (!options || typeof options !== "object") throw new TypeError("Standalone legacy import options are invalid")
+    const source = await readLegacyFixture(options.sourcePath, options.fixtureVersion, databasePath)
+    if (options.expectedDigest !== undefined) {
+      if (!isDigest(options.expectedDigest)) throw new TypeError("Standalone ledger legacy fixture expected digest is invalid")
+      if (options.expectedDigest !== source.digest) throw new Error("Standalone ledger legacy fixture digest mismatch")
+    }
+    return scheduleInternal(async (_transaction, internal) => {
+      const metadata = parseLedgerMetadataRows(internal.readMetadataRows())
+      const destinationRows = internal.listUserRows()
+      const base = {
+        fixtureVersion: STANDALONE_LEGACY_FIXTURE_VERSION, digest: source.digest, rowCount: source.rows.length,
+        schemaVersion: ledgerSchemaVersion(), fence,
+      }
+      if (metadata.legacyImport) {
+        replayLegacyImport(metadata.legacyImport, source, destinationRows)
+        return { ...base, imported: 0, skipped: true }
+      }
+      if (destinationRows.length > 0) throw new Error("Standalone ledger legacy import requires an empty destination")
+      for (const row of source.rows) internal.putSerialized(row.key, row.value)
+      internal.writeMetadataRow(STANDALONE_LEDGER_IMPORT_KEY, JSON.stringify({
+        fixtureVersion: STANDALONE_LEGACY_FIXTURE_VERSION, digest: source.digest, rowCount: source.rows.length, importedAt: Date.now(),
+      }))
+      if (!sameLegacyRows(internal.listUserRows(), source.rows)) throw new Error("Standalone ledger legacy import verification failed")
+      return { ...base, imported: source.rows.length, skipped: false }
+    }, options.current, options.expectedFence)
+  }
+
   const ledger: WorkspaceLedger = {
     transaction<T>(callback: (transaction: LedgerTransaction) => Promise<T>): Promise<T> {
       return schedule(transaction => callback(transaction))
@@ -513,6 +682,8 @@ export async function openStandaloneWorkspaceLedger(
     ledger,
     fence,
     transaction: schedule,
+    migrate,
+    importLegacyFixture,
     close(): Promise<void> {
       if (closing) return closing
       closing = (async () => {
