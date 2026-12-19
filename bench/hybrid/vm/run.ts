@@ -623,10 +623,10 @@ function verifyDeletedEntry(path: string, changes: Map<string, OfflineQemuWorksp
 }
 function isEditChange(value: OfflineQemuWorkspaceChange | undefined): value is OfflineQemuWorkspaceChange { return value !== undefined }
 async function verifyRevisionContract(snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>, changes: OfflineQemuWorkspaceChange[]) {
-  const contractFiles = changes.map(change => change.action === "upsert"
-    ? { path: change.path, mode: change.mode === "100755" ? 0o755 : 0o644, data: Buffer.from(change.dataBase64, "base64") }
-    : { path: change.path, mode: 0o644, data: new Uint8Array() })
-  await buildWorkspaceRevisionSnapshot(snapshot.workspaceRepository, snapshot.commit, randomUUID(), contractFiles).catch(() => workspaceEditError("size_limit", "Workspace revision contract rejected the exact change set"))
+  const contractFiles = changes.map(change => change.action === "upsert" ? { path: change.path, mode: change.mode === "100755" ? 0o755 : 0o644, data: Buffer.from(change.dataBase64, "base64") } : { path: change.path, mode: 0o644, data: new Uint8Array() })
+  const totalBytes = contractFiles.reduce((sum, file) => sum + file.data.byteLength, 0)
+  if (contractFiles.length > MAX_EDIT_FILES || totalBytes > 1024 * 1024) workspaceEditError("size_limit", "Workspace revision contract rejected the exact change set")
+  await buildWorkspaceRevisionSnapshot(snapshot.workspaceRepository, snapshot.commit, randomUUID(), contractFiles).catch(() => workspaceEditError("invalid_workspace_delta", "Workspace revision contract rejected the exact change set"))
 }
 function verifiedEditResult(input: { request: ReturnType<typeof parseWorkspaceCheckRequest>; snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>;
   raw: Record<string, unknown>; finalFiles: OfflineQemuWorkspaceEdits["finalFiles"]; finalFilesSHA256: string; changes: OfflineQemuWorkspaceChange[] }) {

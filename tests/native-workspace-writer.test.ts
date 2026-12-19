@@ -209,6 +209,19 @@ test("native writer refuses total-byte, change-count and missing-delete deltas a
   expect(tooMany.reason).toBe("size_limit")
   expect("edits" in tooMany.failure).toBe(false)
 
+  const collisionFixture = await fixture(["check.ts", "check.ts/child"])
+  const one = Buffer.from("x"), oneSHA = hash(one)
+  const collision = await verifyNativeWorkspaceWriterResult({ ...collisionFixture.input, result: await craftedResult(
+    collisionFixture.input,
+    [{ path: "check.ts/child", mode: "100644", bytes: 1, sha256: oneSHA }],
+    [{ path: "check.ts", action: "delete" },
+      { path: "check.ts/child", action: "upsert", mode: "100644", dataBase64: one.toString("base64"), bytes: 1, sha256: oneSHA }],
+  ) })
+  expect(collision.status).toBe("failed")
+  if (collision.status === "publish") throw new Error("contract-colliding change set must not publish")
+  expect(collision.reason).toBe("invalid_workspace_delta")
+  expect("edits" in collision.failure).toBe(false)
+
   const f = await fixture(["check.ts", "big/0.bin", "big/1.bin", "big/2.bin", "big/3.bin", "big/4.bin"])
   const big = Buffer.alloc(256 * 1024, 0xab)
   const digest = hash(big)

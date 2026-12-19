@@ -753,6 +753,7 @@ async function sourceManifest() {
     "src/conversation/native-check-tools.ts",
     "src/workspace-file-limits.ts",
     "src/workspace-revision-snapshot.ts",
+    "src/native-writer-edits.ts",
     "src/http-json.ts",
     "src/workspace-peer.ts",
     "scripts/managed-workspace-routes.ts",

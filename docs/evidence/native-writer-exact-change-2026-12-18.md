@@ -39,9 +39,19 @@ Worker/store defaults:
 - **Joined fixture stale-handle publication guard.**
   [`joined-p0-proof.mjs`](../../bench/hybrid/standalone/joined-p0-proof.mjs) now
   drives the scoped workspace edit tool through the retired production ledger
-  handle after generation takeover; the stale handle fails at the ledger fence
-  with `StandaloneLedgerStaleGenerationError` before any Stow write or head
-  move, and the joined fixture records `stalePublishRejected: true`.
+  handle after generation takeover. Counters prove the stale scoped edit is
+  refused once in the ledger claim transaction
+  (`StandaloneLedgerStaleGenerationError`) with zero workspace fetches and zero
+  guarded Stow puts, and a separate direct `staleHandle.effect` guard is
+  counted before its Stow-put callback (zero callbacks/writes, head unchanged).
+  The joined fixture records `stalePublishRejected: true` and the exact
+  `stalePublishBoundary` counters.
+- **Revision-contract refusal classification.**
+  [`run.ts`](../../bench/hybrid/vm/run.ts) now classifies revision-contract
+  rejection explicitly: contract file-count/total-byte limit failures map to
+  `size_limit`, while other contract failures (for example a delete/upsert
+  file-directory collision) map to `invalid_workspace_delta`; both still fail
+  closed before publication with the existing error message.
 
 ## Files
 
@@ -51,6 +61,11 @@ Worker/store defaults:
 - `bench/hybrid/vm/run.ts`
 - `bench/hybrid/harness/native-writer-runner.ts`
 - `bench/hybrid/standalone/joined-p0-proof.mjs`
+- `bench/hybrid/harness/public-writer-verify.mjs`
+- `bench/hybrid/harness/writer-verify.mjs`
+- `bench/hybrid/standalone/portable-opencode-verify.mjs`
+- `bench/hybrid/standalone/verify-portable-container.mjs`
+- `bench/hybrid/standalone/verify-portable-linux.mjs`
 - `bench/hybrid/storage/native-writer-exact-change.test.mjs` (new Node test)
 - `tests/native-workspace-writer.test.ts`
 - `tests/joined-p0-recovery.test.ts`
@@ -79,11 +94,13 @@ node --test bench/hybrid/storage/native-writer-exact-change.test.mjs \
 ```
 
 Observed locally (Darwin arm64, Bun 1.4.4):
-- Focused Bun suite: 25 pass, 0 fail (2,247 expect calls) across 6 files,
-  including the new joined stale-handle publication refusal and the 9-case
-  native writer suite (70 expect calls) with explicit `workspace_export_refused`
-  mapping coverage, a real >32-change refusal, writer-level `editsSHA256`
-  binding, and direct deterministic/order-independent digest assertions.
+- Focused Bun suite: 25 pass, 0 fail (2,250 expect calls) across 6 files,
+  including the new joined stale-handle publication refusal with exact
+  claim/fetch/put boundary counters and the 9-case native writer suite (73
+  expect calls) with explicit `workspace_export_refused` mapping coverage, a
+  real >32-change refusal, a distinct non-size revision-contract refusal
+  (`invalid_workspace_delta`), writer-level `editsSHA256` binding, and direct
+  deterministic/order-independent digest assertions.
 - Focused Worker suite: 28 pass, 0 fail across 5 files (`--maxWorkers=1`).
 - Focused Node storage suite: 35 pass, 0 fail, 0 skipped across 4 files,
   including 3 new cases: metadata/symlink/escape/size/binary/rename/delete
@@ -109,8 +126,10 @@ Observed locally (Darwin arm64, Bun 1.4.4):
 - **Synthetic/local only.** No deployed or hosted host, Linux/QEMU guest,
   independent signer/custody, machine loss, or whole-host power-loss proof.
   The VM launcher itself is not executed here; capture policy is tested at the
-  proof-envelope boundary and Stow policy at the in-memory Stow API. #456/#455/
-  #452/#459/#475 holds remain.
+  proof-envelope boundary and Stow policy at the in-memory Stow API. Source
+  provenance manifests now hash `src/native-writer-edits.ts` alongside the
+  existing native writer policy/settlement files; product manifests already
+  walk all of `src`. #456/#455/#452/#459/#475 holds remain.
 - **Proof format tightening.** Passed native proofs must now carry
   `editsSHA256`; failed proofs must carry a bounded top-level `reason`. Older
   proofs without them refuse closed at settlement instead of being accepted.

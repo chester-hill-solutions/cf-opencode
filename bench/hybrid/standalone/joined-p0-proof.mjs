@@ -445,17 +445,28 @@ export async function runJoinedP0Proof() {
     assert.equal(takeover.generation, acquired.generation + 1)
     assert.equal(takeover.generation, ledger.fence.generation)
     assert.notEqual(takeover.ownerNonce, acquired.ownerNonce)
-    await assert.rejects(handle.effect(async () => assert.fail("stale workspace write")),
-      error => error instanceof StandaloneLedgerStaleGenerationError)
-    await assert.rejects(handle.dispose(), error => error instanceof StandaloneLedgerStaleGenerationError)
+    let staleEffectCalls = 0, directStalePutAttempts = 0
+    const staleHandle = handle
+    await assert.rejects(staleHandle.effect(() => {
+      staleEffectCalls++
+      directStalePutAttempts++
+      return stow.objects.put("workspace/stale-direct-write", new Uint8Array([1]))
+    }), error => error instanceof StandaloneLedgerStaleGenerationError)
+    await assert.rejects(staleHandle.dispose(), error => error instanceof StandaloneLedgerStaleGenerationError)
+    assert.equal(staleEffectCalls, 0, "stale ledger fence must reject before the guarded Stow put callback")
+    assert.equal(directStalePutAttempts, 0)
     assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
     assert.equal(stow.api.writeCount(), writesAfterDiscard)
-    const staleHandle = handle
+    let staleLedgerClaimRefusals = 0, staleWorkspaceFetches = 0, stalePutAttempts = 0
     const staleWorkspace = { async fetch(request) {
+      staleWorkspaceFetches++
       const name = new URL(request.url).pathname.slice(1)
       const payload = await request.json()
       const staleApi = { ...stow.objects,
-        put(key, data, options) { return staleHandle.effect(() => stow.objects.put(key, data, options)) } }
+        put(key, data, options) {
+          stalePutAttempts++
+          return staleHandle.effect(() => stow.objects.put(key, data, options))
+        } }
       return Response.json(await workspacePhase(staleApi, name, payload))
     } }
     const staleTools = await registeredTools(createWorkspaceToolsPlugin({
@@ -466,8 +477,13 @@ export async function runJoinedP0Proof() {
     assert(staleEdit, "missing stale workspace edit tool")
     await assert.rejects(staleEdit.execute({
       expectedRevision: later, edits: [{ path: "contract.json", text: JSON.stringify({ unit: "mill", scale: 1300 }) + "\n" }],
-    }, { ...context, id: "call_stale_publish" }),
-    error => error instanceof StandaloneLedgerStaleGenerationError || /stale generation/i.test(String(error)))
+    }, { ...context, id: "call_stale_publish" }), error => {
+      if (error instanceof StandaloneLedgerStaleGenerationError) staleLedgerClaimRefusals++
+      return error instanceof StandaloneLedgerStaleGenerationError
+    })
+    assert.equal(staleLedgerClaimRefusals, 1, "stale scoped edit must reject in the ledger claim transaction")
+    assert.equal(staleWorkspaceFetches, 0, "rejected claim must not reach the workspace fetch")
+    assert.equal(stalePutAttempts, 0, "rejected claim must not reach the guarded Stow put")
     assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
     assert.equal(stow.api.writeCount(), writesAfterDiscard)
     handle = bindLedgerWorkspace(ownerStore, takeover, () => { disconnects++ })
@@ -475,6 +491,11 @@ export async function runJoinedP0Proof() {
     const ownership = {
       before: acquired.generation, after: takeover.generation, staleHandleRejected: true,
       stalePublishRejected: true, seam: "standalone-ledger-fence",
+      stalePublishBoundary: {
+        ledgerClaimRefusals: staleLedgerClaimRefusals, workspaceFetches: staleWorkspaceFetches,
+        stowPutAttempts: stalePutAttempts, directStowEffectCalls: staleEffectCalls,
+        directStowPutAttempts: directStalePutAttempts,
+      },
     }
 
     // #485 unknown receipt and #464 terminal disposal.

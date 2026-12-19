@@ -176,7 +176,7 @@ try {
   // The durable dispatch marker must refuse relaunch even through the normal executor entry.
   await assert.rejects(helper("writer-job", "execute", directory), /EEXIST/)
   const sourceFiles = ["bench/hybrid/harness/writer-program.ts", "bench/hybrid/harness/writer-job.ts", "bench/hybrid/harness/writer-fixture.ts",
-    "bench/hybrid/harness/workspace-tools.ts", "src/conversation/workspace-file-tools.ts", "bench/hybrid/harness/conversation-worker.ts", "bench/hybrid/vm/run.ts", "bench/hybrid/vm/guest-init.go",
+    "bench/hybrid/harness/workspace-tools.ts", "src/conversation/workspace-file-tools.ts", "src/native-writer-edits.ts", "bench/hybrid/harness/conversation-worker.ts", "bench/hybrid/vm/run.ts", "bench/hybrid/vm/guest-init.go",
     "bench/hybrid/vm/prepare.go", "stow/workspace.mjs", "stow/workspace-core.mjs", "stow/workspace-format.mjs", "stow/workspace-writers.mjs", "stow/workspace-api.mjs", "stow/worker.js", "scripts/workspace-check-machine.ts", "bench/hybrid/acceptance.json"]
   const sources = await Promise.all(sourceFiles.map(async name => [name, digest(await readFile(join(repo, name)))]))
   console.log(JSON.stringify({ result: "passed", scope: "Local operator dispatch with one authenticated concurrent OpenCode editor", turnID: completed.id,
