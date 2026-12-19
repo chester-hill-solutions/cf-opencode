@@ -2,7 +2,7 @@
 
 **Base:** `7912e1dcf7073842d0a9fbfeff2c8e650f30304e` · **Branch:**
 `delivery/463-event-contract-p0` · **Reviewed head:** `e7f60cc8dda6dd4cfc957e1631ccb85f36cc5934`
-· **Fix commit:** branch head after this review pass · **Date:** 2026-12-18 ·
+· **Fix commit:** `292b37f5e21f053eb8cce15eebda3b119051ee03` · **Date:** 2026-12-18 ·
 **Scope:** bounded local P0 slice under #463/#481. Offline only; no live
 provider, keys, network, pin change, deployment, roadmap gate or authority
 change. #456/#455/#452 holds remain and the current store stays authoritative.
