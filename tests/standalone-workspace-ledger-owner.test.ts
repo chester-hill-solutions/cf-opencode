@@ -14,6 +14,7 @@ import {
   StandaloneLedgerOwnedError,
   StandaloneLedgerStaleGenerationError,
 } from "../scripts/standalone-workspace-ledger"
+import { OWNER_KEY } from "../scripts/standalone-ledger-owner"
 import { acquireStateLock } from "../scripts/standalone-state-lock"
 
 const moduleURL = pathToFileURL(join(import.meta.dir, "../scripts/standalone-workspace-ledger.ts")).href
@@ -163,7 +164,7 @@ test("unknown owner schema, path aliases and symlinks refuse before mutating byt
     await seed.close()
     const databasePath = join(future, "workspace-tools.sqlite")
     const raw = new Database(databasePath)
-    const ownerRow = raw.query("SELECT key, value FROM kv WHERE substr(key, 1, 1) = char(1)").get() as { key: string; value: string }
+    const ownerRow = raw.query("SELECT key, value FROM kv WHERE key = ?").get(OWNER_KEY) as { key: string; value: string }
     expect(JSON.parse(ownerRow.value)).toMatchObject({ schemaVersion: 1, generation: 1 })
     raw.query("UPDATE kv SET value = ? WHERE key = ?").run(JSON.stringify({ ...JSON.parse(ownerRow.value), schemaVersion: 2 }), ownerRow.key)
     raw.close()
