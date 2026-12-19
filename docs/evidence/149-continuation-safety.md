@@ -2,12 +2,12 @@
 
 Date: 2026-12-19
 Base: originally `7b0faafd3029800a9d7abcc671e27e376f09e01d`; rebased onto
-`dcaaa97817a786e61875c0ae218b4f6df629b880` (`origin/main`, includes #836;
-verified again before final checks).
+`db01b5f2d1a8b60497dbbe0b07fa96b3ecf5ff01` (`origin/main`, includes #836 and
+#838; verified again before final checks).
 Branch: `delivery/149-continuation-p0`
-Post-rebase implementation head: `e4d8910c69556ba9849c9c00a251b626e9d0b906`
-(followed by docs head `83dd38569e430a073276dc9a821c303fc9b8dfaa`; the PR #843
-event-contract fix is the current branch tip over `83dd385`).
+Latest rebase commits: `3349a61` (continuation safety), `f4dded8`
+(post-rebase facts), `a681570` (PR #843 event-contract/rejection fix); this
+evidence/TODO refresh is a follow-on docs commit.
 Scope: bounded P0 continuation-correctness slice. Synthetic/local Worker and Bun
 evidence only. No deployment, hosted or browser journey, live provider call,
 credential, spending, new Cloudflare binding, dependency or public surface. No
@@ -127,7 +127,7 @@ existing files.
 
 - Bun focused suite:
   `bun test tests/delivery-controls.test.ts tests/messages.test.ts tests/turn-retry-policy.test.ts tests/turn-retry-safety.test.ts tests/slack-commands.test.ts tests/work-register.test.ts`
-  — 6 files, 98 passed, 0 failed (2,564 expect calls). New coverage includes:
+  — 6 files, 99 passed, 0 failed (2,597 expect calls). New coverage includes:
   structured failure kinds/status and unrecognised-tag legacy-text fallback,
   retry-progress suppression for superseded/unknown deliveries, Slack unknown
   status wording, steering supersedes only after accepted runtime steer (refused
@@ -148,7 +148,7 @@ existing files.
   — 1 file, 2 passed.
 - Event-contract probe (the CI failure reproduction):
   `bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts`
-  — 3 passed, 0 failed (45 expect calls, 57.95s). Native probe reported
+  — 3 passed, 0 failed (45 expect calls, 56.30s). Native probe reported
   `controlledEffects: [1,0,0]`, controlled once status 409, controlled reject
   status 200 with actions `["accepted"]` and effects 0; light workerd replay
   passed. Local macOS arm64 only; Linux CI rerun remains pending.
@@ -162,13 +162,13 @@ existing files.
 - Scoped ESLint on all changed/new TypeScript files — 0 errors (existing
   warnings only).
 - `bun run check:strict-types` — 189 existing diagnostics, no new debt.
-- `bun run check:lint-ratchet` — 1,715 files, 861 existing identities, no new
+- `bun run check:lint-ratchet` — 1,719 files, 861 existing identities, no new
   debt.
 - `bun run check:dry` — 48/30 clones, 406/270 duplicated lines (within
   baseline); `check:telemetry` passed (8 spans, 38 lifecycle events);
   `check:file-size` passed (4 existing files over 800 lines, no growth; the
   baseline was tightened for `src/conversation.ts` 535 -> 533);
-  `check:config`, `check:tenancy-boundaries` (453 files, 0 violations) and
+  `check:config`, `check:tenancy-boundaries` (455 files, 0 violations) and
   `git diff --check` passed.
 - Not run here: full offline CI, PR CI, main verification, synthetic Work/Chat
   browser journeys, hosted replay, deployment or any live provider call.
