@@ -19,6 +19,7 @@ export interface PortableAgentRuntimeContext {
   gitBase: string
   gitToken: string
   gitOperation: GitOperation
+  gitRepository?: string
 }
 
 export interface PortableAgentRuntimeHandle {
@@ -33,6 +34,7 @@ export interface PortableAgentHostOptions {
   configPath?: string
   conversationID?: string
   gitOperation?: GitOperation
+  gitRepository?: string
   runtime?: PortableAgentRuntimeLauncher
 }
 
@@ -46,6 +48,7 @@ export interface PortableAgentHost {
   gitBase: string
   gitToken: string
   gitOperation: GitOperation
+  gitRepository?: string
   finished?: Promise<unknown>
   close(): Promise<void>
 }
@@ -193,6 +196,7 @@ function resolvedOptions(options: PortableAgentHostOptions) {
     alias: options.alias ?? "portable",
     conversationID: options.conversationID ?? "portable-agent",
     gitOperation: options.gitOperation ?? "fetch",
+    gitRepository: options.gitRepository,
   }
 }
 
@@ -215,7 +219,7 @@ async function cleanupFailedStart(failed: FailedStart): Promise<void> {
  * Fails closed before starting either listener when credentials are absent. */
 export async function startPortableAgentHost(root: string, options: PortableAgentHostOptions = {}): Promise<PortableAgentHost> {
   preflight()
-  const { alias, conversationID, gitOperation } = resolvedOptions(options)
+  const { alias, conversationID, gitOperation, gitRepository } = resolvedOptions(options)
   let providerProxy: Awaited<ReturnType<typeof localProviderProxy>> | undefined
   let gitProxy: ReturnType<typeof localGitProxy> | undefined
   let tempDirectory: string | undefined
@@ -226,7 +230,8 @@ export async function startPortableAgentHost(root: string, options: PortableAgen
     const provider = providerProxy
     gitProxy = localGitProxy(root)
     const git = gitProxy
-    const gitGrant = await createGitProxyGrant(conversationID, gitOperation)
+    const gitGrant = await createGitProxyGrant(conversationID, gitOperation,
+      gitRepository === undefined ? {} : { repository: gitRepository })
     git.use(gitGrant.scope)
     const config = providerProxyConfig(alias, provider.token)
     if (!configPath) {
@@ -241,6 +246,7 @@ export async function startPortableAgentHost(root: string, options: PortableAgen
       root, model: config.model, config, configPath, env,
       providerBase: provider.base, providerAlias: provider.alias,
       gitBase: git.base, gitToken: gitGrant.token, gitOperation,
+      ...(gitRepository ? { gitRepository } : {}),
     }
     const runtime = await (options.runtime ?? defaultRuntime)(context)
     const close = createHostClose({ runtime, provider, git, configPath, tempDirectory })
@@ -248,6 +254,7 @@ export async function startPortableAgentHost(root: string, options: PortableAgen
       model: config.model, config, configPath, env,
       providerBase: provider.base, providerAlias: provider.alias,
       gitBase: git.base, gitToken: gitGrant.token, gitOperation,
+      ...(gitRepository ? { gitRepository } : {}),
       ...(runtime.finished ? { finished: runtime.finished } : {}),
       close,
     }

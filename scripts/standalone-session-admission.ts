@@ -24,6 +24,7 @@ import type { ConversationEvent } from "../src/events"
 import { queueCapacity } from "../src/queue"
 import type { TurnRecord } from "../src/turns"
 import type { makeClient } from "../src/opencode"
+import { fenceSettingsRequest } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
@@ -419,10 +420,12 @@ async function createSessionHost(
   // dispatch, without an await between the check and the Settings call.
   // A sent request may commit after retirement. Only the current owner can
   // reconcile that effect; don't advance a retired reader on its late reply.
+  const fence = handle.fence
   const settings: SettingsHandle = {
     async fetch(input, init) {
       if (closed) throw new Error("Standalone conversation is closed")
-      const response = await options.settings.fetch(input, init)
+      const fenced = fenceSettingsRequest(input, init, fence)
+      const response = await options.settings.fetch(fenced.input, fenced.init)
       if (closed) throw new Error("Standalone Settings owner retired")
       return response
     },
