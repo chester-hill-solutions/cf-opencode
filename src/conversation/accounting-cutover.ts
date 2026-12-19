@@ -3,6 +3,7 @@ import { ConversationStore } from "../state"
 import type { ConversationUsage, UsageCutoverLedger } from "./usage"
 import type { ConversationRuntime } from "./runtime"
 import { ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
+import { DurableLogValidator } from "../durable-event-contract"
 import { recoveryQueueSummary } from "../recovery"
 
 type UnknownRecord = Record<string, unknown>
@@ -75,51 +76,20 @@ export class ConversationAccountingCutover {
           this.options.runtime.recordProof(runtimeGeneration, proof.eventPersistence === true)
 
           await verifyAccountingPolicy(client)
-          const session = await client.session.get({ sessionID })
-          let latestSeq = 0
-          let latestStartedSeq = 0
-          let latestExecutionTerminalSeq = 0
+          const [session, log] = await Promise.all([
+            client.session.get({ sessionID }),
+            client.experimental.session.log({ sessionID, after: 0, follow: false }),
+          ])
+          const validator = new DurableLogValidator(sessionID, { afterSeq: 0 })
           let latestStepSeq = 0
-          let synced = false
-          let markerSeq: number | undefined
-          const log = await client.experimental.session.log({ sessionID, after: 0, follow: false })
           for await (const item of log) {
-            if (!item || typeof item !== "object") throw new Error("durable session log is unreadable")
-            const raw = item as unknown as UnknownRecord
-            if (raw.type === "log.synced") {
-              if (synced || raw.aggregateID !== sessionID) throw new Error("durable log sync marker is invalid")
-              if (raw.seq !== undefined && (typeof raw.seq !== "number" ||
-                !Number.isSafeInteger(raw.seq) || raw.seq < latestSeq)) {
-                throw new Error("durable log watermark is invalid")
-              }
-              if (raw.seq === undefined && latestSeq !== 0) throw new Error("durable log watermark is missing")
-              markerSeq = raw.seq as number | undefined
-              synced = true
-              continue
-            }
-            if (synced) throw new Error("durable session log has rows after log.synced")
-            const durable = isRecord(raw.durable) ? raw.durable : undefined
-            const data = isRecord(raw.data) ? raw.data : undefined
-            const seq = durable?.seq
-            if (typeof raw.id !== "string" || raw.id.length === 0 ||
-              typeof raw.created !== "number" || !Number.isFinite(raw.created) || raw.created <= 0 ||
-              typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= latestSeq ||
-              durable?.aggregateID !== sessionID ||
-              (data?.sessionID !== undefined && data.sessionID !== sessionID)) {
-              throw new Error("durable session log row is invalid")
-            }
-            if ((raw.type === "session.execution.started" || raw.type === "session.execution.succeeded" ||
-              raw.type === "session.execution.failed" || raw.type === "session.execution.interrupted") &&
-              data?.sessionID !== sessionID) {
-              throw new Error("durable execution fence has no matching session id")
-            }
-            if (raw.type === "session.execution.started") latestStartedSeq = seq
-            if (raw.type === "session.execution.succeeded" || raw.type === "session.execution.failed" ||
-              raw.type === "session.execution.interrupted") latestExecutionTerminalSeq = seq
-            if (raw.type === "session.step.ended" || raw.type === "session.step.failed") latestStepSeq = seq
-            latestSeq = seq
+            const event = validator.push(item)
+            if (!event) continue
+            if (event.type === "session.step.ended" || event.type === "session.step.failed") latestStepSeq = event.seq
           }
-          if (!synced) throw new Error("durable session log ended without log.synced")
+          const summary = validator.finish()
+          const latestStartedSeq = summary.startedSeq
+          const latestExecutionTerminalSeq = summary.terminalSeq
           const busyTime = session.time.busy
           const idleTime = session.time.idle
           const timingBusy = busyTime !== undefined &&
@@ -131,7 +101,7 @@ export class ConversationAccountingCutover {
             timingBusy,
             executionBusy,
             missingStepTerminal,
-            throughSeq: markerSeq ?? latestSeq,
+            throughSeq: summary.watermark,
             latestStartedSeq,
             latestExecutionTerminalSeq,
             latestStepSeq,
@@ -250,10 +220,6 @@ export class ConversationAccountingCutover {
       }
     }))
   }
-}
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function errorMessage(error: unknown): string {

@@ -696,7 +696,6 @@
       "web/ui-kit/navigation.tsx:gold/lifecycle-state:Navigation: react-initial-state menuStatus=\"No action yet\"; use an explicit event reducer or transition table#1"
     ],
     "gold/type-escape": [
-      "src/conversation/accounting-cutover.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
       "src/conversation/images.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
       "src/conversation/images.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#2",
       "src/conversation/provider-repair.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
@@ -786,7 +785,6 @@
       "control-server.ts:max-lines-per-function:Async method 'fetch' has too many lines (303). Maximum allowed is 80.#1",
       "src/conversation.ts:max-lines-per-function:Async method 'routeRequest' has too many lines (128). Maximum allowed is 80.#1",
       "src/conversation.ts:max-lines-per-function:Constructor has too many lines (466). Maximum allowed is 80.#1",
-      "src/conversation/accounting-cutover.ts:max-lines-per-function:Async arrow function has too many lines (82). Maximum allowed is 80.#1",
       "src/conversation/accounting-cutover.ts:max-lines-per-function:Async method 'previewData' has too many lines (177). Maximum allowed is 80.#1",
       "src/conversation/readiness.ts:max-lines-per-function:Async method 'prepare' has too many lines (186). Maximum allowed is 80.#1",
       "src/conversation/reconciliation.ts:max-lines-per-function:Async method 'buildDraft' has too many lines (260). Maximum allowed is 80.#1",

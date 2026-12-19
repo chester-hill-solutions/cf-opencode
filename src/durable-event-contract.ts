@@ -9,8 +9,12 @@ function isRecord(value: unknown): value is UnknownRecord {
 /** Durable event versions this product reader understands. */
 export const SUPPORTED_DURABLE_VERSIONS = new Set([1, 2])
 
-// Pinned OpenCode 2.4.2 emits these durable event types at schema version 2.
+// Pinned @opencode/schema 2.4.2 defines exactly these durable event types at
+// schema version 2 (DurableEventManifest.Durable). The contract test derives
+// the same set from the installed schema so pin drift fails loudly.
 const V2_EVENT_TYPES = new Set([
+  "session.deleted",
+  "session.forked",
   "session.instructions.updated",
   "session.tool.success",
   "session.tool.failed",
@@ -146,6 +150,12 @@ function markerSequence(seq: unknown): number | undefined {
   return seq
 }
 
+function nonNegativeInteger(value: unknown, message: string): number {
+  const resolved = value === undefined ? 0 : value
+  if (typeof resolved !== "number" || !Number.isSafeInteger(resolved) || resolved < 0) unreplayable(message)
+  return resolved
+}
+
 /**
  * Validate one incremental durable session log stream: contiguous unique
  * events from the acknowledged cursor, supported versions/types, explicit
@@ -156,25 +166,19 @@ export class DurableLogValidator {
   private readonly requiredWatermark: number
   private readonly ids = new Set<string>()
   private lastSeq: number
-  private nextSeq: number
   private syncSeen = false
   private syncSeq: number | undefined
   startedSeq: number
   terminalSeq: number
 
   constructor(sessionID: string, options: DurableLogValidatorOptions = {}) {
-    const afterSeq = options.afterSeq ?? 0
-    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) unreplayable("durable session log cursor is unreadable")
-    const requiredWatermark = options.requiredWatermark ?? 0
-    if (!Number.isSafeInteger(requiredWatermark) || requiredWatermark < 0) {
-      unreplayable("durable session log requirement is unreadable")
-    }
+    if (typeof sessionID !== "string" || sessionID.length === 0) unreplayable("durable session id is unreadable")
     this.sessionID = sessionID
-    this.requiredWatermark = requiredWatermark
-    this.lastSeq = afterSeq
-    this.nextSeq = afterSeq + 1
-    this.startedSeq = options.startedSeq ?? 0
-    this.terminalSeq = options.terminalSeq ?? 0
+    this.requiredWatermark = nonNegativeInteger(
+      options.requiredWatermark, "durable session log requirement is unreadable")
+    this.lastSeq = nonNegativeInteger(options.afterSeq, "durable session log cursor is unreadable")
+    this.startedSeq = nonNegativeInteger(options.startedSeq, "durable execution start fence is unreadable")
+    this.terminalSeq = nonNegativeInteger(options.terminalSeq, "durable execution terminal fence is unreadable")
   }
 
   get synced(): boolean {
@@ -201,15 +205,16 @@ export class DurableLogValidator {
       if (this.lastSeq !== 0 || this.requiredWatermark > 0) {
         unreplayable("durable session log sync marker is invalid")
       }
-    } else if (seq !== this.lastSeq || seq < this.requiredWatermark) {
+    } else if (seq < this.lastSeq || seq < this.requiredWatermark) {
       unreplayable("durable session log sync marker is invalid")
     }
     return seq
   }
 
   private acceptOrder(event: DurableLogEvent): void {
-    if (event.seq < this.nextSeq) unreplayable("durable event sequence is out of order")
-    if (event.seq > this.nextSeq) unreplayable("durable session log has a cursor gap or duplicate")
+    // Upstream reserveSequence deliberately leaves forward gaps for forks,
+    // imports and migration, so only non-increasing/duplicate sequences fail.
+    if (event.seq <= this.lastSeq) unreplayable("durable event sequence is out of order or duplicate")
     if (this.ids.has(event.id)) unreplayable("durable session log has a duplicate event ID")
     this.ids.add(event.id)
     if (event.type === "session.execution.started") {
@@ -220,7 +225,6 @@ export class DurableLogValidator {
     if (this.startedSeq <= 0 || this.startedSeq >= event.seq) {
       unreplayable("durable execution terminal has no preceding start")
     }
-    if (this.terminalSeq >= this.startedSeq) unreplayable("durable execution terminal is out of order")
     this.terminalSeq = event.seq
   }
 
@@ -236,7 +240,6 @@ export class DurableLogValidator {
     const event = validateDurableEvent(raw, this.sessionID)
     this.acceptOrder(event)
     this.lastSeq = event.seq
-    this.nextSeq = event.seq + 1
     return event
   }
 

@@ -56,11 +56,41 @@ describe("product durable log contract", () => {
     expect(result.saved?.usageError).toContain("unsupported durable version")
   })
 
-  it("rejects a cursor gap and rows after log.synced before acknowledging", async () => {
-    const gap = await replay("contract-gap", [started(), row(3, "session.step.ended", { assistantMessageID: "a1", cost: 0, tokens: { input: 0, output: 0 } }), sync(3)])
-    expect(gap.failure).toBeInstanceOf(DurableLogUnreplayable)
-    expect((gap.failure as Error).message).toContain("cursor gap")
-    expect(gap.saved?.usageCursor).toBeUndefined()
+  it("accepts reserved fork, import and migration sequence gaps", async () => {
+    // Forked session: only session.forked at seq 0 is excluded after=0 and the
+    // marker carries the copied sequence cursor.
+    const fork = await replay("contract-fork-marker", [sync(7)])
+    expect(fork.failure).toBeUndefined()
+    expect(fork.saved?.usageCursor).toEqual({ sessionID: "ses_1", seq: 7 })
+
+    // Imported/migrated log: first durable event starts beyond sequence one,
+    // later events have reserved gaps, and the marker can be ahead of them.
+    const imported = await replay("contract-import-gap", [
+      row(5, "session.execution.started"),
+      row(9, "session.step.ended", { assistantMessageID: "a1", cost: 0, tokens: { input: 0, output: 0 } }),
+      sync(12),
+    ])
+    expect(imported.failure).toBeUndefined()
+    expect(imported.saved?.usageCursor).toEqual({ sessionID: "ses_1", seq: 12 })
+    expect(imported.saved?.usageExecution).toMatchObject({ startedSeq: 5, terminalSeq: 0, latestStepSeq: 9 })
+
+    const v2Fork = row(1, "session.forked")
+    v2Fork.durable.version = 2
+    const v2Deleted = row(2, "session.deleted")
+    v2Deleted.durable.version = 2
+    const deleted = await replay("contract-v2-types", [v2Fork, v2Deleted, sync(2)])
+    expect(deleted.failure).toBeUndefined()
+    expect(deleted.saved?.usageCursor).toEqual({ sessionID: "ses_1", seq: 2 })
+  })
+
+  it("rejects duplicate or non-increasing rows and rows after log.synced", async () => {
+    const duplicate = await replay("contract-duplicate-seq", [
+      started(), row(2, "session.step.ended", { assistantMessageID: "a1", cost: 0, tokens: { input: 0, output: 0 } }),
+      { ...row(2, "session.step.ended", { assistantMessageID: "a1", cost: 0, tokens: { input: 0, output: 0 } }), id: "evt_dup" }, sync(2),
+    ])
+    expect(duplicate.failure).toBeInstanceOf(DurableLogUnreplayable)
+    expect((duplicate.failure as Error).message).toContain("out of order or duplicate")
+    expect(duplicate.saved?.usageCursor).toBeUndefined()
     const ordered = await replay("contract-after-sync", [started(), sync(1), step()])
     expect(ordered.failure).toBeInstanceOf(DurableLogUnreplayable)
     expect((ordered.failure as Error).message).toContain("rows after log.synced")
@@ -106,5 +136,32 @@ describe("product durable log contract", () => {
     ])
     expect(user.failure).toBeUndefined()
     expect(user.saved?.usageExecution).toMatchObject({ terminalSeq: 3, terminalOutcome: "interrupted" })
+  })
+
+  it("accepts upstream restart exhaustion after a shutdown-interrupted terminal", async () => {
+    const result = await replay("contract-restart-exhausted", [
+      started(),
+      row(2, "session.execution.interrupted", { reason: "shutdown" }),
+      row(3, "session.execution.failed", { error: { message: "RESUME_EXHAUSTED" } }),
+      sync(3),
+    ])
+    expect(result.failure).toBeUndefined()
+    expect(result.saved?.usageExecution).toMatchObject({
+      startedSeq: 1, terminalSeq: 3, terminalOutcome: "failed",
+    })
+  })
+
+  it("rejects malformed stored execution fences before terminal proof", async () => {
+    const result = await replay("contract-bad-fence", [
+      row(3, "session.execution.succeeded"), sync(3),
+    ], {
+      sessionID: "ses_1",
+      usageCursor: { sessionID: "ses_1", seq: 2 },
+      usageExecution: { sessionID: "ses_1", startedSeq: Number.NaN, terminalSeq: 0, latestStepSeq: 2 },
+      seen: [], pending: {},
+    })
+    expect(result.failure).toBeInstanceOf(DurableLogUnreplayable)
+    expect((result.failure as Error).message).toContain("start fence is unreadable")
+    expect(result.saved?.usageCursor).toEqual({ sessionID: "ses_1", seq: 2 })
   })
 })

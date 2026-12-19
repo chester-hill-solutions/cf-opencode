@@ -11,8 +11,10 @@ export function runtimeGraph(): Graph {
 }
 
 /**
- * Fail closed before an OpenCode server starts a session when the installed
- * packages, lock or asset digests drift from the reviewed compatibility matrix.
+ * Fail closed before an OpenCode server starts a session when the lock digest,
+ * installed package manifest versions, licenses or declared asset digests
+ * drift from the reviewed compatibility matrix. Package file contents outside
+ * declared assets are not hashed.
  */
 export function verifyRuntimeInstall(
   root = resolve(dirname(fileURLToPath(import.meta.url)), "../../runtime/opencode"),

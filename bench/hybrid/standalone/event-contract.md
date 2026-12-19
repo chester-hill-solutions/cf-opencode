@@ -44,13 +44,20 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   `UnknownUsagePriceError`, leaving the cursor unacknowledged so the unknown
   step retains its hold. Product replay and the fixture now share
   `src/durable-event-contract.ts`: supported durable versions are v1/v2,
-  v2 is expected for instructions updated and tool success/failure, event
-  envelopes/IDs/sessions match, sequences are contiguous from the cursor,
-  sync markers are exact and final, and a terminal execution must follow an
-  explicit `session.execution.started` (including suffix replays via stored
-  fences). Gaps, malformed events, version drift and ordering failures raise
-  typed `DurableLogUnreplayable`. A non-user interruption remains a terminal
-  fence with `terminalOutcome` unset, so it does not confirm a user stop.
+  with v2 derived from the pinned `@opencode/schema` 2.4.2 manifest for
+  `session.deleted`, `session.forked`, `session.instructions.updated`,
+  `session.tool.success` and `session.tool.failed`. Event
+  envelopes/IDs/sessions match, sequences are strictly increasing with unique
+  event IDs (forward reserved gaps from fork/import/migration are allowed),
+  and the final sync marker may be ahead of the last observed event
+  but never behind it. A terminal execution must follow an explicit
+  `session.execution.started` (including suffix replays via stored fences);
+  consecutive upstream terminals such as shutdown-interrupted then
+  restart-exhaustion failed are allowed after that start. Malformed events,
+  version drift, duplicate/non-increasing sequences, markers behind rows and
+  terminals without a start raise typed `DurableLogUnreplayable`. A non-user
+  interruption remains a terminal fence with `terminalOutcome` unset, so it
+  does not confirm a user stop.
 - **Light SDK (separate workerd receipt).** The contract test submits
   `msg_aboiteau-hybrid-receipt-probe` once through `OpenCodeHarness`. The
   fixture holds the first provider entry, aborts `session.log({follow:true})`
@@ -163,20 +170,27 @@ upstream invalidation, light cancellation and image qualification remain open.
 ## Shared contract and launch guard · PORT-5b1-COMPAT
 
 The shared pure validator `src/durable-event-contract.ts` is used by
-`durableUsageEvent`, `replayLogLocked`, and the fixture's `checkLog`. It
-rejects future or type-mismatched durable versions, malformed or foreign
-events, duplicate IDs, cursor gaps, rows after `log.synced`, inexact sync
-watermarks, and terminals without a preceding start. A terminal-only suffix
-is accepted only when stored execution state already carries the start fence.
-Unknown price still throws `UnknownUsagePriceError` instead of becoming zero
-or an unreplayable session.
+`durableUsageEvent`, `replayLogLocked`, the accounting-cutover log preview
+and the fixture's `checkLog` (the fixture separately checks its own exact
+contiguous transcript). It rejects future or type-mismatched durable versions
+(the pinned schema manifest test guards the five v2 types), malformed or
+foreign events, duplicate IDs, non-increasing or duplicate sequences, rows
+after `log.synced`, sync markers behind observed rows, malformed stored
+started/terminal fences, and terminals without a preceding start. Reserved
+forward sequence gaps and marker watermarks ahead of the last observed row are
+accepted for fork, import and migration logs; consecutive terminals after a
+start are accepted. A terminal-only suffix is accepted only when stored
+execution state already carries a valid start fence. Unknown price still throws
+`UnknownUsagePriceError` instead of becoming zero or an unreplayable session.
 
 `scripts/portability/runtime-guard.ts` reuses `verifyMatrix` and
 `verifyGraph` from the compatibility matrix, including the runtime lock digest,
-installed package versions and license/assets checks. `runtime/opencode/server.ts`
-runs `verifyRuntimeInstall()` in its dependencies stage before importing
-OpenCode or Effect, so drift exits 69 without a ready server or session
-creation. Coverage differs by profile:
+installed package manifest versions, licenses and declared asset digests
+(the runtime graph declares no assets; package file contents are not hashed).
+`runtime/opencode/server.ts` runs `verifyRuntimeInstall()` in its
+dependencies stage before importing OpenCode or Effect, so lock or installed
+version drift exits 69 without a ready server or session creation. Coverage
+differs by profile:
 
 | Profile | Launch guard exercised | Limit |
 | --- | --- | --- |

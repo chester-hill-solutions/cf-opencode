@@ -54,17 +54,12 @@ export function checkLog(rows, { sessionID, id, scenario }) {
   assert.equal(rows.length, shape.length + 1, "missing event or sync marker")
   assert.deepEqual(rows.at(-1), { type: "log.synced", aggregateID: sessionID, seq: shape.length })
   const validator = new DurableLogValidator(sessionID)
-  const events = []
-  for (const row of rows) {
-    const event = validator.push(row)
-    if (event) events.push(event)
-  }
-  const summary = validator.finish()
-  assert.equal(summary.watermark, shape.length)
   let assistantMessageID
-  return shape.map((name, index) => {
-    const event = events[index]
+  const sequence = shape.map((name, index) => {
+    const event = validator.push(rows[index])
     assert.ok(event, "missing event or sync marker")
+    // The fixture transcript is contiguous; product replay allows reserved gaps.
+    assert.equal(event.seq, index + 1, "cursor gap or duplicate")
     assert.equal(event.type, "session." + name)
     if (name === "step.started") {
       assistantMessageID = event.data.assistantMessageID
@@ -73,6 +68,10 @@ export function checkLog(rows, { sessionID, id, scenario }) {
     if (name.startsWith("inbox.")) assert.equal(event.data.inboxID, id)
     return { seq: event.seq, type: event.type, version: event.version, eventID: event.id, assistantMessageID: event.data.assistantMessageID }
   })
+  assert.equal(validator.push(rows.at(-1)), undefined)
+  const summary = validator.finish()
+  assert.equal(summary.watermark, shape.length)
+  return sequence
 }
 
 export function usageProof(rows, sessionID) {

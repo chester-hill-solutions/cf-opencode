@@ -153,15 +153,15 @@ describe("durable usage ledger", () => {
         durableEvent("step-1", 2, "session.step.ended", {
           assistantMessageID: "assistant-1", cost: 1, tokens: { input: 100, output: 10 },
         }),
-        durableEvent("title-1", 3, "session.usage.recorded", {
+        durableEvent("title-1", 5, "session.usage.recorded", {
           source: "title", cost: 0.5, tokens: { input: 10, output: 2 },
         }),
-        durableEvent("step-2", 4, "session.step.ended", {
+        durableEvent("step-2", 7, "session.step.ended", {
           assistantMessageID: "assistant-2", cost: 0, tokens: { input: 0, output: 0 },
         }),
-        durableEvent("execution-succeeded", 5, "session.execution.succeeded", {}),
+        durableEvent("execution-succeeded", 8, "session.execution.succeeded", {}),
       ]
-      let watermark = 5
+      let watermark = 8
       const iterable = async function* (after = 0) {
         for (const row of rows) {
           const seq = (row as { durable?: { seq?: number } }).durable?.seq
@@ -182,10 +182,10 @@ describe("durable usage ledger", () => {
       await target.usage.refresh("ses_1")
       await target.usage.recordContext(messages)
       await target.usage.recordContext(messages)
-      rows.push(durableEvent("late-title", 6, "session.usage.recorded", {
+      rows.push(durableEvent("late-title", 9, "session.usage.recorded", {
         source: "title", cost: 0.25, tokens: { input: 5, output: 1 },
       }))
-      watermark = 6
+      watermark = 9
       await target.usage.refresh("ses_1")
       return state.storage.get<{ usageCursor: { sessionID: string; seq: number }; usageTerminal: { assistantMessageID: string } }>("state")
     })
@@ -194,8 +194,8 @@ describe("durable usage ledger", () => {
     expect(usage.costUSD).toBeCloseTo(1.75)
     expect(usage.input).toBe(115)
     expect(usage.output).toBe(13)
-    expect(result?.usageCursor).toEqual({ sessionID: "ses_1", seq: 6 })
-    expect(result?.usageTerminal).toEqual({ sessionID: "ses_1", assistantMessageID: "assistant-2", seq: 4 })
+    expect(result?.usageCursor).toEqual({ sessionID: "ses_1", seq: 9 })
+    expect(result?.usageTerminal).toEqual({ sessionID: "ses_1", assistantMessageID: "assistant-2", seq: 7 })
   })
 
   it("does not advance past an unacknowledged usage report or an incomplete log", async () => {
@@ -503,11 +503,11 @@ describe("durable usage ledger", () => {
       durableEvent("reused-aux-id", 2, "session.usage.recorded", {
         sessionID: oldSession, source: "title", cost: 0.2, tokens: { input: 2, output: 1 },
       }),
-      durableEvent("reused-step-id", 3, "session.step.ended", {
+      durableEvent("reused-step-id", 4, "session.step.ended", {
         sessionID: oldSession, assistantMessageID: "old-terminal", cost: 0.3,
         tokens: { input: 3, output: 1 },
       }),
-      durableEvent("old-execution-succeeded", 4, "session.execution.succeeded", { sessionID: oldSession }),
+      durableEvent("old-execution-succeeded", 5, "session.execution.succeeded", { sessionID: oldSession }),
     ]
     oldRows[0]!.created = todayStart - 120_000
     oldRows[1]!.created = todayStart - 60_000
@@ -526,7 +526,7 @@ describe("durable usage ledger", () => {
           const seq = (row as { durable?: { seq?: number } }).durable?.seq
           if (seq !== undefined && seq > after) yield row
         }
-        yield { type: "log.synced", aggregateID: oldSession, seq: 4 }
+        yield { type: "log.synced", aggregateID: oldSession, seq: 5 }
       }
       target.withClient = async (fn) => fn({
         experimental: { session: { log: ({ after }: { after?: number }) => iterable(after) } },
@@ -536,7 +536,7 @@ describe("durable usage ledger", () => {
       await target.usage.recordContext([{ id: "old-terminal", type: "assistant" }])
       return { conversationID, cursor: await state.storage.get<{ usageCursor: { sessionID: string; seq: number } }>("state") }
     })
-    expect(first.cursor?.usageCursor).toEqual({ sessionID: oldSession, seq: 4 })
+    expect(first.cursor?.usageCursor).toEqual({ sessionID: oldSession, seq: 5 })
 
     const reset = await runInDurableObject(stub, async (instance, state) => {
       const target = instance as unknown as {
@@ -550,7 +550,7 @@ describe("durable usage ledger", () => {
       const cleanupStarted = new Promise<void>((resolve) => { cleanupEntered = resolve })
       const cleanupGate = new Promise<void>((resolve) => { releaseCleanup = resolve })
       const iterable = async function* () {
-        yield { type: "log.synced", aggregateID: oldSession, seq: 4 }
+        yield { type: "log.synced", aggregateID: oldSession, seq: 5 }
       }
       target.withClient = async (fn) => fn({
         experimental: { session: { log: () => { logCalls++; return iterable() } } },
@@ -578,11 +578,11 @@ describe("durable usage ledger", () => {
       durableEvent("reused-aux-id", 2, "session.usage.recorded", {
         sessionID: newSession, source: "title", cost: 0.4, tokens: { input: 4, output: 1 },
       }),
-      durableEvent("reused-step-id", 3, "session.step.ended", {
+      durableEvent("reused-step-id", 4, "session.step.ended", {
         sessionID: newSession, assistantMessageID: "new-terminal", cost: 0.5,
         tokens: { input: 5, output: 2 },
       }),
-      durableEvent("new-execution-succeeded", 4, "session.execution.succeeded", { sessionID: newSession }),
+      durableEvent("new-execution-succeeded", 5, "session.execution.succeeded", { sessionID: newSession }),
     ]
     newRows[0]!.created = todayStart - 120_000
     newRows[1]!.created = todayStart - 60_000
@@ -600,7 +600,7 @@ describe("durable usage ledger", () => {
           const seq = (row as { durable?: { seq?: number } }).durable?.seq
           if (seq !== undefined && seq > after) yield row
         }
-        yield { type: "log.synced", aggregateID: newSession, seq: 4 }
+        yield { type: "log.synced", aggregateID: newSession, seq: 5 }
       }
       target.withClient = async (fn) => fn({
         experimental: { session: { log: ({ after }: { after?: number }) => iterable(after) } },
