@@ -15,11 +15,11 @@ export const GIT_UPSTREAM = "https://github.com"
 
 const TOKEN_PREFIX = "gpx_"
 const REPO_SEGMENT = "[A-Za-z0-9._-]+"
-const INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/info/refs$`)
+const INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/info/refs$`)
 const PLAIN_INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/info/refs$`)
-const UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/git-upload-pack$`)
+const UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/git-upload-pack$`)
 const PLAIN_UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/git-upload-pack$`)
-const RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/git-receive-pack$`)
+const RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/git-receive-pack$`)
 const PLAIN_RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/git-receive-pack$`)
 const SERVICE_QUERY = /^\?service=git-(?:upload|receive)-pack$/
 
@@ -40,10 +40,20 @@ export interface GitProxyGrantOptions {
   repository?: string
 }
 
-const REPOSITORY = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/
+const REPO_COMPONENT = /^[A-Za-z0-9._-]{1,100}$/
 
+function validRepositoryComponent(value: string): boolean {
+  return value !== "." && value !== ".." && REPO_COMPONENT.test(value)
+}
+
+/** Accept only an exact normalized "owner/repo" without dot components or a .git suffix. */
 function validRepository(repository: unknown): repository is string {
-  return typeof repository === "string" && repository.length <= 256 && REPOSITORY.test(repository)
+  if (typeof repository !== "string" || repository.length > 256) return false
+  const segments = repository.split("/")
+  if (segments.length !== 2) return false
+  const [owner, name] = segments
+  if (owner === undefined || name === undefined) return false
+  return validRepositoryComponent(owner) && validRepositoryComponent(name) && !name.endsWith(".git")
 }
 
 function validGrantOptions(conversationID: string, operation: GitOperation, now: number, repository?: string): boolean {

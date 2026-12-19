@@ -86,7 +86,18 @@ describe("git egress proxy", () => {
     const allowed = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token), scope, ports)
     expect(allowed.status).toBe(200)
     expect({ credentialCalls, fetchCalls }).toEqual({ credentialCalls: 1, fetchCalls: 1 })
-    for (const repository of ["acme", "acme/", "/repo", "acme/repo/extra", "acme repo"]) {
+    for (const [path, method] of [
+      ["/acme/repo/extra.git/info/refs?service=git-upload-pack", "GET"],
+      ["/acme/repo/extra.git/git-upload-pack", "POST"],
+    ] as const) {
+      const extra = await proxyGitRequest(request(path, token, { method }), scope, ports)
+      expect(extra.status).toBe(404)
+    }
+    expect({ credentialCalls, fetchCalls }).toEqual({ credentialCalls: 1, fetchCalls: 1 })
+    for (const repository of [
+      "acme", "acme/", "/repo", "acme/repo/extra", "acme repo", "./repo", "acme/..",
+      "../repo", "acme/.", "acme/repo.git", "acme//repo",
+    ]) {
       await expect(createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch", { repository })).rejects.toThrow(/invalid git proxy grant scope/)
       const malformed = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token), { ...scope, repository }, ports)
       expect(malformed.status).toBe(403)
