@@ -9,6 +9,10 @@
 
 The pinned OpenCode set moves from **2.4.2 → 2.6.4** across the root client, runtime packages and hybrid harness, with regenerated lockfiles and matrix digests. The shared durable event contract, provider AI client adaptations, provider catalog cache slot, startup request expectations and event-contract probe were reconciled with observed 2.6.4 behavior. Local unit, runtime, startup, synthetic provider, event-contract, quality and harness checks pass except the environment-blocked storage install and the full-suite tests that require that missing private package. The raw late-`once` cancellation gap remains blocked; the controlled Aboiteau path still records 1/0/0.
 
+## Documentation reconciliation (follow-up)
+
+Active-status references were updated to the current pin: `docs/roadmap.md` R0-24 row (`2.6.4 / 0.20.0`) and the reuse/hybrid section (`OpenCode 2.6.4`, `Psychoscript 0.20.0`), plus `docs/plans/automation-triggers.md` executor link (`v2.6.4`). Dated historical roadmap receipts (November 28 rehearsal, December 2 aligned harness/storage and macOS bounded-program records), the historical 0.2.1→0.3.0 interpreter experiment table, the historical component-upstream 2.4.2/2.5.1 review and the commit-pinned agent-browser runbook note were left untouched. This documentation reconciliation changes no priorities, acceptance criteria or gates.
+
 ## Pin, lock and matrix changes
 
 | Graph | Files | Change |
