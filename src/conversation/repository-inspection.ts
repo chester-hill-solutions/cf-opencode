@@ -1,4 +1,4 @@
-import { approvalRefusal, dispatchApproval } from "./permission-dispatch"
+import { approvalRefusal, dispatchApproval, dispatchRejection, rejectionRefusal } from "./permission-dispatch"
 import {
   ALLOW_REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, repositoryInspectionRequest,
   type RepositoryInspectionGrant, type RepositoryInspectionUse, type RepositoryPermissionSummary,
@@ -26,11 +26,21 @@ function inspectionTurn(state: ConversationState, owner: Owner) {
   return owner.browser ? browserQuestionTurn(state) : turnByID(state, owner.turnID)
 }
 
-function inspectionOwner(state: ConversationState, owner: Owner) {
+function liveInspectionTurn(state: ConversationState, owner: Owner) {
   if (state.phase !== "running" || state.turnID !== owner.turnID || state.sessionID !== owner.sessionID) return undefined
-  const binding = state.workspaceRepository
   const turn = inspectionTurn(state, owner)
-  return binding?.status === "bound" && turn?.state === "running" && !turn.cancellation?.requested ? { binding, turn } : undefined
+  return turn?.state === "running" ? turn : undefined
+}
+
+function inspectionOwner(state: ConversationState, owner: Owner) {
+  const binding = state.workspaceRepository
+  const turn = liveInspectionTurn(state, owner)
+  return binding?.status === "bound" && turn && !turn.cancellation?.requested ? { binding, turn } : undefined
+}
+
+function redirectOwner(state: ConversationState, owner: Owner) {
+  const turn = liveInspectionTurn(state, owner)
+  return state.workspaceRepository?.status === "bound" ? turn : undefined
 }
 
 function activeGrant(grant: RepositoryInspectionGrant | undefined, bindingID: string, sessionID: string, now: number) {
@@ -38,6 +48,7 @@ function activeGrant(grant: RepositoryInspectionGrant | undefined, bindingID: st
 }
 
 function refusal(error: string): Response { return Response.json({ error }, { status: 409 }) }
+function dispatchUnknown(): Response { return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 }) }
 
 function authorizeUse(grant: RepositoryInspectionGrant, request: RepositoryPermissionSummary): RepositoryInspectionUse | undefined {
   const inspection = repositoryInspectionRequest(request)
@@ -54,29 +65,52 @@ export class ConversationRepositoryInspection {
     return this.ports.withAdmissionLock(async () => {
       if (await this.ports.hasPendingRuntimeUpgrade()) return refusal("runtime_upgrade_pending")
       const state = await this.ports.store.get()
-      const current = inspectionOwner(state, owner)
-      if (!current || state.pending[requestID] !== owner.sessionID) return refusal("not_pending")
-      // Do not mint a grant from a stale or unresolved ordinary approval.
-      const blocked = await approvalRefusal(this.ports.storage, state, { sessionID: owner.sessionID, requestID })
-      if (blocked === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
-      if (blocked) return refusal("not_pending")
-      return this.ports.withClient(async client => {
-        const request = await client.permission.get({ sessionID: owner.sessionID, requestID })
-        if (request.id !== requestID || request.sessionID !== owner.sessionID) return refusal("not_pending")
-        if (decision === USE_REPOSITORY_TOOLS) return this.redirectShell(client, owner, request)
-        return this.approve(client, owner, request, { bindingID: current.binding.bindingID, prior: current.turn.repositoryInspection })
-      }, false)
+      return decision === USE_REPOSITORY_TOOLS
+        ? this.answerRedirect(owner, requestID, state)
+        : this.answerApproval(owner, requestID, state)
     })
+  }
+
+  private async answerRedirect(owner: Owner, requestID: string, state: ConversationState): Promise<Response> {
+    if (!redirectOwner(state, owner) || state.pending[requestID] !== owner.sessionID) return refusal("not_pending")
+    // The shell redirect is a non-effectful rejection: it may clear a stopped
+    // pending request, but an unresolved dispatch stays unknown.
+    const fence = await rejectionRefusal(this.ports.storage, state, { sessionID: owner.sessionID, requestID })
+    if (fence === "unknown") return dispatchUnknown()
+    if (fence) return refusal("not_pending")
+    return this.withLiveRequest(owner, requestID, (client, request) => this.redirectShell(client, owner, request))
+  }
+
+  private async answerApproval(owner: Owner, requestID: string, state: ConversationState): Promise<Response> {
+    const current = inspectionOwner(state, owner)
+    if (!current || state.pending[requestID] !== owner.sessionID) return refusal("not_pending")
+    // Do not mint a grant from a stale or unresolved ordinary approval.
+    const blocked = await approvalRefusal(this.ports.storage, state, { sessionID: owner.sessionID, requestID })
+    if (blocked === "unknown") return dispatchUnknown()
+    if (blocked) return refusal("not_pending")
+    return this.withLiveRequest(owner, requestID, (client, request) => this.approve(client, owner, request,
+      { bindingID: current.binding.bindingID, prior: current.turn.repositoryInspection }))
+  }
+
+  private withLiveRequest(
+    owner: Owner, requestID: string,
+    handle: (client: Client, request: RepositoryPermissionSummary) => Promise<Response>,
+  ): Promise<Response> {
+    return this.ports.withClient(async client => {
+      const request = await client.permission.get({ sessionID: owner.sessionID, requestID })
+      if (request.id !== requestID || request.sessionID !== owner.sessionID) return refusal("not_pending")
+      return handle(client, request)
+    }, false)
   }
 
   private async redirectShell(client: Client, owner: Owner, request: RepositoryPermissionSummary): Promise<Response> {
     if (request.action !== "shell") return refusal("not_shell_permission")
     const state = await this.ports.store.get()
-    if (!inspectionOwner(state, owner) || state.pending[request.id] !== owner.sessionID) return refusal("not_pending")
-    const outcome = await dispatchApproval(this.ports.storage, state, { sessionID: owner.sessionID, requestID: request.id },
+    if (!redirectOwner(state, owner) || state.pending[request.id] !== owner.sessionID) return refusal("not_pending")
+    const outcome = await dispatchRejection(this.ports.storage, state, { sessionID: owner.sessionID, requestID: request.id },
       () => client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "reject",
         message: "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task." }))
-    if (outcome === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+    if (outcome === "unknown") return dispatchUnknown()
     if (outcome === "blocked") return refusal("not_pending")
     await this.ports.store.clearPermission(request.id)
     return new Response(null, { status: 204 })
@@ -88,7 +122,7 @@ export class ConversationRepositoryInspection {
     const prior = activeGrant(scope.prior, scope.bindingID, owner.sessionID, now)
     const grant = prior ?? { bindingID: scope.bindingID, sessionID: owner.sessionID, grantedAt: now, expiresAt: now + grantLifetimeMs, uses: scope.prior?.uses ?? [] }
     const result = await this.reply(client, owner, request, grant)
-    if (result === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+    if (result === "unknown") return dispatchUnknown()
     return result === true ? new Response(null, { status: 204 }) : refusal("repository_inspection_limit")
   }
 

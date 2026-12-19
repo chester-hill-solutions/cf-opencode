@@ -136,8 +136,9 @@ export interface TurnFailure {
   /** The failing message's id, so a retried step's error can be excluded. */
   id?: string
   /**
-   * Structured kind derived from the runtime error payload. Legacy payloads
-   * that carry only message text leave this absent and use the text fallback.
+   * Structured kind derived from recognised runtime error payload tags. Legacy
+   * message-only payloads and unrecognised structured tags leave this absent
+   * and use the bounded text fallback.
    */
   kind?: TurnFailureKind
 }

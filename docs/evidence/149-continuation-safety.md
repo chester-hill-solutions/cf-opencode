@@ -6,7 +6,8 @@ Base: originally `7b0faafd3029800a9d7abcc671e27e376f09e01d`; rebased onto
 verified again before final checks).
 Branch: `delivery/149-continuation-p0`
 Post-rebase implementation head: `e4d8910c69556ba9849c9c00a251b626e9d0b906`
-(this evidence/TODO refresh is a follow-on docs commit).
+(followed by docs head `83dd38569e430a073276dc9a821c303fc9b8dfaa`; the PR #843
+event-contract fix is the current branch tip over `83dd385`).
 Scope: bounded P0 continuation-correctness slice. Synthetic/local Worker and Bun
 evidence only. No deployment, hosted or browser journey, live provider call,
 credential, spending, new Cloudflare binding, dependency or public surface. No
@@ -23,14 +24,18 @@ gate transition or authority claim; current store remains authoritative;
   `code`, `reason`) when present; legacy message-only payloads leave `kind`
   absent so their existing message/status contracts and bounded text fallback
   are unchanged.
-- `src/conversation/failure-policy.ts`: `isRetryableTurnFailure` trusts an
-  explicit structured kind before falling back to the existing terminal/retryable
-  message patterns. Denial and intentional end are terminal; an explicit
-  transient interruption is retryable; unrecognised/generic structured failures
-  are terminal.
+- `src/conversation/failure-policy.ts`: `isRetryableTurnFailure` trusts a
+  recognised structured kind before falling back to the existing
+  terminal/retryable message patterns. Denial and intentional end are terminal;
+  an explicit transient interruption is retryable; recognised generic-failure
+  tags (`failure`) are terminal. Unrecognised structured tags leave `kind`
+  absent and conservatively keep the bounded legacy text fallback (tested with
+  `{ type: "provider.no-route", message: "Service unavailable" }`); an unknown
+  structured payload is not forced terminal while hosted tags remain unknown.
 - Boundary: real hosted runtime payloads that emit these tags were not captured
   in this slice. The mapping is the conservative synthetic contract; the legacy
-  text fallback still covers payloads that provide only a display message.
+  text fallback still covers payloads that provide only a display message or an
+  unrecognised structured tag.
 
 ### 2. Fenced, ownership-checked retry delivery
 
@@ -75,16 +80,31 @@ gate transition or authority claim; current store remains authoritative;
   prompting for a superseded retry, so the steered step owns the turn and a new
   failure after steering may schedule a fresh bounded retry.
 
-### 4. Durable rejection fence
+### 4. Durable rejection fence (distinct from effectful approvals)
 
-- `src/conversation/control-plane.ts`: normal `reject` decisions, like
-  `once`/`always`, now go through `dispatchApproval` and its durable
-  `dispatching` / stop fence. Successful rejection keeps the existing
-  `operator_deny` reason code and denial feedback contract; blocked, lost-ack
-  and ambiguous outcomes keep the existing 409/503 contracts.
+- `src/conversation/permission-dispatch.ts`: adds `rejectionRefusal` and
+  `dispatchRejection` (sharing the durable fence/delete mechanics with
+  `dispatchApproval`). Rejections are non-effectful, so a prior `stopped`
+  fence does not block them: they still require the matching session and pending
+  request, write a durable `dispatching` marker before sending, delete it after
+  success, and leave it as typed `unknown` if the send acknowledgement is lost
+  (retries/restart return 503 `permission_dispatch_unknown`, never a second
+  runtime reply). Once/always approvals keep the stricter `dispatchApproval`
+  refusal on stopped/stop-fenced requests (409 `not_pending`).
+- `src/conversation/control-plane.ts`: normal `reject` decisions use
+  `dispatchRejection`, preserving the existing `operator_deny` reason code and
+  denial feedback contract. This restores the pinned #463/#742 contract verified
+  by the event-contract probe: after stop/terminal, rejecting a pending
+  permission reaches the runtime, returns 200 on `onPermission` (204 on the
+  questions route), clears pending and records zero effects; once/always return
+  409 `not_pending`. A lost rejection acknowledgement still stays durably
+  unknown across retry/restart.
 - `src/conversation/repository-inspection.ts`: the shell-to-structured-tools
-  rejection redirect also uses `dispatchApproval`, preserving the existing
-  success response and returning `permission_dispatch_unknown` on ambiguity.
+  redirect is also a non-effectful rejection and uses `rejectionRefusal` /
+  `dispatchRejection`, so a stopped pending redirect may clear pending when the
+  bound repository and live turn still match (200 `{ok:true}` through the
+  internal route), while approval/grant paths remain blocked after stop. Its
+  lost-ack fence stays unknown (503) across retries.
 
 ### 5. Resumed reply excludes interrupted-step narration
 
@@ -98,26 +118,40 @@ gate transition or authority claim; current store remains authoritative;
 ## Tests and local checks
 
 All checks were run in the dedicated worktree on the branch above; dependencies
-were installed with `bun install --frozen-lockfile` and
-`bun install --cwd runtime/opencode --frozen-lockfile`.
+were installed with `bun install --frozen-lockfile`,
+`bun install --cwd runtime/opencode --frozen-lockfile`, and
+`bun install --cwd bench/hybrid/harness --frozen-lockfile` for the event
+contract probe. Only `tests/turn-retry-safety.test.ts` is a new test file;
+`tests/turn-retry-policy.test.ts` and the other listed test files are extended
+existing files.
 
 - Bun focused suite:
   `bun test tests/delivery-controls.test.ts tests/messages.test.ts tests/turn-retry-policy.test.ts tests/turn-retry-safety.test.ts tests/slack-commands.test.ts tests/work-register.test.ts`
-  — 6 files, 93 passed, 0 failed (2,541 expect calls). New coverage includes:
-  structured failure kinds and status, steering supersedes only on accepted
-  steer, stop during runtime preparation, stop after prompt, successor/superseded
-  isolation, send failure and post-send persistence failure typed unknown with no
-  resend, and crash-recovered dispatching fence.
+  — 6 files, 98 passed, 0 failed (2,564 expect calls). New coverage includes:
+  structured failure kinds/status and unrecognised-tag legacy-text fallback,
+  retry-progress suppression for superseded/unknown deliveries, Slack unknown
+  status wording, steering supersedes only after accepted runtime steer (refused
+  and ambiguous steers leave `supersededAt` absent), stop during runtime
+  preparation, stop after prompt, successor/superseded isolation, send failure
+  and post-send persistence failure typed unknown with no resend, and
+  crash-recovered dispatching fence.
 - Worker focused suite (including new/changed cases):
   `bun run test:workers test/questions.test.ts test/permission-reply.test.ts test/turn-retry.test.ts test/repository-inspection.test.ts test/quota-admitting.test.ts test/turn-receipts.test.ts test/turn-cancel.test.ts test/turn-reply-delivery.test.ts test/turn-permission-delivery.test.ts test/turn-question-delivery.test.ts test/slack-commands.test.ts test/slack-interaction-feedback.test.ts test/turn-events.test.ts test/quota-lease-stop.test.ts --maxWorkers=1`
-  — 14 files, 169 passed, 0 failed. New Worker coverage includes steering
+  — 14 files, 171 passed, 0 failed. New Worker coverage includes steering
   during backoff preserving turn/session/work order/workspace/hold with no
   duplicate prompt and no pre-resume narration, post-send storage fault with one
-  prompt and typed unknown, reject lost-ack fence across eviction/restart, stop
-  fenced reject without runtime call, and repository shell-redirect lost-ack
-  fence.
+  prompt and typed unknown, reject lost-ack fence across eviction/restart, reject
+  after stop fence clearing pending while once remains 409, stop-fenced reject
+  lost-ack staying 503 unknown across restart, repository shell-redirect
+  stop-clear plus grant-blocked and lost-ack fences.
 - Worker privacy diagnostics: `bun run test:workers test/privacy-diagnostics.test.ts --maxWorkers=1`
   — 1 file, 2 passed.
+- Event-contract probe (the CI failure reproduction):
+  `bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts`
+  — 3 passed, 0 failed (45 expect calls, 57.95s). Native probe reported
+  `controlledEffects: [1,0,0]`, controlled once status 409, controlled reject
+  status 200 with actions `["accepted"]` and effects 0; light workerd replay
+  passed. Local macOS arm64 only; Linux CI rerun remains pending.
 - Portable workflows/conformance (run because permission dispatch changed):
   `bun test tests/portable-workflows.test.ts tests/portable-conformance.test.ts`
   — 2 files, 90 passed, 0 failed (569 expect calls);

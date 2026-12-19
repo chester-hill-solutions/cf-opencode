@@ -132,6 +132,28 @@ describe("ConversationDeliveryControls", () => {
     expect(h.calls).toEqual([])
   })
 
+  it("does not supersede a pending retry when steering is refused before transport", async () => {
+    const retry = {
+      turnID: "turn-a", attempts: 1, afterMessageID: "a1",
+      nextAttemptAt: Date.now() + 5_000, reason: "Service unavailable",
+    }
+    const unavailable = harness({ unavailable: true })
+    await unavailable.setup()
+    await unavailable.store.patch({ turnID: "turn-a", turnRetry: retry })
+    expect(await unavailable.control.steer("guidance")).toMatchObject({ ok: false, status: 503 })
+    expect(unavailable.calls).toEqual([])
+    expect((await unavailable.store.get()).turnRetry).toEqual(retry)
+    expect((await unavailable.store.get()).turnRetry?.supersededAt).toBeUndefined()
+
+    const noTurn = harness({ hold: false })
+    await noTurn.setup()
+    await noTurn.store.patch({ turnID: "turn-a", turnRetry: retry })
+    expect(await noTurn.control.steer("guidance")).toMatchObject({ ok: false, status: 409, error: "no_active_turn" })
+    expect(noTurn.calls).toEqual([])
+    expect((await noTurn.store.get()).turnRetry).toEqual(retry)
+    expect((await noTurn.store.get()).turnRetry?.supersededAt).toBeUndefined()
+  })
+
   it("persists an acknowledged stop intent and retains the hold and active phase", async () => {
     const h = harness()
     await h.setup()

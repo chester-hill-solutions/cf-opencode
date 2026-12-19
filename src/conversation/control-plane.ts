@@ -1,4 +1,4 @@
-import { dispatchApproval } from "./permission-dispatch"
+import { dispatchApproval, dispatchRejection } from "./permission-dispatch"
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
@@ -626,7 +626,10 @@ export class ConversationControlPlane {
     const signal = AbortSignal.timeout(10_000)
     const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
     const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
-    const outcome = await dispatchApproval(this.options.storage, await this.options.store.get(), { sessionID, requestID }, send)
+    const state = await this.options.store.get()
+    const outcome = decision === "reject"
+      ? await dispatchRejection(this.options.storage, state, { sessionID, requestID }, send)
+      : await dispatchApproval(this.options.storage, state, { sessionID, requestID }, send)
     if (decision === "reject" && outcome === "sent") return { outcome: "sent", reasonCode: "operator_deny", action }
     return this.approvalOutcome(outcome, input, action)
   }

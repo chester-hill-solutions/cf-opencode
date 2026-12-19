@@ -197,6 +197,12 @@ describe("turnFailure", () => {
     })
   })
 
+  test("leaves unrecognised structured tags on the legacy text fallback path", () => {
+    expect(turnFailure([user("go"), idle({ type: "provider.no-route", message: "Service unavailable" }, 20)])).toEqual({
+      message: "Service unavailable", at: 20,
+    })
+  })
+
   test("keys a failure by time and message so a repeat poll is deduped", () => {
     const first = turnFailure([idle({ message: "boom" }, 20)])
     const same = turnFailure([idle({ message: "boom" }, 20)])

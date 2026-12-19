@@ -4,6 +4,7 @@ import type { Conversation } from "../src/conversation"
 import type { makeClient } from "../src/opencode"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { fencePendingApprovals } from "../src/conversation/permission-dispatch"
 import { REPOSITORY_INSPECTION, type RepositoryPermissionSummary } from "../src/repository-inspection"
 import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
@@ -217,6 +218,38 @@ it("fences the shell redirect after a lost acknowledgement", async () => {
     const second = await internal({ requestID: shell.id, decision: "use_repository_tools" })
     expect(second.status).toBe(503)
     expect(await second.json()).toEqual({ error: "permission_dispatch_unknown" })
+  })
+  expect(replies).toHaveLength(1)
+})
+
+it("allows the non-effectful shell redirect to clear pending after a stop fence", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-stopped", delivery: "queue" })
+  const stoppedStub = env.CONVERSATION.getByName(`${key}-redirect-stopped`)
+  const grant = inspect("per_stopped_grant", "README.md")
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(stoppedStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({
+      phase: "running", sessionID, turnID: turn.id, turns: [turn],
+      pending: { [shell.id]: sessionID, [grant.id]: sessionID },
+    })
+    expect(await store.markTurnStopRequested(turn.id)).toBe(true)
+    await fencePendingApprovals(runtime.storage, await store.get())
+    inject(instance, [shell, grant], replies)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const redirected = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(redirected.status).toBe(200)
+    expect(await redirected.json()).toEqual({ ok: true })
+    expect(replies).toEqual([expect.objectContaining({ requestID: shell.id, decision: "reject" })])
+    expect((await store.get()).pending).toEqual({ [grant.id]: sessionID })
+    // Stopped approval grants remain blocked; only the non-effectful rejection clears pending.
+    const grantResponse = await internal({ requestID: grant.id, decision: "allow_repository_inspection" })
+    expect(grantResponse.status).toBe(409)
+    expect(await grantResponse.json()).toEqual({ error: "not_pending" })
+    expect(replies).toHaveLength(1)
   })
   expect(replies).toHaveLength(1)
 })

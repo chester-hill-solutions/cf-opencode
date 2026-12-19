@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { isRetryableTurnFailure, TURN_RETRY_LIMIT, turnRetryDelay, turnRetryStatus } from "../src/conversation/failure-policy"
+import { turnFailure } from "../src/messages"
 
 const retryable = (message: string) => isRetryableTurnFailure({ message })
 
@@ -36,6 +37,23 @@ describe("turn retry policy", () => {
 
   test("unknown messages stay terminal rather than looping", () => {
     expect(retryable("something new happened")).toBe(false)
+  })
+
+  test("unrecognised structured tags keep the legacy text fallback while generic failures stay terminal", () => {
+    const unknown = turnFailure([
+      { type: "user" },
+      { type: "idle", time: { created: 20 }, error: { type: "provider.no-route", message: "Service unavailable" } },
+    ])
+    if (!unknown) throw new Error("missing unknown-tag failure")
+    expect(unknown.kind).toBeUndefined()
+    expect(isRetryableTurnFailure(unknown)).toBe(true)
+    const generic = turnFailure([
+      { type: "user" },
+      { type: "idle", time: { created: 20 }, error: { type: "invalid_request", message: "Service unavailable" } },
+    ])
+    if (!generic) throw new Error("missing generic failure")
+    expect(generic.kind).toBe("failure")
+    expect(isRetryableTurnFailure(generic)).toBe(false)
   })
 
   test("structured runtime kinds override misleading text", () => {

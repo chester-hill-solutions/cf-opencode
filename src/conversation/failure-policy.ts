@@ -56,9 +56,10 @@ const RETRYABLE = [
 export function isRetryableTurnFailure(
   failure: Pick<TurnFailure, "message"> & Partial<Pick<TurnFailure, "kind">>,
 ): boolean {
-  // Structured runtime classification takes precedence over display text. Only
-  // legacy payloads with no explicit kind fall back to the bounded message
-  // patterns; an unrecognised or generic failure stays terminal.
+  // Recognised structured kinds take precedence over display text. Payloads
+  // without a kind (legacy message-only or unrecognised structured tags) retain
+  // the bounded message-pattern fallback; an explicit generic failure stays
+  // terminal.
   if (failure.kind === "denied_tool" || failure.kind === "intentional_end" || failure.kind === "failure") return false
   if (failure.kind === "transient_interruption") return true
   const message = failure.message

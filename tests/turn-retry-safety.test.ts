@@ -3,6 +3,7 @@ import { ConversationStore, type ConversationState, type KeyValueStorage } from 
 import { newTurn } from "../src/turns"
 import { ConversationTurnRetry, type TurnRetryOptions } from "../src/conversation/turn-retry"
 import { supersedeTurnRetry } from "../src/conversation/turn-retry-state"
+import { conversationProgress, turnProgress } from "../src/work-progress"
 import type { makeClient } from "../src/opencode"
 import type { ConversationEvent } from "../src/events"
 
@@ -171,6 +172,27 @@ describe("same-turn retry delivery safety", () => {
     expect(await h.retry.resume(await h.store.get())).toEqual({ baseline: "a1" })
     expect(h.prompts).toHaveLength(1)
     expect(after.budgetReservation).toEqual({ reservationID: "hold-safety", date: "2026-12-19", dispatched: true })
+  })
+
+  test("retry progress is suppressed for superseded and unknown deliveries", async () => {
+    const h = harness()
+    const turnID = await h.setup()
+    const state = await h.store.get()
+    const turn = await h.store.getTurn(turnID)
+    if (!turn || !state.turnRetry) throw new Error("missing retry fixture")
+    expect(turnProgress(state, turn).kind).toBe("retrying")
+    const supersededState: ConversationState = {
+      ...state, turnRetry: { ...state.turnRetry, supersededAt: 10 },
+    }
+    expect(turnProgress(supersededState, turn).kind).toBe("running")
+    expect(conversationProgress(supersededState).retry).toBeNull()
+    expect(conversationProgress(supersededState).lastProgress).toMatchObject({ turnID, kind: "running" })
+    const unknownState: ConversationState = {
+      ...state, turnRetry: { ...state.turnRetry, delivery: { token: "t", at: 1, state: "unknown" } },
+    }
+    expect(turnProgress(unknownState, turn).kind).toBe("running")
+    expect(conversationProgress(unknownState).retry).toMatchObject({ delivery: "unknown", prompted: false })
+    expect(conversationProgress(unknownState).lastProgress).toMatchObject({ turnID, kind: "running" })
   })
 
   test("a crash leaving a dispatching fence recovers as typed unknown without prompting", async () => {
