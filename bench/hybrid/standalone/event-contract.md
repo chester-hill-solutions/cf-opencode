@@ -24,10 +24,11 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
 
 - **Pins.** The [#480 matrix](../../../scripts/portability/packages.ts) checks
   direct dependencies and locks. The probe also reads the installed client,
-  server, schema, plugin and util in both trees, the root client and the
-  benchmark SDK (all 2.4.2), and Effect (4.1.0). An injected SDK 2.4.3
-  fails before either the native server or the Node workerd harness is
-  spawned by the contract tests; no lock or installed package is edited.
+  server, schema, plugin, util and runtime `@opencode/sdk` explicitly in
+  both trees, the root client and the benchmark SDK (all 2.4.2), and Effect
+  (4.1.0). An injected SDK 2.4.3 fails before either the native server or the
+  Node workerd harness is spawned by the contract tests; no lock or installed
+  package is edited.
 - **Native server.** macOS arm64, Bun 1.4.4, `runtime/opencode/server.ts`,
   `events.persist: true` in `runtime/opencode/options.ts`. A fresh session has
   empty history. Submit `msg_fixture463replay` once. Hold the provider after
@@ -40,9 +41,16 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
 - **Usage.** Sequence 10 is `session.step.ended` (10 input, 1 output, zero
   fixture cost); 11 is `session.execution.succeeded`. `durableUsageEvent`
   binds the source to the assistant. Removing the price raises
-  `UnknownUsagePriceError`. The fixture rejects missing, foreign, skipped or
-  mis-versioned rows and incorrect sync markers. These checks describe this
-  bounded transcript, not general guarantees of the production reader.
+  `UnknownUsagePriceError`, leaving the cursor unacknowledged so the unknown
+  step retains its hold. Product replay and the fixture now share
+  `src/durable-event-contract.ts`: supported durable versions are v1/v2,
+  v2 is expected for instructions updated and tool success/failure, event
+  envelopes/IDs/sessions match, sequences are contiguous from the cursor,
+  sync markers are exact and final, and a terminal execution must follow an
+  explicit `session.execution.started` (including suffix replays via stored
+  fences). Gaps, malformed events, version drift and ordering failures raise
+  typed `DurableLogUnreplayable`. A non-user interruption remains a terminal
+  fence with `terminalOutcome` unset, so it does not confirm a user stop.
 - **Light SDK (separate workerd receipt).** The contract test submits
   `msg_aboiteau-hybrid-receipt-probe` once through `OpenCodeHarness`. The
   fixture holds the first provider entry, aborts `session.log({follow:true})`
@@ -151,3 +159,31 @@ revoke a dispatched callback, establish provenance for a request first seen
 on a subsequent turn, or protect a direct runtime caller. Stopped and
 unresolved request markers have no time-based expiry. Reconciliation,
 upstream invalidation, light cancellation and image qualification remain open.
+
+## Shared contract and launch guard · PORT-5b1-COMPAT
+
+The shared pure validator `src/durable-event-contract.ts` is used by
+`durableUsageEvent`, `replayLogLocked`, and the fixture's `checkLog`. It
+rejects future or type-mismatched durable versions, malformed or foreign
+events, duplicate IDs, cursor gaps, rows after `log.synced`, inexact sync
+watermarks, and terminals without a preceding start. A terminal-only suffix
+is accepted only when stored execution state already carries the start fence.
+Unknown price still throws `UnknownUsagePriceError` instead of becoming zero
+or an unreplayable session.
+
+`scripts/portability/runtime-guard.ts` reuses `verifyMatrix` and
+`verifyGraph` from the compatibility matrix, including the runtime lock digest,
+installed package versions and license/assets checks. `runtime/opencode/server.ts`
+runs `verifyRuntimeInstall()` in its dependencies stage before importing
+OpenCode or Effect, so drift exits 69 without a ready server or session
+creation. Coverage differs by profile:
+
+| Profile | Launch guard exercised | Limit |
+| --- | --- | --- |
+| Direct native host process | Fixture `preflight()` rejects graph/version drift before spawn; `server.ts` rechecks the actual runtime install at startup | Local Darwin arm64 verification only; Linux image and Stow driver not rerun |
+| Light workerd harness | Fixture `preflight()` checks the root, runtime and harness graphs plus installed SDK rows before launching the Node harness | Does not execute `server.ts`; no in-process server guard or cancellation coverage |
+| Container image | `server.ts` executes the same guard when the control server starts OpenCode; `Dockerfile`/`.dockerignore` copy the guard, matrix and package checker; container/linux staging lists include them | Image not rebuilt or run here; Linux image digest remains a reference from the earlier episode |
+
+The guard is not a pin change and does not claim upstream revocation,
+machine-loss durability or #456 authority. #455/#452 holds remain; the
+current store stays authoritative.

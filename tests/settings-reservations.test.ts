@@ -186,7 +186,7 @@ test("portable accounting replays a durable usage report after reopen without do
       type: "session.usage.recorded",
       id: "event-durable-1",
       created: Date.now(),
-      durable: { seq: 4 },
+      durable: { aggregateID: "session-durable", seq: 4, version: 1 },
       data: {
         sessionID: "session-durable",
         assistantMessageID: "message-durable",

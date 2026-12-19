@@ -241,7 +241,7 @@ it("retains valid terminal usage evidence without reporting the same tokens twic
     const usage = new ConversationUsage({
       conversationID, key: () => key, store, settings: { fetch: settingsFetch },
       withClient: async task => task({ experimental: { session: { async *log() {
-        yield { type: "session.step.ended", id: "evt", created: Date.now(), durable: { seq: 1, aggregateID: sessionID },
+        yield { type: "session.step.ended", id: "evt", created: Date.now(), durable: { seq: 1, aggregateID: sessionID, version: 1 },
           data: { sessionID, assistantMessageID: "msg", cost: 0, tokens: { input: 20, output: 5 } } }
         yield { type: "log.synced", seq: 1, aggregateID: sessionID }
       } } } }),

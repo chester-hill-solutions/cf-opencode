@@ -1,4 +1,5 @@
 /** Validation and conversion for OpenCode's durable usage events. */
+import { validateDurableEvent } from "./durable-event-contract"
 
 /** A billable provider event arrived without a price. The amount is unknown, not zero. */
 export class UnknownUsagePriceError extends Error {
@@ -38,12 +39,14 @@ function usageDate(created: unknown): string {
   return date.toISOString().slice(0, 10)
 }
 
-function usageIdentity(event: Record<string, unknown>, sessionID: unknown, expectedSessionID: string) {
-  const seq = (event.durable as Record<string, unknown> | undefined)?.seq
-  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) throw new Error("durable event sequence is unreadable")
-  if (typeof sessionID !== "string" || sessionID !== expectedSessionID) throw new Error("durable event session does not match")
-  if (typeof event.id !== "string" || !event.id) throw new Error("durable usage event id is unreadable")
-  return { seq, sessionID, sourceID: event.id, date: usageDate(event.created) }
+function usageIdentity(event: Record<string, unknown>, expectedSessionID: string) {
+  const validated = validateDurableEvent(event, expectedSessionID)
+  return {
+    seq: validated.seq,
+    sessionID: expectedSessionID,
+    sourceID: validated.id,
+    date: usageDate(validated.raw.created),
+  }
 }
 
 function validTokens(value: unknown): value is { input: number; output: number } {
@@ -84,7 +87,7 @@ export function durableUsageEvent(raw: unknown, expectedSessionID: string): Dura
   const event = raw as Record<string, unknown>
   if (typeof event.type !== "string" || !USAGE_EVENT_TYPES.has(event.type)) return undefined
   const data = event.data as Record<string, unknown> | undefined
-  const identity = usageIdentity(event, data?.sessionID, expectedSessionID)
+  const identity = usageIdentity(event, expectedSessionID)
   const totals = usageTotals(event.type, data?.cost, data?.tokens, identity.sourceID)
   if (!totals) return undefined
   return { ...identity, ...totals, ...usageMessage(data?.assistantMessageID) }

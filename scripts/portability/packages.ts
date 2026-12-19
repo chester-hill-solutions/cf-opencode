@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import matrix from "./matrix.json"
+import matrix from "./matrix.json" with { type: "json" }
 
 export interface Graph {
   root: string
@@ -65,12 +65,13 @@ function checkStow(lock: string, version: string) {
   }
 }
 
-export function verifyGraph(graph: Graph) {
-  const lock = join(graph.root, "bun.lock")
+/** Verify a graph at its matrix root or at an explicit absolute install root. */
+export function verifyGraph(graph: Graph, root = graph.root) {
+  const lock = join(root, "bun.lock")
   digest(lock, graph.lockSha256)
-  const manifest = join(graph.root, "package.json")
+  const manifest = join(root, "package.json")
   const { dependencies } = JSON.parse(input(manifest).toString())
-  const installed = join(graph.root, "node_modules")
+  const installed = join(root, "node_modules")
   for (const name of new Set([...Object.keys(dependencies), ...Object.keys(graph.allowed)])) {
     const expected = graph.allowed[name]
     if (!expected || !Object.hasOwn(dependencies, name)) {

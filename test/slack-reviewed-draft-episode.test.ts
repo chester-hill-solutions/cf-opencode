@@ -105,15 +105,18 @@ async function setup() {
   async function appendUsageTurn(message: Record<string, unknown>) {
     const response = usageLogResponse("https://container/api/experimental/session/ses_existing/log?after=0", "ses_existing", [message])
     const lines = (await response.text()).split("\n")
+    const offset = usageSequence
+    let next = usageSequence
     for (const line of lines) {
       if (!line.startsWith("data: ")) continue
       const entry = JSON.parse(line.slice(6)) as Record<string, unknown>
       if (entry.type === "log.synced") continue
       const durable = entry.durable as { seq: number }
-      durable.seq += usageSequence
-      usageSequence = durable.seq
+      durable.seq += offset
+      next = Math.max(next, durable.seq)
       usageEvents.push(entry)
     }
+    usageSequence = next
   }
   async function publishReviewed(request: Request) {
     const input = await request.json<{ revision: { commit: string; tree: string; base: string; bindingID: string } }>()

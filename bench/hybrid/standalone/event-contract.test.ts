@@ -26,7 +26,10 @@ test("the verifier rejects a mismatched SDK before allocating or launching the s
     process.argv = argv
     graph.allowed["@opencode/sdk"] = original
   }
-  expect(preflight()).toMatchObject({ "bench/hybrid/harness": { "@opencode/sdk": "2.4.2" } })
+  expect(preflight()).toMatchObject({
+    "bench/hybrid/harness": { "@opencode/sdk": "2.4.2" },
+    "runtime/opencode": { "@opencode/sdk": "2.4.2" },
+  })
 })
 
 test("pinned native stream replay is distinct from the blocked late approval", () => {

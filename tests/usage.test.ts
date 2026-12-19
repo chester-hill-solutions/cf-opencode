@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { DurableLogUnreplayable } from "../src/durable-event-contract"
 import { durableUsageEvent, reconcileUsageCost, UnknownUsagePriceError } from "../src/usage"
 
 const event = (overrides: Record<string, unknown> = {}) => ({
   id: "evt-1",
   type: "session.step.ended",
   created: Date.UTC(2026, 10, 11),
-  durable: { seq: 4 },
+  durable: { aggregateID: "ses_1", seq: 4, version: 1 },
   data: {
     sessionID: "ses_1",
     assistantMessageID: "msg_1",
@@ -36,7 +37,7 @@ describe("durable usage events", () => {
   test("returns undefined for nonusage durable rows", () => {
     expect(durableUsageEvent({
       type: "session.execution.succeeded",
-      durable: { seq: 2 },
+      durable: { aggregateID: "ses_1", seq: 2, version: 1 },
       data: { sessionID: "ses_1" },
     }, "ses_1")).toBeUndefined()
   })
@@ -62,9 +63,14 @@ describe("durable usage events", () => {
     expect(durableUsageEvent({ ...failed, data: { ...data, cost: 0 } }, "ses_1")).toBeUndefined()
   })
 
-  test("rejects malformed identity, sequence, or totals", () => {
+  test("rejects malformed identity, sequence, version, or totals", () => {
     expect(() => durableUsageEvent(event({ id: "" }), "ses_1")).toThrow()
-    expect(() => durableUsageEvent(event({ durable: { seq: 0 } }), "ses_1")).toThrow()
+    expect(() => durableUsageEvent(event({ durable: { aggregateID: "ses_1", seq: 0, version: 1 } }), "ses_1")).toThrow()
+    expect(() => durableUsageEvent(event({ durable: { aggregateID: "ses_1", seq: 4, version: 3 } }), "ses_1"))
+      .toThrow(DurableLogUnreplayable)
+    expect(() => durableUsageEvent(event({ durable: { aggregateID: "ses_1", seq: 4, version: 2 } }), "ses_1"))
+      .toThrow(/unsupported durable version/)
+    expect(() => durableUsageEvent(event({ durable: { aggregateID: "other", seq: 4, version: 1 } }), "ses_1")).toThrow()
     expect(() => durableUsageEvent(event({ data: { ...event().data, cost: Number.NaN } }), "ses_1")).toThrow()
     expect(() => durableUsageEvent(event(), "ses_other")).toThrow()
   })

@@ -25,7 +25,7 @@ function invocation(text: string, inboxID: string) {
   ]
   return events.map(([type, data], i) => ({
     type: "session." + type, id: "evt_" + i, data: { sessionID, ...data },
-    durable: { aggregateID: sessionID, seq: baseline + i + 1 },
+    durable: { aggregateID: sessionID, seq: baseline + i + 1, version: type === "instructions.updated" ? 2 : 1 },
   }))
 }
 
