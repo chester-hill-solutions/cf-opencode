@@ -255,12 +255,21 @@ the verified Conversation identity and sends it with the repository receipt to
 the loopback admission command before launch; the loopback host forwards that
 call through [`controller-client.ts`](controller-client.ts) to the
 authenticated [`controller-service.ts`](controller-service.ts) module owning
-the controller root. Continuity resolves the registered association directly
-from that same controller root and refuses when it is absent. The hosted
-Worker deployment still has no controller filesystem binding and no production
-controller service; the mapping is never stored in Worker, Durable Object or
-D1 storage. Focused checks are `bun test
-tests/repository-controller-service.test.ts tests/repository-store-map.test.ts`.
+the controller root. Continuity and the fresh reader accept either the local
+trusted-root resolver or the authenticated controller resolver. The
+authenticated resolver sends only verified identity and binding through
+`controller-client resolve`, accepts only the strict opaque `storeID` and
+association digest (never a directory path), and then opens only
+`<trusted stores root>/stores/<storeID>` after UUID, real-directory and
+owner-marker validation; it never reads `store-map.json`, admits or
+provisions. The rehearsal's fresh child reader and joined fixture use that
+authenticated path with local controller root, loopback endpoint and bearer
+token configuration; the direct local resolver remains for in-process
+controller/store-map tests. The hosted Worker deployment still has no
+controller filesystem binding and no production controller service; the
+mapping is never stored in Worker, Durable Object or D1 storage. Focused
+checks are `bun test tests/repository-controller-service.test.ts
+tests/repository-store-map.test.ts`.
 Resuming with the same verified identity and binding
 reuses the existing association: seeding reuses an existing HEAD only while it
 equals the original source, an advanced or different tree refuses without

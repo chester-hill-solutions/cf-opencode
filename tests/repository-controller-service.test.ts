@@ -18,7 +18,8 @@ import {
 import {
   startObjectiveControllerService, type ObjectiveControllerService,
 } from "../scripts/repository-runtime/controller-service"
-import { storeBinding } from "../scripts/repository-runtime/store-map"
+import { startObjectiveReaderProcess } from "../scripts/repository-runtime/reader-process"
+import { authenticatedObjectiveStoreResolver, storeBinding } from "../scripts/repository-runtime/store-map"
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const refused = /Objective store unavailable/
@@ -280,6 +281,82 @@ test("requires explicit authorized replacement and retains the prior association
   })).rejects.toThrow(/replacement is not authorized/)
   expect((await fixture.client.associations()).sequence).toBe(2)
 }), 20_000)
+
+test("authenticated resolver uses only the service response and trusted store root", () => serviceFixture(async fixture => {
+  const [who, receipt] = [identity(), repository()]
+  const binding = storeBinding(receipt)
+  const admitted = await fixture.client.admit({ identity: who, repository: receipt })
+  const resolver = authenticatedObjectiveStoreResolver(fixture.controller, fixture.client)
+  await expect(resolver.resolve(who, binding)).resolves.toEqual({
+    storeID: admitted.storeID,
+    directory: join(fixture.controller, "stores", admitted.storeID),
+    associationSHA256: admitted.associationSHA256,
+  })
+  for (const change of [{ ownerHash: digest("other") }, { turnID: "turn_other" }, { tenantID: "other" }]) {
+    await expect(resolver.resolve({ ...who, ...change }, binding)).rejects.toThrow(refused)
+  }
+  await expect(resolver.resolve(who, { ...binding, baseCommit: "b".repeat(40) })).rejects.toThrow(/mapping is absent/)
+
+  const wrongToken = createObjectiveControllerClient({
+    endpoint: fixture.service.endpoint, token: randomBytes(32).toString("base64url"),
+  })
+  const unauthorized = authenticatedObjectiveStoreResolver(fixture.controller, wrongToken)
+  const failure = await unauthorized.resolve(who, binding).then(() => undefined, (error: unknown) => error)
+  expect(failure).toBeInstanceOf(ObjectiveControllerStatusError)
+  expect(failure).toMatchObject({ code: "status", status: 401 })
+
+  const malformed = authenticatedObjectiveStoreResolver(fixture.controller, {
+    resolve: async () => ({ storeID: admitted.storeID, associationSHA256: admitted.associationSHA256, directory: "/tmp/leak" }),
+  })
+  await expect(malformed.resolve(who, binding)).rejects.toThrow(/resolution response is malformed/)
+  const traversal = authenticatedObjectiveStoreResolver(fixture.controller, {
+    resolve: async () => ({ storeID: "../archive", associationSHA256: admitted.associationSHA256 }),
+  })
+  await expect(traversal.resolve(who, binding)).rejects.toThrow(/resolution response is malformed/)
+  const ownerMarker = join(fixture.controller, "stores", admitted.storeID, "objective-owner", "owner.json")
+  const original = await readFile(ownerMarker, "utf8")
+  const other = await fixture.client.admit({ identity: identity(), repository: receipt })
+  await writeFile(ownerMarker, await readFile(
+    join(fixture.controller, "stores", other.storeID, "objective-owner", "owner.json"), "utf8"))
+  await expect(resolver.resolve(who, binding)).rejects.toThrow(/store owner does not match/)
+  await writeFile(ownerMarker, original)
+  for (const invalid of [null, {}, { ...who, extra: true }]) {
+    await expect(resolver.resolve(invalid, binding)).rejects.toThrow(/mapping input is malformed/)
+  }
+}), 20_000)
+
+test("fresh reader process resolves through the authenticated controller and refuses unauthorized reads", () =>
+  serviceFixture(async fixture => {
+    const [who, receipt] = [identity(), repository()]
+    const admitted = await fixture.client.admit({ identity: who, repository: receipt })
+    const reader = await startObjectiveReaderProcess({
+      root: fixture.controller, endpoint: fixture.service.endpoint, token: fixture.token,
+    })
+    try {
+      const pid = await reader.open(who, receipt)
+      expect(pid).not.toBe(process.pid)
+    } finally { await reader.close() }
+
+    const refused = await startObjectiveReaderProcess({
+      root: fixture.controller, endpoint: fixture.service.endpoint, token: fixture.token,
+    })
+    try {
+      await expect(refused.open({ ...who, ownerHash: digest("revoked-owner") }, receipt))
+        .rejects.toThrow(/Objective store unavailable: mapping is absent/)
+    } finally { await refused.close() }
+
+    const unauthorized = await startObjectiveReaderProcess({
+      root: fixture.controller, endpoint: fixture.service.endpoint, token: randomBytes(32).toString("base64url"),
+    })
+    try {
+      await expect(unauthorized.open(who, receipt)).rejects.toThrow(/Objective controller request refused/)
+    } finally { await unauthorized.close() }
+
+    const associations = await fixture.client.associations()
+    expect(associations.sequence).toBe(1)
+    expect(associations.entries).toHaveLength(1)
+    expect(associations.entries[0]?.storeID).toBe(admitted.storeID)
+  }), 30_000)
 
 function typedError(error: unknown): ObjectiveControllerError {
   expect(error).toBeInstanceOf(ObjectiveControllerError)

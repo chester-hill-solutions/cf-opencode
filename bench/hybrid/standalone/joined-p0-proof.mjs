@@ -20,16 +20,19 @@ import { orders, pilot } from "../../../integrations/harness/objective-spec.ts"
 import { captureWorkspaceSource } from "../../../workspace-source-checkpoint.ts"
 import { createObjectiveControllerClient } from "../../../scripts/repository-runtime/controller-client.ts"
 import { startObjectiveControllerService } from "../../../scripts/repository-runtime/controller-service.ts"
-import { openContinuity, openRecovery } from "../../../scripts/repository-runtime/continuity.ts"
-import { storeBinding } from "../../../scripts/repository-runtime/store-map.ts"
+import { openContinuity } from "../../../scripts/repository-runtime/continuity.ts"
+import { startObjectiveReaderProcess } from "../../../scripts/repository-runtime/reader-process.ts"
+import { authenticatedObjectiveStoreResolver, storeBinding } from "../../../scripts/repository-runtime/store-map.ts"
 import { capture, freezeChecker, independentChecker } from "../../../scripts/repository-runtime/check.ts"
-import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import {
+  openStandaloneWorkspaceLedger, StandaloneLedgerStaleGenerationError,
+} from "../../../scripts/standalone-workspace-ledger.ts"
 import { readWorkspaceHead, readWorkspaceRevision } from "../../../runtime/stow/workspace.mjs"
 import { restoreWorkspaceObjects } from "../storage/backup.mjs"
 import { startNativeWorkspaceStore } from "../storage/native-service.mjs"
 import { memoryApi } from "../storage/workspace-test-helpers.mjs"
 import { workspacePhase } from "../storage/workspace-api.mjs"
-import { acquire, bind } from "../storage/workspace-lifetime.ts"
+import { acquireLedgerWorkspace, bindLedgerWorkspace } from "../storage/ledger-workspace-lifetime.ts"
 import { registeredTools } from "../harness/scoped-tool-fixture.ts"
 import {
   StaleFenceError, beginOperation, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
@@ -128,7 +131,10 @@ async function admitJoinedStore(controller, identity, receipt) {
     ]) {
       await assert.rejects(client.resolve({ identity: changed, binding }), /Objective store unavailable/)
     }
-    return { service, admitted, resolved, binding, storeDir: join(controller, "stores", admitted.storeID) }
+    return {
+      service, client, token, endpoint: service.endpoint,
+      admitted, resolved, binding, storeDir: join(controller, "stores", admitted.storeID),
+    }
   } catch (error) {
     await service.close()
     throw error
@@ -178,11 +184,13 @@ async function retainUnknownOperation(authority, fence, conversationID, operatio
   return { effectState: effect?.state, unknownReason: effect?.unknownReason, receipt: reconciled.receipt }
 }
 
-async function verifyRecovery(controller, identity, receipt, source, selection, later, context) {
-  const recovery = await openRecovery(controller, identity, receipt)
+async function verifyRecovery(controller, auth, identity, receipt, source, selection, later, context) {
+  const reader = await startObjectiveReaderProcess({ root: controller, endpoint: auth.endpoint, token: auth.token })
   try {
+    const pid = await reader.open(identity, receipt)
+    assert.notEqual(pid, process.pid)
     const patch = Buffer.from(source.captured).toString("base64")
-    const first = await recovery.recover({ snapshot: source.snapshot, selection, patch })
+    const first = await reader.recover({ snapshot: source.snapshot, selection, patch })
     assert.equal(first.status, "committed")
     assert.equal(first.operationID, selection.operationID)
     assert.equal(first.parentRevision, selection.parentRevision)
@@ -190,7 +198,10 @@ async function verifyRecovery(controller, identity, receipt, source, selection, 
     assert.equal(first.head, later)
     assert.equal(first.recoveryWrites, 0)
     assert.deepEqual(first.check, { checker: context.checker, pass: true })
-    const repeated = await recovery.recover({ snapshot: source.snapshot, selection, patch })
+    assert.deepEqual(Object.keys(first).sort(), [
+      "check", "head", "operationID", "parentRevision", "recoveryWrites", "revisionID", "status",
+    ])
+    const repeated = await reader.recover({ snapshot: source.snapshot, selection, patch })
     assert.deepEqual(repeated, first)
     const refusals = [
       ["same-bytes-substitution", { selection: { ...selection, revisionID: later } }, /Different selection/],
@@ -204,24 +215,38 @@ async function verifyRecovery(controller, identity, receipt, source, selection, 
     ]
     const refused = []
     for (const [name, change, pattern] of refusals) {
-      await assert.rejects(recovery.recover({ snapshot: source.snapshot, selection, patch, ...change }), pattern)
+      await assert.rejects(reader.recover({ snapshot: source.snapshot, selection, patch, ...change }), pattern)
       refused.push(name)
     }
-    return { status: first.status, recoveryWrites: first.recoveryWrites, repeatedStable: true, refused }
+    return { status: first.status, recoveryWrites: first.recoveryWrites, repeatedStable: true, refused, freshProcess: true }
   } finally {
-    await recovery.close()
+    await reader.close()
   }
 }
 
-async function verifyIdentityRefusals(controller, identity, receipt) {
+async function verifyIdentityRefusals(controller, auth, identity, receipt) {
   const refused = []
-  for (const [name, changed] of [
-    ["revoked-owner", { ...identity, ownerHash: digest("revoked-owner") }],
-    ["changed-turn", { ...identity, turnID: "turn_" + randomUUID() }],
-    ["changed-approval", { ...identity, approvalSHA256: digest("changed-approval") }],
-  ]) {
-    await assert.rejects(openRecovery(controller, changed, receipt), /Objective store unavailable: mapping is absent/)
-    refused.push(name)
+  const reader = await startObjectiveReaderProcess({ root: controller, endpoint: auth.endpoint, token: auth.token })
+  try {
+    for (const [name, changed] of [
+      ["revoked-owner", { ...identity, ownerHash: digest("revoked-owner") }],
+      ["changed-turn", { ...identity, turnID: "turn_" + randomUUID() }],
+      ["changed-approval", { ...identity, approvalSHA256: digest("changed-approval") }],
+    ]) {
+      await assert.rejects(reader.open(changed, receipt), /Objective store unavailable: mapping is absent/)
+      refused.push(name)
+    }
+  } finally {
+    await reader.close()
+  }
+  const unauthorized = await startObjectiveReaderProcess({
+    root: controller, endpoint: auth.endpoint, token: randomBytes(32).toString("base64url"),
+  })
+  try {
+    await assert.rejects(unauthorized.open(identity, receipt), /Objective controller request refused/)
+    refused.push("unauthorized-token")
+  } finally {
+    await unauthorized.close()
   }
   return refused
 }
@@ -267,6 +292,7 @@ export async function runJoinedP0Proof() {
     const fullPlan = { ...plan, runID: pilot.runID, tenantID: pilot.tenantID, agentID: pilot.agentID, repository: receipt }
     const admitted = await admitJoinedStore(controller, identity, receipt)
     service = admitted.service
+    const resolver = authenticatedObjectiveStoreResolver(controller, admitted.client)
     assert.equal(admitted.admitted.storeID, admitted.resolved.storeID)
     assert.equal(admitted.binding.workingBranch, plan.branch)
     await provisionFencedAuthority(fenceDir)
@@ -275,7 +301,7 @@ export async function runJoinedP0Proof() {
     const fence = { scope: owner.scope, generation: owner.generation, ownerNonce: owner.ownerNonce }
     const operationID = fullPlan.turnID + ":patch_contract"
     const reviewer = await independentChecker()
-    continuity = await openContinuity(controller, run, fullPlan, true)
+    continuity = await openContinuity(resolver, run, fullPlan, true)
     const operation = await recordJoinedOperation(authority, fence, fullPlan, plan.key, operationID, continuity, source.snapshot)
     const selection = operation.selection
     const workspaceID = randomUUID()
@@ -290,10 +316,13 @@ export async function runJoinedP0Proof() {
     const unknownConversation = plan.key + ":unknown"
     const unknownOperation = fullPlan.turnID + ":unknown_usage"
     const unknown = await retainUnknownOperation(authority, fence, unknownConversation, unknownOperation)
-    const recovery = await verifyRecovery(controller, identity, receipt, source, selection, later, {
+    const associationsBefore = await admitted.client.associations()
+    const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, {
       checker: check.checker,
     })
-    const identityRefused = await verifyIdentityRefusals(controller, identity, receipt)
+    assert.deepEqual(await admitted.client.associations(), associationsBefore)
+    const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
+    assert.deepEqual(await admitted.client.associations(), associationsBefore)
     await authority.close()
     authority = undefined
     const fenceEvidence = await fenceControls(fenceDir, "joined-p0-scope", owner, fullPlan, unknownConversation)
@@ -305,10 +334,14 @@ export async function runJoinedP0Proof() {
       cacheRoot: join(import.meta.dir, "../storage"), dataDir: join(ownerRoot, "data"),
       cacheDir: join(ownerRoot, "cache"), generation: 2,
     })
-    const ownerStore = { transaction: run => ledger.transaction(run) }
-    const acquired = await acquire(ownerStore, 0)
+    const ownerStore = {
+      get fence() { return ledger.fence },
+      transaction: (run, current, expectedFence) => ledger.transaction(run, current, expectedFence),
+    }
+    const acquired = await acquireLedgerWorkspace(ownerStore)
+    assert.equal(acquired.generation, ledger.fence.generation)
     let disconnects = 0
-    let handle = bind(ownerStore, acquired.generation, () => { disconnects++ })
+    let handle = bindLedgerWorkspace(ownerStore, acquired, () => { disconnects++ })
     let mode = "normal"
     const guardedApi = {
       ...stow.objects,
@@ -404,16 +437,25 @@ export async function runJoinedP0Proof() {
     assert.equal(candidateRead.text, JSON.stringify({ unit: "mill", scale: 999 }) + "\n")
     assert.equal(candidateRead.executable, true)
 
-    // #464 Stow ownership generation change refuses the prior handle without moving head.
-    const takeover = await acquire(ownerStore, acquired.generation)
+    // #464 Stow ownership generation change through the production ledger fence
+    // refuses the prior handle without moving head.
+    await ledger.close()
+    ledger = await openStandaloneWorkspaceLedger(ownerRoot)
+    const takeover = await acquireLedgerWorkspace(ownerStore)
     assert.equal(takeover.generation, acquired.generation + 1)
-    await assert.rejects(handle.effect(async () => assert.fail("stale workspace write")), /stale generation/)
-    await assert.rejects(handle.dispose(), /stale generation/)
+    assert.equal(takeover.generation, ledger.fence.generation)
+    assert.notEqual(takeover.ownerNonce, acquired.ownerNonce)
+    await assert.rejects(handle.effect(async () => assert.fail("stale workspace write")),
+      error => error instanceof StandaloneLedgerStaleGenerationError)
+    await assert.rejects(handle.dispose(), error => error instanceof StandaloneLedgerStaleGenerationError)
     assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
     assert.equal(stow.api.writeCount(), writesAfterDiscard)
-    handle = bind(ownerStore, takeover.generation, () => { disconnects++ })
+    handle = bindLedgerWorkspace(ownerStore, takeover, () => { disconnects++ })
     tools = await registeredTools(pluginFor())
-    const ownership = { before: acquired.generation, after: takeover.generation, staleHandleRejected: true }
+    const ownership = {
+      before: acquired.generation, after: takeover.generation, staleHandleRejected: true,
+      seam: "standalone-ledger-fence",
+    }
 
     // #485 unknown receipt and #464 terminal disposal.
     mode = "lose"

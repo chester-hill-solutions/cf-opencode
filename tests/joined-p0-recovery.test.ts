@@ -19,14 +19,14 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   expect(proof.check).toMatchObject({ pass: true, signed: true })
   expect(proof.check.tree).toBe(proof.review.selectedTree)
   expect(proof.recovery).toMatchObject({
-    status: "committed", recoveryWrites: 0, repeatedStable: true,
+    status: "committed", recoveryWrites: 0, repeatedStable: true, freshProcess: true,
   })
   expect(proof.recovery.refused).toEqual(expect.arrayContaining([
     "same-bytes-substitution", "wrong-operation", "wrong-parent",
     "changed-turn", "changed-objective", "changed-approval", "changed-tree", "changed-patch",
   ]))
   expect(proof.recovery.identityRefusals).toEqual(expect.arrayContaining([
-    "revoked-owner", "changed-turn", "changed-approval",
+    "revoked-owner", "changed-turn", "changed-approval", "unauthorized-token",
   ]))
 
   // #464/#459 fencing: original operation settled once; unknown hold/effect retained; stale fence refused.
@@ -36,7 +36,11 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
     operationSettled: true, operationRetirement: true,
     unknown: { state: "unknown", reason: "provider response unavailable" },
   })
-  expect(proof.ownership).toEqual({ before: 1, after: 2, staleHandleRejected: true })
+  expect(proof.ownership).toMatchObject({
+    staleHandleRejected: true, seam: "standalone-ledger-fence",
+  })
+  expect(proof.ownership.before).toBeGreaterThanOrEqual(1)
+  expect(proof.ownership.after).toBe(proof.ownership.before + 1)
 
   // #485/#464: exact conflict/discard, terminal disposal and clean restore of the joined selection.
   expect(proof.conflict).toMatchObject({

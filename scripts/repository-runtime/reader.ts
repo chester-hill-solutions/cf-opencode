@@ -1,13 +1,24 @@
 import { createInterface } from "node:readline"
+import { createObjectiveControllerClient } from "./controller-client"
 import { openRecovery } from "./continuity"
 import type { Recovery } from "./continuity"
+import { authenticatedObjectiveStoreResolver } from "./store-map"
 
 // Fresh-process reader for the private recovery rehearsal. It receives only
-// the controller root (its own configuration) and the verified Conversation
-// identity plus repository binding. It never receives a store path.
-const configuredController = process.env.OBJECTIVE_CONTROLLER_ROOT
-if (!configuredController) throw new Error("Missing objective controller root")
-const controller: string = configuredController
+// local controller configuration (the trusted store root plus the loopback
+// endpoint and bearer token) and the verified Conversation identity plus
+// repository binding. It resolves the opaque store ID through the
+// authenticated controller service and never receives a store path.
+const configuredRoot = process.env.OBJECTIVE_CONTROLLER_ROOT
+const configuredEndpoint = process.env.OBJECTIVE_CONTROLLER_ENDPOINT
+const configuredToken = process.env.OBJECTIVE_CONTROLLER_TOKEN
+if (!configuredRoot || !configuredEndpoint || !configuredToken) {
+  throw new Error("Missing objective controller configuration")
+}
+const controller = authenticatedObjectiveStoreResolver(
+  configuredRoot,
+  createObjectiveControllerClient({ endpoint: configuredEndpoint, token: configuredToken }),
+)
 let reader: Awaited<ReturnType<typeof openRecovery>> | undefined
 
 function reply(id: unknown, value: unknown) {
