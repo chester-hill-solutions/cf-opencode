@@ -63,6 +63,8 @@ export interface MessageRequest {
   text: string
   /** Optional context, constraints and acceptance for one independent turn. */
   workOrder?: unknown
+  /** Optional structured, versioned delegation envelope (R1-4f). */
+  delegation?: unknown
   delivery?: "queue" | "steer" | "interrupt"
   replaceQueue?: boolean
   user?: string

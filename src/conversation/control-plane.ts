@@ -7,7 +7,7 @@ import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnsw
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
 import { browserAccess, browserAnswer, browserQuestionTurn, permissionScope } from "./browser-questions"
 import { slackConnected } from "./turn-list"
-import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
+import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, validAnswerIdempotencyKey, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
 import {
@@ -23,6 +23,8 @@ import {
   type PermissionDecisionStorage,
 } from "../accountability/permission-receipts"
 import { actionLabel, bounded } from "../accountability/redact"
+import { AnswerKeyedGate, answerDecisionSummary, answerReceiptActor, beginKeyedIntent, clearAnswerIntent, finalizeAcceptedAnswerSafely, priorAnswerReceipt } from "./answer-receipts"
+import { callerFromRequest, type TrustedCaller } from "../caller-context"
 import {
   UNKNOWN_APPROVAL, approvalContextForBrowser, type PermissionApprovalContext,
 } from "./approval-context"
@@ -166,6 +168,15 @@ function answerInput(body: unknown, browser?: BrowserQuestionAccess): QuestionAn
     (answerObject(answer) ? { kind: "question", answer: answer as FormAnswer, turnID } : undefined)
 }
 
+function answerBody(body: unknown, browser?: BrowserQuestionAccess):
+  { ok: false; response: Response } | { ok: true; input: QuestionAnswer; answerKey?: string } {
+  const rawKey = answerObject(body) ? body.idempotencyKey : undefined
+  if (rawKey !== undefined && !validAnswerIdempotencyKey(rawKey)) return { ok: false, response: Response.json({ error: "invalid_idempotencyKey" }, { status: 400 }) }
+  const input = answerInput(body, browser)
+  if (!input) return { ok: false, response: Response.json({ error: "answer or decision is required" }, { status: 400 }) }
+  return { ok: true, input, answerKey: typeof rawKey === "string" ? rawKey : undefined }
+}
+
 function secretForm(form: Form): boolean {
   return form.fields.some(isSecretField)
 }
@@ -229,6 +240,7 @@ function answerError(error: unknown): Response {
 export class ConversationControlPlane {
   private cached?: string
   private tokenFlight?: Promise<string>
+  private readonly answerGate = new AnswerKeyedGate()
 
   private readonly repositoryInspection: ConversationRepositoryInspection
 
@@ -300,9 +312,10 @@ export class ConversationControlPlane {
 
   questionHandlers(request: Request) {
     const access = browserAccess(request)
+    const caller = callerFromRequest(request)
     return {
       questions: () => this.onQuestions(access),
-      answer: (id: string, body: unknown) => this.answerQuestion(id, body, access),
+      answer: (id: string, body: unknown) => this.answerQuestion(id, body, access, caller),
     }
   }
 
@@ -346,30 +359,59 @@ export class ConversationControlPlane {
    * pending check decides, so a second answer from HTTP or Slack is
    * `409 not_pending` rather than a second reply.
    */
-  async answerQuestion(requestID: string, body: unknown, browser?: BrowserQuestionAccess): Promise<Response> {
+  async answerQuestion(requestID: string, body: unknown, browser?: BrowserQuestionAccess, caller?: TrustedCaller): Promise<Response> {
     const state = await this.options.store.get()
     if (browserBlocked(state, browser)) return slackQuestionsBlocked()
+    const parsed = answerBody(body, browser)
+    if (!parsed.ok) return parsed.response
+    const run = async () => this.answerParsed({
+      state: await this.options.store.get(), requestID, parsed, browser, caller,
+    })
+    return parsed.answerKey ? this.answerGate.run(JSON.stringify([requestID, parsed.answerKey]), run) : run()
+  }
+  private async answerParsed(input2: {
+    state: ConversationState; requestID: string; parsed: { input: QuestionAnswer; answerKey?: string };
+    browser?: BrowserQuestionAccess; caller?: TrustedCaller
+  }): Promise<Response> {
+    const { state, requestID, browser, caller } = input2
+    const { input, answerKey } = input2.parsed
+    const scope = this.options.conversationID ?? "conversation"
+    const actor = answerReceiptActor(caller)
+    const turnID = input.turnID ?? state.turnID ?? null
+    const prior = await priorAnswerReceipt({ storage: this.options.storage, scope, requestID, answerKey, input, actor })
+    if (prior.response) return prior.response
     if (!state.sessionID) return questionConflict("stale")
-    const input = answerInput(body, browser)
-    if (!input) return Response.json({ error: "answer or decision is required" }, { status: 400 })
-    const owner = { sessionID: state.sessionID, turnID: input.turnID, browser }
+    const intent = await beginKeyedIntent({
+      storage: this.options.storage, scope, requestID, answerKey, requestDigest: prior.requestDigest,
+      actor, turnID, sessionID: state.sessionID,
+    })
+    if (!intent) return Response.json({ ok: false, error: "answer_ack_unavailable" }, { status: 503 })
+    const submitted = await this.submitAnswer(requestID, input, { sessionID: state.sessionID, turnID: input.turnID, browser })
+    if (!submitted.ok) {
+      if (answerKey) await clearAnswerIntent(this.options.storage, requestID, answerKey).catch(() => undefined)
+      return submitted.response
+    }
+    return finalizeAcceptedAnswerSafely({ storage: this.options.storage, stateTurnID: state.turnID, scope, requestID, turnID,
+      sessionID: state.sessionID, idempotencyKey: answerKey, requestDigest: prior.requestDigest, actor, caller,
+      response: submitted.response, decision: answerDecisionSummary(input) })
+  }
+  private async submitAnswer(requestID: string, input: QuestionAnswer, owner: QuestionOwner): Promise<{ ok: boolean; response: Response }> {
     try {
       if (input.kind === "repository_inspection") {
-        return await this.answerRepositoryInspection({ requestID, input, sessionID: state.sessionID, turnID: input.turnID, browser })
+        const response = await this.answerRepositoryInspection({ requestID, input, sessionID: owner.sessionID, turnID: input.turnID, browser: owner.browser })
+        return { ok: response.ok, response }
       }
       if (input.kind === "permission") {
-        const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner, approvalContextForBrowser(browser))
-        if (!response.ok) return response
-      } else {
-        await this.replyOwnedForm(owner, requestID, input.answer)
+        const response = await this.onPermission({ requestID, decision: input.decision, ...(input.message ? { message: input.message } : {}) }, owner, approvalContextForBrowser(owner.browser))
+        return response.ok ? { ok: true, response: new Response(null, { status: 204 }) } : { ok: false, response }
       }
-      return new Response(null, { status: 204 })
+      await this.replyOwnedForm(owner, requestID, input.answer)
+      return { ok: true, response: new Response(null, { status: 204 }) }
     } catch (error) {
-      await this.recordConflictReceipt({ requestID, input, sessionID: state.sessionID, browser, error })
-      return answerError(error)
+      await this.recordConflictReceipt({ requestID, input, sessionID: owner.sessionID, browser: owner.browser, error })
+      return { ok: false, response: answerError(error) }
     }
   }
-
   private async answerRepositoryInspection(args: {
     requestID: string
     input: Extract<QuestionAnswer, { kind: "repository_inspection" }>
@@ -386,7 +428,6 @@ export class ConversationControlPlane {
     })
     return response
   }
-
   private async recordConflictReceipt(args: {
     requestID: string
     input: QuestionAnswer

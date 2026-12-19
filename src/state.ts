@@ -23,6 +23,8 @@ import {
 
 import { parseWorkspaceControlEvent, workspaceControlEventKey, type WorkspaceControlEvent } from "./workspace-profile"
 import type { WorkOrder } from "./work-order"
+import { deleteDelegationRecord, readDelegationRecord, type DelegationRecord } from "./delegation-ledger"
+import { benignTombstone, hasBenignSlackControlHistory } from "./slack-control-provenance"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
 import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
@@ -42,6 +44,7 @@ import {
   type QueuedMessage,
 } from "./conversation-state"
 export * from "./conversation-state"
+export { hasBenignSlackControlHistory, isBenignSlackControlTombstones } from "./slack-control-provenance"
 
 
 export interface StoredEventEntry {
@@ -58,38 +61,6 @@ export interface KeyValueStorage {
 export type WorkspaceRepositorySelectionResult = {
   kind: "selected" | "existing" | "conflict" | "busy"
   binding?: WorkspaceRepositoryBinding
-}
-
-function plainRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value))
-}
-
-/** The entire current dedupe window must have trusted, explicit provenance. */
-export function hasBenignSlackControlHistory(state: ConversationState): boolean {
-  const value: unknown = state.slackControlHistory
-  if (!plainRecord(value) || Object.keys(value).sort().join(",") !== "events,kind,schemaVersion" ||
-    value.schemaVersion !== 1 || value.kind !== "benign_only" || !Array.isArray(value.events) ||
-    value.events.length < 1 || value.events.length > 200 || value.events.length !== state.seen.length) return false
-  const ids = new Set<string>()
-  return value.events.every((event: unknown, index: number) => {
-    if (!plainRecord(event) || Object.keys(event).sort().join(",") !== "command,id" ||
-      typeof event.id !== "string" || !event.id || event.id.length > 256 || /[\u0000-\u0020\u007f]/.test(event.id) ||
-      event.id !== state.seen[index] || ids.has(event.id) || typeof event.command !== "string" || !benignSlackControlCommand(event.command)) return false
-    ids.add(event.id)
-    return true
-  })
-}
-
-function benignTombstone(value: unknown): value is { schemaVersion: 1; kind: "benign_slack_control"; at: number; command: BenignSlackControlCommand } {
-  return plainRecord(value) && Object.keys(value).sort().join(",") === "at,command,kind,schemaVersion" &&
-    value.schemaVersion === 1 && value.kind === "benign_slack_control" && typeof value.at === "number" &&
-    Number.isSafeInteger(value.at) && value.at >= 0 && typeof value.command === "string" && Boolean(benignSlackControlCommand(value.command))
-}
-
-/** Only this explicit row shape may bypass the fresh-workspace storage guard. */
-export function isBenignSlackControlTombstones(value: unknown, state: ConversationState): boolean {
-  return hasBenignSlackControlHistory(state) && plainRecord(value) && Object.entries(value).every(([id, entry]) =>
-    id.length > 0 && id.length <= 256 && !/[\u0000-\u0020\u007f]/.test(id) && benignTombstone(entry))
 }
 
 function activeToolObservationTurn(state: ConversationState, turnID: string, sessionID: string): TurnRecord | undefined {
@@ -501,7 +472,7 @@ export class ConversationStore {
   }
 
   /** Record one accepted turn; key, record and retention share one write. */
-  async beginTurn(turn: TurnRecord, options: { key?: string; active?: boolean; workOrder?: WorkOrder } = {}): Promise<TurnBeginResult> {
+  async beginTurn(turn: TurnRecord, options: { key?: string; active?: boolean; workOrder?: WorkOrder; delegation?: DelegationRecord } = {}): Promise<TurnBeginResult> {
     const order = options.workOrder
     const entry: TurnRecord = order ? { ...turn, hasWorkOrder: true } : turn
     return this.serial(async () => {
@@ -515,16 +486,20 @@ export class ConversationStore {
         if (prior) return prior
         await collectExpired(this.storage, now)
       }
-      await writeState(this.storage, state, next, { workOrder: order ? { turnID: turn.id, order } : undefined, prune: true })
+      await writeState(this.storage, state, next, { workOrder: order ? { turnID: turn.id, order } : undefined, delegation: options.delegation, prune: true })
       return result
     })
   }
 
   async abandonTurn(id: string, key?: string): Promise<boolean> {
-    return this.transact((state) => {
+    const removed = await this.transact((state) => {
       const next = abandonedTurn(state, id, key)
       return next ? { next, result: true } : { result: false }
     })
+    if (!removed) return false
+    const record = await readDelegationRecord(this.storage, id)
+    if (record) await deleteDelegationRecord(this.storage, record)
+    return true
   }
 
   async transitionTurn(

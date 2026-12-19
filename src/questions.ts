@@ -29,6 +29,12 @@ export type PendingQuestion = PendingInteraction & (
 /** Longest denial note carried into the runtime; the prompt is not a chat message. */
 export const PERMISSION_FEEDBACK_MAX = 500
 
+/** Optional client token that makes one answer retry distinguishable from a lost or competing answer. */
+export const ANSWER_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9:_-]{1,128}$/
+export function validAnswerIdempotencyKey(value: unknown): value is string {
+  return typeof value === "string" && ANSWER_IDEMPOTENCY_KEY_PATTERN.test(value)
+}
+
 /** The three decisions the existing permission route already accepts. */
 export const PERMISSION_OPTIONS = ["once", "always", "reject"] as const
 
@@ -111,7 +117,9 @@ export function projectQuestions(input: {
 }): PendingQuestion[] {
   const turn = input.turnID ? { turnID: input.turnID } : {}
   const forms = (input.forms ?? []).map((form) => {
-    const restricted = input.browser && !input.browser.canPersist && form.fields.some(isSecretField)
+    // Only a browser manager may see credential-request field metadata. API,
+    // MCP and ordinary member callers see a redacted prompt and no field keys.
+    const restricted = (!input.browser || !input.browser.canPersist) && form.fields.some(isSecretField)
     const fields = restricted ? [] : visibleFields(form).map(questionField)
     const prompt = restricted ? form.title + " This credential request requires a workspace owner or admin." : form.title
     return { id: form.id, kind: "question" as const, prompt, options: formOptions(fields), fields, ...turn }

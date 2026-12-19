@@ -669,8 +669,8 @@ export class Conversation extends DurableObject<Env> {
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, ...this.controlPlane.questionHandlers(request),
-      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id) => cancelTurn(this.deliveryControls, id) })
+    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, ...this.controlPlane.questionHandlers(request),
+      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }) })
     if (passive) return passive
     await this.scheduler.captureLegacyAlarmMigration(false)
     return this.lifecycle.fetch(request)
@@ -718,7 +718,7 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === WORKSPACE_REVIEW_RESTORE_PATH) return restoreWorkspaceReview(request, {
       store: this.store, checks: this.workspaceChecks, dispatcher: this.checkDispatcher,
       admission: task => this.admissions.withLock(task), busy: () => this.workspaceSyncBlocked(), prepare: () => this.runtimeAccess.useReady(() => Promise.resolve()) })
-    if (url.pathname === "/message") return this.messagePipeline.handle((await request.json()) as MessageRequest)
+    if (url.pathname === "/message") return this.messagePipeline.handle((await request.json()) as MessageRequest, request)
     if (url.pathname === "/message/replay") return this.messagePipeline.replay((await request.json()) as MessageRequest)
     if (url.pathname === "/slack") {
       const input = await request.json() as SlackEventRequest
@@ -910,7 +910,7 @@ export class Conversation extends DurableObject<Env> {
   /** Built on first use: the constructor only wires collaborators. */
   private get messagePipeline(): ConversationMessagePipeline {
     return this.messages ??= new ConversationMessagePipeline({
-      store: this.store, admissions: this.admissions, deliveryControls: this.deliveryControls, sessions: this.sessions,
+      store: this.store, admissions: this.admissions, deliveryControls: this.deliveryControls, sessions: this.sessions, storage: this.ctx.storage, conversationKey: this.key ?? this.ctx.id.name ?? this.ctx.id.toString(),
       rememberBrowserRequest: (creator, key) => recordCandidate(this.env, this.key, creator, key),
       recovery: {
         providerRepairPending: () => this.providerRepair.hasPending(),

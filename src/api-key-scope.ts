@@ -149,6 +149,7 @@ const EXACT_CAPABILITIES: Readonly<Record<string, ApiKeyCapability>> = {
   "workspace/checks": "conversations:submit",
   "workspace/automation/run": "conversations:submit",
   "workspace/review": "conversations:control",
+  "workspace/automation/github/preview": "conversations:read",
   "workspace/sync": "conversations:control",
   "workspace/providers/repair": "conversations:control",
   "workspace/automation": "settings:write",
@@ -213,6 +214,24 @@ export async function messageDelivery(request: Request): Promise<unknown> {
   } catch {
     return undefined
   }
+}
+
+/** MCP tool names share the exact capability function used by HTTP routes. */
+export const MCP_TOOL_CAPABILITIES: Readonly<Record<string, ApiKeyCapability>> = {
+  preview_github_review: "conversations:read",
+  status: "conversations:read",
+  wait: "conversations:read",
+  read: "conversations:read",
+  questions: "conversations:read",
+  cancel: "conversations:control",
+  answer: "conversations:control",
+}
+
+export function mcpToolCapability(tool: string, delivery?: unknown): ApiKeyCapability | undefined {
+  if (tool === "submit") {
+    return delivery === "steer" || delivery === "interrupt" ? "conversations:control" : "conversations:submit"
+  }
+  return MCP_TOOL_CAPABILITIES[tool]
 }
 
 export async function requiredConversationCapability(request: Request, suffix: string[]): Promise<ApiKeyCapability> {

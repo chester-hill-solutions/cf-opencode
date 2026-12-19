@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { KeyValueStorage } from "./state"
 import { STATE_VERSION, type ConversationState } from "./conversation-state"
 import type { WorkOrder } from "./work-order"
+import { delegationWriteEntries, type DelegationRecord } from "./delegation-ledger"
 import type { TurnBeginResult, TurnRecord } from "./turns"
 import { isTerminalTurn, reconcileLostQueueTurn, TURN_KEY_WINDOW_MS } from "./turn-policy"
 import { quotaStopped } from "./work-progress"
@@ -99,7 +100,7 @@ async function webhookMarkers(storage: KeyValueStorage, pending: TurnRecord[]) {
 
 // Finish any lookup before issuing the state, receipt and detail writes together.
 export async function writeState(storage: KeyValueStorage, previous: ConversationState, next: ConversationState,
-  { workOrder, prune }: { workOrder?: ArchivedWorkOrder; prune?: boolean }) {
+  { workOrder, delegation, prune }: { workOrder?: ArchivedWorkOrder; delegation?: DelegationRecord; prune?: boolean }) {
   const removed = removedTurns(previous, next)
   const pending = prune ? removed.filter(turn => turn.delivery === "queue" && !isTerminalTurn(turn.state)) : []
   const markers = pending.length ? await webhookMarkers(storage, pending) : []
@@ -108,6 +109,7 @@ export async function writeState(storage: KeyValueStorage, previous: Conversatio
     ...markers.map(([key, runID]) => storage.put(key, runID)),
     ...archiveChanges(storage, previous, removed, Boolean(prune)),
     ...(workOrder ? [storage.put(TURN_WORK_ORDER_PREFIX + workOrder.turnID, workOrder.order)] : []),
+    ...(delegation ? delegationWriteEntries(delegation).map(([key, value]) => storage.put(key, value)) : []),
   ])
 }
 

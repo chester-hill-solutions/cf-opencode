@@ -1,5 +1,5 @@
 import type { ConversationState } from "../conversation-state"
-import { BROWSER_QUESTIONS_HEADER, PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "../questions"
+import { BROWSER_QUESTIONS_HEADER, PERMISSION_FEEDBACK_MAX, validAnswerIdempotencyKey, type BrowserQuestionAccess } from "../questions"
 import { turnByID } from "../turns"
 import { slackConnected } from "./turn-list"
 
@@ -15,7 +15,8 @@ export function browserAnswer(value: Record<string, unknown>): boolean {
   if (("answer" in value) === ("decision" in value)) return false
   if ("message" in value && (value.decision !== "reject" || typeof value.message !== "string" ||
     value.message.length > PERMISSION_FEEDBACK_MAX)) return false
-  return Object.keys(value).every(key => ["turnID", "answer", "decision", "message"].includes(key))
+  if ("idempotencyKey" in value && !validAnswerIdempotencyKey(value.idempotencyKey)) return false
+  return Object.keys(value).every(key => ["turnID", "answer", "decision", "message", "idempotencyKey"].includes(key))
 }
 
 export function browserQuestionTurn(state: ConversationState) {

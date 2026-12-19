@@ -162,6 +162,7 @@ const delegatedMutations = [
   ["src/workspace-check-collector.ts", "source|freshness|complete|reconcile", "source|freshness|complete|reconcile|other"],
   ["src/index.ts", 'url.searchParams.get("lookup")', 'url.searchParams.get("repeat")'],
   ["src/api-key-scope.ts", '"messages/replay": "conversations:read"', '"messages/replay": "conversations:submit"'],
+  ["src/api-key-scope.ts", '"workspace/automation/github/preview": "conversations:read"', '"workspace/automation/github/preview": "settings:write"'],
   ["src/workspace-permissions.ts", '["work.use", "usage.read"]', '["work.use", "usage.read", "members.manage"]'],
   ["src/workspace-features.ts", "raw === undefined || flags?.nameSuggestions === true", "true"],
 ] as const
