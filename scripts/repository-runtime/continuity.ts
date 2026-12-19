@@ -9,10 +9,13 @@ import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import type { SourceReviewPlan } from "./check"
 import { verifyStowSource } from "./stow-source"
 import {
-  resolveObjectiveStore, storeBinding, storeIdentitySchema, type ObjectiveStoreIdentity,
+  localObjectiveStoreResolver, storeBinding, storeIdentitySchema, type ObjectiveStoreIdentity,
+  type ObjectiveStoreResolver,
 } from "./store-map"
 
 type Selection = Omit<Outcome, "status">
+const resolveStore = (target: string | ObjectiveStoreResolver) =>
+  typeof target === "string" ? localObjectiveStoreResolver(target) : target
 export type Recovery = {
   snapshot: RepositorySourceSnapshot; selection: Selection; patch: string
 }
@@ -120,12 +123,14 @@ async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof file
   return revision
 }
 
-export async function openContinuity(controller: string, run: string, plan: SourceReviewPlan, completed: boolean) {
+export async function openContinuity(
+  target: string | ObjectiveStoreResolver, run: string, plan: SourceReviewPlan, completed: boolean,
+) {
   // Read the source before touching the store. An existing association may be
   // resumed only for the exact verified identity and binding; continuity never
   // provisions a missing association.
   const sourceFiles = await files(join(run, "source"))
-  const resolved = await resolveObjectiveStore(controller, planIdentity(plan), storeBinding(plan.repository))
+  const resolved = await resolveStore(target).resolve(planIdentity(plan), storeBinding(plan.repository))
   const store = await openObjectiveStow(resolved.directory, resolved.storeID)
   const operationID = plan.turnID + ":patch_contract"
   const parent = await seedOrResume(store, sourceFiles).catch(async error => {
@@ -158,10 +163,10 @@ export async function openContinuity(controller: string, run: string, plan: Sour
 // exactly one retained store; absent, ambiguous or substituted evidence refuses
 // before any store is opened for reading.
 // readWork already requires this fixed pilot goal on the approved revision.
-export async function openRecovery(controller: string, identity: unknown, binding: unknown) {
+export async function openRecovery(target: string | ObjectiveStoreResolver, identity: unknown, binding: unknown) {
   const verified = storeIdentitySchema.parse(identity)
   const receipt = parseWorkspaceRepositoryReceipt(binding)
-  const resolved = await resolveObjectiveStore(controller, verified, storeBinding(receipt))
+  const resolved = await resolveStore(target).resolve(verified, storeBinding(receipt))
   const store = await openObjectiveReader(resolved.directory, resolved.storeID)
   return {
     close: store.close,

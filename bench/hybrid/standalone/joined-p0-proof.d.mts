@@ -7,14 +7,14 @@ export interface JoinedP0Proof {
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
-    identityRefusals: string[]
+    identityRefusals: string[]; freshProcess: boolean
   }
   fencing: {
     ownerGeneration: number; successorGeneration: number; staleFenceRejected: boolean
     unknownHoldRetained: boolean; unknownEffectRetained: boolean; operationSettled: boolean
     operationRetirement: boolean; unknown: { state: string; reason: string }
   }
-  ownership: { before: number; after: number; staleHandleRejected: boolean }
+  ownership: { before: number; after: number; staleHandleRejected: boolean; seam: string }
   conflict: {
     status: string; candidateRevision: string; parentRevision: string; headRevision: string
     headAfterDiscard: string; candidateMode: number; candidateBytes: string

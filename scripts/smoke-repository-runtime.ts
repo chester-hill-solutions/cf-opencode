@@ -6,7 +6,9 @@ import { independentChecker } from "./repository-runtime/check"
 import { createObjectiveControllerClient } from "./repository-runtime/controller-client"
 import { startObjectiveControllerService } from "./repository-runtime/controller-service"
 import { openContinuity, type Recovery } from "./repository-runtime/continuity"
+import { startObjectiveReaderProcess, type ObjectiveReaderProcess } from "./repository-runtime/reader-process"
 import { launch, type Launch, type WireEvidence } from "./repository-runtime/session"
+import { authenticatedObjectiveStoreResolver } from "./repository-runtime/store-map"
 
 const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const controller = join(scratch, "controller")
@@ -15,66 +17,21 @@ await mkdir(controller, { mode: 0o700 })
 const controllerToken = randomBytes(32).toString("base64url")
 const controllerService = await startObjectiveControllerService({ controller, token: controllerToken })
 const controllerClient = createObjectiveControllerClient({ endpoint: controllerService.endpoint, token: controllerToken })
+const controllerResolver = authenticatedObjectiveStoreResolver(controller, controllerClient)
 const path = "/" + crypto.randomUUID()
 let active: Awaited<ReturnType<typeof launch>> | undefined
 let reviewer: Awaited<ReturnType<typeof independentChecker>> | undefined
-let reader: Awaited<ReturnType<typeof startReader>> | undefined
+let reader: ObjectiveReaderProcess | undefined
 let run: string
 let continuity: Awaited<ReturnType<typeof openContinuity>> | undefined
 
-type ReaderRequest =
-  | { op: "open"; identity: unknown; binding: unknown }
-  | { op: "recover"; recovery: Recovery }
-  | { op: "close" }
-
-// The reader runs in its own process. It receives only the controller root
-// (its own configuration) and the verified Conversation identity plus
-// repository binding from the controller, never a store path or launch plan.
-async function startReader() {
-  const script = join(import.meta.dir, "repository-runtime", "reader.ts")
-  const child = Bun.spawn([process.execPath, "run", script], {
-    stdin: "pipe", stdout: "pipe", stderr: "inherit",
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? tmpdir(), OBJECTIVE_CONTROLLER_ROOT: controller },
+// The reader runs in its own process. It receives only local controller
+// configuration and the verified Conversation identity plus repository
+// binding; resolution goes through the authenticated controller client.
+function startReader() {
+  return startObjectiveReaderProcess({
+    root: controller, endpoint: controllerService.endpoint, token: controllerToken,
   })
-  const stream = child.stdout.getReader()
-  const decoder = new TextDecoder()
-  let buffered = ""
-  let nextID = 0
-  async function readLine() {
-    for (;;) {
-      const index = buffered.indexOf("\n")
-      if (index >= 0) {
-        const line = buffered.slice(0, index)
-        buffered = buffered.slice(index + 1)
-        return line
-      }
-      const chunk = await stream.read()
-      if (chunk.done) throw new Error("Objective reader exited")
-      buffered += decoder.decode(chunk.value, { stream: true })
-    }
-  }
-  async function send(request: ReaderRequest) {
-    const id = ++nextID
-    child.stdin.write(JSON.stringify({ ...request, id }) + "\n")
-    await child.stdin.flush()
-    const reply = JSON.parse(await readLine()) as { id: number; ok: boolean; value?: unknown; error?: string }
-    if (reply.id !== id) throw new Error("Objective reader reply mismatch")
-    if (!reply.ok) throw new Error(reply.error ?? "Objective reader refused")
-    return reply.value
-  }
-  return {
-    async open(identity: unknown, binding: unknown) {
-      const opened = await send({ op: "open", identity, binding }) as { pid?: number } | undefined
-      if (!opened?.pid || opened.pid === process.pid) throw new Error("Objective reader is not a fresh process")
-    },
-    recover: (recovery: Recovery) => send({ op: "recover", recovery }),
-    async close() {
-      try { await send({ op: "close" }) } catch { /* already closed */ }
-      try { await stream.cancel() } catch { /* closed */ }
-      try { child.kill() } catch { /* exited */ }
-      try { await child.exited } catch { /* exited */ }
-    },
-  }
 }
 
 async function continueActive(command: { reply?: string; finish?: string; sign?: WireEvidence }) {
@@ -98,7 +55,7 @@ async function start(input: Launch, checker: Awaited<ReturnType<typeof independe
   active = await launch(run, input, checker)
   const { mode, sessionID: _session, token: _token, ...plan } = input
   if (mode === "complete" || mode === "failed" || mode === "unknown") {
-    continuity = await openContinuity(controller, run, plan, mode !== "unknown")
+    continuity = await openContinuity(controllerResolver, run, plan, mode !== "unknown")
   }
   reviewer = undefined
   return active.next()

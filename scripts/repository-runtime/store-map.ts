@@ -3,6 +3,7 @@ import { lstat, mkdir, open as openFile, readFile, rename, rm, unlink, writeFile
 import { join } from "node:path"
 import { openObjectiveStow, verifyObjectiveStoreOwner } from "../../bench/hybrid/storage/objective-stow.mjs"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../../src/workspace-repository"
+import { controllerResolveResultSchema } from "./controller-protocol"
 import {
   objectiveStoreMapLimit, storeBindingSchema, storeIdentitySchema, storeMapSchema as mapSchema,
   storeReplacementSchema as replacementSchema, storeUUID as uuid, type ObjectiveStoreAssociation,
@@ -28,6 +29,9 @@ const isCode = (error: unknown, code: string) =>
   typeof error === "object" && error !== null && "code" in error && error.code === code
 
 export type ResolvedObjectiveStore = { storeID: string; directory: string; associationSHA256: string }
+export type ObjectiveStoreResolver = {
+  resolve(identity: unknown, binding: unknown): Promise<ResolvedObjectiveStore>
+}
 
 export function storeBinding(receipt: WorkspaceRepositoryReceipt): ObjectiveStoreBinding {
   const binding = parseWorkspaceRepositoryReceipt(receipt)
@@ -253,6 +257,13 @@ export async function admitObjectiveStore(controller: string, input: { identity:
   })
 }
 
+/** Locate only an opaque controller store ID beneath the trusted stores root. Never reads the map. */
+export async function resolveObjectiveStoreDirectory(controller: string, storeID: unknown) {
+  const id = checked(uuid, storeID)
+  const directory = await requireStore(controller, id)
+  return { storeID: id, directory }
+}
+
 /** Resolve only from the verified identity and repository binding. Never scan. */
 export async function resolveObjectiveStore(controller: string, identity: unknown, binding: unknown): Promise<ResolvedObjectiveStore> {
   const verified = checked(storeIdentitySchema, identity)
@@ -263,6 +274,31 @@ export async function resolveObjectiveStore(controller: string, identity: unknow
   if (!entry) throw refused("mapping is absent")
   const directory = await requireStore(controller, entry.storeID)
   return { storeID: entry.storeID, directory, associationSHA256: entry.associationSHA256 }
+}
+
+/** Local trusted-root resolution used where the controller map and store live in one host process. */
+export function localObjectiveStoreResolver(controller: string): ObjectiveStoreResolver {
+  return { resolve: (identity, binding) => resolveObjectiveStore(controller, identity, binding) }
+}
+
+/** Resolve through the authenticated loopback controller client, then open only the
+ * returned opaque store ID beneath the configured trusted stores root. The service
+ * never supplies a path, caller paths are not accepted, and the map is not read here. */
+export function authenticatedObjectiveStoreResolver(
+  controller: string,
+  client: { resolve(input: { identity: unknown; binding: unknown }): Promise<unknown> },
+): ObjectiveStoreResolver {
+  return {
+    async resolve(identity, binding) {
+      const verified = checked(storeIdentitySchema, identity)
+      const bound = checked(storeBindingSchema, binding)
+      const response = await client.resolve({ identity: verified, binding: bound })
+      const parsed = controllerResolveResultSchema.safeParse(response)
+      if (!parsed.success) throw refused("resolution response is malformed")
+      const { storeID, directory } = await resolveObjectiveStoreDirectory(controller, parsed.data.storeID)
+      return { storeID, directory, associationSHA256: parsed.data.associationSHA256 }
+    },
+  }
 }
 
 /** Replace the current association with explicit authorization. The prior association stays for audit. */
