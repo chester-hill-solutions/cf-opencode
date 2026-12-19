@@ -766,6 +766,8 @@ async function sourceManifest() {
     "scripts/standalone-ledger-schema.ts",
     "scripts/standalone-state-lock.ts",
     "scripts/standalone-workspace-ledger.ts",
+    "scripts/standalone-workspace-lifecycle.ts",
+    "scripts/standalone-workspace-ownership.ts",
     "scripts/importer-scope.ts",
     "stow-workspace.ts",
     "workspace-repository-import-stow.ts",
