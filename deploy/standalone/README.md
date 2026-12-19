@@ -43,3 +43,15 @@ PATH for adapter validation). Before release, independently verify Linux unit
 loading, permissions, restart, TLS trust, health with and without Origin,
 403 for spoofed headers and foreign Origin, and authenticated SSE through
 the packaged listener. Configuration checks alone cannot establish those.
+
+## Container/PaaS profile
+
+For a run-anywhere container profile distinct from the systemd host layout, see
+[deploy/standalone/container/](container/) and
+[container-profile-acceptance.md](../../docs/container-profile-acceptance.md).
+It runs the packaged offline fixture as unprivileged uid/gid 10001 PID 1 with
+owner-only state on a persistent volume mounted at `/data`, an ephemeral
+synthetic profile generated inside the volume, and loopback `127.0.0.1:8787`
+only (no public ingress or Caddy TLS). The container profile is rehearsal-only
+and does not claim the systemd checklist, #456 physical storage-loss durability
+or #455 independent custody.

@@ -16,7 +16,11 @@ restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
 backup/restore with unresolved-hold handling, deletion/teardown, evidence
 collection and the pass/fail/not-run acceptance checklist. That procedure is
 defined now and is **Not run** on a real host until a dedicated host is
-designated and executed.
+designated and executed. The distinct container/PaaS (Railway) profile for the
+synthetic fixture is described in
+[container-profile-acceptance.md](container-profile-acceptance.md); it does
+not qualify the systemd host checklist or claim #456 durability / #455
+custody.
 
 Use a disposable, unprivileged Linux x64 or arm64 glibc host with egress
 blocked. This fixture serves loopback health and exercises private SQLite

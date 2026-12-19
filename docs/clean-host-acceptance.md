@@ -1,12 +1,21 @@
 # Clean-host provisioning and qualification acceptance (#475)
 
-> Status: 2026-12-18 · procedure defined, not executed on a designated host.
-> Base: `e9ea464` (branch `delivery/475-clean-host` was initially created from
-> `ab9d4448` and includes `e9ea464`). This document defines the repeatable
-> acceptance run for a fresh, dedicated, non-Cloudflare Linux host. It does not qualify a host, change a roadmap gate,
+> Status: 2026-12-19 · systemd host procedure defined, not executed on a
+> designated host. Base `e9ea464` (branch `delivery/475-clean-host` was
+> initially created from `ab9d4448` and includes `e9ea464`).
+> This document defines the repeatable acceptance run for a fresh, dedicated,
+> non-Cloudflare Linux host. It does not qualify a host, change a roadmap gate,
 > authorize deployment or replace the staged rehearsal evidence in
 > [runbook.md](runbook.md). Until a designated host run records evidence for
 > every required row, every real-host checklist row is **Not run**.
+>
+> A distinct, narrower **container/PaaS profile** is defined in
+> [container-profile-acceptance.md](container-profile-acceptance.md) and was
+> exercised on Railway for the synthetic offline fixture; see
+> [evidence](evidence/475-railway-container-2026-12-19.md). That profile does
+> not qualify the systemd checklist rows below, does not prove #456 physical
+> storage-loss durability on an opaque volume, does not satisfy #455
+> independent custody and makes no #475 gate transition.
 
 Scope: Debian/Ubuntu-compatible Linux x64 or arm64 (glibc), systemd PID 1
 (systemd 249+ with cgroup BPF), no Cloudflare account, credentials, Workers,
@@ -18,6 +27,32 @@ and [deploy/standalone/Caddyfile](../deploy/standalone/Caddyfile). It has
 **no tenants or accounts**; the synthetic fixture binding is rehearsal-only and
 is never a production identity. Keep real customer data, production state and
 real credentials off the qualification host.
+
+## Container/PaaS profile (distinct from this systemd host checklist)
+
+The packaged offline fixture can run as a container/PaaS profile without a
+dedicated systemd machine: a pinned `oven/bun:1.4.5-slim` base-image
+digest, non-root uid/gid 10001 PID 1 foreground executable, owner-only
+0700/0600 state on a persistent volume (Railway mount `/data`), ephemeral
+synthetic fixture profile generated inside the volume, loopback
+`127.0.0.1:8787` only and no public ingress. Build/runtime contract,
+applicability mapping against the systemd checklist rows and limits are in
+[container-profile-acceptance.md](container-profile-acceptance.md); the
+first Railway run on the synthetic fixture is recorded in
+[475-railway-container-2026-12-19.md](evidence/475-railway-container-2026-12-19.md).
+That profile passed adapted container checks for build/install integrity
+(self-verified), PID 1 identity/umask, state/volume modes, health/refusal/auth
+and SSE checks, synthetic turn retention and unchanged SQLite inode across
+platform restart/redeploy, and project deletion. The live Railway run predates
+post-observation hardening (app-owned `O_EXCL|O_NOFOLLOW` profile helper,
+root-owned read-only image bundle, complete TCP/UDP listener enumeration and
+redaction before truncation); those changes are locally tested only and need a
+fresh isolated deployment for live observation. It does **not** replace any
+row in the systemd checklist below: systemd unit/BPF/journald, Caddy TLS,
+SIGKILL supervision, host upgrade/rollback, backup/restore, holds and host
+teardown remain **Not run**. #456 physical storage-loss durability is not
+proven by an opaque volume; #455 independent custody is not satisfied by a
+same-account project; no roadmap gate changes.
 
 ## What is already proven, and what only a real host can prove
 
