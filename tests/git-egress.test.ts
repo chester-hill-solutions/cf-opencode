@@ -72,6 +72,38 @@ describe("git egress proxy", () => {
     expect(refused.status).toBe(401)
   })
 
+  test("repository-bound grants refuse other repositories before credential lookup", async () => {
+    const { scope, token } = await createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch", { repository: "acme/repo" })
+    let credentialCalls = 0
+    let fetchCalls = 0
+    const ports = {
+      credential: async () => { credentialCalls++; return REAL },
+      fetch: async () => { fetchCalls++; return new Response("ok") },
+    }
+    const other = await proxyGitRequest(request("/other/repo.git/info/refs?service=git-upload-pack", token), scope, ports)
+    expect(other.status).toBe(403)
+    expect({ credentialCalls, fetchCalls }).toEqual({ credentialCalls: 0, fetchCalls: 0 })
+    const allowed = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token), scope, ports)
+    expect(allowed.status).toBe(200)
+    expect({ credentialCalls, fetchCalls }).toEqual({ credentialCalls: 1, fetchCalls: 1 })
+    for (const [path, method] of [
+      ["/acme/repo/extra.git/info/refs?service=git-upload-pack", "GET"],
+      ["/acme/repo/extra.git/git-upload-pack", "POST"],
+    ] as const) {
+      const extra = await proxyGitRequest(request(path, token, { method }), scope, ports)
+      expect(extra.status).toBe(404)
+    }
+    expect({ credentialCalls, fetchCalls }).toEqual({ credentialCalls: 1, fetchCalls: 1 })
+    for (const repository of [
+      "acme", "acme/", "/repo", "acme/repo/extra", "acme repo", "./repo", "acme/..",
+      "../repo", "acme/.", "acme/repo.git", "acme//repo",
+    ]) {
+      await expect(createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch", { repository })).rejects.toThrow(/invalid git proxy grant scope/)
+      const malformed = await proxyGitRequest(request("/acme/repo.git/info/refs?service=git-upload-pack", token), { ...scope, repository }, ports)
+      expect(malformed.status).toBe(403)
+    }
+  })
+
   test("accepts a case-insensitive Basic auth scheme from real git clients", async () => {
     const { scope, token } = await createGitProxyGrant("tenant:t:agent:a:chan:1", "fetch")
     for (const scheme of ["basic", "BASIC", "bAsIc"]) {

@@ -46,6 +46,16 @@ export class StandaloneLedgerStaleGenerationError extends Error {
   }
 }
 
+/** A transaction's current predicate became false before commit; SQLite rolled it back. */
+export class StandaloneLedgerTransactionRetiredError extends Error {
+  readonly code = "STANDALONE_LEDGER_TRANSACTION_RETIRED"
+
+  constructor(message = "Standalone transaction owner retired", options?: ErrorOptions) {
+    super(message, options)
+    this.name = "StandaloneLedgerTransactionRetiredError"
+  }
+}
+
 export type StateDirectory = {
   path: string
   dev: number

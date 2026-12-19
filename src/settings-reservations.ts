@@ -522,15 +522,18 @@ export async function handleSettingsReservationRequest(
   return undefined
 }
 
-interface ReservationStorage {
+interface ReservationSource {
   get<T>(key: string): Promise<T | undefined>
   list<T>(options: { prefix?: string; limit?: number }): Promise<Map<string, T>>
   put(key: string, value: unknown): Promise<void>
   delete(key: string): Promise<boolean>
+}
+
+interface ReservationStorage extends ReservationSource {
   transaction<T>(callback: () => Promise<T>): Promise<T>
 }
 
-export function settingsReservationTransaction(storage: ReservationStorage): SettingsReservationTransaction {
+export function settingsReservationTransaction(storage: ReservationSource): SettingsReservationTransaction {
   return {
     get: <T>(key: string) => storage.get<T>(key),
     list: async <T>({ prefix, limit }: { prefix?: string; limit?: number }) =>

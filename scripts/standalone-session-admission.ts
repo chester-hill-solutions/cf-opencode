@@ -24,6 +24,9 @@ import type { ConversationEvent } from "../src/events"
 import { queueCapacity } from "../src/queue"
 import type { TurnRecord } from "../src/turns"
 import type { makeClient } from "../src/opencode"
+import {
+  createSettingsActivation, fenceSettingsRequest, type StandaloneSettingsActivation,
+} from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
@@ -398,11 +401,16 @@ export async function openStandaloneSessionAdmission(
   return ready
 }
 
+interface SessionActivationState { closed: boolean }
+
 async function activate(options: StandaloneSessionAdmissionOptions) {
   const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
+  const state: SessionActivationState = { closed: false }
+  const activation = createSettingsActivation(() => !state.closed)
   try {
-    return await createSessionHost(options, handle)
+    return await createSessionHost(options, handle, state, activation)
   } catch (error) {
+    activation.retire()
     await handle.close().catch(() => {})
     throw error
   }
@@ -411,28 +419,31 @@ async function activate(options: StandaloneSessionAdmissionOptions) {
 async function createSessionHost(
   options: StandaloneSessionAdmissionOptions,
   handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
+  state: SessionActivationState,
+  activation: StandaloneSettingsActivation,
 ): Promise<StandaloneSessionAdmission> {
   const { storage, nativeStorage, nativeExecutionUsage } = createNativeStoragePorts(handle)
   const store = new AdmissionStore(storage)
-  let closed = false
   // A remote read may resume after retirement. Check this activation at
   // dispatch, without an await between the check and the Settings call.
   // A sent request may commit after retirement. Only the current owner can
   // reconcile that effect; don't advance a retired reader on its late reply.
+  const fence = handle.fence
   const settings: SettingsHandle = {
     async fetch(input, init) {
-      if (closed) throw new Error("Standalone conversation is closed")
-      const response = await options.settings.fetch(input, init)
-      if (closed) throw new Error("Standalone Settings owner retired")
+      if (state.closed) throw new Error("Standalone conversation is closed")
+      const fenced = fenceSettingsRequest(input, init, fence, activation.token)
+      const response = await options.settings.fetch(fenced.input, fenced.init)
+      if (state.closed) throw new Error("Standalone Settings owner retired")
       return response
     },
   }
-  const deliver = async (event: ConversationEvent) => { if (!closed) await options.delivery.event(event) }
-  const count = async (name: string) => { if (!closed) await options.delivery.count(name) }
+  const deliver = async (event: ConversationEvent) => { if (!state.closed) await options.delivery.event(event) }
+  const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
   const prompt = async (sessionID: string, text: string, operationID: string) => {
-    if (closed) throw new Error("Standalone conversation is closed")
+    if (state.closed) throw new Error("Standalone conversation is closed")
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
-    if (closed) throw new Error("Standalone prompt owner retired")
+    if (state.closed) throw new Error("Standalone prompt owner retired")
   }
   let nativeJobs: NativeJobs | undefined
   const nativeLifecycle = createStandaloneNativeLifecycle({ store, pendingNativeJob: async owner => {
@@ -602,7 +613,7 @@ async function createSessionHost(
   })
   async function reservedDispatchBlocked() {
     const recovery = options.recovery
-    return closed || shutdown.signal.aborted || recovery.active() || recovery.pumping() ||
+    return state.closed || shutdown.signal.aborted || recovery.active() || recovery.pumping() ||
       await recovery.pendingMaintenance?.() || await recovery.pendingUpgrade() || await recovery.providerRepairPending() || recovery.workspacePending()
   }
   async function resumeReserved(dispatch: ReservedDispatch) {
@@ -625,7 +636,7 @@ async function createSessionHost(
       // Before the marker, keep the retry. After it, only observation may reconcile.
       return false
     }
-    return !closed && dispatch.accepted()
+    return !state.closed && dispatch.accepted()
   }
   let nextLookup = 0
   async function admissionWake(due: StandaloneSessionWake) {
@@ -670,13 +681,13 @@ async function createSessionHost(
     const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
     const progressed = await drainDueWakes(pending, scan)
     await armNextWake()
-    return !closed && progressed
+    return !state.closed && progressed
   }
   scheduler = createWakeScheduler(runWakes, {
     intervalMs: WAKE_INTERVAL_MS,
     aborted: () => shutdown.signal.aborted,
-    closed: () => closed,
-    onStartupError: () => { closed = true },
+    closed: () => state.closed,
+    onStartupError: () => { state.closed = true },
   })
   const scanWakes = scheduler.scanWakes
   const wakeOnce = () => scanWakes("once")
@@ -690,9 +701,9 @@ async function createSessionHost(
     await scheduler.suspend()
   }
   return {
-    isLive: () => !closed,
+    isLive: () => !state.closed,
     async replay(input) {
-      if (closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
+      if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
         return badRequest("conversation unavailable", 404)
       }
       const parsed = ordinaryHttpMessage(input)
@@ -702,7 +713,7 @@ async function createSessionHost(
       return response
     },
     async message(input) {
-      if (closed) return badRequest("standalone conversation is closed", 503)
+      if (state.closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
       if (parsed instanceof Response) return parsed
       if (parsed.nativeCheckGrant !== undefined &&
@@ -717,7 +728,7 @@ async function createSessionHost(
       try {
         const response = await pipeline.handle(parsed)
         if (!observer) void scanWakes("once").catch(() => {})
-        return closed ? badRequest("standalone conversation is closed", 503) : response
+        return state.closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },
     activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
@@ -772,7 +783,8 @@ async function createSessionHost(
       }
     },
     async close() {
-      closed = true
+      state.closed = true
+      activation.retire()
       stopWakes()
       // Drain queued transactions, not external calls. Late callbacks retain
       // only this retired ledger and cannot write to a reopened activation.

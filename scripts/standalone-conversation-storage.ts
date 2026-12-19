@@ -3,6 +3,7 @@ import type { KeyValueStorage } from "../src/state"
 import {
   openStandaloneWorkspaceLedger,
   provisionStandaloneWorkspaceLedger,
+  type StandaloneLedgerFence,
   type StandaloneLedgerTransaction,
   type StandaloneWorkspaceLedger,
 } from "./standalone-workspace-ledger"
@@ -15,9 +16,15 @@ export interface StandaloneConversationTransaction extends KeyValueStorage {
 }
 
 export interface StandaloneConversationStorage {
+  /** Durable generation owned by this ledger lease. A stale token must be refused before writes. */
+  readonly fence: StandaloneLedgerFence
   /** Direct operations are individually atomic. Multi-key admission uses transaction(). */
   storage: KeyValueStorage
-  transaction<T>(callback: (transaction: StandaloneConversationTransaction) => Promise<T>, current?: () => boolean): Promise<T>
+  transaction<T>(
+    callback: (transaction: StandaloneConversationTransaction) => Promise<T>,
+    current?: () => boolean,
+    expectedFence?: StandaloneLedgerFence,
+  ): Promise<T>
   close(): Promise<void>
 }
 
@@ -80,8 +87,8 @@ export async function openStandaloneConversationStorage(
 ): Promise<StandaloneConversationStorage> {
   const keyPrefix = checkedScope(scopeID)
   const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
-  const transaction: StandaloneConversationStorage["transaction"] = (callback, current) =>
-    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix)), current)
+  const transaction: StandaloneConversationStorage["transaction"] = (callback, current, expectedFence) =>
+    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix)), current, expectedFence)
   const storage: KeyValueStorage = {
     get<T>(key: string): Promise<T | undefined> {
       return transaction(tx => tx.get<T>(key))
@@ -93,5 +100,5 @@ export async function openStandaloneConversationStorage(
       return transaction(tx => tx.delete(key))
     },
   }
-  return { storage, transaction, close: () => ledger.close() }
+  return { fence: ledger.fence, storage, transaction, close: () => ledger.close() }
 }

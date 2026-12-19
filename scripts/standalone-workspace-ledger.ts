@@ -7,12 +7,12 @@ import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-
 import {
   acquireLease, acquireLedgerLock, assertTransactionOwner, currentUID, isPrivate, normalizeExpectedFence,
   OWNER_KEY, OWNER_PREFIX, ownershipMode, persistOwnerOnMutation, readOwnerRow, releaseLease,
-  verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerStaleGenerationError,
+  verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError,
   type StandaloneLedgerFence, type StandaloneLedgerOpenOptions, type StateDirectory,
 } from "./standalone-ledger-owner"
 
 export type { StandaloneLedgerFence, StandaloneLedgerOpenOptions } from "./standalone-ledger-owner"
-export { StandaloneLedgerOwnedError, StandaloneLedgerStaleGenerationError } from "./standalone-ledger-owner"
+export { StandaloneLedgerOwnedError, StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError } from "./standalone-ledger-owner"
 
 type WorkspaceLedger = WorkspaceToolsPluginOptions["ledger"]
 type LedgerTransaction = {
@@ -456,7 +456,7 @@ export async function openStandaloneWorkspaceLedger(
       }
       active = false
       // Retirement can run in a microtask after the last awaited write.
-      if (current && !current()) throw new Error("Standalone transaction owner retired")
+      if (current && !current()) throw new StandaloneLedgerTransactionRetiredError()
       persistOwnerOnMutation(db, mutated, ownership, fence)
       runBeforeCommitHook(root.path)
       db.exec("COMMIT")

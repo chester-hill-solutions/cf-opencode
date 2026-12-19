@@ -15,11 +15,11 @@ export const GIT_UPSTREAM = "https://github.com"
 
 const TOKEN_PREFIX = "gpx_"
 const REPO_SEGMENT = "[A-Za-z0-9._-]+"
-const INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/info/refs$`)
+const INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/info/refs$`)
 const PLAIN_INFO_REFS = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/info/refs$`)
-const UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/git-upload-pack$`)
+const UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/git-upload-pack$`)
 const PLAIN_UPLOAD = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/git-upload-pack$`)
-const RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}(?:/${REPO_SEGMENT})?\\.git/git-receive-pack$`)
+const RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}\\.git/git-receive-pack$`)
 const PLAIN_RECEIVE = new RegExp(`^/${REPO_SEGMENT}/${REPO_SEGMENT}/git-receive-pack$`)
 const SERVICE_QUERY = /^\?service=git-(?:upload|receive)-pack$/
 
@@ -29,8 +29,40 @@ export interface GitProxyScope {
   version: 1
   conversationID: string
   operation: GitOperation
+  /** Optional repository allowlist binding ("owner/repo") for this grant. */
+  repository?: string
   tokenSHA256: string
   expiresAt: number
+}
+
+export interface GitProxyGrantOptions {
+  now?: number
+  repository?: string
+}
+
+const REPO_COMPONENT = /^[A-Za-z0-9._-]{1,100}$/
+
+function validRepositoryComponent(value: string): boolean {
+  return value !== "." && value !== ".." && REPO_COMPONENT.test(value)
+}
+
+/** Accept only an exact normalized "owner/repo" without dot components or a .git suffix. */
+function validRepository(repository: unknown): repository is string {
+  if (typeof repository !== "string" || repository.length > 256) return false
+  const segments = repository.split("/")
+  if (segments.length !== 2) return false
+  const [owner, name] = segments
+  if (owner === undefined || name === undefined) return false
+  return validRepositoryComponent(owner) && validRepositoryComponent(name) && !name.endsWith(".git")
+}
+
+function validGrantOptions(conversationID: string, operation: GitOperation, now: number, repository?: string): boolean {
+  return Boolean(conversationID) && (operation === "fetch" || operation === "push") && Number.isFinite(now) &&
+    (repository === undefined || validRepository(repository))
+}
+
+function normalizedOptions(options: GitProxyGrantOptions | number): GitProxyGrantOptions {
+  return typeof options === "number" ? { now: options } : options
 }
 
 export interface GitProxyPorts {
@@ -42,9 +74,12 @@ export interface GitProxyPorts {
 export async function createGitProxyGrant(
   conversationID: string,
   operation: GitOperation,
-  now = Date.now(),
+  options: GitProxyGrantOptions | number = {},
 ): Promise<{ scope: GitProxyScope; token: string }> {
-  if (!conversationID || (operation !== "fetch" && operation !== "push") || !Number.isFinite(now)) {
+  const resolved = normalizedOptions(options)
+  const now = resolved.now ?? Date.now()
+  const repository = resolved.repository
+  if (!validGrantOptions(conversationID, operation, now, repository)) {
     throw new Error("invalid git proxy grant scope")
   }
   const random = crypto.getRandomValues(new Uint8Array(32))
@@ -55,6 +90,7 @@ export async function createGitProxyGrant(
       version: 1,
       conversationID,
       operation,
+      ...(repository ? { repository } : {}),
       tokenSHA256: await sha256Hex(token),
       expiresAt: now + GIT_PROXY_TTL_MS,
     },
@@ -64,12 +100,19 @@ export async function createGitProxyGrant(
 const noStore = (status: number, message: string) =>
   new Response(message, { status, headers: { "cache-control": "no-store" } })
 
-function validScope(scope: GitProxyScope, now: number): boolean {
-  return Boolean(scope) && scope.version === 1 &&
-    typeof scope.conversationID === "string" && scope.conversationID.length > 0 &&
-    (scope.operation === "fetch" || scope.operation === "push") &&
+function validScopeIdentity(scope: GitProxyScope): boolean {
+  return typeof scope.conversationID === "string" && scope.conversationID.length > 0 &&
+    (scope.operation === "fetch" || scope.operation === "push")
+}
+
+function validScopeAccess(scope: GitProxyScope, now: number): boolean {
+  return (scope.repository === undefined || validRepository(scope.repository)) &&
     typeof scope.tokenSHA256 === "string" && /^[0-9a-f]{64}$/.test(scope.tokenSHA256) &&
     Number.isFinite(scope.expiresAt) && now < scope.expiresAt
+}
+
+function validScope(scope: GitProxyScope, now: number): boolean {
+  return Boolean(scope) && scope.version === 1 && validScopeIdentity(scope) && validScopeAccess(scope, now)
 }
 
 function proxyUrl(request: Request): URL | undefined {
@@ -136,6 +179,7 @@ async function authorized(request: Request, scope: GitProxyScope): Promise<boole
 
 function grantAllows(request: Request, scope: GitProxyScope, target: GitTarget): boolean {
   if (request.method !== "GET" && request.method !== "POST") return false
+  if (scope.repository !== undefined && target.repository !== scope.repository) return false
   if (target.push && scope.operation !== "push") return false
   if (!target.push && scope.operation === "push" && request.method === "POST") return false
   return true

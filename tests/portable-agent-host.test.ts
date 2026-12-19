@@ -57,6 +57,7 @@ test("portable agent host wires both loopback proxies and a scoped runtime end t
   try {
     const host = await startPortableAgentHost(root, {
       conversationID: "team-a:task-a",
+      gitRepository: "acme/repo",
       async runtime(context) {
         seen = context
         const provider = Object.values(context.config.providers)[0]
@@ -106,6 +107,11 @@ test("portable agent host wires both loopback proxies and a scoped runtime end t
           headers: { authorization: "Basic " + Buffer.from("x-access-token:" + GIT_SECRET).toString("base64") },
         })
         wrongGrant = refused.status
+        expect(context.gitRepository).toBe("acme/repo")
+        const crossRepository = await realFetch(context.gitBase + "/other/repo.git/info/refs?service=git-upload-pack", {
+          headers: { authorization: "Basic " + Buffer.from("x-access-token:" + context.gitToken).toString("base64") },
+        })
+        expect(crossRepository.status).toBe(403)
         return { close: async () => { runtimeClosed = true } }
       },
     })
