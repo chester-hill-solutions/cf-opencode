@@ -18,6 +18,13 @@ const CONVERSATION = "/api/conversations/" + encodeURIComponent("tenant:rehearsa
 const APP_UID = 10001
 const APP_GID = 10001
 const LISTENER = "0100007F:2253"
+const EXPECTED_LISTENERS = ["tcp4:" + LISTENER]
+const SOCKET_TABLES: readonly [string, "tcp4" | "tcp6" | "udp4" | "udp6"][] = [
+  ["/proc/net/tcp", "tcp4"],
+  ["/proc/net/tcp6", "tcp6"],
+  ["/proc/net/udp", "udp4"],
+  ["/proc/net/udp6", "udp6"],
+]
 const CLAIM_HEADERS = ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "origin", "host"]
 
 type Profile = { developerToken: string; readerToken: string }
@@ -202,21 +209,55 @@ async function volumeCheck() {
   return { ok: Boolean(mount), value: { mountPath: "/data", mounted: Boolean(mount), filesystem: mount?.[2] ?? null } }
 }
 
-function listenersFor(text: string) {
-  return text.split("\n").slice(1).map(line => {
+type SocketFamily = "tcp4" | "tcp6" | "udp4" | "udp6"
+type SocketEntry = { local: string; state: string }
+
+function socketEntries(text: string): SocketEntry[] {
+  return text.split("\n").slice(1).flatMap(line => {
     const parts = line.trim().split(/\s+/)
-    return parts[3] === "0A" && parts[1]?.endsWith(":2253") ? parts[1] : undefined
-  }).filter((value): value is string => value !== undefined)
+    const local = parts[1]
+    const state = parts[3]
+    return local && state ? [{ local, state }] : []
+  })
+}
+
+function socketPort(local: string) {
+  const separator = local.lastIndexOf(":")
+  return separator < 0 ? "" : local.slice(separator + 1)
+}
+
+function boundSockets(text: string, family: SocketFamily) {
+  const entries = socketEntries(text)
+  const tcp = family === "tcp4" || family === "tcp6"
+  const selected = tcp
+    ? entries.filter(entry => entry.state === "0A")
+    : entries.filter(entry => socketPort(entry.local) !== "0000")
+  return selected.map(entry => family + ":" + entry.local)
+}
+
+function readSocketTable(file: string) {
+  return readFile(file, "utf8").catch(() => "")
 }
 
 async function listenerCheck() {
-  const addresses: string[] = []
-  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
-    const text = await readFile(file, "utf8").catch(() => "")
-    addresses.push(...listenersFor(text))
+  const tables = await Promise.all(SOCKET_TABLES.map(async ([file, family]) => {
+    const text = await readSocketTable(file)
+    return [family, boundSockets(text, family)] as const
+  }))
+  const tcp = tables.filter(([family]) => family.startsWith("tcp")).flatMap(([, entries]) => entries)
+  const udp = tables.filter(([family]) => family.startsWith("udp")).flatMap(([, entries]) => entries)
+  const exactSet = [
+    tcp.length === EXPECTED_LISTENERS.length,
+    udp.length === 0,
+    tcp.every((entry, index) => entry === EXPECTED_LISTENERS[index]),
+  ].every(Boolean)
+  return {
+    ok: exactSet,
+    value: {
+      exactSet, loopbackOnly: exactSet, tcpListeners: tcp.length, udpBound: udp.length,
+      count: tcp.length + udp.length,
+    },
   }
-  const loopbackOnly = addresses.length === 1 && addresses[0] === LISTENER
-  return { ok: loopbackOnly, value: { loopbackOnly, count: addresses.length } }
 }
 
 async function platformChecks() {
@@ -366,6 +407,14 @@ async function verify() {
   }
 }
 
+export function redactError(error: unknown) {
+  // Redact token-shaped runs across the full message before truncating so a
+  // token straddling the length boundary cannot leak a prefix.
+  const raw = error instanceof Error ? error.message : "unknown failure"
+  const redacted = raw.replace(/[A-Za-z0-9_-]{32,}/g, "<redacted>")
+  return redacted.slice(0, 120)
+}
+
 async function main() {
   const command = process.argv[2] ?? "verify"
   if (command !== "first" && command !== "verify") throw new Error("Expected first or verify")
@@ -374,9 +423,9 @@ async function main() {
   if (!result.ok) process.exitCode = 1
 }
 
-main().catch(error => {
-  // Ensure error output never embeds profile tokens or file contents.
-  const reason = error instanceof Error ? error.message.slice(0, 120) : "unknown failure"
-  process.stderr.write(JSON.stringify({ ok: false, error: reason.replace(/[A-Za-z0-9_-]{32,}/g, "<redacted>") }) + "\n")
-  process.exitCode = 1
-})
+if (import.meta.main) {
+  main().catch(error => {
+    process.stderr.write(JSON.stringify({ ok: false, error: redactError(error) }) + "\n")
+    process.exitCode = 1
+  })
+}

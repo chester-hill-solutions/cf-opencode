@@ -43,7 +43,11 @@ first Railway run on the synthetic fixture is recorded in
 That profile passed adapted container checks for build/install integrity
 (self-verified), PID 1 identity/umask, state/volume modes, health/refusal/auth
 and SSE checks, synthetic turn retention and unchanged SQLite inode across
-platform restart/redeploy, and project deletion. It does **not** replace any
+platform restart/redeploy, and project deletion. The live Railway run predates
+post-observation hardening (app-owned `O_EXCL|O_NOFOLLOW` profile helper,
+root-owned read-only image bundle, complete TCP/UDP listener enumeration and
+redaction before truncation); those changes are locally tested only and need a
+fresh isolated deployment for live observation. It does **not** replace any
 row in the systemd checklist below: systemd unit/BPF/journald, Caddy TLS,
 SIGKILL supervision, host upgrade/rollback, backup/restore, holds and host
 teardown remain **Not run**. #456 physical storage-loss durability is not
