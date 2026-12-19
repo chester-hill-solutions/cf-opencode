@@ -9,8 +9,9 @@ This is a bounded local/portable slice only. **#456 remains a hard authority
 hold** and the current store remains authoritative. No Cloudflare binding,
 surface, deployment, credential, spending, roadmap gate, production
 migration/backup path or authority transfer changed. PGlite remains a
-projection/fixture and was not modified. Hosted CI did not run for this
-revision.
+projection/fixture and was not modified. Hosted CI run 50436546803 failed on
+the new bundled source list and missing guest/portable staging copies; those
+manifests are updated here and the rerun is pending.
 
 ## What changed
 
@@ -56,6 +57,26 @@ revision.
   skipped without writing, while a different import, tampered destination or
   non-empty destination without an import record is refused.
 
+### Portability, guest and CI staging manifests
+
+- `scripts/portability/licenses.ts` now reviews the two new bundled
+  first-party sources (`scripts/standalone-ledger-schema.ts` and
+  `scripts/standalone-ledger-migration.ts`) and reports the dynamic count
+  (`[bundle] 7 first-party sources`). `tests/portability-offline.test.ts`
+  supplies both in its synthetic graph so the external-runtime and
+  storage-graph-change assertions remain reachable.
+- `bench/hybrid/standalone/pglite/vm/pack.sh` stages both modules in all three
+  guest branches (`journal-dir`/`ledger-barrier`/`journal-owner`/`transfer`,
+  `ledger-faults`, `ledger-eio`); `bench/hybrid/standalone/pglite/restore/sealed.ts`
+  includes both in the fixed receiver tar list.
+- `bench/hybrid/standalone/verify-portable-container.mjs`,
+  `bench/hybrid/standalone/verify-portable-linux.mjs` and
+  `bench/hybrid/standalone/portable-opencode-verify.mjs` include both modules
+  in every source-manifest and staged-source list that lists the existing
+  ledger owner/state-lock/workspace-ledger modules. `product-source.mjs` needs
+  no change: its callers pass those base paths into `productManifestPaths`
+  and the container stages `SOURCE_FILES`.
+
 ### Tests
 
 - `tests/standalone-workspace-ledger-migration.test.ts`,
@@ -97,6 +118,21 @@ revision.
   143 passed, 0 failed, 3789 `expect()` calls across 15 files (work-register 5
   with 2137 assertions).
 - `bun run test:workers test/conversation-jobs.test.ts`: 11 passed.
+- `bun --no-env-file --no-install test tests/portability-offline.test.ts
+  tests/portability-boundaries.test.ts`: 20 passed, 61 assertions. A real
+  compiled metafile audited through `auditBundle` reported
+  `[bundle] 7 first-party sources, MIT, no npm runtime dependency` with no
+  external runtime dependency. `bun --no-env-file --no-install
+  scripts/portability/check.ts` passed the root, guest, harness, PGlite and
+  vector graphs plus boundary and standalone health checks on Darwin (the
+  storage graph's uncached `stow-s3` package was unavailable offline);
+  `scripts/portability/offline.ts` reached the frozen graph inspection and
+  stops at Darwin's missing network-guard compiler, so the full Linux cold-start
+  compile remains for hosted CI.
+- `python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm`:
+  38 tests OK; `bash -n bench/hybrid/standalone/pglite/vm/pack.sh` and a Bun
+  build check of `restore/sealed.ts` passed; PGlite `commit-pair`/`probe`
+  fixtures: 6 passed, 3 Linux skips.
 - `bun run check:strict-types` after probe builds: 189 existing gold compiler
   diagnostics, no new debt.
 - `bunx --no-install tsc -p tsconfig.tests.json --noEmit` and

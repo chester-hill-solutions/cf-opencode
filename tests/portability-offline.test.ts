@@ -79,7 +79,9 @@ test("unknown compiled inputs, external packages and native libraries need revie
   const inputs = {
     "scripts/portability/offline-child.ts": { imports: [{ external: true, path: "unreviewed" }] },
     "scripts/standalone-conversation-storage.ts": { imports: [] },
+    "scripts/standalone-ledger-migration.ts": { imports: [] },
     "scripts/standalone-ledger-owner.ts": { imports: [] },
+    "scripts/standalone-ledger-schema.ts": { imports: [] },
     "scripts/standalone-state-lock.ts": { imports: [] },
     "scripts/standalone-workspace-ledger.ts": { imports: [] },
   }

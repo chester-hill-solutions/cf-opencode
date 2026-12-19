@@ -11,7 +11,8 @@ const runGuard = 'import {guard} from "./guard.ts"; guard()'
 const runtime = ["bun", "--no-env-file", "--no-install", "-e"]
 
 function codeOnly() {
-  const tar = Bun.spawnSync(["tar", "-cf", "-", "scripts/standalone-ledger-owner.ts", "scripts/standalone-state-lock.ts",
+  const tar = Bun.spawnSync(["tar", "-cf", "-", "scripts/standalone-ledger-owner.ts", "scripts/standalone-ledger-schema.ts",
+    "scripts/standalone-ledger-migration.ts", "scripts/standalone-state-lock.ts",
     "scripts/standalone-workspace-ledger.ts", "src/archive-crypto.ts",
     ...["journal/authority.ts", "journal/controller.ts", "restore/restore.ts", "restore/envelope.ts",
       "restore/receiver.ts"].map(name => harness + "/" + name),
