@@ -3,6 +3,8 @@ import type { InternetPolicy } from "./internet-policy"
 
 import { DENY_COMMANDS, EXEC_FLAG_DENIES, SAFE_COMMANDS } from "./permissions"
 import { isTurnModel } from "./turn-model"
+import type { TurnDeadlineAdminConfig, TurnDeadlineOverride } from "./turn-deadline"
+import { turnDeadlineSettingsPatch } from "./turn-deadline-settings"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
 export interface PermissionLists {
@@ -32,6 +34,10 @@ export interface HarnessSettings {
   ownerPolicy?: Partial<AgentPolicy>
   internet?: InternetPolicy
   internetBounds?: InternetPolicy
+  /** Operator turn-deadline authority and defaults. Absent or disabled observes only. */
+  turnDeadline?: TurnDeadlineAdminConfig
+  /** Optional agent defaults within the operator caps; never grants authority. */
+  turnDeadlineAgent?: TurnDeadlineOverride
   /** First-run connection state; written by the onboarding API, never by PUT. */
   onboarding: OnboardingState
   /** Bumped on every save; conversation DOs restart when it changes. */
@@ -159,11 +165,15 @@ function validSettingsModel(value: unknown, current: string): value is string {
   return typeof value === "string" && /^[^/\s]+\/[^/\s]+(#[\w.-]+)?$/.test(value)
 }
 
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && !Array.isArray(value)
+}
+
 export function validateSettings(
   input: unknown,
   base: HarnessSettings,
 ): { ok: true; value: HarnessSettings } | { ok: false; error: string } {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return { ok: false, error: "body must be an object" }
+  if (!input || !isObjectRecord(input)) return { ok: false, error: "body must be an object" }
   const body = input as Record<string, unknown>
 
   const workspaceRepo = body.workspaceRepo ?? base.workspaceRepo
@@ -227,6 +237,9 @@ export function validateSettings(
     permissions[key] = (list as string[]).map((pattern) => pattern.trim())
   }
 
+  const deadline = turnDeadlineSettingsPatch(body, base)
+  if (!deadline.ok) return deadline
+
   return {
     ok: true,
     value: {
@@ -238,6 +251,7 @@ export function validateSettings(
       dailyBudgetUSD,
       maxContainers,
       permissions,
+      ...deadline.fields,
       onboarding: base.onboarding ?? {},
       version: base.version,
     },

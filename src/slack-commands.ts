@@ -401,9 +401,45 @@ function queueLines(queue: NonNullable<ConversationState["queue"]>): string[] {
   return lines
 }
 
+function deadlineDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1_000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  if (minutes > 0) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
+  return `${seconds}s`
+}
+
+type DeadlinePreview = NonNullable<TurnObservation["deadlinePreview"]>
+
+function deadlineStatus(preview: DeadlinePreview): string {
+  if (preview.due === "warn") return "warning threshold due"
+  if (preview.due === "steer") return "steering threshold due"
+  if (preview.due !== "stop") return "within configured deadlines"
+  return `stop deadline due (${preview.stopReason === "wall" ? "wall clock" : "active time"} limit)`
+}
+
+function deadlineWindow(kind: "active" | "wall", elapsedMs: number, remainingMs: number): string {
+  if (remainingMs === 0) return `${kind} deadline reached (${deadlineDuration(elapsedMs)} elapsed, 0s remaining)`
+  return `effective ${kind} ${deadlineDuration(elapsedMs + remainingMs)} (${deadlineDuration(elapsedMs)} elapsed, ${deadlineDuration(remainingMs)} remaining)`
+}
+
+function deadlinePreviewLines(observation: TurnObservation | undefined): string[] {
+  const preview = observation?.deadlinePreview
+  if (!preview) return []
+  const active = deadlineWindow("active", preview.activeElapsedMs, preview.remainingActiveMs)
+  const wall = deadlineWindow("wall", preview.wallElapsedMs, preview.remainingWallMs)
+  const canShowPaused = preview.remainingActiveMs > 0 && preview.remainingWallMs > 0
+  const paused = canShowPaused
+    ? `, ${deadlineDuration(Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs))} paused`
+    : ""
+  return [`Deadline preview (read-only; execution is not automatically stopped): ${deadlineStatus(preview)}; ${active}, ${wall}${paused}.`]
+}
+
 function problemLines(state: ConversationState): string[] {
   const lines: string[] = []
   const observation = state.turnObservation
+  lines.push(...deadlinePreviewLines(observation))
   if (observation?.overdue) {
     const minutes = Math.round(observation.thresholdMs / 60_000)
     lines.push(`⚠️ Turn exceeded the ${minutes}-minute observation threshold. This reports elapsed time only; execution is not automatically stopped.`)

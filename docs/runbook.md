@@ -798,7 +798,7 @@ defaults. Use `/settings/#permissions` to change admission limits and shell rule
 The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
 owner and agent in D1. `GET /api/agent/preferences` returns the editable
 defaults, effective policy, immutable operator bounds and a version. Send a same-origin, CSRF-protected
-`PUT` to the same route with exactly these fields.
+`PUT` to the same route with these fields plus the optional `policy` and `turnDeadlineAgent` fields.
 
 | Field | Value |
 |---|---|
@@ -809,8 +809,20 @@ defaults, effective policy, immutable operator bounds and a version. Send a same
 | `pollSeconds` | Whole number from 2 through 60 |
 | `streaming` | Boolean |
 | `policy` | Optional complete object with `dailyBudgetUSD`, `maxContainers` and `permissions` |
+| `turnDeadlineAgent` | Optional bounded override with `warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs`; `null` clears it and `null` thresholds disable warn or steer |
 
-Omitting `policy` preserves the current limits and rules. Daily admission
+Omitting `policy` preserves the current limits and rules. Omitting
+`turnDeadlineAgent` preserves the current deadline override; setting it to
+`null` clears the override. An override is accepted only while the operator's
+`turnDeadline` policy is enabled and within its caps and ordering; invalid,
+unknown, spending, extension or control fields return `400` with `field:
+"turnDeadlineAgent"`. The operator-only `turnDeadline` setting on the agent's
+Settings record accepts `enabled`, `maxActiveMs`, `maxWallMs` and optional
+`warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs` values.
+Defaults are 20, 30 and 40 minutes with the wall limit matching `maxWallMs`.
+Absent or `enabled: false` is observation-only; caps or resolved deadlines
+beyond the usable clock range and unknown/spending/control fields are rejected.
+Daily admission
 checks UTC spend plus outstanding holds and the next estimate. Zero disables
 the owner limit only when there is no operator budget. A lower limit leaves
 accepted work intact. Concurrency ceilings are enforced by the tenant/account

@@ -1,6 +1,9 @@
 import { z } from "zod"
 import type { ConversationState, KeyValueStorage } from "../state"
-import { previewTurnDeadline, resolveTurnDeadline, type TurnDeadlinePolicy } from "../turn-deadline"
+import {
+  previewTurnDeadline, resolveTurnDeadline,
+  type TurnDeadlineContext, type TurnDeadlinePolicy,
+} from "../turn-deadline"
 import type { ConversationTransactionStorage } from "./mutation"
 
 // One private record per conversation. Neither state nor replay receipts carry this evidence.
@@ -51,6 +54,30 @@ export function resolveDispatchDeadline(input?: DispatchDeadlinePolicy) {
   if (input === undefined) return null
   const fields = dispatchPolicyInput(input)
   return resolveTurnDeadline(fields.admin, fields.agent, fields.workOrder)
+}
+
+/** Build trusted dispatch input only from persisted settings or a trusted caller. */
+export function dispatchDeadlinePolicy(
+  settings?: { turnDeadline?: unknown; turnDeadlineAgent?: unknown },
+): DispatchDeadlinePolicy | undefined {
+  if (!settings || (settings.turnDeadline === undefined && settings.turnDeadlineAgent === undefined)) return undefined
+  return {
+    admin: settings.turnDeadline,
+    ...(settings.turnDeadlineAgent !== undefined ? { agent: settings.turnDeadlineAgent } : {}),
+  }
+}
+
+/** A missing settings read never downgrades an enabled policy to observation-only dispatch. */
+export async function settingsDispatchDeadline(
+  deadlinePolicy: DispatchDeadlinePolicy | undefined,
+  load: () => Promise<{ turnDeadline?: unknown; turnDeadlineAgent?: unknown }>,
+): Promise<{ ok: true; policy: DispatchDeadlinePolicy | undefined } | { ok: false }> {
+  if (deadlinePolicy !== undefined) return { ok: true, policy: deadlinePolicy }
+  try {
+    return { ok: true, policy: dispatchDeadlinePolicy(await load()) }
+  } catch {
+    return { ok: false }
+  }
 }
 
 function ownsTurn(state: ConversationState, binding: TurnDeadlineBinding) {
@@ -140,6 +167,55 @@ async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBinding) {
 
 export function loadTurnDeadlineClock(storage: ConversationTransactionStorage, binding: TurnDeadlineBinding) {
   return storage.transaction(async tx => (await currentClock(tx, binding))?.clock)
+}
+
+function nonemptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0
+}
+
+function validStart(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+function stateBinding(state: ConversationState): TurnDeadlineBinding | undefined {
+  const hold = state.budgetReservation
+  if (!hold?.dispatched || !nonemptyString(hold.reservationID) || !nonemptyString(hold.date)) return undefined
+  if (!validStart(state.runStartedAt)) return undefined
+  if (state.turnID !== undefined && !nonemptyString(state.turnID)) return undefined
+  return {
+    reservationID: hold.reservationID, reservationDate: hold.date, runStartedAt: state.runStartedAt,
+    ...(state.turnID !== undefined ? { turnID: state.turnID } : {}),
+  }
+}
+
+function clockContext(clock: TurnDeadlineClock): TurnDeadlineContext {
+  return {
+    policy: clock.policy, reservationID: clock.reservationID, runStartedAt: clock.runStartedAt,
+    ...(clock.turnID !== undefined ? { turnID: clock.turnID } : {}),
+    previousNowMs: clock.previousNowMs, completedWaitMs: clock.completedWaitMs,
+    ...(clock.waiting !== undefined ? { waiting: clock.waiting } : {}),
+  }
+}
+
+/** Read-only, fail-closed context for status; never exposes clock fields. */
+export async function loadTurnDeadlineContext(
+  storage: ConversationTransactionStorage, state: ConversationState, now: number,
+): Promise<TurnDeadlineContext | undefined> {
+  const binding = stateBinding(state)
+  if (!binding || !Number.isSafeInteger(now) || now < binding.runStartedAt) return undefined
+  const clock = await loadTurnDeadlineClock(storage, binding)
+  if (!clock || clock.previousNowMs > now) return undefined
+  return clockContext(clock)
+}
+
+/** A valid bound clock owns the turn's deadlines instead of the legacy 30-minute close. */
+export async function hasTurnDeadlineClock(
+  storage: ConversationTransactionStorage, state: ConversationState,
+): Promise<boolean> {
+  const binding = stateBinding(state)
+  if (!binding) return false
+  // Malformed/mismatched records already load as undefined; storage failures propagate fail-closed.
+  return (await loadTurnDeadlineClock(storage, binding)) !== undefined
 }
 
 function replay(clock: TurnDeadlineClock, sample: TurnDeadlineSample) {
