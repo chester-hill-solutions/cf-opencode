@@ -18,6 +18,11 @@ try {
   if (process.env.XDG_DATA_HOME) process.env.XDG_DATA_HOME = resolve(process.env.XDG_DATA_HOME)
 
   stage = "dependencies"
+  // Refuse a drifted runtime lock or installed dependency version before
+  // OpenCode or any session can start. The check reads the reviewed matrix,
+  // lock digest and package manifests; it does not hash package contents.
+  const { verifyRuntimeInstall } = await import("../../scripts/portability/runtime-guard.ts")
+  verifyRuntimeInstall()
   const [{ Effect, Schema, References }, { NodeServices }, { LayerNode }, { Global }, { AppProcess }, { PersistentPty }, { ServerProcess }] = await Promise.all([
     import("effect"),
     import("@effect/platform-node"),

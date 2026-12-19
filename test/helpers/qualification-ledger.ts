@@ -129,14 +129,14 @@ function replay(actor: Authority, date: string, mode: ReplayMode) {
       withClient: run => run({ experimental: { session: {
         async *log({ after }) {
           if (after !== 0) throw new Error("Unacknowledged usage skipped")
-          const fence = (seq: number) => ({ aggregateID: sessionID, seq })
+          const fence = (seq: number) => ({ aggregateID: sessionID, seq, version: 1 })
           yield { id: "start", type: "session.execution.started", durable: fence(1), data: { sessionID } }
           yield {
             id: sourceID, type: "session.step.ended", durable: fence(2), created: Date.parse(date),
             data: { ...message, tokens: { input: 2, output: 1 }, cost: mode === "unknown" ? undefined : 0.01 },
           }
           yield { id: "end", type: "session.execution.succeeded", durable: fence(3), data: { sessionID } }
-          yield { type: "log.synced", ...fence(3) }
+          yield { type: "log.synced", aggregateID: sessionID, seq: 3 }
         },
       } } }),
     })

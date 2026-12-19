@@ -9,7 +9,8 @@ const digest = /^sha256:[0-9a-f]{64}$/
 const config = "wrangler.jsonc"
 const imageInputs = [
   ".github/workflows/image.yml", ".dockerignore", "Dockerfile", "entrypoint.sh", "control-*.ts", "workspace-*.ts",
-  "stow-workspace.ts", "src", "runtime/opencode", "vendor/crab-mcp", "scripts/build-crab-mcp.sh", "package.json", "bun.lock",
+  "stow-workspace.ts", "src", "runtime/opencode", "vendor/crab-mcp", "scripts/build-crab-mcp.sh", "scripts/portability",
+  "package.json", "bun.lock",
 ]
 
 const image = z.object({ image: z.string() })

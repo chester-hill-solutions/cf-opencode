@@ -1,8 +1,11 @@
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
+import { DurableLogUnreplayable, DurableLogValidator, durableExecutionTerminal } from "../durable-event-contract"
 import { durableUsageEvent } from "../usage"
 import { toMillis, turnMessages, type MessageInfo } from "../messages"
 import type { RecoveryHold, RecoveryRetirement } from "../recovery"
+
+export { DurableLogUnreplayable }
 
 type UnknownRecord = Record<string, unknown>
 type OpenCodeClient = {
@@ -49,33 +52,6 @@ export interface ConversationUsageOptions {
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function executionTerminal(
-  type: unknown,
-  reason: unknown,
-): Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome"> | undefined {
-  switch (type) {
-    case "session.execution.succeeded": return { terminalOutcome: "succeeded" }
-    case "session.execution.failed": return { terminalOutcome: "failed" }
-    case "session.execution.interrupted": return { terminalOutcome: reason === "user" ? "interrupted" : undefined }
-    default: return undefined
-  }
-}
-
-/**
- * The stored durable log cannot satisfy the acknowledged cursor (missing or
- * invalid sync marker, foreign or out-of-order rows). Replaying the same
- * session returns the same broken log, so the caller may replace the session.
- * Transport, settings, report and storage failures are deliberately not
- * wrapped: they are transient or unknown and must surface instead of
- * discarding a healthy session.
- */
-export class DurableLogUnreplayable extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "DurableLogUnreplayable"
-  }
 }
 
 function unreplayable(message: string): never {
@@ -233,54 +209,30 @@ export class ConversationUsage {
         ? { ...storedExecution }
         : { sessionID, startedSeq: 0, terminalSeq: 0, latestStepSeq: 0 }
     let latestStepUsage: ConversationState["usageTerminal"]
-    let synced = false
-    let logWatermark = replayAfter
     // Retain the runtime borrow through iterator consumption and final proof.
     // Invalid ledger evidence must not trigger transport recycling.
     const replay = async (client: OpenCodeClient): Promise<void> => {
+      const validator = new DurableLogValidator(sessionID, {
+        afterSeq: replayAfter,
+        requiredWatermark,
+        startedSeq: execution.startedSeq,
+        terminalSeq: execution.terminalSeq,
+      })
       const log = await client.experimental.session.log({ sessionID, after: replayAfter, follow: false })
       let latestSeq = replayAfter
       for await (const item of log) {
-        if (!item || typeof item !== "object") unreplayable("durable session log is unreadable")
-        if ((item as { type?: string }).type === "log.synced") {
-          const marker = item as { aggregateID?: string; seq?: number }
-          if (synced || marker.aggregateID !== sessionID ||
-            (marker.seq === undefined
-              ? latestSeq > 0 || requiredWatermark > 0
-              : typeof marker.seq !== "number" || !Number.isSafeInteger(marker.seq) ||
-                marker.seq < latestSeq || marker.seq < requiredWatermark)) {
-            unreplayable("durable session log sync marker is invalid")
-          }
-          if (marker.seq !== undefined) logWatermark = marker.seq
-          synced = true
-          continue
-        }
-        if (synced) unreplayable("durable session log has rows after log.synced")
-        const raw = item as Record<string, unknown>
-        const durable = raw.durable as Record<string, unknown> | undefined
-        const data = raw.data as Record<string, unknown> | undefined
-        const seq = durable?.seq
-        if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
-          unreplayable("durable event sequence is unreadable")
-        }
-        if (durable?.aggregateID !== sessionID ||
-          (data?.sessionID !== undefined && data.sessionID !== sessionID)) {
-          unreplayable("durable event session does not match")
-        }
-        if ((raw.type === "session.execution.started" || raw.type === "session.execution.succeeded" ||
-          raw.type === "session.execution.failed" || raw.type === "session.execution.interrupted") &&
-          (typeof raw.id !== "string" || raw.id.length === 0 || data?.sessionID !== sessionID)) {
-          unreplayable("durable execution fence is unreadable")
-        }
-        if (seq <= latestSeq) unreplayable("durable event sequence is out of order")
-
+        const event = validator.push(item)
+        if (!event) continue
+        const raw = event.raw
+        const data = event.data
+        const seq = event.seq
         const usage = durableUsageEvent(raw, sessionID)
-        if (raw.type === "session.execution.started") execution.startedSeq = seq
-        const terminal = executionTerminal(raw.type, data?.reason)
+        if (event.type === "session.execution.started") execution.startedSeq = seq
+        const terminal = durableExecutionTerminal(event.type, data.reason)
         if (terminal) Object.assign(execution, terminal, { terminalSeq: seq })
-        const isStep = raw.type === "session.step.ended" || raw.type === "session.step.failed"
+        const isStep = event.type === "session.step.ended" || event.type === "session.step.failed"
         if (isStep) {
-          const assistantMessageID = data?.assistantMessageID
+          const assistantMessageID = data.assistantMessageID
           if (typeof assistantMessageID !== "string" || !assistantMessageID) unreplayable("durable step has no assistant message id")
           Object.assign(execution, { latestStepSeq: seq, latestStepAt: toMillis(Number(raw.created)) })
           latestStepUsage = usage ? { sessionID, assistantMessageID, seq } : undefined
@@ -306,8 +258,8 @@ export class ConversationUsage {
         }
         latestSeq = seq
       }
-      if (!synced) unreplayable("durable session log ended without log.synced")
-      if (logWatermark < requiredWatermark) unreplayable("durable log watermark fell behind the acknowledged cursor")
+      const summary = validator.finish()
+      const logWatermark = summary.watermark
       const acknowledgedCursor = Math.max(logWatermark, latestSeq, previousCursor, sessionReceipt?.throughSeq ?? 0)
       const currentState = await this.options.store.get()
       if (reconstructing || acknowledgedCursor > (currentState.usageCursor?.sessionID === sessionID

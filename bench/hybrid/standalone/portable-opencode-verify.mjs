@@ -741,6 +741,9 @@ async function sourceManifest() {
     "runtime/opencode/options.ts",
     "runtime/opencode/package.json",
     "runtime/opencode/bun.lock",
+    "scripts/portability/packages.ts",
+    "scripts/portability/matrix.json",
+    "scripts/portability/runtime-guard.ts",
   ]
   const base = [
     ...launch,
@@ -772,7 +775,8 @@ async function sourceManifest() {
   const paths = eventMode ? [
     ...launch, "src/conversation/control-plane.ts", "src/conversation/delivery-controls.ts", "src/conversation/permission-dispatch.ts",
     "bench/hybrid/standalone/event-contract.mjs", "scripts/portability/packages.ts",
-    "scripts/portability/matrix.json", "src/usage.ts", "bun.lock", "bench/hybrid/harness/bun.lock",
+    "scripts/portability/matrix.json", "scripts/portability/runtime-guard.ts",
+    "src/durable-event-contract.ts", "src/usage.ts", "bun.lock", "bench/hybrid/harness/bun.lock",
   ] : productMode ? await (await import("./product-source.mjs")).productManifestPaths(repo, base) : base
   return Object.fromEntries(await Promise.all(paths.map(async path => [
     path, createHash("sha256").update(await readFile(join(repo, path))).digest("hex"),

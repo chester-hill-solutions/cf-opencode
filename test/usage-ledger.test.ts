@@ -29,7 +29,7 @@ function durableEvent(
     id,
     created: Date.now(),
     type,
-    durable: { aggregateID: data.sessionID ?? "ses_1", seq },
+    durable: { aggregateID: data.sessionID ?? "ses_1", seq, version: 1 },
     data: { sessionID: "ses_1", ...data },
   }
 }

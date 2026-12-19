@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { readFile, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { graphs, verifyGraph, verifyMatrix } from "../../../scripts/portability/packages.ts"
+import { DurableLogValidator } from "../../../src/durable-event-contract.ts"
 import { durableUsageEvent, UnknownUsagePriceError } from "../../../src/usage.ts"
 import { PINNED_CHECKER_IMAGE } from "../vm/run.ts"
 
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const runtime = "runtime/opencode"
 const harness = "bench/hybrid/harness"
 const promptID = "msg_fixture463replay"
@@ -21,14 +24,13 @@ export function preflight() {
   const versions = {}
   for (const root of [".", runtime, harness]) {
     const graph = graphs.find(row => row.root === root)
-    verifyGraph(graph)
-    const names = root === "." ? ["client"] : ["client", "server", "schema", "plugin", "util"]
-    if (root === harness) names.push("sdk")
+    verifyGraph(graph, join(repoRoot, root))
+    const names = root === "." ? ["client"] : ["client", "sdk", "server", "schema", "plugin", "util"]
     const packages = names.map(name => "@opencode/" + name)
     if (root !== ".") packages.push("effect")
     versions[root] = {}
     for (const name of packages) {
-      const pkg = JSON.parse(readFileSync(join(root, "node_modules", name, "package.json"), "utf8"))
+      const pkg = JSON.parse(readFileSync(join(repoRoot, root, "node_modules", name, "package.json"), "utf8"))
       assert.equal(pkg.name, name)
       assert.equal(pkg.version, name === "effect" ? "4.1.0" : "2.4.2", `${root}: incompatible ${name}`)
       versions[root][name] = pkg.version
@@ -47,31 +49,29 @@ const shapes = {
   light: roundTrip,
   cancel: [...start, ...tool, "tool.failed", "step.failed", "execution.interrupted"],
 }
-const v2 = new Set(["instructions.updated", "tool.success", "tool.failed"])
-
 export function checkLog(rows, { sessionID, id, scenario }) {
   const shape = shapes[scenario === "deny" ? "cancel" : scenario]
   assert.equal(rows.length, shape.length + 1, "missing event or sync marker")
   assert.deepEqual(rows.at(-1), { type: "log.synced", aggregateID: sessionID, seq: shape.length })
-  const ids = new Set()
+  const validator = new DurableLogValidator(sessionID)
   let assistantMessageID
-  return shape.map((name, index) => {
-    const event = rows[index]
-    const seq = index + 1
+  const sequence = shape.map((name, index) => {
+    const event = validator.push(rows[index])
+    assert.ok(event, "missing event or sync marker")
+    // The fixture transcript is contiguous; product replay allows reserved gaps.
+    assert.equal(event.seq, index + 1, "cursor gap or duplicate")
     assert.equal(event.type, "session." + name)
-    assert.equal(event.durable.seq, seq, "cursor gap or duplicate")
-    assert.equal(event.durable.version, v2.has(name) ? 2 : 1, "unsupported durable version")
-    assert.equal(event.durable.aggregateID, sessionID)
-    assert.equal(event.data.sessionID, sessionID)
     if (name === "step.started") {
       assistantMessageID = event.data.assistantMessageID
       assert.ok(assistantMessageID)
     } else if (event.data.assistantMessageID) assert.equal(event.data.assistantMessageID, assistantMessageID)
-    assert.ok(event.id && !ids.has(event.id), "missing or duplicate event ID")
-    ids.add(event.id)
     if (name.startsWith("inbox.")) assert.equal(event.data.inboxID, id)
-    return { seq, type: event.type, version: event.durable.version, eventID: event.id, assistantMessageID: event.data.assistantMessageID }
+    return { seq: event.seq, type: event.type, version: event.version, eventID: event.id, assistantMessageID: event.data.assistantMessageID }
   })
+  assert.equal(validator.push(rows.at(-1)), undefined)
+  const summary = validator.finish()
+  assert.equal(summary.watermark, shape.length)
+  return sequence
 }
 
 export function usageProof(rows, sessionID) {

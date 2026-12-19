@@ -47,6 +47,7 @@ on:
       - src/**
       - runtime/opencode/**
       - scripts/build-crab-mcp.sh
+      - scripts/portability/**
       - vendor/crab-mcp/**
       - package.json
       - bun.lock

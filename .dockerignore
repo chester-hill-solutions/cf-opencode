@@ -20,7 +20,12 @@ docs
 hillclimb
 packages
 public
-scripts
+scripts/*
+!scripts/portability
+scripts/portability/*
+!scripts/portability/packages.ts
+!scripts/portability/matrix.json
+!scripts/portability/runtime-guard.ts
 test
 tests
 web
