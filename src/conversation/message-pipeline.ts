@@ -294,8 +294,9 @@ export class ConversationMessagePipeline {
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
     // The admission lock may have found a legacy entry after the initial lookup.
     if (result.duplicate && !result.turn) return turnConflictReceipt("")
+    const state = delegation ? await this.options.store.get() : undefined
     return queueAcceptedReceipt(result, queuedTurn, message.workOrder,
-      delegation ? { record: delegation, storage: this.options.storage } : undefined)
+      delegation ? { record: delegation, state } : undefined)
   }
 
   private delegationRecord(message: TurnMessage, turn: TurnRecord, caller: TrustedCaller): DelegationRecord | undefined {

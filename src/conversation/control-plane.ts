@@ -23,7 +23,7 @@ import {
   type PermissionDecisionStorage,
 } from "../accountability/permission-receipts"
 import { actionLabel, bounded } from "../accountability/redact"
-import { answerAck, answerDecisionSummary, answerReceiptActor, answerRequestDigest, finalizeAcceptedAnswer, readAnswerReceipt, type AnswerReceiptActor } from "./answer-receipts"
+import { AnswerKeyedGate, answerDecisionSummary, answerReceiptActor, beginKeyedIntent, clearAnswerIntent, finalizeAcceptedAnswerSafely, priorAnswerReceipt } from "./answer-receipts"
 import { callerFromRequest, type TrustedCaller } from "../caller-context"
 import {
   UNKNOWN_APPROVAL, approvalContextForBrowser, type PermissionApprovalContext,
@@ -240,6 +240,7 @@ function answerError(error: unknown): Response {
 export class ConversationControlPlane {
   private cached?: string
   private tokenFlight?: Promise<string>
+  private readonly answerGate = new AnswerKeyedGate()
 
   private readonly repositoryInspection: ConversationRepositoryInspection
 
@@ -363,36 +364,36 @@ export class ConversationControlPlane {
     if (browserBlocked(state, browser)) return slackQuestionsBlocked()
     const parsed = answerBody(body, browser)
     if (!parsed.ok) return parsed.response
-    const { input, answerKey } = parsed
+    const run = async () => this.answerParsed({
+      state: await this.options.store.get(), requestID, parsed, browser, caller,
+    })
+    return parsed.answerKey ? this.answerGate.run(JSON.stringify([requestID, parsed.answerKey]), run) : run()
+  }
+  private async answerParsed(input2: {
+    state: ConversationState; requestID: string; parsed: { input: QuestionAnswer; answerKey?: string };
+    browser?: BrowserQuestionAccess; caller?: TrustedCaller
+  }): Promise<Response> {
+    const { state, requestID, browser, caller } = input2
+    const { input, answerKey } = input2.parsed
     const scope = this.options.conversationID ?? "conversation"
     const actor = answerReceiptActor(caller)
     const turnID = input.turnID ?? state.turnID ?? null
-    const prior = await this.priorAnswer({ requestID, answerKey, input, scope, actor })
+    const prior = await priorAnswerReceipt({ storage: this.options.storage, scope, requestID, answerKey, input, actor })
     if (prior.response) return prior.response
     if (!state.sessionID) return questionConflict("stale")
+    const intent = await beginKeyedIntent({
+      storage: this.options.storage, scope, requestID, answerKey, requestDigest: prior.requestDigest,
+      actor, turnID, sessionID: state.sessionID,
+    })
+    if (!intent) return Response.json({ ok: false, error: "answer_ack_unavailable" }, { status: 503 })
     const submitted = await this.submitAnswer(requestID, input, { sessionID: state.sessionID, turnID: input.turnID, browser })
-    if (!submitted.ok) return submitted.response
-    return finalizeAcceptedAnswer({ storage: this.options.storage, stateTurnID: state.turnID, scope, requestID, turnID,
+    if (!submitted.ok) {
+      if (answerKey) await clearAnswerIntent(this.options.storage, requestID, answerKey).catch(() => undefined)
+      return submitted.response
+    }
+    return finalizeAcceptedAnswerSafely({ storage: this.options.storage, stateTurnID: state.turnID, scope, requestID, turnID,
       sessionID: state.sessionID, idempotencyKey: answerKey, requestDigest: prior.requestDigest, actor, caller,
       response: submitted.response, decision: answerDecisionSummary(input) })
-  }
-  private async priorAnswer(input: {
-    requestID: string; answerKey?: string; input: QuestionAnswer; scope: string; actor: AnswerReceiptActor
-  }): Promise<{ requestDigest?: string; response?: Response }> {
-    if (!input.answerKey) return {}
-    const [requestDigest, prior] = await Promise.all([
-      answerRequestDigest({ scope: input.scope, requestID: input.requestID, answer: input.input }),
-      readAnswerReceipt(this.options.storage, input.requestID, input.answerKey),
-    ])
-    if (!prior) return { requestDigest }
-    const sameActor = prior.actor.kind === input.actor.kind && prior.actor.id === input.actor.id
-    const sameRequest = sameActor && prior.requestDigest === requestDigest
-    return {
-      requestDigest,
-      response: sameRequest
-        ? Response.json({ ok: true, accepted: true, replayed: true, answer: answerAck(prior, true) })
-        : Response.json({ ok: false, error: "idempotency_conflict" }, { status: 409 }),
-    }
   }
   private async submitAnswer(requestID: string, input: QuestionAnswer, owner: QuestionOwner): Promise<{ ok: boolean; response: Response }> {
     try {

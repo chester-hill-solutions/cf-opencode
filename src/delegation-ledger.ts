@@ -9,8 +9,10 @@ import { hasList } from "./list-storage"
  * The record is minted by the Worker/MCP adapter from the authenticated API-key
  * capability actor and stored beside the existing turn, question, cancellation
  * and accounting records. It is not a second task engine or budget authority.
- * Events never carry transcripts, answers, prompts, recovery data or secrets;
- * they keep actor, issuer, decision and policy revision for #801 export.
+ * Records keep actor, issuer/recipient, authority, policy revision and the
+ * normalized envelope. Events never carry transcripts, answers, prompts,
+ * recovery data or secrets; they keep only actor, decision and policy revision
+ * for #801 export.
  */
 
 export const DELEGATION_RECORD_PREFIX = "delegationRecord:"

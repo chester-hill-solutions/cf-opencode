@@ -210,6 +210,9 @@ function denialNote(value: unknown): { ok: true; message?: string } | { ok: fals
 function permissionBody(value: unknown): ({ decision: PermissionRequest["decision"] } & { message?: string }) | { error: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "decision is required" }
   const { decision, message } = value as { decision?: unknown; message?: unknown }
+  if ("idempotencyKey" in value) {
+    return { error: "idempotencyKey is not supported on the permissions route" }
+  }
   if (decision !== "once" && decision !== "always" && decision !== "reject") {
     return { error: "decision is required" }
   }

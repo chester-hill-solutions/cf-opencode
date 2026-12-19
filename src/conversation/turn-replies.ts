@@ -114,7 +114,7 @@ export function queueAcceptedReceipt(
   result: Extract<QueueAdmissionOutcome, { kind: "enqueued" }>,
   fallback: TurnRecord,
   workOrder?: WorkOrder,
-  delegation?: { record: DelegationRecord; storage?: KeyValueStorage },
+  delegation?: { record: DelegationRecord; state?: ConversationState },
 ): Response {
   const turn = result.turn ?? fallback
   return Response.json({
@@ -136,7 +136,7 @@ export function queueAcceptedReceipt(
     },
     ...(delegation ? {
       delegation: publicDelegationSummary(delegation.record),
-      handle: projectDelegationHandle({ record: delegation.record, turn }),
+      handle: projectDelegationHandle({ record: delegation.record, turn, state: delegation.state }),
     } : {}),
   }, { status: 202 })
 }
@@ -165,9 +165,9 @@ export async function cancelTurn(
 }
 
 /** `GET /turns/:id/reply`: the assistant text this conversation still retains. */
-export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
+export async function turnReplyReceipt(store: ConversationStore, turnID: string, storage?: KeyValueStorage): Promise<Response> {
   const snapshot = await store.readTurnOutput(turnID)
-  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  if (!snapshot) return missingTurnResponse(turnID, storage)
   const { cursor, output, reply = "" } = snapshot
   return Response.json({
     reply, ...output,
@@ -238,7 +238,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
     return Response.json(list)
   }
   const replyID = replyTarget(pathname)
-  if (replyID !== undefined) return turnReplyReceipt(store, replyID)
+  if (replyID !== undefined) return turnReplyReceipt(store, replyID, control.storage)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage, control.storage)
   return undefined
 }
