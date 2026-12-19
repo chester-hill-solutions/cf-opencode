@@ -10,6 +10,7 @@ import {
 import { parseWorkspaceRepositoryReceipt } from "../../src/workspace-repository"
 import {
   admitObjectiveStore, readStoreAssociations, replaceObjectiveStore, resolveObjectiveStore,
+  validStoreMapIntegrityKey, type StoreMapOptions,
 } from "./store-map"
 
 // Synthetic/reference loopback controller service. It owns one controller root
@@ -22,6 +23,10 @@ export type ObjectiveControllerServiceOptions = {
   controller: string
   token: string
   port?: number
+  /** Optional local HMAC key for the controller map. Never returned to clients. */
+  integrityKey?: string
+  /** Optional prior local key accepted until the next map write reseals with integrityKey. */
+  previousIntegrityKey?: string
 }
 export type ObjectiveControllerService = {
   endpoint: string
@@ -29,7 +34,12 @@ export type ObjectiveControllerService = {
   close: () => Promise<void>
 }
 
-type ServiceContext = { controller: string; basePath: string; authorizationDigest: Buffer }
+type ServiceContext = {
+  controller: string
+  basePath: string
+  authorizationDigest: Buffer
+  storeMapOptions: StoreMapOptions
+}
 
 class ServiceRejection extends Error {
   readonly status: number
@@ -43,6 +53,21 @@ function refuseConfiguration(): Error {
   return new Error("Objective controller configuration is invalid")
 }
 
+function servicePort(portOption: number | undefined): number {
+  const port = portOption ?? 0
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw refuseConfiguration()
+  return port
+}
+
+function serviceStoreMapOptions(options: ObjectiveControllerServiceOptions): StoreMapOptions {
+  if (options.integrityKey !== undefined && !validStoreMapIntegrityKey(options.integrityKey)) throw refuseConfiguration()
+  if (options.previousIntegrityKey !== undefined &&
+    (!validStoreMapIntegrityKey(options.previousIntegrityKey) || options.integrityKey === undefined)) {
+    throw refuseConfiguration()
+  }
+  return { integrityKey: options.integrityKey, previousIntegrityKey: options.previousIntegrityKey }
+}
+
 function serviceConfiguration(options: ObjectiveControllerServiceOptions) {
   const { controller } = options
   if (typeof controller !== "string" || controller.length === 0 || controller.length > 4096 || controller.includes("\0")) {
@@ -50,9 +75,10 @@ function serviceConfiguration(options: ObjectiveControllerServiceOptions) {
   }
   const token = objectiveControllerTokenSchema.safeParse(options.token)
   if (!token.success) throw refuseConfiguration()
-  const port = options.port ?? 0
-  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw refuseConfiguration()
-  return { controller, token: token.data, port }
+  return {
+    controller, token: token.data, port: servicePort(options.port),
+    storeMapOptions: serviceStoreMapOptions(options),
+  }
 }
 
 function sendEmpty(response: ServerResponse, status: number, close = false) {
@@ -148,27 +174,29 @@ function validateRepositoryReceipt(value: unknown) {
   catch { throw new ServiceRejection(400) }
 }
 
-async function executeOperation(controller: string, operation: ObjectiveControllerOperation, raw: unknown) {
+async function executeOperation(
+  controller: string, storeMapOptions: StoreMapOptions, operation: ObjectiveControllerOperation, raw: unknown,
+) {
   switch (operation) {
     case "admit": {
       const input = parseRequest(controllerAdmitRequestSchema, raw)
       validateRepositoryReceipt(input.repository)
-      return controllerAdmitResultSchema.parse(await admitObjectiveStore(controller, input))
+      return controllerAdmitResultSchema.parse(await admitObjectiveStore(controller, input, storeMapOptions))
     }
     case "resolve": {
       const input = parseRequest(controllerResolveRequestSchema, raw)
-      const resolved = await resolveObjectiveStore(controller, input.identity, input.binding)
+      const resolved = await resolveObjectiveStore(controller, input.identity, input.binding, storeMapOptions)
       return controllerResolveResultSchema.parse({
         storeID: resolved.storeID, associationSHA256: resolved.associationSHA256,
       })
     }
     case "replace": {
       const input = parseRequest(controllerReplaceRequestSchema, raw)
-      return controllerReplaceResultSchema.parse(await replaceObjectiveStore(controller, input))
+      return controllerReplaceResultSchema.parse(await replaceObjectiveStore(controller, input, storeMapOptions))
     }
     case "associations": {
       parseRequest(controllerAssociationsRequestSchema, raw)
-      return controllerAssociationsResultSchema.parse(await readStoreAssociations(controller))
+      return controllerAssociationsResultSchema.parse(await readStoreAssociations(controller, storeMapOptions))
     }
   }
 }
@@ -192,7 +220,7 @@ async function routeRequest(request: IncomingMessage, response: ServerResponse, 
   if (body.byteLength === 0) throw new ServiceRejection(400)
   let raw: unknown
   try { raw = JSON.parse(body.toString("utf8")) } catch { throw new ServiceRejection(400) }
-  sendJson(response, 200, await executeOperation(context.controller, operation, raw))
+  sendJson(response, 200, await executeOperation(context.controller, context.storeMapOptions, operation, raw))
 }
 
 async function handleRequest(request: IncomingMessage, response: ServerResponse, context: ServiceContext) {
@@ -228,6 +256,7 @@ export async function startObjectiveControllerService(
   const context: ServiceContext = {
     controller: config.controller, basePath,
     authorizationDigest: createHash("sha256").update("Bearer " + config.token).digest(),
+    storeMapOptions: config.storeMapOptions,
   }
   const server = createServer({ maxHeaderSize: 8192 }, (request, response) => {
     void handleRequest(request, response, context)

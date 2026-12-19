@@ -14,7 +14,8 @@ export interface JoinedP0Proof {
     unknownHoldRetained: boolean; unknownEffectRetained: boolean; operationSettled: boolean
     operationRetirement: boolean; unknown: { state: string; reason: string }
   }
-  ownership: { before: number; after: number; staleHandleRejected: boolean; seam: string }
+  ownership: { before: number; after: number; staleHandleRejected: boolean; seam: string; lifecycleAdapter: string }
+  controller: { mapIntegrity: string; keyed: boolean; sequence: number }
   conflict: {
     status: string; candidateRevision: string; parentRevision: string; headRevision: string
     headAfterDiscard: string; candidateMode: number; candidateBytes: string

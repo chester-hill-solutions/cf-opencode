@@ -1,14 +1,16 @@
-import { expect, test } from "bun:test"
-import { createHash } from "node:crypto"
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { afterEach, expect, test } from "bun:test"
+import { createHash, randomBytes } from "node:crypto"
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openObjectiveReader, openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
 import { openContinuity } from "../scripts/repository-runtime/continuity"
 import {
   admitObjectiveStore, objectiveStoreMapLimit, provisionObjectiveStore, readStoreAssociations,
-  replaceObjectiveStore, resolveObjectiveStore, storeBinding,
+  replaceObjectiveStore, resolveObjectiveStore, setStoreMapBarrierHooksForTests, storeBinding,
 } from "../scripts/repository-runtime/store-map"
+
+afterEach(() => setStoreMapBarrierHooksForTests(undefined))
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 type Row = Record<string, unknown>
@@ -394,7 +396,7 @@ test("refuses capacity overflow before writing the map or creating a store", () 
   const map = { schemaVersion: 1, sequence: objectiveStoreMapLimit, entries,
     entriesSHA256: envelope(objectiveStoreMapLimit, entries) }
   const mapFile = join(controller, "store-map.json")
-  await writeFile(mapFile, JSON.stringify(map))
+  await writeFile(mapFile, JSON.stringify(map), { mode: 0o600 })
   const beforeMap = await readFile(mapFile, "utf8")
   await expect(provisionObjectiveStore(controller, identity(), binding())).rejects.toThrow(/mapping capacity reached/)
   await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
@@ -508,4 +510,235 @@ test("openContinuity resumes the same association and seed after a restart", () 
     await store.edit("turn_other:patch_contract", head, revision.files)
   } finally { await store.close() }
   await expect(openContinuity(controller, run, plan, true)).rejects.toThrow(/HEAD advanced/)
+}), 30_000)
+
+test("writes the controller map atomically with fsync barriers and canonical private bytes", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  let fileSyncs = 0, dirSyncs = 0
+  setStoreMapBarrierHooksForTests({
+    beforeFileSync: () => { fileSyncs++ },
+    beforeDirectorySync: () => { dirSyncs++ },
+  })
+  const { storeID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  expect(fileSyncs).toBe(1)
+  expect(dirSyncs).toBeGreaterThanOrEqual(1)
+  const path = join(controller, "store-map.json")
+  const info = await lstat(path)
+  expect(info.isFile()).toBe(true)
+  expect(info.isSymbolicLink()).toBe(false)
+  expect(info.uid).toBe(process.getuid?.() ?? -1)
+  expect(info.mode & 0o077).toBe(0)
+  expect(info.nlink).toBe(1)
+  const text = await readFile(path, "utf8")
+  expect(text.endsWith("\n")).toBe(true)
+  const record = JSON.parse(text) as { sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string }
+  expect(Object.keys(record)).toEqual(["schemaVersion", "sequence", "entries", "entriesSHA256"])
+  const entry = record.entries[0]
+  if (!entry) throw new Error("Missing association")
+  expect(Object.keys(entry)).toEqual([
+    "state", "identity", "binding", "storeID", "recordedAt", "associationSHA256", "replaces", "replacedBy",
+  ])
+  expect(record.entriesSHA256).toBe(envelope(record.sequence, record.entries))
+  expect(text).toBe(JSON.stringify({
+    schemaVersion: 1, sequence: record.sequence, entries: record.entries, entriesSHA256: record.entriesSHA256,
+  }) + "\n")
+  expect((await readdir(controller)).sort()).toEqual(["store-map.json", "stores"])
+  expect(await resolveObjectiveStore(controller, who, bound)).toMatchObject({ storeID })
+}), 20_000)
+
+test("refuses truncated, extra-field, duplicate and oversized maps before serving", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const path = join(controller, "store-map.json")
+  const record = JSON.parse(await readFile(path, "utf8")) as { sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string }
+  const original = record.entries[0]
+  if (!original) throw new Error("Missing association")
+  const write = (body: string) => writeFile(path, body, { mode: 0o600 })
+  await write('{"schemaVersion":1,"sequence":1')
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+  await write(JSON.stringify({ ...record, extra: true }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+  const extraEntry = { ...original, extra: true }
+  await write(JSON.stringify({ ...record, entries: [extraEntry], entriesSHA256: envelope(record.sequence, [extraEntry]) }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+  const duplicate: Record<string, unknown> = {
+    ...original, state: "current", replacedBy: null,
+    identity: { ...(original.identity as Record<string, unknown>), objectiveID: crypto.randomUUID() },
+  }
+  const recorded = {
+    identity: duplicate.identity as Record<string, unknown>, binding: duplicate.binding as Record<string, unknown>,
+    storeID: duplicate.storeID as string, recordedAt: Number(duplicate.recordedAt), replaces: null,
+  }
+  duplicate.associationSHA256 = associationDigest(recorded)
+  await write(JSON.stringify({ ...record, entries: [original, duplicate], entriesSHA256: envelope(record.sequence, [original, duplicate]) }))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping is malformed/)
+  await write(JSON.stringify(record) + " ".repeat(512 * 1024))
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
+  await write(JSON.stringify(record) + "\n")
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID: original.storeID })
+}), 20_000)
+
+test("refuses symlinked, unsafe-permission, wrong-owner and traversal controller paths", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { storeID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const path = join(controller, "store-map.json")
+  const originalText = await readFile(path, "utf8")
+  const uid = process.getuid?.() ?? 0
+  try {
+    await chmod(path, 0o644)
+    await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
+    await chmod(path, 0o600)
+    await chmod(controller, 0o755)
+    await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/controller root is unsafe/)
+    await chmod(controller, 0o700)
+    let calls = 0
+    setStoreMapBarrierHooksForTests({ currentUID: () => (++calls === 1 ? uid : uid + 1) })
+    await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
+    setStoreMapBarrierHooksForTests(undefined)
+    const outside = join(controller, "outside.json")
+    await writeFile(outside, originalText, { mode: 0o600 })
+    await rm(path)
+    await symlink(outside, path)
+    await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
+    await rm(path)
+    await rename(outside, path)
+    const lockTarget = join(controller, "outside-lock")
+    await writeFile(lockTarget, "x\n", { mode: 0o600 })
+    await symlink(lockTarget, join(controller, "store-map.lock"))
+    await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() })).rejects.toThrow(/mapping is busy/)
+    await rm(join(controller, "store-map.lock"))
+    const linkedRoot = join(controller, "..", "linked-root-" + crypto.randomUUID())
+    await symlink(controller, linkedRoot)
+    try { await expect(resolveObjectiveStore(linkedRoot, who, bound)).rejects.toThrow(/controller root is unsafe/) }
+    finally { await rm(linkedRoot) }
+    const escaped = controller + "/../escaped-" + crypto.randomUUID()
+    try {
+      await expect(provisionObjectiveStore(escaped, identity(), binding())).rejects.toThrow(/controller root is unsafe/)
+      await expect(lstat(escaped)).rejects.toThrow()
+    } finally { await rm(escaped, { recursive: true, force: true }) }
+    await expect(resolveObjectiveStore("relative-controller", who, bound)).rejects.toThrow(/controller root is unsafe/)
+  } finally {
+    await chmod(controller, 0o700).catch(() => undefined)
+    await chmod(path, 0o600).catch(() => undefined)
+  }
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID })
+}), 20_000)
+
+test("keeps the old map visible across torn temp, rename interruption and fsync failures", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const first = await provisionObjectiveStore(controller, who, bound)
+  await first.store.close()
+  const path = join(controller, "store-map.json")
+  const stores = join(controller, "stores")
+  const before = await readFile(path, "utf8")
+  const storesBefore = (await readdir(stores)).sort()
+  const torn = join(controller, ".store-map-999-dead.tmp")
+  await writeFile(torn, '{"schemaVersion":1', { mode: 0o600 })
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID: first.storeID })
+  await expect(readStoreAssociations(controller)).resolves.toMatchObject({ sequence: 1 })
+  setStoreMapBarrierHooksForTests({ beforeRename: () => { throw new Error("injected rename interruption") } })
+  await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+    .rejects.toThrow(/mapping could not be persisted/)
+  setStoreMapBarrierHooksForTests(undefined)
+  expect(await readFile(path, "utf8")).toBe(before)
+  expect((await readdir(controller)).filter(name => name.startsWith(".store-map-") && name.endsWith(".tmp")))
+    .toEqual([".store-map-999-dead.tmp"])
+  expect((await readdir(stores)).sort()).toEqual(storesBefore)
+  await rm(torn)
+  setStoreMapBarrierHooksForTests({ beforeFileSync: () => { throw new Error("injected file fsync failure") } })
+  await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+    .rejects.toThrow(/mapping could not be persisted/)
+  setStoreMapBarrierHooksForTests(undefined)
+  expect(await readFile(path, "utf8")).toBe(before)
+  expect((await readdir(controller)).filter(name => name.startsWith(".store-map-"))).toEqual([])
+  expect((await readdir(stores)).sort()).toEqual(storesBefore)
+  const secondWho = identity(), secondReceipt = repository()
+  setStoreMapBarrierHooksForTests({ beforeDirectorySync: () => { throw new Error("injected directory fsync failure") } })
+  await expect(admitObjectiveStore(controller, { identity: secondWho, repository: secondReceipt }))
+    .rejects.toThrow(/mapping durability is uncertain/)
+  setStoreMapBarrierHooksForTests(undefined)
+  const after = JSON.parse(await readFile(path, "utf8")) as { sequence: number; entries: Record<string, unknown>[] }
+  expect(after.sequence).toBe(2)
+  expect(after.entries).toHaveLength(2)
+  expect((await admitObjectiveStore(controller, { identity: secondWho, repository: secondReceipt })).created).toBe(false)
+  expect((await readStoreAssociations(controller)).sequence).toBe(2)
+  expect((await readdir(controller)).filter(name => name.startsWith(".store-map-"))).toEqual([])
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID: first.storeID })
+}), 30_000)
+
+test("serves a read-only map and refuses writes in a read-only controller root", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const first = await provisionObjectiveStore(controller, who, bound)
+  await first.store.close()
+  const path = join(controller, "store-map.json")
+  const before = await readFile(path, "utf8")
+  const storesBefore = (await readdir(join(controller, "stores"))).sort()
+  try {
+    await chmod(path, 0o400)
+    await chmod(controller, 0o500)
+    await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID: first.storeID })
+    await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+      .rejects.toThrow(/mapping is busy/)
+    expect(await readFile(path, "utf8")).toBe(before)
+    expect((await readdir(join(controller, "stores"))).sort()).toEqual(storesBefore)
+  } finally {
+    await chmod(controller, 0o700).catch(() => undefined)
+    await chmod(path, 0o600).catch(() => undefined)
+  }
+}), 20_000)
+
+test("verifies keyed map integrity, refuses wrong or missing keys and rotates with the previous key", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const key1 = randomBytes(32).toString("base64url"), key2 = randomBytes(32).toString("base64url")
+  await expect(provisionObjectiveStore(controller, who, bound, { integrityKey: "short" }))
+    .rejects.toThrow(/integrity key is invalid/)
+  await expect(provisionObjectiveStore(controller, who, bound, { previousIntegrityKey: key2 }))
+    .rejects.toThrow(/requires a current key/)
+  const first = await provisionObjectiveStore(controller, who, bound, { integrityKey: key1 })
+  await first.store.close()
+  const path = join(controller, "store-map.json")
+  const text = await readFile(path, "utf8")
+  expect(text).not.toContain(key1)
+  const record = JSON.parse(text) as {
+    sequence: number; entries: Record<string, unknown>[]; entriesSHA256: string
+    integrity: { algorithm: string; keyID: string; mac: string }
+  }
+  expect(record.integrity.algorithm).toBe("hmac-sha256-v1")
+  expect(record.integrity.keyID).toMatch(/^[0-9a-f]{16}$/)
+  expect(record.integrity.mac).toMatch(/^[0-9a-f]{64}$/)
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key1 }))
+    .resolves.toMatchObject({ storeID: first.storeID })
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping requires integrity key/)
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key2 }))
+    .rejects.toThrow(/mapping integrity key does not match/)
+  await writeFile(path, JSON.stringify({ ...record, integrity: { ...record.integrity, mac: "0".repeat(64) } }), { mode: 0o600 })
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key1 }))
+    .rejects.toThrow(/mapping integrity is invalid/)
+  await writeFile(path, text, { mode: 0o600 })
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key2, previousIntegrityKey: key1 }))
+    .resolves.toMatchObject({ storeID: first.storeID })
+  const second = await admitObjectiveStore(controller, { identity: identity(), repository: repository() },
+    { integrityKey: key2, previousIntegrityKey: key1 })
+  expect(second.created).toBe(true)
+  const rotated = JSON.parse(await readFile(path, "utf8")) as typeof record
+  expect(rotated.integrity.keyID).not.toBe(record.integrity.keyID)
+  expect(rotated.sequence).toBe(2)
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key2 }))
+    .resolves.toMatchObject({ storeID: first.storeID })
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key1 }))
+    .rejects.toThrow(/mapping integrity key does not match/)
+  const [left, right] = await Promise.all([
+    provisionObjectiveStore(controller, identity(), binding(), { integrityKey: key2 }),
+    provisionObjectiveStore(controller, identity(), binding(), { integrityKey: key2 }),
+  ])
+  await left.store.close()
+  await right.store.close()
+  const final = await readStoreAssociations(controller, { integrityKey: key2 })
+  expect(final.sequence).toBe(4)
+  expect(final.entries).toHaveLength(4)
+  expect(await readFile(path, "utf8")).not.toContain(key2)
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping requires integrity key/)
 }), 30_000)

@@ -32,7 +32,7 @@ import { restoreWorkspaceObjects } from "../storage/backup.mjs"
 import { startNativeWorkspaceStore } from "../storage/native-service.mjs"
 import { memoryApi } from "../storage/workspace-test-helpers.mjs"
 import { workspacePhase } from "../storage/workspace-api.mjs"
-import { acquireLedgerWorkspace, bindLedgerWorkspace } from "../storage/ledger-workspace-lifetime.ts"
+import { acquireWorkspaceLifecycle, bindWorkspaceLifecycle } from "../../../scripts/standalone-workspace-lifecycle.ts"
 import { registeredTools } from "../harness/scoped-tool-fixture.ts"
 import {
   StaleFenceError, beginOperation, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
@@ -113,7 +113,8 @@ async function issueCheck(scratch, plan, source, reviewer) {
 
 async function admitJoinedStore(controller, identity, receipt) {
   const token = randomBytes(32).toString("base64url")
-  const service = await startObjectiveControllerService({ controller, token })
+  const integrityKey = randomBytes(32).toString("base64url")
+  const service = await startObjectiveControllerService({ controller, token, integrityKey })
   const client = createObjectiveControllerClient({ endpoint: service.endpoint, token })
   const binding = storeBinding(receipt)
   try {
@@ -124,6 +125,11 @@ async function admitJoinedStore(controller, identity, receipt) {
     const resolved = await client.resolve({ identity, binding })
     assert.equal(resolved.storeID, admitted.storeID)
     assert.equal(resolved.associationSHA256, admitted.associationSHA256)
+    const mapText = await readFile(join(controller, "store-map.json"), "utf8")
+    assert.equal(mapText.includes(integrityKey), false)
+    const mapIntegrity = JSON.parse(mapText).integrity
+    assert.equal(mapIntegrity.algorithm, "hmac-sha256-v1")
+    assert.match(mapIntegrity.mac, /^[0-9a-f]{64}$/)
     for (const changed of [
       { ...identity, ownerHash: digest("revoked-owner") },
       { ...identity, turnID: "turn_" + randomUUID() },
@@ -132,7 +138,7 @@ async function admitJoinedStore(controller, identity, receipt) {
       await assert.rejects(client.resolve({ identity: changed, binding }), /Objective store unavailable/)
     }
     return {
-      service, client, token, endpoint: service.endpoint,
+      service, client, token, endpoint: service.endpoint, mapIntegrity,
       admitted, resolved, binding, storeDir: join(controller, "stores", admitted.storeID),
     }
   } catch (error) {
@@ -338,10 +344,10 @@ export async function runJoinedP0Proof() {
       get fence() { return ledger.fence },
       transaction: (run, current, expectedFence) => ledger.transaction(run, current, expectedFence),
     }
-    const acquired = await acquireLedgerWorkspace(ownerStore)
+    const acquired = await acquireWorkspaceLifecycle(ownerStore)
     assert.equal(acquired.generation, ledger.fence.generation)
     let disconnects = 0
-    let handle = bindLedgerWorkspace(ownerStore, acquired, () => { disconnects++ })
+    let handle = bindWorkspaceLifecycle(ownerStore, acquired, () => { disconnects++ })
     let mode = "normal"
     const guardedApi = {
       ...stow.objects,
@@ -441,7 +447,7 @@ export async function runJoinedP0Proof() {
     // refuses the prior handle without moving head.
     await ledger.close()
     ledger = await openStandaloneWorkspaceLedger(ownerRoot)
-    const takeover = await acquireLedgerWorkspace(ownerStore)
+    const takeover = await acquireWorkspaceLifecycle(ownerStore)
     assert.equal(takeover.generation, acquired.generation + 1)
     assert.equal(takeover.generation, ledger.fence.generation)
     assert.notEqual(takeover.ownerNonce, acquired.ownerNonce)
@@ -486,11 +492,12 @@ export async function runJoinedP0Proof() {
     assert.equal(stalePutAttempts, 0, "rejected claim must not reach the guarded Stow put")
     assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
     assert.equal(stow.api.writeCount(), writesAfterDiscard)
-    handle = bindLedgerWorkspace(ownerStore, takeover, () => { disconnects++ })
+    handle = bindWorkspaceLifecycle(ownerStore, takeover, () => { disconnects++ })
     tools = await registeredTools(pluginFor())
     const ownership = {
       before: acquired.generation, after: takeover.generation, staleHandleRejected: true,
       stalePublishRejected: true, seam: "standalone-ledger-fence",
+      lifecycleAdapter: "standalone-workspace-lifecycle",
       stalePublishBoundary: {
         ledgerClaimRefusals: staleLedgerClaimRefusals, workspaceFetches: staleWorkspaceFetches,
         stowPutAttempts: stalePutAttempts, directStowEffectCalls: staleEffectCalls,
@@ -582,6 +589,7 @@ export async function runJoinedP0Proof() {
       fencing: { ...fenceEvidence, operationSettled: operation.settled, operationRetirement: operation.retirement !== null,
         unknown: { state: unknown.effectState, reason: unknown.unknownReason } },
       ownership,
+      controller: { mapIntegrity: admitted.mapIntegrity.algorithm, keyed: true, sequence: associationsBefore.sequence },
       conflict: { status: discarded.status, candidateRevision: candidate, parentRevision: selection.parentRevision,
         headRevision: later, headAfterDiscard,
         candidateMode: candidateContract?.mode, candidateBytes: Buffer.from(candidateContract?.data).toString("base64"),

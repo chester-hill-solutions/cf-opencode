@@ -205,18 +205,39 @@ and opens the store only after its owner marker matches. A fresh process also
 resolves only that association. Absent, ambiguous, superseded or substituted
 associations refuse without effects; replacement requires explicit
 authorization of the current association digest and retains the prior record
-for audit. The controller root's owner-only filesystem ownership is the trust
-anchor: the digests are unkeyed integrity checks, and a replacement caller is
+for audit. The controller root must be an owned private real directory
+(0700) and `store-map.json` an owned private regular file (0600); symlinks,
+traversal segments, wrong ownership or over-shared permissions refuse before
+serving. The map schema is strict, entry and store IDs cannot duplicate, the
+replacement chain and current-association uniqueness are validated, and the
+digest covers canonical ordered fields. Writes use one serialized lock file
+(atomic create with no-follow and fsync, fail-closed stale lock, 5 s wait),
+a private temp file, file fsync, atomic rename and controller-directory fsync;
+torn or interrupted temp files never become visible, and a directory fsync
+failure after rename reports an uncertain persistence result while keeping the
+completed map and store for an idempotent retry. A replacement caller is
 trusted controller code rather than a separately signed operator request. The
-map holds at most 256 lifetime associations and replacements; overflow refuses
-before creating a store or writing the map. A stale lock file fails closed
-until cleared.
+map holds at most 256 lifetime associations and replacements and at most
+512 KiB; overflow refuses before creating a store or writing the map.
+
+By default the digests remain unkeyed integrity checks under the controller
+root trust anchor. `startObjectiveControllerService` also accepts optional
+`integrityKey` (32–256 base64url characters) and `previousIntegrityKey`
+for local host-keyed HMAC-SHA256 map integrity (`hmac-sha256-v1`). Keyed
+maps carry only a key fingerprint and MAC, never the key; unkeyed readers
+refuse keyed maps and keyed readers refuse unkeyed, wrong-key or tampered
+maps. During rotation, configure the new key plus the previous key so reads
+accept either until the next mutation reseals with the new key; this is local
+map-integrity tamper detection, not remote custody or cross-host authenticity.
+The bearer token and controller root remain host configuration trust anchors.
 
 To keep that mapping out of Worker/DO/D1 and every Cloudflare surface, the
 synthetic local controller exposes it only through
 [`controller-service.ts`](controller-service.ts): a loopback-only
 (`127.0.0.1`) HTTP service started with an explicit controller root and a
-32–256 character bearer token over a per-start random path. Its only
+32–256 character bearer token over a per-start random path. Optional
+host-keyed map integrity keys stay in service configuration and never cross
+the wire or appear in responses. Its only
 operations are `POST /admit`, `/resolve`, `/replace` and `/associations`,
 each strict-schema JSON and reusing the store-map functions above. Every
 request requires the bearer token compared by SHA-256 digest in constant
