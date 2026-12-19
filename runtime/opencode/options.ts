@@ -130,7 +130,7 @@ function mergeProjectConfig(paths: RuntimePaths, content: string): void {
 
 function bundledPlugins(existing: unknown[] | undefined, modes: { inspection: boolean; reporting: boolean; capabilities: boolean; secrets: boolean; browser: boolean; synthetic: boolean }) {
   const plugins = [...(existing ?? [])]
-  // The pinned 2.4.2 loader ignores absolute file paths. It resolves server.ts
+  // The pinned 2.6.4 loader ignores absolute file paths. It resolves server.ts
   // inside each configured directory through the plugin host.
   if (modes.inspection) plugins.push(fileURLToPath(new URL("repository-inspection", import.meta.url)))
   if (modes.inspection) plugins.push(fileURLToPath(new URL("startup", import.meta.url)))

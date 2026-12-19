@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
+import { EXPECTED_OPENCODE_VERSION } from "../src/accounting-policy"
 import { providerAccountKey } from "../src/agent-provider-store"
 import { ProviderCatalogCache } from "../src/conversation/provider-catalog-cache"
 import { ProviderFixture } from "./helpers/agent-providers"
@@ -36,6 +37,10 @@ it("coalesces forced refreshes and persists safe metadata through account evicti
   await runInDurableObject(stub(), async (_, ctx) => {
     const slots = await ctx.storage.list({ prefix: "catalog:" })
     expect(slots.size).toBe(2)
+    expect([...slots.keys()].sort()).toEqual([
+      `catalog:${EXPECTED_OPENCODE_VERSION}:v1:integrations`,
+      `catalog:${EXPECTED_OPENCODE_VERSION}:v1:models`,
+    ])
     expect(JSON.stringify([...slots.values()])).not.toMatch(/synthetic-secret|private|connections|headers/)
   })
   await browse(false, "other-session")

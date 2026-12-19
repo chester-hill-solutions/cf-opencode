@@ -4,7 +4,7 @@
     "owner": "Worker adapter",
     "policy": "worker",
     "entry": "src/index.ts",
-    "lockSha256": "2d4d5074d98055fc51812800e7387871e9db83aa35fe83fe0fbd3d16b6ba9acf",
+    "lockSha256": "1ff330f3fa57d92e75e03f81cbaece5f001431bbf481f3980582674b764ea7e9",
     "allowed": {
       "@aboiteau/ui": "0.1.0",
       "@better-auth/drizzle-adapter": "1.7.30",
@@ -17,7 +17,7 @@
       "@chester-hill-solutions/vault": "0.9.0",
       "@modelcontextprotocol/sdk": "1.32.2",
       "@modelcontextprotocol/server": "2.4.0",
-      "@opencode/client": "2.4.2",
+      "@opencode/client": "2.6.4",
       "agents": "0.34.1",
       "better-auth": "1.7.30",
       "cookie": "1.1.1",
@@ -34,15 +34,15 @@
     "owner": "Isolated executor",
     "policy": "guest",
     "entry": "runtime/opencode/server.ts",
-    "lockSha256": "1d0d6a6154957b620adef1294316b3d811d40fd34737fc2087b23cc2d37fe3c5",
+    "lockSha256": "63809b63fef0b4a4a300ca1f767626425d21d93a7ea7d4ae0146bf447fbf8833",
     "allowed": {
       "@effect/platform-node": "4.1.0",
       "@effect/platform-node-shared": "4.1.0",
-      "@opencode/plugin": "2.4.2",
-      "@opencode/schema": "2.4.2",
-      "@opencode/sdk": "2.4.2",
-      "@opencode/server": "2.4.2",
-      "@opencode/util": "2.4.2",
+      "@opencode/plugin": "2.6.4",
+      "@opencode/schema": "2.6.4",
+      "@opencode/sdk": "2.6.4",
+      "@opencode/server": "2.6.4",
+      "@opencode/util": "2.6.4",
       "effect": "4.1.0"
     },
     "assets": {}
@@ -52,12 +52,12 @@
     "owner": "Harness adapter",
     "policy": "worker",
     "entry": "bench/hybrid/harness/worker.ts",
-    "lockSha256": "a3744ea72e282c7a8db436a76aebdbc31a63600f28919d1ec52453384fcad0f8",
+    "lockSha256": "0f287e78df72593a21e8c51ce55bce5e08d100bb65c6a47451a49e5f1f8e02dc",
     "allowed": {
       "@modelcontextprotocol/sdk": "1.32.2",
       "@modelcontextprotocol/server": "2.4.0",
-      "@opencode/plugin": "2.4.2",
-      "@opencode/sdk": "2.4.2",
+      "@opencode/plugin": "2.6.4",
+      "@opencode/sdk": "2.6.4",
       "agents": "0.34.1"
     },
     "assets": {}

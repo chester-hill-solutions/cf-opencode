@@ -5,8 +5,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@modelcontextprotocol/server": "2.4.0",
-    "@opencode/plugin": "2.4.2",
-    "@opencode/sdk": "2.4.2",
+    "@opencode/plugin": "2.6.4",
+    "@opencode/sdk": "2.6.4",
     "agents": "0.34.1"
   },
   "overrides": {

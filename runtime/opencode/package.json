@@ -9,11 +9,11 @@
   "dependencies": {
     "@effect/platform-node": "4.1.0",
     "@effect/platform-node-shared": "4.1.0",
-    "@opencode/plugin": "2.4.2",
-    "@opencode/schema": "2.4.2",
-    "@opencode/server": "2.4.2",
-    "@opencode/sdk": "2.4.2",
-    "@opencode/util": "2.4.2",
+    "@opencode/plugin": "2.6.4",
+    "@opencode/schema": "2.6.4",
+    "@opencode/server": "2.6.4",
+    "@opencode/sdk": "2.6.4",
+    "@opencode/util": "2.6.4",
     "effect": "4.1.0"
   },
   "overrides": {
@@ -22,7 +22,7 @@
     "effect": "4.1.0"
   },
   "devDependencies": {
-    "@opencode/client": "2.4.2",
+    "@opencode/client": "2.6.4",
     "@types/bun": "latest",
     "@types/node": "latest",
     "typescript": "latest"

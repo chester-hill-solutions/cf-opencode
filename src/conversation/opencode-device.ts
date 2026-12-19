@@ -2,7 +2,7 @@ import type { CredentialEntry } from "@opencode/client"
 import { readBoundedJsonResponse } from "../http-json"
 import { refreshMargin, type AgentProviderStore, type ProviderSnapshot } from "../agent-provider-store"
 
-// Matches the device grant in @opencode/core 2.4.2, plugin/provider/opencode.
+// Matches the device grant in @opencode/core 2.6.4, plugin/provider/opencode.
 // The native SDK resolves credentials only inside a running server. Rotating
 // there would strand the next cold restore and race sibling workspaces.
 const consoleServer = "https://opencode.ai/console"

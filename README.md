@@ -957,7 +957,7 @@ Apple `container` needs macOS 26+ on Apple silicon. `wrangler dev` with containe
 ## Testing and measurements
 
 - `bun run test:slack-embedded` — signed synthetic Slack events through the
-  [opt-in Worker](src/slack-embedded.ts), OpenCode 2.4.2, real alarms and
+  [opt-in Worker](src/slack-embedded.ts), OpenCode 2.6.4, real alarms and
   persisted restart. Miniflare intercepts all outbound requests locally.
   The default entrypoint stays native. The alternative requires an exact
   server-only `SLACK_EMBEDDED_KEY` (`tenant:<tenant>:agent:<agent>:<channel>:<thread_ts>`)

@@ -44,7 +44,7 @@ function serverFixture() {
     const directory = join(root, "runtime/opencode/node_modules", name)
     mkdirSync(directory, { recursive: true })
     writeFileSync(join(directory, "package.json"), JSON.stringify({
-      name, version: name === "@opencode/sdk" ? "2.4.3" : version, license: "MIT",
+      name, version: name === "@opencode/sdk" ? "2.6.5" : version, license: "MIT",
     }))
   }
   const home = join(root, "home")
@@ -64,10 +64,10 @@ test("the runtime launch guard accepts the reviewed install and rejects package 
   expect(() => verifyRuntimeInstall(root)).not.toThrow()
 
   const sdk = join(root, "node_modules", "@opencode/sdk/package.json")
-  writeFileSync(sdk, JSON.stringify({ name: "@opencode/sdk", version: "2.4.3", license: "MIT" }))
-  expect(() => verifyRuntimeInstall(root)).toThrow(/@opencode\/sdk expected 2\.4\.2, found 2\.4\.3/)
+  writeFileSync(sdk, JSON.stringify({ name: "@opencode/sdk", version: "2.6.5", license: "MIT" }))
+  expect(() => verifyRuntimeInstall(root)).toThrow(/@opencode\/sdk expected 2\.6\.4, found 2\.6\.5/)
 
-  writeFileSync(sdk, JSON.stringify({ name: "@opencode/sdk", version: "2.4.2", license: "MIT" }))
+  writeFileSync(sdk, JSON.stringify({ name: "@opencode/sdk", version: "2.6.4", license: "MIT" }))
   writeFileSync(join(root, "bun.lock"), "drifted")
   expect(() => verifyRuntimeInstall(root)).toThrow(/bun.lock sha256 expected/)
 })
@@ -80,7 +80,7 @@ test("the runtime launch guard fails closed on matrix and asset drift", () => {
     graph.assets = { "missing/entry.bin": "0".repeat(64) }
     expect(() => verifyRuntimeInstall()).toThrow(/missing .*missing\/entry\.bin/)
     graph.assets = originalAssets
-    graph.allowed["@opencode/sdk"] = "2.4.3"
+    graph.allowed["@opencode/sdk"] = "2.6.5"
     expect(() => verifyRuntimeInstall()).toThrow(/Align shared adapter versions/)
   } finally {
     graph.assets = originalAssets
