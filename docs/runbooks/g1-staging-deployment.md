@@ -50,7 +50,6 @@ protected environment (with required reviewers enabled):
 | Secret | `G1_OPERATOR_TOKEN` | Fresh per-run operator token (≥16 chars). |
 | Secret | `G1_VAULT_MASTER_KEY` | Fresh 64 lowercase hex chars. |
 | Secret | `G1_BETTER_AUTH_SECRET` | Fresh independent value ≥32 chars. |
-| Secret | `NODE_AUTH_TOKEN` | Existing read-only packages token for dependency install if needed. |
 
 Approval flags: `G1_APPROVAL_CONFIRM=run-disposable-g1-qualification` (workflow
 input), `G1_APPROVAL_BILLING=approved`, `G1_APPROVAL_SECURITY=approved`,

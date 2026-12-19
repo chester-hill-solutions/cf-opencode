@@ -942,9 +942,14 @@ agents. Install the [local dependencies](#local-development) before the checks.
 
 ## Local development
 
+[Public source, tests and build verification](tools/vendor/PROVENANCE.md) are
+available for every vendored CHS package, including [Vault](https://github.com/chester-hill-solutions/vault/tree/aboiteau-75d2f81/packages/vault/src).
+You can build and test locally without a CHS account or GitHub Packages token.
+
 ```sh
 bun install --frozen-lockfile
 bun install --cwd runtime/opencode --frozen-lockfile
+bun --no-env-file --no-install scripts/portability/check.ts --install
 scripts/container-dev.sh build   # Apple `container` (no Docker)
 scripts/container-dev.sh run     # :4000 opencode, :4001 control, :9000 local S3
 bun run test

@@ -200,8 +200,6 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun install --cwd runtime/opencode --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Build the conversation image locally
         run: docker build --platform linux/amd64 -f Dockerfile -t cf-opencode:r1-7 .
