@@ -15,7 +15,7 @@ export interface DueWakeInput {
   readonly ownerCurrent: boolean
 }
 
-/** One due/token/owner decision shared by Worker and standalone wake runners. */
+/** Host-neutral due/token/owner decision currently wired in standalone wake/recovery; pure and independently testable. */
 export function decideDueWake(input: DueWakeInput): DueWakeDecision {
   if (!input.supported) return "refused-kind"
   if (!input.tokenCurrent) return "stale-token"
