@@ -8,9 +8,9 @@ Base: originally `7b0faafd3029800a9d7abcc671e27e376f09e01d`; rebased onto
 Branch: `delivery/149-continuation-p0`
 Latest rebased commits: `8b1062a` (continuation safety), `ed8947e`
 (post-rebase facts), `b01a021` (PR #843 event-contract/rejection fix),
-`f3992b8` (evidence refresh), `7f3ca79` (first review-fix commit); the
-timestamp/classifier follow-up review-fix commit is the current branch tip over
-`7f3ca79`.
+`f3992b8` (evidence refresh), `7f3ca79` (first review-fix commit),
+`4eb5fa2` (timestamp/classifier follow-up); the message-delivery steering-prompt
+assertion fix is the current branch tip over `4eb5fa2`.
 Scope: bounded P0 continuation-correctness slice. Synthetic/local Worker and Bun
 evidence only. No deployment, hosted or browser journey, live provider call,
 credential, spending, new Cloudflare binding, dependency or public surface. No
@@ -189,6 +189,13 @@ existing files.
   fence clearing pending while once remains 409, stop-fenced reject lost-ack
   staying 503 unknown across restart, and repository shell-redirect stop-clear
   plus grant-blocked and lost-ack fences.
+- Message-delivery CI regression: `bun run test:workers test/message-delivery.test.ts --maxWorkers=1`
+  — 1 file, 5 passed. Its exact steering prompt body now includes the generated
+  `id` validated against `/^msg_steer_[A-Za-z0-9_-]+$/` and asserts the
+  persisted `state.turnSteering.messageID` matches; no other exact steer
+  prompt-body assertion exists.
+- Broad steer-related Worker suite: `bun run test:workers test/api-key-enforcement.test.ts test/control-receipts.test.ts test/conversation-slack-adapter.test.ts test/delegation-unit.test.ts test/delegation.test.ts test/empty-message-key.test.ts test/mcp.test.ts test/message-delivery.test.ts test/portable-authority.test.ts test/questions.test.ts test/repository-broker.test.ts test/slack-actor.test.ts test/tenancy-isolation-identity.test.ts test/tenancy-isolation-interactions.test.ts test/tenancy-isolation-state.test.ts test/turn-cancel.test.ts test/turn-deadline-clock.test.ts test/turn-deadline-policy.test.ts test/turn-model.test.ts test/turn-retry.test.ts test/workspace-revision.test.ts --maxWorkers=1`
+  — 21 files, 277 passed, 0 failed.
 - Worker privacy diagnostics: `bun run test:workers test/privacy-diagnostics.test.ts --maxWorkers=1`
   — 1 file, 2 passed.
 - Event-contract probe (the CI failure reproduction):
@@ -216,9 +223,9 @@ existing files.
   `check:config`, `check:tenancy-boundaries` (455 files, 0 violations) and
   `git diff --check` passed.
 - Work-register test ran inside the Bun 6-file suite (5 passed).
-- Not run here: full offline CI, full Worker suite beyond the 17 targeted files,
-  PR CI, main verification, synthetic Work/Chat browser journeys, hosted replay,
-  deployment or any live provider call.
+- Not run here: full offline CI, full Worker suite beyond the 17 targeted files
+  and 21-file steer-related suite, PR CI, main verification, synthetic Work/Chat
+  browser journeys, hosted replay, deployment or any live provider call.
 
 ## Remaining acceptance boundary / open decisions
 
