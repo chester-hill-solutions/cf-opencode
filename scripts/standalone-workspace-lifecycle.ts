@@ -6,15 +6,20 @@
 // stay explicit.
 //
 // Ledger write bounds:
-// - acquire: 1 owner-row put in one ledger transaction.
+// - acquire: 1 owner-row put plus pending-index metadata (and one index row per
+//   legacy pending receipt on the first acquisition of an older ledger).
 // - status and active read-only ledger transactions: 0 ledger puts.
 // - effect: 0 ledger puts; callback runs only while active and guarded.
-// - ledger.transaction: callback writes plus at most 1 owner-row put when a
+// - ledger.transaction: callback writes plus matching pending-index puts or
+//   deletes for workspace-tool receipts, plus at most 1 owner-row put when a
 //   draining workspace observes its last pending receipt and releases.
 // - dispose: 1 owner-row put when transitioning active/draining to draining or
 //   released; idempotent when already released (0 writes, 0 disconnects).
-// - drain scan reads at most WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT pending
-//   workspace-tool rows and fails closed if the bound is exceeded.
+// - drain reads at most WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT pending index
+//   rows and fails closed above that bound; unrelated committed receipts are
+//   not scanned. A legacy ledger without index metadata is rebuilt once from
+//   at most WORKSPACE_LIFECYCLE_LEGACY_SCAN_LIMIT receipts and refuses closed
+//   above that bound.
 import type { StandaloneLedgerTransaction as Tx } from "./standalone-workspace-ledger"
 import {
   StandaloneLedgerStaleGenerationError, type StandaloneLedgerFence,
@@ -22,7 +27,10 @@ import {
 
 export const WORKSPACE_LIFECYCLE_OWNER_KEY = "workspace-lifecycle:v1:owner"
 export const WORKSPACE_LIFECYCLE_PENDING_PREFIX = "workspace-tool:v1:"
+export const WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX = "workspace-lifecycle:v1:pending:"
+export const WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY = "workspace-lifecycle:v1:pending-meta"
 export const WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT = 256
+export const WORKSPACE_LIFECYCLE_LEGACY_SCAN_LIMIT = 1000
 
 export type WorkspaceLifecycleStore = {
   readonly fence: StandaloneLedgerFence
@@ -45,6 +53,59 @@ function checkedFence(fence: StandaloneLedgerFence): StandaloneLedgerFence {
   return { generation: fence.generation, ownerNonce: fence.ownerNonce }
 }
 
+function pendingReceipt(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return true
+  const result = (value as { result?: unknown }).result
+  if (typeof result !== "object" || result === null || Array.isArray(result)) return true
+  const status = (result as { status?: unknown }).status
+  return status !== "committed" && status !== "conflict"
+}
+
+function pendingIndexKey(receiptKey: string): string {
+  const key = WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX + receiptKey
+  if (key.length > 4096) throw new Error("Workspace lifecycle receipt key exceeds the index bound")
+  return key
+}
+
+function pendingIndexEntry(receiptKey: string) {
+  return { version: 1, key: receiptKey }
+}
+
+function validPendingIndexMeta(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return record.version === 1 && Object.keys(record).length === 1
+}
+
+/** Rebuild the pending index once for ledgers created before it existed. Only
+ * called from mutating lifecycle transactions, never from read-only paths. */
+async function ensurePendingIndex(tx: Tx): Promise<void> {
+  const meta = await tx.get<unknown>(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY)
+  if (meta !== undefined) {
+    if (!validPendingIndexMeta(meta)) throw new Error("Workspace lifecycle pending index metadata is malformed")
+    return
+  }
+  let edits: Map<string, unknown>
+  try {
+    edits = await tx.list<unknown>({
+      prefix: WORKSPACE_LIFECYCLE_PENDING_PREFIX, limit: WORKSPACE_LIFECYCLE_LEGACY_SCAN_LIMIT,
+    })
+  } catch (error) {
+    throw new Error("Workspace lifecycle pending index rebuild exceeds the legacy receipt scan bound", { cause: error })
+  }
+  for (const [key, value] of edits) {
+    if (!pendingReceipt(value)) continue
+    await tx.put(pendingIndexKey(key), pendingIndexEntry(key))
+  }
+  await tx.put(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY, { version: 1 })
+}
+
+async function updatePendingIndex(tx: Tx, receiptKey: string, pending: boolean): Promise<void> {
+  const indexKey = pendingIndexKey(receiptKey)
+  if (pending) await tx.put(indexKey, pendingIndexEntry(receiptKey))
+  else await tx.delete(indexKey)
+}
+
 /** Record the current production ledger fence as the workspace owner. A
  * reopened ledger allocates its next generation through the production lease. */
 export function acquireWorkspaceLifecycle(store: WorkspaceLifecycleStore): Promise<WorkspaceLifecycleOwner> {
@@ -59,6 +120,7 @@ export function acquireWorkspaceLifecycle(store: WorkspaceLifecycleStore): Promi
       ...fence, state: current?.state ?? "active",
     }
     await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, owner)
+    await ensurePendingIndex(tx)
     return owner
   }, undefined, fence)
 }
@@ -80,12 +142,42 @@ export function bindWorkspaceLifecycle(
     }, undefined, fence)
   }
 
+  async function listPendingIndex(tx: Tx) {
+    try {
+      return await tx.list<unknown>({
+        prefix: WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX, limit: WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT,
+      })
+    } catch (error) {
+      throw new Error("Workspace lifecycle pending receipts exceed the 256-entry bound", { cause: error })
+    }
+  }
+
+  function indexedReceiptKey(indexKey: string, entry: unknown): string {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error("Workspace lifecycle pending index is malformed")
+    }
+    const record = entry as Record<string, unknown>
+    const receiptKey = record.key
+    if (record.version !== 1 || typeof receiptKey !== "string" ||
+      !receiptKey.startsWith(WORKSPACE_LIFECYCLE_PENDING_PREFIX) || pendingIndexKey(receiptKey) !== indexKey) {
+      throw new Error("Workspace lifecycle pending index is malformed")
+    }
+    return receiptKey
+  }
+
   async function drain(tx: Tx, owner: WorkspaceLifecycleOwner) {
-    const edits = await tx.list<{ result?: { status: string } }>({
-      prefix: WORKSPACE_LIFECYCLE_PENDING_PREFIX, limit: WORKSPACE_LIFECYCLE_PENDING_LIST_LIMIT,
-    })
-    const pending = [...edits.values()].some(({ result }) =>
-      result?.status !== "committed" && result?.status !== "conflict")
+    await ensurePendingIndex(tx)
+    const indexed = await listPendingIndex(tx)
+    let pending = false
+    for (const [indexKey, entry] of indexed) {
+      const receiptKey = indexedReceiptKey(indexKey, entry)
+      const receipt = await tx.get<unknown>(receiptKey)
+      if (receipt === undefined || !pendingReceipt(receipt)) {
+        await tx.delete(indexKey)
+        continue
+      }
+      pending = true
+    }
     const state = pending ? "draining" : "released"
     await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, { ...owner, state })
     return state
@@ -110,6 +202,9 @@ export function bindWorkspaceLifecycle(
                 throw new Error("workspace closing")
               }
               await tx.put(name, value)
+              if (name.startsWith(WORKSPACE_LIFECYCLE_PENDING_PREFIX)) {
+                await updatePendingIndex(tx, name, pendingReceipt(value))
+              }
             },
           })
           const released = owner.state === "draining" && await drain(tx, owner) === "released"

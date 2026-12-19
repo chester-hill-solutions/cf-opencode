@@ -48,7 +48,10 @@ export type StoreMapOptions = {
   previousIntegrityKey?: string
 }
 
-/** Test-only fault injection seam. Production code never reads hooks or environment switches. */
+/** Test-only fault-injection seam, matching the standalone ledger hook pattern.
+ * Local tests install this module-global hook object and must reset it after
+ * each case. Production paths consult an installed hook object but never set
+ * hooks from configuration or read environment switches. */
 export type StoreMapBarrierHooks = {
   beforeFileSync?: () => void
   beforeRename?: () => void
@@ -340,6 +343,20 @@ function checkedNextLink(entry: Association, byDigest: Map<string, Association>)
   if (!next || next.replaces !== entry.associationSHA256) throw refused("mapping is malformed")
 }
 
+function validateAcyclicChains(entries: Association[], byDigest: Map<string, Association>) {
+  const visited = new Set<string>()
+  for (const entry of entries) {
+    if (entry.replaces !== null) continue
+    let current: Association | undefined = entry
+    while (current) {
+      if (visited.has(current.associationSHA256)) throw refused("mapping is malformed")
+      visited.add(current.associationSHA256)
+      current = current.replacedBy === null ? undefined : byDigest.get(current.replacedBy)
+    }
+  }
+  if (visited.size !== entries.length) throw refused("mapping is malformed")
+}
+
 function validateChain(entries: Association[]) {
   const byDigest = indexedAssociations(entries)
   const storeIDs = new Set<string>()
@@ -355,6 +372,7 @@ function validateChain(entries: Association[]) {
   }
   for (const entry of entries) checkedPriorLink(entry, byDigest)
   for (const entry of entries) checkedNextLink(entry, byDigest)
+  validateAcyclicChains(entries, byDigest)
 }
 
 async function writeTempMapFile(temporary: string, bytes: Buffer): Promise<void> {

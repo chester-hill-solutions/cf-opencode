@@ -205,17 +205,21 @@ and opens the store only after its owner marker matches. A fresh process also
 resolves only that association. Absent, ambiguous, superseded or substituted
 associations refuse without effects; replacement requires explicit
 authorization of the current association digest and retains the prior record
-for audit. The controller root must be an owned private real directory
-(0700) and `store-map.json` an owned private regular file (0600); symlinks,
-traversal segments, wrong ownership or over-shared permissions refuse before
-serving. The map schema is strict, entry and store IDs cannot duplicate, the
-replacement chain and current-association uniqueness are validated, and the
-digest covers canonical ordered fields. Writes use one serialized lock file
-(atomic create with no-follow and fsync, fail-closed stale lock, 5 s wait),
-a private temp file, file fsync, atomic rename and controller-directory fsync;
-torn or interrupted temp files never become visible, and a directory fsync
-failure after rename reports an uncertain persistence result while keeping the
-completed map and store for an idempotent retry. A replacement caller is
+for audit. The controller root must be an owned real directory with no
+group/other permissions (for example 0700 or read-only 0500), and
+`store-map.json` an owned single-link regular file with no group/other
+permissions (for example 0600 or read-only 0400, at most 512 KiB); symlinks,
+hard links, traversal segments, wrong ownership or over-shared permissions
+refuse before serving. The map schema is strict, entry and store IDs cannot
+duplicate, replacement links form rooted acyclic chains with unique current
+associations, and the digest covers canonical ordered fields. Writes use one
+serialized lock file (atomic create with no-follow and fsync, fail-closed
+stale lock, 5 s wait), a private temp file, file fsync, atomic rename and
+controller-directory fsync; pre-existing stale temp files are ignored and the
+writer removes only its own failed temp file, so no partial map becomes
+visible. A directory fsync failure after rename reports an uncertain
+persistence result while keeping the completed map and store for an
+idempotent retry. A replacement caller is
 trusted controller code rather than a separately signed operator request. The
 map holds at most 256 lifetime associations and replacements and at most
 512 KiB; overflow refuses before creating a store or writing the map.

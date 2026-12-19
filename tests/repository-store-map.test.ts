@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openObjectiveReader, openObjectiveStow } from "../bench/hybrid/storage/objective-stow.mjs"
@@ -594,6 +594,9 @@ test("refuses symlinked, unsafe-permission, wrong-owner and traversal controller
     await chmod(controller, 0o755)
     await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/controller root is unsafe/)
     await chmod(controller, 0o700)
+    setStoreMapBarrierHooksForTests({ currentUID: () => uid + 1 })
+    await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/controller root is unsafe/)
+    setStoreMapBarrierHooksForTests(undefined)
     let calls = 0
     setStoreMapBarrierHooksForTests({ currentUID: () => (++calls === 1 ? uid : uid + 1) })
     await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
@@ -741,4 +744,30 @@ test("verifies keyed map integrity, refuses wrong or missing keys and rotates wi
   expect(final.entries).toHaveLength(4)
   expect(await readFile(path, "utf8")).not.toContain(key2)
   await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping requires integrity key/)
+}), 30_000)
+
+test("refuses hardlinked map or lock files and a keyed reader over an unkeyed map", () => controllerFixture(async controller => {
+  const [who, bound] = [identity(), binding()]
+  const { storeID, store } = await provisionObjectiveStore(controller, who, bound)
+  await store.close()
+  const key = randomBytes(32).toString("base64url")
+  await expect(resolveObjectiveStore(controller, who, bound, { integrityKey: key }))
+    .rejects.toThrow(/mapping integrity is missing/)
+  await expect(readStoreAssociations(controller, { integrityKey: key }))
+    .rejects.toThrow(/mapping integrity is missing/)
+  const path = join(controller, "store-map.json")
+  const mapAlias = join(controller, "map-alias.json")
+  await link(path, mapAlias)
+  await expect(resolveObjectiveStore(controller, who, bound)).rejects.toThrow(/mapping file is unsafe/)
+  await rm(mapAlias)
+  await expect(resolveObjectiveStore(controller, who, bound)).resolves.toMatchObject({ storeID })
+  const lockTarget = join(controller, "lock-target")
+  await writeFile(lockTarget, "x\n", { mode: 0o600 })
+  const lockPath = join(controller, "store-map.lock")
+  await link(lockTarget, lockPath)
+  await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+    .rejects.toThrow(/mapping is busy/)
+  await rm(lockPath)
+  await expect(admitObjectiveStore(controller, { identity: identity(), repository: repository() }))
+    .resolves.toMatchObject({ created: true })
 }), 30_000)

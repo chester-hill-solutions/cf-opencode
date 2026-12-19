@@ -126,30 +126,36 @@ authoritative).
 
 - **Controller map durability and integrity.**
   [store-map.ts](../../scripts/repository-runtime/store-map.ts) now verifies
-  the controller root as an owned private real directory (0700) and the map as
-  an owned private regular file (0600, single link, at most 512 KiB) before
-  serving; symlinks, `..` traversal roots, relative roots, wrong ownership
-  and over-shared permissions refuse with bounded reasons. The strict map
-  schema rejects truncated, malformed, extra-field, oversized and duplicate
-  maps; validation requires unique association digests, unique store IDs and
-  unique current associations, and canonical ordered bytes and digests are
-  written on every save. Updates serialize through a private no-follow lock
-  file with fsync (bounded 5 s wait; stale or unsafe locks fail closed), write
-  a private temp file with file fsync, rename atomically and fsync the
-  controller directory. Torn or interrupted temp files are ignored and
-  cleaned; a directory-barrier failure after rename reports an uncertain
-  persistence result while retaining the complete map and store so idempotent
-  admission can recover without deleting a referenced store. Optional local
-  host-keyed map integrity (`integrityKey` plus `previousIntegrityKey`
-  rotation) uses HMAC-SHA256 `hmac-sha256-v1` with only a key fingerprint
-  and MAC stored; keyed maps refuse unkeyed readers and unkeyed maps refuse
-  keyed readers, wrong keys and tampering. The key stays in local service
-  configuration, is never sent on the wire or included in the map, and this
-  remains local tamper detection rather than remote custody, a production key
-  service or cross-host authenticity. Resolve still returns only
-  `{storeID, associationSHA256}`, never a path or key. A test-only barrier
-  hook seam injects file-fsync, rename, directory-fsync and owner failures;
-  production code reads no environment switch.
+  the controller root as an owned real directory with no group/other
+  permissions (0700 or read-only 0500 accepted) and the map as an owned
+  single-link regular file with no group/other permissions (0600 or read-only
+  0400 accepted, at most 512 KiB) before serving; symlinks, hard links,
+  `..` traversal roots, relative roots, wrong ownership and over-shared
+  permissions refuse with bounded reasons. The strict map schema rejects
+  truncated, malformed, extra-field, oversized and duplicate maps; validation
+  requires unique association digests, unique store IDs, unique current
+  associations and rooted acyclic replacement chains, and canonical ordered
+  bytes and digests are written on every save. Updates serialize through a
+  private no-follow lock file with fsync (bounded 5 s wait; stale or unsafe
+  locks fail closed), write a private temp file with file fsync, rename
+  atomically and fsync the controller directory. Pre-existing stale temp files
+  are ignored and the writer removes only its own failed temp file, so no
+  partial map becomes visible; a directory-barrier failure after rename
+  reports an uncertain persistence result while retaining the complete map
+  and store so idempotent admission can recover without deleting a referenced
+  store. Optional local host-keyed map integrity (`integrityKey` plus
+  `previousIntegrityKey` rotation) uses HMAC-SHA256 `hmac-sha256-v1`
+  with only a key fingerprint and MAC stored; keyed maps refuse unkeyed
+  readers and unkeyed maps refuse keyed readers, wrong keys and tampering.
+  The key stays in local service configuration, is never sent on the wire or
+  included in the map, and this remains local tamper detection rather than
+  remote custody, a production key service or cross-host authenticity.
+  Resolve still returns only `{storeID, associationSHA256}`, never a path
+  or key. Test-only module-global barrier hooks (matching the standalone
+  ledger hook pattern) inject file-fsync, rename, directory-fsync and owner
+  failures; tests reset them after each case, while production paths consult
+  an installed hook object but never set hooks from configuration or read
+  environment switches.
 - **Shared #485 workspace lifecycle adapter.**
   [standalone-workspace-lifecycle.ts](../../scripts/standalone-workspace-lifecycle.ts)
   extracts the fixture active/draining/released state machine over the
@@ -167,10 +173,23 @@ authoritative).
   reads and updates; terminal release invokes disconnect once; repeated
   disposal is idempotent; active status, read transactions and read-only
   effects issue zero ledger puts and leave the SQLite file bytes unchanged.
-  Write bounds are explicit: acquire writes one owner row; active reads and
-  effects write zero ledger rows; a draining transaction writes one owner row
-  only when its last pending receipt releases and scans at most 256 pending
-  workspace-tool rows, failing closed above that bound.
+  Pending receipts are tracked in a private pending index under
+  `workspace-lifecycle:v1:pending:` metadata; receipt writes atomically add
+  or remove their index entry in the same ledger transaction, and disposal
+  scans only at most 256 indexed pending receipts rather than all
+  `workspace-tool:v1:` rows, so 257 or more committed receipts no longer
+  block release while 257 pending receipts fail closed without release or
+  disconnect. A legacy ledger without index metadata rebuilds once during
+  its first mutating lifecycle transaction from at most 1,000 receipts and
+  refuses closed above that bound; reads never rebuild or write. Write bounds
+  are explicit: acquire writes one owner row plus pending-index metadata (and
+  one index row per legacy pending receipt on first rebuild); active reads and
+  effects write zero ledger rows; a receipt transaction adds or removes its
+  index entry and a draining transaction writes one owner row only when its
+  last pending receipt releases. The shared owner key is now
+  `workspace-lifecycle:v1:owner` (renamed from the earlier fixture key
+  `fixture:ledger-workspace-owner`); fresh fixtures pass and no migration of
+  old fixture owner rows is intended.
 
 ## Local verification
 
@@ -227,19 +246,25 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
 - `tests/repository-store-map.test.ts`,
   `tests/repository-controller-service.test.ts`,
   `tests/ledger-workspace-lifetime.test.ts` and
-  `tests/joined-p0-recovery.test.ts`: 37 pass, 0 fail (473 expect calls).
-  New map tests cover private canonical writes and fsync barriers, torn temp
-  files, injected rename/file-fsync/directory-fsync failures, read-only map
-  and controller root, malformed/truncated/extra-field/duplicate/oversized
-  maps, symlink/traversal/wrong permission/owner refusal, concurrent writers,
-  keyed integrity, wrong/missing key refusal and rotation. Lifecycle tests
-  cover wrapper delegation, stale generation/wrong nonce refusal before
-  callbacks or writes, draining-to-terminal release with one disconnect,
-  idempotent disposal and zero-write active/released read paths. Service tests
-  cover concurrent authenticated admissions and keyed map restart/rotation.
+  `tests/joined-p0-recovery.test.ts`: 42 pass, 0 fail (510 expect calls).
+  New map tests cover
+  private canonical writes and fsync barriers, torn temp files,
+  injected rename/file-fsync/directory-fsync failures, read-only map and
+  controller root, malformed/truncated/extra-field/duplicate/oversized maps,
+  symlink/hardlink/traversal/wrong permission/owner refusal (including
+  separate controller-root and map-file wrong-owner cases), concurrent
+  writers, keyed integrity, wrong/missing key refusal, keyed-reader refusal
+  of an unkeyed map and rotation. Lifecycle tests cover wrapper delegation,
+  stale generation/wrong nonce refusal before callbacks or writes,
+  draining-to-terminal release with one disconnect, idempotent disposal,
+  zero-write active/released read paths, 257 committed receipts releasing,
+  256 pending draining and releasing, 257 pending refusing closed without
+  release/disconnect and legacy pending-index rebuild with 257 committed
+  receipts. Service tests cover concurrent authenticated admissions and keyed
+  map restart/rotation.
 - Focused 10-file Bun suite (the 9 repository/controller/ledger/stow files
-  plus `tests/work-register.test.ts`): 76 pass, 0 fail (2,853 expect calls);
-  register alone 5 pass (2,138 expect calls).
+  plus `tests/work-register.test.ts`): 81 pass, 0 fail (2,890 expect
+  calls); register alone 5 pass (2,138 expect calls).
 - Repository runtime OpenCode/vitest smoke on the rebased OpenCode 2.6.4 pin:
   6/6 scenarios passed with the smoke service using a local keyed map; fresh
   child reader resolved through the authenticated controller client.
@@ -292,14 +317,21 @@ Durability/lifecycle follow-on local verification on rebased `a81ac599` (2026-12
   barrier, cross-host controller or key-custody proof. Directory fsync
   failure after rename leaves a complete new map and referenced store and
   reports an uncertain outcome for idempotent admission to resolve; stale map
-  locks still fail closed until cleared. Optional HMAC integrity uses local
+  locks still fail closed until cleared (the timed regular stale-lock wait is
+  implemented but not separately timed in tests; symlink/unsafe lock refusal
+  and 5 s bound are documented). Pre-existing stale temp files are ignored
+  and not garbage-collected; only the writer's own failed temp is removed.
+  Optional HMAC integrity uses local
   service configuration and explicit previous-key rotation, not remote
   custody or a production key service. The shared lifecycle adapter remains
   layered over the production ledger fence rather than a production
-  admission record; its pending scan is bounded to 256 workspace-tool rows,
-  disconnect runs at most once on terminal release, and the legacy
-  `workspace-lifetime.ts` hash and full standalone composer
-  admission/cancellation matrix remain unchanged/open.
+  admission record; its pending index is bounded to 256 indexed pending
+  receipts, a legacy ledger rebuild scans at most 1,000 receipts once and
+  refuses closed above that bound, disconnect runs at most once on terminal
+  release, the `workspace-lifecycle:v1:owner` key rename has no migration
+  for old fixture owner rows, and the legacy `workspace-lifetime.ts` hash
+  and full standalone composer admission/cancellation matrix remain
+  unchanged/open.
 - **Scope limits retained.** The fixed two-file mills exercise remains
   hard-wired; no symlink/rename/large/binary policy, multi-attempt/multi-result
   conversation model, external publication, browser exposure, deployed
