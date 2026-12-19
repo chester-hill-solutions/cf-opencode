@@ -56,6 +56,23 @@ describe("turn retry policy", () => {
     expect(isRetryableTurnFailure(generic)).toBe(false)
   })
 
+  test("tokenized intentional and camelCase denial variants stay terminal", () => {
+    const intentional = turnFailure([
+      { type: "user" },
+      { type: "idle", time: { created: 20 }, error: { type: "session.execution.interrupted", reason: "user_cancelled", message: "Step interrupted" } },
+    ])
+    if (!intentional) throw new Error("missing intentional failure")
+    expect(intentional.kind).toBe("intentional_end")
+    expect(isRetryableTurnFailure(intentional)).toBe(false)
+    const denied = turnFailure([
+      { type: "user" },
+      { type: "idle", time: { created: 20 }, error: { name: "PermissionDeniedError", message: "Step interrupted" } },
+    ])
+    if (!denied) throw new Error("missing denied failure")
+    expect(denied.kind).toBe("denied_tool")
+    expect(isRetryableTurnFailure(denied)).toBe(false)
+  })
+
   test("structured runtime kinds override misleading text", () => {
     expect(isRetryableTurnFailure({ message: "Service unavailable", kind: "denied_tool" })).toBe(false)
     expect(isRetryableTurnFailure({ message: "Step interrupted", kind: "intentional_end" })).toBe(false)
@@ -66,8 +83,10 @@ describe("turn retry policy", () => {
   test("status hides superseded retries and exposes ambiguous delivery", () => {
     const base = { turnID: "turn_1", attempts: 1, afterMessageID: "a1", nextAttemptAt: 10, reason: "Service unavailable" }
     expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, supersededAt: 5 } })).toBeNull()
-    expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, delivery: { token: "t", at: 1, state: "unknown" } } }))
-      .toEqual({ attempts: 1, limit: TURN_RETRY_LIMIT, nextAttemptAt: 10, reason: "Service unavailable", prompted: false, delivery: "unknown" })
+    for (const state of ["unknown", "dispatching"] as const) {
+      expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, delivery: { token: "t", at: 1, state } } }))
+        .toEqual({ attempts: 1, limit: TURN_RETRY_LIMIT, nextAttemptAt: 10, reason: "Service unavailable", prompted: false, delivery: "unknown" })
+    }
     expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, promptedAt: 5 } }))
       .toEqual({ attempts: 1, limit: TURN_RETRY_LIMIT, nextAttemptAt: 10, reason: "Service unavailable", prompted: true })
   })

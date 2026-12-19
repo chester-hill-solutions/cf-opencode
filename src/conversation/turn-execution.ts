@@ -372,7 +372,7 @@ export class ConversationTurnExecution {
       return true
     }
     const outcome = await this.retry.retry(state, failure, messages)
-    if (outcome === "scheduled") return false
+    if (outcome === "scheduled" || outcome === "superseded") return false
     await this.finishTurn(state, reply, outcome, { messages })
     return true
   }

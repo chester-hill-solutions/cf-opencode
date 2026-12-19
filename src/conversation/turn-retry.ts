@@ -6,7 +6,6 @@ import { logEvent } from "../log"
 import type { ConversationJobKind, ConversationJobPayload } from "./job-descriptors"
 import {
   isRetryableTurnFailure,
-  turnRetryDelay,
   turnRetryReason,
   TURN_RETRY_LIMIT,
 } from "./failure-policy"
@@ -15,19 +14,15 @@ import {
   completeTurnRetryDelivery,
   markTurnRetryDeliveryUnknown,
   recordTurnRetryPromptFailure,
+  scheduleTurnRetry,
   type RetryStateStorage,
 } from "./turn-retry-state"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
 
-function hasPendingDelivery(retry: ConversationState["turnRetry"]): boolean {
-  return retry?.delivery?.state === "dispatching" || retry?.delivery?.state === "unknown"
-}
-
 export interface TurnRetryOptions {
   conversationID: string
   store: RetryStateStorage & {
-    patch(patch: Partial<ConversationState>): Promise<unknown>
     getTurn(id: string): Promise<{ cancellation?: { requested?: boolean } } | undefined>
   }
   /** Serialize claim + prompt + record with stop, steer and successor controls. */
@@ -85,33 +80,42 @@ export class ConversationTurnRetry {
     state: ConversationState,
     failure: TurnFailure,
     messages: MessageInfo[],
-  ): Promise<TurnFailure | "scheduled"> {
-    if (!state.turnID || !isRetryableTurnFailure(failure)) return failure
-    const active = this.active(state)
-    // A user stop is intentional, and an ambiguous resume must not be retried
-    // automatically as if it were a fresh failure.
-    if (hasPendingDelivery(active) || (await this.options.store.getTurn(state.turnID))?.cancellation?.requested) {
-      return failure
-    }
-    return this.scheduleIfAllowed({
-      turnID: state.turnID, state, failure, messages, attempts: active?.attempts ?? 0,
-    })
-  }
-
-  private async scheduleIfAllowed(input: {
-    turnID: string
-    state: ConversationState
-    failure: TurnFailure
-    messages: MessageInfo[]
-    attempts: number
-  }): Promise<TurnFailure | "scheduled"> {
-    const { turnID, state, failure, messages, attempts } = input
-    if (attempts >= TURN_RETRY_LIMIT) {
-      return { ...failure, message: `${turnRetryReason(failure)} (automatic retries exhausted)` }
-    }
+  ): Promise<TurnFailure | "scheduled" | "superseded"> {
+    const { turnID, sessionID } = state
+    if (!turnID || !sessionID || !isRetryableTurnFailure(failure)) return failure
     const after = failure.id ?? messages.at(-1)?.id
     if (!after) return failure
-    await this.schedule({ turnID, state, failure, after, attempts })
+    const outcome = await this.options.withLock(async () => {
+      const scheduled = await scheduleTurnRetry(this.options.store, {
+        turnID, sessionID, failureID: after, failureAt: failure.at,
+        reason: turnRetryReason(failure), now: Date.now(),
+      })
+      if (scheduled.kind === "scheduled") {
+        await this.options.jobs.schedule("turn:observe", scheduled.nextAttemptAt, {
+          reservationID: scheduled.reservationID,
+          reservationDate: scheduled.reservationDate,
+          sessionID: scheduled.sessionID,
+          reason: "turn-retry",
+        })
+      }
+      return scheduled
+    })
+    if (outcome.kind === "exhausted") {
+      return { ...failure, message: `${turnRetryReason(failure)} (automatic retries exhausted)` }
+    }
+    if (outcome.kind === "superseded") return "superseded"
+    if (outcome.kind !== "scheduled") return failure
+    await this.options.delivery.count("turn.retry").catch(() => {})
+    await this.options.delivery.event({
+      type: "error",
+      message: `Transient failure; retrying automatically (${outcome.attempts}/${TURN_RETRY_LIMIT}).`,
+    }).catch(() => {})
+    logEvent("turn.retry", {
+      conversationID: this.options.conversationID,
+      sessionID: outcome.sessionID,
+      attempt: outcome.attempts,
+      nextAttemptAt: outcome.nextAttemptAt,
+    })
     return "scheduled"
   }
 
@@ -137,7 +141,11 @@ export class ConversationTurnRetry {
       return await this.options.withLock(async () => {
         const claim = await beginTurnRetryDelivery(this.options.store, {
           turnID: retry.turnID, sessionID, attempts: retry.attempts,
-          afterMessageID: retry.afterMessageID, token, at: Date.now(),
+          afterMessageID: retry.afterMessageID,
+          reservationID: state.budgetReservation?.reservationID ?? "",
+          reservationDate: state.budgetReservation?.date,
+          runStartedAt: state.runStartedAt,
+          token, at: Date.now(),
         })
         if (!claim.ok) return claim.reason === "changed" ? "skipped" : claim.reason
         claimed = true
@@ -146,8 +154,8 @@ export class ConversationTurnRetry {
           // ownership/cancellation cannot change between the claim and prompt.
           await this.options.runtime.withClient(async client => {
             await client.session.prompt({
-              sessionID,
-              metadata: this.options.runtime.startup?.(sessionID, state.budgetReservation?.reservationID ?? "", "retry"),
+              sessionID: claim.sessionID,
+              metadata: this.options.runtime.startup?.(claim.sessionID, claim.reservationID, "retry"),
               text: `The previous step ended with a transient failure (${retry.reason}). Continue the original task from where it stopped. Do not repeat completed work.`,
               delivery: "queue",
             })
@@ -238,40 +246,4 @@ export class ConversationTurnRetry {
     return false
   }
 
-  private async schedule(input: {
-    turnID: string
-    state: ConversationState
-    failure: TurnFailure
-    after: string
-    attempts: number
-  }): Promise<void> {
-    const { turnID, state, failure, after, attempts } = input
-    const nextAttemptAt = Date.now() + turnRetryDelay(attempts + 1)
-    await this.options.store.patch({
-      turnRetry: {
-        turnID,
-        attempts: attempts + 1,
-        afterMessageID: after,
-        nextAttemptAt,
-        reason: turnRetryReason(failure),
-      },
-    })
-    await this.options.delivery.count("turn.retry").catch(() => {})
-    await this.options.delivery.event({
-      type: "error",
-      message: `Transient failure; retrying automatically (${attempts + 1}/${TURN_RETRY_LIMIT}).`,
-    }).catch(() => {})
-    logEvent("turn.retry", {
-      conversationID: this.options.conversationID,
-      sessionID: state.sessionID,
-      attempt: attempts + 1,
-      nextAttemptAt,
-    })
-    await this.options.jobs.schedule("turn:observe", nextAttemptAt, {
-      reservationID: state.budgetReservation?.reservationID,
-      reservationDate: state.budgetReservation?.date,
-      sessionID: state.sessionID,
-      reason: "turn-retry",
-    })
-  }
 }

@@ -406,13 +406,96 @@ describe("turn retries", () => {
       const steered = await store.get()
       expect(steered.turnRetry?.supersededAt).toBeTypeOf("number")
       expect(steered.turnRetry?.promptedAt).toBeUndefined()
+      expect(steered.turnSteering).toMatchObject({ turnID, sessionID, acceptedAt: expect.any(Number) })
       expect(steered).toMatchObject({ turnID, sessionID, workspaceRepository, budgetReservation })
       if (!steered.turnRetry) throw new Error("missing superseded retry")
-      await store.patch({ turnRetry: { ...steered.turnRetry, nextAttemptAt: 0 } })
+      // Accepted steering re-armed the real observation job earlier than the
+      // pending retry backoff; drive that scheduled wake without rewriting state.
+      const scheduled = runtime.storage.sql.exec<{ time: number; payload: string }>(
+        "SELECT time, payload FROM cf_agents_jobs WHERE id = ? AND capability = ?",
+        "turn:observe", "conversation-jobs",
+      ).toArray()[0]
+      if (!scheduled) throw new Error("missing turn:observe wake")
+      expect(JSON.parse(scheduled.payload)).toMatchObject({ reason: "manual-interrupt" })
+      expect(scheduled.time).toBeLessThan(steered.turnRetry.nextAttemptAt)
+      expect(scheduled.time).toBeLessThanOrEqual(Date.now() + 3_000)
       messages.push(user("u2", guidance))
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(counters.prompts).toBe(2)
       expect(counters.sent[1]).toMatchObject({ text: guidance, delivery: "steer" })
+      messages.push({ ...assistant("a2", "Missing evidence: receipts"), time: { created: Date.now() + 4, completed: Date.now() + 5 }, cost: 0.01 })
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(counters.prompts).toBe(2)
+      const { turn, result } = await readOutput(instance, turnID)
+      expect(turn).toMatchObject({
+        state: "completed",
+        workOrder: { goal: "Review the supplied summary", acceptanceCriteria: "Report missing evidence" },
+      })
+      expect(result.reply).toBe("Missing evidence: receipts")
+      expect(result.reply).not.toContain("Initial intention")
+      const settled = await store.get()
+      expect(settled.workspaceRepository).toEqual(workspaceRepository)
+      expect(settled.budgetReservation).toBeUndefined()
+      expect(settled.turnRetry).toBeUndefined()
+    })
+  })
+
+  it("fences scheduling when steering is accepted before a retry exists", async () => {
+    const stub = await prepare("C1:steer-before-retry")
+    await runInDurableObject(stub, async (instance, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      const counters = { prompts: 0, sent: [] as unknown[] }
+      const messages: Message[] = [user("u0", "start")]
+      const transport = fakeContainer({ beforePrompt: messages.slice(), afterPrompt: () => messages, counters })
+      const workspaceRepository = {
+        schemaVersion: 1, bindingID: crypto.randomUUID(), repository: "https://github.com/example/steer-before-retry",
+        baseBranch: "main", workingBranch: "task/steer-before-retry", status: "bound", baseCommit: "d".repeat(40),
+      } as const
+      await runtime.storage.put("state", { ...await store.get(), workspaceRepository })
+      instance.transport = port => ({ async fetch(input, init) {
+        const request = input instanceof Request ? input : new Request(input, init)
+        if (new URL(request.url).pathname === "/start") return json({ ...accountingPolicyStart, workspaceRepository })
+        return transport(port).fetch(request)
+      } })
+      const send = (body: unknown) => instance.fetch(new Request("https://conversation/message", {
+        method: "POST", body: JSON.stringify(body),
+      }))
+      expect((await send({
+        text: "Review the supplied summary", workOrder: { acceptanceCriteria: "Report missing evidence" },
+      })).status).toBe(202)
+      await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })
+      const { turnID, sessionID, budgetReservation } = await store.get()
+      if (!turnID || !budgetReservation?.dispatched) throw new Error("expected original dispatch")
+      const failureAt = Date.now()
+      const failedStep: Message = {
+        ...failed("a1", "Step interrupted"),
+        time: { created: failureAt, completed: failureAt + 1 },
+        content: [{ type: "text", text: "Initial intention to inspect the checkout" }],
+      }
+      messages.push(
+        user("u1", "Review the supplied summary\n\nAcceptance criteria:\nReport missing evidence"),
+        assistant("a0", "Initial intention to inspect the checkout", "tool-calls"),
+        failedStep,
+      )
+      await new Promise(resolve => setTimeout(resolve, 5))
+      const guidance = "Use the supplied figures only"
+      const steering = await send({ text: guidance, delivery: "steer" })
+      expect(steering.status).toBe(200)
+      expect(await steering.json()).toMatchObject({ outcome: "acknowledged" })
+      const steered = await store.get()
+      expect(steered.turnRetry).toBeUndefined()
+      expect(steered.turnSteering).toMatchObject({ turnID, sessionID, acceptedAt: expect.any(Number) })
+      expect(counters.prompts).toBe(2)
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      const fenced = await store.get()
+      expect(fenced.turnRetry).toMatchObject({
+        turnID, attempts: 0, afterMessageID: "a1", nextAttemptAt: expect.any(Number), supersededAt: expect.any(Number),
+      })
+      expect(fenced.turnRetry?.supersededAt).toBe(fenced.turnRetry?.nextAttemptAt)
+      expect(counters.prompts).toBe(2)
+      messages.push(user("u2", guidance))
+      await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+      expect(counters.prompts).toBe(2)
       messages.push({ ...assistant("a2", "Missing evidence: receipts"), time: { created: Date.now() + 4, completed: Date.now() + 5 }, cost: 0.01 })
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(counters.prompts).toBe(2)

@@ -145,33 +145,42 @@ export interface TurnFailure {
 
 const TRANSIENT_TOKENS = new Set([
   "interrupted", "transient", "unavailable", "restart", "restarted", "recycled", "overloaded",
-  "timeout", "timed_out", "aborted",
+  "timeout", "timed_out", "aborted", "shutdown", "runtime",
 ])
-const TRANSIENT_REASONS = new Set(["shutdown", "restart", "runtime", "transient", "container_restart", "provider_unavailable"])
 const FAILURE_TOKENS = new Set([
   "invalid", "unauthorized", "unauthorised", "forbidden", "billing", "quota", "credits", "credit",
   "payment", "content_filter", "policy", "authentication", "credentials", "insufficient", "malformed",
 ])
 const INTENTIONAL_TOKENS = new Set(["user", "client", "operator", "intentional"])
-const INTENTIONAL_REASONS = new Set(["user", "client", "stop", "operator"])
+const INTENTIONAL_REASON_TOKENS = new Set([
+  "user", "client", "operator", "stop", "cancel", "cancelled", "canceled", "abort", "aborted", "intentional",
+])
 const DENIED_ACTIONS = new Set(["denied", "rejected", "declined", "forbidden"])
 const DENIED_TARGETS = new Set(["permission", "tool", "tools", "approval"])
 
 interface FailureTags {
-  reason?: string
+  reasonTokens: string[]
   tokenized: string[][]
   tokens: string[]
 }
 
+function structuredTokens(value: string): string[] {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
 function failureTags(error: NonNullable<MessageInfo["error"]>): FailureTags | undefined {
   if (typeof error === "string") return undefined
-  const tags = [error.type, error.name, error.code]
+  const values = [error.type, error.name, error.code, error.reason]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.trim().toLowerCase().replaceAll(" ", "_"))
-  const reason = typeof error.reason === "string" ? error.reason.trim().toLowerCase() : undefined
-  if (!tags.length && !reason) return undefined
-  const tokenized = tags.map((tag) => tag.split(/[^a-z0-9]+/).filter(Boolean))
-  return { reason, tokenized, tokens: tokenized.flat() }
+  if (!values.length) return undefined
+  const tokenized = values.map(structuredTokens).filter((parts) => parts.length > 0)
+  const reasonTokens = typeof error.reason === "string" ? structuredTokens(error.reason) : []
+  return { reasonTokens, tokenized, tokens: tokenized.flat() }
 }
 
 function hasAny(tokens: readonly string[], allowed: ReadonlySet<string>): boolean {
@@ -183,7 +192,7 @@ function hasTokenPair(tokenized: readonly string[][], first: ReadonlySet<string>
 }
 
 function isIntentionalFailure(tags: FailureTags): boolean {
-  return (tags.reason !== undefined && INTENTIONAL_REASONS.has(tags.reason)) || hasAny(tags.tokens, INTENTIONAL_TOKENS)
+  return hasAny(tags.tokens, INTENTIONAL_TOKENS) || hasAny(tags.reasonTokens, INTENTIONAL_REASON_TOKENS)
 }
 
 function isDeniedFailure(tags: FailureTags): boolean {
@@ -191,7 +200,6 @@ function isDeniedFailure(tags: FailureTags): boolean {
 }
 
 function isTransientFailure(tags: FailureTags): boolean {
-  if (tags.reason !== undefined && TRANSIENT_REASONS.has(tags.reason)) return true
   if (hasAny(tags.tokens, TRANSIENT_TOKENS)) return true
   if (hasTokenPair(tags.tokenized, new Set(["rate"]), new Set(["limit", "limited"]))) return true
   return hasTokenPair(tags.tokenized, new Set(["container", "runtime"]), new Set(["stopped"]))

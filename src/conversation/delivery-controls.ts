@@ -1,5 +1,5 @@
 import { fencePendingApprovals, INTERRUPT_INTENT_KEY } from "./permission-dispatch"
-import { supersedeTurnRetry } from "./turn-retry-state"
+import { recordAcceptedSteering } from "./turn-retry-state"
 import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/repository-turn"
 import type { ConversationEvent } from "../events"
 import { ConversationStore, type ConversationState, type KeyValueStorage, type QueuedMessage, type SlackTarget } from "../state"
@@ -155,9 +155,14 @@ export class ConversationDeliveryControls {
         if (receipt) return controlResult(receipt, false)
         return { ...failure("steer", 502, "steer outcome is unknown"), outcome: "ambiguous" }
       }
-      // Accepted steering owns the next step. Supersede an unprompted automatic
-      // continuation so retry delivery cannot add a second prompt for this turn.
-      if (target.turnID) await supersedeTurnRetry(this.options.store, target.turnID, Date.now()).catch(() => false)
+      // Accepted steering owns the next step. Record its durable fence and
+      // supersede an unprompted automatic continuation for this turn.
+      const steering = target.turnID
+        ? await recordAcceptedSteering(this.options.store, {
+          turnID: target.turnID, sessionID: target.sessionID, at: Date.now(),
+        }).catch(() => ({ recorded: false, superseded: false }))
+        : { recorded: false, superseded: false }
+      if (steering.superseded) await this.options.schedule().catch(() => {})
       if (receipt && identity && !await acknowledgeControl(this.options.storage, identity.key, receipt).catch(() => false)) {
         return controlResult(receipt, false)
       }

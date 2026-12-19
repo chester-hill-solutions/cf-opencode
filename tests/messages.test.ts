@@ -197,6 +197,15 @@ describe("turnFailure", () => {
     })
   })
 
+  test("tokenizes camelCase names and reason variants for intentional and denial payloads", () => {
+    expect(turnFailure([user("go"), idle({
+      type: "session.execution.interrupted", reason: "user_cancelled", message: "Step interrupted",
+    }, 20)])).toMatchObject({ message: "Step interrupted", kind: "intentional_end" })
+    expect(turnFailure([user("go"), idle({
+      name: "PermissionDeniedError", message: "Step interrupted",
+    }, 20)])).toMatchObject({ message: "Step interrupted", kind: "denied_tool" })
+  })
+
   test("leaves unrecognised structured tags on the legacy text fallback path", () => {
     expect(turnFailure([user("go"), idle({ type: "provider.no-route", message: "Service unavailable" }, 20)])).toEqual({
       message: "Service unavailable", at: 20,

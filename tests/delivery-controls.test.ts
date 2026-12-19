@@ -116,6 +116,8 @@ describe("ConversationDeliveryControls", () => {
     expect(result).toMatchObject({ ok: true, status: 200, delivery: "steer", outcome: "acknowledged" })
     expect(after.turnRetry).toMatchObject(retry)
     expect(after.turnRetry?.supersededAt).toBeTypeOf("number")
+    expect(after.turnSteering).toMatchObject({ turnID: "turn-a", sessionID: "session-a", acceptedAt: expect.any(Number) })
+    expect(h.calls).toContainEqual(["schedule"])
     expect(after.budgetReservation).toEqual(before.budgetReservation)
 
     const ambiguous = harness({ steerError: true })
@@ -123,6 +125,16 @@ describe("ConversationDeliveryControls", () => {
     await ambiguous.store.patch({ turnID: "turn-a", turnRetry: retry })
     expect(await ambiguous.control.steer("guidance")).toMatchObject({ ok: false, status: 502, outcome: "ambiguous" })
     expect((await ambiguous.store.get()).turnRetry).toEqual(retry)
+    expect((await ambiguous.store.get()).turnSteering).toBeUndefined()
+    expect(ambiguous.calls).not.toContainEqual(["schedule"])
+
+    const marker = harness()
+    await marker.setup()
+    await marker.store.patch({ turnID: "turn-a" })
+    expect(await marker.control.steer("guidance")).toMatchObject({ ok: true, outcome: "acknowledged" })
+    const markerState = await marker.store.get()
+    expect(markerState.turnRetry).toBeUndefined()
+    expect(markerState.turnSteering).toMatchObject({ turnID: "turn-a", sessionID: "session-a", acceptedAt: expect.any(Number) })
   })
 
   it("refuses steer without a dispatched hold", async () => {
@@ -144,6 +156,7 @@ describe("ConversationDeliveryControls", () => {
     expect(unavailable.calls).toEqual([])
     expect((await unavailable.store.get()).turnRetry).toEqual(retry)
     expect((await unavailable.store.get()).turnRetry?.supersededAt).toBeUndefined()
+    expect((await unavailable.store.get()).turnSteering).toBeUndefined()
 
     const noTurn = harness({ hold: false })
     await noTurn.setup()
@@ -152,6 +165,7 @@ describe("ConversationDeliveryControls", () => {
     expect(noTurn.calls).toEqual([])
     expect((await noTurn.store.get()).turnRetry).toEqual(retry)
     expect((await noTurn.store.get()).turnRetry?.supersededAt).toBeUndefined()
+    expect((await noTurn.store.get()).turnSteering).toBeUndefined()
   })
 
   it("persists an acknowledged stop intent and retains the hold and active phase", async () => {

@@ -279,6 +279,12 @@ export interface ConversationState {
     supersededAt?: number
     reason: string
   }
+  /** Most recent accepted steering action, fencing pre-steer failures. */
+  turnSteering?: {
+    turnID: string
+    sessionID: string
+    acceptedAt: number
+  }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */
   seen: string[]

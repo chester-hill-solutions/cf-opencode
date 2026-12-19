@@ -136,8 +136,9 @@ function completionMilestone(state: ConversationState, turn: TurnRecord): Milest
 
 function retryMilestone(state: ConversationState, turn: TurnRecord): Milestone | undefined {
   const retry = state.turnRetry
-  if (!retry || retry.turnID !== turn.id || retry.supersededAt !== undefined ||
-    retry.delivery?.state === "unknown") return undefined
+  if (!retry || retry.turnID !== turn.id || retry.supersededAt !== undefined || retry.delivery !== undefined) {
+    return undefined
+  }
   return { kind: "retrying", observedAt: retry.nextAttemptAt }
 }
 

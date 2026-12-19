@@ -74,7 +74,7 @@ export interface TurnRetryStatus {
   reason: string
   /** The resume prompt was delivered; the turn is observing the new step. */
   prompted: boolean
-  /** Present when a dispatched resume prompt outcome is unknown; it is not resent. */
+  /** Present when a dispatched resume prompt outcome is unknown (including a crash-left dispatching fence); it is not resent. */
   delivery?: "unknown"
 }
 
@@ -90,6 +90,6 @@ export function turnRetryStatus(
     nextAttemptAt: retry.nextAttemptAt,
     reason: retry.reason,
     prompted: retry.promptedAt !== undefined,
-    ...(retry.delivery?.state === "unknown" ? { delivery: "unknown" as const } : {}),
+    ...(retry.delivery ? { delivery: "unknown" as const } : {}),
   }
 }

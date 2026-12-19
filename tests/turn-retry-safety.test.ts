@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test"
 import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
 import { newTurn } from "../src/turns"
 import { ConversationTurnRetry, type TurnRetryOptions } from "../src/conversation/turn-retry"
-import { supersedeTurnRetry } from "../src/conversation/turn-retry-state"
+import {
+  recordAcceptedSteering,
+  recordTurnRetryPromptFailure,
+} from "../src/conversation/turn-retry-state"
 import { conversationProgress, turnProgress } from "../src/work-progress"
 import type { makeClient } from "../src/opencode"
 import type { ConversationEvent } from "../src/events"
@@ -33,12 +36,15 @@ function fakeStorage() {
 function harness(options: {
   prompt?: (input: unknown, store: ConversationStore) => Promise<void>
   withClient?: (store: ConversationStore) => Promise<void>
+  beforeLock?: (store: ConversationStore) => Promise<void> | void
   wrapStore?: (store: ConversationStore) => TurnRetryOptions["store"]
 } = {}) {
   const storage = fakeStorage()
   const store = new ConversationStore(storage as unknown as KeyValueStorage)
   const prompts: Array<Record<string, unknown>> = []
   const events: ConversationEvent[] = []
+  const starts: Array<{ sessionID: string; operation: string; source: string }> = []
+  const jobs: Array<{ at: number; payload?: unknown }> = []
   const client = { session: { prompt: async (input: { sessionID: string; text: string; delivery: string }) => {
     prompts.push(input)
     await options.prompt?.(input, store)
@@ -46,8 +52,15 @@ function harness(options: {
   const retry = new ConversationTurnRetry({
     conversationID: "conversation-safety",
     store: options.wrapStore ? options.wrapStore(store) : store,
-    withLock: task => task(),
+    withLock: async task => {
+      await options.beforeLock?.(store)
+      return task()
+    },
     runtime: {
+      startup: (sessionID, operation, source) => {
+        starts.push({ sessionID, operation, source })
+        return { aboiteau: { source } }
+      },
       withClient: async <T>(fn: (client: Client) => Promise<T>): Promise<T> => {
         await options.withClient?.(store)
         return fn(client)
@@ -57,7 +70,7 @@ function harness(options: {
       count: async () => {},
       event: async (event) => { events.push(event) },
     },
-    jobs: { schedule: async () => {} },
+    jobs: { schedule: async (_kind, at, payload) => { jobs.push({ at, payload }) } },
   })
   const setup = async (overrides: Partial<ConversationState> = {}) => {
     const turn = newTurn({ state: "running", delivery: "queue", digest: "fixture-safety" })
@@ -82,7 +95,7 @@ function harness(options: {
     }
     return turn.id
   }
-  return { storage, store, retry, prompts, events, setup }
+  return { storage, store, retry, prompts, events, starts, jobs, setup }
 }
 
 describe("same-turn retry delivery safety", () => {
@@ -110,6 +123,8 @@ describe("same-turn retry delivery safety", () => {
     expect(h.prompts).toHaveLength(1)
     expect(after.turnRetry?.promptedAt).toBeTypeOf("number")
     expect(after.turnRetry?.delivery).toBeUndefined()
+    expect(h.starts).toEqual([{ sessionID: "ses_safety", operation: "hold-safety", source: "retry" }])
+    expect(h.prompts[0]).toMatchObject({ sessionID: "ses_safety", metadata: { aboiteau: { source: "retry" } } })
     expect((await h.store.getTurn(turnID))?.cancellation?.requested).toBe(true)
     // A replayed observation reuses the same baseline and never prompts again.
     expect(await h.retry.resume(await h.store.get())).toEqual({ baseline: "a1" })
@@ -128,11 +143,108 @@ describe("same-turn retry delivery safety", () => {
     expect((await successor.store.get()).turnID).not.toBe(oldState.turnID)
 
     const steered = harness()
-    await steered.setup()
-    await supersedeTurnRetry(steered.store, (await steered.store.get()).turnID ?? "", Date.now())
+    const steeredTurn = await steered.setup()
+    await recordAcceptedSteering(steered.store, { turnID: steeredTurn, sessionID: "ses_safety", at: Date.now() })
     expect(await steered.retry.resume(await steered.store.get())).toEqual({ baseline: "a1" })
     expect(steered.prompts).toEqual([])
     expect(steered.events).toEqual([])
+  })
+
+  test("accepts steering before a retry exists without scheduling a pre-steer failure", async () => {
+    const h = harness()
+    const turnID = await h.setup({ turnRetry: undefined })
+    await recordAcceptedSteering(h.store, { turnID, sessionID: "ses_safety", at: 50 })
+    const outcome = await h.retry.retry(await h.store.get(), {
+      message: "Service unavailable", at: 40, id: "a1",
+    }, [])
+    const after = await h.store.get()
+    expect(outcome).toBe("superseded")
+    expect(h.jobs).toEqual([])
+    expect(h.events).toEqual([])
+    expect(h.prompts).toEqual([])
+    expect(after.turnRetry).toMatchObject({
+      turnID, attempts: 0, afterMessageID: "a1", supersededAt: 50,
+    })
+    expect(await h.retry.resume(await h.store.get())).toEqual({ baseline: "a1" })
+    expect(h.prompts).toEqual([])
+  })
+
+  test("serializes retry scheduling behind steering accepted at the lock", async () => {
+    let injected = false
+    const h = harness({ beforeLock: async (store) => {
+      if (injected) return
+      injected = true
+      const state = await store.get()
+      if (!state.turnID) throw new Error("missing turn")
+      await recordAcceptedSteering(store, { turnID: state.turnID, sessionID: "ses_safety", at: 50 })
+    } })
+    const turnID = await h.setup({ turnRetry: undefined })
+    const outcome = await h.retry.retry(await h.store.get(), {
+      message: "Service unavailable", at: 40, id: "a1",
+    }, [])
+    expect(outcome).toBe("superseded")
+    expect(h.jobs).toEqual([])
+    expect(h.prompts).toEqual([])
+    expect((await h.store.get()).turnRetry).toMatchObject({
+      turnID, attempts: 0, afterMessageID: "a1", supersededAt: 50,
+    })
+  })
+
+  test("refuses a retry prompt when the locked turn reservation or run changed", async () => {
+    const edits: Array<Partial<ConversationState>> = [
+      { budgetReservation: { reservationID: "other-hold", date: "2026-12-19", dispatched: true } },
+      { budgetReservation: { reservationID: "hold-safety", date: "2026-12-20", dispatched: true } },
+      { runStartedAt: 101 },
+    ]
+    for (const edit of edits) {
+      let applied = false
+      const h = harness({ withClient: async (store) => {
+        if (applied) return
+        applied = true
+        await store.patch(edit)
+      } })
+      await h.setup()
+      const state = await h.store.get()
+      expect(await h.retry.resume(state)).toBeUndefined()
+      expect(h.prompts).toEqual([])
+      const after = await h.store.get()
+      expect(after.turnRetry?.delivery).toBeUndefined()
+      expect(after.turnRetry?.promptedAt).toBeUndefined()
+    }
+  })
+
+  test("prompt preparation failure does not back off a stopped, terminal or superseded retry", async () => {
+    let stopped = false
+    const h = harness({ withClient: async (store) => {
+      if (stopped) throw new Error("runtime unavailable")
+      stopped = true
+      await store.markTurnStopRequested((await store.get()).turnID)
+      throw new Error("runtime unavailable")
+    } })
+    await h.setup()
+    const before = await h.store.get()
+    expect(await h.retry.resume(before)).toBeUndefined()
+    expect((await h.store.get()).turnRetry).toEqual(before.turnRetry)
+
+    const terminal = harness()
+    const terminalTurn = await terminal.setup()
+    const current = await terminal.store.get()
+    await terminal.store.patch({
+      turns: current.turns?.map(turn => turn.id === terminalTurn ? { ...turn, state: "failed" as const, finishedAt: Date.now() } : turn),
+    })
+    expect(await recordTurnRetryPromptFailure(terminal.store, {
+      turnID: terminalTurn, attempts: 1, afterMessageID: "a1", nextAttemptAt: 123,
+    })).toBeUndefined()
+    expect((await terminal.store.get()).turnRetry).toEqual(current.turnRetry)
+
+    const superseded = harness()
+    const supersededTurn = await superseded.setup()
+    await recordAcceptedSteering(superseded.store, { turnID: supersededTurn, sessionID: "ses_safety", at: 20 })
+    expect(await recordTurnRetryPromptFailure(superseded.store, {
+      turnID: supersededTurn, attempts: 1, afterMessageID: "a1", nextAttemptAt: 123,
+    })).toBeUndefined()
+    expect((await superseded.store.get()).turnRetry?.promptFailures).toBeUndefined()
+    expect((await superseded.store.get()).turnRetry?.nextAttemptAt).toBe(0)
   })
 
   test("a prompt send failure after the fence is typed unknown and never rescheduled", async () => {
@@ -154,7 +266,6 @@ describe("same-turn retry delivery safety", () => {
   test("post-send persistence failure does not reschedule a duplicate prompt", async () => {
     let updates = 0
     const h = harness({ wrapStore: (store) => ({
-      patch: patch => store.patch(patch),
       getTurn: id => store.getTurn(id),
       update: async (task) => {
         updates++
@@ -187,12 +298,14 @@ describe("same-turn retry delivery safety", () => {
     expect(turnProgress(supersededState, turn).kind).toBe("running")
     expect(conversationProgress(supersededState).retry).toBeNull()
     expect(conversationProgress(supersededState).lastProgress).toMatchObject({ turnID, kind: "running" })
-    const unknownState: ConversationState = {
-      ...state, turnRetry: { ...state.turnRetry, delivery: { token: "t", at: 1, state: "unknown" } },
+    for (const delivery of ["unknown", "dispatching"] as const) {
+      const deliveryState: ConversationState = {
+        ...state, turnRetry: { ...state.turnRetry, delivery: { token: "t", at: 1, state: delivery } },
+      }
+      expect(turnProgress(deliveryState, turn).kind).toBe("running")
+      expect(conversationProgress(deliveryState).retry).toMatchObject({ delivery: "unknown", prompted: false })
+      expect(conversationProgress(deliveryState).lastProgress).toMatchObject({ turnID, kind: "running" })
     }
-    expect(turnProgress(unknownState, turn).kind).toBe("running")
-    expect(conversationProgress(unknownState).retry).toMatchObject({ delivery: "unknown", prompted: false })
-    expect(conversationProgress(unknownState).lastProgress).toMatchObject({ turnID, kind: "running" })
   })
 
   test("a crash leaving a dispatching fence recovers as typed unknown without prompting", async () => {
