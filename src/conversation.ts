@@ -38,7 +38,8 @@ import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
 import { queueCapacity, queueRetryDelay } from "./queue"
-import { projectTurnObservation, type PersistedTurnTimeout } from "./turn-observation"
+import { projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
+import { dispatchDeadlinePolicy, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
@@ -943,7 +944,7 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private async turnObservation() {
-    return projectTurnObservation(await this.store.get(), Date.now(), await this.ctx.storage.get<PersistedTurnTimeout>("turnTimeout"))
+    return projectStoredTurnObservation(this.store, this.ctx.storage, Date.now())
   }
   private get settingsDO() { return conversationSettings(this.env, this.key ?? this.ctx.id.name) }
   private settings(): Promise<HarnessSettings> { return workspaceSettings(this.settingsDO) }
@@ -1146,16 +1147,16 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.start()
     return await this.budgetReservations.acquire()
   }
-
   /** Persist dispatch ambiguity immediately before making a provider request. */
   async markBudgetReservationDispatched(
     reservation: BudgetReservation,
     turnBaseline: string | undefined,
-    options: import("./turns").DispatchTurnOptions = {},
+    options: import("./turns").DispatchTurnOptions = {}, deadlinePolicy?: DispatchDeadlinePolicy,
   ): Promise<boolean> {
     await this.scheduler.captureLegacyAlarmMigration(false)
     await this.lifecycle.start()
-    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options)
+    const policy = deadlinePolicy ?? dispatchDeadlinePolicy(await this.settings().catch(() => undefined))
+    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options, policy)
   }
 
   /** Release a known hold; keep local ownership unless Settings acknowledges it. */
@@ -1164,7 +1165,6 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.start()
     return await this.budgetReservations.release(reservation)
   }
-
   /** Platform alarms are dispatched only by the Lifecycle-owned SQLite queue. */
   async alarm(): Promise<void> {
     await this.scheduler.captureLegacyAlarmMigration(true)

@@ -9,6 +9,25 @@ interface DeadlineDurations {
 
 export type TurnDeadlinePolicy = Readonly<DeadlineDurations>
 
+/** Strict persisted administrator configuration accepted by resolveTurnDeadline. */
+export interface TurnDeadlineAdminConfig {
+  enabled: boolean
+  maxActiveMs?: number
+  maxWallMs?: number
+  warnAfterMs?: number | null
+  steerAfterMs?: number | null
+  stopAfterMs?: number
+  wallAfterMs?: number
+}
+
+/** Strict per-agent defaults or trusted work-order overrides; never authority or caps. */
+export interface TurnDeadlineOverride {
+  warnAfterMs?: number | null
+  steerAfterMs?: number | null
+  stopAfterMs?: number
+  wallAfterMs?: number
+}
+
 /** Trusted dispatch evidence. Only the result of resolveTurnDeadline belongs in policy. */
 export interface TurnDeadlineContext {
   policy: TurnDeadlinePolicy | null
@@ -104,6 +123,51 @@ export function resolveTurnDeadline(admin: unknown, agent?: unknown, workOrder?:
     throw new RangeError("steerAfterMs must precede stopAfterMs in ms")
   }
   return Object.freeze({ warnAfterMs, steerAfterMs, stopAfterMs, wallAfterMs })
+}
+
+function requireDeadlineObject(input: unknown) {
+  if (input === undefined || input === null) throw new RangeError("deadline settings must be an object")
+}
+
+function validateAdminFields(fields: Record<string, unknown>) {
+  const hasDurations = durationFields.some(name => Object.hasOwn(fields, name))
+  const hasActiveCap = Object.hasOwn(fields, "maxActiveMs")
+  const hasWallCap = Object.hasOwn(fields, "maxWallMs")
+  if (fields.enabled || hasDurations) {
+    if (!hasActiveCap) positiveMs("maxActiveMs", undefined)
+    if (!hasWallCap) positiveMs("maxWallMs", undefined)
+  }
+  if (fields.enabled || hasDurations || hasActiveCap || hasWallCap) {
+    resolveTurnDeadline({ ...fields, enabled: true })
+  }
+}
+
+/** Validate an operator policy before persistence. Disabled policies are still shape-checked. */
+export function parseTurnDeadlineAdmin(input: unknown): TurnDeadlineAdminConfig {
+  requireDeadlineObject(input)
+  const fields = readFields(input, adminFields)
+  if (typeof fields.enabled !== "boolean") throw new RangeError("enabled must be a boolean")
+  validateAdminFields(fields)
+  const config: TurnDeadlineAdminConfig = { enabled: fields.enabled === true }
+  return Object.assign(config, fields)
+}
+
+function overrideProbe(admin: unknown) {
+  const adminRecord = admin && typeof admin === "object" && !Array.isArray(admin)
+    ? readFields(admin, adminFields) : undefined
+  const hasCaps = adminRecord !== undefined &&
+    typeof adminRecord.maxActiveMs === "number" && typeof adminRecord.maxWallMs === "number"
+  return hasCaps ? { ...adminRecord, enabled: true }
+    : { enabled: true, maxActiveMs: maxDateMs - 1, maxWallMs: maxDateMs - 1 }
+}
+
+/** Validate lower-layer duration overrides against the stored administrator limits. */
+export function parseTurnDeadlineOverrides(input: unknown, admin?: unknown): TurnDeadlineOverride {
+  requireDeadlineObject(input)
+  const fields = readFields(input, durationFields)
+  resolveTurnDeadline(overrideProbe(admin), fields)
+  const config: TurnDeadlineOverride = {}
+  return Object.assign(config, fields)
 }
 
 function closesDispatch(marker: { at: number } | undefined, start: number) {

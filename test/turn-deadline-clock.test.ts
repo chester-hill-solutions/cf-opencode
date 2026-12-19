@@ -4,11 +4,13 @@ import type { Conversation } from "../src/conversation"
 import { ConversationBudgetReservations, type ConversationBudgetReservationsOptions } from "../src/conversation/budget-reservations"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import {
-  advanceTurnDeadlineClock as advance, loadTurnDeadlineClock as load, resolveDispatchDeadline,
-  TURN_DEADLINE_CLOCK_KEY as key, type TurnDeadlineBinding, type TurnDeadlineSample,
+  advanceTurnDeadlineClock as advance, bindTurnDeadlineClock as bind, loadTurnDeadlineClock as load,
+  resolveDispatchDeadline, TURN_DEADLINE_CLOCK_KEY as key,
+  type TurnDeadlineBinding, type TurnDeadlineSample,
 } from "../src/conversation/turn-deadline-clock"
-import { ConversationStore } from "../src/state"
-import { newTurn } from "../src/turns"
+import { ConversationStore, type ConversationState } from "../src/state"
+import { resolveTurnDeadline } from "../src/turn-deadline"
+import { newTurn, type TurnRecord } from "../src/turns"
 import { clearAlarm } from "./helpers/alarms"
 
 const reservation = { reservationID: "hold-a", date: "2026-12-14", dispatched: false }
@@ -185,7 +187,7 @@ it.each([true, false])("keeps the clock private across eviction and passive read
       ...binding, schemaVersion: 1, version: 0, previousNowMs: binding.runStartedAt,
       policy: expectedPolicy, completedWaitMs: 0, openQuestions: 0, openApprovals: 0,
     })
-    const opening = sample(1, 5, 1)
+    const opening = sample(1, 0, 1)
     const clock = await advance(storage, binding, opening)
     expect(clock?.waiting).toEqual({ kind: "question", sinceMs: opening.atMs })
     return { binding, clock, opening }
@@ -201,9 +203,72 @@ it.each([true, false])("keeps the clock private across eviction and passive read
       const response = await instance.fetch(new Request("https://conversation/" + path))
       expect(response.status).toBe(200)
       const body = await response.text()
-      expect(/turnDeadlineClock|deadlinePreview|warnAfterMs|steerAfterMs|stopAfterMs|wallAfterMs|completedWaitMs|openQuestions|openApprovals|previousNowMs|reservationDate|extensionMs|grantedExtensionMs/.test(body)).toBe(false)
+      expect(/turnDeadlineClock|warnAfterMs|steerAfterMs|stopAfterMs|wallAfterMs|completedWaitMs|openQuestions|openApprovals|previousNowMs|reservationDate|extensionMs|grantedExtensionMs/.test(body)).toBe(false)
+      if (path === "state" || path === "debug") {
+        const parsed = JSON.parse(body) as { turnObservation?: { deadlinePreview?: Record<string, unknown> } }
+        const preview = parsed.turnObservation?.deadlinePreview
+        expect(preview).toBeDefined()
+        expect(preview?.enforced).toBe(false)
+        expect(Object.keys(preview ?? {}).sort()).toEqual([
+          "activeElapsedMs", "asOfMs", "due", "enforced", "remainingActiveMs",
+          "remainingMs", "remainingWallMs", "stopReason", "wallElapsedMs",
+        ])
+      } else {
+        expect(body).not.toContain("deadlinePreview")
+      }
     }
     expect(await storage.get(key)).toEqual(clock)
+  })
+})
+
+it("projects read-only status previews with pauses, remaining time and stop reason without private fields", async () => {
+  await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const store = new ConversationStore(storage)
+    const runStartedAt = Date.now() - 50 * 60_000
+    const reservation = { reservationID: "hold-status", date: "2026-12-14", dispatched: true }
+    const turn: TurnRecord = {
+      ...newTurn({ state: "running", delivery: "queue", digest: "status-preview" }),
+      sessionID: "session-status", reservationID: reservation.reservationID, startedAt: runStartedAt,
+    }
+    const admitting: ConversationState = {
+      phase: "admitting", sessionID: "session-status", runStartedAt, turnID: turn.id,
+      budgetReservation: reservation, turns: [turn], seen: [], pending: {},
+    }
+    const policy = resolveTurnDeadline({ enabled: true, maxActiveMs: 60 * 60_000, maxWallMs: 90 * 60_000 })
+    if (!policy) throw new Error("missing policy")
+    await storage.transaction(tx => bind(tx, admitting, policy))
+    await store.patch({ ...admitting, phase: "running" })
+    const binding: TurnDeadlineBinding = {
+      reservationID: reservation.reservationID, reservationDate: reservation.date,
+      runStartedAt, turnID: turn.id,
+    }
+    const read = async (path: string) => {
+      const response = await instance.fetch(new Request("https://conversation/" + path))
+      expect(response.status).toBe(200)
+      const body = await response.text()
+      expect(/turnDeadlineClock|warnAfterMs|steerAfterMs|stopAfterMs|wallAfterMs|completedWaitMs|openQuestions|openApprovals|previousNowMs|reservationDate|extensionMs|grantedExtensionMs/.test(body)).toBe(false)
+      return (JSON.parse(body) as { turnObservation: { deadlinePreview: Record<string, unknown> } }).turnObservation.deadlinePreview
+    }
+    const stopped = await read("state")
+    expect(stopped).toMatchObject({
+      enforced: false, due: "stop", stopReason: "active", remainingActiveMs: 0,
+      activeElapsedMs: expect.any(Number), wallElapsedMs: expect.any(Number),
+    })
+    expect(Number(stopped.activeElapsedMs)).toBeGreaterThanOrEqual(50 * 60_000)
+    expect(Number(stopped.remainingWallMs)).toBeGreaterThan(39 * 60_000)
+    expect(await read("debug")).toMatchObject({ due: "stop", stopReason: "active", enforced: false })
+
+    const waitingAt = runStartedAt + 25 * 60_000
+    expect((await advance(storage, binding, {
+      version: 1, atMs: waitingAt, complete: true, openQuestions: 1, openApprovals: 0,
+    }))?.waiting).toEqual({ kind: "question", sinceMs: waitingAt })
+    const paused = await read("state")
+    expect(paused).toMatchObject({
+      enforced: false, due: null, stopReason: null,
+      activeElapsedMs: 25 * 60_000, remainingActiveMs: 15 * 60_000,
+    })
+    expect(Math.abs(Number(paused.remainingWallMs) - 40 * 60_000)).toBeLessThan(1_000)
+    expect(Number(paused.wallElapsedMs)).toBeGreaterThanOrEqual(50 * 60_000)
   })
 })
 

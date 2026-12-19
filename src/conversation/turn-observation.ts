@@ -6,6 +6,7 @@ import type { PersistedTurnTimeout } from "../turn-observation"
 import type { ConversationJobPayload } from "./jobs"
 import { MISSING_SESSION_UNVERIFIED } from "./missing-session"
 import { claimRecheck, finishRecheck } from "./session-recheck"
+import { hasTurnDeadlineClock } from "./turn-deadline-clock"
 
 /** The phases in which a provider outcome is still expected. */
 const OBSERVED_PHASES = new Set(["running", "settling"])
@@ -132,7 +133,11 @@ export class ConversationTurnObservation {
   private async reconcileStale(state: ConversationState): Promise<boolean> {
     const action = staleAction(this.observationAge(state), Date.now(), false)
     if (action === "settlement") return this.closeStaleSettlement(state)
-    if (action === "timeout") return this.closeStaleTimeout(state)
+    if (action === "timeout") {
+      // A configured dispatch owns its own deadlines; legacy close must not pre-empt it.
+      if (await hasTurnDeadlineClock(this.options.storage, state)) return false
+      return this.closeStaleTimeout(state)
+    }
     return false
   }
 

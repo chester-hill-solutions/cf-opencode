@@ -401,9 +401,37 @@ function queueLines(queue: NonNullable<ConversationState["queue"]>): string[] {
   return lines
 }
 
+function deadlineDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1_000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  if (minutes > 0) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
+  return `${seconds}s`
+}
+
+function deadlinePreviewLines(observation: TurnObservation | undefined): string[] {
+  const preview = observation?.deadlinePreview
+  if (!preview) return []
+  const status = preview.due === "warn" ? "warning threshold due"
+    : preview.due === "steer" ? "steering threshold due"
+      : preview.due === "stop" ? `stop deadline due (${preview.stopReason === "wall" ? "wall-clock" : "active-time"} limit)`
+        : "within configured deadlines"
+  const pausedMs = Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs)
+  const activeLimitMs = preview.activeElapsedMs + preview.remainingActiveMs
+  const wallLimitMs = preview.wallElapsedMs + preview.remainingWallMs
+  return [
+    `Deadline preview (read-only; execution is not automatically stopped): ${status}; ` +
+    `effective active ${deadlineDuration(activeLimitMs)} (${deadlineDuration(preview.activeElapsedMs)} elapsed, ${deadlineDuration(preview.remainingActiveMs)} remaining), ` +
+    `effective wall ${deadlineDuration(wallLimitMs)} (${deadlineDuration(preview.wallElapsedMs)} elapsed, ${deadlineDuration(preview.remainingWallMs)} remaining), ` +
+    `${deadlineDuration(pausedMs)} paused.`,
+  ]
+}
+
 function problemLines(state: ConversationState): string[] {
   const lines: string[] = []
   const observation = state.turnObservation
+  lines.push(...deadlinePreviewLines(observation))
   if (observation?.overdue) {
     const minutes = Math.round(observation.thresholdMs / 60_000)
     lines.push(`⚠️ Turn exceeded the ${minutes}-minute observation threshold. This reports elapsed time only; execution is not automatically stopped.`)

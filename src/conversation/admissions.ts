@@ -4,6 +4,7 @@ import type { ConversationJobKind, ConversationJobPayload } from "./job-descript
 import { mutateConversation, type ConversationMutation, type ConversationTransactionStorage } from "./mutation"
 import { errorMessage } from "./error-message"
 import type { HarnessSettings } from "../settings"
+import { dispatchDeadlinePolicy } from "./turn-deadline-clock"
 import type { ConversationEvent } from "../events"
 import { nextBudgetReset } from "../budget"
 import { CAPACITY_ERROR, CAPACITY_RETRY_MS, isCapacityRejection, queueCapacity } from "../queue"
@@ -107,7 +108,7 @@ export interface ConversationAdmissionsOptions {
   recovery: AdmissionRecovery
   jobs(storage: KeyValueStorage): AdmissionJobs
   prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
-  settings(): Promise<Pick<HarnessSettings, "streaming">>
+  settings(): Promise<Pick<HarnessSettings, "streaming"> & Partial<Pick<HarnessSettings, "turnDeadline" | "turnDeadlineAgent">>>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
     postChunked(channel: string, text: string, threadTs?: string, blocks?: SlackNoticeBlocks): Promise<void>
@@ -649,7 +650,8 @@ export class ConversationAdmissions {
     let marked: boolean | "scope_changed"
     try {
       const verify = revision ? () => this.options.verifyRevision(revision) : undefined
-      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model })
+      const deadline = dispatchDeadlinePolicy(await this.options.settings().catch(() => undefined))
+      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model }, deadline)
       const owner = queued.automation
       marked = owner ? await this.markAutomationDispatch(owner, mark) : await mark()
     } catch (error) { return this.queuedSessionFailed(queued, error) }
