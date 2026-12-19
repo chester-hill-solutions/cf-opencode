@@ -1,4 +1,5 @@
 import type { ConversationState } from "../conversation-state"
+import { toMillis } from "../messages"
 import { isTerminalTurn, turnByID } from "../turns"
 import { TURN_RETRY_LIMIT, turnRetryDelay } from "./failure-policy"
 
@@ -26,6 +27,7 @@ export interface AcceptedSteeringInput {
   turnID: string
   sessionID: string
   at: number
+  messageID?: string
 }
 
 export interface ScheduleTurnRetryInput {
@@ -35,6 +37,8 @@ export interface ScheduleTurnRetryInput {
   failureAt?: number
   reason: string
   now: number
+  /** Observed message ids in runtime order, when available. */
+  messageIDs?: readonly string[]
 }
 
 export type ScheduleTurnRetryResult =
@@ -62,10 +66,45 @@ function pendingRetry(state: ConversationState, input: BeginTurnRetryDeliveryInp
   return retry
 }
 
+const STEERING_FAILURE_SKEW_MS = 500
+
+function normalizedTime(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
+  return toMillis(value)
+}
+
+function orderedAfterSteering(
+  steering: NonNullable<ConversationState["turnSteering"]>, input: ScheduleTurnRetryInput,
+): boolean | undefined {
+  if (!steering.messageID || !input.messageIDs) return undefined
+  const failureIndex = input.messageIDs.indexOf(input.failureID)
+  const steeringIndex = input.messageIDs.indexOf(steering.messageID)
+  if (failureIndex < 0 || steeringIndex < 0) return undefined
+  return failureIndex > steeringIndex
+}
+
+function steeringTimestampFence(
+  steering: NonNullable<ConversationState["turnSteering"]>, input: ScheduleTurnRetryInput,
+): boolean {
+  const failureAt = normalizedTime(input.failureAt)
+  // An absent or invalid timestamp cannot prove post-steer ordering: fence it
+  // conservatively so it can never produce a duplicate prompt.
+  if (failureAt === undefined) return true
+  const now = normalizedTime(input.now) ?? input.now
+  // Clamp future-dated timestamps to controller observation time and treat a
+  // bounded skew window around acceptance as pre-steer/ambiguous.
+  const acceptedAt = normalizedTime(steering.acceptedAt) ?? steering.acceptedAt
+  const boundedFailureAt = failureAt > now ? now : failureAt
+  return boundedFailureAt <= acceptedAt + STEERING_FAILURE_SKEW_MS
+}
+
 function steeringAcceptedAt(state: ConversationState, input: ScheduleTurnRetryInput): number | undefined {
   const steering = state.turnSteering
   if (!steering || steering.turnID !== input.turnID || steering.sessionID !== state.sessionID) return undefined
-  return input.failureAt === undefined || input.failureAt <= steering.acceptedAt ? steering.acceptedAt : undefined
+  const acceptedAt = normalizedTime(steering.acceptedAt) ?? steering.acceptedAt
+  const ordered = orderedAfterSteering(steering, input)
+  if (ordered !== undefined) return ordered ? undefined : acceptedAt
+  return steeringTimestampFence(steering, input) ? acceptedAt : undefined
 }
 
 /** Atomically recheck turn ownership/cancellation and fence the retry prompt before sending. */
@@ -124,7 +163,10 @@ export function recordAcceptedSteering(
     return {
       next: {
         ...state,
-        turnSteering: { turnID: input.turnID, sessionID: input.sessionID, acceptedAt: input.at },
+        turnSteering: {
+          turnID: input.turnID, sessionID: input.sessionID, acceptedAt: input.at,
+          ...(input.messageID ? { messageID: input.messageID } : {}),
+        },
         ...(nextRetry ? { turnRetry: nextRetry } : {}),
       },
       result: { recorded: true, superseded },

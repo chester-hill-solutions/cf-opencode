@@ -116,7 +116,10 @@ describe("ConversationDeliveryControls", () => {
     expect(result).toMatchObject({ ok: true, status: 200, delivery: "steer", outcome: "acknowledged" })
     expect(after.turnRetry).toMatchObject(retry)
     expect(after.turnRetry?.supersededAt).toBeTypeOf("number")
-    expect(after.turnSteering).toMatchObject({ turnID: "turn-a", sessionID: "session-a", acceptedAt: expect.any(Number) })
+    expect(after.turnSteering).toMatchObject({
+      turnID: "turn-a", sessionID: "session-a", acceptedAt: expect.any(Number),
+      messageID: expect.stringMatching(/^msg_steer_/),
+    })
     expect(h.calls).toContainEqual(["schedule"])
     expect(after.budgetReservation).toEqual(before.budgetReservation)
 

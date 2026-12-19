@@ -8,8 +8,9 @@ Base: originally `7b0faafd3029800a9d7abcc671e27e376f09e01d`; rebased onto
 Branch: `delivery/149-continuation-p0`
 Latest rebased commits: `8b1062a` (continuation safety), `ed8947e`
 (post-rebase facts), `b01a021` (PR #843 event-contract/rejection fix),
-`f3992b8` (evidence refresh); the PR #843 review-fix commit is the current
-branch tip over `f3992b8`.
+`f3992b8` (evidence refresh), `7f3ca79` (first review-fix commit); the
+timestamp/classifier follow-up review-fix commit is the current branch tip over
+`7f3ca79`.
 Scope: bounded P0 continuation-correctness slice. Synthetic/local Worker and Bun
 evidence only. No deployment, hosted or browser journey, live provider call,
 credential, spending, new Cloudflare binding, dependency or public surface. No
@@ -26,9 +27,14 @@ gate transition or authority claim; current store remains authoritative;
   `code`, `reason`) when present; tags split camelCase boundaries and tokenize
   delimiter/underscore reason values (e.g. `PermissionDeniedError` ->
   `denied_tool`, `session.execution.interrupted` + `reason:"user_cancelled"`
-  -> `intentional_end`, both terminal). Legacy message-only payloads leave
-  `kind` absent so existing message/status contracts and bounded text fallback
-  are unchanged.
+  -> `intentional_end`, both terminal). Reason tokens also classify
+  `stopped`/`stopping` as intentional; `runtime`/`shutdown` only trigger
+  transient classification through reason semantics or paired runtime/activity
+  tokens (so `runtime_shutdown` is transient while `RuntimeError` with
+  terminal text and `runtime.invalid_request`/`unauthorized`/`policy_violation`
+  remain terminal via generic failures taking precedence). Legacy message-only
+  payloads leave `kind` absent so existing message/status contracts and
+  bounded text fallback are unchanged.
 - `src/conversation/failure-policy.ts`: `isRetryableTurnFailure` trusts a
   recognised structured kind before falling back to the existing
   terminal/retryable message patterns. Denial and intentional end are terminal;
@@ -47,14 +53,23 @@ gate transition or authority claim; current store remains authoritative;
 - `src/conversation-state.ts`: `turnRetry` gains an internal durable
   `delivery` fence (`dispatching` / `unknown` token + timestamp) and
   `supersededAt`; `turnSteering` records the most recent accepted steering
-  turn/session/timestamp even when no retry exists yet.
+  turn/session/timestamp and generated steering prompt `messageID` even when
+  no retry exists yet.
 - `src/conversation/turn-retry-state.ts`: atomic serialized transitions on the
   existing `ConversationStore`. `recordAcceptedSteering` persists the durable
   steering marker and supersedes an unprompted pending retry; it works with or
   without a pending retry. `scheduleTurnRetry` runs under the steering lock and
-  refuses to schedule a retry for a failure at or before an accepted steering
-  marker, writing a superseded observation fence instead (no prompt and pump
-  does not settle the old failure). `beginTurnRetryDelivery` verifies the exact
+  fences pre-steer failures with a superseded observation fence instead of
+  scheduling a prompt (pump does not settle the old failure). Ordering prefers
+  observed runtime message order when both the steering prompt id and failure
+  id are present. Otherwise it normalizes failure/accepted/observation times
+  through the shared `toMillis` helper and treats absent/invalid timestamps
+  conservatively as pre-steer; future-dated timestamps are clamped to controller
+  observation time and failures within a bounded 500 ms skew window around
+  accepted steering are fenced. This fallback is explicitly bounded: when
+  message ordering is unavailable, a pre-steer timestamp more than the skew
+  window ahead and already in the past at observation cannot be distinguished
+  from a late post-steer failure. `beginTurnRetryDelivery` verifies the exact
   locked phase, turn/session, dispatched reservation ID/date and `runStartedAt`
   before writing the `dispatching` fence and returns the locked session and
   reservation metadata for prompt startup. `completeTurnRetryDelivery` records
@@ -90,7 +105,9 @@ gate transition or authority claim; current store remains authoritative;
   set neither marker nor `supersededAt`. When steering supersedes a pending
   retry, the delivery control calls `schedule()` to re-arm a normal
   `turn:observe` wake instead of leaving the old backoff job. Accepted steering
-  keeps its acknowledgement, idempotency receipt, event and budget hold.
+  keeps its acknowledgement, idempotency receipt, event and budget hold; its
+  generated `msg_steer_` prompt id is stored in the marker and sent to the
+  runtime for message-order fencing.
 - `ConversationTurnRetry.resume` returns the failed-step baseline without
   prompting for a superseded retry; a new failure after accepted steering may
   schedule a fresh bounded retry. A pre-steer failure observed before any retry
@@ -143,23 +160,26 @@ existing files.
 
 - Bun focused suite:
   `bun test tests/delivery-controls.test.ts tests/messages.test.ts tests/turn-retry-policy.test.ts tests/turn-retry-safety.test.ts tests/slack-commands.test.ts tests/work-register.test.ts`
-  — 6 files, 105 passed, 0 failed (2,658 expect calls). New coverage includes:
-  structured failure kinds/status (including camelCase denial and tokenized
-  `user_cancelled` reason variants), unrecognised-tag legacy-text fallback,
-  retry-progress/status suppression for both unknown and dispatching fences,
-  Slack unknown status wording, steering before a retry exists and injected at
-  the scheduling lock (no retry scheduled), accepted steering marker vs
-  ambiguous/refused/absent retry, locked reservation/date/run identity mismatch
-  refusal with no prompt and locked startup metadata, prompt-preparation failure
-  on stopped/terminal/superseded turns with no 5-minute backoff, stop during
-  runtime preparation, stop after prompt, successor/superseded isolation, send
-  and post-send persistence failure typed unknown with no resend, and
-  crash-recovered dispatching fence.
+  — 6 files, 110 passed, 0 failed (2,691 expect calls). New coverage includes:
+  structured failure kinds/status (camelCase denial, tokenized `user_cancelled`,
+  `stopped`/`stopping`, `RuntimeError` with terminal text, runtime-prefixed
+  generic failures, `runtime_shutdown`) and unrecognised-tag legacy-text
+  fallback; retry-progress/status suppression for both unknown and dispatching
+  fences; Slack unknown status wording; steering before a retry exists and
+  injected at the scheduling lock (no retry scheduled); seconds-based post-steer
+  timestamp scheduling, absent timestamp fencing, 500 ms skew boundary
+  (+500 fenced, +501 scheduled), future timestamp clamp, message-order override;
+  accepted steering marker vs ambiguous/refused/absent retry; locked
+  reservation/date/run identity mismatch refusal with no prompt and locked
+  startup metadata; prompt-preparation failure on stopped/terminal/superseded
+  turns with no 5-minute backoff; stop during runtime preparation; stop after
+  prompt; successor/superseded isolation; send and post-send persistence failure
+  typed unknown with no resend; and crash-recovered dispatching fence.
 - Worker focused suite (including new/changed cases):
-  `bun run test:workers test/questions.test.ts test/permission-reply.test.ts test/turn-retry.test.ts test/repository-inspection.test.ts test/quota-admitting.test.ts test/turn-receipts.test.ts test/turn-cancel.test.ts test/turn-reply-delivery.test.ts test/turn-permission-delivery.test.ts test/turn-question-delivery.test.ts test/slack-commands.test.ts test/slack-interaction-feedback.test.ts test/turn-events.test.ts test/quota-lease-stop.test.ts --maxWorkers=1`
-  — 17 files, 206 passed, 0 failed (includes `test/turn-stream.test.ts`, whose
-  recheck fixture now carries the realistic matching running turn record required
-  by exact turn verification; 10 turn-stream tests pass). New Worker coverage
+  `bun run test:workers test/questions.test.ts test/permission-reply.test.ts test/turn-retry.test.ts test/turn-stream.test.ts test/repository-inspection.test.ts test/quota-admitting.test.ts test/turn-receipts.test.ts test/turn-cancel.test.ts test/turn-reply-delivery.test.ts test/turn-permission-delivery.test.ts test/turn-question-delivery.test.ts test/slack-commands.test.ts test/slack-interaction-feedback.test.ts test/turn-events.test.ts test/quota-lease-stop.test.ts test/control-receipts.test.ts test/session-recheck-retry.test.ts --maxWorkers=1`
+  — 17 files, 206 passed, 0 failed (the list includes `test/turn-stream.test.ts`,
+  whose recheck fixture carries the realistic matching running turn record
+  required by exact turn verification; 10 turn-stream tests pass). New Worker coverage
   includes steering during backoff observing the actual re-armed
   `manual-interrupt` observation job and wake with no duplicate prompt,
   steering accepted before scheduling fencing the pre-steer failure with no
@@ -173,7 +193,7 @@ existing files.
   — 1 file, 2 passed.
 - Event-contract probe (the CI failure reproduction):
   `bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts`
-  — 3 passed, 0 failed (45 expect calls, 54.97s). Native probe reported
+  — 3 passed, 0 failed (45 expect calls, 54.20s). Native probe reported
   `controlledEffects: [1,0,0]`, controlled once status 409, controlled reject
   status 200 with actions `["accepted"]` and effects 0; light workerd replay
   passed. Local macOS arm64 only; Linux CI rerun remains pending.
@@ -184,7 +204,7 @@ existing files.
   — 1 file, 9 passed, 0 failed.
 - `bun run typecheck` — passed (root, tests, worker-tests, UI, qualification
   configs and runtime/opencode).
-- Scoped ESLint on all changed/new TypeScript files — 0 errors (50 existing
+- Scoped ESLint on all changed/new TypeScript files — 0 errors (existing
   warnings only; lint-ratchet no new debt).
 - `bun run check:strict-types` — 189 existing diagnostics, no new debt.
 - `bun run check:lint-ratchet` — 1,719 files, 861 existing identities, no new

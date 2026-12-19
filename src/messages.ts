@@ -145,15 +145,25 @@ export interface TurnFailure {
 
 const TRANSIENT_TOKENS = new Set([
   "interrupted", "transient", "unavailable", "restart", "restarted", "recycled", "overloaded",
-  "timeout", "timed_out", "aborted", "shutdown", "runtime",
+  "timeout", "timed_out", "aborted",
 ])
+const TRANSIENT_REASON_TOKENS = new Set([
+  "shutdown", "runtime", "transient", "restart", "restarted", "interrupted", "unavailable",
+  "overloaded", "timeout",
+])
+const TRANSIENT_ACTIVITY = new Set([
+  "shutdown", "interrupted", "restart", "restarted", "recycled", "unavailable", "overloaded",
+  "timeout", "timed_out", "aborted",
+])
+const RUNTIME_CONTEXT = new Set(["runtime", "container", "provider", "stream", "session", "step", "execution"])
 const FAILURE_TOKENS = new Set([
   "invalid", "unauthorized", "unauthorised", "forbidden", "billing", "quota", "credits", "credit",
   "payment", "content_filter", "policy", "authentication", "credentials", "insufficient", "malformed",
 ])
 const INTENTIONAL_TOKENS = new Set(["user", "client", "operator", "intentional"])
 const INTENTIONAL_REASON_TOKENS = new Set([
-  "user", "client", "operator", "stop", "cancel", "cancelled", "canceled", "abort", "aborted", "intentional",
+  "user", "client", "operator", "stop", "stopped", "stopping", "cancel", "cancelled", "canceled",
+  "abort", "aborted", "intentional",
 ])
 const DENIED_ACTIONS = new Set(["denied", "rejected", "declined", "forbidden"])
 const DENIED_TARGETS = new Set(["permission", "tool", "tools", "approval"])
@@ -200,7 +210,9 @@ function isDeniedFailure(tags: FailureTags): boolean {
 }
 
 function isTransientFailure(tags: FailureTags): boolean {
+  if (hasAny(tags.reasonTokens, TRANSIENT_REASON_TOKENS)) return true
   if (hasAny(tags.tokens, TRANSIENT_TOKENS)) return true
+  if (hasTokenPair(tags.tokenized, RUNTIME_CONTEXT, TRANSIENT_ACTIVITY)) return true
   if (hasTokenPair(tags.tokenized, new Set(["rate"]), new Set(["limit", "limited"]))) return true
   return hasTokenPair(tags.tokenized, new Set(["container", "runtime"]), new Set(["stopped"]))
 }
@@ -218,8 +230,8 @@ function failureKindForError(error: NonNullable<MessageInfo["error"]>): TurnFail
   if (!tags) return undefined
   if (isIntentionalFailure(tags)) return "intentional_end"
   if (isDeniedFailure(tags)) return "denied_tool"
-  if (isTransientFailure(tags)) return "transient_interruption"
   if (isGenericFailure(tags)) return "failure"
+  if (isTransientFailure(tags)) return "transient_interruption"
   return undefined
 }
 /**

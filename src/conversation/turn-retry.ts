@@ -85,10 +85,11 @@ export class ConversationTurnRetry {
     if (!turnID || !sessionID || !isRetryableTurnFailure(failure)) return failure
     const after = failure.id ?? messages.at(-1)?.id
     if (!after) return failure
+    const messageIDs = messages.flatMap((message) => typeof message.id === "string" ? [message.id] : [])
     const outcome = await this.options.withLock(async () => {
       const scheduled = await scheduleTurnRetry(this.options.store, {
         turnID, sessionID, failureID: after, failureAt: failure.at,
-        reason: turnRetryReason(failure), now: Date.now(),
+        reason: turnRetryReason(failure), now: Date.now(), messageIDs,
       })
       if (scheduled.kind === "scheduled") {
         await this.options.jobs.schedule("turn:observe", scheduled.nextAttemptAt, {

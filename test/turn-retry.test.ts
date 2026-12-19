@@ -330,7 +330,9 @@ describe("turn retries", () => {
       expect(await (await send({ text: guidance, delivery: "steer" })).json()).toMatchObject({ outcome: "acknowledged" })
       const original = goal + "\n\nAcceptance criteria:\n" + acceptanceCriteria
       expect(counters.sent).toMatchObject([{ text: original }, { text: guidance, delivery: "steer" }])
-      messages.push(user("u1", original), user("u2", guidance), failed("a1", "Step interrupted"))
+      expect(counters.sent[1]).toMatchObject({ id: expect.any(String) })
+      const steerID = (counters.sent[1] as { id: string }).id
+      messages.push(user("u1", original), user(steerID, guidance), failed("a1", "Step interrupted"))
       const observe = () => driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       await observe()
       const { turnRetry } = await store.get()
@@ -406,7 +408,9 @@ describe("turn retries", () => {
       const steered = await store.get()
       expect(steered.turnRetry?.supersededAt).toBeTypeOf("number")
       expect(steered.turnRetry?.promptedAt).toBeUndefined()
-      expect(steered.turnSteering).toMatchObject({ turnID, sessionID, acceptedAt: expect.any(Number) })
+      expect(steered.turnSteering).toMatchObject({
+        turnID, sessionID, acceptedAt: expect.any(Number), messageID: expect.any(String),
+      })
       expect(steered).toMatchObject({ turnID, sessionID, workspaceRepository, budgetReservation })
       if (!steered.turnRetry) throw new Error("missing superseded retry")
       // Accepted steering re-armed the real observation job earlier than the
@@ -419,7 +423,8 @@ describe("turn retries", () => {
       expect(JSON.parse(scheduled.payload)).toMatchObject({ reason: "manual-interrupt" })
       expect(scheduled.time).toBeLessThan(steered.turnRetry.nextAttemptAt)
       expect(scheduled.time).toBeLessThanOrEqual(Date.now() + 3_000)
-      messages.push(user("u2", guidance))
+      expect(counters.sent[1]).toMatchObject({ text: guidance, delivery: "steer", id: steered.turnSteering?.messageID })
+      messages.push(user(String(steered.turnSteering?.messageID), guidance))
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(counters.prompts).toBe(2)
       expect(counters.sent[1]).toMatchObject({ text: guidance, delivery: "steer" })
@@ -484,7 +489,9 @@ describe("turn retries", () => {
       expect(await steering.json()).toMatchObject({ outcome: "acknowledged" })
       const steered = await store.get()
       expect(steered.turnRetry).toBeUndefined()
-      expect(steered.turnSteering).toMatchObject({ turnID, sessionID, acceptedAt: expect.any(Number) })
+      expect(steered.turnSteering).toMatchObject({
+        turnID, sessionID, acceptedAt: expect.any(Number), messageID: expect.any(String),
+      })
       expect(counters.prompts).toBe(2)
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       const fenced = await store.get()
@@ -493,7 +500,7 @@ describe("turn retries", () => {
       })
       expect(fenced.turnRetry?.supersededAt).toBe(fenced.turnRetry?.nextAttemptAt)
       expect(counters.prompts).toBe(2)
-      messages.push(user("u2", guidance))
+      messages.push(user(String(steered.turnSteering?.messageID), guidance))
       await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
       expect(counters.prompts).toBe(2)
       messages.push({ ...assistant("a2", "Missing evidence: receipts"), time: { created: Date.now() + 4, completed: Date.now() + 5 }, cost: 0.01 })

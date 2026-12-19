@@ -206,6 +206,23 @@ describe("turnFailure", () => {
     }, 20)])).toMatchObject({ message: "Step interrupted", kind: "denied_tool" })
   })
 
+  test("scopes runtime/shutdown tokens and treats stopped/stopping as intentional", () => {
+    for (const reason of ["stopped", "stopping"]) {
+      expect(turnFailure([user("go"), idle({
+        type: "session.execution.interrupted", reason, message: "Step interrupted",
+      }, 20)])).toMatchObject({ message: "Step interrupted", kind: "intentional_end" })
+    }
+    expect(turnFailure([user("go"), idle({ name: "RuntimeError", message: "Invalid request" }, 20)])).toEqual({
+      message: "Invalid request", at: 20,
+    })
+    for (const type of ["runtime.invalid_request", "runtime.unauthorized", "runtime.policy_violation"]) {
+      expect(turnFailure([user("go"), idle({ type }, 20)])).toMatchObject({ kind: "failure" })
+    }
+    expect(turnFailure([user("go"), idle({ type: "runtime_shutdown" }, 20)])).toMatchObject({
+      kind: "transient_interruption",
+    })
+  })
+
   test("leaves unrecognised structured tags on the legacy text fallback path", () => {
     expect(turnFailure([user("go"), idle({ type: "provider.no-route", message: "Service unavailable" }, 20)])).toEqual({
       message: "Service unavailable", at: 20,

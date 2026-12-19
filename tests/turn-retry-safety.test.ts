@@ -5,6 +5,7 @@ import { ConversationTurnRetry, type TurnRetryOptions } from "../src/conversatio
 import {
   recordAcceptedSteering,
   recordTurnRetryPromptFailure,
+  scheduleTurnRetry,
 } from "../src/conversation/turn-retry-state"
 import { conversationProgress, turnProgress } from "../src/work-progress"
 import type { makeClient } from "../src/opencode"
@@ -151,11 +152,12 @@ describe("same-turn retry delivery safety", () => {
   })
 
   test("accepts steering before a retry exists without scheduling a pre-steer failure", async () => {
+    const acceptedAt = 1_700_000_000_000
     const h = harness()
     const turnID = await h.setup({ turnRetry: undefined })
-    await recordAcceptedSteering(h.store, { turnID, sessionID: "ses_safety", at: 50 })
+    await recordAcceptedSteering(h.store, { turnID, sessionID: "ses_safety", at: acceptedAt })
     const outcome = await h.retry.retry(await h.store.get(), {
-      message: "Service unavailable", at: 40, id: "a1",
+      message: "Service unavailable", at: acceptedAt - 10, id: "a1",
     }, [])
     const after = await h.store.get()
     expect(outcome).toBe("superseded")
@@ -163,30 +165,87 @@ describe("same-turn retry delivery safety", () => {
     expect(h.events).toEqual([])
     expect(h.prompts).toEqual([])
     expect(after.turnRetry).toMatchObject({
-      turnID, attempts: 0, afterMessageID: "a1", supersededAt: 50,
+      turnID, attempts: 0, afterMessageID: "a1", supersededAt: acceptedAt,
     })
     expect(await h.retry.resume(await h.store.get())).toEqual({ baseline: "a1" })
     expect(h.prompts).toEqual([])
   })
 
+  test("normalizes seconds failure timestamps for post-steer retry scheduling", async () => {
+    const acceptedAt = 1_700_000_000_000
+    const h = harness()
+    const turnID = await h.setup({ turnRetry: undefined })
+    await recordAcceptedSteering(h.store, { turnID, sessionID: "ses_safety", at: acceptedAt })
+    const outcome = await h.retry.retry(await h.store.get(), {
+      message: "Service unavailable", at: Math.floor((acceptedAt + 1000) / 1000), id: "a1",
+    }, [])
+    expect(outcome).toBe("scheduled")
+    expect(h.prompts).toEqual([])
+    expect(h.jobs).toHaveLength(1)
+    expect((await h.store.get()).turnRetry).toMatchObject({ turnID, attempts: 1, afterMessageID: "a1" })
+    expect((await h.store.get()).turnRetry?.supersededAt).toBeUndefined()
+  })
+
+  test("bounds steering timestamp skew, future timestamps and absent timestamps", async () => {
+    const acceptedAt = 1_700_000_000_000
+    const run = async (failureAt: number | undefined, now: number, messageIDs?: string[]) => {
+      const h = harness()
+      const turnID = await h.setup({ turnRetry: undefined })
+      await recordAcceptedSteering(h.store, { turnID, sessionID: "ses_safety", at: acceptedAt })
+      const outcome = await scheduleTurnRetry(h.store, {
+        turnID, sessionID: "ses_safety", failureID: "a1", failureAt,
+        reason: "Service unavailable", now, messageIDs,
+      })
+      return { h, outcome }
+    }
+    expect((await run(undefined, acceptedAt + 10_000)).outcome.kind).toBe("superseded")
+    expect((await run(undefined, acceptedAt + 10_000, ["a1"])).outcome.kind).toBe("superseded")
+    expect((await run(acceptedAt + 500, acceptedAt + 10_000)).outcome.kind).toBe("superseded")
+    expect((await run(acceptedAt + 501, acceptedAt + 10_000)).outcome.kind).toBe("scheduled")
+    // A future pre-steer timestamp is clamped to controller observation time
+    // inside the skew window and cannot bypass steering.
+    expect((await run(acceptedAt + 100_000, acceptedAt + 100)).outcome.kind).toBe("superseded")
+  })
+
+  test("uses steering message ordering before timestamp fallback", async () => {
+    const acceptedAt = 1_700_000_000_000
+    const run = async (messageIDs: string[], failureAt?: number) => {
+      const h = harness()
+      const turnID = await h.setup({ turnRetry: undefined })
+      await recordAcceptedSteering(h.store, {
+        turnID, sessionID: "ses_safety", at: acceptedAt, messageID: "msg_steer_1",
+      })
+      const outcome = await scheduleTurnRetry(h.store, {
+        turnID, sessionID: "ses_safety", failureID: "a1", failureAt,
+        reason: "Service unavailable", now: acceptedAt + 10_000, messageIDs,
+      })
+      return outcome.kind
+    }
+    expect(await run(["a0", "msg_steer_1", "a1"])).toBe("scheduled")
+    expect(await run(["a0", "a1", "msg_steer_1"], acceptedAt + 60_000)).toBe("superseded")
+  })
+
   test("serializes retry scheduling behind steering accepted at the lock", async () => {
+    const acceptedAt = 1_700_000_000_000
     let injected = false
     const h = harness({ beforeLock: async (store) => {
       if (injected) return
       injected = true
       const state = await store.get()
       if (!state.turnID) throw new Error("missing turn")
-      await recordAcceptedSteering(store, { turnID: state.turnID, sessionID: "ses_safety", at: 50 })
+      await recordAcceptedSteering(store, {
+        turnID: state.turnID, sessionID: "ses_safety", at: acceptedAt,
+      })
     } })
     const turnID = await h.setup({ turnRetry: undefined })
     const outcome = await h.retry.retry(await h.store.get(), {
-      message: "Service unavailable", at: 40, id: "a1",
+      message: "Service unavailable", at: acceptedAt - 10, id: "a1",
     }, [])
     expect(outcome).toBe("superseded")
     expect(h.jobs).toEqual([])
     expect(h.prompts).toEqual([])
     expect((await h.store.get()).turnRetry).toMatchObject({
-      turnID, attempts: 0, afterMessageID: "a1", supersededAt: 50,
+      turnID, attempts: 0, afterMessageID: "a1", supersededAt: acceptedAt,
     })
   })
 

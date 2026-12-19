@@ -284,6 +284,8 @@ export interface ConversationState {
     turnID: string
     sessionID: string
     acceptedAt: number
+    /** Runtime prompt message id, used to order failures by observed messages. */
+    messageID?: string
   }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */

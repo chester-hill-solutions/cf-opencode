@@ -73,6 +73,34 @@ describe("turn retry policy", () => {
     expect(isRetryableTurnFailure(denied)).toBe(false)
   })
 
+  test("runtime errors keep terminal generic text and stopped reasons stay intentional", () => {
+    const runtimeError = {
+      type: "idle", time: { created: 20 }, error: { name: "RuntimeError", message: "Invalid request" },
+    }
+    const runtime = turnFailure([{ type: "user" }, runtimeError])
+    if (!runtime) throw new Error("missing runtime error")
+    expect(runtime.kind).toBeUndefined()
+    expect(isRetryableTurnFailure(runtime)).toBe(false)
+    for (const type of ["runtime.invalid_request", "runtime.unauthorized", "runtime.policy_violation"]) {
+      const failure = turnFailure([{ type: "user" }, { type: "idle", time: { created: 20 }, error: { type } }])
+      if (!failure) throw new Error("missing generic failure")
+      expect(failure.kind).toBe("failure")
+      expect(isRetryableTurnFailure(failure)).toBe(false)
+    }
+    const shutdown = turnFailure([{ type: "user" }, { type: "idle", time: { created: 20 }, error: { type: "runtime_shutdown" } }])
+    if (!shutdown) throw new Error("missing shutdown failure")
+    expect(shutdown.kind).toBe("transient_interruption")
+    expect(isRetryableTurnFailure(shutdown)).toBe(true)
+    for (const reason of ["stopped", "stopping"]) {
+      const stopped = turnFailure([{ type: "user" }, { type: "idle", time: { created: 20 }, error: {
+        type: "session.execution.interrupted", reason, message: "Step interrupted",
+      } }])
+      if (!stopped) throw new Error("missing stopped failure")
+      expect(stopped.kind).toBe("intentional_end")
+      expect(isRetryableTurnFailure(stopped)).toBe(false)
+    }
+  })
+
   test("structured runtime kinds override misleading text", () => {
     expect(isRetryableTurnFailure({ message: "Service unavailable", kind: "denied_tool" })).toBe(false)
     expect(isRetryableTurnFailure({ message: "Step interrupted", kind: "intentional_end" })).toBe(false)

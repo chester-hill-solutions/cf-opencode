@@ -470,7 +470,7 @@ export class Conversation extends DurableObject<Env> {
       runtimeAvailable: this.host.available,
       admitting: () => this.admissions.active,
       queueLimit: queueCapacity(env.QUEUE_LIMIT),
-      steer: async (sessionID, text) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false }), false) },
+      steer: async (sessionID, text, messageID) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false, ...(messageID ? { id: messageID } : {}) }), false) },
       interrupt: async sessionID => {
         await this.host.warm(client => client.session.interrupt({ sessionID, resume: false }, { signal: AbortSignal.timeout(15_000) }))
       },
