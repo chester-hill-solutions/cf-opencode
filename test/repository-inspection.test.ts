@@ -188,6 +188,39 @@ it("refuses a persistent always decision, records grant bounds, and stops at the
   expect(replies).toHaveLength(1)
 })
 
+it("fences the shell redirect after a lost acknowledgement", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-lost", delivery: "queue" })
+  const redirectStub = env.CONVERSATION.getByName(`${key}-redirect-lost`)
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(redirectStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: { [shell.id]: sessionID } })
+    const control = Reflect.get(instance, "controlPlane") as {
+      options: { withClient: (task: (client: ReturnType<typeof makeClient>) => Promise<unknown>) => Promise<unknown> }
+    }
+    control.options.withClient = async task => task({
+      permission: {
+        get: async ({ requestID }: { requestID: string }) => requestID === shell.id ? shell : undefined,
+        reply: async (input: Record<string, unknown>) => {
+          replies.push(input)
+          throw new Error("lost acknowledgement")
+        },
+      },
+    } as unknown as ReturnType<typeof makeClient>)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const first = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(first.status).toBe(503)
+    expect(await first.json()).toEqual({ error: "permission_dispatch_unknown" })
+    const second = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(second.status).toBe(503)
+    expect(await second.json()).toEqual({ error: "permission_dispatch_unknown" })
+  })
+  expect(replies).toHaveLength(1)
+})
+
 it("routes Slack-dispatched scoped decisions through the internal permission route", async () => {
   const turn = newTurn({ state: "running", digest: "fixture", delivery: "queue" })
   const first = inspect("per_slack_first", "README.md")

@@ -13,7 +13,7 @@ export interface MessageInfo {
   time?: { created?: number; completed?: number }
   finish?: string
   /** Provider/runtime failure attached to a terminal `idle` message. */
-  error?: { type?: string; message?: string } | string
+  error?: { type?: string; name?: string; code?: string; reason?: string; message?: string } | string
   /** Spend for this step, when the runtime reports it. */
   cost?: number
   tokens?: { input?: number; output?: number }
@@ -127,14 +127,92 @@ export function isSettled(messages: MessageInfo[], afterID?: string): boolean {
   return assistant.finish ? TERMINAL_FINISH.has(assistant.finish) : completed
 }
 
+export type TurnFailureKind = "denied_tool" | "intentional_end" | "transient_interruption" | "failure"
+
 export interface TurnFailure {
   message: string
   /** Creation time of the failing message, for at-most-once delivery. */
   at?: number
   /** The failing message's id, so a retried step's error can be excluded. */
   id?: string
+  /**
+   * Structured kind derived from the runtime error payload. Legacy payloads
+   * that carry only message text leave this absent and use the text fallback.
+   */
+  kind?: TurnFailureKind
 }
 
+const TRANSIENT_TOKENS = new Set([
+  "interrupted", "transient", "unavailable", "restart", "restarted", "recycled", "overloaded",
+  "timeout", "timed_out", "aborted",
+])
+const TRANSIENT_REASONS = new Set(["shutdown", "restart", "runtime", "transient", "container_restart", "provider_unavailable"])
+const FAILURE_TOKENS = new Set([
+  "invalid", "unauthorized", "unauthorised", "forbidden", "billing", "quota", "credits", "credit",
+  "payment", "content_filter", "policy", "authentication", "credentials", "insufficient", "malformed",
+])
+const INTENTIONAL_TOKENS = new Set(["user", "client", "operator", "intentional"])
+const INTENTIONAL_REASONS = new Set(["user", "client", "stop", "operator"])
+const DENIED_ACTIONS = new Set(["denied", "rejected", "declined", "forbidden"])
+const DENIED_TARGETS = new Set(["permission", "tool", "tools", "approval"])
+
+interface FailureTags {
+  reason?: string
+  tokenized: string[][]
+  tokens: string[]
+}
+
+function failureTags(error: NonNullable<MessageInfo["error"]>): FailureTags | undefined {
+  if (typeof error === "string") return undefined
+  const tags = [error.type, error.name, error.code]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .map((value) => value.trim().toLowerCase().replaceAll(" ", "_"))
+  const reason = typeof error.reason === "string" ? error.reason.trim().toLowerCase() : undefined
+  if (!tags.length && !reason) return undefined
+  const tokenized = tags.map((tag) => tag.split(/[^a-z0-9]+/).filter(Boolean))
+  return { reason, tokenized, tokens: tokenized.flat() }
+}
+
+function hasAny(tokens: readonly string[], allowed: ReadonlySet<string>): boolean {
+  return tokens.some((token) => allowed.has(token))
+}
+
+function hasTokenPair(tokenized: readonly string[][], first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
+  return tokenized.some((parts) => hasAny(parts, first) && hasAny(parts, second))
+}
+
+function isIntentionalFailure(tags: FailureTags): boolean {
+  return (tags.reason !== undefined && INTENTIONAL_REASONS.has(tags.reason)) || hasAny(tags.tokens, INTENTIONAL_TOKENS)
+}
+
+function isDeniedFailure(tags: FailureTags): boolean {
+  return hasTokenPair(tags.tokenized, DENIED_ACTIONS, DENIED_TARGETS)
+}
+
+function isTransientFailure(tags: FailureTags): boolean {
+  if (tags.reason !== undefined && TRANSIENT_REASONS.has(tags.reason)) return true
+  if (hasAny(tags.tokens, TRANSIENT_TOKENS)) return true
+  if (hasTokenPair(tags.tokenized, new Set(["rate"]), new Set(["limit", "limited"]))) return true
+  return hasTokenPair(tags.tokenized, new Set(["container", "runtime"]), new Set(["stopped"]))
+}
+
+function isGenericFailure(tags: FailureTags): boolean {
+  if (hasAny(tags.tokens, FAILURE_TOKENS)) return true
+  if (hasTokenPair(tags.tokenized, new Set(["content"]), new Set(["filter"]))) return true
+  if (hasTokenPair(tags.tokenized, new Set(["model"]), new Set(["not", "unknown", "unavailable"]))) return true
+  return hasTokenPair(tags.tokenized, new Set(["not"]), new Set(["found"]))
+}
+
+/** Classify only explicit structured error tags; never infer intent from prose here. */
+function failureKindForError(error: NonNullable<MessageInfo["error"]>): TurnFailureKind | undefined {
+  const tags = failureTags(error)
+  if (!tags) return undefined
+  if (isIntentionalFailure(tags)) return "intentional_end"
+  if (isDeniedFailure(tags)) return "denied_tool"
+  if (isTransientFailure(tags)) return "transient_interruption"
+  if (isGenericFailure(tags)) return "failure"
+  return undefined
+}
 /**
  * A turn can also end without an assistant message: a provider that cannot
  * route the model (or a runtime fault) ends the session with a terminal `idle`
@@ -161,7 +239,7 @@ export function turnFailure(
   if (assistant?.error) {
     const at = assistant.time?.created
     if (!runStartedAt || typeof at !== "number" || toMillis(at) >= runStartedAt) {
-      return { message: errorText(assistant.error), at, id: assistant.id }
+      return recordTurnFailure(assistant.error, at, assistant.id)
     }
   }
 
@@ -169,7 +247,16 @@ export function turnFailure(
   if (!idle?.error) return undefined
   const at = idle.time?.created
   if (runStartedAt && typeof at === "number" && toMillis(at) < runStartedAt) return undefined
-  return { message: errorText(idle.error), at, id: idle.id }
+  return recordTurnFailure(idle.error, at, idle.id)
+}
+
+function recordTurnFailure(
+  error: NonNullable<MessageInfo["error"]>,
+  at: number | undefined,
+  id: string | undefined,
+): TurnFailure {
+  const kind = failureKindForError(error)
+  return { message: errorText(error), at, id, ...(kind ? { kind } : {}) }
 }
 
 function errorText(error: NonNullable<MessageInfo["error"]>): string {

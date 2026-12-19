@@ -53,7 +53,14 @@ const RETRYABLE = [
   /aborted/i,
 ] as const
 
-export function isRetryableTurnFailure(failure: Pick<TurnFailure, "message">): boolean {
+export function isRetryableTurnFailure(
+  failure: Pick<TurnFailure, "message"> & Partial<Pick<TurnFailure, "kind">>,
+): boolean {
+  // Structured runtime classification takes precedence over display text. Only
+  // legacy payloads with no explicit kind fall back to the bounded message
+  // patterns; an unrecognised or generic failure stays terminal.
+  if (failure.kind === "denied_tool" || failure.kind === "intentional_end" || failure.kind === "failure") return false
+  if (failure.kind === "transient_interruption") return true
   const message = failure.message
   if (TERMINAL.some((pattern) => pattern.test(message))) return false
   return RETRYABLE.some((pattern) => pattern.test(message))
@@ -66,6 +73,8 @@ export interface TurnRetryStatus {
   reason: string
   /** The resume prompt was delivered; the turn is observing the new step. */
   prompted: boolean
+  /** Present when a dispatched resume prompt outcome is unknown; it is not resent. */
+  delivery?: "unknown"
 }
 
 /** Bounded caller-facing view of the same-turn retry, or null. */
@@ -73,12 +82,13 @@ export function turnRetryStatus(
   state: Pick<ConversationState, "turnRetry" | "turnID">,
 ): TurnRetryStatus | null {
   const retry = state.turnRetry
-  if (!retry || retry.turnID !== state.turnID) return null
+  if (!retry || retry.turnID !== state.turnID || retry.supersededAt !== undefined) return null
   return {
     attempts: retry.attempts,
     limit: TURN_RETRY_LIMIT,
     nextAttemptAt: retry.nextAttemptAt,
     reason: retry.reason,
     prompted: retry.promptedAt !== undefined,
+    ...(retry.delivery?.state === "unknown" ? { delivery: "unknown" as const } : {}),
   }
 }

@@ -73,8 +73,11 @@ export class ConversationRepositoryInspection {
     if (request.action !== "shell") return refusal("not_shell_permission")
     const state = await this.ports.store.get()
     if (!inspectionOwner(state, owner) || state.pending[request.id] !== owner.sessionID) return refusal("not_pending")
-    await client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "reject",
-      message: "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task." })
+    const outcome = await dispatchApproval(this.ports.storage, state, { sessionID: owner.sessionID, requestID: request.id },
+      () => client.permission.reply({ sessionID: owner.sessionID, requestID: request.id, decision: "reject",
+        message: "Use OpenCode read, grep, or glob for checkout inspection. If repository_inspect is available, use that structured tool. Keep paths inside the bound repository. Continue the original task." }))
+    if (outcome === "unknown") return Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
+    if (outcome === "blocked") return refusal("not_pending")
     await this.ports.store.clearPermission(request.id)
     return new Response(null, { status: 204 })
   }

@@ -568,6 +568,11 @@ export class ConversationStore {
     })
   }
 
+  /** Serialized state transition for feature-owned retry-state helpers. */
+  update<T>(task: (state: ConversationState) => { next?: ConversationState; result: T; prune?: boolean }): Promise<T> {
+    return this.transact(task)
+  }
+
   async observeTurnStop(id: string): Promise<void> {
     await this.transact((state) => {
       const turn = turnByID(state, id)

@@ -68,6 +68,8 @@ export interface ConversationTurnExecutionOptions {
     recovering(): boolean
     hasPendingUpgrade(): Promise<boolean>
   }
+  /** Shared control lock; retry claim/dispatch serializes with stop and steer. */
+  withLock?<T>(task: () => Promise<T>): Promise<T>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean }): Promise<void>
     toSlack(event: ConversationEvent): Promise<void>
@@ -138,6 +140,7 @@ export class ConversationTurnExecution {
     this.retry = new ConversationTurnRetry({
       conversationID: options.conversationID,
       store: options.store,
+      withLock: options.withLock ?? (task => task()),
       runtime: options.runtime,
       delivery: options.delivery,
       jobs: this.jobs,
@@ -351,7 +354,7 @@ export class ConversationTurnExecution {
       messages,
       pending,
       questions,
-      reply: latestAssistantReply(messages, state.turnBaseline),
+      reply: latestAssistantReply(messages, baseline),
       settled: isSettled(messages, baseline),
       failure: turnFailure(messages, baseline, state.runStartedAt),
     }

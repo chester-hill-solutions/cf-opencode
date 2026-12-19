@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { isRetryableTurnFailure, TURN_RETRY_LIMIT, turnRetryDelay } from "../src/conversation/failure-policy"
+import { isRetryableTurnFailure, TURN_RETRY_LIMIT, turnRetryDelay, turnRetryStatus } from "../src/conversation/failure-policy"
 
 const retryable = (message: string) => isRetryableTurnFailure({ message })
 
@@ -36,6 +36,22 @@ describe("turn retry policy", () => {
 
   test("unknown messages stay terminal rather than looping", () => {
     expect(retryable("something new happened")).toBe(false)
+  })
+
+  test("structured runtime kinds override misleading text", () => {
+    expect(isRetryableTurnFailure({ message: "Service unavailable", kind: "denied_tool" })).toBe(false)
+    expect(isRetryableTurnFailure({ message: "Step interrupted", kind: "intentional_end" })).toBe(false)
+    expect(isRetryableTurnFailure({ message: "something new happened", kind: "transient_interruption" })).toBe(true)
+    expect(isRetryableTurnFailure({ message: "Service unavailable", kind: "failure" })).toBe(false)
+  })
+
+  test("status hides superseded retries and exposes ambiguous delivery", () => {
+    const base = { turnID: "turn_1", attempts: 1, afterMessageID: "a1", nextAttemptAt: 10, reason: "Service unavailable" }
+    expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, supersededAt: 5 } })).toBeNull()
+    expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, delivery: { token: "t", at: 1, state: "unknown" } } }))
+      .toEqual({ attempts: 1, limit: TURN_RETRY_LIMIT, nextAttemptAt: 10, reason: "Service unavailable", prompted: false, delivery: "unknown" })
+    expect(turnRetryStatus({ turnID: "turn_1", turnRetry: { ...base, promptedAt: 5 } }))
+      .toEqual({ attempts: 1, limit: TURN_RETRY_LIMIT, nextAttemptAt: 10, reason: "Service unavailable", prompted: true })
   })
 
   test("backoff grows with the attempt and stops at the limit", () => {

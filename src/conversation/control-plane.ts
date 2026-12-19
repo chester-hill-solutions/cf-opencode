@@ -626,11 +626,8 @@ export class ConversationControlPlane {
     const signal = AbortSignal.timeout(10_000)
     const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
     const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
-    if (decision === "reject") {
-      await send()
-      return { outcome: "sent", reasonCode: "operator_deny", action }
-    }
     const outcome = await dispatchApproval(this.options.storage, await this.options.store.get(), { sessionID, requestID }, send)
+    if (decision === "reject" && outcome === "sent") return { outcome: "sent", reasonCode: "operator_deny", action }
     return this.approvalOutcome(outcome, input, action)
   }
 

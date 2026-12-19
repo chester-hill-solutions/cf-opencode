@@ -182,6 +182,21 @@ describe("turnFailure", () => {
     expect(turnFailure([user("go"), assistant(["done"], true, "stop")])).toBeUndefined()
   })
 
+  test("classifies structured denial, intentional end and transient interruption payloads", () => {
+    expect(turnFailure([user("go"), idle({ type: "permission.denied", message: "Step interrupted" }, 20)])).toMatchObject({
+      message: "Step interrupted", kind: "denied_tool",
+    })
+    expect(turnFailure([user("go"), idle({ type: "session.execution.interrupted", reason: "user", message: "Step interrupted" }, 20)])).toMatchObject({
+      message: "Step interrupted", kind: "intentional_end",
+    })
+    expect(turnFailure([user("go"), idle({ type: "session.step_interrupted", reason: "shutdown", message: "run failed" }, 20)])).toMatchObject({
+      message: "run failed", kind: "transient_interruption",
+    })
+    expect(turnFailure([user("go"), idle({ type: "provider.no-route", message: "Model unavailable" }, 20)])).toEqual({
+      message: "Model unavailable", at: 20,
+    })
+  })
+
   test("keys a failure by time and message so a repeat poll is deduped", () => {
     const first = turnFailure([idle({ message: "boom" }, 20)])
     const same = turnFailure([idle({ message: "boom" }, 20)])

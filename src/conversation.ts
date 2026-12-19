@@ -295,10 +295,8 @@ export class Conversation extends DurableObject<Env> {
         openStream: embedded ? undefined : open => this.runtimeAccess.useReady(open),
         withClient: embedded ? this.host.use : (fn, recover, poll) => this.withClient(fn, recover, poll),
       },
-      guards: {
-        recovering: () => this.recoveryActions.active,
-        hasPendingUpgrade: () => this.runtimeUpgrades.hasPending(),
-      },
+      guards: { recovering: () => this.recoveryActions.active, hasPendingUpgrade: () => this.runtimeUpgrades.hasPending() },
+      withLock: (task) => this.admissions.withLock(task),
       delivery: {
         event: (event, options) => this.deliver(event, options),
         toSlack: (event) => this.slackAdapter.deliverToSlack(event),

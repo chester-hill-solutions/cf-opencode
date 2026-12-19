@@ -42,6 +42,7 @@ function harness(options: {
   admitting?: boolean
   queueLimit?: number
   interruptError?: boolean
+  steerError?: boolean
   scheduleError?: boolean
   runtimeAvailable?: boolean
 } = {}) {
@@ -56,7 +57,10 @@ function harness(options: {
     runtimeAvailable: () => options.runtimeAvailable ?? true,
     admitting: () => options.admitting ?? false,
     queueLimit: options.queueLimit ?? 4,
-    steer: async (sessionID, text) => { calls.push(["steer", sessionID, text]) },
+    steer: async (sessionID, text) => {
+      calls.push(["steer", sessionID, text])
+      if (options.steerError) throw new Error("provider transport lost")
+    },
     interrupt: async (sessionID) => {
       calls.push(["interrupt", sessionID])
       if (options.interruptError) throw new Error("provider transport lost")
@@ -96,6 +100,29 @@ describe("ConversationDeliveryControls", () => {
     expect(after.budgetReservation).toEqual(before.budgetReservation)
     expect(after.phase).toBe("running")
     expect(h.storage.map.has("interruptIntent")).toBe(false)
+  })
+
+  it("supersedes a pending automatic retry only after steering is accepted", async () => {
+    const h = harness()
+    await h.setup()
+    const retry = {
+      turnID: "turn-a", attempts: 1, afterMessageID: "a1",
+      nextAttemptAt: Date.now() + 5_000, reason: "Service unavailable",
+    }
+    await h.store.patch({ turnID: "turn-a", turnRetry: retry })
+    const before = await h.store.get()
+    const result = await h.control.steer("use narrower inputs")
+    const after = await h.store.get()
+    expect(result).toMatchObject({ ok: true, status: 200, delivery: "steer", outcome: "acknowledged" })
+    expect(after.turnRetry).toMatchObject(retry)
+    expect(after.turnRetry?.supersededAt).toBeTypeOf("number")
+    expect(after.budgetReservation).toEqual(before.budgetReservation)
+
+    const ambiguous = harness({ steerError: true })
+    await ambiguous.setup()
+    await ambiguous.store.patch({ turnID: "turn-a", turnRetry: retry })
+    expect(await ambiguous.control.steer("guidance")).toMatchObject({ ok: false, status: 502, outcome: "ambiguous" })
+    expect((await ambiguous.store.get()).turnRetry).toEqual(retry)
   })
 
   it("refuses steer without a dispatched hold", async () => {

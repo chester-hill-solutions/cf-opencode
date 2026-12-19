@@ -268,6 +268,15 @@ export interface ConversationState {
     nextAttemptAt: number
     promptedAt?: number
     promptFailures?: number
+    /** Durable fence written before the resume prompt is sent. */
+    delivery?: {
+      token: string
+      at: number
+      state: "dispatching" | "unknown"
+      unknownAt?: number
+    }
+    /** Accepted steering superseded this automatic continuation. */
+    supersededAt?: number
     reason: string
   }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
