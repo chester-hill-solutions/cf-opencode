@@ -6,9 +6,12 @@
 > helper, root-owned read-only image bundle, full TCP/UDP listener enumeration
 > and redaction-before-truncation) was applied after that observation and is
 > locally tested but **not re-deployed** to Railway. The systemd clean-host
-> checklist in [clean-host-acceptance.md](clean-host-acceptance.md) remains
-> **Not run on a designated host**; this container profile is a distinct,
-> narrower surface. No #475 gate transition is claimed.
+> checklist in [clean-host-acceptance.md](clean-host-acceptance.md) is recorded
+> separately on a designated Ubuntu systemd host
+> ([evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md): 25 Pass including
+> CH-01 under operator-authorized scope variance; CH-05/CH-25 Not run; CH-24
+> blocked); this container profile does not itself qualify those rows and is a
+> distinct, narrower surface. No #475 gate transition is claimed.
 
 ## Purpose and scope
 
@@ -125,8 +128,11 @@ observe the hardened image and probe live.
 ## Applicability against the systemd clean-host checklist
 
 The rows in [clean-host-acceptance.md](clean-host-acceptance.md) are **not**
-claimed by this profile and remain Not run unless separately recorded. This
-matrix records how the container evidence maps to them honestly.
+claimed by this profile; a row is qualified only where separately recorded
+(the Ubuntu systemd host rerun evidence linked above records 25 Pass including
+CH-01 under operator-authorized scope variance, with CH-05/CH-25 Not run and
+CH-24 blocked Not run). This matrix records how the container evidence maps to
+them honestly.
 
 | Checklist area | Container/PaaS status and scope |
 | --- | --- |
@@ -165,10 +171,12 @@ matrix records how the container evidence maps to them honestly.
 - **#455 independent custody is not satisfied** by a same-account,
   same-workspace Railway project, service and volume. Railway is an external
   platform but not independent custody.
-- Systemd host checklist rows remain **Not run** on a designated clean Linux
-  host; this container profile must not be cited as systemd activation, Caddy
-  TLS, rate-limit-through-proxy, SIGKILL auto-restart, upgrade/rollback,
-  backup/restore or host teardown evidence.
+- This container profile must not be cited as systemd activation, Caddy TLS,
+  rate-limit-through-proxy, SIGKILL auto-restart, upgrade/rollback,
+  backup/restore or host teardown evidence; those systemd rows are recorded
+  separately in the Ubuntu systemd host rerun evidence (25 Pass including
+  CH-01 under operator-authorized scope variance; CH-05/CH-25 Not run; CH-24
+  blocked Not run) and are not qualified by this profile.
 - No production identity, tenants, email, provider, executor, OpenCode,
   browser, telemetry or Cloudflare capability is added; no gate transition
   was made.

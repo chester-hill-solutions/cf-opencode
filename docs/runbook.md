@@ -14,10 +14,21 @@ layouts, Caddy/offline certificate trust, start/enable/check, TLS
 trust/refusal/rate-limit/SSE-heartbeat/disconnect/retention checks,
 restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
 backup/restore with unresolved-hold handling, deletion/teardown, evidence
-collection and the pass/fail/not-run acceptance checklist. That procedure is
-defined now and is **Not run** on a real host until a dedicated host is
-designated and executed. The distinct container/PaaS (Railway) profile for the
-synthetic fixture is described in
+collection and the pass/fail/not-run acceptance checklist. The 2026-12-19 designated Ubuntu 24.04 systemd host rerun
+[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records **25
+Pass including CH-01 Pass under operator-authorized scope variance dated
+2026-12-19** (standard fresh, dedicated, internet-isolated host prerequisites
+are not claimed: reused non-air-gapped workstation, reversible quarantine of
+Cloudflare artifacts, observed unit-level systemd BPF isolation), **CH-05/CH-25
+Not run** (not chosen), and **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**, after reversible quarantine of the host's
+Cloudflare artifacts into
+`/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+unit-level BPF isolation attestation (no host-level air-gap/firewall claimed);
+CH-23 restored-inode evidence now recorded; measured clean teardown. Earlier
+first run failed CH-01/CH-23 before those fixes and quarantine. No roadmap gate
+change; #475 gate is not moved and owning-team review remains separate. The
+distinct container/PaaS (Railway) profile for the synthetic fixture is described in
 [container-profile-acceptance.md](container-profile-acceptance.md); it does
 not qualify the systemd host checklist or claim #456 durability / #455
 custody.
@@ -321,13 +332,20 @@ checked locally when Caddy is on `PATH`, and a local source-fixture probe
 against Caddy 2.8.4 reproduced the idle-stream cutoff and then received a
 `: heartbeat` at 15 seconds after the listener `idleTimeout` fix. The
 packaged-Linux loopback, supervised lifecycle, systemd activation, dedicated
-`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI
-and have not been verified on a real host or in hosted CI from this worktree.
-The ordinary test pass still lacks Caddy on `PATH`, so its adapter test skips
-unless the pinned TLS step supplies it. Still open: a hosted-Linux run of the
-activation and Caddy TLS rehearsals, the [real-host clean-host acceptance](clean-host-acceptance.md)
-(persistent account/state, upgrades, backup/restore and teardown), plus #452
-restart/charge, #462, #465, #467, #456 authority and #194 handover.
+`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI;
+a hosted CI run of those rehearsal scripts remains pending. The
+[real-host clean-host acceptance](clean-host-acceptance.md) procedure is
+recorded separately in the 2026-12-19 Ubuntu systemd host rerun
+[evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md): **25 Pass including
+CH-01 Pass under operator-authorized scope variance dated 2026-12-19**
+(standard fresh, dedicated, internet-isolated host prerequisites not claimed);
+**CH-05/CH-25 Not run**; **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**. The ordinary test pass still lacks Caddy on
+`PATH`, so its adapter test skips unless the pinned TLS step supplies it. Still
+open: a hosted-Linux run of the activation and Caddy TLS rehearsals, plus #452
+restart/charge, #462, #465, #467, #456 authority and #194 handover. Host-level
+clean-host evidence does not move the #475 gate; owning-team review remains
+separate.
 
 Outbound services: none during service rehearsal. The bounded CI setup step
 downloads only the pinned Caddy 2.8.4 release tarball from GitHub Releases and

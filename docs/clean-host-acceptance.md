@@ -1,13 +1,30 @@
 # Clean-host provisioning and qualification acceptance (#475)
 
-> Status: 2026-12-19 · systemd host procedure defined, not executed on a
-> designated host. Base `e9ea464` (branch `delivery/475-clean-host` was
-> initially created from `ab9d4448` and includes `e9ea464`).
-> This document defines the repeatable acceptance run for a fresh, dedicated,
-> non-Cloudflare Linux host. It does not qualify a host, change a roadmap gate,
-> authorize deployment or replace the staged rehearsal evidence in
-> [runbook.md](runbook.md). Until a designated host run records evidence for
-> every required row, every real-host checklist row is **Not run**.
+> Status: 2026-12-19 · designated Ubuntu systemd host rerun completed after
+> reversible quarantine of the host's Cloudflare artifacts into
+> `/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+> unit-level isolation attestation. Host-run source revision `e120a412` was
+> based on `7b0faaf` (docs-only over `7b0faaf`); the branch was later rebased
+> onto `dcaaa97` including merged #836, with no delta to systemd build inputs
+> (`src/`, `scripts/standalone-install/` unchanged). [Host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md)
+> records **25 Pass — including CH-01 Pass under operator-authorized scope
+> variance dated 2026-12-19** — with CH-05/CH-25 **Not run** (not chosen) and
+> CH-24 **Not run (blocked until a hold-bearing standalone release exists)**,
+> followed by measured teardown. **No roadmap gate changed**; owning-team gate
+> review remains separate and #475 gate is not moved. The operator-authorized
+> scope variance reuses a non-air-gapped Ubuntu user workstation with
+> pre-existing unrelated services/data and running tunnel processes untouched,
+> deeper paths outside maxdepth-4 unscanned, 10 Cloudflare hits reversibly
+> quarantined outside scanned roots, visible default LAN route, no host-level
+> air-gap/firewall claim, and observed unit-level systemd BPF isolation.
+> Earlier status: 2026-12-18 procedure defined on base `e9ea464`
+> (all rows Not run); the first 2026-12-19 attempt on a shared host failed
+> CH-01 (pre-existing unrelated Cloudflare tooling/config and host default
+> route) and CH-23 (restored inode not recorded), which drove the procedure
+> fixes and the authorized quarantine/rerun recorded in the evidence. This
+> document defines the repeatable acceptance run for a fresh, dedicated,
+> non-Cloudflare Linux host. It does not by itself authorize deployment or
+> replace the staged rehearsal evidence in [runbook.md](runbook.md).
 >
 > A distinct, narrower **container/PaaS profile** is defined in
 > [container-profile-acceptance.md](container-profile-acceptance.md) and was
@@ -47,10 +64,14 @@ platform restart/redeploy, and project deletion. The live Railway run predates
 post-observation hardening (app-owned `O_EXCL|O_NOFOLLOW` profile helper,
 root-owned read-only image bundle, complete TCP/UDP listener enumeration and
 redaction before truncation); those changes are locally tested only and need a
-fresh isolated deployment for live observation. It does **not** replace any
-row in the systemd checklist below: systemd unit/BPF/journald, Caddy TLS,
-SIGKILL supervision, host upgrade/rollback, backup/restore, holds and host
-teardown remain **Not run**. #456 physical storage-loss durability is not
+fresh isolated deployment for live observation. It does **not** itself qualify the
+rows in the systemd checklist below: systemd unit/BPF/journald, Caddy TLS,
+SIGKILL supervision, host upgrade/rollback, backup/restore and host teardown
+were qualified on a separate designated Ubuntu systemd host rerun
+([evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md): 25 Pass including
+CH-01 under operator-authorized scope variance; CH-05/CH-25 Not run; CH-24
+blocked Not run), while unresolved-hold backup/restore (CH-24) remains
+**blocked Not run** until a hold-bearing standalone release exists. #456 physical storage-loss durability is not
 proven by an opaque volume; #455 independent custody is not satisfied by a
 same-account project; no roadmap gate changes.
 
@@ -661,11 +682,20 @@ systemctl show --no-pager -p ActiveState -p SubState -p MainPID -p User -p Group
   -p NoNewPrivileges -p Restart -p FragmentPath -p DropInPaths \
   -p IPAddressDeny -p IPAddressAllow -p SocketBindDeny -p SocketBindAllow aboiteau.service \
   | tee "$EVIDENCE/aboiteau-show.txt"
-# Verify the runtime accepted the BPF-backed address/socket limits:
-test "$(systemctl show -p IPAddressDeny --value aboiteau.service)" = any
+# Verify the runtime accepted the BPF-backed address/socket limits. systemd 255
+# displays IPAddressDeny=any expanded to "::/0 0.0.0.0/0" and
+# SocketBindAllow=ipv4:tcp:8787 normalized to "ipv4:tcp8787"; accept those
+# equivalent normalized forms and record the observed values.
+DENY=$(systemctl show -p IPAddressDeny --value aboiteau.service)
+BIND=$(systemctl show -p SocketBindAllow --value aboiteau.service)
+printf 'IPAddressDeny=%s\nIPAddressAllow=%s\nSocketBindDeny=%s\nSocketBindAllow=%s\n' \
+  "$DENY" "$(systemctl show -p IPAddressAllow --value aboiteau.service)" \
+  "$(systemctl show -p SocketBindDeny --value aboiteau.service)" "$BIND" \
+  | tee "$EVIDENCE/runtime-bpf.txt"
+case "$DENY" in any|"::/0 0.0.0.0/0") ;; *) echo "FAIL IPAddressDeny=$DENY"; exit 1 ;; esac
 test "$(systemctl show -p IPAddressAllow --value aboiteau.service)" = 127.0.0.1/32
 test "$(systemctl show -p SocketBindDeny --value aboiteau.service)" = any
-test "$(systemctl show -p SocketBindAllow --value aboiteau.service)" = ipv4:tcp:8787
+case "$BIND" in ipv4:tcp:8787|ipv4:tcp8787) ;; *) echo "FAIL SocketBindAllow=$BIND"; exit 1 ;; esac
 PID=$(systemctl show -p MainPID --value aboiteau.service)
 grep -E '^(Uid|Gid|Groups|Umask):' "/proc/$PID/status" | tee "$EVIDENCE/process.txt"
 # Expected: Uid/Gid aboiteau, no supplementary privileges, Umask 0077.
@@ -725,6 +755,8 @@ sha256sum /etc/systemd/system/aboiteau.service.d/10-fixture.conf | tee "$EVIDENC
 cp /etc/systemd/system/aboiteau.service.d/10-fixture.conf "$EVIDENCE/fixture-dropin.conf"
 systemctl daemon-reload
 systemctl restart aboiteau.service
+# Type=exec returns once the process is spawned; wait for the listener before probes.
+wait_health
 systemctl show --no-pager -p Environment -p DropInPaths aboiteau.service \
   | tee "$EVIDENCE/fixture-loaded.txt"
 ```
@@ -784,8 +816,12 @@ if find /var/lib/aboiteau-caddy -mindepth 1 -maxdepth 4 -printf '%P\n' 2>/dev/nu
   echo "FAIL: unexpected files in Caddy home"; exit 1
 fi
 # Initial startup journal snapshot; post-restart and post-stop snapshots below
-# are compared against the exact startup/shutdown allowlist.
+# are compared against the exact startup/shutdown allowlist. The raw unit journal
+# also includes systemd manager lines; classify Caddy process output separately
+# with _COMM=caddy (scope with --since on a host with prior journal entries).
 journalctl -u aboiteau-caddy.service --no-pager -o cat | tee "$EVIDENCE/caddy-journal-start.txt"
+journalctl -u aboiteau-caddy.service _COMM=caddy --no-pager -o cat \
+  | tee "$EVIDENCE/caddy-journal-start-process.txt"
 ```
 
 Caddy output must start with the exact three-message startup sequence
@@ -896,6 +932,8 @@ systemctl show --no-pager -p ActiveState -p SubState -p MainPID -p NRestarts \
   aboiteau-caddy.service | tee "$EVIDENCE/caddy-show-restart.txt"
 tls_curl --max-time 1 "$BASE/health" | tee "$EVIDENCE/tls-health-restart.txt" # ok
 journalctl -u aboiteau-caddy.service --no-pager -o cat | tee "$EVIDENCE/caddy-journal-restart.txt"
+journalctl -u aboiteau-caddy.service _COMM=caddy --no-pager -o cat \
+  | tee "$EVIDENCE/caddy-journal-restart-process.txt"
 if ss -lntup | grep -E '[:.]2019[[:space:]]'; then echo "FAIL: admin port open"; exit 1; fi
 if ss -lnup | grep -E '[:.]8443[[:space:]]'; then echo "FAIL: UDP 8443 open"; exit 1; fi
 echo "caddy-restart=listener-policy-ok" | tee "$EVIDENCE/caddy-restart-listeners.txt"
@@ -997,6 +1035,11 @@ tls_curl -H "authorization: Bearer $READER" "$BASE/api/conversations/$ENC/turns/
 [ "$(stat -c '%i' "$ROOT/state/workspace-tools.sqlite")" = "$INO" ]
 test "$(awk 'NR==1 {print $1}' "$ROOT/state/serve.lock")" = "$PID2"
 
+# The unit contract sets StartLimitBurst=3 in 60s and earlier enable/fixture
+# restarts in this procedure count toward that window. Wait out the window so
+# the SIGKILL auto-restart is not refused with "Start request repeated too
+# quickly"; wait_health below still bounds the restart itself.
+sleep 61
 # SIGKILL the main process only after confirming unit/PID identity:
 systemctl show --no-pager -p ActiveState -p SubState -p MainPID aboiteau.service
 systemctl kill --kill-who=main -s KILL aboiteau.service
@@ -1296,7 +1339,9 @@ test "$(systemctl show -p MainPID --value aboiteau-caddy.service)" = 0
 systemctl show --no-pager -p ActiveState -p SubState -p MainPID aboiteau-caddy.service \
   | tee "$EVIDENCE/caddy-show-stop.txt"
 journalctl -u aboiteau-caddy.service --no-pager -o cat | tee "$EVIDENCE/caddy-journal-stop.txt"
-jq -r '.msg // empty' "$EVIDENCE/caddy-journal-stop.txt" | sort -u \
+journalctl -u aboiteau-caddy.service _COMM=caddy --no-pager -o cat \
+  | tee "$EVIDENCE/caddy-journal-stop-process.txt"
+jq -r '.msg // empty' "$EVIDENCE/caddy-journal-stop-process.txt" | sort -u \
   | tee "$EVIDENCE/caddy-journal-stop-messages.txt"
 # Post-stop Caddy journal classification: the snapshot must contain only the
 # three startup messages plus allowlisted info shutdown messages matching
@@ -1348,11 +1393,16 @@ mv "$ROOT/state" "$ROOT/state.before-restore"
 tar --numeric-owner --xattrs --acls -xpf "$BACKUP/state.tar" -C "$ROOT"
 chown -R aboiteau:aboiteau "$ROOT/state"
 find -P "$ROOT/state" -printf '%y %u %g %m %p\n' > "$EVIDENCE/state-tree-restored.txt"
+stat -c '%i %s %a %U %G %n' "$ROOT/state/workspace-tools.sqlite" \
+  | tee "$EVIDENCE/inode-restored.txt"
 # Verify restored state: owner-only, no symlinks, data-version present.
 
 sudo -u aboiteau -- env -i PATH=/usr/bin:/bin HOME="$RUN" TMPDIR="$RUN" \
   "$APP" inspect "$ROOT" | tee "$EVIDENCE/inspect-restore.json"
 # Expected: ok true, database private, compatible data version.
+# Earlier lifecycle starts (SIGKILL auto-restart, upgrade, rollback) share the
+# StartLimitBurst=3/60s window; wait it out before the restore start.
+sleep 61
 systemctl start aboiteau.service aboiteau-caddy.service
 systemctl is-active aboiteau.service aboiteau-caddy.service
 wait_health
@@ -1544,11 +1594,13 @@ rmdir "$TLS_DIR" /etc/aboiteau 2>/dev/null || true
 # decision and never add it to EVIDENCE.
 rm -rf "$CADDY_ROOT" "$ROOT" "$NEG" "$NEG_INCOMPAT" "$STAGE" "$RUN"
 
-# Remove only accounts created by this procedure if still unused:
+# Remove only accounts created by this procedure if still unused. On Ubuntu,
+# userdel can remove a same-name unused private group automatically; tolerate
+# groupdel "does not exist" and rely on the getent checks below.
 userdel aboiteau-caddy
-groupdel aboiteau-caddy
+groupdel aboiteau-caddy 2>/dev/null || true
 userdel aboiteau
-groupdel aboiteau
+groupdel aboiteau 2>/dev/null || true
 
 for name in aboiteau aboiteau-caddy; do
   if getent passwd "$name" >/dev/null; then echo "FAIL: passwd $name remains"; exit 1; fi
@@ -1655,47 +1707,54 @@ publication or gate approval.
 ## Acceptance checklist
 
 Copy this table to the host evidence. For each row check exactly one of Pass,
-Fail or Not run with the command/artifact reference. **As recorded on
-2026-12-18 on base `e9ea464` (branch delivery/475-clean-host was initially
-created from `ab9d4448` and includes `e9ea464`; docs-only change), every row
-is Not run on a real host**; no host qualification is claimed. The
+Fail or Not run with the command/artifact reference. **Latest result:
+2026-12-19 designated Ubuntu 24.04 systemd host rerun (host-run source revision
+`e120a412`, based on `7b0faaf`, docs-only over `7b0faaf`; branch later rebased
+onto `dcaaa97` including #836 with `src/` and `scripts/standalone-install/`
+unchanged) after authorized quarantine and unit-level isolation attestation:
+25 Pass including CH-01 Pass under operator-authorized scope variance dated
+2026-12-19, CH-05/CH-25 Not run (not chosen), CH-24 blocked Not run; no roadmap
+gate changed and #475 gate not moved.** See
+[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md). The
 "Known locally/CI" column describes rehearsal coverage only, not host
 evidence. Optional rows (CH-05 if the staged relative layout is not chosen,
 CH-25 if fresh-host restore is not performed) must still record their scope
 and status; CH-24 must remain `Not run (blocked until a hold-bearing
 standalone release exists)` and can never be marked pass from this offline
-fixture.
+fixture. Earlier status: 2026-12-18 on base `e9ea464` every row was Not run;
+the first 2026-12-19 attempt on base `1c57704` failed CH-01/CH-23 until
+quarantine/attestation and the restored-inode procedure fix were applied.
 
 | ID | Check and expected | Known locally/CI (not host) | Pass | Fail | Not run | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths including both negative-control roots `$NEG` and `$NEG_INCOMPAT` | Prerequisites documented; clean-host OS not tested | [ ] | [ ] | [x] | `preflight.txt` |
-| CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [ ] | [ ] | [x] | account/stat/find outputs |
-| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor; five-argument attested first/repeat `install` is used; tampered manifest/signature, unsigned/missing sidecar, wrong-key and expired trust are refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, five-argument attested CLI install/refusal, symlink/alias/hardlink containment, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [ ] | [ ] | [x] | `bundle.sha256`, `manifest-summary.json`, `attestation-inputs.sha256`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json`, `negative-unsigned.json`, `negative-tampered-signature.json`, `negative-wrong-key.json`, `negative-expired-trust.json` |
-| CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [ ] | [ ] | [x] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
+| CH-01 | Fresh non-Cloudflare Debian/Ubuntu-compatible host preflight: systemd PID 1 >=249, cgroup2/BPF evidence, explicit absent/CONFLICT markers for cloudflared/Wrangler/Cloudflare env names and config, outbound network blocked/isolated or operator attestation, ports 8787/8443/2019 free, no conflicting accounts/units/drop-in dir/enable links/paths including both negative-control roots `$NEG` and `$NEG_INCOMPAT`. Recorded Pass under operator-authorized scope variance dated 2026-12-19 (not a claim that standard fresh/dedicated isolated host prerequisites were met; see evidence). | Prerequisites documented; clean-host OS not tested | [x] | [ ] | [ ] | **Pass under operator-authorized scope variance dated 2026-12-19**: `preflight.txt` clean after reversible quarantine of the 10 Cloudflare artifacts to `/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` (post-quarantine find/command/env clean). Variance covers reused non-air-gapped Ubuntu user workstation with pre-existing unrelated services/data and running tunnel processes untouched, deeper paths outside maxdepth-4 not scanned, 10 hits quarantined reversibly outside scanned roots, visible default LAN route, no host-level air-gap/firewall claim, observed unit-level systemd BPF isolation; owner authorization via user instruction dated 2026-12-19; gate review remains separate and #475 gate is not moved. |
+| CH-02 | Dedicated non-login `aboiteau:aboiteau` and separate `aboiteau-caddy:aboiteau-caddy` accounts; unprivileged UID/GID; root/state/release trees owned by `aboiteau` 0700; files 0600/0700; no root service; no symlinks in state | Account/unit static and UI-free unit tests | [x] | [ ] | [ ] | account/stat/find outputs |
+| CH-03 | Staged bundle root-owned read-only exact modes (dirs 0755/files 0644/bin 0755, no links); hashes match independently authenticated receipt; manifest self-verification and strict `provenance.json`/`sbom.cdx.json`/`RELEASE-NOTES.md` validation pass; detached `manifest.sig.json` verifies against an independent out-of-band trust anchor; five-argument attested first/repeat `install` is used; tampered manifest/signature, unsigned/missing sidecar, wrong-key and expired trust are refused before activation; first `install` changed true, repeat changed false; `inspect` ok private offline; `state/data-version`=1 and SQLite present | New local fixture tests cover documented bundles, five-argument attested CLI install/refusal, symlink/alias/hardlink containment, signature/trust refusal, provenance/SBOM consistency and key hygiene; no production signing key, key custody, published trust anchor, Linux build run or real host run — real signed production release remains Not run; Ubuntu CI step wired only for unsigned fixture rehearsal | [x] | [ ] | [ ] | `bundle.sha256`, `manifest-summary.json`, `attestation-inputs.sha256`, `attestation.json`, `manifest.sig.json`, public `release-trust.json`, `install-*.json`, `inspect-initial.json`, `negative-unsigned.json`, `negative-tampered-signature.json`, `negative-wrong-key.json`, `negative-expired-trust.json` |
+| CH-04 | Rendered installer unit contains `User/Group=aboiteau`, `ExecStart=<root>/current/bin/aboiteau`, `WorkingDirectory=<root>/state`, `Environment=STATE_DIRECTORY=<root>/state`, `ReadWritePaths=<root>/state`; hardening/loopback limits; no root/StateDirectory/EnvironmentFile/credentials; installed 0644 root with matching hash | Unit rendering/static tests; supervised lifecycle; temporary-account activation rehearsal CI-wired | [x] | [ ] | [ ] | `rendered.service`, `unit.sha256`, installed unit `cmp` |
 | CH-05 | Staged relative StateDirectory variant (only if chosen; otherwise record Not run/not applicable): checked-in template retains `StateDirectory=aboiteau`, `StateDirectoryMode=0700`, `WorkingDirectory=/var/lib/aboiteau` with no `Environment`/`ReadWritePaths`; not mixed with installer-root state | Static tests only; no packaged path initializes `/var/lib/aboiteau` | [ ] | [ ] | [x] | template hash/layout choice note |
-| CH-06 | Controller enable/start/check: `enable --now` reports enabled/active, bounded health retry returns 200 `ok`, `check` reports health 200/syntheticLimit 429/expected recovered/maintenance, process `aboiteau:aboiteau` with umask 0077, `serve.lock` 0600 naming live PID, listener only 127.0.0.1:8787 TCP (no UDP/root service), runtime BPF-backed IPAddress/SocketBind properties accepted, direct foreign Host/Origin/address claims 403, logs sanitized | Direct loopback/supervised lifecycle tests; temporary-account activation rehearsal | [ ] | [ ] | [x] | `enabled.txt`, `active.txt`, `check-*.json`, `process.txt`, `health-direct-status.txt`, `direct-refusals.txt`, listeners, lock, journal |
-| CH-07 | Synthetic fixture overlay: drop-in 0644 root:root and `fixture-binding.json` 0600 `aboiteau:aboiteau` in owner-only state; daemon-reload/restart shows environment/drop-in; no real credentials; explicit opt-in enforced | Fixture validation/loopback tests; activation/TLS rehearsal | [ ] | [ ] | [x] | `fixture-dropin.conf`, `fixture-dropin.sha256`, `fixture-loaded.txt`, `fixture-modes.txt` |
-| CH-08 | Direct fixture auth/refusal probes: missing and wrong bearer SSE return 401 JSON without event-stream; reader POST returns 403; unknown conversation returns 404; synthetic binding requires explicit opt-in and owner-only files | Fixture validation/loopback tests; activation/TLS rehearsal | [ ] | [ ] | [x] | `direct-unauth.headers`, `direct-unauth.json`, `direct-wrong-bearer.headers/json`, `direct-reader-post.txt`, `direct-unknown.txt` |
-| CH-09 | Pinned Caddy provisioning: archive SHA-256 and SHA-512 verified against `caddy-release.ts` pins before extraction with digest output captured (or `caddy-release.ts` receipt recorded); extracted `caddy` is regular, single-link, non-empty and exact `v2.8.4` first token; separate binary SHA-256 recorded; staged/installed Caddyfile `cmp` equal to reviewed commit's `deploy/standalone/Caddyfile`; certificate SAN DNS:localhost/modes/chain captured; Caddy unit installed 0644 root:root; separate Caddy account; enable/start succeeds with bounded TLS readiness | Caddy release pin/adaptation/TLS rehearsal scripts; CI-wired, latest hosted run not observed | [ ] | [ ] | [x] | bundle Caddy archive/binary hashes, `caddy-release-receipt.json` or `caddy-archive-digests.txt`, `caddy-binary.sha256`, `caddyfile.sha256`, `tls-cert-*.txt`, `tls-modes.txt`, `caddy-unit.sha256`, `caddy-show.txt`, `caddy-journal-start.txt` |
-| CH-10 | Caddy TLS trust/refusal/admin/UDP/log checks: offline-CA health succeeds over HTTP/1.1 and HTTP/2; unrelated `--cacert` client is rejected; plain HTTP on 8443 returns 400 with no redirect/Location; exact and absent Origin return 200, foreign Origins and `Forwarded`/`X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP` return empty 403; unauthenticated SSE returns 401 JSON; admin port 2019 closed; `ss` shows no UDP/QUIC 8443; no autosave/log files; Caddy outputs are startup-only discard plus allowlisted shutdown lines with no paths/tokens/access log | Caddyfile/static tests, TLS rehearsal probes; no explicit CI UDP listener probe | [ ] | [ ] | [x] | `tls-health.txt`, `tls-health-body.txt`, `tls-http2.txt`, `tls-http11.txt`, `untrusted.err`, `plain.headers`, `plain-status.txt`, `tls-origins.txt`, `tls-claims.txt`, `tls-unauth.*`, `tls-admin-closed.txt`, `listeners-tls.txt`, `listeners-tls-udp.txt`, `caddy-home.txt`, Caddy journals |
-| CH-11 | TLS accepted work, rate limit, SSE heartbeat and disconnect retention: authenticated submit is 200 running and retained; SSE through Caddy produces `: connected` and `: heartbeat` with the client loop's leading elapsed-ms prefix between 10000 and 20000 (server emits `: heartbeat` only; 15 s cadence, survives idle timeout); disconnect retains the running turn; after submit 59 GETs succeed and 60th GET returns 429 `RATE_LIMITED` with `RateLimit-Limit: 60`, `RateLimit-Remaining: 0`, `Retry-After: 60`; separate credential still 200 | TLS rehearsal probes plus local idle-timeout fix tests | [ ] | [ ] | [x] | `submit.json`, `turn-retained.json`, `sse-timing.txt`, `turn-after-disconnect.json`, `rate-limit-sequence.txt`, `rate-limit.headers`, `rate-limit-summary.txt`, `rate-limit-body.json`, `rate-limit-separate.txt` |
-| CH-12 | Caddy restart/stop behavior and journal classification: restart produces a new MainPID (`CADDY_PID2 != CADDY_PID1`), bounded TLS health succeeds, admin 2019 remains closed and no UDP 8443 listener; both units stop with Caddy MainPID 0/inactive and 8443/2019 closed; startup sequence matches the three startup messages and only allowlisted info shutdown messages (matching `scripts/standalone-install/tls-checks.ts`: shutting down apps then terminating; servers shutting down grace period initiated/eternal; exiting bypassing further shutdown reloads; shutting down admin server) appear after restart/stop, with no access-log or unexpected lines | Temporary-account TLS rehearsal only | [ ] | [ ] | [x] | `caddy-show-restart.txt`, `caddy-active-restart.txt`, `caddy-journal-start.txt`, `caddy-journal-restart.txt`, `caddy-show-stop.txt`, `caddy-journal-stop.txt`, `caddy-journal-stop-messages.txt`, `caddy-restart-listeners.txt` |
-| CH-13 | `systemctl restart aboiteau.service` produces new MainPID, bounded health returns ok, retained turn and SQLite inode are unchanged and `serve.lock` names the new PID | Supervised/activation rehearsal | [ ] | [ ] | [x] | `inode-initial.txt`, `controller-active-restart.txt`, `health-restart.txt`, `turn-restart.json`, show output, lock |
-| CH-14 | Root-signalled SIGKILL of confirmed active MainPID triggers `Restart=on-failure` new MainPID within about 25 seconds, `NRestarts>=1`, bounded health/turn/inode retained and stale lock reclaimed | Activation rehearsal in CI-wired step | [ ] | [ ] | [x] | `controller-show-sigkill.txt`, `health-sigkill.txt`, `turn-sigkill.json`, inode, lock |
-| CH-15 | `systemctl stop aboiteau.service` exits gracefully: inactive/dead, MainPID 0, ExecMainStatus 0, Result success; 8787 closed; `serve.lock` removed; state privacy/inode unchanged | Supervised/activation rehearsal | [ ] | [ ] | [x] | `stop-show.txt`, listener/lock/state checks |
-| CH-16 | Upgrade while stopped to next verified compatible version: changed true, current/previous links correct, inspect/check recovered true, re-render unit compared and daemon-reload only if changed, start with bounded health, retained turn and SQLite inode unchanged | Release tests; loopback upgrade rehearsal | [ ] | [ ] | [x] | `upgrade.json`, links, `unit-sync.txt`, `check-upgrade.json`, `inspect-upgrade.json`, `controller-active-upgrade.txt`, `health-upgrade.txt`, `turn-upgrade.json`, inode |
-| CH-17 | Rollback while stopped: ok true, links swap, re-render unit compared and daemon-reload only if changed, inspect/check pass, start with bounded health, retained turn and SQLite inode unchanged | Release/rollback tests; loopback rollback rehearsal | [ ] | [ ] | [x] | `rollback.json`, links, `unit-sync.txt`, `check-rollback.json`, `inspect-rollback.json`, `controller-active-rollback.txt`, `health-rollback.txt`, `turn-rollback.json`, inode |
-| CH-18 | Negative control (incompatible data version): a valid signed bundle installed against a separate state marker `data-version`=2 is refused with `Incompatible data version` before pointer switch; current, marker and SQLite inode remain unchanged | Release tests cover incompatible refusal locally; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-incompatible.json` |
-| CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation even with the valid detached signature/trust; current, state and inode remain unchanged | Manifest/release tests; attested CLI refusal covered locally | [ ] | [ ] | [x] | `negative-corrupt.json` |
-| CH-20 | Negative control (same-version changed contents): appending whitespace/newline to `manifest.json` only keeps strict manifest/document validation passing, then the raw-byte detached attestation refuses with `Release attestation refused: subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; attested CLI whitespace-manifest refusal covered locally; host procedure records attestation refusal before the release comparison | [ ] | [ ] | [x] | `negative-same-version.json` |
-| CH-21 | Negative control (live/interrupted `.release-lock`): five-argument attested install and rollback are refused (`Release writer active or interrupted`), pointer/state/inode remain unchanged, no new lock is created and the known synthetic lock remains present; only that synthetic lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [ ] | [ ] | [x] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
-| CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [ ] | [ ] | [x] | `state-archive-sha256.txt`, `state-archive-list.txt`, `state-before-backup.txt`, quick_check |
-| CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [ ] | [ ] | [x] | `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` |
+| CH-06 | Controller enable/start/check: `enable --now` reports enabled/active, bounded health retry returns 200 `ok`, `check` reports health 200/syntheticLimit 429/expected recovered/maintenance, process `aboiteau:aboiteau` with umask 0077, `serve.lock` 0600 naming live PID, listener only 127.0.0.1:8787 TCP (no UDP/root service), runtime BPF-backed IPAddress/SocketBind properties accepted, direct foreign Host/Origin/address claims 403, logs sanitized | Direct loopback/supervised lifecycle tests; temporary-account activation rehearsal | [x] | [ ] | [ ] | `enabled.txt`, `active.txt`, `check-*.json`, `process.txt`, `runtime-bpf.txt`, `health-direct-status.txt`, `direct-refusals.txt`, listeners, lock, journal |
+| CH-07 | Synthetic fixture overlay: drop-in 0644 root:root and `fixture-binding.json` 0600 `aboiteau:aboiteau` in owner-only state; daemon-reload/restart shows environment/drop-in; no real credentials; explicit opt-in enforced | Fixture validation/loopback tests; activation/TLS rehearsal | [x] | [ ] | [ ] | `fixture-dropin.conf`, `fixture-dropin.sha256`, `fixture-loaded.txt`, `fixture-modes.txt` |
+| CH-08 | Direct fixture auth/refusal probes: missing and wrong bearer SSE return 401 JSON without event-stream; reader POST returns 403; unknown conversation returns 404; synthetic binding requires explicit opt-in and owner-only files | Fixture validation/loopback tests; activation/TLS rehearsal | [x] | [ ] | [ ] | `direct-unauth.headers`, `direct-unauth.json`, `direct-wrong-bearer.headers/json`, `direct-reader-post.txt`, `direct-unknown.txt` |
+| CH-09 | Pinned Caddy provisioning: archive SHA-256 and SHA-512 verified against `caddy-release.ts` pins before extraction with digest output captured (or `caddy-release.ts` receipt recorded); extracted `caddy` is regular, single-link, non-empty and exact `v2.8.4` first token; separate binary SHA-256 recorded; staged/installed Caddyfile `cmp` equal to reviewed commit's `deploy/standalone/Caddyfile`; certificate SAN DNS:localhost/modes/chain captured; Caddy unit installed 0644 root:root; separate Caddy account; enable/start succeeds with bounded TLS readiness | Caddy release pin/adaptation/TLS rehearsal scripts; CI-wired, latest hosted run not observed | [x] | [ ] | [ ] | bundle Caddy archive/binary hashes, `caddy-release-receipt.json` or `caddy-archive-digests.txt`, `caddy-binary.sha256`, `caddyfile.sha256`, `tls-cert-*.txt`, `tls-modes.txt`, `caddy-unit.sha256`, `caddy-show.txt`, `caddy-journal-start.txt` |
+| CH-10 | Caddy TLS trust/refusal/admin/UDP/log checks: offline-CA health succeeds over HTTP/1.1 and HTTP/2; unrelated `--cacert` client is rejected; plain HTTP on 8443 returns 400 with no redirect/Location; exact and absent Origin return 200, foreign Origins and `Forwarded`/`X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP` return empty 403; unauthenticated SSE returns 401 JSON; admin port 2019 closed; `ss` shows no UDP/QUIC 8443; no autosave/log files; Caddy outputs are startup-only discard plus allowlisted shutdown lines with no paths/tokens/access log | Caddyfile/static tests, TLS rehearsal probes; no explicit CI UDP listener probe | [x] | [ ] | [ ] | `tls-health.txt`, `tls-health-body.txt`, `tls-http2.txt`, `tls-http11.txt`, `untrusted.err`, `plain.headers`, `plain-status.txt`, `tls-origins.txt`, `tls-claims.txt`, `tls-unauth.*`, `tls-admin-closed.txt`, `listeners-tls.txt`, `listeners-tls-udp.txt`, `caddy-home.txt`, Caddy journals, `caddy-journal-start-process.txt`, `caddy-journal-restart-process.txt`, `caddy-journal-stop-process.txt` |
+| CH-11 | TLS accepted work, rate limit, SSE heartbeat and disconnect retention: authenticated submit is 200 running and retained; SSE through Caddy produces `: connected` and `: heartbeat` with the client loop's leading elapsed-ms prefix between 10000 and 20000 (server emits `: heartbeat` only; 15 s cadence, survives idle timeout); disconnect retains the running turn; after submit 59 GETs succeed and 60th GET returns 429 `RATE_LIMITED` with `RateLimit-Limit: 60`, `RateLimit-Remaining: 0`, `Retry-After: 60`; separate credential still 200 | TLS rehearsal probes plus local idle-timeout fix tests | [x] | [ ] | [ ] | `submit.json`, `turn-retained.json`, `sse-timing.txt`, `turn-after-disconnect.json`, `rate-limit-sequence.txt`, `rate-limit.headers`, `rate-limit-summary.txt`, `rate-limit-body.json`, `rate-limit-separate.txt` |
+| CH-12 | Caddy restart/stop behavior and journal classification: restart produces a new MainPID (`CADDY_PID2 != CADDY_PID1`), bounded TLS health succeeds, admin 2019 remains closed and no UDP 8443 listener; both units stop with Caddy MainPID 0/inactive and 8443/2019 closed; startup sequence matches the three startup messages and only allowlisted info shutdown messages (matching `scripts/standalone-install/tls-checks.ts`: shutting down apps then terminating; servers shutting down grace period initiated/eternal; exiting bypassing further shutdown reloads; shutting down admin server) appear after restart/stop, with no access-log or unexpected lines | Temporary-account TLS rehearsal only | [x] | [ ] | [ ] | `caddy-show-restart.txt`, `caddy-active-restart.txt`, `caddy-journal-start.txt`, `caddy-journal-start-process.txt`, `caddy-journal-restart.txt`, `caddy-journal-restart-process.txt`, `caddy-show-stop.txt`, `caddy-journal-stop.txt`, `caddy-journal-stop-process.txt`, `caddy-journal-stop-messages.txt`, `caddy-restart-listeners.txt` |
+| CH-13 | `systemctl restart aboiteau.service` produces new MainPID, bounded health returns ok, retained turn and SQLite inode are unchanged and `serve.lock` names the new PID | Supervised/activation rehearsal | [x] | [ ] | [ ] | `inode-initial.txt`, `controller-active-restart.txt`, `health-restart.txt`, `turn-restart.json`, show output, lock |
+| CH-14 | Root-signalled SIGKILL of confirmed active MainPID triggers `Restart=on-failure` new MainPID within about 25 seconds, `NRestarts>=1`, bounded health/turn/inode retained and stale lock reclaimed | Activation rehearsal in CI-wired step | [x] | [ ] | [ ] | `controller-show-sigkill.txt`, `health-sigkill.txt`, `turn-sigkill.json`, inode, lock |
+| CH-15 | `systemctl stop aboiteau.service` exits gracefully: inactive/dead, MainPID 0, ExecMainStatus 0, Result success; 8787 closed; `serve.lock` removed; state privacy/inode unchanged | Supervised/activation rehearsal | [x] | [ ] | [ ] | `stop-show.txt`, listener/lock/state checks |
+| CH-16 | Upgrade while stopped to next verified compatible version: changed true, current/previous links correct, inspect/check recovered true, re-render unit compared and daemon-reload only if changed, start with bounded health, retained turn and SQLite inode unchanged | Release tests; loopback upgrade rehearsal | [x] | [ ] | [ ] | `upgrade.json`, links, `unit-sync.txt`, `check-upgrade.json`, `inspect-upgrade.json`, `controller-active-upgrade.txt`, `health-upgrade.txt`, `turn-upgrade.json`, inode |
+| CH-17 | Rollback while stopped: ok true, links swap, re-render unit compared and daemon-reload only if changed, inspect/check pass, start with bounded health, retained turn and SQLite inode unchanged | Release/rollback tests; loopback rollback rehearsal | [x] | [ ] | [ ] | `rollback.json`, links, `unit-sync.txt`, `check-rollback.json`, `inspect-rollback.json`, `controller-active-rollback.txt`, `health-rollback.txt`, `turn-rollback.json`, inode |
+| CH-18 | Negative control (incompatible data version): a valid signed bundle installed against a separate state marker `data-version`=2 is refused with `Incompatible data version` before pointer switch; current, marker and SQLite inode remain unchanged | Release tests cover incompatible refusal locally; attested CLI refusal covered locally | [x] | [ ] | [ ] | `negative-incompatible.json` |
+| CH-19 | Negative control (corrupted bundle): changed bytes fail manifest `size or SHA-256 mismatch` before activation even with the valid detached signature/trust; current, state and inode remain unchanged | Manifest/release tests; attested CLI refusal covered locally | [x] | [ ] | [ ] | `negative-corrupt.json` |
+| CH-20 | Negative control (same-version changed contents): appending whitespace/newline to `manifest.json` only keeps strict manifest/document validation passing, then the raw-byte detached attestation refuses with `Release attestation refused: subject digest mismatch` before activation; current, state and inode remain unchanged. A valid-signature same-version different-content refusal (`Release version already has different contents`) requires a builder-signed alternate bundle and remains local release-test coverage only | Release tests cover same-version refusal locally; attested CLI whitespace-manifest refusal covered locally; host procedure records attestation refusal before the release comparison | [x] | [ ] | [ ] | `negative-same-version.json` |
+| CH-21 | Negative control (live/interrupted `.release-lock`): five-argument attested install and rollback are refused (`Release writer active or interrupted`), pointer/state/inode remain unchanged, no new lock is created and the known synthetic lock remains present; only that synthetic lock is removed after recording; a real interrupted lock is preserved for operator review | Release tests cover lock refusal locally | [x] | [ ] | [ ] | `negative-lock.json`, `negative-lock-rollback.json`, `negative-lock-preserved.txt` |
+| CH-22 | Quiescent backup outside `$EVIDENCE`: service and Caddy stopped/inactive and listeners closed; `$BACKUP` is root-only 0700 outside EVIDENCE; state tar SHA-256/inventory/inode/data-version and optional read-only SQLite quick_check recorded; only metadata copied to EVIDENCE; retention/cleanup decision recorded | No standalone hold-bearing backup proof | [x] | [ ] | [ ] | `state-archive-sha256.txt`, `state-archive-list.txt`, `state-before-backup.txt`, quick_check |
+| CH-23 | Same-host restore (synthetic turn): owner-only tree restored, `inspect` ok, bounded controller/Caddy health ok, exact synthetic turn still running with no new dispatch, restored inode recorded, `check` passes, pre-restore copy removed | No real-host restore proof; same-host only | [x] | [ ] | [ ] | `inode-restored.txt`, `inspect-restore.json`, `health-restore.txt`, `turn-restore.json`, `check-restore.json` Host rerun Pass: restored SQLite inode 10485990 recorded with 600 `aboiteau:aboiteau`; exact synthetic turn retained; pre-restore copy removed. |
 | CH-24 | Unresolved-hold backup/restore — Not run (blocked until a hold-bearing standalone release exists): hold-bearing state preserves unresolved holds/unknowns/receipts exactly or semantically, never auto-releases/zeroes/settles/dispatches, fails closed when holds cannot be verified | Offline fixture has no production accounting/hold surface; blocked pending hold-bearing release | [ ] | [ ] | [x] | blocked/limitation note; never pass from synthetic turn |
 | CH-25 | Fresh-host restore if performed (otherwise record Not run/not applicable): matching verified bundle into new empty root, quiescent state restored owner-only, inspect/check pass, retained records and hold rule verified; same-host copy is not independent custody | Procedure only; no fresh-host restore evidence | [ ] | [ ] | [x] | fresh-host transcript or not-run reason |
-| CH-26 | Overlay removal clean baseline: fixture drop-in/dir and `fixture-binding.json` removed; synthetic conversation no longer served (`no_binding_code` != 200); pre-teardown redaction check passed; daemon-reload/restart with bounded health; DropInPaths/Environment absent; persisted state remains on disk | No real-host baseline claim yet | [ ] | [ ] | [x] | `overlay-removed.txt`, `overlay-probe.txt`, `redaction-check-pre.txt`, health |
-| CH-27 | Measured teardown/deletion bounds after approval: both units disabled/stopped confirmed inactive with MainPID 0 before deletion; enable links/drop-in dir/unit files removed and LoadState not-found; guarded removal and absence of `/var/lib/aboiteau-caddy` with expected owner/mode/no unexpected files and, if CH-05 was used, guarded removal/absence of `/var/lib/aboiteau`; certificate/key/config/CA/Caddy/root, both negative-control roots `$NEG` and `$NEG_INCOMPAT` (including state/releases), stage/scratch removed only if created; accounts removed only if created; no process; no TCP/UDP listeners on 8787/8443/2019; no pre-existing artifacts or real interrupted lock deleted; backup handled per retention; post-teardown redaction scan passed | Temporary-account activation/TLS teardown rehearsals; persistent-host teardown unproven | [ ] | [ ] | [x] | teardown outputs, absence checks for both negative-control roots, `teardown-listeners.txt`, `teardown-unit-leftovers.txt`, `redaction-check.txt`, directory/account/process checks |
-| CH-28 | Evidence completeness/redaction: commands, outputs, hashes, pass/fail/not-run marks, failures/skips and limitations recorded; `grep -a` redaction scan finds no `$DEV`/`$READER`, token field, private-key marker, SQLite/archive/binary/backup artifact or raw backup/profile in `$EVIDENCE` before and after teardown; no secrets/private keys/content in public evidence; `$BACKUP` separate outside `$EVIDENCE` | Procedure defined only | [ ] | [ ] | [x] | evidence review, `redaction-check-pre.txt`, `redaction-check.txt` |
+| CH-26 | Overlay removal clean baseline: fixture drop-in/dir and `fixture-binding.json` removed; synthetic conversation no longer served (`no_binding_code` != 200); pre-teardown redaction check passed; daemon-reload/restart with bounded health; DropInPaths/Environment absent; persisted state remains on disk | No real-host baseline claim yet | [x] | [ ] | [ ] | `overlay-removed.txt`, `overlay-probe.txt`, `redaction-check-pre.txt`, health |
+| CH-27 | Measured teardown/deletion bounds after approval: both units disabled/stopped confirmed inactive with MainPID 0 before deletion; enable links/drop-in dir/unit files removed and LoadState not-found; guarded removal and absence of `/var/lib/aboiteau-caddy` with expected owner/mode/no unexpected files and, if CH-05 was used, guarded removal/absence of `/var/lib/aboiteau`; certificate/key/config/CA/Caddy/root, both negative-control roots `$NEG` and `$NEG_INCOMPAT` (including state/releases), stage/scratch removed only if created; accounts removed only if created; no process; no TCP/UDP listeners on 8787/8443/2019; no pre-existing artifacts or real interrupted lock deleted; backup handled per retention; post-teardown redaction scan passed | Temporary-account activation/TLS teardown rehearsals; persistent-host teardown unproven | [x] | [ ] | [ ] | teardown outputs, absence checks for both negative-control roots, `teardown-listeners.txt`, `teardown-unit-leftovers.txt`, `redaction-check.txt`, directory/account/process checks |
+| CH-28 | Evidence completeness/redaction: commands, outputs, hashes, pass/fail/not-run marks, failures/skips and limitations recorded; `grep -a` redaction scan finds no `$DEV`/`$READER`, token field, private-key marker, SQLite/archive/binary/backup artifact or raw backup/profile in `$EVIDENCE` before and after teardown; no secrets/private keys/content in public evidence; `$BACKUP` separate outside `$EVIDENCE` | Procedure defined only | [x] | [ ] | [ ] | evidence review, `redaction-check-pre.txt`, `redaction-check.txt` |
 
 ## Failure and stop rules
 
