@@ -1,8 +1,12 @@
 # #149 continuation safety — fenced retry, steering and rejection dispatch
 
 Date: 2026-12-19
-Base: `7b0faafd3029800a9d7abcc671e27e376f09e01d` (main; verified at pickup)
+Base: originally `7b0faafd3029800a9d7abcc671e27e376f09e01d`; rebased onto
+`dcaaa97817a786e61875c0ae218b4f6df629b880` (`origin/main`, includes #836;
+verified again before final checks).
 Branch: `delivery/149-continuation-p0`
+Post-rebase implementation head: `e4d8910c69556ba9849c9c00a251b626e9d0b906`
+(this evidence/TODO refresh is a follow-on docs commit).
 Scope: bounded P0 continuation-correctness slice. Synthetic/local Worker and Bun
 evidence only. No deployment, hosted or browser journey, live provider call,
 credential, spending, new Cloudflare binding, dependency or public surface. No
@@ -99,7 +103,7 @@ were installed with `bun install --frozen-lockfile` and
 
 - Bun focused suite:
   `bun test tests/delivery-controls.test.ts tests/messages.test.ts tests/turn-retry-policy.test.ts tests/turn-retry-safety.test.ts tests/slack-commands.test.ts tests/work-register.test.ts`
-  — 6 files, 93 passed, 0 failed (2,521 expect calls). New coverage includes:
+  — 6 files, 93 passed, 0 failed (2,541 expect calls). New coverage includes:
   structured failure kinds and status, steering supersedes only on accepted
   steer, stop during runtime preparation, stop after prompt, successor/superseded
   isolation, send failure and post-send persistence failure typed unknown with no
@@ -114,12 +118,17 @@ were installed with `bun install --frozen-lockfile` and
   fence.
 - Worker privacy diagnostics: `bun run test:workers test/privacy-diagnostics.test.ts --maxWorkers=1`
   — 1 file, 2 passed.
+- Portable workflows/conformance (run because permission dispatch changed):
+  `bun test tests/portable-workflows.test.ts tests/portable-conformance.test.ts`
+  — 2 files, 90 passed, 0 failed (569 expect calls);
+  `bun run test:workers test/cli-conformance.test.ts --maxWorkers=1`
+  — 1 file, 9 passed, 0 failed.
 - `bun run typecheck` — passed (root, tests, worker-tests, UI, qualification
   configs and runtime/opencode).
 - Scoped ESLint on all changed/new TypeScript files — 0 errors (existing
   warnings only).
 - `bun run check:strict-types` — 189 existing diagnostics, no new debt.
-- `bun run check:lint-ratchet` — 1,712 files, 861 existing identities, no new
+- `bun run check:lint-ratchet` — 1,715 files, 861 existing identities, no new
   debt.
 - `bun run check:dry` — 48/30 clones, 406/270 duplicated lines (within
   baseline); `check:telemetry` passed (8 spans, 38 lifecycle events);
