@@ -42,11 +42,18 @@ export type ObjectiveStoreAssociation = z.infer<typeof objectiveStoreAssociation
 
 export const objectiveStoreMapLimit = 256
 
+export const storeMapIntegritySchema = z.strictObject({
+  algorithm: z.literal("hmac-sha256-v1"),
+  keyID: z.string().regex(/^[0-9a-f]{16}$/),
+  mac: storeHex64,
+})
+
 export const storeMapSchema = z.strictObject({
   schemaVersion: z.literal(1),
   sequence: z.int().nonnegative(),
   entries: z.array(objectiveStoreAssociationSchema).max(objectiveStoreMapLimit),
   entriesSHA256: storeHex64,
+  integrity: storeMapIntegritySchema.optional(),
 })
 export type ObjectiveStoreMap = z.infer<typeof storeMapSchema>
 
