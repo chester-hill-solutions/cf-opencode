@@ -37,7 +37,11 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
     unknown: { state: "unknown", reason: "provider response unavailable" },
   })
   expect(proof.ownership).toMatchObject({
-    staleHandleRejected: true, seam: "standalone-ledger-fence",
+    staleHandleRejected: true, stalePublishRejected: true, seam: "standalone-ledger-fence",
+    stalePublishBoundary: {
+      ledgerClaimRefusals: 1, workspaceFetches: 0, stowPutAttempts: 0,
+      directStowEffectCalls: 0, directStowPutAttempts: 0,
+    },
   })
   expect(proof.ownership.before).toBeGreaterThanOrEqual(1)
   expect(proof.ownership.after).toBe(proof.ownership.before + 1)

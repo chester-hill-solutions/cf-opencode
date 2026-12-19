@@ -4,6 +4,7 @@ import { TurnNativeWriter, type EmbeddedNativeWriter, type NativeWriterJob, type
 import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check-grants"
 import { ConversationStore } from "../src/state"
 import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
+import { nativeWriterEditsSHA256 } from "../src/native-writer-edits"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
@@ -186,6 +187,7 @@ it("meters a verified collector proof before settlement and recovers a lost mete
       ...reservation,
       fence: 1,
       edits: [{ path: "result.bin", data: [0, 255], executable: false }],
+      editsSHA256: nativeWriterEditsSHA256([{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }]),
       verifiedStopEvidence: { ...reservation, fence: 1, verified: true, vmStarted: true,
         qemuStopped: true, cleanupConfirmed: true, identitySHA256: "4".repeat(64) },
     }
@@ -241,6 +243,7 @@ it("persists an unverified collector outcome and lets only the exact later proof
     const job = (await host.input(started.requestID)).job
     const now = Date.now()
     const publication = { ...reservation, fence: 3, edits: [{ path: "result.bin", data: [0, 255], executable: false }],
+      editsSHA256: nativeWriterEditsSHA256([{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }]),
       verifiedStopEvidence: { ...reservation, fence: 3, verified: true, vmStarted: true,
         qemuStopped: true, cleanupConfirmed: true, identitySHA256: machineIdentityHash } }
     const proof = { status: "publish", facts: { identity, inputTree: job.treeOID, snapshotSHA256: job.snapshotSHA256,
