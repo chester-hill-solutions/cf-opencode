@@ -106,8 +106,8 @@ async function snapshot(client, sessionID, after = 0) {
   return rows
 }
 
-async function submit(client, location, scenario, controlled = false) {
-  const id = scenario === "replay" ? promptID : "msg_fixture463" + (controlled ? "controlled" : "") + scenario
+async function submit(client, location, scenario, mode = "") {
+  const id = scenario === "replay" ? promptID : "msg_fixture463" + mode + scenario
   const { id: sessionID } = await client.session.create({ location, title: "Offline replay",
     model: { providerID: "portable-opencode-fixture", id: "bounded-workspace" } })
   assert.deepEqual(await client.session.context({ sessionID }), [])
@@ -198,9 +198,10 @@ async function controller(client, sessionID, requestID) {
   }
 }
 
-async function permissionCase(client, location, scenario, calls, controlled = false) {
+async function permissionCase(client, location, scenario, calls, mode = "") {
+  const guarded = mode === "guarded"
   const initial = await calls()
-  const request = await submit(client, location, scenario, controlled)
+  const request = await submit(client, location, scenario, mode)
   const { sessionID } = request
   const pending = () => client.permission.list({ sessionID })
   const permission = await until(async () => (await pending())[0])
@@ -215,7 +216,7 @@ async function permissionCase(client, location, scenario, calls, controlled = fa
   const cursor = atPermission.at(-1).seq
   assert.deepEqual(atPermission.at(-1), { type: "log.synced", aggregateID: sessionID, seq: cursor })
   assert.equal(cursor, start.length + tool.length)
-  const boundary = controlled && await controller(client, sessionID, permission.id)
+  const boundary = mode === "controlled" && await controller(client, sessionID, permission.id)
   if (boundary && scenario === "approve") assert.equal((await boundary.reply("once")).status, 200)
   else if (boundary) await boundary.stop()
   else if (scenario === "approve") await allow()
@@ -234,6 +235,11 @@ async function permissionCase(client, location, scenario, calls, controlled = fa
     const answer = rows.find(row => row.type === "session.text.ended")
     assert.ok(answer.data.text.includes("approved value"))
     assert.equal(await calls(), before + "approved\ncontinuation\n")
+    if (guarded) {
+      await assert.rejects(allow(), { _tag: "PermissionNotFoundError", requestID: permission.id })
+      assert.equal(await calls(), before + "approved\ncontinuation\n")
+      assert.deepEqual(await snapshot(client, sessionID), rows)
+    }
     return { ...await evidence(), decision: "once" }
   }
 
@@ -264,6 +270,11 @@ async function permissionCase(client, location, scenario, calls, controlled = fa
     return { ...await evidence(), decision: "reject" }
   }
   await allow()
+  if (guarded) {
+    await until(async () => await calls() === before + "guard-denied\n")
+    assert.deepEqual(await snapshot(client, sessionID), rows)
+    return { ...await evidence(), reason: "user", lateCallback: true, callbackDenied: true, compatibility: "blocked" }
+  }
   await until(async () => await calls() === before + "approved\n")
   assert.deepEqual(await snapshot(client, sessionID), rows)
   return { ...await evidence(), reason: "user", lateCallback: true, compatibility: "blocked" }
@@ -305,20 +316,34 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
   } })
   const controlled = []
   for (const scenario of ["approve", "cancel", "deny"]) {
-    controlled.push(await permissionCase(resumed, location, scenario, calls, true))
+    controlled.push(await permissionCase(resumed, location, scenario, calls, "controlled"))
   }
   assert.deepEqual(controlled.map(proof => proof.effects), [1, 0, 0])
+  await writeFile(join(providerState, "guarded"), "enabled")
+  const guarded = []
+  for (const scenario of ["approve", "cancel", "deny"]) {
+    guarded.push(await permissionCase(resumed, location, scenario, calls, "guarded"))
+  }
+  assert.deepEqual(guarded.map(proof => proof.effects), [1, 0, 0])
+  assert.equal(guarded[1].callbackDenied, true)
+  const beforeRestart = await calls()
+  assert.deepEqual(beforeRestart.trim().split("\n"), [
+    "accepted",
+    "accepted", "approved", "continuation", "accepted", "approved", "accepted",
+    "accepted", "approved", "continuation", "accepted", "accepted",
+    "accepted", "approved", "continuation", "accepted", "guard-denied", "accepted",
+  ])
   await stopServer()
   const reopened = await startServer()
   await waitForFixtureModel(reopened, location)
-  for (const proof of [approval, cancellation, denial, ...controlled]) {
+  for (const proof of [approval, cancellation, denial, ...controlled, ...guarded]) {
     const rows = await snapshot(reopened, proof.sessionID)
     assert.deepEqual(checkLog(rows, proof), proof.sequence)
     assert.deepEqual(usageProof(rows, proof.sessionID), proof.usage)
     assert.deepEqual(await snapshot(reopened, proof.sessionID, proof.cursor), rows.slice(proof.cursor))
     assert.deepEqual(await reopened.permission.list({ sessionID: proof.sessionID }), [])
   }
-  assert.equal(await calls(), "accepted\naccepted\napproved\ncontinuation\naccepted\napproved\naccepted\naccepted\napproved\ncontinuation\naccepted\naccepted\n")
+  assert.equal(await calls(), beforeRestart)
   return {
     schemaVersion: 1, mismatchedSDK: "2.6.5 rejected before startup", compatibility: "blocked",
     launch: "runtime/opencode/server.ts", platform: { os: process.platform, arch: process.arch, bun: Bun.version },
@@ -327,6 +352,6 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
     native: { replay: { ...request, cursor, sequence, usage, messageIDs: history.map(message => message.id),
       providerAcceptances: 1, observationWindow: "prompt submission through post-restart suffix read",
       historyAfterRestart: "identical", gap: "rejected", versionDrift: "rejected", unpriced: "unknown" },
-      approval, cancellation, denial, controlled },
+      approval, cancellation, denial, controlled, guarded },
   }
 }

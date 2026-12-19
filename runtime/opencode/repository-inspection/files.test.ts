@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { inspectRepository } from "./files.ts"
+import { inspectRepository, runApprovedTool } from "./files.ts"
 
 test("inspects ordinary text and excludes traversal, protected paths and directory symlinks", async () => {
   const fixture = await mkdtemp(join(tmpdir(), "aboiteau-inspection-"))
@@ -26,4 +26,21 @@ test("inspects ordinary text and excludes traversal, protected paths and directo
       await expect(inspect("read", path)).rejects.toThrow()
     }
   } finally { await rm(fixture, { recursive: true, force: true }) }
+})
+
+test("cancellation while permission is pending wins over late approval", async () => {
+  const stop = new AbortController()
+  const pending = Promise.withResolvers<void>()
+  let effects = 0
+  const execute = () => ++effects
+  const stale = runApprovedTool(stop.signal, () => pending.promise, execute)
+  stop.abort(new Error("turn stopped"))
+  pending.resolve()
+  await expect(stale).rejects.toThrow("turn stopped")
+  expect(effects).toBe(0)
+
+  const fresh = new AbortController()
+  expect(await runApprovedTool(fresh.signal, async () => {}, execute)).toBe(1)
+  await expect(runApprovedTool(stop.signal, async () => {}, execute)).rejects.toThrow("turn stopped")
+  expect(effects).toBe(1)
 })

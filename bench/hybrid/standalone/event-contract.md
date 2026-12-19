@@ -151,7 +151,18 @@ client, server, local provider and append counter are the same as above.
 
 The blocked request remains listed upstream before restart. The contract
 checks the append log again after restart and suffix reads. The raw controls
-still require **1/1/0**; only `native.controlled` requires **1/0/0**.
+still require **1/1/0**. Both `native.controlled` and `native.guarded`
+require **1/0/0** for valid approval, late approval and rejection.
+
+The guarded probe sends `once` directly to the runtime after interruption.
+It uses the same [permission boundary](../../../runtime/opencode/repository-inspection/files.ts)
+as `repository_inspect`: read the tool signal before requesting permission,
+then check it synchronously before starting the effect. The cancelled callback
+must record `guard-denied` without appending `approved` or continuing the model.
+A second `once` for the successful request must return `PermissionNotFoundError`
+for that request. The action log must stay unchanged through restart and replay.
+This protects the instrumented callback before entry. It cannot undo an effect
+already started or invalidate a pending request inside the pinned runtime.
 
 Stop records the currently pending session/request pairs in its transaction.
 Permission synchronization also fences requests observed on the stopped turn

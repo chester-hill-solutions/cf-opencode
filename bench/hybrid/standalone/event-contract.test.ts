@@ -37,7 +37,7 @@ test("pinned native stream replay is distinct from the blocked late approval", (
     "bench/hybrid/standalone/portable-opencode-verify.mjs", "--event-contract"], { timeout: 150_000 })
   expect(run.exitCode, run.stderr.toString()).toBe(0)
   const receipt = JSON.parse(run.stdout.toString())
-  const { replay, cancellation, approval, denial, controlled } = receipt.native
+  const { replay, cancellation, approval, denial, controlled, guarded } = receipt.native
   expect(receipt.platform.os).toBe(process.platform)
   expect(receipt.platform.arch).toBe(process.arch)
   expect(receipt.launchMode).toBe("direct host process")
@@ -64,6 +64,16 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   expect(controlled[2]).toMatchObject({ decision: "reject", status: 200, actions: ["accepted"] })
   for (const proof of controlled.slice(1)) expect(proof.sequence.at(-1).type).toBe("session.execution.interrupted")
 
+  const guardedEffects = guarded.map((proof: { effects: number }) => proof.effects)
+  expect(guardedEffects).toEqual([1, 0, 0])
+  expect(guarded[0].actions).toEqual(["accepted", "approved", "continuation"])
+  expect(guarded[1]).toMatchObject({ callbackDenied: true, actions: ["accepted", "guard-denied"] })
+  expect(guarded[2].actions).toEqual(["accepted"])
+  for (const proof of guarded.slice(1)) {
+    expect(proof.sequence.at(-1).type).toBe("session.execution.interrupted")
+    expect(proof.actions).not.toContain("continuation")
+  }
+
   // Rebuild only the public envelope, never prompt content or tool arguments.
   type Envelope = { seq: number; type: string; version: number; eventID: string; assistantMessageID?: string }
   const rows = replay.sequence.map(({ seq, type, version, eventID, assistantMessageID }: Envelope) => ({
@@ -79,7 +89,7 @@ test("pinned native stream replay is distinct from the blocked late approval", (
   console.log(JSON.stringify({
     modeID: "native", versions: receipt.versions, platform: receipt.platform, launch: receipt.launch, mode: receipt.launchMode, linuxImage: receipt.linuxImage.status,
     cursor: replay.cursor, terminal: replay.sequence.at(-1).seq, providerAcceptances: replay.providerAcceptances,
-    controlledEffects, effects: { approval: approval.effects, lateApproval: cancellation.effects, rejection: denial.effects },
+    guardedEffects, controlledEffects, effects: { approval: approval.effects, lateApproval: cancellation.effects, rejection: denial.effects },
     observationWindow: replay.observationWindow, cancellation: cancellation.compatibility, lateCallback: cancellation.lateCallback,
   }))
 }, 160_000)
