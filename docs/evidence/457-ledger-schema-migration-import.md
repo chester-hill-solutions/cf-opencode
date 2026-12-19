@@ -2,8 +2,7 @@
 
 Date: 2026-12-19. Base: `a81ac599fdb89a688e5e90283458351bdd314979` (rebased
 from `34b1d7cbbac93719d1df798aa8f755e2d617f05b` after #829). Branch:
-`delivery/457-migration-adapter-p0`, PR #831 (reviewed head `f14b848`;
-this review follow-up commit is local pending push). Parent owns PR
+`delivery/457-migration-adapter-p0`, PR #831 (pushed head `3defe31`; review follow-up docs only). Parent owns PR
 creation and review.
 
 This is a bounded local/portable slice only. **#456 remains a hard authority

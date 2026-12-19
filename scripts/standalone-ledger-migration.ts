@@ -262,7 +262,7 @@ async function readFixtureDescriptor(path: string, destinationDatabasePath: stri
 
 async function stageFixtureCopy(bytes: Buffer): Promise<{ directory: string; path: string }> {
   // Normal exits and errors remove this private 0600 copy in finally; a hard kill
-  // during a transaction can leave one under os.tmpdir for operator cleanup.
+  // during fixture staging/validation can leave one under os.tmpdir for operator cleanup.
   const directory = await mkdtemp(join(tmpdir(), "standalone-legacy-import-"))
   try {
     const path = join(directory, "legacy.sqlite")
