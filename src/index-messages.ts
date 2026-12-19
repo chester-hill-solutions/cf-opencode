@@ -5,6 +5,7 @@ import { parseNativeCheckGrant, type NativeCheckGrantRequest } from "./conversat
 import { SLACK_INTAKE_PATH, slackIntakeStub } from "./slack-intake"
 import { parseObjectJson } from "./http-json"
 import { parseMessageWorkOrder } from "./work-order"
+import { parseDelegationSubmission } from "./delegation"
 
 export function publicNativeCheckGrant(value: unknown): { valid: true; grant?: NativeCheckGrantRequest } | { valid: false } {
   if (value === undefined) return { valid: true }
@@ -25,7 +26,7 @@ export async function messageRoute(
   request: Request,
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   recordConversation: (() => void) | undefined,
-  { replayOnly = false, browser = false, creator }: { replayOnly?: boolean; browser?: boolean; creator?: () => string | undefined } = {},
+  { replayOnly = false, browser = false, creator, callerHeaders }: { replayOnly?: boolean; browser?: boolean; creator?: () => string | undefined; callerHeaders?: Record<string, string> } = {},
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
@@ -37,11 +38,12 @@ export async function messageRoute(
   if (!replayOnly) recordConversation?.()
   const message = messageFromBody(body, nativeCheckGrant)
   bindCreator(message, { browser, replayOnly, creator })
-  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, {
-    method: "POST",
-    body: JSON.stringify(message),
-  })
+  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, messageInit(message, callerHeaders))
   return new Response(res.body, { status: res.status, headers: res.headers })
+}
+
+function messageInit(message: MessageRequest, callerHeaders?: Record<string, string>): RequestInit {
+  return { method: "POST", body: JSON.stringify(message), ...(callerHeaders ? { headers: callerHeaders } : {}) }
 }
 
 function bindCreator(message: MessageRequest, { browser, replayOnly, creator }: { browser: boolean; replayOnly: boolean; creator?: () => string | undefined }) {
@@ -53,7 +55,11 @@ function bindCreator(message: MessageRequest, { browser, replayOnly, creator }: 
 
 function messageError(body: Record<string, unknown>, grant: ReturnType<typeof publicNativeCheckGrant>): string | undefined {
   return messageIdentityError(body, grant) ?? messageTextError(body) ?? messageDeliveryError(body) ??
-    parseMessageWorkOrder(body, String(body.text)).error
+    parseMessageWorkOrder(body, String(body.text)).error ?? parseDelegationSubmission({
+      text: String(body.text), delegation: body.delegation, workOrder: body.workOrder, delivery: body.delivery,
+      replaceQueue: body.replaceQueue, revision: body.revision, nativeCheckGrant: body.nativeCheckGrant,
+      idempotencyKey: body.idempotencyKey,
+    }).error
 }
 
 function messageFromBody(
@@ -65,6 +71,7 @@ function messageFromBody(
     ...(body.replaceQueue !== undefined ? { replaceQueue: body.replaceQueue as boolean } : {}),
     text: body.text as string,
     workOrder: body.workOrder,
+    ...(body.delegation !== undefined ? { delegation: body.delegation } : {}),
     transport: "http",
     revision: body.revision,
     model: body.model,

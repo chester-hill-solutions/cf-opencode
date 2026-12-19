@@ -1,16 +1,20 @@
 import { createHash } from "node:crypto"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { BudgetReservationResult } from "./budget-reservations"
-import { ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
+import { ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions, type QueueAdmissionOutcome } from "./admissions"
 import type { ConversationDeliveryControls, DeliveryControlResult } from "./delivery-controls"
 import { parseNativeCheckGrant, type MessageRequest } from "./requests"
 import type { ConversationEvent } from "../events"
 import type { HarnessSettings } from "../settings"
-import { ConversationStore, type Transport, type SlackTarget, type BudgetReservation, type ConversationState } from "../state"
-import { isTerminalTurn, newTurn, publicTurn, turnByID, turnDigest, waitingKey, type TurnBeginResult, type TurnRecord } from "../turns"
+import { ConversationStore, type KeyValueStorage, type Transport, type SlackTarget, type BudgetReservation, type ConversationState } from "../state"
+import { isTerminalTurn, newTurn, publicTurn, turnByID, turnDigest, waitingKey, TURN_KEY_WINDOW_MS, TURN_RETENTION_COUNT, TURN_RETENTION_MS, type TurnBeginResult, type TurnRecord } from "../turns"
 import { logEvent } from "../log"
 import { isTurnModel } from "../turn-model"
 import { parseMessageWorkOrder, workOrderPrompt, type WorkOrder } from "../work-order"
+import { delegationPrompt, parseDelegationSubmission, type DelegationEnvelope } from "../delegation"
+import { isApiKeyCaller, callerFromRequest, type TrustedCaller } from "../caller-context"
+import { createDelegationRecord, pruneExpiredDelegationRecords, type DelegationRecord } from "../delegation-ledger"
+import { parseConversationKey } from "../tenancy"
 import { repositoryConflictDetail, WorkspaceRepositoryConflictError, WorkspaceRepositoryImportUnavailableError } from "../workspace-repository"
 import { describeRevision, submitWorkspaceRevision, waitingRevisionReceipt, type RevisionSubmission } from "./workspace-revision"
 import type { OperatorNativeCheckGrants } from "./native-check-grants"
@@ -36,6 +40,7 @@ interface TurnMessage {
   digest: string
   model?: string
   workOrder?: WorkOrder
+  delegation?: DelegationEnvelope
   revision?: RevisionSubmission
 }
 
@@ -47,7 +52,7 @@ interface Session {
 type HttpDispatch = AcceptedDispatch & Session & { turnID: string }
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; response: Response }
-type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder }
+type ParsedMessage = { text: string; delivery: MessageDelivery; model?: string; workOrder?: WorkOrder; delegation?: DelegationEnvelope }
 
 export interface ConversationMessagePipelineOptions {
   rememberBrowserRequest?(creator: string, key: string): Promise<void>
@@ -77,6 +82,8 @@ export interface ConversationMessagePipelineOptions {
   settings(): Promise<Pick<HarnessSettings, "streaming">>
   startStream(sessionID: string): void
   nativeCheckGrants?: OperatorNativeCheckGrants
+  storage?: KeyValueStorage
+  conversationKey?: string
 }
 
 /**
@@ -87,15 +94,19 @@ export interface ConversationMessagePipelineOptions {
 export class ConversationMessagePipeline {
   constructor(private readonly options: ConversationMessagePipelineOptions) {}
 
-  async handle(input: MessageRequest): Promise<Response> {
+  async handle(input: MessageRequest, request?: Request): Promise<Response> {
     const identity = await this.parseIdentity(input)
     if (!identity.ok) return identity.response
     const message = identity.value
+    const caller = request ? callerFromRequest(request) : undefined
+    if (message.delegation && !isApiKeyCaller(caller)) {
+      return Response.json({ ok: false, error: "delegation_requires_api_key" }, { status: 403 })
+    }
     const prior = await this.priorMessage(message)
     if (prior) return prior
     if (message.revision) return (await this.maintenance("queue")) ?? submitWorkspaceRevision(this.options, message.revision)
     if (message.delivery !== "queue") return (await this.maintenance(message.delivery)) ?? this.deliveryMessage(message)
-    return this.queueMessage(message)
+    return this.queueMessage(message, caller)
   }
 
   /** Lookup an existing submission key only. This path cannot admit or wake work. */
@@ -184,7 +195,7 @@ export class ConversationMessagePipeline {
     return this.options.store.getTurn(turnID)
   }
 
-  private async queueMessage(message: TurnMessage): Promise<Response> {
+  private async queueMessage(message: TurnMessage, caller?: TrustedCaller): Promise<Response> {
     const blocked = await this.maintenance("queue")
     if (blocked) return blocked
     if (message.input.browserCreator && message.idempotencyKey) {
@@ -196,8 +207,10 @@ export class ConversationMessagePipeline {
         return Response.json({ error: "request_index_unavailable" }, { status: 503 })
       }
     }
-    // Structured orders and explicit model preparation use a durable queue receipt first.
-    if (message.input.replaceQueue || message.model || message.workOrder) return this.queuedReceipt(message)
+    // Structured orders, delegations and explicit model preparation use a durable queue receipt first.
+    if (message.input.replaceQueue || message.model || message.workOrder || message.delegation) {
+      return this.queuedReceipt(message, caller)
+    }
     return this.admitImmediately(message)
   }
 
@@ -232,7 +245,7 @@ export class ConversationMessagePipeline {
       !await this.options.nativeCheckGrants?.hasAdmissionGrant(prior.turn.id, key, message.input.nativeCheckGrant)) {
       return Response.json({ ok: false, error: "native check grant receipt is unavailable" }, { status: 503 })
     }
-    return refusedTurnReceipt(this.options.store, prior, this.options.nativeUsage)
+    return refusedTurnReceipt(this.options.store, prior, this.options.nativeUsage, this.options.storage)
   }
 
   private messageTurn(message: TurnMessage, state: "accepted" | "queued"): TurnRecord {
@@ -242,22 +255,71 @@ export class ConversationMessagePipeline {
     return turn
   }
 
-  private async queuedReceipt(message: TurnMessage): Promise<Response> {
+  private async queuedReceipt(message: TurnMessage, caller?: TrustedCaller): Promise<Response> {
     const queuedTurn = this.messageTurn(message, "queued")
-    const result = await this.options.admissions.enqueue(message.prompt, undefined, {
+    const delegation = this.delegationFor(message, queuedTurn, caller)
+    if (delegation instanceof Response) return delegation
+    const result = await this.enqueueQueued(message, queuedTurn, delegation)
+    return this.queuedReceiptResponse(result, message, queuedTurn, delegation)
+  }
+
+  private delegationFor(message: TurnMessage, queuedTurn: TurnRecord, caller?: TrustedCaller): DelegationRecord | Response | undefined {
+    if (!message.delegation) return undefined
+    const record = caller ? this.delegationRecord(message, queuedTurn, caller) : undefined
+    return record ?? Response.json({ ok: false, error: "delegation_unavailable" }, { status: 503 })
+  }
+
+  private enqueueQueued(message: TurnMessage, queuedTurn: TurnRecord, delegation?: DelegationRecord): Promise<QueueAdmissionOutcome> {
+    const prune = delegation && this.options.storage
+      ? pruneExpiredDelegationRecords(this.options.storage).catch(() => undefined) : Promise.resolve()
+    return prune.then(() => this.options.admissions.enqueue(message.prompt, undefined, {
       ...(message.input.branchBindingID ? { branchBindingID: message.input.branchBindingID } : {}),
       replace: message.input.replaceQueue,
       ...(message.idempotencyKey ? { idempotencyKey: message.idempotencyKey } : {}),
       turn: queuedTurn,
       workOrder: message.workOrder,
-    })
+      ...(delegation ? { delegation } : {}),
+    }))
+  }
+
+  private async queuedReceiptResponse(
+    result: QueueAdmissionOutcome,
+    message: TurnMessage,
+    queuedTurn: TurnRecord,
+    delegation?: DelegationRecord,
+  ): Promise<Response> {
     if (result.kind === "replayed" || result.kind === "conflict" || result.kind === "expired") {
-      return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage)
+      return refusedTurnReceipt(this.options.store, result, this.options.nativeUsage, this.options.storage)
     }
     if (result.kind !== "enqueued") return queueRefusalReceipt(result)
     // The admission lock may have found a legacy entry after the initial lookup.
     if (result.duplicate && !result.turn) return turnConflictReceipt("")
-    return queueAcceptedReceipt(result, queuedTurn, message.workOrder)
+    return queueAcceptedReceipt(result, queuedTurn, message.workOrder,
+      delegation ? { record: delegation, storage: this.options.storage } : undefined)
+  }
+
+  private delegationRecord(message: TurnMessage, turn: TurnRecord, caller: TrustedCaller): DelegationRecord | undefined {
+    if (!message.delegation || !isApiKeyCaller(caller)) return undefined
+    const conversation = this.options.conversationKey
+    if (!conversation || !this.options.storage) return undefined
+    const agent = parseConversationKey(conversation)
+    const scope = caller.scope
+    return createDelegationRecord({
+      conversation,
+      turnID: turn.id,
+      digest: turn.digest,
+      acceptedAt: turn.acceptedAt,
+      actor: caller,
+      tenantID: agent?.tenantID ?? scope.tenantID,
+      agentID: agent?.agentID ?? scope.agentID,
+      scopeKind: scope.kind,
+      retention: {
+        turnCount: TURN_RETENTION_COUNT,
+        turnWindowMs: TURN_RETENTION_MS,
+        keyWindowMs: TURN_KEY_WINDOW_MS,
+      },
+      envelope: message.delegation,
+    })
   }
 
   /**
@@ -411,7 +473,7 @@ export class ConversationMessagePipeline {
 async function describeMessage(input: MessageRequest, body: ParsedMessage, key?: string): Promise<Parsed<TurnMessage>> {
   const nativeCheckGrant = input.nativeCheckGrant === undefined ? undefined : parseNativeCheckGrant(input.nativeCheckGrant)
   const prompt = input.user ? `${input.user}: ${body.text}` : body.text
-  const { workOrder, text, delivery, model } = body
+  const { workOrder, text, delivery, model, delegation } = body
   if (input.revision !== undefined) {
     const revision = await describeRevision(input, prompt, key)
     if (revision instanceof Response) return { ok: false, response: revision }
@@ -420,24 +482,40 @@ async function describeMessage(input: MessageRequest, body: ParsedMessage, key?:
   // Keep append receipts byte-compatible. Historical queue digests cannot prove replacement.
   const queueDelivery = key && input.replaceQueue ? "queue-replace" : "queue"
   const digest = delivery === "queue"
-    ? await turnDigest({ text: prompt, delivery: queueDelivery, model, nativeCheckGrant, workOrder })
+    ? await turnDigest({ text: prompt, delivery: queueDelivery, model, nativeCheckGrant, workOrder, delegation })
     : createHash("sha256").update(JSON.stringify([prompt.trim(), delivery, input.replaceQueue === true])).digest("hex")
-  return { ok: true, value: { input, text, delivery, idempotencyKey: key, model, digest, workOrder,
-    prompt: workOrder ? workOrderPrompt(prompt, workOrder) : prompt } }
+  return { ok: true, value: { input, text, delivery, idempotencyKey: key, model, digest, workOrder, delegation,
+    prompt: delegation ? delegationPrompt(prompt, delegation) : workOrder ? workOrderPrompt(prompt, workOrder) : prompt } }
+}
+
+function invalidDelivery(input: MessageRequest, delivery: string): boolean {
+  if (!["queue", "steer", "interrupt"].includes(delivery)) return true
+  if (input.replaceQueue !== undefined && typeof input.replaceQueue !== "boolean") return true
+  return delivery === "steer" && input.replaceQueue !== undefined
+}
+
+function bodyDelegation(input: MessageRequest, text: string) {
+  return parseDelegationSubmission({
+    text, delegation: input.delegation, workOrder: input.workOrder, delivery: input.delivery,
+    replaceQueue: input.replaceQueue, revision: input.revision, nativeCheckGrant: input.nativeCheckGrant,
+    idempotencyKey: input.idempotencyKey,
+  })
 }
 
 function messageBody(input: MessageRequest): Parsed<ParsedMessage> {
   const text = typeof input.text === "string" ? input.text.trim() : ""
   if (!text) return { ok: false, response: Response.json({ ok: false, error: "empty message" }, { status: 400 }) }
   const delivery = input.delivery ?? "queue"
-  if (!["queue", "steer", "interrupt"].includes(delivery) ||
-    (input.replaceQueue !== undefined && typeof input.replaceQueue !== "boolean") ||
-    (delivery === "steer" && input.replaceQueue !== undefined)) {
+  if (invalidDelivery(input, delivery)) {
     return { ok: false, response: Response.json({ ok: false, error: "invalid delivery options" }, { status: 400 }) }
   }
   const { order, error } = parseMessageWorkOrder(input, text)
   if (error) return { ok: false, response: Response.json({ ok: false, error }, { status: 400 }) }
-  return messageModel(input, { text, delivery, workOrder: order })
+  const delegation = bodyDelegation(input, text)
+  if (delegation.error) {
+    return { ok: false, response: Response.json({ ok: false, error: delegation.error }, { status: 400 }) }
+  }
+  return messageModel(input, { text, delivery, workOrder: order, delegation: delegation.envelope })
 }
 
 function messageModel(input: MessageRequest, body: ParsedMessage): Parsed<ParsedMessage> {

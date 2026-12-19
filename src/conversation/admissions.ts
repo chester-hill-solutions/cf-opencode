@@ -15,6 +15,7 @@ import { slackNotice, type SlackNoticeBlocks } from "../slack-notices"
 import type { AdmissionRecovery } from "../recovery"
 import type { AutomationBlock, AutomationQueueOwner } from "../conversation-state"
 import type { WorkOrder } from "../work-order"
+import type { DelegationRecord } from "../delegation-ledger"
 import { queuedSource, type StartupSource } from "./startup-context"
 import type { QuotaAdmissionCheck } from "../tenancy-quota-integration"
 import { blockQueuedQuota, retryQueuedQuotaUnavailable, type QueuedQuotaHost } from "./admission-quota"
@@ -56,6 +57,7 @@ interface EnqueueOptions {
   idempotencyKey?: string
   turn?: TurnRecord
   workOrder?: WorkOrder
+  delegation?: DelegationRecord
   automation?: AutomationQueueOwner
 }
 
@@ -280,7 +282,7 @@ export class ConversationAdmissions {
     if (!options.turn) return this.storeEntry(entry, options, plan, scope)
     const begun = await scope.store.beginTurn(
       { ...options.turn, queueID: entry.id },
-      { key: options.idempotencyKey, workOrder: options.workOrder },
+      { key: options.idempotencyKey, workOrder: options.workOrder, delegation: options.delegation },
     )
     if (begun.kind !== "created") return begun
     const result = await this.storeEntry(entry, options, plan, scope)

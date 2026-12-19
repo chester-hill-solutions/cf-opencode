@@ -20,6 +20,7 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { applyMigration } from "./helpers/tenancy-schema"
 import { emptySessionResponse } from "./helpers/usage-log"
+import { encodeCallerContext, CALLER_CONTEXT_HEADER } from "../src/caller-context"
 
 const d1 = () => env.TENANCY as unknown as D1Database
 const db = () => env.TENANCY as unknown as QuotaDatabase
@@ -607,5 +608,63 @@ it("preserves A's closure when B's dispatch transaction rolls back", async () =>
     expect(run.release).toHaveBeenCalledOnce()
     const replay = await run.instance.fetch(message())
     expect(await replay.json()).toMatchObject({ replayed: true, turn: stoppedReceipt(run.id, "unknown") })
+  })
+})
+
+it("queues a structured delegation before dispatch and keeps an ambiguous prompt outcome honest", async () => {
+  await runInDurableObject(stub("delegation-ambiguous"), async (instance, runtime) => {
+    const run = bind(instance, runtime, "ambiguous")
+    await run.owner.leases.ensureHeld()
+    const goal = "Prepare the delegation fixture"
+    const caller = {
+      schemaVersion: 1 as const, kind: "api_key" as const, route: "mcp" as const,
+      id: "0123456789abcdef01234567", createdBy: "operator:test",
+      scope: { kind: "tenant" as const, tenantID: "ten-a", agentID: null, channelID: null },
+    }
+    const body = {
+      text: goal, idempotencyKey: "delegation-ambiguous",
+      delegation: {
+        version: 1, goal, constraints: ["No network"], acceptanceCriteria: ["One report"],
+        workspace: { class: "disposable" },
+      },
+    }
+    const request = () => new Request("https://conversation/message", {
+      method: "POST", headers: { [CALLER_CONTEXT_HEADER]: encodeCallerContext(caller) }, body: JSON.stringify(body),
+    })
+    const receipt = await instance.fetch(request())
+    expect(receipt.status).toBe(202)
+    const queued = await receipt.json() as { turn: { id: string }; handle: { state: string } }
+    expect(queued).toMatchObject({ handle: { state: "queued" } })
+    expect(run.calls.filter(path => path === promptPath)).toHaveLength(0)
+    expect(run.owner.runtimeAccess.activeUses).toBe(0)
+    const before = await run.store.get()
+    expect(before).toMatchObject({ phase: "queued", queue: [{ turnID: queued.turn.id }] })
+    expect(before.budgetReservation).toBeUndefined()
+    expect(before.sessionID).toBeUndefined()
+
+    const head = (await run.store.get()).queue?.[0]
+    expect(head).toBeDefined()
+    if (!head) throw new Error("missing queued head")
+    await run.store.updateQueueHead(head.id, { nextAttemptAt: 0 })
+    await run.owner.admissions.drainQueue()
+    expect(run.calls.filter(path => path === promptPath)).toHaveLength(1)
+    const after = await run.store.get()
+    expect(after.queue).toEqual([])
+    expect(after.budgetReservation).toMatchObject({ dispatched: true })
+    expect(after.turns?.filter(turn => turn.id === queued.turn.id)).toHaveLength(1)
+    const status = await instance.fetch(new Request("https://conversation/turns/" + queued.turn.id))
+    expect(await status.json()).toMatchObject({
+      turn: { id: queued.turn.id, accounting: { state: "held" } },
+      handle: { state: expect.any(String), retention: { permanent: false } },
+    })
+    await run.owner.admissions.drainQueue()
+    const replay = await instance.fetch(request())
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toMatchObject({
+      replayed: true, duplicate: true, turn: { id: queued.turn.id },
+      handle: { turnID: queued.turn.id },
+    })
+    expect((await run.store.get()).turns?.filter(turn => turn.id === queued.turn.id)).toHaveLength(1)
+    expect(run.calls.filter(path => path === promptPath)).toHaveLength(1)
   })
 })

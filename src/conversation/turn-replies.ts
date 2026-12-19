@@ -1,5 +1,5 @@
 import { branchReceipt } from "./branch-receipt"
-import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
+import type { ConversationState, ConversationStore, KeyValueStorage, QueuedMessage } from "../state"
 import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
 import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
@@ -11,6 +11,9 @@ import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { WorkOrder } from "../work-order"
 import { sha256Hex } from "../control-auth"
 import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTransferSnapshot } from "../work-run-transfer"
+import { appendDelegationEvent, readDelegationRecord, type DelegationRecord } from "../delegation-ledger"
+import { projectDelegationHandle, publicDelegationSummary } from "../delegation-handle"
+import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -57,7 +60,7 @@ function replaySessionFallback(state: ConversationState, current?: TurnRecord) {
 }
 
 /** A repeated key answers with the turn it already started. */
-export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader): Promise<Response> {
+export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader, storage?: KeyValueStorage): Promise<Response> {
   const state = await store.get()
   const current = turnByID(state, turn.id)
   if (turn.state === "accepted" && (!current || current.state === "accepted")) {
@@ -66,7 +69,9 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
   const queue = state.queue ?? []
   const observed = reconcileLostQueueTurn(state, current ?? turn)
   const entry = queuedEntry(queue, (candidate) => candidate.id === observed.queueID)
-  const [nativeExecution, workOrder] = await Promise.all([usage?.get(observed.id), store.turnWorkOrder(observed)])
+  const [nativeExecution, workOrder, delegation] = await Promise.all([
+    usage?.get(observed.id), store.turnWorkOrder(observed), readDelegationRecord(storage, observed.id),
+  ])
   return Response.json({
     ok: true,
     replayed: true,
@@ -74,6 +79,10 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
     sessionID: observed.sessionID ?? replaySessionFallback(state, current),
     ...queuedEntryReceipt(entry),
     turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
+    ...(delegation ? {
+      delegation: publicDelegationSummary(delegation),
+      handle: projectDelegationHandle({ record: delegation, turn: observed, state }),
+    } : {}),
   })
 }
 
@@ -87,10 +96,11 @@ export async function refusedTurnReceipt(
   store: ConversationStore,
   result: RefusedTurn,
   usage?: UsageReader,
+  storage?: KeyValueStorage,
 ): Promise<Response> {
   if (result.kind === "conflict") return turnConflictReceipt(result.turnID)
   if (result.kind === "expired") return turnExpiredReceipt()
-  return turnReplayReceipt(store, result.turn, usage)
+  return turnReplayReceipt(store, result.turn, usage, storage)
 }
 
 /** Nothing was queued: the caller gets the refusal, never a turn id. */
@@ -104,7 +114,9 @@ export function queueAcceptedReceipt(
   result: Extract<QueueAdmissionOutcome, { kind: "enqueued" }>,
   fallback: TurnRecord,
   workOrder?: WorkOrder,
+  delegation?: { record: DelegationRecord; storage?: KeyValueStorage },
 ): Response {
+  const turn = result.turn ?? fallback
   return Response.json({
     ok: true,
     replayed: false,
@@ -118,10 +130,14 @@ export function queueAcceptedReceipt(
       ...(result.duplicate ? { duplicate: true } : {}),
     },
     turn: {
-      ...publicTurn(result.turn ?? fallback),
+      ...publicTurn(turn),
       workOrder,
       ...(result.duplicate ? {} : { queuePosition: result.position }),
     },
+    ...(delegation ? {
+      delegation: publicDelegationSummary(delegation.record),
+      handle: projectDelegationHandle({ record: delegation.record, turn }),
+    } : {}),
   }, { status: 202 })
 }
 
@@ -129,11 +145,19 @@ export function queueAcceptedReceipt(
 export async function cancelTurn(
   delivery: ConversationDeliveryControls,
   turnID: string,
+  options: { storage?: KeyValueStorage; caller?: TrustedCaller } = {},
 ): Promise<Response> {
   const result = await delivery.cancel(turnID)
   if (!result.ok && result.status === 404) return Response.json({ error: result.error }, { status: 404 })
   if (!result.ok) return Response.json({ ok: false, error: result.error ?? "cannot_target" }, { status: result.status })
   const { queuedCleared } = result
+  if (options.storage) {
+    await appendDelegationEvent(options.storage, turnID, {
+      type: "cancel_requested",
+      actor: options.caller ?? UNKNOWN_CALLER,
+      decision: { kind: "cancel", outcome: "requested" },
+    }).catch(() => undefined)
+  }
   return Response.json({
     ok: true,
     cancellation: { requested: true, queuedCleared, observedStop: false, settled: queuedCleared },
@@ -169,10 +193,11 @@ function cancelTarget(request: Request, pathname: string): string | undefined {
  */
 export interface TurnControl {
   nativeUsage?: UsageReader
+  storage?: KeyValueStorage
   recent?(): Promise<Response>
   questions(): Promise<Response>
   answer(requestID: string, body: unknown): Promise<Response>
-  cancel(turnID: string): Promise<Response>
+  cancel(turnID: string, caller?: TrustedCaller): Promise<Response>
 }
 
 export async function passiveReadRoute(
@@ -184,7 +209,7 @@ export async function passiveReadRoute(
   if (pathname === "/recent-requests") return control.recent?.()
   const cancelID = cancelTarget(request, pathname)
   if (cancelID !== undefined) {
-    return cancelID ? control.cancel(cancelID) : Response.json({ error: "invalid turn id" }, { status: 400 })
+    return cancelID ? control.cancel(cancelID, callerFromRequest(request)) : Response.json({ error: "invalid turn id" }, { status: 400 })
   }
   if (request.method === "POST" && pathname.startsWith("/questions/")) {
     const requestID = decodeURIComponent(pathname.slice("/questions/".length))
@@ -214,7 +239,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   }
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID)
-  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage)
+  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage, control.storage)
   return undefined
 }
 
@@ -230,7 +255,28 @@ async function transferSource(store: ConversationStore, turnID: string): Promise
     { headers: { "cache-control": "no-store" } })
 }
 
-export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader): Promise<Response> {
+async function missingTurnResponse(id: string, storage?: KeyValueStorage): Promise<Response> {
+  const delegation = await readDelegationRecord(storage, id).catch(() => undefined)
+  return delegation
+    ? Response.json({ ok: false, error: "handle_expired" }, { status: 410 })
+    : Response.json({ error: "unknown_turn" }, { status: 404 })
+}
+
+async function delegationFields(
+  id: string,
+  turn: TurnRecord,
+  state: ConversationState,
+  storage?: KeyValueStorage,
+): Promise<Record<string, unknown>> {
+  const delegation = await readDelegationRecord(storage, id).catch(() => undefined)
+  if (!delegation) return {}
+  return {
+    delegation: publicDelegationSummary(delegation),
+    handle: projectDelegationHandle({ record: delegation, turn, state }),
+  }
+}
+
+export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader, storage?: KeyValueStorage): Promise<Response> {
   let id: string
   try {
     id = decodeURIComponent(rawID)
@@ -239,7 +285,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
   }
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
   const snapshot = await store.readTurnOutput(id, true)
-  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  if (!snapshot) return missingTurnResponse(id, storage)
   const { state, turn: stored, output, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
   return Response.json({
@@ -256,6 +302,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
       retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
       output,
     },
+    ...(await delegationFields(id, turn, state, storage)),
   })
 }
 

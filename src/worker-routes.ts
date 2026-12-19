@@ -103,12 +103,12 @@ export async function conversationInteractionsRoute(
   request: Request,
   suffix: string[],
   conversation: ConversationHandle,
-  { record, questions }: { record(): void; questions?: BrowserQuestionAccess },
+  { record, questions, callerHeaders }: { record(): void; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> },
 ): Promise<Response | undefined> {
   const path = conversationInteractionPath(request.method, suffix)
   if (!path) return undefined
   record()
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { ...(request.method === "POST" ? callerHeaders ?? {} : {}) }
   if (questions && suffix[0] === "questions") headers[BROWSER_QUESTIONS_HEADER] = questions
   if (request.method === "GET") return conversation.fetch(`https://conversation${path}`, { headers })
   return conversation.fetch(`https://conversation${path}`, {

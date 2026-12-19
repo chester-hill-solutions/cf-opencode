@@ -2,6 +2,7 @@ import type { ConversationState } from "./conversation-state"
 import type { NativeCheckGrantRequest } from "./conversation/requests"
 import type { TurnRecord } from "./turns"
 import type { WorkOrder } from "./work-order"
+import type { DelegationEnvelope } from "./delegation"
 
 /** Caller-facing lifecycle of one accepted request (R1-4a D1). */
 export type TurnState =
@@ -24,17 +25,36 @@ export function isTerminalTurn(state: TurnState): boolean {
 }
 
 /** Content digest: the same key with different work is a conflict, not a replay. */
+function grantDigestValue(grant: NativeCheckGrantRequest | undefined): unknown[] {
+  if (typeof grant === "string") return ["native-check-grant", grant]
+  if (!grant) return []
+  const value = JSON.stringify({ scope: grant.scope, paths: [...grant.paths].sort() })
+  return ["native-check-grant", value]
+}
+
+function orderDigestValue(order: WorkOrder | undefined): unknown[] {
+  return order ? ["work-order", [order.goal, order.context ?? null, order.constraints ?? null, order.acceptanceCriteria ?? null]] : []
+}
+
+function delegationDigestValue(delegation: DelegationEnvelope | undefined): unknown[] {
+  if (!delegation) return []
+  return ["delegation-v1", [
+    delegation.version, delegation.goal,
+    delegation.context.map(item => [item.kind, item.label ?? null, item.reference ?? null, item.content]),
+    delegation.constraints, delegation.acceptanceCriteria, delegation.workspace.class,
+    delegation.policy.actionGrants, delegation.policy.budget.authority,
+    delegation.policy.retention.authority, delegation.policy.publishing.authority,
+  ]]
+}
+
 export async function turnDigest(input: {
-  text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest; workOrder?: WorkOrder
+  text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest; workOrder?: WorkOrder; delegation?: DelegationEnvelope
 }): Promise<string> {
   // Keep the existing digest shape for retained unstructured requests.
-  const grant = typeof input.nativeCheckGrant === "string" ? input.nativeCheckGrant : input.nativeCheckGrant
-    ? JSON.stringify({ scope: input.nativeCheckGrant.scope, paths: [...input.nativeCheckGrant.paths].sort() }) : undefined
-  const order = input.workOrder
-  const body = JSON.stringify([input.user ?? null, input.delivery, input.text,
-    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : []),
-    ...(order ? ["work-order", [order.goal, order.context ?? null, order.constraints ?? null, order.acceptanceCriteria ?? null]] : [])])
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
+  const parts: unknown[] = [input.user ?? null, input.delivery, input.text]
+  if (input.model !== undefined) parts.push(input.model)
+  parts.push(...grantDigestValue(input.nativeCheckGrant), ...orderDigestValue(input.workOrder), ...delegationDigestValue(input.delegation))
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(parts)))
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)
 }
 

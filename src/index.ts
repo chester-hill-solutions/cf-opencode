@@ -5,6 +5,7 @@ import type { Env } from "./env"
 import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
+import { callerContextHeaders } from "./caller-context"
 import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { API_APPROVAL_HEADERS } from "./conversation/approval-context"
@@ -179,7 +180,7 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
   return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; questions?: BrowserQuestionAccess }): Promise<Response | undefined> {
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> }): Promise<Response | undefined> {
   return await conversationInteractionsRoute(request, suffix, conversation, options) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
@@ -222,7 +223,7 @@ async function permissionRoute(
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   request: Request,
   rawID: string | undefined,
-  record: () => void,
+  options: { record: () => void; callerHeaders?: Record<string, string> },
 ): Promise<Response> {
   const requestID = safeDecode(rawID ?? "")
   if (!requestID) return Response.json({ error: "invalid request id" }, { status: 400 })
@@ -230,10 +231,10 @@ async function permissionRoute(
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
   const body = permissionBody(parsed.value)
   if ("error" in body) return Response.json({ error: body.error }, { status: 400 })
-  record()
+  options.record()
   const res = await conversation.fetch("https://conversation/permission", {
     method: "POST",
-    headers: API_APPROVAL_HEADERS,
+    headers: { ...API_APPROVAL_HEADERS, ...(options.callerHeaders ?? {}) },
     body: JSON.stringify({ requestID, ...body } satisfies PermissionRequest),
   })
   return new Response(res.body, { status: res.status, headers: res.headers })
@@ -312,7 +313,7 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser, questions })
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser, questions, callerHeaders: callerContextHeaders(actor, "http") })
   if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
@@ -441,8 +442,8 @@ async function handleApi(
   }
 
   const operation = routeConversation(request, suffix, {
-    submit: () => messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key) }),
-    replay: () => messageRoute(request, conversation, undefined, { replayOnly: true, browser }),
+    submit: () => messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key), callerHeaders: callerContextHeaders(actor, "http") }),
+    replay: () => messageRoute(request, conversation, undefined, { replayOnly: true, browser, callerHeaders: callerContextHeaders(actor, "http") }),
     events(headers) {
       recordConversation()
       return conversation.fetch("https://conversation/events", { headers })
@@ -493,7 +494,7 @@ async function handleApi(
   }
 
   if (request.method === "POST" && suffix.length === 2 && suffix[0] === "permissions") {
-    return permissionRoute(conversation, request, suffix[1], recordConversation)
+    return permissionRoute(conversation, request, suffix[1], { record: recordConversation, callerHeaders: callerContextHeaders(actor, "http") })
   }
 
   return Response.json({ error: "not found" }, { status: 404 })
