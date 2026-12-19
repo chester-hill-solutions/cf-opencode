@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { parseWorkspaceCheckRequest } from "../../../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot } from "../../../src/workspace-check-snapshot"
 import { buildWorkspaceRevisionSnapshot } from "../../../src/workspace-revision-snapshot"
+import { workspaceEditError } from "../../../src/native-writer-edits"
 
 export const PINNED_CHECKER_IMAGE = "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2"
 const QEMU = "/Applications/Docker.app/Contents/MacOS/qemu-system-aarch64"
@@ -455,7 +456,6 @@ async function createJobFiles(directory: string, request: ReturnType<typeof pars
   await writeFile(join(directory, "job.raw"), diskHeader(INPUT_MAGIC, envelope), { mode: 0o400, flag: "wx" })
   await writeFile(join(directory, "result.raw"), Buffer.alloc(captureWorkspaceChanges ? MAX_CAPTURE_RESULT : MAX_RESULT), { mode: 0o600, flag: "wx" })
 }
-
 function validExportPath(value: unknown): value is string {
   if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > 240 || !/^[A-Za-z0-9._/-]+$/.test(value) || value.startsWith("/") || value.endsWith("/") || value.includes("//")) return false
   const parts = value.split("/")
@@ -469,24 +469,24 @@ function validExportPath(value: unknown): value is string {
 function validateExportPaths(paths: string[]) {
   const files = new Set<string>(), directories = new Map<string, string>()
   for (const value of paths) {
-    if (!validExportPath(value) || files.has(value.toLowerCase())) throw new Error("Guest workspace export contains an unsafe or duplicate path")
+    if (!validExportPath(value) || files.has(value.toLowerCase())) workspaceEditError("escaped_path", "Guest workspace export contains an unsafe or duplicate path")
     files.add(value.toLowerCase())
   }
   for (const value of paths) {
     const parts = value.split("/")
     for (let index = 1; index < parts.length; index++) {
       const prefix = parts.slice(0, index).join("/"), folded = prefix.toLowerCase()
-      if (files.has(folded)) throw new Error("Guest workspace export contains a file-directory conflict")
+      if (files.has(folded)) workspaceEditError("escaped_path", "Guest workspace export contains a file-directory conflict")
       const prior = directories.get(folded)
-      if (prior !== undefined && prior !== prefix) throw new Error("Guest workspace export has case-colliding directories")
+      if (prior !== undefined && prior !== prefix) workspaceEditError("escaped_path", "Guest workspace export has case-colliding directories")
       directories.set(folded, prefix)
     }
-    if (directories.has(value.toLowerCase())) throw new Error("Guest workspace export contains a file-directory conflict")
+    if (directories.has(value.toLowerCase())) workspaceEditError("escaped_path", "Guest workspace export contains a file-directory conflict")
   }
 }
 
 function parseGuestWorkspaceFile(item: unknown): GuestWorkspaceFile {
-  if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Invalid guest workspace file record")
+  if (!item || typeof item !== "object" || Array.isArray(item)) workspaceEditError("unsupported_metadata", "Invalid guest workspace file record")
   const record = item as Record<string, unknown>, hasContent = Object.hasOwn(record, "contentBase64")
   assertGuestFileMetadata(record, hasContent)
   if (hasContent) validateGuestFileContent(record)
@@ -496,8 +496,9 @@ function parseGuestWorkspaceFile(item: unknown): GuestWorkspaceFile {
 
 function assertGuestFileMetadata(record: Record<string, unknown>, hasContent: boolean) {
   const keys = hasContent ? "bytes,contentBase64,mode,path,sha256" : "bytes,mode,path,sha256"
-  if (!guestFileKeysMatch(record, keys) || !validExportPath(record.path) || !validGitMode(record.mode) ||
-    !boundedGuestFileSize(record.bytes) || !validDigest(record.sha256)) throw new Error("Guest workspace file metadata is invalid")
+  if (!validExportPath(record.path)) workspaceEditError("escaped_path", "Guest workspace file metadata is invalid")
+  if (!guestFileKeysMatch(record, keys) || !validDigest(record.sha256)) workspaceEditError("unsupported_metadata", "Guest workspace file metadata is invalid")
+  if (!validGitMode(record.mode) || !boundedGuestFileSize(record.bytes)) workspaceEditError(record.mode === "120000" ? "symlink_not_supported" : !validGitMode(record.mode) ? "unsupported_metadata" : "size_limit", "Guest workspace file metadata is invalid")
 }
 function guestFileKeysMatch(record: Record<string, unknown>, keys: string) { return Object.keys(record).sort().join(",") === keys }
 function validGitMode(value: unknown): value is "100644" | "100755" { return value === "100644" || value === "100755" }
@@ -505,20 +506,19 @@ function boundedGuestFileSize(value: unknown) { return Number.isSafeInteger(valu
 function validDigest(value: unknown): value is string { return typeof value === "string" && hashText.test(value) }
 
 function validateGuestFileContent(record: Record<string, unknown>) {
-  if (typeof record.contentBase64 !== "string") throw new Error("Guest workspace content is invalid")
+  if (typeof record.contentBase64 !== "string") workspaceEditError("unsupported_metadata", "Guest workspace content is invalid")
   const content = Buffer.from(record.contentBase64, "base64")
-  if (content.toString("base64") !== record.contentBase64 || content.length !== record.bytes || sha256(content) !== record.sha256 || content.length > MAX_EDIT_FILE_BYTES) {
-    throw new Error("Guest workspace content does not match its digest or bounds")
-  }
+  if (content.length > MAX_EDIT_FILE_BYTES) workspaceEditError("size_limit", "Guest workspace content does not match its digest or bounds")
+  if (content.toString("base64") !== record.contentBase64 || content.length !== record.bytes || sha256(content) !== record.sha256) workspaceEditError("invalid_workspace_delta", "Guest workspace content does not match its digest or bounds")
 }
 
 function parsedFinalFiles(value: unknown): GuestWorkspaceFile[] {
-  if (!Array.isArray(value) || value.length > 2048) throw new Error("Guest workspace file list exceeds bounds")
+  if (!Array.isArray(value) || value.length > 2048) workspaceEditError("size_limit", "Guest workspace file list exceeds bounds")
   const files: GuestWorkspaceFile[] = []; let total = 0
   for (const item of value) {
     const file = parseGuestWorkspaceFile(item)
     total += file.bytes
-    if (total > 32 * 1024 * 1024) throw new Error("Guest workspace file bytes exceed bounds")
+    if (total > 32 * 1024 * 1024) workspaceEditError("size_limit", "Guest workspace file bytes exceed bounds")
     files.push(file)
   }
   files.sort((left, right) => comparePath(left.path, right.path))
@@ -527,14 +527,15 @@ function parsedFinalFiles(value: unknown): GuestWorkspaceFile[] {
 }
 
 function normalizedEditChange(value: unknown): OfflineQemuWorkspaceChange {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid workspace edit")
+  if (!value || typeof value !== "object" || Array.isArray(value)) workspaceEditError("unsupported_metadata", "Invalid workspace edit")
   const record = value as Record<string, unknown>
   if (record.action === "delete") return parseDeleteChange(record)
   return parseUpsertChange(record)
 }
 
 function parseDeleteChange(record: Record<string, unknown>): OfflineQemuWorkspaceChange {
-  if (Object.keys(record).sort().join(",") !== "action,path" || !validExportPath(record.path)) throw new Error("Workspace deletion record is malformed")
+  const keys = Object.keys(record).sort().join(",")
+  if (keys !== "action,path" || !validExportPath(record.path)) workspaceEditError(keys !== "action,path" ? "unsupported_metadata" : "escaped_path", "Workspace deletion record is malformed")
   return { path: record.path as string, action: "delete" }
 }
 
@@ -542,15 +543,14 @@ function parseUpsertChange(record: Record<string, unknown>): OfflineQemuWorkspac
   assertUpsertMetadata(record)
   const dataBase64 = record.dataBase64 as string
   const content = Buffer.from(dataBase64, "base64")
-  if (content.toString("base64") !== dataBase64 || content.length !== record.bytes || sha256(content) !== record.sha256) {
-    throw new Error("Workspace edit bytes do not match their digest")
-  }
+  if (content.toString("base64") !== dataBase64 || content.length !== record.bytes || sha256(content) !== record.sha256) workspaceEditError("invalid_workspace_delta", "Workspace edit bytes do not match their digest")
   return { path: record.path as string, action: "upsert", mode: record.mode as GuestWorkspaceFile["mode"], dataBase64, bytes: Number(record.bytes), sha256: record.sha256 as string }
 }
 function assertUpsertMetadata(record: Record<string, unknown>) {
-  if (record.action !== "upsert" || Object.keys(record).sort().join(",") !== "action,bytes,dataBase64,mode,path,sha256" ||
-    !validExportPath(record.path) || !validGitMode(record.mode) || typeof record.dataBase64 !== "string" ||
-    !boundedEditFileSize(record.bytes) || !validDigest(record.sha256)) throw new Error("Workspace edit record is malformed")
+  if (record.action !== "upsert" || Object.keys(record).sort().join(",") !== "action,bytes,dataBase64,mode,path,sha256" || typeof record.dataBase64 !== "string") workspaceEditError("unsupported_metadata", "Workspace edit record is malformed")
+  if (!validExportPath(record.path)) workspaceEditError("escaped_path", "Workspace edit record is malformed")
+  if (!validGitMode(record.mode)) workspaceEditError(record.mode === "120000" ? "symlink_not_supported" : "unsupported_metadata", "Workspace edit record is malformed")
+  if (!boundedEditFileSize(record.bytes) || !validDigest(record.sha256)) workspaceEditError(!boundedEditFileSize(record.bytes) ? "size_limit" : "unsupported_metadata", "Workspace edit record is malformed")
 }
 function boundedEditFileSize(value: unknown) { return Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= MAX_EDIT_FILE_BYTES }
 
@@ -572,9 +572,9 @@ export async function verifyOfflineQemuWorkspaceEdits(requestValue: unknown, sna
 }
 
 function parseEditEnvelope(value: unknown, request: ReturnType<typeof parseWorkspaceCheckRequest>, snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Workspace edit export is malformed")
+  if (!value || typeof value !== "object" || Array.isArray(value)) workspaceEditError("unsupported_metadata", "Workspace edit export is malformed")
   const raw = value as Record<string, unknown>
-  if (!matchesEditEnvelope(raw, request, snapshot)) throw new Error("Workspace edit input identity mismatch")
+  if (!matchesEditEnvelope(raw, request, snapshot)) workspaceEditError("invalid_workspace_delta", "Workspace edit input identity mismatch")
   return raw
 }
 function matchesEditEnvelope(raw: Record<string, unknown>, request: ReturnType<typeof parseWorkspaceCheckRequest>, snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>) {
@@ -585,13 +585,14 @@ function matchesEditEnvelope(raw: Record<string, unknown>, request: ReturnType<t
 }
 function digestFinalFiles(value: unknown, finalFiles: OfflineQemuWorkspaceEdits["finalFiles"]) {
   const digest = sha256(Buffer.from(JSON.stringify(finalFiles)))
-  if (value !== digest) throw new Error("Workspace final file manifest digest mismatch")
+  if (value !== digest) workspaceEditError("invalid_workspace_delta", "Workspace final file manifest digest mismatch")
   return digest
 }
 function parsedChanges(value: unknown) {
-  if (!Array.isArray(value)) throw new Error("Workspace edit list is malformed")
+  if (!Array.isArray(value)) workspaceEditError("unsupported_metadata", "Workspace edit list is malformed")
+  if (value.length > MAX_EDIT_FILES) workspaceEditError("size_limit", "Workspace edit count or uniqueness is invalid")
   const changes = value.map(normalizedEditChange).sort((left, right) => comparePath(left.path, right.path))
-  if (changes.length > MAX_EDIT_FILES || changes.some((change, index) => index > 0 && changes[index - 1]?.path === change.path)) throw new Error("Workspace edit count or uniqueness is invalid")
+  if (changes.some((change, index) => index > 0 && changes[index - 1]?.path === change.path)) workspaceEditError("unsupported_metadata", "Workspace edit count or uniqueness is invalid")
   return changes
 }
 function verifyExactDelta(snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>, finalFiles: OfflineQemuWorkspaceEdits["finalFiles"], changes: OfflineQemuWorkspaceChange[]) {
@@ -600,16 +601,16 @@ function verifyExactDelta(snapshot: Awaited<ReturnType<typeof verifyWorkspaceChe
   const expected = finalFiles.map(file => verifyFinalEntryDelta(file, base.get(file.path), byChange.get(file.path))).filter(isEditChange)
   expected.push(...snapshot.files.filter(file => !final.has(file.path)).map(file => verifyDeletedEntry(file.path, byChange)))
   expected.sort((left, right) => comparePath(left.path, right.path))
-  if (JSON.stringify(expected) !== JSON.stringify(changes)) throw new Error("Workspace edit list is not the exact snapshot delta")
+  if (JSON.stringify(expected) !== JSON.stringify(changes)) workspaceEditError("invalid_workspace_delta", "Workspace edit list is not the exact snapshot delta")
 }
 function verifyFinalEntryDelta(file: OfflineQemuWorkspaceEdits["finalFiles"][number], original: { mode: "100644" | "100755"; content: Buffer } | undefined,
   change: OfflineQemuWorkspaceChange | undefined): OfflineQemuWorkspaceChange | undefined {
   if (sameFileContent(file, original)) return verifyUnchangedEntry(change)
-  if (!matchesUpsertEntry(file, change)) throw new Error("Workspace edit omitted or altered changed file content")
+  if (!matchesUpsertEntry(file, change)) workspaceEditError("invalid_workspace_delta", "Workspace edit omitted or altered changed file content")
   return change
 }
 function verifyUnchangedEntry(change: OfflineQemuWorkspaceChange | undefined) {
-  if (change) throw new Error("Workspace edit includes an unchanged file")
+  if (change) workspaceEditError("invalid_workspace_delta", "Workspace edit includes an unchanged file")
   return undefined
 }
 function matchesUpsertEntry(file: OfflineQemuWorkspaceEdits["finalFiles"][number], change: OfflineQemuWorkspaceChange | undefined) {
@@ -617,7 +618,7 @@ function matchesUpsertEntry(file: OfflineQemuWorkspaceEdits["finalFiles"][number
 }
 function verifyDeletedEntry(path: string, changes: Map<string, OfflineQemuWorkspaceChange>) {
   const change = changes.get(path)
-  if (!change || change.action !== "delete") throw new Error("Workspace edit omitted a deletion")
+  if (!change || change.action !== "delete") workspaceEditError("invalid_workspace_delta", "Workspace edit omitted a deletion")
   return change
 }
 function isEditChange(value: OfflineQemuWorkspaceChange | undefined): value is OfflineQemuWorkspaceChange { return value !== undefined }
@@ -625,7 +626,7 @@ async function verifyRevisionContract(snapshot: Awaited<ReturnType<typeof verify
   const contractFiles = changes.map(change => change.action === "upsert"
     ? { path: change.path, mode: change.mode === "100755" ? 0o755 : 0o644, data: Buffer.from(change.dataBase64, "base64") }
     : { path: change.path, mode: 0o644, data: new Uint8Array() })
-  await buildWorkspaceRevisionSnapshot(snapshot.workspaceRepository, snapshot.commit, randomUUID(), contractFiles)
+  await buildWorkspaceRevisionSnapshot(snapshot.workspaceRepository, snapshot.commit, randomUUID(), contractFiles).catch(() => workspaceEditError("size_limit", "Workspace revision contract rejected the exact change set"))
 }
 function verifiedEditResult(input: { request: ReturnType<typeof parseWorkspaceCheckRequest>; snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>;
   raw: Record<string, unknown>; finalFiles: OfflineQemuWorkspaceEdits["finalFiles"]; finalFilesSHA256: string; changes: OfflineQemuWorkspaceChange[] }) {
@@ -633,7 +634,7 @@ function verifiedEditResult(input: { request: ReturnType<typeof parseWorkspaceCh
   const normalized = { schemaVersion: 1 as const, status: "verified" as const, requestID: request.requestID,
     inputCommitOID: snapshot.commit, inputTreeOID: snapshot.tree, inputSnapshotSHA256: snapshot.snapshotSHA256, finalFiles, finalFilesSHA256, changes }
   const changesSHA256 = sha256(Buffer.from(JSON.stringify(editsDigestPayload(normalized))))
-  if (raw.changesSHA256 !== changesSHA256) throw new Error("Workspace edit result digest mismatch")
+  if (raw.changesSHA256 !== changesSHA256) workspaceEditError("invalid_workspace_delta", "Workspace edit result digest mismatch")
   return { ...normalized, changesSHA256 }
 }
 
@@ -656,17 +657,17 @@ function deriveWorkspaceChanges(snapshot: Awaited<ReturnType<typeof verifyWorksp
 }
 function deriveUpsert(file: OfflineQemuWorkspaceEdits["finalFiles"][number], guestFile: GuestWorkspaceFile | undefined,
   original: { mode: "100644" | "100755"; content: Buffer } | undefined): OfflineQemuWorkspaceChange[] {
-  if (!guestFile || guestFile.path !== file.path) throw new Error("Guest workspace manifest index mismatch")
+  if (!guestFile || guestFile.path !== file.path) workspaceEditError("invalid_workspace_delta", "Guest workspace manifest index mismatch")
   const content = guestFile.contentBase64 === undefined ? undefined : Buffer.from(guestFile.contentBase64, "base64")
   if (sameFileContent(file, original)) return unchangedGuestFile(content)
-  if (!content) throw new Error("Guest omitted changed file bytes")
+  if (!content) workspaceEditError("invalid_workspace_delta", "Guest omitted changed file bytes")
   return [{ path: file.path, action: "upsert", mode: file.mode, dataBase64: content.toString("base64"), bytes: content.length, sha256: sha256(content) }]
 }
 function sameFileContent(file: OfflineQemuWorkspaceEdits["finalFiles"][number], original: { mode: "100644" | "100755"; content: Buffer } | undefined) {
   return original !== undefined && original.mode === file.mode && original.content.length === file.bytes && sha256(original.content) === file.sha256
 }
 function unchangedGuestFile(content: Buffer | undefined): OfflineQemuWorkspaceChange[] {
-  if (content) throw new Error("Guest returned bytes for an unchanged file")
+  if (content) workspaceEditError("invalid_workspace_delta", "Guest returned bytes for an unchanged file")
   return []
 }
 

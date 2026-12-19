@@ -3,6 +3,7 @@ import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../src/w
 import { nativeWriterIntentSHA256 } from "../src/native-writer-intent"
 import { verifyWorkspaceCheckSnapshot, type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { validateWorkspaceRevisionPath } from "../src/workspace-revision-snapshot"
+import { normalizeNativeWriterEdits, type NormalizedNativeWriterEdit } from "../src/native-writer-edits"
 import { verifyOfflineMachineResult, verifyOfflineWriterFailure } from "./workspace-check-machine"
 import { PINNED_CHECKER_IMAGE, runOfflineQemuCheck, verifyOfflineQemuWorkspaceEdits, type OfflineQemuIdentity, type VMCheckResult } from "../bench/hybrid/vm/run"
 
@@ -39,13 +40,26 @@ export interface NativeWorkspaceWriterVerifiedInput extends NativeWorkspaceWrite
   request: WorkspaceCheckRequest
   snapshot: VerifiedWorkspaceCheckSnapshot
 }
+export type NativeWriterRefusalReason =
+  | "missing_workspace_delta"
+  | "path_outside_grant"
+  | "escaped_path"
+  | "unsupported_metadata"
+  | "symlink_not_supported"
+  | "size_limit"
+  | "invalid_workspace_delta"
+  | "workspace_export_refused"
+  | "failed"
+  | "timed_out"
+  | "discarded_by_current_writer_policy"
 export type NativeWorkspaceWriterSettlement =
   | { status: "publish"; facts: WriterFacts; publication: NativeWriterPublication; changesSHA256: string }
-  | { status: "failed"; facts: WriterFacts; reason: string; failure: NativeWriterFailure }
-  | { status: "discarded"; facts: WriterFacts; reason: string; failure: NativeWriterFailure }
+  | { status: "failed"; facts: WriterFacts; reason: NativeWriterRefusalReason; failure: NativeWriterFailure }
+  | { status: "discarded"; facts: WriterFacts; reason: NativeWriterRefusalReason; failure: NativeWriterFailure }
 export interface NativeWriterPublication extends NativeWriterReservation {
   fence: number
   edits: Array<{ path: string; delete: true } | { path: string; data: number[]; executable: boolean }>
+  editsSHA256: string
   verifiedStopEvidence: VerifiedStopEvidence
 }
 export interface NativeWriterFailure extends NativeWriterReservation {
@@ -176,7 +190,7 @@ function facts(input: NativeWorkspaceWriterVerifiedInput, result: VMCheckResult)
   }
 }
 
-function failure(input: NativeWorkspaceWriterVerifiedInput, result: VMCheckResult, reason: string): Extract<NativeWorkspaceWriterSettlement, { status: "failed" }> {
+function failure(input: NativeWorkspaceWriterVerifiedInput, result: VMCheckResult, reason: NativeWriterRefusalReason): Extract<NativeWorkspaceWriterSettlement, { status: "failed" }> {
   const failure: NativeWriterFailure = {
     ...input.reservation,
     fence: input.owner.fence,
@@ -192,18 +206,41 @@ function requireSuccessfulCommand(result: VMCheckResult) {
   }
 }
 
-type GrantedChanges = { status: "ok"; edits: Awaited<ReturnType<typeof verifyOfflineQemuWorkspaceEdits>> } |
-  { status: "rejected"; reason: "missing_workspace_delta" | "path_outside_grant" | "invalid_workspace_delta" }
+type RefusalReason = "path_outside_grant" | "escaped_path" | "unsupported_metadata" | "symlink_not_supported" | "size_limit" | "invalid_workspace_delta"
+type GrantedChanges = { status: "ok"; edits: NormalizedNativeWriterEdit[]; editsSHA256: string; changesSHA256: string } |
+  { status: "rejected"; reason: "missing_workspace_delta" | RefusalReason }
+
+const EDIT_REFUSALS = new Set(["path_outside_grant", "escaped_path", "unsupported_metadata", "size_limit"])
+const POLICY_REFUSALS = new Set(["path_outside_grant", "escaped_path", "unsupported_metadata", "symlink_not_supported", "size_limit"])
+
+function errorField(error: unknown, field: "reason" | "code"): string | undefined {
+  if (!error || typeof error !== "object" || !(field in error)) return undefined
+  const value = (error as Record<string, unknown>)[field]
+  return typeof value === "string" ? value : undefined
+}
+
+function verifiedRefusal(error: unknown): RefusalReason {
+  const reason = errorField(error, "reason")
+  if (reason && EDIT_REFUSALS.has(reason)) return reason as RefusalReason
+  const code = errorField(error, "code")
+  if (code && POLICY_REFUSALS.has(code)) return code as RefusalReason
+  return "invalid_workspace_delta"
+}
 
 async function grantedChanges(input: NativeWorkspaceWriterVerifiedInput, result: VMCheckResult): Promise<GrantedChanges> {
   if (!result.workspaceEdits) return { status: "rejected", reason: "missing_workspace_delta" }
   try {
-    const edits = await verifyOfflineQemuWorkspaceEdits(input.request, JSON.parse(input.snapshot.canonicalJSON), result.workspaceEdits)
-    const allowed = new Set(validateGrant(input.grant))
-    if (edits.changes.some(change => !allowed.has(change.path))) return { status: "rejected", reason: "path_outside_grant" }
-    return { status: "ok", edits }
-  } catch {
-    return { status: "rejected", reason: "invalid_workspace_delta" }
+    const verified = await verifyOfflineQemuWorkspaceEdits(input.request, JSON.parse(input.snapshot.canonicalJSON), result.workspaceEdits)
+    const allowed = validateGrant(input.grant)
+    if (verified.changes.some(change => !allowed.includes(change.path))) return { status: "rejected", reason: "path_outside_grant" }
+    const proposed = verified.changes.map(change => {
+      return change.action === "delete" ? { path: change.path, delete: true as const } :
+        { path: change.path, data: [...Buffer.from(change.dataBase64, "base64")], executable: change.mode === "100755" }
+    })
+    const normalized = normalizeNativeWriterEdits(allowed, proposed)
+    return { status: "ok", edits: normalized.edits, editsSHA256: normalized.editsSHA256, changesSHA256: verified.changesSHA256 }
+  } catch (error) {
+    return { status: "rejected", reason: verifiedRefusal(error) }
   }
 }
 
@@ -212,7 +249,9 @@ export async function verifyNativeWorkspaceWriterResult(input: NativeWorkspaceWr
   const { result } = input
   const resultInput = { request: verified.request, snapshot: verified.snapshot }
   if (result.commandOutcome !== "passed") {
-    const reason = verifyOfflineWriterFailure(resultInput, verified.identity, result)
+    const rawReason = verifyOfflineWriterFailure(resultInput, verified.identity, result)
+    const reason: NativeWriterRefusalReason = rawReason === "failed" && result.status === "vm_error" &&
+      result.error === "workspace export failed closed" ? "workspace_export_refused" : rawReason
     return failure(verified, result, reason)
   }
   verifyOfflineMachineResult(resultInput, verified.identity, result)
@@ -223,18 +262,17 @@ export async function verifyNativeWorkspaceWriterResult(input: NativeWorkspaceWr
   }
   const checked = await grantedChanges(verified, result)
   if (checked.status === "rejected") return failure(verified, result, checked.reason)
-  const edits = checked.edits.changes.map(change => {
-    return change.action === "delete" ? { path: change.path, delete: true as const } :
-      { path: change.path, data: [...Buffer.from(change.dataBase64, "base64")], executable: change.mode === "100755" }
-  })
+  const edits = checked.edits.map(edit => "delete" in edit ? { path: edit.path, delete: true as const } :
+    { path: edit.path, data: [...edit.data], executable: edit.executable })
   return {
     status: "publish",
     facts: facts(verified, result),
-    changesSHA256: checked.edits.changesSHA256,
+    changesSHA256: checked.changesSHA256,
     publication: {
       ...verified.reservation,
       fence: verified.owner.fence,
       edits,
+      editsSHA256: checked.editsSHA256,
       verifiedStopEvidence: stopEvidence(verified, result),
     },
   }

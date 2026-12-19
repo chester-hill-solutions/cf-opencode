@@ -21,6 +21,7 @@ import { newTurn, turnDigest } from "../src/turns"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
+import { nativeWriterEditsSHA256 } from "../src/native-writer-edits"
 
 const call = { sessionID: "ses_hybrid", messageID: "msg_1", callID: "call1" }
 const claimNonce = "abcdefghijklmnopqrstuvwx12345678"
@@ -113,7 +114,8 @@ function receipt({ job, reservation, owner }: Bundle) {
   const facts = { identity: machine, inputTree: job.treeOID, snapshotSHA256: job.snapshotSHA256,
     startedAt: "2026-12-02T12:00:00.000Z", stoppedAt: "2026-12-02T12:00:01.000Z" }
   const edits = [{ path: "result.bin", data: [0, 255], executable: false }]
-  return { status: "publish", facts, publication: { ...reservation, fence, verifiedStopEvidence, edits } }
+  const editsSHA256 = nativeWriterEditsSHA256([{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }])
+  return { status: "publish", facts, publication: { ...reservation, fence, verifiedStopEvidence, edits, editsSHA256 } }
 }
 
 async function claim(fixture: Workspace, ports: ReturnType<typeof connect>) {
@@ -292,7 +294,7 @@ it("returns a failed check without a published revision, including after evictio
     const { facts, publication } = receipt(issued)
     const failure = { ...issued.reservation, fence: issued.owner.fence, outcome: "failed",
       verifiedStopEvidence: publication.verifiedStopEvidence }
-    await ports.host.submitProof(issued.job.requestID, claimNonce, { status: "failed", facts, failure })
+    await ports.host.submitProof(issued.job.requestID, claimNonce, { status: "failed", facts, failure, reason: "failed" })
     return issued
   })
   const { requestID, owner } = bundle.job

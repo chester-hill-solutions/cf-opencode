@@ -1,5 +1,6 @@
 import { expect, it } from "vitest"
 import { nativeWriterIntentSHA256 } from "../src/native-writer-intent"
+import { nativeWriterEditsSHA256 } from "../src/native-writer-edits"
 import { inspectNativeWriterSettlement, nativeWriterUsageSample, settleNativeWriterProof, validateNativeWriterProof } from "../src/conversation/native-writer-settlement"
 import type { NativeWriterJob } from "../src/conversation/turn-native-writer"
 
@@ -15,7 +16,7 @@ function fixture() {
   const edit = { path: "logo.bin", data: [0, 255], executable: false }
   const proof = { identity: { imageID, identityHash: machine }, inputTree: job.treeOID, snapshotSHA256: digest, publication: { ...reservation,
     intentSHA256: nativeWriterIntentSHA256({ ...reservation, request, machine, snapshotSHA256: digest, allowedPaths: job.paths }),
-    edits: [edit],
+    edits: [edit], editsSHA256: nativeWriterEditsSHA256([{ path: "logo.bin", data: Uint8Array.of(0, 255), executable: false }]),
     verifiedStopEvidence: { ...reservation, verified: true, vmStarted: true, qemuStopped: true, cleanupConfirmed: true, identitySHA256: "4".repeat(64) } } }
   const operations: string[] = []
   const payloads: unknown[] = []
@@ -89,4 +90,32 @@ it("accepts the production collector's wrapped settlement and meters only verifi
     stoppedAt: wrapped.facts.startedAt } }, f.proof.identity.identityHash)).not.toThrow()
   expect(() => nativeWriterUsageSample(f.job, { ...wrapped, facts: { ...wrapped.facts,
     stoppedAt: new Date(Date.parse(wrapped.facts.startedAt) - 1).toISOString() } }, f.proof.identity.identityHash)).toThrow("precedes")
+})
+
+it("requires exact-change proof binding and refuses metadata, symlink, escape and size policy before Stow", async () => {
+  const f = fixture()
+  const changed = { ...f.proof, publication: { ...f.proof.publication, editsSHA256: "0".repeat(64) } }
+  await expect(settleNativeWriterProof({ ...f, proof: changed, decision: "publish" })).rejects.toThrow("exact-change digest")
+  const missing = { ...f.proof, publication: { ...f.proof.publication } }
+  delete (missing.publication as Partial<typeof missing.publication>).editsSHA256
+  expect(() => validateNativeWriterProof(f.job, missing)).toThrow("exact-change digest")
+  await expect(settleNativeWriterProof({ ...f, proof: missing, decision: "discard" })).rejects.toThrow("exact-change digest")
+  const metadata = { ...f.proof, publication: { ...f.proof.publication,
+    edits: [{ ...f.edit, mode: 493 }] } }
+  await expect(settleNativeWriterProof({ ...f, proof: metadata, decision: "publish" })).rejects.toThrow("Invalid native file output")
+  const symlink = { ...f.proof, publication: { ...f.proof.publication,
+    edits: [{ ...f.edit, symlink: true }] } }
+  await expect(settleNativeWriterProof({ ...f, proof: symlink, decision: "publish" })).rejects.toThrow("Invalid native file output")
+  const escaped = { ...f.proof, publication: { ...f.proof.publication,
+    edits: [{ ...f.edit, path: "../outside.bin" }] } }
+  await expect(settleNativeWriterProof({ ...f, proof: escaped, decision: "publish" })).rejects.toThrow("unsafe")
+  const oversized = { ...f.proof, publication: { ...f.proof.publication,
+    edits: [{ ...f.edit, data: new Array(256 * 1024 + 1).fill(0) }] } }
+  await expect(settleNativeWriterProof({ ...f, proof: oversized, decision: "publish" })).rejects.toThrow("per-file byte limit")
+  const failed = { status: "failed", identity: f.proof.identity, inputTree: f.job.treeOID, snapshotSHA256: f.job.snapshotSHA256, reason: "failed",
+    failure: { ...f.proof.publication, outcome: "failed", edits: undefined, editsSHA256: undefined } }
+  expect(validateNativeWriterProof(f.job, failed)).toBe("failed")
+  const missingReason = { ...failed, reason: undefined }
+  expect(() => validateNativeWriterProof(f.job, missingReason)).toThrow("failure reason")
+  expect(f.operations).toEqual([])
 })

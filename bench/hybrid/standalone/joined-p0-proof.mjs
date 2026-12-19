@@ -450,11 +450,31 @@ export async function runJoinedP0Proof() {
     await assert.rejects(handle.dispose(), error => error instanceof StandaloneLedgerStaleGenerationError)
     assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
     assert.equal(stow.api.writeCount(), writesAfterDiscard)
+    const staleHandle = handle
+    const staleWorkspace = { async fetch(request) {
+      const name = new URL(request.url).pathname.slice(1)
+      const payload = await request.json()
+      const staleApi = { ...stow.objects,
+        put(key, data, options) { return staleHandle.effect(() => stow.objects.put(key, data, options)) } }
+      return Response.json(await workspacePhase(staleApi, name, payload))
+    } }
+    const staleTools = await registeredTools(createWorkspaceToolsPlugin({
+      workspace: staleWorkspace, ledger: staleHandle.ledger, readPaths: plan.limit.reads, writePaths: plan.limit.writes,
+      operationID: async () => conflictOperation,
+    }))
+    const staleEdit = staleTools.get(workspaceToolNames.edit)
+    assert(staleEdit, "missing stale workspace edit tool")
+    await assert.rejects(staleEdit.execute({
+      expectedRevision: later, edits: [{ path: "contract.json", text: JSON.stringify({ unit: "mill", scale: 1300 }) + "\n" }],
+    }, { ...context, id: "call_stale_publish" }),
+    error => error instanceof StandaloneLedgerStaleGenerationError || /stale generation/i.test(String(error)))
+    assert.equal((await readWorkspaceHead(stow.objects)).revisionID, later)
+    assert.equal(stow.api.writeCount(), writesAfterDiscard)
     handle = bindLedgerWorkspace(ownerStore, takeover, () => { disconnects++ })
     tools = await registeredTools(pluginFor())
     const ownership = {
       before: acquired.generation, after: takeover.generation, staleHandleRejected: true,
-      seam: "standalone-ledger-fence",
+      stalePublishRejected: true, seam: "standalone-ledger-fence",
     }
 
     // #485 unknown receipt and #464 terminal disposal.
