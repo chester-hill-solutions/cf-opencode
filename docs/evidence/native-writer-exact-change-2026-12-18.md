@@ -79,9 +79,11 @@ node --test bench/hybrid/storage/native-writer-exact-change.test.mjs \
 ```
 
 Observed locally (Darwin arm64, Bun 1.4.4):
-- Focused Bun suite: 23 pass, 0 fail (2,220 expect calls) across 6 files,
-  including the new joined stale-handle publication refusal and new native
-  writer policy matrix.
+- Focused Bun suite: 25 pass, 0 fail (2,247 expect calls) across 6 files,
+  including the new joined stale-handle publication refusal and the 9-case
+  native writer suite (70 expect calls) with explicit `workspace_export_refused`
+  mapping coverage, a real >32-change refusal, writer-level `editsSHA256`
+  binding, and direct deterministic/order-independent digest assertions.
 - Focused Worker suite: 28 pass, 0 fail across 5 files (`--maxWorkers=1`).
 - Focused Node storage suite: 35 pass, 0 fail, 0 skipped across 4 files,
   including 3 new cases: metadata/symlink/escape/size/binary/rename/delete

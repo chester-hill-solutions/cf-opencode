@@ -5,6 +5,7 @@ import { assertNativeWorkspaceWriterIntent, runNativeWorkspaceWriterCheck, verif
 import type { NativeWorkspaceWriterInput, NativeWriterRefusalReason } from "../scripts/native-workspace-writer"
 import type { OfflineQemuIdentity, VMCheckResult } from "../bench/hybrid/vm/run"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { nativeWriterEditsSHA256, normalizeNativeWriterEdits } from "../src/native-writer-edits"
 
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex")
 const imageID = "sha256:0111bc030369792a576f72aecce8a68b8ee33b2a6f9c0a051bdd241b609308e2"
@@ -125,6 +126,23 @@ test("verified failed or policy-discarded stopped jobs produce only Stow failure
   expect(malformed.reason).toBe("invalid_workspace_delta")
 })
 
+test("native writer reports a guest export refusal (symlink/hardlink/mode/oversize) as workspace_export_refused without publication", async () => {
+  const f = await fixture()
+  const { result } = await resultFixture(f.input)
+  const refused = { ...result, status: "vm_error" as const, commandExitCode: null,
+    commandOutcome: "guest_error" as const, error: "workspace export failed closed", workspaceEdits: undefined }
+  const settlement = await verifyNativeWorkspaceWriterResult({ ...f.input, result: refused })
+  expect(settlement.status).toBe("failed")
+  if (settlement.status === "publish") throw new Error("refused guest export must not publish")
+  expect(settlement.reason).toBe("workspace_export_refused")
+  expect(settlement.failure.outcome).toBe("failed")
+  expect("edits" in settlement.failure).toBe(false)
+  const generic = await verifyNativeWorkspaceWriterResult({ ...f.input, result: { ...refused, error: "checker process launch failed" } })
+  expect(generic.status).toBe("failed")
+  if (generic.status === "publish") throw new Error("generic guest error must not publish")
+  expect(generic.reason).toBe("failed")
+})
+
 test("actual VM launcher helper has no command override and checks the immutable pin before launch", async () => {
   const f = await fixture()
   await expect(runNativeWorkspaceWriterCheck({ ...f.input, request: { ...f.request, argv: ["sh", "-c", "anything"] } })).rejects.toThrow("pinned offline bun test")
@@ -177,6 +195,20 @@ test("native writer refuses tampered metadata, symlinks, escaped paths and size 
 })
 
 test("native writer refuses total-byte, change-count and missing-delete deltas and preserves exact binary/executable values", async () => {
+  const manyPaths = ["check.ts", ...Array.from({ length: 33 }, (_, index) => `many/${index}.txt`)]
+  const manyFixture = await fixture(manyPaths)
+  const tiny = "x", tinySHA = hash(tiny)
+  const manyFiles = Array.from({ length: 33 }, (_, index) => ({ path: `many/${index}.txt`, mode: "100644", bytes: 1, sha256: tinySHA }))
+  const manyChanges = [{ path: "check.ts", action: "delete" }, ...Array.from({ length: 33 }, (_, index) => ({
+    path: `many/${index}.txt`, action: "upsert", mode: "100644", dataBase64: Buffer.from(tiny).toString("base64"), bytes: 1, sha256: tinySHA,
+  }))]
+  const tooMany = await verifyNativeWorkspaceWriterResult({ ...manyFixture.input,
+    result: await craftedResult(manyFixture.input, manyFiles, manyChanges) })
+  expect(tooMany.status).toBe("failed")
+  if (tooMany.status === "publish") throw new Error("over-limit change count must not publish")
+  expect(tooMany.reason).toBe("size_limit")
+  expect("edits" in tooMany.failure).toBe(false)
+
   const f = await fixture(["check.ts", "big/0.bin", "big/1.bin", "big/2.bin", "big/3.bin", "big/4.bin"])
   const big = Buffer.alloc(256 * 1024, 0xab)
   const digest = hash(big)
@@ -215,15 +247,56 @@ test("native writer refuses total-byte, change-count and missing-delete deltas a
   ])
 })
 
-test("native writer rejects a missing or tampered exact-change digest and preserves caller bytes from mutation", async () => {
+test("native writer binds exact edits to a canonical editsSHA256 digest without mutating captured bytes", async () => {
   const f = await fixture()
   const { result, bytes } = await resultFixture(f.input)
+  const original = Buffer.from(bytes)
   const settlement = await verifyNativeWorkspaceWriterResult({ ...f.input, result })
   expect(settlement.status).toBe("publish")
   if (settlement.status !== "publish") throw new Error("expected publication")
   const edits = settlement.publication.edits
   expect(edits[1]).toEqual({ path: "notes/new.bin", data: [...bytes], executable: true })
-  expect(JSON.stringify(bytes)).not.toBe(JSON.stringify([0]))
-  expect(typeof settlement.publication.editsSHA256).toBe("string")
+  expect(bytes.equals(original)).toBe(true)
   expect(settlement.publication.editsSHA256).toMatch(/^[0-9a-f]{64}$/)
+  expect(settlement.publication.editsSHA256).toBe(normalizeNativeWriterEdits(f.input.grant.allowedPaths, edits).editsSHA256)
+  if (!result.workspaceEdits) throw new Error("expected verified workspace edits")
+  expect(settlement.changesSHA256).toBe(result.workspaceEdits.changesSHA256)
+})
+
+test("exact-change digest is deterministic across edit order and byte representation and changes on content, mode, path or delete", async () => {
+  const paths = ["bin/a.bin", "bin/b.bin", "bin/c.bin", "bin/z.bin"]
+  const first = normalizeNativeWriterEdits(paths, [
+    { path: "bin/a.bin", data: [0, 255, 13], executable: true },
+    { path: "bin/b.bin", delete: true },
+    { path: "bin/c.bin", data: Uint8Array.of(1, 2, 3), executable: false },
+  ])
+  const reordered = normalizeNativeWriterEdits(paths, [
+    { path: "bin/c.bin", data: [1, 2, 3], executable: false },
+    { path: "bin/b.bin", delete: true },
+    { path: "bin/a.bin", data: Uint8Array.of(0, 255, 13), executable: true },
+  ])
+  expect(reordered.editsSHA256).toBe(first.editsSHA256)
+  expect(nativeWriterEditsSHA256(first.edits)).toBe(first.editsSHA256)
+  expect(first.edits[0]).toMatchObject({ path: "bin/a.bin", executable: true })
+  const content = normalizeNativeWriterEdits(paths, [
+    { path: "bin/a.bin", data: [0, 255, 12], executable: true },
+    { path: "bin/b.bin", delete: true },
+    { path: "bin/c.bin", data: [1, 2, 3], executable: false },
+  ])
+  const mode = normalizeNativeWriterEdits(paths, [
+    { path: "bin/a.bin", data: [0, 255, 13], executable: false },
+    { path: "bin/b.bin", delete: true },
+    { path: "bin/c.bin", data: [1, 2, 3], executable: false },
+  ])
+  const path = normalizeNativeWriterEdits(paths, [
+    { path: "bin/z.bin", data: [0, 255, 13], executable: true },
+    { path: "bin/b.bin", delete: true },
+    { path: "bin/c.bin", data: [1, 2, 3], executable: false },
+  ])
+  const deleted = normalizeNativeWriterEdits(paths, [
+    { path: "bin/a.bin", data: [0, 255, 13], executable: true },
+    { path: "bin/b.bin", data: [0, 255, 13], executable: true },
+    { path: "bin/c.bin", data: [1, 2, 3], executable: false },
+  ])
+  expect(new Set([first, content, mode, path, deleted].map(item => item.editsSHA256)).size).toBe(5)
 })
