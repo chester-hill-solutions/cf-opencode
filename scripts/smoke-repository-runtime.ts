@@ -65,7 +65,7 @@ async function start(input: Launch, checker: Awaited<ReturnType<typeof independe
   return active.next()
 }
 
-async function recoverStored(request: Recovery & { identity: unknown; binding: unknown }) {
+async function recoverStored(request: Recovery) {
   if (!reader) {
     const started = await startReader()
     try {
@@ -76,13 +76,12 @@ async function recoverStored(request: Recovery & { identity: unknown; binding: u
       throw error
     }
   }
-  const { snapshot, selection, patch } = request
-  return reader.recover({ snapshot, selection, patch })
+  return reader.recover(request)
 }
 
 type ExchangeCommand = {
   pin?: boolean; start?: Launch; reply?: string; finish?: string; sign?: WireEvidence
-  advance?: boolean; recover?: Recovery & { identity: unknown; binding: unknown }
+  advance?: boolean; recover?: Recovery
   admit?: { identity: unknown; repository: unknown }
   resolve?: { identity: unknown; binding: unknown }
   replace?: { identity: unknown; binding: unknown; storeID: unknown; authorization: unknown }
