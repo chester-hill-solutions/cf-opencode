@@ -136,7 +136,7 @@ function parseOwnerRecord(raw: unknown): StandaloneLedgerOwnerRecord {
 }
 
 export function readOwnerRow(db: Database): { record: StandaloneLedgerOwnerRecord; raw: string } | undefined {
-  const row = db.query("SELECT value FROM kv WHERE key = ?").get(OWNER_KEY) as { value: unknown } | null
+  const row = db.query("SELECT value FROM kv WHERE key = ? COLLATE BINARY").get(OWNER_KEY) as { value: unknown } | null
   if (!row) return undefined
   if (typeof row.value !== "string") throw new Error("Standalone ledger owner record is malformed")
   return { record: parseOwnerRecord(row.value), raw: row.value }

@@ -47,6 +47,33 @@ export function isMigrationID(value: unknown): value is string {
   return typeof value === "string" && MIGRATION_ID.test(value)
 }
 
+export function hasReservedLedgerPrefix(key: string): boolean {
+  return key.toLowerCase().startsWith(OWNER_PREFIX.toLowerCase())
+}
+
+/** Reject non-BINARY key/index collation so hidden metadata and user keys stay isolated. */
+export function assertBinaryKeyCollation(db: Database, unsupported: () => Error): void {
+  const indexes = db.query("PRAGMA index_list(kv)").all() as Array<Record<string, unknown>>
+  let checkedKey = false
+  for (const index of indexes) {
+    if (typeof index.name !== "string") throw unsupported()
+    const quoted = "'" + index.name.replaceAll("'", "''") + "'"
+    const rows = db.query("PRAGMA index_xinfo(" + quoted + ")").all() as Array<Record<string, unknown>>
+    for (const row of rows) {
+      if (row.coll !== "BINARY") throw unsupported()
+      if (row.name === "key") checkedKey = true
+    }
+  }
+  if (!checkedKey) throw unsupported()
+}
+
+export function assertKnownMigrationReceipts(metadata: StandaloneLedgerMetadata, allowedIDs: readonly string[]): void {
+  const allowed = new Set(allowedIDs)
+  for (const id of metadata.migrations.keys()) {
+    if (!allowed.has(id)) throw new Error("Standalone ledger contains unknown migration receipt: " + id)
+  }
+}
+
 function malformed(label: string): Error {
   return new Error("Standalone ledger " + label + " is malformed")
 }
@@ -143,8 +170,8 @@ export function parseLedgerMetadataRows(rows: readonly { key: unknown; value: un
 }
 
 export function readLedgerMetadata(db: Database): StandaloneLedgerMetadata {
-  const rows = db.query("SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key")
-    .all(OWNER_PREFIX.length, OWNER_PREFIX) as Array<{ key: unknown; value: unknown }>
+  const rows = db.query("SELECT key, value FROM kv WHERE lower(substr(key, 1, ?)) = ? COLLATE BINARY ORDER BY key COLLATE BINARY")
+    .all(OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase()) as Array<{ key: unknown; value: unknown }>
   return parseLedgerMetadataRows(rows)
 }
 
@@ -154,7 +181,7 @@ export function encodeSchemaRecord(): string {
 
 export function persistSchemaOnMutation(db: Database, mutated: boolean): void {
   if (!mutated) return
-  const row = db.query("SELECT value FROM kv WHERE key = ?").get(STANDALONE_LEDGER_SCHEMA_KEY) as { value: unknown } | null
+  const row = db.query("SELECT value FROM kv WHERE key = ? COLLATE BINARY").get(STANDALONE_LEDGER_SCHEMA_KEY) as { value: unknown } | null
   if (row) {
     parseSchemaRecord(row.value)
     return

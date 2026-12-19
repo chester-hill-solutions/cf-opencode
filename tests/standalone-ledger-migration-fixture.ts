@@ -19,6 +19,8 @@ export const LEDGER_NAME = "workspace-tools.sqlite"
 export const MIGRATION_KEY = STANDALONE_LEDGER_MIGRATION_PREFIX + "0001-schema-metadata"
 export const DIGEST_A = "a".repeat(64)
 export const DIGEST_B = "b".repeat(64)
+// Pinned SHA-256 of the canonical legacy fixture digest for sourceRows.
+export const SOURCE_DIGEST = "d91b6182403e026a0e09757525033d646a8c934039f9d90ab84c69185181d3ed"
 const moduleURL = pathToFileURL(join(import.meta.dir, "../scripts/standalone-workspace-ledger.ts")).href
 
 export type RawRow = { key: string; value: string }
@@ -83,10 +85,31 @@ export async function writeFixture(path: string, rows: FixtureInput, extraSQL = 
   return path
 }
 
+export async function writeCustomFixture(path: string, createSQL: string, rows: FixtureInput): Promise<string> {
+  const db = new Database(path)
+  try {
+    db.exec(createSQL)
+    const insert = db.query("INSERT INTO kv(key,value) VALUES(?,?)")
+    db.exec("BEGIN")
+    for (const [key, value] of rows) insert.run(key, value)
+    db.exec("COMMIT")
+  } finally {
+    db.close()
+  }
+  await chmod(path, 0o600)
+  return path
+}
+
 export async function fixtureIn(parent: string, name: string, rows: FixtureInput, extraSQL = ""): Promise<string> {
   const directory = join(parent, name)
   await mkdir(directory, { mode: 0o700 })
   return writeFixture(join(directory, "legacy.sqlite"), rows, extraSQL)
+}
+
+export async function fixtureWithSchema(parent: string, name: string, createSQL: string, rows: FixtureInput): Promise<string> {
+  const directory = join(parent, name)
+  await mkdir(directory, { mode: 0o700 })
+  return writeCustomFixture(join(directory, "legacy.sqlite"), createSQL, rows)
 }
 
 export async function legacyLedger(parent: string, name: string, rows: FixtureInput = []): Promise<{ directory: string; databasePath: string }> {
@@ -94,6 +117,16 @@ export async function legacyLedger(parent: string, name: string, rows: FixtureIn
   await mkdir(directory, { mode: 0o700 })
   const databasePath = join(directory, LEDGER_NAME)
   await writeFixture(databasePath, rows)
+  return { directory, databasePath }
+}
+
+export async function legacyLedgerSchema(
+  parent: string, name: string, createSQL: string, rows: FixtureInput = [],
+): Promise<{ directory: string; databasePath: string }> {
+  const directory = join(parent, name)
+  await mkdir(directory, { mode: 0o700 })
+  const databasePath = join(directory, LEDGER_NAME)
+  await writeCustomFixture(databasePath, createSQL, rows)
   return { directory, databasePath }
 }
 

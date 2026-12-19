@@ -12,7 +12,7 @@ const sources = [
   "scripts/standalone-state-lock.ts",
   "scripts/standalone-workspace-ledger.ts",
 ]
-const builtins = ["node:async_hooks", "node:crypto", "node:fs", "node:fs/promises", "node:path", "bun:sqlite"]
+const builtins = ["node:async_hooks", "node:crypto", "node:fs", "node:fs/promises", "node:os", "node:path", "bun:sqlite"]
 
 interface Input {
   imports: { path: string; original?: string; external?: boolean }[]

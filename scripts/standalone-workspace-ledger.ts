@@ -15,12 +15,16 @@ import {
   STANDALONE_LEDGER_IMPORT_KEY,
   STANDALONE_LEDGER_MIGRATION_PREFIX,
   STANDALONE_LEDGER_SCHEMA_KEY,
+  assertBinaryKeyCollation,
+  assertKnownMigrationReceipts,
   encodeSchemaRecord,
+  hasReservedLedgerPrefix,
   isDigest,
   isWritableMetadataKey,
   parseLedgerMetadataRows,
   persistSchemaOnMutation,
   readLedgerMetadata,
+  type StandaloneLedgerMetadata,
 } from "./standalone-ledger-schema"
 import {
   STANDALONE_LEDGER_MIGRATIONS,
@@ -259,7 +263,7 @@ function isCode(error: unknown, code: string): boolean {
 }
 
 function validKey(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0") && !value.startsWith(OWNER_PREFIX)
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0") && !hasReservedLedgerPrefix(value)
 }
 
 function encodeValue(value: unknown): string {
@@ -302,11 +306,13 @@ function rawRows(db: Database, query: string, ...params: Array<string | number>)
 }
 
 function rawMetadataRows(db: Database): Array<{ key: string; value: string }> {
-  return rawRows(db, "SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key", OWNER_PREFIX.length, OWNER_PREFIX)
+  return rawRows(db, "SELECT key, value FROM kv WHERE lower(substr(key, 1, ?)) = ? COLLATE BINARY ORDER BY key COLLATE BINARY",
+    OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase())
 }
 
 function rawUserRows(db: Database): LegacyFixtureRow[] {
-  return rawRows(db, "SELECT key, value FROM kv WHERE substr(key, 1, ?) != ? ORDER BY key", OWNER_PREFIX.length, OWNER_PREFIX)
+  return rawRows(db, "SELECT key, value FROM kv WHERE lower(substr(key, 1, ?)) != ? COLLATE BINARY ORDER BY key COLLATE BINARY",
+    OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase())
 }
 
 function createInternalAccess(db: Database, markMutated: () => void): LedgerInternalAccess {
@@ -351,6 +357,7 @@ function validateColumns(db: Database): void {
   if (schema !== "key:TEXT:1:1|value:TEXT:1:0" && schema !== "key:TEXT:0:1|value:TEXT:1:0") {
     throw new Error("Standalone ledger database schema is unsupported")
   }
+  assertBinaryKeyCollation(db, () => new Error("Standalone ledger database key collation is unsupported"))
   const objects = db.query("SELECT type, name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 2").all() as Array<Record<string, unknown>>
   if (objects.length !== 1 || objects[0]?.type !== "table" || objects[0]?.name !== "kv") {
     throw new Error("Standalone ledger database contains unexpected schema objects")
@@ -362,19 +369,24 @@ function validateIntegrity(db: Database): void {
   if (check?.quick_check !== "ok") throw new Error("Standalone ledger database integrity check failed")
 }
 
-function validateRows(db: Database): void {
+function validateRows(db: Database): StandaloneLedgerMetadata {
   const malformedKey = db.query("SELECT 1 FROM kv WHERE typeof(key) != 'text' OR length(key) < 1 OR length(key) > 4096 OR instr(key, char(0)) > 0 LIMIT 1").get()
   if (malformedKey) throw new Error("Standalone ledger contains malformed data")
   const malformedValue = db.query("SELECT 1 FROM kv WHERE typeof(value) != 'text' OR json_valid(value) != 1 LIMIT 1").get()
   if (malformedValue) throw new Error("Standalone ledger contains malformed JSON")
-  readLedgerMetadata(db)
+  return readLedgerMetadata(db)
+}
+
+function registeredMigrations(): readonly StandaloneLedgerMigration[] {
+  return testMigrationSteps ?? STANDALONE_LEDGER_MIGRATIONS
 }
 
 function validateSchema(db: Database): void {
   validateColumns(db)
   validateIntegrity(db)
-  validateRows(db)
+  const metadata = validateRows(db)
   readOwnerRow(db)
+  assertKnownMigrationReceipts(metadata, registeredMigrations().map(step => step.id))
 }
 
 function validateOpenedDatabase(db: Database): void {
@@ -523,7 +535,7 @@ export async function openStandaloneWorkspaceLedger(
       async get<TValue = unknown>(key: string): Promise<TValue | undefined> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
-        const row = db.query("SELECT value FROM kv WHERE key = ?").get(key) as { value: unknown } | null
+        const row = db.query("SELECT value FROM kv WHERE key = ? COLLATE BINARY").get(key) as { value: unknown } | null
         if (!row) return undefined
         if (typeof row.value !== "string") throw new Error("Standalone ledger row is malformed")
         try { return JSON.parse(row.value) as TValue } catch { throw new Error("Standalone ledger row contains malformed JSON") }
@@ -539,13 +551,13 @@ export async function openStandaloneWorkspaceLedger(
         if (!active) throw new Error("Standalone ledger transaction has ended")
         if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
         mutated = true
-        return db.query("DELETE FROM kv WHERE key = ?").run(key).changes > 0
+        return db.query("DELETE FROM kv WHERE key = ? COLLATE BINARY").run(key).changes > 0
       },
       async list<TValue = unknown>(options: { prefix?: string; limit?: number } = {}): Promise<Map<string, TValue>> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         const { prefix, prefixLength, limit } = standaloneListBounds(options)
-        const rows = db.query("SELECT key, value FROM kv WHERE substr(key, 1, ?) != ? AND substr(key, 1, ?) = ? ORDER BY key LIMIT ?")
-          .all(OWNER_PREFIX.length, OWNER_PREFIX, prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
+        const rows = db.query("SELECT key, value FROM kv WHERE lower(substr(key, 1, ?)) != ? COLLATE BINARY AND substr(key, 1, ?) COLLATE BINARY = ? COLLATE BINARY ORDER BY key COLLATE BINARY LIMIT ?")
+          .all(OWNER_PREFIX.length, OWNER_PREFIX.toLowerCase(), prefixLength, prefix, limit + 1) as Array<{ key: unknown; value: unknown }>
         if (rows.length > limit) throw new Error(`Standalone conversation list cap exceeded (${limit})`)
         return parseListedRows<TValue>(rows)
       },
@@ -619,10 +631,12 @@ export async function openStandaloneWorkspaceLedger(
   }
 
   async function migrate(options: StandaloneLedgerMigrateOptions = {}): Promise<StandaloneLedgerMigrationResult> {
-    const steps = testMigrationSteps ?? STANDALONE_LEDGER_MIGRATIONS
+    const steps = registeredMigrations()
     validateMigrationSteps(steps)
+    const stepIDs = steps.map(step => step.id)
     const preflight = await scheduleInternal(async (_transaction, internal) => {
       const metadata = parseLedgerMetadataRows(internal.readMetadataRows())
+      assertKnownMigrationReceipts(metadata, stepIDs)
       assertMigrationDigests(metadata, steps)
       return new Set(metadata.migrations.keys())
     }, options.current, options.expectedFence)
@@ -631,7 +645,8 @@ export async function openStandaloneWorkspaceLedger(
       if (preflight.has(step.id)) continue
       const didApply = await scheduleInternal(async (transaction, internal) => {
         const metadata = parseLedgerMetadataRows(internal.readMetadataRows())
-        assertMigrationDigests(metadata, [step])
+        assertKnownMigrationReceipts(metadata, stepIDs)
+        assertMigrationDigests(metadata, steps)
         if (metadata.migrations.has(step.id)) return false
         await step.apply(transaction)
         internal.writeMetadataRow(STANDALONE_LEDGER_MIGRATION_PREFIX + step.id, JSON.stringify({

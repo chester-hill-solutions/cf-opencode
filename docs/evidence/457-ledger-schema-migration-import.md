@@ -11,7 +11,8 @@ surface, deployment, credential, spending, roadmap gate, production
 migration/backup path or authority transfer changed. PGlite remains a
 projection/fixture and was not modified. Hosted CI run 50436546803 failed on
 the new bundled source list and missing guest/portable staging copies; those
-manifests are updated here and the rerun is pending.
+manifests are updated in the follow-up commit, and the independent review
+hardening below is included on the same local branch. The rerun is pending.
 
 ## What changed
 
@@ -42,7 +43,14 @@ manifests are updated here and the rerun is pending.
   rows. The built-in registry currently holds `0001-schema-metadata`
   (`5a1e7fb1b2f4fceb69aa238355730b3e239b36b61eb04781efcf86007067c67d`).
   `setStandaloneLedgerMigrationStepsForTests` is the explicit test-only seam;
-  production code reads no environment switches.
+  production code reads no environment switches. Unknown/future receipt IDs
+  outside the active migration registry are refused on open and before any
+  migrate write; known-receipt digest conflicts still refuse in migrate.
+- Schema checks require BINARY key/index collation on checked ledgers and
+  fixtures, rejecting `COLLATE NOCASE`/other key collations before writes.
+  Metadata/owner queries use explicit `COLLATE BINARY`, and reserved prefixes
+  are rejected case-insensitively as defense in depth in user keys and fixture
+  rows so uppercase variants cannot escape metadata isolation.
 - Explicit versioned legacy SQLite fixture import accepts only
   `fixtureVersion: 1`, an absolute normalized path that is not the destination
   database, and a private, owned, regular, unaliased source file with no
@@ -56,13 +64,24 @@ manifests are updated here and the rerun is pending.
   identical replay (fixture version, digest, row count and exact raw rows) is
   skipped without writing, while a different import, tampered destination or
   non-empty destination without an import record is refused.
+- Fixture opening is descriptor-based: the immediate parent directory must be
+  an owned, private, real directory; the source is opened once with
+  `O_RDONLY|O_NOFOLLOW`, validated by `fstat` (including dev/ino equality with
+  the destination database, not only path string equality), read boundedly
+  from that descriptor and copied to a private 0600 temporary file before
+  SQLite opens the copy. Sidecar absence is checked for `-journal`, `-wal` and
+  `-shm`; SQLite opens the copy readonly with `PRAGMA trusted_schema = OFF`,
+  validates `PRAGMA table_xinfo(kv)` for exactly the two visible expected
+  columns (refusing generated/hidden columns), checks BINARY collation and
+  `quick_check`, and computes the canonical digest over ordered raw rows.
 
 ### Portability, guest and CI staging manifests
 
 - `scripts/portability/licenses.ts` now reviews the two new bundled
   first-party sources (`scripts/standalone-ledger-schema.ts` and
   `scripts/standalone-ledger-migration.ts`) and reports the dynamic count
-  (`[bundle] 7 first-party sources`). `tests/portability-offline.test.ts`
+  (`[bundle] 7 first-party sources`), with `node:os` reviewed as a platform
+  builtin for private-copy fixture staging. `tests/portability-offline.test.ts`
   supplies both in its synthetic graph so the external-runtime and
   storage-graph-change assertions remain reachable.
 - `bench/hybrid/standalone/pglite/vm/pack.sh` stages both modules in all three
@@ -85,12 +104,17 @@ manifests are updated here and the rerun is pending.
   legacy open then migrate once, normal mutation metadata, future/malformed/
   inconsistent schema refusal, step-failure rollback and resumed replay without
   duplicates, real child process SIGKILL during migration apply with rollback
-  and exact-once replay, post-commit barrier failure poison with full rows or
-  none, stale owner fence for migrate/import through a current handle, exact
-  raw row preservation and reopen, idempotent sequential and concurrent import,
-  conflict/tamper/non-empty refusal, wrong path/symlink/hardlink/exposed mode/
-  extra table/sidecar/malformed/oversized source refusal, SQLite trigger
-  rollback and post-commit import barrier failure.
+  and exact-once replay, post-commit barrier failure leaving complete-or-absent
+  committed rows with a poisoned handle and replay skipped (not rolled back),
+  stale owner fence for migrate/import through a current handle, NOCASE ledger
+  refusal, case-insensitive reserved-key rejection, unknown future migration
+  receipt refusal, exact raw row preservation and reopen, fixed canonical digest
+  literal with reordered-insertion equality, idempotent sequential and
+  concurrent import, conflict/tamper/non-empty refusal, wrong path/symlink/
+  hardlink/exposed mode/exposed or symlink parent/generated-column/NOCASE
+  collation/extra table/all three sidecar suffixes/malformed/oversized source
+  refusal, descriptor path-swap protection, same-inode destination alias
+  refusal, SQLite trigger rollback and post-commit import barrier failure.
 - `tests/standalone-workspace-ledger-owner.test.ts` now selects the exact
   `OWNER_KEY` row because schema metadata is a second hidden metadata row under
   the same prefix; assertions are unchanged.
@@ -115,7 +139,7 @@ manifests are updated here and the rerun is pending.
   `tests/standalone-install-release.test.ts`,
   `tests/standalone-joined-accounting.test.ts`,
   `tests/standalone-fetch.test.ts`, `tests/work-register.test.ts`):
-  143 passed, 0 failed, 3789 `expect()` calls across 15 files (work-register 5
+  145 passed, 0 failed, 3823 `expect()` calls across 15 files (work-register 5
   with 2137 assertions).
 - `bun run test:workers test/conversation-jobs.test.ts`: 11 passed.
 - `bun --no-env-file --no-install test tests/portability-offline.test.ts
@@ -155,7 +179,10 @@ manifests are updated here and the rerun is pending.
   baseline schema-metadata step (no down/rollback migration).
 - Legacy import is explicit and single-shot into an empty or identical ledger:
   no merge, overwrite or multi-fixture import; fixture v1 is the checked `kv`
-  table with raw JSON text values. No encrypted or remote/D1/Postgres import.
+  table with raw JSON text values, BINARY key collation, no generated/hidden
+  columns and an owner-only immediate parent directory. No encrypted or
+  remote/D1/Postgres import. Post-commit barrier failure is commit-complete-or-
+  absent with a poisoned handle and skipped replay, not rollback.
 - Linux `flock` branch, hosted PR/main CI, physical host loss, arm64,
   independent host/restore and PGlite/PostgreSQL JSONB parity remain unproven
   or pending. PGlite fixture parity was intentionally not expanded.

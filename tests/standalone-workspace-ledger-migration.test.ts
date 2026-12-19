@@ -26,6 +26,7 @@ import {
   failingStep,
   fixtureIn,
   legacyLedger,
+  legacyLedgerSchema,
   metadataMap,
   metadataRows,
   privateDirectory,
@@ -136,6 +137,32 @@ test("a normal mutation on a legacy ledger persists schema metadata alongside ow
   }
 }, 30_000)
 
+test("non-BINARY key collation refuses and reserved prefixes are rejected case-insensitively", async () => {
+  const parent = await privateDirectory()
+  try {
+    const nocase = await legacyLedgerSchema(parent, "nocase",
+      "CREATE TABLE kv (key TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, value TEXT NOT NULL)",
+      [["state", '{"status":"held"}']])
+    await expectOpenRejectsUnchanged(nocase.directory, nocase.databasePath, /key collation is unsupported/)
+
+    const destination = await provisionedLedger(parent, "reserved")
+    const opened = await openStandaloneWorkspaceLedger(destination.directory)
+    try {
+      await opened.transaction(async tx => {
+        await tx.put("state", "visible")
+        await expect(tx.put("\u0001STANDALONE-LEDGER:SCHEMA", "{}")).rejects.toThrow("key is invalid")
+        await expect(tx.get("\u0001STANDALONE-LEDGER:SCHEMA")).rejects.toThrow("key is invalid")
+      })
+      expect([...(await opened.transaction(tx => tx.list())).keys()]).toEqual(["state"])
+      expect(metadataMap(await metadataRows(destination.databasePath)).has("\u0001STANDALONE-LEDGER:SCHEMA")).toBe(false)
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+}, 30_000)
+
 test("future, malformed and inconsistent schema metadata refuse before writes", async () => {
   const parent = await privateDirectory()
   try {
@@ -163,6 +190,12 @@ test("future, malformed and inconsistent schema metadata refuse before writes", 
     const unknown = await seededLedger(parent, "unknown-metadata")
     await rawExec(unknown.databasePath, "INSERT INTO kv(key,value) VALUES(?,?)", OWNER_PREFIX + "unknown", "1")
     await expectOpenRejectsUnchanged(unknown.directory, unknown.databasePath, /reserved metadata keys/)
+
+    const unknownReceipt = await seededLedger(parent, "unknown-receipt")
+    await rawExec(unknownReceipt.databasePath, "INSERT INTO kv(key,value) VALUES(?,?)",
+      STANDALONE_LEDGER_MIGRATION_PREFIX + "0002-future",
+      JSON.stringify({ migrationID: "0002-future", digest: DIGEST_A, appliedAt: 1 }))
+    await expectOpenRejectsUnchanged(unknownReceipt.directory, unknownReceipt.databasePath, /unknown migration receipt/)
 
     const futureImport = await seededLedger(parent, "future-import")
     await rawExec(futureImport.databasePath, "INSERT INTO kv(key,value) VALUES(?,?)", STANDALONE_LEDGER_IMPORT_KEY,

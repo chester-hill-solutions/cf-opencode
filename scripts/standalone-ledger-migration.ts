@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
-import { lstat } from "node:fs/promises"
-import { isAbsolute, resolve } from "node:path"
-import { OWNER_PREFIX, type StandaloneLedgerFence } from "./standalone-ledger-owner"
+import { constants } from "node:fs"
+import { lstat, mkdtemp, open, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, isAbsolute, join, resolve } from "node:path"
+import type { StandaloneLedgerFence } from "./standalone-ledger-owner"
 import {
   STANDALONE_LEGACY_FIXTURE_VERSION,
   STANDALONE_LEGACY_MAX_FILE_BYTES,
@@ -11,6 +13,8 @@ import {
   STANDALONE_LEGACY_MAX_TOTAL_BYTES,
   STANDALONE_LEGACY_MAX_VALUE_BYTES,
   STANDALONE_LEDGER_SCHEMA_VERSION,
+  assertBinaryKeyCollation,
+  hasReservedLedgerPrefix,
   isDigest,
   isMigrationID,
   type StandaloneLedgerMetadata,
@@ -76,6 +80,13 @@ export const STANDALONE_LEDGER_MIGRATIONS: readonly StandaloneLedgerMigration[] 
     },
   }),
 ])
+
+let legacyFixtureOpenHook: ((path: string) => void | Promise<void>) | undefined
+
+/** Test-only fixture-open seam. Production code never reads hooks or environment switches. */
+export function setLegacyFixtureOpenHookForTests(hook: ((path: string) => void | Promise<void>) | undefined): void {
+  legacyFixtureOpenHook = hook
+}
 
 export function validateMigrationSteps(steps: readonly StandaloneLedgerMigration[]): void {
   if (!Array.isArray(steps)) throw new TypeError("Standalone ledger migration list is invalid")
@@ -147,21 +158,121 @@ async function pathExists(path: string): Promise<boolean> {
 
 type FixtureFileIdentity = { size: number; dev: number; ino: number; mtimeMs: number }
 
+function fileIdentity(info: { size: number; dev: number; ino: number; mtimeMs: number }): FixtureFileIdentity {
+  return { size: info.size, dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs }
+}
+
 function sameFixtureFile(left: FixtureFileIdentity, right: FixtureFileIdentity): boolean {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeMs === right.mtimeMs
 }
 
-async function verifyFixtureFile(path: string): Promise<FixtureFileIdentity> {
-  const info = await lstat(path).catch(() => { throw invalidFixture("source is unavailable") })
-  if (info.isSymbolicLink() || !info.isFile()) throw invalidFixture("source must be a real regular file")
-  if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.nlink !== 1) {
-    throw invalidFixture("source must be a private, owned, unaliased file")
+async function verifyParentDirectory(path: string): Promise<void> {
+  const parent = dirname(path)
+  const info = await lstat(parent).catch(() => { throw invalidFixture("parent directory is unavailable") })
+  if (info.isSymbolicLink() || !info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
+    throw invalidFixture("parent directory must be an owned, private, real directory")
   }
-  if (info.size > STANDALONE_LEGACY_MAX_FILE_BYTES) throw invalidFixture("source is too large")
+}
+
+async function verifyNoFixtureSidecars(path: string): Promise<void> {
   for (const suffix of ["-journal", "-wal", "-shm"]) {
     if (await pathExists(path + suffix)) throw invalidFixture("source must not have SQLite sidecars")
   }
-  return { size: info.size, dev: info.dev, ino: info.ino, mtimeMs: info.mtimeMs }
+}
+
+type FixtureDescriptor = {
+  handle: Awaited<ReturnType<typeof open>>
+  identity: FixtureFileIdentity
+}
+
+type FixtureStat = {
+  isFile(): boolean
+  uid: number
+  mode: number
+  nlink: number
+  size: number
+  dev: number
+  ino: number
+  mtimeMs: number
+}
+
+async function checkedFixtureDescriptor(info: FixtureStat, destinationDatabasePath: string): Promise<FixtureFileIdentity> {
+  if (!info.isFile()) throw invalidFixture("source must be a real regular file")
+  if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) {
+    throw invalidFixture("source must be a private, owned, unaliased file")
+  }
+  const destination = await lstat(destinationDatabasePath).catch(() => undefined)
+  if (destination && destination.dev === info.dev && destination.ino === info.ino) {
+    throw invalidFixture("source must not be the ledger database")
+  }
+  if (info.nlink !== 1) throw invalidFixture("source must be a private, owned, unaliased file")
+  if (info.size > STANDALONE_LEGACY_MAX_FILE_BYTES) throw invalidFixture("source is too large")
+  return fileIdentity(info)
+}
+
+async function openFixtureDescriptor(path: string, destinationDatabasePath: string): Promise<FixtureDescriptor> {
+  let handle: Awaited<ReturnType<typeof open>>
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  } catch (error) {
+    if ((error as { code?: string }).code === "ELOOP") throw invalidFixture("source must be a real regular file")
+    throw invalidFixture("source is unavailable")
+  }
+  try {
+    const identity = await checkedFixtureDescriptor(await handle.stat(), destinationDatabasePath)
+    return { handle, identity }
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    throw error
+  }
+}
+
+async function readDescriptorBytes(handle: FixtureDescriptor["handle"], expectedSize: number): Promise<Buffer> {
+  const buffer = Buffer.allocUnsafe(64 * 1024)
+  const chunks: Buffer[] = []
+  let position = 0
+  let total = 0
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+    if (bytesRead === 0) break
+    total += bytesRead
+    if (total > expectedSize) throw invalidFixture("changed while reading")
+    position += bytesRead
+    chunks.push(Buffer.from(buffer.subarray(0, bytesRead)))
+  }
+  if (total !== expectedSize) throw invalidFixture("changed while reading")
+  return Buffer.concat(chunks, total)
+}
+
+async function readFixtureDescriptor(path: string, destinationDatabasePath: string): Promise<Buffer> {
+  await verifyParentDirectory(path)
+  await verifyNoFixtureSidecars(path)
+  const descriptor = await openFixtureDescriptor(path, destinationDatabasePath)
+  try {
+    if (legacyFixtureOpenHook) await legacyFixtureOpenHook(path)
+    const bytes = await readDescriptorBytes(descriptor.handle, descriptor.identity.size)
+    const after = fileIdentity(await descriptor.handle.stat())
+    if (!sameFixtureFile(descriptor.identity, after)) throw invalidFixture("changed while reading")
+    return bytes
+  } finally {
+    await descriptor.handle.close().catch(() => undefined)
+  }
+}
+
+async function stageFixtureCopy(bytes: Buffer): Promise<{ directory: string; path: string }> {
+  const directory = await mkdtemp(join(tmpdir(), "standalone-legacy-import-"))
+  try {
+    const path = join(directory, "legacy.sqlite")
+    await writeFile(path, bytes, { mode: 0o600, flag: "wx" })
+    const info = await lstat(path)
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || info.nlink !== 1) {
+      throw invalidFixture("copy staging is unsafe")
+    }
+    return { directory, path }
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true })
+    throw error
+  }
 }
 
 function validateFixtureMode(db: Database): void {
@@ -172,9 +283,9 @@ function validateFixtureMode(db: Database): void {
 }
 
 function validateFixtureColumns(db: Database): void {
-  const columns = db.query("PRAGMA table_info(kv)").all() as Array<Record<string, unknown>>
-  const schema = columns.map(column => [column.name, column.type, column.notnull, column.pk].join(":")).join("|")
-  if (schema !== "key:TEXT:1:1|value:TEXT:1:0" && schema !== "key:TEXT:0:1|value:TEXT:1:0") {
+  const columns = db.query("PRAGMA table_xinfo(kv)").all() as Array<Record<string, unknown>>
+  const schema = columns.map(column => [column.name, column.type, column.notnull, column.pk, column.hidden].join(":")).join("|")
+  if (schema !== "key:TEXT:1:1:0|value:TEXT:1:0:0" && schema !== "key:TEXT:0:1:0|value:TEXT:1:0:0") {
     throw invalidFixture("schema is unsupported")
   }
 }
@@ -189,6 +300,7 @@ function validateFixtureObjects(db: Database): void {
 function validateFixtureSchema(db: Database): void {
   validateFixtureMode(db)
   validateFixtureColumns(db)
+  assertBinaryKeyCollation(db, () => invalidFixture("key collation is unsupported"))
   validateFixtureObjects(db)
 }
 
@@ -210,7 +322,7 @@ function checkedFixtureRow(key: unknown, value: unknown, total: number): { row: 
   if (key.length < 1 || key.length > STANDALONE_LEGACY_MAX_KEY_LENGTH || key.includes("\0")) {
     throw invalidFixture("contains invalid keys")
   }
-  if (key.startsWith(OWNER_PREFIX)) throw invalidFixture("contains reserved keys")
+  if (hasReservedLedgerPrefix(key)) throw invalidFixture("contains reserved keys")
   if (!isValidJSON(value)) throw invalidFixture("contains malformed JSON")
   const valueBytes = Buffer.byteLength(value, "utf8")
   if (valueBytes > STANDALONE_LEGACY_MAX_VALUE_BYTES) throw invalidFixture("contains an oversized value")
@@ -220,7 +332,7 @@ function checkedFixtureRow(key: unknown, value: unknown, total: number): { row: 
 }
 
 function readFixtureRows(db: Database, count: number): { rows: LegacyFixtureRow[]; totalBytes: number } {
-  const rawRows = db.query("SELECT key, value FROM kv ORDER BY key LIMIT ?").all(count) as Array<{ key: unknown; value: unknown }>
+  const rawRows = db.query("SELECT key, value FROM kv ORDER BY key COLLATE BINARY LIMIT ?").all(count) as Array<{ key: unknown; value: unknown }>
   if (rawRows.length !== count) throw invalidFixture("changed while reading")
   const rows: LegacyFixtureRow[] = []
   let totalBytes = 0
@@ -246,29 +358,29 @@ export async function readLegacyFixture(
     throw new Error("Standalone ledger legacy fixture version is unsupported")
   }
   const path = checkedSourcePath(sourcePath, destinationDatabasePath)
-  const before = await verifyFixtureFile(path)
-  let rows: LegacyFixtureRow[] = []
-  let totalBytes = 0
-  let db: Database
+  const bytes = await readFixtureDescriptor(path, destinationDatabasePath)
+  const staging = await stageFixtureCopy(bytes)
   try {
-    db = new Database(path, { readonly: true, create: false })
-  } catch (error) {
-    throw fixtureDatabaseFailure(error)
-  }
-  try {
-    validateFixtureSchema(db)
-    const count = fixtureRowCount(db)
-    const read = readFixtureRows(db, count)
-    rows = read.rows
-    totalBytes = read.totalBytes
-  } catch (error) {
-    throw fixtureDatabaseFailure(error)
+    let db: Database
+    try {
+      db = new Database(staging.path, { readonly: true, create: false })
+    } catch (error) {
+      throw fixtureDatabaseFailure(error)
+    }
+    try {
+      db.exec("PRAGMA trusted_schema = OFF;")
+      validateFixtureSchema(db)
+      const count = fixtureRowCount(db)
+      const read = readFixtureRows(db, count)
+      return { rows: read.rows, digest: legacyFixtureDigest(read.rows), totalBytes: read.totalBytes }
+    } catch (error) {
+      throw fixtureDatabaseFailure(error)
+    } finally {
+      db.close()
+    }
   } finally {
-    db.close()
+    await rm(staging.directory, { recursive: true, force: true })
   }
-  const after = await verifyFixtureFile(path)
-  if (!sameFixtureFile(before, after)) throw invalidFixture("changed while reading")
-  return { rows, digest: legacyFixtureDigest(rows), totalBytes }
 }
 
 export function ledgerSchemaVersion(): number {

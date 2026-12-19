@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
-import { chmod, link, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, link, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { OWNER_PREFIX } from "../scripts/standalone-ledger-owner"
 import {
@@ -10,6 +10,7 @@ import {
   STANDALONE_LEDGER_IMPORT_KEY,
   STANDALONE_LEDGER_SCHEMA_KEY,
 } from "../scripts/standalone-ledger-schema"
+import { setLegacyFixtureOpenHookForTests } from "../scripts/standalone-ledger-migration"
 import {
   openStandaloneWorkspaceLedger,
   setStandaloneLedgerBarrierHooksForTests,
@@ -20,8 +21,10 @@ import {
 import {
   DIGEST_B,
   MIGRATION_KEY,
+  SOURCE_DIGEST,
   expectImportRejected,
   fixtureIn,
+  fixtureWithSchema,
   legacyLedger,
   metadataMap,
   metadataRows,
@@ -36,14 +39,58 @@ import {
 
 afterEach(() => {
   setStandaloneLedgerBarrierHooksForTests(undefined)
+  setLegacyFixtureOpenHookForTests(undefined)
 })
+
+async function openReorderedImport(parent: string, sourcePath: string) {
+  const destination = await provisionedLedger(parent, "reordered-destination")
+  const opened = await openStandaloneWorkspaceLedger(destination.directory)
+  try {
+    return await opened.importLegacyFixture({ sourcePath, fixtureVersion: 1 })
+  } finally {
+    await opened.close()
+  }
+}
+
+test("fixture source is read from the validated descriptor across a path swap", async () => {
+  const parent = await privateDirectory()
+  try {
+    const sourcePath = await fixtureIn(parent, "source", sourceRows)
+    const replacement = await fixtureIn(parent, "replacement", [["state", '{"status":"swapped"}']])
+    let swapped = false
+    setLegacyFixtureOpenHookForTests(async path => {
+      if (swapped) return
+      swapped = true
+      await rename(path, path + ".original")
+      await rename(replacement, path)
+    })
+    const destination = await provisionedLedger(parent, "destination")
+    const opened = await openStandaloneWorkspaceLedger(destination.directory)
+    try {
+      const result = await opened.importLegacyFixture({ sourcePath, fixtureVersion: 1 })
+      expect(result).toMatchObject({ digest: SOURCE_DIGEST, rowCount: sourceRows.length, skipped: false })
+      expect(await opened.transaction(tx => tx.get("state"))).toMatchObject({ status: "held" })
+      expect(await opened.transaction(tx => tx.get("state"))).not.toEqual({ status: "swapped" })
+      expect(await userRows(destination.databasePath)).toEqual(
+        [...sourceRows].map(([key, value]) => ({ key, value })).sort((left, right) =>
+          Buffer.compare(Buffer.from(left.key), Buffer.from(right.key))))
+    } finally {
+      await opened.close()
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("legacy fixture import is explicit, exact, versioned and idempotent", async () => {
   const parent = await privateDirectory()
   try {
     const sourcePath = await fixtureIn(parent, "source", sourceRows)
     const sourceBefore = await readFile(sourcePath)
-    const expectedDigest = legacyFixtureDigest(sourceRows.map(([key, value]): LegacyFixtureRow => ({ key, value })))
+    const expectedDigest = SOURCE_DIGEST
+    expect(legacyFixtureDigest(sourceRows.map(([key, value]): LegacyFixtureRow => ({ key, value })))).toBe(SOURCE_DIGEST)
+    const reordered = await fixtureIn(parent, "reordered", [...sourceRows].reverse())
+    expect((await openReorderedImport(parent, reordered)).digest).toBe(SOURCE_DIGEST)
     const destination = await provisionedLedger(parent, "destination")
     const opened = await openStandaloneWorkspaceLedger(destination.directory)
     try {
@@ -103,7 +150,7 @@ test("legacy import refuses overwrite, newer data, conflicts and digest mismatch
   try {
     const sourceA = await fixtureIn(parent, "source-a", sourceRows)
     const sourceB = await fixtureIn(parent, "source-b", [["state", '{"status":"different"}']])
-    const digestA = legacyFixtureDigest(sourceRows.map(([key, value]): LegacyFixtureRow => ({ key, value })))
+    const digestA = SOURCE_DIGEST
 
     const destination = await provisionedLedger(parent, "destination")
     const opened = await openStandaloneWorkspaceLedger(destination.directory)
@@ -188,12 +235,31 @@ test("legacy fixture validation refuses wrong paths, symlinks, malformed and ove
     await chmod(exposed, 0o644)
     await expectImportRejected(join(parent, "exposed"), exposed, 1, /private, owned, unaliased file/)
 
+    const exposedParent = join(parent, "exposed-parent")
+    await mkdir(exposedParent, { mode: 0o755 })
+    await chmod(exposedParent, 0o755)
+    const exposedParentSource = await writeFixture(join(exposedParent, "legacy.sqlite"), sourceRows)
+    await expectImportRejected(join(parent, "exposed-parent-dest"), exposedParentSource, 1, /parent directory/)
+
+    const parentLink = join(parent, "parent-link")
+    await symlink(sourceDir, parentLink)
+    await expectImportRejected(join(parent, "parent-link-dest"), join(parentLink, "legacy.sqlite"), 1, /parent directory/)
+
+    const generated = await fixtureWithSchema(parent, "generated",
+      "CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, extra TEXT GENERATED ALWAYS AS (value) VIRTUAL)", sourceRows)
+    await expectImportRejected(join(parent, "generated-dest"), generated, 1, /schema is unsupported/)
+    const nocase = await fixtureWithSchema(parent, "fixture-nocase",
+      "CREATE TABLE kv (key TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, value TEXT NOT NULL)", sourceRows)
+    await expectImportRejected(join(parent, "fixture-nocase-dest"), nocase, 1, /key collation is unsupported/)
+
     const extraTable = await fixtureIn(parent, "extra-table", sourceRows, "; CREATE TABLE extra(value TEXT)")
     await expectImportRejected(join(parent, "extra-table-dest"), extraTable, 1, /unexpected schema objects/)
     const malformedJSON = await fixtureIn(parent, "malformed-json", [["bad", "not-json"]])
     await expectImportRejected(join(parent, "malformed-json-dest"), malformedJSON, 1, /malformed JSON/)
     const reserved = await fixtureIn(parent, "reserved", [[OWNER_PREFIX + "owner", "1"]])
     await expectImportRejected(join(parent, "reserved-dest"), reserved, 1, /reserved keys/)
+    const caseReserved = await fixtureIn(parent, "case-reserved", [[OWNER_PREFIX.toUpperCase() + "owner", "1"]])
+    await expectImportRejected(join(parent, "case-reserved-dest"), caseReserved, 1, /reserved keys/)
     const emptyKey = await fixtureIn(parent, "empty-key", [["", "1"]])
     await expectImportRejected(join(parent, "empty-key-dest"), emptyKey, 1, /invalid keys/)
     const nulKey = await fixtureIn(parent, "nul-key", [["bad\0key", "1"]])
@@ -206,13 +272,15 @@ test("legacy fixture validation refuses wrong paths, symlinks, malformed and ove
       Array.from({ length: STANDALONE_LEGACY_MAX_ROWS + 1 }, (_, index) => [`r${index}`, "1"] as const))
     await expectImportRejected(join(parent, "too-many-dest"), tooMany, 1, /row count is unsupported/)
 
-    const sidecarDir = join(parent, "sidecar-dir")
-    await mkdir(sidecarDir, { mode: 0o700 })
-    const sidecarSource = await writeFixture(join(sidecarDir, "legacy.sqlite"), sourceRows)
-    const sidecar = sidecarSource + "-journal"
-    await writeFile(sidecar, "preserve", { mode: 0o600 })
-    await expectImportRejected(join(parent, "sidecar-dest"), sidecarSource, 1, /must not have SQLite sidecars/)
-    expect(await readFile(sidecar, "utf8")).toBe("preserve")
+    for (const suffix of ["-journal", "-wal", "-shm"]) {
+      const sidecarDir = join(parent, "sidecar-dir" + suffix)
+      await mkdir(sidecarDir, { mode: 0o700 })
+      const sidecarSource = await writeFixture(join(sidecarDir, "legacy.sqlite"), sourceRows)
+      const sidecar = sidecarSource + suffix
+      await writeFile(sidecar, "preserve", { mode: 0o600 })
+      await expectImportRejected(join(parent, "sidecar-dest" + suffix), sidecarSource, 1, /must not have SQLite sidecars/)
+      expect(await readFile(sidecar, "utf8")).toBe("preserve")
+    }
 
     const invalidFile = join(parent, "not-sqlite.sqlite")
     await writeFile(invalidFile, "not a database", { mode: 0o600 })
@@ -225,6 +293,20 @@ test("legacy fixture validation refuses wrong paths, symlinks, malformed and ove
         .rejects.toThrow(/must not be the ledger database/)
     } finally {
       await selfOpened.close()
+    }
+
+    const aliasDestination = await provisionedLedger(parent, "alias-destination")
+    const aliasOpened = await openStandaloneWorkspaceLedger(aliasDestination.directory)
+    const aliasPath = join(aliasDestination.directory, "alias.sqlite")
+    try {
+      await link(aliasDestination.databasePath, aliasPath)
+      const aliasBefore = await readFile(aliasDestination.databasePath)
+      await expect(aliasOpened.importLegacyFixture({ sourcePath: aliasPath, fixtureVersion: 1 }))
+        .rejects.toThrow(/must not be the ledger database/)
+      expect((await readFile(aliasDestination.databasePath)).equals(aliasBefore)).toBe(true)
+    } finally {
+      await rm(aliasPath, { force: true })
+      await aliasOpened.close()
     }
   } finally {
     await rm(parent, { recursive: true, force: true })
@@ -318,4 +400,3 @@ test("post-commit barrier failure during legacy import poisons the handle withou
     await rm(parent, { recursive: true, force: true })
   }
 }, 30_000)
-
