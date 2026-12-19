@@ -325,6 +325,91 @@ test("authenticated resolver uses only the service response and trusted store ro
   }
 }), 20_000)
 
+test("serializes concurrent authenticated admissions through the service", () => serviceFixture(async fixture => {
+  const who = identity(), receipt = repository()
+  const [left, right] = await Promise.all([
+    fixture.client.admit({ identity: who, repository: receipt }),
+    fixture.client.admit({ identity: who, repository: receipt }),
+  ])
+  expect([left.created, right.created].sort()).toEqual([false, true])
+  expect(left.storeID).toBe(right.storeID)
+  expect(left.associationSHA256).toBe(right.associationSHA256)
+  expect((await fixture.client.associations()).sequence).toBe(1)
+}), 30_000)
+
+test("persists the keyed map across service restart and rotates with the previous key", async () => {
+  const root = await mkdtemp(join(tmpdir(), "objective-controller-keyed-"))
+  const controller = join(root, "controller")
+  await mkdir(controller, { mode: 0o700 })
+  const token = randomBytes(32).toString("base64url")
+  const key1 = randomBytes(32).toString("base64url"), key2 = randomBytes(32).toString("base64url")
+  const [who, receipt] = [identity(), repository()]
+  const binding = storeBinding(receipt)
+  const open = async (options: { integrityKey?: string; previousIntegrityKey?: string } = {}) => {
+    const service = await startObjectiveControllerService({ controller, token, ...options })
+    return { service, client: createObjectiveControllerClient({ endpoint: service.endpoint, token }) }
+  }
+  try {
+    const first = await open({ integrityKey: key1 })
+    let admitted: Awaited<ReturnType<typeof first.client.admit>> | undefined
+    try {
+      admitted = await first.client.admit({ identity: who, repository: receipt })
+      expect(await first.client.resolve({ identity: who, binding })).toEqual({
+        storeID: admitted.storeID, associationSHA256: admitted.associationSHA256,
+      })
+      expect(await readFile(join(controller, "store-map.json"), "utf8")).not.toContain(key1)
+    } finally { await first.service.close() }
+    if (!admitted) throw new Error("Keyed admission missing")
+    const mapBefore = await readFile(join(controller, "store-map.json"), "utf8")
+
+    const same = await open({ integrityKey: key1 })
+    try {
+      expect(await same.client.resolve({ identity: who, binding })).toEqual({
+        storeID: admitted.storeID, associationSHA256: admitted.associationSHA256,
+      })
+      expect(await readFile(join(controller, "store-map.json"), "utf8")).toBe(mapBefore)
+    } finally { await same.service.close() }
+
+    const wrong = await open({ integrityKey: key2 })
+    try {
+      // The retryable 409 refusal carries only a bounded reason; no path or key reaches the wire.
+      await expect(wrong.client.resolve({ identity: who, binding })).rejects.toMatchObject({
+        code: "refusal", reason: "mapping integrity key does not match",
+      })
+    } finally { await wrong.service.close() }
+
+    const unkeyed = await open()
+    try {
+      await expect(unkeyed.client.resolve({ identity: who, binding })).rejects.toMatchObject({
+        code: "refusal", reason: "mapping requires integrity key",
+      })
+    } finally { await unkeyed.service.close() }
+
+    const rotating = await open({ integrityKey: key2, previousIntegrityKey: key1 })
+    try {
+      expect(await rotating.client.resolve({ identity: who, binding })).toEqual({
+        storeID: admitted.storeID, associationSHA256: admitted.associationSHA256,
+      })
+      const second = await rotating.client.admit({ identity: identity(), repository: receipt })
+      expect(second.created).toBe(true)
+      expect(await readFile(join(controller, "store-map.json"), "utf8")).not.toContain(key2)
+    } finally { await rotating.service.close() }
+
+    const rotated = await open({ integrityKey: key2 })
+    try {
+      expect((await rotated.client.associations()).sequence).toBe(2)
+      expect((await rotated.client.resolve({ identity: who, binding })).storeID).toBe(admitted.storeID)
+    } finally { await rotated.service.close() }
+
+    const oldOnly = await open({ integrityKey: key1 })
+    try {
+      await expect(oldOnly.client.resolve({ identity: who, binding })).rejects.toMatchObject({
+        code: "refusal", reason: "mapping integrity key does not match",
+      })
+    } finally { await oldOnly.service.close() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
 test("fresh reader process resolves through the authenticated controller and refuses unauthorized reads", () =>
   serviceFixture(async fixture => {
     const [who, receipt] = [identity(), repository()]
@@ -385,6 +470,8 @@ test("refuses invalid controller service and client configuration", async () => 
       { controller: root, token: "has space".repeat(5) },
       { controller: root, token: "a".repeat(32), port: -1 },
       { controller: root, token: "a".repeat(32), port: 70_000 },
+      { controller: root, token: "a".repeat(32), integrityKey: "short" },
+      { controller: root, token: "a".repeat(32), previousIntegrityKey: "b".repeat(32) },
     ]) {
       await expect(startObjectiveControllerService(options)).rejects.toThrow(/configuration is invalid/)
     }

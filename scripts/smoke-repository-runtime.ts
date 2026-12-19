@@ -14,8 +14,12 @@ const scratch = await mkdtemp(join(tmpdir(), "repository-runtime-"))
 const controller = join(scratch, "controller")
 await mkdir(controller, { mode: 0o700 })
 // Synthetic reference controller service, owned by this local host process.
+// The local map integrity key stays in service configuration and never reaches the reader.
 const controllerToken = randomBytes(32).toString("base64url")
-const controllerService = await startObjectiveControllerService({ controller, token: controllerToken })
+const controllerIntegrityKey = randomBytes(32).toString("base64url")
+const controllerService = await startObjectiveControllerService({
+  controller, token: controllerToken, integrityKey: controllerIntegrityKey,
+})
 const controllerClient = createObjectiveControllerClient({ endpoint: controllerService.endpoint, token: controllerToken })
 const controllerResolver = authenticatedObjectiveStoreResolver(controller, controllerClient)
 const path = "/" + crypto.randomUUID()
