@@ -295,10 +295,8 @@ export class Conversation extends DurableObject<Env> {
         openStream: embedded ? undefined : open => this.runtimeAccess.useReady(open),
         withClient: embedded ? this.host.use : (fn, recover, poll) => this.withClient(fn, recover, poll),
       },
-      guards: {
-        recovering: () => this.recoveryActions.active,
-        hasPendingUpgrade: () => this.runtimeUpgrades.hasPending(),
-      },
+      guards: { recovering: () => this.recoveryActions.active, hasPendingUpgrade: () => this.runtimeUpgrades.hasPending() },
+      withLock: (task) => this.admissions.withLock(task),
       delivery: {
         event: (event, options) => this.deliver(event, options),
         toSlack: (event) => this.slackAdapter.deliverToSlack(event),
@@ -472,7 +470,7 @@ export class Conversation extends DurableObject<Env> {
       runtimeAvailable: this.host.available,
       admitting: () => this.admissions.active,
       queueLimit: queueCapacity(env.QUEUE_LIMIT),
-      steer: async (sessionID, text) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false }), false) },
+      steer: async (sessionID, text, messageID) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false, ...(messageID ? { id: messageID } : {}) }), false) },
       interrupt: async sessionID => {
         await this.host.warm(client => client.session.interrupt({ sessionID, resume: false }, { signal: AbortSignal.timeout(15_000) }))
       },

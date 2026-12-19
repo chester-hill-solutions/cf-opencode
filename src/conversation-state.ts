@@ -268,7 +268,24 @@ export interface ConversationState {
     nextAttemptAt: number
     promptedAt?: number
     promptFailures?: number
+    /** Durable fence written before the resume prompt is sent. */
+    delivery?: {
+      token: string
+      at: number
+      state: "dispatching" | "unknown"
+      unknownAt?: number
+    }
+    /** Accepted steering superseded this automatic continuation. */
+    supersededAt?: number
     reason: string
+  }
+  /** Most recent accepted steering action, fencing pre-steer failures. */
+  turnSteering?: {
+    turnID: string
+    sessionID: string
+    acceptedAt: number
+    /** Runtime prompt message id, used to order failures by observed messages. */
+    messageID?: string
   }
   closedTurn?: { at: number; reason: "session_missing" | "settlement_expired" | "quota_stopped"; sessionID?: string }
   /** Slack event ids already handled (dedupe). */

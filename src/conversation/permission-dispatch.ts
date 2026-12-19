@@ -58,13 +58,26 @@ export async function approvalRefusal(
   return undefined
 }
 
+/** Rejections are non-effectful. A stop fence must not prevent clearing an
+ * upstream pending request, but a lost acknowledgement still stays fenced. */
+export async function rejectionRefusal(
+  storage: KeyValueStorage, state: ConversationState, { sessionID, requestID }: Target,
+): Promise<"unknown" | "blocked" | undefined> {
+  const prior = await storage.get(approvalKey(sessionID, requestID))
+  if (prior === "dispatching") return "unknown"
+  if (prior !== undefined && prior !== "stopped") return "blocked"
+  if (state.sessionID !== sessionID || state.pending[requestID] !== sessionID) return "blocked"
+  return undefined
+}
+
 /** Caller holds the same admission lock as stop. A lost reply is not proof
  * of non-dispatch, even if the runtime still presents the permission. */
-export async function dispatchApproval(
-  storage: KeyValueStorage, state: ConversationState, target: Target,
+async function dispatchFenced(
+  storage: KeyValueStorage, target: Target,
+  refusal: () => Promise<"unknown" | "blocked" | undefined>,
   send: () => Promise<unknown>,
 ): Promise<"sent" | "blocked" | "unknown"> {
-  const refused = await approvalRefusal(storage, state, target)
+  const refused = await refusal()
   if (refused) return refused
   const key = approvalKey(target.sessionID, target.requestID)
   await storage.put(key, "dispatching")
@@ -75,4 +88,20 @@ export async function dispatchApproval(
   }
   await storage.delete(key)
   return "sent"
+}
+
+export function dispatchApproval(
+  storage: KeyValueStorage, state: ConversationState, target: Target,
+  send: () => Promise<unknown>,
+): Promise<"sent" | "blocked" | "unknown"> {
+  return dispatchFenced(storage, target, () => approvalRefusal(storage, state, target), send)
+}
+
+/** Durable reject dispatch that may clear a stopped (non-effectful) request.
+ * Once/always approvals keep the stricter stopped refusal in dispatchApproval. */
+export function dispatchRejection(
+  storage: KeyValueStorage, state: ConversationState, target: Target,
+  send: () => Promise<unknown>,
+): Promise<"sent" | "blocked" | "unknown"> {
+  return dispatchFenced(storage, target, () => rejectionRefusal(storage, state, target), send)
 }

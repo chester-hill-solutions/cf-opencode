@@ -4,6 +4,7 @@ import type { Conversation } from "../src/conversation"
 import type { makeClient } from "../src/opencode"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { fencePendingApprovals } from "../src/conversation/permission-dispatch"
 import { REPOSITORY_INSPECTION, type RepositoryPermissionSummary } from "../src/repository-inspection"
 import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
@@ -184,6 +185,71 @@ it("refuses a persistent always decision, records grant bounds, and stops at the
     await store.transitionTurn(turn.id, { repositoryInspection: { ...receipt, uses: seeded } })
     expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, second)).toBe(false)
     expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, third)).toBe(false)
+  })
+  expect(replies).toHaveLength(1)
+})
+
+it("fences the shell redirect after a lost acknowledgement", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-lost", delivery: "queue" })
+  const redirectStub = env.CONVERSATION.getByName(`${key}-redirect-lost`)
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(redirectStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: { [shell.id]: sessionID } })
+    const control = Reflect.get(instance, "controlPlane") as {
+      options: { withClient: (task: (client: ReturnType<typeof makeClient>) => Promise<unknown>) => Promise<unknown> }
+    }
+    control.options.withClient = async task => task({
+      permission: {
+        get: async ({ requestID }: { requestID: string }) => requestID === shell.id ? shell : undefined,
+        reply: async (input: Record<string, unknown>) => {
+          replies.push(input)
+          throw new Error("lost acknowledgement")
+        },
+      },
+    } as unknown as ReturnType<typeof makeClient>)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const first = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(first.status).toBe(503)
+    expect(await first.json()).toEqual({ error: "permission_dispatch_unknown" })
+    const second = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(second.status).toBe(503)
+    expect(await second.json()).toEqual({ error: "permission_dispatch_unknown" })
+  })
+  expect(replies).toHaveLength(1)
+})
+
+it("allows the non-effectful shell redirect to clear pending after a stop fence", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-stopped", delivery: "queue" })
+  const stoppedStub = env.CONVERSATION.getByName(`${key}-redirect-stopped`)
+  const grant = inspect("per_stopped_grant", "README.md")
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(stoppedStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({
+      phase: "running", sessionID, turnID: turn.id, turns: [turn],
+      pending: { [shell.id]: sessionID, [grant.id]: sessionID },
+    })
+    expect(await store.markTurnStopRequested(turn.id)).toBe(true)
+    await fencePendingApprovals(runtime.storage, await store.get())
+    inject(instance, [shell, grant], replies)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const redirected = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(redirected.status).toBe(200)
+    expect(await redirected.json()).toEqual({ ok: true })
+    expect(replies).toEqual([expect.objectContaining({ requestID: shell.id, decision: "reject" })])
+    expect((await store.get()).pending).toEqual({ [grant.id]: sessionID })
+    // Stopped approval grants remain blocked; only the non-effectful rejection clears pending.
+    const grantResponse = await internal({ requestID: grant.id, decision: "allow_repository_inspection" })
+    expect(grantResponse.status).toBe(409)
+    expect(await grantResponse.json()).toEqual({ error: "not_pending" })
+    expect(replies).toHaveLength(1)
   })
   expect(replies).toHaveLength(1)
 })

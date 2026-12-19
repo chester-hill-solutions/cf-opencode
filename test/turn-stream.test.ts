@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { ConversationStore } from "../src/state"
+import { newTurn } from "../src/turns"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { ConversationRuntime } from "../src/conversation/runtime"
 import { dispatchOwner, SESSION_RECHECK } from "../src/conversation/session-recheck"
@@ -18,12 +19,16 @@ async function streamDuringRecheck(
     const storage = runtime.storage
     const store = new ConversationStore(storage)
     const sessionID = "ses_recheck"
-    const turnID = "turn_recheck"
+    const turn = {
+      ...newTurn({ state: "running", delivery: "queue", digest: "stream-recheck" }),
+      sessionID, reservationID: "r_recheck",
+    }
+    const turnID = turn.id
     const retry = { turnID, attempts: 1, nextAttemptAt: 0, afterMessageID: "failed", reason: "Service unavailable" }
     await storage.put("state", {
       phase: "running", sessionID, turnID, runStartedAt: Date.now(), turnRetry: retry, slack: { channel: "C1" },
       budgetReservation: { reservationID: "r_recheck", date: "2026-12-01", dispatched: true },
-      seen: [], pending: {},
+      turns: [turn], seen: [], pending: {},
     })
     await storage.put("conversationJobEpoch", 7)
     const state = await store.recoveryState()

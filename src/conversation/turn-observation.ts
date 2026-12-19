@@ -200,13 +200,9 @@ export class ConversationTurnObservation {
   }
 
   private async nextPoll(): Promise<TurnObservationOutcome> {
-    // A pending resume has its own backoff; polling at the ordinary cadence
-    // would only re-read the same failed step.
     const state = await this.options.store.get().catch(() => undefined)
-    const retry = state && state.turnRetry && state.turnRetry.turnID === state.turnID ? state.turnRetry : undefined
-    if (retry && retry.promptedAt === undefined) {
-      return { rescheduleAt: Math.max(Date.now() + 1_000, retry.nextAttemptAt) }
-    }
+    const pending = pendingRetryDelay(state)
+    if (pending) return pending
     const settings = await this.options.settings().catch(() => undefined)
     return {
       rescheduleAt: Date.now() + (this.options.turnExecution.isStreaming
@@ -214,6 +210,14 @@ export class ConversationTurnObservation {
         : (settings?.pollSeconds ?? 2) * 1000),
     }
   }
+}
+
+/** A pending resume has its own backoff; ambiguous or superseded retries poll normally. */
+function pendingRetryDelay(state: ConversationState | undefined): { rescheduleAt: number } | undefined {
+  const retry = state?.turnRetry
+  if (!retry || retry.turnID !== state.turnID || retry.promptedAt !== undefined ||
+    retry.supersededAt !== undefined || retry.delivery !== undefined) return undefined
+  return { rescheduleAt: Math.max(Date.now() + 1_000, retry.nextAttemptAt) }
 }
 
 function activeObservationTurn(state: ConversationState) {

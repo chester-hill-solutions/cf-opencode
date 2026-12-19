@@ -416,6 +416,107 @@ describe("POST /questions/:id", () => {
     expect(result.pending).toEqual({})
   })
 
+  it("fences a rejected permission decision after a lost acknowledgement across restart", async () => {
+    const key = "questions:reject-lost-ack"
+    const sessionID = "ses_reject_retry"
+    const requestID = "perm-reject-retry"
+    const stub = () => env.CONVERSATION.getByName(key)
+    let replies = 0
+    const client = { permission: {
+      get: async ({ requestID: id }: { requestID: string }) => ({ id, sessionID, action: "shell" }),
+      reply: async () => { replies++; throw new Error("Receipt lost after runtime applied the rejection") },
+    } } as unknown as Client
+    const answer = () => runInDurableObject(stub(), async (_instance, runtime) => {
+      const control = controlPlane(runtime, client)
+      const response = await control.answerQuestion(requestID, { decision: "reject", message: "Use rg instead." })
+      return {
+        status: response.status, body: await response.json(),
+        pending: await new ConversationStore(runtime.storage).peekPermission(requestID),
+      }
+    })
+    await runInDurableObject(stub(), (_instance, runtime) => new ConversationStore(runtime.storage).patch({
+      phase: "running", sessionID, turnID: "turn_1", pending: { [requestID]: sessionID },
+    }))
+    expect(await answer()).toEqual({ status: 503, body: { error: "permission_dispatch_unknown" }, pending: sessionID })
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    expect(await answer()).toEqual({ status: 503, body: { error: "permission_dispatch_unknown" }, pending: sessionID })
+    expect(replies).toBe(1)
+  })
+
+  it("allows a non-effectful rejection to clear pending after a stop fence while once stays blocked", async () => {
+    const stub = env.CONVERSATION.getByName("questions:reject-stopped")
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const sessionID = "ses_reject_stop"
+      const requestID = "perm-reject-stop"
+      const allowedID = "perm-once-stop"
+      const turn = newTurn({ state: "running", delivery: "queue", digest: "reject-stopped" })
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({
+        phase: "running", sessionID, turnID: turn.id, turns: [turn], runStartedAt: 100,
+        budgetReservation: { reservationID: "hold-stop", date: "2026-12-19", dispatched: true },
+        pending: { [requestID]: sessionID, [allowedID]: sessionID },
+      })
+      const delivery = new ConversationDeliveryControls({
+        storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
+        runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
+        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, event: async () => {},
+      })
+      expect(await delivery.stop()).toMatchObject({ ok: true, delivery: "interrupt", stopRequested: true })
+      const replies: string[] = []
+      const control = controlPlane(runtime, { permission: {
+        get: async ({ requestID: id }: { requestID: string }) => ({ id, sessionID, action: "shell" }),
+        reply: async ({ requestID: id }: { requestID: string }) => { replies.push(id) },
+      } } as unknown as Client)
+      const rejected = await control.answerQuestion(requestID, { decision: "reject", message: "No.", turnID: turn.id })
+      expect(rejected.status).toBe(204)
+      expect(replies).toEqual([requestID])
+      expect((await store.get()).pending).toEqual({ [allowedID]: sessionID })
+      const allowed = await control.answerQuestion(allowedID, { decision: "once", turnID: turn.id })
+      expect(allowed.status).toBe(409)
+      expect(await allowed.json()).toEqual({ error: "not_pending" })
+      expect(replies).toEqual([requestID])
+    })
+  })
+
+  it("keeps a rejected permission after a stop fence durably unknown after a lost acknowledgement", async () => {
+    const stub = () => env.CONVERSATION.getByName("questions:reject-stopped-lost-ack")
+    const sessionID = "ses_reject_stopped_lost"
+    const requestID = "perm-reject-stopped-lost"
+    let replies = 0
+    const client = { permission: {
+      get: async ({ requestID: id }: { requestID: string }) => ({ id, sessionID, action: "shell" }),
+      reply: async () => { replies++; throw new Error("Receipt lost after stop-fenced rejection") },
+    } } as unknown as Client
+    await runInDurableObject(stub(), async (_instance, runtime) => {
+      const turn = newTurn({ state: "running", delivery: "queue", digest: "reject-stopped-lost" })
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({
+        phase: "running", sessionID, turnID: turn.id, turns: [turn], runStartedAt: 100,
+        budgetReservation: { reservationID: "hold-stop-lost", date: "2026-12-19", dispatched: true },
+        pending: { [requestID]: sessionID },
+      })
+      const delivery = new ConversationDeliveryControls({
+        storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
+        runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
+        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, event: async () => {},
+      })
+      expect(await delivery.stop()).toMatchObject({ ok: true, delivery: "interrupt", stopRequested: true })
+    })
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    const answer = () => runInDurableObject(stub(), async (_instance, runtime) => {
+      const control = controlPlane(runtime, client)
+      const response = await control.answerQuestion(requestID, { decision: "reject", message: "Use rg instead." })
+      return {
+        status: response.status, body: await response.json(),
+        pending: await new ConversationStore(runtime.storage).peekPermission(requestID),
+      }
+    })
+    expect(await answer()).toEqual({ status: 503, body: { error: "permission_dispatch_unknown" }, pending: sessionID })
+    await expect(runInDurableObject(stub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+    expect(await answer()).toEqual({ status: 503, body: { error: "permission_dispatch_unknown" }, pending: sessionID })
+    expect(replies).toBe(1)
+  })
+
   it("rejects an oversized denial note at the public route", async () => {
     const response = await SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(defaultConversationKey("questions:oversized"))}/permissions/perm-1`, {
       method: "POST",

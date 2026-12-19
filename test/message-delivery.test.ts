@@ -82,11 +82,20 @@ describe("HTTP delivery modes", () => {
         return Response.json({ data: [] })
       } })
       const reservation = { reservationID: "delivery-hold", date: "2026-11-14", dispatched: true }
-      await runtime.storage.put("state", { phase: "running", sessionID: "ses_delivery", runStartedAt: Date.now(), budgetReservation: reservation })
+      await runtime.storage.put("state", {
+        phase: "running", sessionID: "ses_delivery", turnID: "turn_delivery",
+        runStartedAt: Date.now(), budgetReservation: reservation,
+      })
       const send = (body: unknown) => instance.fetch(new Request("https://conversation/message", { method: "POST", body: JSON.stringify(body) }))
       const steered = await send({ text: "adjust", delivery: "steer" })
       expect(steered.status).toBe(200)
       expect(await steered.json()).toMatchObject({ outcome: "acknowledged", consumed: null })
+      const steerID = String((calls[0] as { body: Record<string, unknown> }).body.id)
+      expect(steerID).toMatch(/^msg_steer_[A-Za-z0-9_-]+$/)
+      expect((await runtime.storage.get<ConversationState>("state"))?.turnSteering).toMatchObject({
+        turnID: "turn_delivery", sessionID: "ses_delivery", messageID: steerID,
+        acceptedAt: expect.any(Number),
+      })
       const interrupted = await send({ text: "after stop", delivery: "interrupt", idempotencyKey: "interrupt-once" })
       expect(interrupted.status).toBe(200)
       const receipt = await interrupted.json() as { queue: { id: string } }
@@ -95,7 +104,7 @@ describe("HTTP delivery modes", () => {
       expect(retried.status).toBe(200)
       expect(await retried.json()).toMatchObject({ duplicate: true, queue: { id: receipt.queue.id, position: 1, depth: 1 } })
       expect(calls).toEqual([
-        { path: "/api/session/ses_delivery/prompt", body: { text: "adjust", delivery: "steer", resume: false } },
+        { path: "/api/session/ses_delivery/prompt", body: { text: "adjust", delivery: "steer", resume: false, id: steerID } },
         { path: "/api/session/ses_delivery/interrupt", body: { resume: "false" } },
       ])
       await driveConversationJobs(instance, runtime.storage, ["admission:retry"], { queued: true })

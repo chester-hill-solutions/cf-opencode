@@ -1,4 +1,5 @@
 import { fencePendingApprovals, INTERRUPT_INTENT_KEY } from "./permission-dispatch"
+import { recordAcceptedSteering } from "./turn-retry-state"
 import { repositoryTurn, sealRepositoryTurn } from "../provider-channel/repository-turn"
 import type { ConversationEvent } from "../events"
 import { ConversationStore, type ConversationState, type KeyValueStorage, type QueuedMessage, type SlackTarget } from "../state"
@@ -36,7 +37,7 @@ export interface ConversationDeliveryControlsOptions {
   runtimeAvailable(): boolean
   admitting(): boolean
   queueLimit: number
-  steer(sessionID: string, text: string): Promise<void>
+  steer(sessionID: string, text: string, messageID?: string): Promise<void>
   interrupt(sessionID: string): Promise<void>
   schedule(): Promise<void>
   event(event: ConversationEvent): Promise<void>
@@ -148,12 +149,21 @@ export class ConversationDeliveryControls {
       const prepared = await this.prepareSteer(identity).catch(() => failure("steer", 503, "conversation_unavailable"))
       if ("ok" in prepared) return prepared
       const { target, receipt } = prepared
+      const messageID = `msg_steer_${crypto.randomUUID()}`
       try {
-        await this.options.steer(target.sessionID, guidance)
+        await this.options.steer(target.sessionID, guidance, messageID)
       } catch {
         if (receipt) return controlResult(receipt, false)
         return { ...failure("steer", 502, "steer outcome is unknown"), outcome: "ambiguous" }
       }
+      // Accepted steering owns the next step. Record its durable fence and
+      // supersede an unprompted automatic continuation for this turn.
+      const steering = target.turnID
+        ? await recordAcceptedSteering(this.options.store, {
+          turnID: target.turnID, sessionID: target.sessionID, at: Date.now(), messageID,
+        }).catch(() => ({ recorded: false, superseded: false }))
+        : { recorded: false, superseded: false }
+      if (steering.superseded) await this.options.schedule().catch(() => {})
       if (receipt && identity && !await acknowledgeControl(this.options.storage, identity.key, receipt).catch(() => false)) {
         return controlResult(receipt, false)
       }

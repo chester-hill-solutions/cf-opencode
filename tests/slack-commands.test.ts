@@ -473,6 +473,24 @@ describe("harness-first commands with no execution", () => {
     expect(text).toContain("Service unavailable")
   })
 
+  test("!status reports an ambiguous continuation without implying a resend", async () => {
+    const f = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "running",
+        lastProgress: { turnID: "turn_active", kind: "running", observedAt: 1_760_000_060_000 },
+        retry: {
+          attempts: 1, limit: 3, nextAttemptAt: 1_760_000_060_000,
+          reason: "Service unavailable", prompted: false, delivery: "unknown",
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", f.service)).toBe(true)
+    const text = f.replies[0] ?? ""
+    expect(text).toContain("Automatic retry 1/3 (continuation outcome unknown; not resending)")
+    expect(text).not.toContain("next attempt")
+  })
+
   test("harness-only commands answer in one reply each", async () => {
     const f = cold({
       usageText: async () => "Usage information",

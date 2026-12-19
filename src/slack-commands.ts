@@ -533,7 +533,9 @@ function workStatusLines({ lastProgress, attention, settlement, retry }: Awaited
   if (retry) {
     const when = retry.prompted
       ? "resumed"
-      : `next attempt <!date^${Math.floor(retry.nextAttemptAt / 1000)}^{time}|${new Date(retry.nextAttemptAt).toISOString()}>`
+      : retry.delivery === "unknown"
+        ? "continuation outcome unknown; not resending"
+        : `next attempt <!date^${Math.floor(retry.nextAttemptAt / 1000)}^{time}|${new Date(retry.nextAttemptAt).toISOString()}>`
     lines.push(`Automatic retry ${retry.attempts}/${retry.limit} (${when}): ${retry.reason}`)
   }
   if (settlement) lines.push(...settlementLines(settlement))
