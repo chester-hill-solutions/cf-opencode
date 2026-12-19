@@ -14,6 +14,7 @@ const productFiles = [
   "scripts/standalone-native-lifecycle.ts",
   "scripts/standalone-native-collector.ts",
   "scripts/standalone-session-jobs.ts",
+  "scripts/standalone-session-wake-index.ts",
   "scripts/standalone-session-observer.ts",
   "scripts/standalone-session-routes.ts",
   "scripts/standalone-edit-decision.ts",

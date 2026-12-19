@@ -9,8 +9,12 @@ const sources = [
   "scripts/standalone-ledger-migration.ts",
   "scripts/standalone-ledger-owner.ts",
   "scripts/standalone-ledger-schema.ts",
+  "scripts/standalone-session-wake-index.ts",
   "scripts/standalone-state-lock.ts",
   "scripts/standalone-workspace-ledger.ts",
+  "src/conversation/dispatcher.ts",
+  "src/conversation/job-descriptors.ts",
+  "src/conversation/job-policies.ts",
 ]
 const builtins = ["node:async_hooks", "node:crypto", "node:fs", "node:fs/promises", "node:os", "node:path", "bun:sqlite"]
 

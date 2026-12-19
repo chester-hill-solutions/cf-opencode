@@ -489,3 +489,28 @@ async function usageRetirement(cut: UsageCut) {
 for (const cut of ["before dispatch", "after commit", "unconfirmed replay"] as const) {
   test("retired usage reader across sibling failure and reopen: " + cut, () => usageRetirement(cut), 15_000)
 }
+
+test("host startup scans only authorized due index hashes and leaves unregistered wakes untouched", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-index-fetch-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const a = await seed(directory, "first")
+    const b = await seed(directory, "unregistered")
+    const settings = new Map([a].map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const reads: string[] = []
+    const first = binding(directory, a, async id => {
+      reads.push("first:" + id)
+      return [a.receipt]
+    })
+    const host = await openStandaloneFetch({ origin, bindings: [first], settings })
+    try {
+      expect(reads).toEqual(["first:" + sessionID])
+      expect((await inspect(directory, a)).state).toBe("running")
+      expect(await inspect(directory, b)).toEqual({ state: "dispatched", wake: b.wake })
+    } finally {
+      await host.close()
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

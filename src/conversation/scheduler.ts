@@ -2,6 +2,7 @@ import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
 import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
+import { decideJobClaim } from "./dispatcher"
 import { CONTROL_PREFIXES } from "./control-receipts"
 import { TURN_DEADLINE_CLOCK_KEY } from "./turn-deadline-clock"
 import { QUOTA_STOP_PENDING } from "./quota-stop"
@@ -417,18 +418,19 @@ export class ConversationScheduler {
     if (this.active.has(kind)) return { rescheduleAt: Date.now() + POLL_MS }
     const now = Date.now()
     const claimID = crypto.randomUUID()
-    const claimUntil = now + 120_000
     const epoch = payload.epoch!
     const decision = await this.options.storage.transaction(async (txn) => {
-      const currentEpoch = await txn.get<number>("conversationJobEpoch")
-      if (currentEpoch !== epoch || await txn.get<boolean>("lifecycleJobsSealed")) return { kind: "stale" as const }
       const claims = await txn.get<Record<string, { epoch: number; claimID: string; until: number }>>("conversationJobClaims") ?? {}
-      const current = claims[kind]
-      if (current?.epoch === epoch && current.until > now) return { kind: "active" as const, until: current.until }
-      claims[kind] = { epoch, claimID, until: claimUntil }
+      const current = decideJobClaim({
+        currentEpoch: await txn.get<number>("conversationJobEpoch"), epoch,
+        sealed: await txn.get<boolean>("lifecycleJobsSealed") === true,
+        claim: claims[kind], now, claimID, leaseMs: 120_000,
+      })
+      if (current.kind !== "claimed") return current
+      claims[kind] = current.claim
       await txn.put("conversationJobClaims", claims)
-      await this.capability.schedule(kind, claimUntil, { ...payload, epoch, claimID, dueAt: claimUntil })
-      return { kind: "claimed" as const }
+      await this.capability.schedule(kind, current.claim.until, { ...payload, epoch, claimID, dueAt: current.claim.until })
+      return current
     })
     if (decision.kind === "stale") return undefined
     if (decision.kind === "active") return { rescheduleAt: decision.until }

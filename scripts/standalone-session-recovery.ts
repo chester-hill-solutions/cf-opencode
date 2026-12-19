@@ -1,6 +1,9 @@
 import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
 import { sha256Hex } from "../src/settings-usage-ledger"
 import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
+import {
+  decideDueWake, decideUnknownObservation, DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS,
+} from "../src/conversation/dispatcher"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import { consistentOwner, recoveryOwner } from "../src/recovery"
@@ -8,7 +11,7 @@ import { ConversationStore, type ConversationState, type KeyValueStorage } from 
 import { turnByID } from "../src/turns"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 
-export const OBSERVE_RETRY_MS = 2_000
+export const OBSERVE_RETRY_MS = DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS
 
 export function unresolvedDispatch(state: ConversationState) {
   const operationID = state.budgetReservation?.reservationID
@@ -194,7 +197,9 @@ async function currentWakeState(tx: KeyValueStorage, due: StandaloneSessionWake)
 export async function retryAdmission(
   storage: ConversationTransactionStorage, due: StandaloneSessionWake, drain: () => Promise<boolean>,
 ) {
-  if (due.kind !== "admission:retry" || due.time > Date.now()) return false
+  if (decideDueWake({
+    supported: due.kind === "admission:retry", now: Date.now(), dueAt: due.time, tokenCurrent: true, ownerCurrent: true,
+  }) !== "run") return false
   const claim = await storage.transaction(async tx => {
     const state = await currentWakeState(tx, due)
     if (!state) return false
@@ -289,7 +294,10 @@ async function lookup(read: ReadContext, sessionID: string, signal: AbortSignal)
 export async function prepareObservation(
   storage: ConversationTransactionStorage, due: StandaloneSessionWake, read: ReadContext, signal: AbortSignal,
 ) {
-  if (due.kind !== "turn:observe" || due.time > Date.now() || signal.aborted) return "stale"
+  const gate = decideDueWake({
+    supported: due.kind === "turn:observe", now: Date.now(), dueAt: due.time, tokenCurrent: true, ownerCurrent: true,
+  })
+  if (gate !== "run" || signal.aborted) return "stale"
   const claim = await storage.transaction(tx => inspect(tx, due))
   if (typeof claim === "string") return claim
   const messages = await lookup(read, claim.sessionID, signal)
@@ -305,9 +313,23 @@ export async function prepareObservation(
         closedTurn: undefined, turnCompletion: undefined, turnRetry: undefined, blocked: undefined })
       await store.transitionTurn(state.turnID, { state: "running" })
     }
-    await standaloneSessionJobs(tx).observe(Date.now() + OBSERVE_RETRY_MS, {
-      ...due.payload, reason: confirmed ? "dispatch-reconciled" : "dispatch-outcome-unknown",
+    const jobs = standaloneSessionJobs(tx)
+    if (!confirmed) {
+      const decision = decideUnknownObservation({
+        attempts: due.payload.unknownRetries ?? 0, now: Date.now(), retryMs: OBSERVE_RETRY_MS,
+      })
+      if (decision.action === "stop") {
+        await jobs.acknowledge(due.kind, due.token)
+        return "unknown-stop"
+      }
+      await jobs.observe(decision.at, {
+        ...due.payload, reason: "dispatch-outcome-unknown", unknownRetries: decision.attempts,
+      })
+      return "unknown"
+    }
+    await jobs.observe(Date.now() + OBSERVE_RETRY_MS, {
+      ...due.payload, reason: "dispatch-reconciled", unknownRetries: 0,
     })
-    return confirmed ? "reconciled" : "unknown"
+    return "reconciled"
   })
 }

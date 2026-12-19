@@ -82,8 +82,12 @@ test("unknown compiled inputs, external packages and native libraries need revie
     "scripts/standalone-ledger-migration.ts": { imports: [] },
     "scripts/standalone-ledger-owner.ts": { imports: [] },
     "scripts/standalone-ledger-schema.ts": { imports: [] },
+    "scripts/standalone-session-wake-index.ts": { imports: [] },
     "scripts/standalone-state-lock.ts": { imports: [] },
     "scripts/standalone-workspace-ledger.ts": { imports: [] },
+    "src/conversation/dispatcher.ts": { imports: [] },
+    "src/conversation/job-descriptors.ts": { imports: [] },
+    "src/conversation/job-policies.ts": { imports: [] },
   }
   writeFileSync(path, JSON.stringify({ inputs }))
   expect(() => auditBundle(path)).toThrow("External runtime dependency")

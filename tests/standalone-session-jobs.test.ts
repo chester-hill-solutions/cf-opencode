@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
+import { DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS } from "../src/conversation/dispatcher"
 import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
@@ -741,3 +742,31 @@ test("unknown observation receipt renewal stays at the bounded retry cadence", (
   expect(next.time).toBeLessThanOrEqual(Date.now() + OBSERVE_RETRY_MS)
   expect((await store.get()).budgetReservation).toEqual(dispatch.hold)
 }))
+
+test("unknown receipt retries reach the explicit lifetime cap without releasing the hold", () =>
+  withDispatch(async dispatch => {
+    const { storage, store, jobs, hold } = dispatch
+    for (let attempt = 1; attempt <= DEFAULT_UNKNOWN_OBSERVATION_MAX_ATTEMPTS; attempt++) {
+      const pending = await jobs.next()
+      if (!pending) throw new Error("missing observation retry")
+      await jobs.observe(0, pending.payload)
+      const due = await jobs.next()
+      if (!due) throw new Error("missing due observation")
+      expect(await prepareObservation(storage, due, async () => [], new AbortController().signal)).toBe("unknown")
+      const renewed = await jobs.next()
+      if (!renewed) throw new Error("missing bounded renewal")
+      expect(renewed.payload.unknownRetries).toBe(attempt)
+      expect((await store.get()).budgetReservation).toEqual(hold)
+    }
+    const pending = await jobs.next()
+    if (!pending) throw new Error("missing final observation")
+    await jobs.observe(0, pending.payload)
+    const due = await jobs.next()
+    if (!due) throw new Error("missing final due observation")
+    expect(await prepareObservation(storage, due, async () => [], new AbortController().signal)).toBe("unknown-stop")
+    expect(await jobs.next()).toBeUndefined()
+    expect((await store.get()).budgetReservation).toEqual(hold)
+    let reads = 0
+    expect(await prepareObservation(storage, due, async () => { reads++; return [] }, new AbortController().signal)).toBe("stale")
+    expect(reads).toBe(0)
+  }))
