@@ -2,8 +2,12 @@
 
 > Status: synthetic offline fixture observed on one isolated Railway project
 > using the pre-hardening implementation; post-observation review hardening
-> was applied afterward and was **not re-deployed** to Railway. Systemd host
-> profile remains **Not run**; no #475 gate transition.
+> was applied afterward and was **not re-deployed** to Railway. At this
+> 2026-12-19 Railway observation date the systemd host profile rows were
+> **Not run**; a later separate Ubuntu systemd host rerun is recorded in
+> [475-ubuntu-systemd-host-2026-12-19.md](475-ubuntu-systemd-host-2026-12-19.md)
+> (25 Pass including CH-01 under operator-authorized scope variance;
+> CH-05/CH-25 Not run; CH-24 blocked). No #475 gate transition.
 > Sanitized: no workspace/account/project/service/volume/deployment IDs,
 > tokens, keys, private local paths or raw state artifacts are recorded here.
 
@@ -235,10 +239,14 @@ Gid: 10001 10001 10001 10001
 
 ## Limitations and honest non-claims
 
-- **Not a systemd host run**: every row of the
+- **Not a systemd host run (historical at this Railway observation date)**:
+  at the 2026-12-19 Railway observation every row of the
   [clean-host acceptance checklist](../clean-host-acceptance.md#acceptance-checklist)
-  remains **Not run** on a designated host. Container-profile evidence does
-  not qualify systemd activation, Caddy TLS/HTTP2/trust/rate-limit-through-proxy,
+  was Not run; a later separate Ubuntu systemd host rerun is recorded in
+  [475-ubuntu-systemd-host-2026-12-19.md](475-ubuntu-systemd-host-2026-12-19.md)
+  (25 Pass including CH-01 under operator-authorized scope variance;
+  CH-05/CH-25 Not run; CH-24 blocked). Container-profile evidence does not
+  itself qualify systemd activation, Caddy TLS/HTTP2/trust/rate-limit-through-proxy,
   journald, BPF unit properties, SIGKILL auto-restart, host upgrade/rollback,
   backup/restore, unresolved-hold restoration or host teardown/deletion.
 - **#456 physical storage-loss durability is not proven**: restart/redeploy
