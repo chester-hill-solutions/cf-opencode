@@ -103,13 +103,13 @@ describe("Conversation Lifecycle job cutover", () => {
       expect(await runtime.storage.getAlarm()).toBe(distant)
     })
     await evictDurableObject(stub)
-    const deliveries: number[] = []
+    const deliveries: Array<number | undefined> = []
     const due = await runInDurableObject(stub, async instance => {
       await (await instance.fetch(stateRequest())).text()
       const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
       expect(scheduler.capability.getPayload("recovery:wake")?.dueAt).toBe(distant)
-      const work = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
-      work.work.recoveryWake = async payload => { deliveries.push(payload.dueAt!); return undefined }
+      const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
+      options.work.recoveryWake = async payload => { deliveries.push(payload.dueAt); return undefined }
       const replacement = Date.now() + 10
       await scheduler.schedule("recovery:wake", replacement)
       return replacement
