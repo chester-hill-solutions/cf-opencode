@@ -43,7 +43,7 @@ function eligible(state: ConversationState, clock: TurnDeadlineClock, input: Pro
 }
 
 function replay(grantedBy: string, owner?: string) {
-  if (grantedBy === owner) return "replayed"
+  return grantedBy === owner ? "replayed" : undefined
 }
 
 function nextExtension(clock: TurnDeadlineClock, input: Proposal, at: number, owner?: string) {

@@ -597,3 +597,23 @@ it("refuses stale, expired, over-cap and spend-bearing extensions without moving
     expect(await storage.get(key)).toEqual(saved)
   })
 })
+
+it("keeps a pending extension across eviction but never borrows from the wall deadline", async () => {
+  const { request, proposal, binding, now } = await extensionFixture(70)
+  const input = { ...proposal, minutes: 30 }
+  await runInDurableObject(fresh(), async (_, { storage }) => {
+    expect(await requestTurnExtension(storage, { binding, input, now })).toBe("pending")
+    await recordTurnWait(storage, {
+      dispatch: binding, sessionID: input.sessionID, sequence: 1, atMs: now(),
+      requestID: "approval", kind: "approval", action: "open",
+    })
+  })
+  await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_, ctx) => {
+    const pending = await load(ctx.storage, binding)
+    expect(pending).toMatchObject({ extension: input, version: 1, policy: { stopAfterMs: 40 * minute } })
+    const late = () => now() + 21 * minute
+    expect(await grantTurnExtension(ctx, browserEnv(), request(), { binding, input, now: late })).toBeUndefined()
+    expect(await load(ctx.storage, binding)).toEqual(pending)
+  })
+})
