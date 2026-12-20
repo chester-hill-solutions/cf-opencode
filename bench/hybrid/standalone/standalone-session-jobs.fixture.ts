@@ -34,7 +34,13 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
   return {
     conversationID, stateDirectory: directory, workspaceDirectory: directory,
     openCode: {
-      async createSession() { return { id: "ses_fixture" } },
+      async createSession() {
+        if (mode === "offline") {
+          appendFileSync(join(directory, "starts"), "start\n")
+          throw new Error("offline runtime unavailable")
+        }
+        return { id: "ses_fixture" }
+      },
       async getSession(id) { return { id } },
       async context(sessionID) {
         if (mode !== "receipt") return []

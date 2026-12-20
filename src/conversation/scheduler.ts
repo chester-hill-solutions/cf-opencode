@@ -106,6 +106,26 @@ export class ConversationScheduler {
     await this.capability.schedule(kind, at, { ...payload, epoch, dueAt: at })
   }
 
+  /** An automatic recovery is a fallback, not permission to shorten a
+   * backoff or replace a live observation claim. The observer resumes the
+   * dispatched phase itself once the original deadline arrives. */
+  async restoreDispatchedObservation(payload: ConversationJobPayload): Promise<void> {
+    await this.options.storage.transaction(async tx => {
+      if (await tx.get<number>("conversationJobEpoch") !== payload.epoch) return
+      const state = await tx.get<ConversationState>("state")
+      if (!state) return
+      const hold = state.budgetReservation
+      if (!hold?.dispatched || hold.reservationID !== payload.reservationID ||
+        hold.date !== payload.reservationDate || state.sessionID !== payload.sessionID) return
+      const pending = this.capability.getPayload("turn:observe")
+      if (payload.reason !== "operator-recovery-retry" && sameDispatchWake(pending, payload)) return
+      await this.schedule("turn:observe", Date.now() + POLL_MS, {
+        sessionID: payload.sessionID, reservationID: hold.reservationID, reservationDate: hold.date,
+        reason: "recovery-wake-observation",
+      })
+    })
+  }
+
   cancel(kind: ConversationJobKind): Promise<void> {
     return this.capability.cancel(kind)
   }
@@ -570,4 +590,9 @@ export function jobFailureReason(error: unknown): string {
 function displayError(error: unknown): string {
   if (error instanceof Error) return error.message
   try { return JSON.stringify(error) } catch { return String(error) }
+}
+
+function sameDispatchWake(pending: ConversationJobPayload | undefined, payload: ConversationJobPayload) {
+  return pending && pending.epoch === payload.epoch && pending.sessionID === payload.sessionID &&
+    pending.reservationID === payload.reservationID && pending.reservationDate === payload.reservationDate
 }

@@ -277,6 +277,44 @@ describe("Conversation Lifecycle job cutover", () => {
     expect(result.retryAt).toBeGreaterThan(Date.now())
   })
 
+  it.each(["matching", "missing", "stale-session", "operator"])("respects the observation deadline for a %s recovery alarm after eviction", async mode => {
+    const stub = env.CONVERSATION.getByName("C1:jobs-recovery-bound-" + mode)
+    const owner = { sessionID: "ses_existing", reservationID: "original", reservationDate: "2026-12-17" }
+    const hold = { reservationID: owner.reservationID, date: owner.reservationDate, dispatched: true }
+    const future = Date.now() + 60_000
+    const prior = await runInDurableObject(stub, async (instance, { storage }) => {
+      await (await instance.fetch(stateRequest())).text()
+      await storage.put("state", {
+        phase: "running", runStartedAt: Date.now(), sessionID: owner.sessionID, budgetReservation: hold, seen: [], pending: {},
+      } satisfies ConversationState)
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      await scheduler.schedule("turn:observe", future, { ...owner, reason: "settlement-paused" })
+      await scheduler.schedule("recovery:wake", future, {
+        ...owner, sessionID: mode === "stale-session" ? "ses_old" : owner.sessionID,
+        reason: mode === "operator" ? "operator-recovery-retry" : "dispatched-turn-recovery",
+      })
+      return scheduler.capability.getPayload("turn:observe")
+    })
+    expect(prior).toMatchObject({ ...owner, dueAt: future })
+    await evictDurableObject(stub)
+    await runInDurableObject(stub, async (instance, { storage }) => {
+      const prompts = { count: 0 }
+      instance.transport = observationTransport(prompts)
+      await (await instance.fetch(stateRequest())).text()
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      if (mode === "stale-session" || mode === "missing") await scheduler.cancel("turn:observe")
+      await driveConversationJobs(instance, storage, ["recovery:wake"])
+      expect(scheduler.has("recovery:wake")).toBe(false)
+      const observation = scheduler.capability.getPayload("turn:observe")
+      if (mode === "operator" || mode === "missing") {
+        expect(observation).toMatchObject({ ...owner, reason: "recovery-wake-observation" })
+        expect(observation?.dueAt).toBeLessThan(future)
+      } else expect(observation).toEqual(mode === "matching" ? prior : undefined)
+      expect((await storage.get<ConversationState>("state"))?.budgetReservation).toEqual(hold)
+      expect(prompts.count).toBe(0)
+    })
+  })
+
   it("observes a dispatched hold without ever replaying its prompt and backs off", async () => {
     const stub = env.CONVERSATION.getByName("C1:jobs-dispatched-no-replay")
     const result = await runInDurableObject(stub, async (instance, runtime) => {

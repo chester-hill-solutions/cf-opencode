@@ -1244,14 +1244,7 @@ export class Conversation extends DurableObject<Env> {
     if (!reservation?.dispatched || reservation.reservationID !== payload.reservationID ||
       reservation.date !== payload.reservationDate) return undefined
     if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-    // This wake only observes/reconciles the already dispatched prompt.
-    if (!(["running", "settling"].includes(state.phase ?? "idle"))) await this.admissions.resumeDispatched(false)
-    await this.scheduler.schedule("turn:observe", Date.now() + POLL_MS, {
-      reservationID: reservation.reservationID,
-      reservationDate: reservation.date,
-      sessionID: state.sessionID,
-      reason: "recovery-wake-observation",
-    })
+    await this.scheduler.restoreDispatchedObservation(payload)
     return undefined
   }
 
