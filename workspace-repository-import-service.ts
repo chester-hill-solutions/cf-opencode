@@ -9,8 +9,10 @@ import { parseWorkspaceIdentity, parseWorkspaceReadiness, type WorkspaceReadines
 import { executeRepositoryAction, WorkspaceRepositoryHost } from "./workspace-repository"
 import { importWorkspaceRepository } from "./workspace-repository-import"
 import { stowWorkspaceRepositoryImportStore } from "./workspace-repository-import-stow"
+import type { WorkspaceObjectAPI } from "./runtime/stow/workspace.mjs"
 
 export interface WorkspaceRepositoryImportScope {
+  publisher?: WorkspaceObjectAPI
   workspace: string
   stateRoot: string
   runDir: string
@@ -151,7 +153,7 @@ async function importForScope(input: ImportRequest, scope: WorkspaceRepositoryIm
   const imported = await importWorkspaceRepository({
     host,
     workspace: scope.workspace,
-    store: stowWorkspaceRepositoryImportStore(readiness),
+    store: stowWorkspaceRepositoryImportStore(readiness, scope.publisher),
   })
   return response(200, {
     schemaVersion: 1,

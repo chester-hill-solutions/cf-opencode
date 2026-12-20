@@ -247,7 +247,7 @@ function nextClock(clock: TurnDeadlineClock, sample: TurnDeadlineSample, expired
   return next
 }
 
-/** Only a complete, sequential sample from the same dispatch may advance the durable clock. */
+/** Sessionless samples only. Live runtime counts cannot prove ordered wait continuity. */
 export async function advanceTurnDeadlineClock(
   storage: ConversationTransactionStorage, binding: TurnDeadlineBinding, sample: unknown,
 ) {
@@ -257,7 +257,7 @@ export async function advanceTurnDeadlineClock(
     const current = await currentClock(tx, binding)
     if (!current) return undefined
     const { clock, state } = current
-    if (clock.history) throw new RangeError("Expected ordered wait receipts")
+    if (state.sessionID !== undefined || clock.history) throw new RangeError("Expected ordered wait receipts")
     if (replay(clock, parsed.data)) return clock
     const preview = previewTurnDeadline(state, parsed.data.atMs, clock)
     if (!preview) return undefined

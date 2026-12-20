@@ -1,11 +1,39 @@
 import { strict as assert } from "node:assert"
+import { isDeepStrictEqual } from "node:util"
+import { readFileSync, writeFileSync } from "node:fs"
 import { get, request as httpRequest, type IncomingMessage } from "node:http"
 import { createConnection } from "node:net"
+import { join } from "node:path"
+import { offlineCapabilities } from "./diagnostics"
 import { fixtureConversationKey, type FixtureProfile } from "./fixture"
 
 export const loopbackAddress = "127.0.0.1:8787"
 export const loopbackOrigin = "http://" + loopbackAddress
 const authority = { host: "127.0.0.1", port: 8787 }
+
+/** Inspect a quiescent installation. Never include actual command output in assertion failures. */
+export function inspectEvidence(root: string, inspect: (expectedExit?: 1) => unknown) {
+  const marker = join(root, "state/data-version")
+  const database = join(root, "state/workspace-tools.sqlite")
+  const original = readFileSync(marker)
+  const before = readFileSync(database)
+  const healthy = { ok: true, errors: [], database: "private", capabilities: offlineCapabilities, dependencies: [] }
+  assert.ok(isDeepStrictEqual(inspect(), healthy), "Unexpected offline installation profile")
+
+  // Stay below the 32-byte limit so the parser actually reads the canaries.
+  const malformed = "customer:fake ska_v1_synthetic"
+  try {
+    writeFileSync(marker, malformed)
+    const refused = {
+      ok: false, errors: ["Check state ownership, directory mode 0700 and the private data-version marker."],
+      capabilities: { enabled: [], disabled: [] }, dependencies: [],
+    }
+    assert.ok(isDeepStrictEqual(inspect(1), refused), "Expected only the public marker diagnostic")
+    assert.ok(readFileSync(marker, "utf8") === malformed, "Inspection changed the invalid marker")
+    assert.ok(readFileSync(database).equals(before), "Inspection changed the database")
+  } finally { writeFileSync(marker, original) }
+  console.log(JSON.stringify({ inspect: "invalid marker redacted", ...healthy.capabilities, dependencies: [] }))
+}
 
 export function health(headers: Record<string, string>) {
   return new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {

@@ -19,6 +19,7 @@ import {
   githubConsentPath,
   parseAgentConsentInput,
   parseGithubConsentDecision,
+  type AgentConsentInput,
   type GithubConsentCommand,
   type GithubConsentCommandAction,
 } from "./agent-credential-consent"
@@ -120,34 +121,34 @@ export async function handleAgentCredentialConsent(input: {
     agentScope: session.agentScope,
     expiresAt: Math.min(session.expiresAt, Date.now() + 30_000),
   }
-  let action: GithubConsentCommandAction
+  return sendConsent(input.env, agent, authority, agentAction(parsed, session.expiresAt))
+}
+
+function agentAction(parsed: AgentConsentInput, sessionExpiresAt: number): GithubConsentCommandAction {
   switch (parsed.action) {
+    case "discover":
+      return { method: "CONSENT_DISCOVER" }
     case "request":
-      action = {
+      return {
         method: "CONSENT_REQUEST",
-        sessionExpiresAt: session.expiresAt,
+        sessionExpiresAt,
         ref: parsed.ref,
         operation: parsed.operation,
         resource: parsed.resource,
         requestId: consentRequestId(),
       }
-      break
     case "status":
-      action = { method: "CONSENT_STATUS", requestId: parsed.requestId }
-      break
+      return { method: "CONSENT_STATUS", requestId: parsed.requestId }
     case "use":
-      action = {
+      return {
         method: "CONSENT_USE",
         requestId: parsed.requestId,
         operationId: parsed.operationId,
         attemptId: consentAttemptId(),
       }
-      break
     case "release":
-      action = { method: "CONSENT_RELEASE", requestId: parsed.requestId }
-      break
+      return { method: "CONSENT_RELEASE", requestId: parsed.requestId }
   }
-  return sendConsent(input.env, agent, authority, action)
 }
 
 export { agentCredentialConsentPath, captureCredentialConsentSession }

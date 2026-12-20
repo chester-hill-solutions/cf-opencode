@@ -3,7 +3,7 @@ import {
   decoder, digest, equal, fail, hex, isRecord, jsonBytes, normalizedEdits,
 } from "./workspace-format.mjs"
 import {
-  currentRevision, encodeHead, getHead, isMissingObject, isPrecondition, makeManifest, readManifest,
+  assertWorkspacePublisher, currentRevision, encodeHead, getHead, isMissingObject, isPrecondition, makeManifest, readManifest,
   readWorkspaceRevision, stageRevision, validateManifest, validateNativePublication, validateWriterState,
   verifiedAncestry, verifyRevisionBlobLengths,
 } from "./workspace-core.mjs"
@@ -42,11 +42,12 @@ async function mutateWriterState(api, mutate) {
   for (let attempt = 0; attempt < 128; attempt++) {
     const head = await getHead(api)
     const state = structuredClone(head.writers)
-    const decision = mutate(state, head)
+    const decision = await mutate(state, head)
     if (!decision.changed) return { ...decision, head }
     validateWriterState(state)
+    const nextHead = encodeHead(api, head.revisionID, state)
     try {
-      await api.put(HEAD_KEY, encodeHead(head.revisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+      await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
       return { ...decision, head: { ...head, writers: state } }
     } catch (error) {
       if (isPrecondition(api, error)) continue
@@ -72,10 +73,10 @@ function allocateOwner(state, request) {
 export async function reserveWorkspaceWriter(api, input, { onlyIfIdle = false } = {}) {
   const request = normalizeWriterRequest(input)
   for (let attempt = 0; attempt < 128; attempt++) {
-    // This lookup deliberately follows the head read on every CAS attempt. A
-    // cancellation writes its immutable intent, then changes the head ETag.
+    // This lookup deliberately follows the head read on every CAS attempt.
+    // Cancellation is either in this HEAD or archived before its replacement.
     const head = await getHead(api)
-    const cancel = request.kind === "native" ? await readNativeCancellation(api, request) : undefined
+    const cancel = request.kind === "native" ? await readNativeCancellation(api, request, head.writers) : undefined
     const completed = head.writers.completed.find(row => row.request.jobID === request.jobID)
     if (completed) {
       if (!sameWriterRequest(completed.request, request)) fail("writer job ID was reused with different intent")
@@ -145,8 +146,9 @@ async function settledNativeReservation(api, request) {
 
 async function writeWriterReservation(api, head, state, result) {
   validateWriterState(state)
+  const nextHead = encodeHead(api, head.revisionID, state)
   try {
-    await api.put(HEAD_KEY, encodeHead(head.revisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+    await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
     return result
   } catch (error) {
     if (isPrecondition(api, error)) return undefined
@@ -187,6 +189,7 @@ async function readCancelObject(api, prefix, request, { withResult = false } = {
 }
 
 async function persistCancelObject(api, prefix, request, result = undefined) {
+  assertWorkspacePublisher(api, (await getHead(api)).writers)
   const record = cancelRecord(request, result)
   const bytes = jsonBytes(record)
   try {
@@ -200,7 +203,11 @@ async function persistCancelObject(api, prefix, request, result = undefined) {
   }
 }
 
-async function readNativeCancellation(api, request) {
+async function readNativeCancellation(api, request, state) {
+  if (state.lastCancelled?.jobID === request.jobID) {
+    if (!sameWriterRequest(state.lastCancelled, request)) fail("native cancellation identity changed")
+    return { status: "cancelled" }
+  }
   const decision = await readCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, request, { withResult: true })
   const intent = await readCancelObject(api, WRITER_CANCEL_INTENT_PREFIX, request)
   if (decision && !intent) fail("native cancellation decision lacks its intent barrier")
@@ -222,7 +229,7 @@ export async function cancelUnissuedNativeWorkspaceWriter(api, input) {
   }
   const request = normalizeWriterRequest({ ...input, kind: "native" })
   const head = await getHead(api)
-  const decided = await readNativeCancellation(api, request)
+  const decided = await readNativeCancellation(api, request, head.writers)
   const prior = head.writers.completed.find(row => row.request.jobID === request.jobID)
   if (prior) {
     if (!sameWriterRequest(prior.request, request)) fail("writer job ID was reused with different intent")
@@ -255,8 +262,18 @@ export async function cancelUnissuedNativeWorkspaceWriter(api, input) {
     return { status: "cancelled" }
   }
 
-  await persistCancelObject(api, WRITER_CANCEL_INTENT_PREFIX, request)
-  const outcome = await mutateWriterState(api, (state, current) => {
+  // Legacy stores retain their original intent-first protocol. For a pinned
+  // publisher the removal and its tombstone must win the SAME HEAD comparison:
+  // even an in-flight write must not block a successor that won takeover.
+  assertWorkspacePublisher(api, head.writers)
+  if (!head.writers.publisher) await persistCancelObject(api, WRITER_CANCEL_INTENT_PREFIX, request)
+  const outcome = await mutateWriterState(api, async (state, current) => {
+    assertWorkspacePublisher(api, state)
+    if (state.publisher) {
+      const priorDecision = await readNativeCancellation(api, request, state)
+      if (priorDecision?.status === "cancelled") return { changed: false, value: priorDecision }
+      if (priorDecision?.status === "settled") fail("settled native writer cannot be cancelled")
+    }
     const completed = state.completed.find(row => row.request.jobID === request.jobID)
     if (completed) {
       if (!sameWriterRequest(completed.request, request)) fail("writer job ID was reused with different intent")
@@ -273,15 +290,24 @@ export async function cancelUnissuedNativeWorkspaceWriter(api, input) {
     if (active) state.owner = null
     if (index >= 0) state.queue.splice(index, 1)
     if (active) promoteQueuedWriter(state, current.revisionID)
-    // A no-op state change still advances the ETag and fences delayed CAS
-    // attempts that observed the head before the immutable intent was written.
+    if (state.publisher) {
+      // One bounded slot. Archive only an already committed decision before
+      // displacing it. A crash mid-archive leaves the HEAD tombstone intact.
+      if (state.lastCancelled) {
+        await persistCancelObject(api, WRITER_CANCEL_INTENT_PREFIX, state.lastCancelled)
+        await persistCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, state.lastCancelled, { status: "cancelled" })
+      }
+      state.lastCancelled = writerRequestFields(request)
+    }
     return { changed: true, value: { status: "cancelled" } }
   })
   if (outcome.value.status !== "cancelled") {
-    await persistCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, request, { status: "settled" })
+    if (!head.writers.publisher || decided?.status === "pending") {
+      await persistCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, request, { status: "settled" })
+    }
     fail("settled native writer cannot be cancelled")
   }
-  await persistCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, request, { status: "cancelled" })
+  if (!head.writers.publisher) await persistCancelObject(api, WRITER_CANCEL_DECISION_PREFIX, request, { status: "cancelled" })
   await drainWorkspaceWriters(api)
   return { status: "cancelled" }
 }
@@ -552,8 +578,9 @@ async function fastPublishLightCandidate(api, request, candidate) {
   state.completed.push({ request: writerRequestFields(request), fence, result, stopEvidenceSHA256: null, outputFilesSHA256: null })
   if (state.completed.length > WRITER_MAX_RECEIPTS) state.completed.splice(0, state.completed.length - WRITER_MAX_RECEIPTS)
   validateWriterState(state)
+  const nextHead = encodeHead(api, request.candidateRevisionID, state)
   try {
-    await api.put(HEAD_KEY, encodeHead(request.candidateRevisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+    await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
     return result
   } catch (error) {
     if (isPrecondition(api, error)) return undefined
@@ -581,7 +608,7 @@ async function commitOwnedLightCandidate(api, owner, candidate) {
       if (relation === "parent-behind") return writerPublicResult(owner, "conflict", head.revisionID)
       return writerPublicResult(owner, "unknown", head.revisionID)
     }
-    const nextHead = encodeHead(owner.candidateRevisionID, head.writers)
+    const nextHead = encodeHead(api, owner.candidateRevisionID, head.writers)
     try {
       await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
       return writerPublicResult(owner, "committed")
@@ -737,6 +764,7 @@ async function persistFailureMarker(api, request, fence, proof) {
 }
 
 async function persistNativeFailureRecord(api, record) {
+  assertWorkspacePublisher(api, (await getHead(api)).writers)
   const bytes = jsonBytes(record)
   try {
     await api.put(WRITER_FAILURE_PREFIX + record.request.jobID, bytes, { ifNoneMatch: "*", contentType: "application/json" })

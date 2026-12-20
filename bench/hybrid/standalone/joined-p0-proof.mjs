@@ -150,11 +150,12 @@ async function readJoinedReceipt(authority, identity, binding, pin, access) {
   return { operation, selection, check, source: { snapshot, captured: Buffer.from(patch, "base64") }, costUSD: observed.result.costUSD }
 }
 
-async function reviewRecoveredPatch(read, selection, captured) {
+async function reviewRecoveredPatch(read, selection, captured, recovered) {
   let current = selection.reviewer
   const decide = reviewCodingEvidence(selection, () => current)
   const evidence = async () => {
-    const { operation, source, check, costUSD } = await read()
+    const { operation, source, check, costUSD, selection: observed } = await read()
+    assert.deepEqual(observed, recovered, "Recovered selection changed")
     const { identity, pin } = operation.effects[0].result
     assert.equal(identity.key, selection.scope)
     return {
@@ -458,7 +459,21 @@ export async function runJoinedP0Proof() {
     }), /Missing or inconsistent usage source/)
     const associationsBefore = await admitted.client.associations()
     const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, check)
-    const decision = await reviewRecoveredPatch(read, reviewSelection, source.captured)
+    // Swap only the retained edit on the verdict read, after cold Stow verification.
+    for (const change of [{ revisionID: later }, { parentRevision: later }]) {
+      const substituted = () => read(reviewSelection.reviewer, identity.key, {
+        ...authority,
+        async readOperationReceipt(...args) {
+          const row = structuredClone(await authority.readOperationReceipt(...args))
+          const edit = row.effects.find(effect => effect.kind === "workspace-edit")
+          Object.assign(edit.result.selection, change)
+          edit.resultDigest = digestValue(edit.result)
+          return row
+        },
+      })
+      await assert.rejects(reviewRecoveredPatch(substituted, reviewSelection, source.captured, selection), /Recovered selection changed/)
+    }
+    const decision = await reviewRecoveredPatch(read, reviewSelection, source.captured, selection)
     assert.equal(decision.patch, check.patch)
     currentVerifier = { ...verifier, status: "revoked" }
     await assert.rejects(read(), /Verifier revoked/)
@@ -467,7 +482,8 @@ export async function runJoinedP0Proof() {
     currentVerifier = verifier
     assert.equal(prompt.counters().dispatches, 1)
     const verdictPath = join(scratch, "review-decision.json")
-    const record = { ...decision, operationID, revisionID: selection.revisionID }
+    const { approvalSHA256, turnID } = operation.effects[0].result.identity
+    const record = { ...decision, approvalSHA256, turnID, ...selection }
     await writeFile(verdictPath, JSON.stringify(record), { flag: "wx", mode: 0o600 })
     await verifyAssociationChange(resolver, identity, receipt, source, selection)
     const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
@@ -724,7 +740,7 @@ export async function runJoinedP0Proof() {
       scope: "synthetic local joined fixture only; no deployed host, controller authority, independent signer or gate transition",
       baseRevision: pilot.expectedBaseCommit,
       binding: {
-        objectiveID: pilot.runID, objectiveRevision: plan.objectiveRevision, criteria, goal: plan.goal,
+        objectiveID: pilot.runID, objectiveRevision: plan.objectiveRevision, turnID: plan.turnID, criteria, goal: plan.goal,
         assignment: plan.assignment, approvalSHA256: plan.approvalSHA256, conversationKey: plan.key,
         creator: plan.creator, ownerHash: plan.ownerHash, tenantID: pilot.tenantID, agentID: pilot.agentID,
         repository: pilot.repository, branch: plan.branch, baseCommit: receipt.baseCommit,
@@ -732,7 +748,7 @@ export async function runJoinedP0Proof() {
       },
       selection, headAfterAdvance: later, publication, promptDispatches: prompt.counters().dispatches,
       codingDecision: {
-        ...decision, changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
+        ...history, changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
         historicalRevision: history.revisionID !== pendingCandidate, historicalVerdict: history.verdict,
       },
       independentRead: {

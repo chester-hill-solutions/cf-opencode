@@ -2,15 +2,23 @@ import { expect, test } from "bun:test"
 import { startupBrief } from "../startup/brief.ts"
 import {
   CREDENTIAL_CONSENT_ACTIONS,
+  CREDENTIAL_CONSENT_DISCOVER_STATES,
   GITHUB_REPOSITORY_INSPECTION_OPERATION,
   GITHUB_REPOSITORY_INSPECTION_REFERENCE,
+  GITHUB_SETUP_PATH,
   credentialConsentRequest,
   credentialConsentSpec,
   type CredentialConsentInput,
 } from "./credential-consent-spec.ts"
 
-test("maps only request, status, use and release to the fixed Worker contract", () => {
-  expect(CREDENTIAL_CONSENT_ACTIONS).toEqual(["request", "status", "use", "release"])
+test("maps only discover, request, status, use and release to the fixed Worker contract", () => {
+  expect(CREDENTIAL_CONSENT_ACTIONS).toEqual(["discover", "request", "status", "use", "release"])
+  expect(CREDENTIAL_CONSENT_DISCOVER_STATES).toEqual(["missing", "expired", "approval_required"])
+  expect(GITHUB_SETUP_PATH).toBe("/settings/#github")
+  expect(credentialConsentRequest({ action: "discover" })).toEqual({ action: "discover" })
+  expect(credentialConsentRequest({
+    action: "discover", repository: "example/repo", requestId: "req_1", operationId: "op_1",
+  } as CredentialConsentInput)).toEqual({ action: "discover" })
   expect(credentialConsentRequest({ action: "request", repository: "Example/Project" })).toEqual({
     action: "request",
     ref: GITHUB_REPOSITORY_INSPECTION_REFERENCE,

@@ -26,9 +26,9 @@ function parseFrame(frame: string) {
   return message
 }
 
-export function createSseParser(onMessage: (message: SseMessage) => void): (chunk: string) => void {
+export function createSseParser(onMessage: (message: SseMessage) => void) {
   let buffer = ""
-  return (chunk: string) => {
+  function parse(chunk: string) {
     // Normalize after appending so a CRLF split between chunks is preserved.
     buffer = (buffer + chunk).replace(/\r\n/g, "\n")
     let index: number
@@ -39,4 +39,9 @@ export function createSseParser(onMessage: (message: SseMessage) => void): (chun
       if (message.event || message.data !== undefined) onMessage(message)
     }
   }
+  // Only a caller that knows the input is complete should opt in. A lost connection can truncate a frame.
+  function flush() {
+    if (buffer) parse(buffer.endsWith("\n") ? "\n" : "\n\n")
+  }
+  return Object.assign(parse, { flush })
 }

@@ -144,6 +144,19 @@ function replay(actor: Authority, date: string, mode: ReplayMode) {
   })
 }
 
+async function raceLateUsage(actor: Authority, owner: ReleaseUsageInput) {
+  const report = { conversationID: owner.conversationID, date: owner.date, sourceID, ...message, ...amounts }
+  // Use a retained day so the replay reaches source identity validation.
+  const previousDay = new Date(Date.parse(owner.date) - 86_400_000).toISOString().slice(0, 10)
+  await actor.restart()
+  const before = await actor.rows()
+  qualificationLedger(before, owner, "settled")
+  await post(actor, "", { ...report, date: previousDay, costUSD: 0.2 }, 409)
+  assertNoAccountingWrite(before, await actor.rows())
+  await Promise.all([post(actor, "", report), post(actor, "", report), post(actor, "/release", owner)])
+  await actor.restart()
+}
+
 // Adapter qualification only. Generation fencing belongs before /usage: the
 // Settings report has no generation. A duplicate is not proof of that fence.
 export async function exerciseAccounting(open: (name: string, key: string) => Promise<Authority>) {
@@ -165,8 +178,7 @@ export async function exerciseAccounting(open: (name: string, key: string) => Pr
   assertNoAccountingWrite(before, await first.rows())
   qualificationLedger(before, owner, "reported")
   await post(first, "/release", owner)
-  await post(first, "", { conversationID: owner.conversationID, date: owner.date, sourceID, ...message, ...amounts })
-  await post(first, "/release", owner)
+  await raceLateUsage(first, owner)
   await other.restart()
   return [
     qualificationLedger(await first.rows(), owner, "settled"),

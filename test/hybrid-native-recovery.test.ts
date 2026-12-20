@@ -4,7 +4,7 @@ import { expect, it } from "vitest"
 import { registeredTools } from "../bench/hybrid/harness/scoped-tool-fixture"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../src/conversation/workspace-file-tools"
 import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObjects, type WorkspaceCheckpoint } from "../bench/hybrid/storage/backup.mjs"
-import { readReview } from "../src/conversation/workspace-review"
+import type { WorkspaceReview } from "../src/workspace-review"
 import { matchesReviewHead } from "../src/conversation/workspace-review-selection"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
 import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
@@ -174,14 +174,20 @@ async function nativeResult(host: StowNativeWriterHost, requestID: string) {
 }
 
 async function reviewAt({ source, binding }: Pick<Workspace, "source" | "binding">, revisionID: string) {
-  const review = await readReview(binding, {
-    async reviewHead(selected) {
-      const current = await source.head(selected)
-      expect(current.revisionID).toBe(revisionID)
-      return { commit: current.commit, tree: current.tree, observedAt: Date.now() }
-    },
-    list: async () => [],
-  }, { get: async () => { throw new Error("No retained check execution") } })
+  const stub = env.CONVERSATION.getByName(crypto.randomUUID())
+  const review = await runInDurableObject(stub, async (instance, state) => {
+    const store = new ConversationStore(state.storage)
+    const { repository, baseBranch, workingBranch, bindingID } = binding
+    await store.selectWorkspaceRepository({ repository, baseBranch, workingBranch }, bindingID)
+    expect(await store.acknowledgeWorkspaceRepository(binding)).toBe(true)
+    const { workspaceChecks: checks } = instance as unknown as { workspaceChecks: { options: { embeddedSource?: StowWorkspaceCheckSource } } }
+    checks.options.embeddedSource = source
+    const response = await instance.fetch(new Request("https://conversation/workspace/review"))
+    expect(response.status).toBe(200)
+    return response.json<WorkspaceReview>()
+  })
+  const { commit, tree } = await source.snapshot(revisionID, binding)
+  expect(review.head).toMatchObject({ commit, tree })
   expect(review.repository?.bindingID).toBe(binding.bindingID)
   // A successful writer receipt is not an independent check on the output.
   expect(review.checks).toEqual([])

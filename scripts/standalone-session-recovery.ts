@@ -238,6 +238,24 @@ function observationOwner(state: ConversationState) {
   }
 }
 
+/** Restore the observation intent, never pump a different turn or bypass a pending retry. */
+export async function recoverObservation(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
+  if (due.kind !== "recovery:wake" || due.time > Date.now()) return false
+  return storage.transaction(async tx => {
+    const state = await currentWakeState(tx, due)
+    // Undispatched admissions belong to the admission dispatcher.
+    if (!state?.budgetReservation?.dispatched) return false
+    const jobs = standaloneSessionJobs(tx)
+    const owner = observationOwner(state)
+    await jobs.acknowledge(due.kind, due.token)
+    if (!owner.sessionID || !owner.reservationID || !owner.reservationDate || !sameConversationJobOwner(due.payload, owner)) return false
+    const pending = (await jobs.pending()).find(wake => wake.kind === "turn:observe")
+    if (pending && sameConversationJobOwner(pending.payload, owner)) return false
+    await jobs.observe(Date.now(), { ...owner, reason: "dispatched-turn-recovery" })
+    return true
+  })
+}
+
 async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
   const tokenCurrent = await currentWake(tx, due)
   const state = tokenCurrent ? await new ConversationStore(tx).recoveryState() : undefined

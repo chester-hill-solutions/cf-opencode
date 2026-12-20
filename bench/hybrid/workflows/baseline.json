@@ -25,7 +25,7 @@
     "src/api-key-http.ts": "b43d6392f53d0300b9beb305",
     "src/agent-provider-route.ts": "2871d060578931316f73f647",
     "src/provider-channel/keys.ts": "4755aca9234d8e7fb7008413",
-    "src/agent-github.ts": "bec8013a099cbd5867181f47",
+    "src/agent-github.ts": "254d5a02fe7be84065c928df",
     "src/objective-route.ts": "c32772020676c68f926f9ddb",
     "src/slack-ingress.ts": "8ab67154d10ac4d5fba3c7e0",
     "src/index-messages.ts": "f47c191bf162e7a36db91ebe",
@@ -79,8 +79,8 @@
     "src/provider-channel/modes.ts": "832326dc884cf6dca075731c",
     "src/conversation/workspace-github-ci.ts": "c28540d659e39d240e7f648e",
     "src/conversation/workspace-check-dispatcher.ts": "d2365166e4b50e6596fdb540",
-    "src/agent-credential-consent-route.ts": "e05eb210a2b2cb0612cc6844",
-    "src/agent-credential-consent.ts": "04314955e4c707008fe8a06e"
+    "src/agent-credential-consent-route.ts": "357b1e7c1e0e04114abb5c18",
+    "src/agent-credential-consent.ts": "650d669be9d07cd1debee736"
   },
   "obligations": {
     "delegate": "bc112e53174dca8b369c069f",

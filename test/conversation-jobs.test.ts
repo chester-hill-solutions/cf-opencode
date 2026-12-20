@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
+import type { ConversationScheduler, ConversationSchedulerOptions } from "../src/conversation/scheduler"
 import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
@@ -88,6 +89,38 @@ describe("Conversation Lifecycle job cutover", () => {
       ).toArray()[0]
     })
     expect(row).toMatchObject({ id: "recovery:wake", fn: "recoveryWake", capability: "conversation-jobs" })
+  })
+
+  it("replaces a distant recovery wake after eviction and dispatches only the earlier intent", async () => {
+    const stub = env.CONVERSATION.getByName("C1:jobs-distant-replacement")
+    const distant = Date.now() + 2 ** 31
+    await runInDurableObject(stub, async (instance, runtime) => {
+      await (await instance.fetch(stateRequest())).text()
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      await scheduler.schedule("recovery:wake", distant)
+      await instance.alarm()
+      expect(scheduler.capability.getPayload("recovery:wake")?.dueAt).toBe(distant)
+      expect(await runtime.storage.getAlarm()).toBe(distant)
+    })
+    await evictDurableObject(stub)
+    const deliveries: Array<number | undefined> = []
+    const due = await runInDurableObject(stub, async instance => {
+      await (await instance.fetch(stateRequest())).text()
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      expect(scheduler.capability.getPayload("recovery:wake")?.dueAt).toBe(distant)
+      const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
+      options.work.recoveryWake = async payload => { deliveries.push(payload.dueAt); return undefined }
+      const replacement = Date.now() + 10
+      await scheduler.schedule("recovery:wake", replacement)
+      return replacement
+    })
+    await vi.waitFor(() => expect(deliveries).toEqual([due]))
+    await runInDurableObject(stub, async instance => {
+      await instance.alarm()
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      expect(scheduler.has("recovery:wake")).toBe(false)
+    })
+    expect(deliveries).toEqual([due])
   })
 
   it("does not run a future queued admission when an alarm is invoked early", async () => {
