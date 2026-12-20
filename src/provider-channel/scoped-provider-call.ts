@@ -12,6 +12,21 @@ export type ScopedProviderCall = Readonly<{
   revision: number
 }>
 
+/** One authorization per outbound effect, even with competing callers. */
+export function scopedProviderSend(scope: ScopedProviderCall, authorize: (scope: ScopedProviderCall) => Promise<boolean>) {
+  let checked = false
+  let allowed = false
+  return {
+    allowed: () => allowed,
+    async beforeSend() {
+      if (checked) return false
+      checked = true
+      allowed = await authorize(scope).catch(() => false)
+      return allowed
+    },
+  }
+}
+
 export type ProviderAttemptOutcome<Result> =
   | { outcome: "reported"; result: Result; charge: Charge }
   | { outcome: "rejected" | "unknown" }
@@ -41,16 +56,9 @@ export async function runScopedProviderCall<Hold, Result>(input: {
   const reserved = await input.reserve(scope)
   if (reserved.kind === "refused") return { outcome: "refused", status: reserved.status }
 
-  let checked = false
-  let allowed = false
-  const beforeSend = async () => {
-    if (checked) return false
-    checked = true
-    allowed = await input.beforeSend(scope).catch(() => false)
-    return allowed
-  }
-  const outcome = await input.infer(scope, beforeSend)
-  if (outcome.outcome === "unknown" || (outcome.outcome === "reported" && (!checked || !allowed))) {
+  const gate = scopedProviderSend(scope, input.beforeSend)
+  const outcome = await input.infer(scope, gate.beforeSend)
+  if (outcome.outcome === "unknown" || (outcome.outcome === "reported" && !gate.allowed())) {
     return { outcome: "unknown" }
   }
 

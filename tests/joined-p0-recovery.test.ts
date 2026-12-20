@@ -12,6 +12,9 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   })
   expect(proof.binding.bindingSHA256).toMatch(/^[0-9a-f]{64}$/)
   expect(proof.selection.operationID).toMatch(/:patch_contract$/)
+  expect(proof.promptDispatches).toBe(1)
+  expect(proof.publication).toMatchObject({ operationID: proof.selection.operationID, attempts: 1 })
+  expect(proof.publication.generation).toBeGreaterThan(0)
   expect(proof.selection.parentRevision).not.toBe(proof.selection.revisionID)
   expect(proof.headAfterAdvance).not.toBe(proof.selection.revisionID)
 

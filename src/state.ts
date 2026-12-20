@@ -309,10 +309,11 @@ export class ConversationStore {
   }
 
   /** Merge fields into the latest state instead of writing a stale snapshot. */
-  async patch(patch: Partial<ConversationState>): Promise<ConversationState> {
+  async patch(patch: Partial<ConversationState>, guard?: (current: Readonly<ConversationState>) => boolean): Promise<ConversationState> {
     if (Object.hasOwn(patch, "slackControlHistory")) throw new Error("Slack control provenance requires a claimed control event")
     if (Object.hasOwn(patch, "workspaceRepository") || Object.hasOwn(patch, "workspaceRepositoryImport")) throw new WorkspaceRepositoryConflictError()
     return this.transact((state) => {
+      if (guard && !guard(state)) throw new Error("Conversation state changed before patch")
       const next = { ...state, ...patch }
       return { next, result: next }
     })

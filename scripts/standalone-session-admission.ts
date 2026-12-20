@@ -9,7 +9,7 @@ import { ConversationMessagePipeline } from "../src/conversation/message-pipelin
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
-  AdmissionStore, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
+  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
   recoverObservation, retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
@@ -100,6 +100,7 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  providerDispatch(): StandaloneProviderDispatch | undefined
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
   /** Never claims an unowned store or admits a missing request. */
@@ -425,8 +426,11 @@ async function createSessionHost(
   }
   const deliver = async (event: ConversationEvent) => { if (!state.closed) await options.delivery.event(event) }
   const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
-  const prompt = async (sessionID: string, text: string, operationID: string) => {
+  const provider = providerDispatch(options.conversationID, fence.generation, () => !state.closed,
+    (read, active) => handle.transaction(read, active, fence))
+  const prompt: ConversationAdmissionsOptions["prompt"] = async (...[sessionID, text, operationID, , date]) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
+    provider.issued(sessionID, operationID, date)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
@@ -613,7 +617,7 @@ async function createSessionHost(
       if ((await options.openCode.getSession(sessionID)).id !== sessionID) return false
       const baseline = await sessions.baseline(sessionID)
       if (!await budget.markDispatched(claim.hold, baseline, { queueID: claim.head.id })) return false
-      await prompt(sessionID, claim.head.text, claim.hold.reservationID)
+      await prompt(sessionID, claim.head.text, claim.hold.reservationID, "http", claim.hold.date)
     } catch {
       // Before the marker, keep the retry. After it, only observation may reconcile.
       return false
@@ -684,6 +688,7 @@ async function createSessionHost(
   }
   return {
     isLive: () => !state.closed,
+    providerDispatch: provider.current,
     async replay(input) {
       if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
         return badRequest("conversation unavailable", 404)

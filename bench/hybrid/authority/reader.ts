@@ -123,15 +123,19 @@ function accounting({ seal, check }: Records) {
   return settledCalls === 3 && check.completed && check.pass === (status === "verified-local")
 }
 
-function verifiedRecords(input: unknown, verifierInput: TrustedVerifierIdentity) {
+export function requireVerifier(pin: Pick<TrustedVerifierIdentity, "checker" | "publicKey">, verifierInput: TrustedVerifierIdentity) {
   const verifier = trustedVerifier.parse(verifierInput)
   if (verifier.status !== "active") throw new Error("Verifier revoked")
+  if (pin.checker !== verifier.checker || pin.publicKey !== verifier.publicKey) {
+    throw new Error("Verifier substitution")
+  }
+}
+
+function verifiedRecords(input: unknown, verifierInput: TrustedVerifierIdentity) {
   const parsed = records.safeParse(input)
   if (!parsed.success) throw new Error("Missing or malformed coding evidence")
   const rows = parsed.data
-  if (rows.pin.checker !== verifier.checker || rows.pin.publicKey !== verifier.publicKey) {
-    throw new Error("Verifier substitution")
-  }
+  requireVerifier(rows.pin, verifierInput)
   return rows
 }
 

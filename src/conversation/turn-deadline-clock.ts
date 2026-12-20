@@ -32,6 +32,7 @@ const clockSchema = z.strictObject({
     warnAfterMs: duration.nullable(), steerAfterMs: duration.nullable(), stopAfterMs: duration, wallAfterMs: duration,
   }),
   previousNowMs: time, completedWaitMs: count, history: waitHistory.optional(),
+  waitHistoryVersion: z.literal(1).optional(),
   waiting: z.strictObject({ kind: z.enum(["question", "approval"]), sinceMs: time }).optional(),
 })
 
@@ -287,7 +288,9 @@ function waitCounts(changes: z.infer<typeof waitChange>[]) {
 
 function consistentHistory(clock: TurnDeadlineClock, sessionID?: string) {
   const { history } = clock
-  if (!history) return true
+  // Once lifecycle receipts have been used, their absence is evidence loss,
+  // not a legacy sample-only clock. Keep that distinction across eviction.
+  if (!history) return clock.waitHistoryVersion === undefined
   const { changes } = history
   const counts = waitCounts(changes)
   return history.sessionID === sessionID && changes.length === clock.version &&
@@ -318,7 +321,7 @@ export async function recordTurnWait(storage: ConversationTransactionStorage, in
     const preview = previewTurnDeadline(state, receipt.atMs, clock)
     if (!preview) return undefined
     const sample = { complete: true as const, version: receipt.sequence, atMs: receipt.atMs, ...waitCounts(history.changes) }
-    const next = { ...nextClock(clock, sample, preview.due === "stop"), history }
+    const next = { ...nextClock(clock, sample, preview.due === "stop"), waitHistoryVersion: 1 as const, history }
     await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
     return next
   })
