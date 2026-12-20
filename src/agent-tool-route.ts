@@ -14,7 +14,7 @@ import { WORKSPACE_STATUS_AGENT_PATH } from "./workspace-access"
 const CREDENTIAL_USE_API = "/api/agent/credential-use"
 const AGENT_PATHS = new Set([
   "/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat", "/api/agent/commit",
-  CREDENTIAL_USE_API, agentCredentialConsentApiPath, `/api${WORKSPACE_STATUS_AGENT_PATH}`,
+  "/api/agent/credential-use", agentCredentialConsentApiPath, `/api${WORKSPACE_STATUS_AGENT_PATH}`,
 ])
 
 export function isAgentToolRoute(path: string): boolean {

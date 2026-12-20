@@ -74,12 +74,12 @@
     "src/workspace-features.ts": "3ce9a47fab0f449ec622379f",
     "src/worker-routes.ts": "0a650780383a3798a9d06762",
     "src/agent-name-route.ts": "95066d55a3a35591094b1b9f",
-    "src/agent-tool-route.ts": "2f72226d8ab3a8175a7f619f",
+    "src/agent-tool-route.ts": "6c5d7427ea139f411e456240",
     "src/provider-channel/routes.ts": "dbaff096e657386d80748f70",
     "src/provider-channel/modes.ts": "832326dc884cf6dca075731c",
     "src/conversation/workspace-github-ci.ts": "c28540d659e39d240e7f648e",
     "src/conversation/workspace-check-dispatcher.ts": "d2365166e4b50e6596fdb540",
-    "src/agent-credential-consent-route.ts": "357b1e7c1e0e04114abb5c18",
+    "src/agent-credential-consent-route.ts": "4e8046fb3835c58c7acf0d5e",
     "src/agent-credential-consent.ts": "650d669be9d07cd1debee736"
   },
   "obligations": {

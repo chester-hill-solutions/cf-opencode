@@ -79,6 +79,12 @@ off; pausing requires the exact string `"paused"`.
   `ABOITEAU_GITHUB_CONSENT=1` only in active mode; paused and off new starts
   do not receive the pilot tool opt-in. Already-running containers are covered
   by the Worker gate.
+- **Reviewed workflow inventory:** `bench/hybrid/workflows/baseline.json`
+  updates only the reviewed routing signatures for the changed route guard
+  files `src/agent-tool-route.ts` and
+  `src/agent-credential-consent-route.ts`. The #482 inventory remains at the
+  same 415 source entries / 52 workflows and the scoped conformance smoke
+  passes on both workerd and Bun.
 
 ## Operator sequence
 
@@ -164,6 +170,9 @@ All commands run in `/Users/ladmin/WebProjects/cf-vault-pause`:
 | `bun run check:quality` | PASS: tenancy boundaries, lint ratchet (856 existing, no new debt), graders, strict types (189 existing, no new debt), DRY, telemetry, file size |
 | `bun run check:client-bundle` | PASS (7 assets) |
 | `bun run check:config` | PASS |
+| `bun --no-env-file --no-install bench/hybrid/conformance/run.ts` | PASS: scoped conformance on workerd and Bun |
+| `bun --no-env-file bench/hybrid/workflows/check.ts` | PASS: 415 source entries, 52 workflows, 23 check references |
+| `bun test tests/portable-workflows.test.ts tests/portable-conformance.test.ts` | **95 passed** across 2 files |
 | `PLAYWRIGHT_CHANNEL=chrome bun scripts/smoke-agent-switch.ts` | PASS at 1280/375/320 px (existing owner Settings/switch smoke; system Chrome channel used when cached Chromium revision differs) |
 | `git diff --check` | Clean |
 
