@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { Schema } from "effect"
 import { REPOSITORY_INSPECTION, REPOSITORY_INSPECTION_OPERATIONS, repositoryInspectionPath } from "../../../src/repository-inspection.ts"
-import { inspectRepository } from "./files.ts"
+import { inspectRepository, runApprovedTool } from "./files.ts"
 
 export default Plugin.define({
   id: "aboiteau-repository-inspection",
@@ -23,12 +23,12 @@ export default Plugin.define({
         execute: async (input, context) => {
           const path = repositoryInspectionPath(input.path ?? ".")
           if (!path) throw new Error("Choose a relative checkout path.")
-          await ctx.permission.assert({ action: REPOSITORY_INSPECTION, resources: [path], save: [],
+          const signal = context.signal
+          const text = await runApprovedTool(signal, () => ctx.permission.assert({ action: REPOSITORY_INSPECTION, resources: [path], save: [],
             metadata: { operation: input.operation }, sessionID: context.sessionID, agent: context.agent,
             source: { type: "tool", messageID: context.messageID, id: context.id },
-          })
-          const signal = AbortSignal.any([context.signal, AbortSignal.timeout(10_000)])
-          const text = await inspectRepository(ctx.location.directory, { ...input, path }, signal)
+          }), () => inspectRepository(ctx.location.directory, { ...input, path },
+            AbortSignal.any([signal, AbortSignal.timeout(10_000)])))
           return { output: { text }, content: text }
         },
       })

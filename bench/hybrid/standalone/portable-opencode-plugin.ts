@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { runApprovedTool } from "../../../runtime/opencode/repository-inspection/files.ts"
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
@@ -256,11 +257,23 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
       name: "approved_read", description: "Read a fixed synthetic value", options: { codemode: true },
       input: { type: "object", properties: {}, additionalProperties: false },
       async execute(_input, context) {
-        await ctx.permission.assert({ action: "fixture.approve", resources: ["synthetic"], save: [],
+        const ask = () => ctx.permission.assert({ action: "fixture.approve", resources: ["synthetic"], save: [],
           sessionID: context.sessionID, agent: context.agent,
           source: { type: "tool", messageID: context.messageID, id: context.id } })
-        appendFileSync(eventState + "/calls", "approved\n")
-        return { content: "approved value" }
+        const approve = () => {
+          appendFileSync(eventState + "/calls", "approved\n")
+          return { content: "approved value" }
+        }
+        if (!existsSync(eventState + "/guarded")) {
+          await ask()
+          return approve()
+        }
+        const signal = context.signal
+        try { return await runApprovedTool(signal, ask, approve) }
+        catch (error) {
+          if (signal.aborted && error === signal.reason) appendFileSync(eventState + "/calls", "guard-denied\n")
+          throw error
+        }
       },
     }))
     return
