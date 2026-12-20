@@ -4,7 +4,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { graphs, verifyGraph, verifyMatrix } from "../../../scripts/portability/packages.ts"
-import { start, tool, checkLog, snapshot, drop } from "./event-transcript.mjs"
+import { start, tool, checkLog, snapshot, drop } from "./event-transcript.ts"
 export { checkLog }
 import { durableUsageEvent, UnknownUsagePriceError } from "../../../src/usage.ts"
 import { PINNED_CHECKER_IMAGE } from "../vm/run.ts"
@@ -79,7 +79,7 @@ async function replayCase(client, location, providerState, calls) {
   const { sessionID } = request
   await until(async () => await calls() === "accepted\n")
   const prefix = await drop(client, sessionID)
-  const cursor = prefix.at(-1).durable.seq
+  const cursor = prefix[prefix.length - 1].durable.seq
   await writeFile(join(providerState, "release"), "yes")
   await client.experimental.session.wait({ sessionID }, { signal: AbortSignal.timeout(20_000) })
   const rows = [...prefix, ...await snapshot(client, sessionID, cursor)]

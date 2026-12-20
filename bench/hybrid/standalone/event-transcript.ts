@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import { DurableLogValidator } from "../../../src/durable-event-contract.ts"
 
+import type { OpenCode } from "../../../runtime/opencode/node_modules/@opencode/client/dist/promise/index.js"
+
+type Client = ReturnType<typeof OpenCode.make>
 export const start = ["inbox.enqueued", "execution.started", "instructions.updated", "inbox.delivered", "step.started"]
 const text = ["step.first-token", "text.started", "text.ended", "step.streamed", "step.ended", "execution.succeeded"]
 export const tool = ["step.first-token", "tool.input.started", "tool.input.ended", "tool.called", "step.streamed"]
@@ -11,12 +14,12 @@ const shapes = {
   light: roundTrip,
   cancel: [...start, ...tool, "tool.failed", "step.failed", "execution.interrupted"],
 }
-export function checkLog(rows, { sessionID, id, scenario }) {
+export function checkLog(rows: unknown[], { sessionID, id, scenario }: { sessionID: string; id: string; scenario: keyof typeof shapes | "deny" }) {
   const shape = shapes[scenario === "deny" ? "cancel" : scenario]
   assert.equal(rows.length, shape.length + 1, "missing event or sync marker")
   assert.deepEqual(rows.at(-1), { type: "log.synced", aggregateID: sessionID, seq: shape.length })
   const validator = new DurableLogValidator(sessionID)
-  let assistantMessageID
+  let assistantMessageID: unknown
   const sequence = shape.map((name, index) => {
     const event = validator.push(rows[index])
     assert.ok(event, "missing event or sync marker")
@@ -36,7 +39,7 @@ export function checkLog(rows, { sessionID, id, scenario }) {
   return sequence
 }
 
-export async function snapshot(client, sessionID, after = 0) {
+export async function snapshot(client: Client, sessionID: string, after = 0) {
   const rows = []
   for await (const event of client.experimental.session.log({ sessionID, after, follow: false }, { signal: AbortSignal.timeout(20_000) })) {
     rows.push(event)
@@ -45,13 +48,13 @@ export async function snapshot(client, sessionID, after = 0) {
   return rows
 }
 
-export async function drop(client, sessionID) {
+export async function drop(client: Client, sessionID: string) {
   const controller = new AbortController()
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
   const prefix = []
   for await (const event of client.experimental.session.log({ sessionID, after: 0, follow: true }, { signal })) {
     if (event.type === "log.synced") {
-      assert.equal(event.seq, prefix.at(-1).durable.seq)
+      assert.equal(event.seq, prefix.at(-1)?.durable.seq)
       assert.equal(event.aggregateID, sessionID)
       controller.abort()
       break
@@ -63,6 +66,6 @@ export async function drop(client, sessionID) {
   // Pinned 2.6.4 publishes session.step.started lazily on first output/tool
   // activity, so the provider-held prefix stops at inbox.delivered (#463).
   assert.equal(prefix.length, start.length - 1)
-  assert.equal(prefix.at(-1).type, "session.inbox.delivered")
+  assert.equal(prefix.at(-1)?.type, "session.inbox.delivered")
   return prefix
 }

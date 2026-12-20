@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { checkLog, drop, snapshot } from "../../bench/hybrid/standalone/event-transcript.mjs"
+import { checkLog, drop, snapshot } from "../../bench/hybrid/standalone/event-transcript.ts"
 /** Trusted sidecar in a network-none namespace. No provider transport. */
 import { gunzipSync } from "node:zlib"
 import { OpenCode } from "../../runtime/opencode/node_modules/@opencode/client/dist/promise/index.js"
@@ -55,7 +55,7 @@ async function completion() {
     await Bun.sleep(25)
   }
   const prefix = await drop(client, sessionID)
-  const cursor = prefix.at(-1).durable.seq
+  const cursor = prefix[prefix.length - 1].durable.seq
   release.resolve()
   await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(25_000) })
   const resumed = [...prefix, ...await snapshot(client, sessionID, cursor)]
@@ -65,7 +65,7 @@ async function completion() {
   assert.equal(history[0].id, id)
   assert.equal(history[1].id, sequence[cursor].assistantMessageID)
   if (!isSettled(history) || latestAssistantReply(history) !== marker || JSON.stringify(history).includes(secret) || calls !== 1) throw new Error()
-  console.log(`Native replay ${id}: ${cursor}->${sequence.at(-1).seq}, one acceptance, identical cold suffix, execution.succeeded`)
+  console.log(`Native replay ${id}: ${cursor}->${sequence.at(-1)?.seq}, one acceptance, identical cold suffix, execution.succeeded`)
 }
 
 async function verifyArchive(token: string) {

@@ -787,7 +787,7 @@ async function sourceManifest() {
   ]
   const paths = eventMode ? [
     ...launch, "src/conversation/control-plane.ts", "src/conversation/delivery-controls.ts", "src/conversation/permission-dispatch.ts",
-    "bench/hybrid/standalone/event-contract.mjs", "bench/hybrid/standalone/event-transcript.mjs", "scripts/portability/packages.ts",
+    "bench/hybrid/standalone/event-contract.mjs", "bench/hybrid/standalone/event-transcript.ts", "scripts/portability/packages.ts",
     "scripts/portability/matrix.json", "scripts/portability/runtime-guard.ts",
     "src/durable-event-contract.ts", "src/usage.ts", "bun.lock", "bench/hybrid/harness/bun.lock",
   ] : productMode ? await (await import("./product-source.mjs")).productManifestPaths(repo, base) : base
