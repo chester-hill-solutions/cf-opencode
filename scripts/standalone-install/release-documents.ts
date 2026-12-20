@@ -21,7 +21,7 @@ export type StandalonePackage = {
 export const standalonePackages: readonly StandalonePackage[] = Object.freeze([
   { name: "@chester-hill-solutions/encoding", version: "0.1.0", license: "MIT", matrix: "runtime" },
   { name: "@chester-hill-solutions/telemetry", version: "0.1.0", license: "MIT", matrix: "runtime" },
-  { name: "@chester-hill-solutions/vault", version: "0.10.1", license: "MIT", matrix: "runtime" },
+  { name: "@chester-hill-solutions/vault", version: "0.11.0", license: "MIT", matrix: "runtime" },
   { name: "@opentelemetry/api", version: "1.10.0", license: "Apache-2.0", matrix: "dev" },
   { name: "jose", version: "6.2.17", license: "MIT", matrix: "runtime" },
   { name: "zod", version: "4.6.7", license: "MIT", matrix: "runtime" },
