@@ -10,7 +10,7 @@ import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackPublicationScope, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
-import type { TurnObservation } from "../turn-observation"
+import type { SlackTurnObservation } from "./turn-deadline-observation"
 import { admissionFailureGuidance, conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import { isBusyPhase, ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
@@ -81,7 +81,7 @@ export interface ConversationSlackAdapterOptions {
     check(argv: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: Parameters<SlackWorkspaceCommandServices["check"]>[1]): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
-  observation(): Promise<TurnObservation>
+  observation(state: ConversationState, target: SlackTarget, source?: TurnRecord["slackHistorySource"]): Promise<SlackTurnObservation>
   scheduler: Pick<ConversationScheduler, "schedule">
   recovery: Pick<ConversationRecoveryActions, "active">
   /** Whether an execution is already warm; asking must never start one. */
@@ -114,7 +114,8 @@ export class ConversationSlackAdapter {
     await handleSlackCommand(text, {
       getState: async () => {
         const state = await this.options.store.get()
-        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation() }
+        const source = slackHistorySource(this.options.conversationKey(), input)
+        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation(state, target, source) }
       },
       runtime: () => ({ warm: this.options.runtimeWarm() }),
       getDefaultModel: async () => (await this.options.settings()).model,

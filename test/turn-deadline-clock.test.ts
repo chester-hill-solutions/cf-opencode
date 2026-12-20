@@ -1,3 +1,4 @@
+import type { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
 import { browserRequest } from "./helpers/agent-switch"
 import type { WorkExtension } from "../src/questions"
 import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
@@ -523,11 +524,11 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
 
 const minute = 60_000
 
-async function extensionFixture(maxMinutes: number) {
+async function extensionFixture(maxMinutes: number, suffix = "deadline-" + crypto.randomUUID()) {
   await prepareIsolationMatrix()
   const owner = await browserLogin(A1.tenantID, A1.agentID)
   const headers = await owner.headers()
-  name = conversation(A1, "deadline-" + crypto.randomUUID())
+  name = conversation(A1, suffix)
   const request = (extra = {}) => new Request(AUTH_ORIGIN + "/deadline", {
     method: "POST", headers: { ...headers, ...extra },
   })
@@ -747,4 +748,50 @@ it("Work refuses foreign sessions, stale selection, forged scope, CSRF failure a
   expect(await revoked.text()).not.toContain("turn-time-")
   expect((await post("grant", {}, { headers: forged })).ok).toBe(false)
   expect(await snapshot()).toEqual(before)
+})
+
+it("Slack !status shows only this dispatch's saved time decision and explicit wait without acting", async () => {
+  const target = { channel: "C123", replyTs: "123.1" }
+  const { request, proposal, binding } = await extensionFixture(70, "C123:123.1")
+  await runInDurableObject(fresh(), async (instance, ctx) => {
+    const { storage } = ctx
+    const store = new ConversationStore(storage)
+    await store.patch({ transport: "slack", slack: target, modelOverride: "fixture" })
+    const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
+    let reply = ""
+    adapter.postChunked = async (_, text) => { reply = text }
+    async function status(thread = target.replyTs) {
+      const event = { type: "app_mention", channel: target.channel, ts: "124.2", thread_ts: thread, user: "U123", text: "!status" }
+      reply = ""
+      await adapter.handleControl("!status", { event, replyTs: thread, teamID: "T123", eventID: "Ev123" }, { ...target, replyTs: thread })
+      return reply
+    }
+    const runtime = Reflect.get(instance, "runtime")
+    runtime.recordGeneration(proposal.runtimeGeneration)
+    const decision = { binding, input: proposal }
+    expect(await requestTurnExtension(storage, decision)).toBe("pending")
+    const before = await load(storage, binding)
+    expect(await status()).toContain("15 min pending; no time added")
+    expect(reply).toContain("effective active 40m")
+    expect(await status("123.2")).not.toMatch(/Deadline preview|Time extension/)
+    expect(await load(storage, binding)).toEqual(before)
+    expect(await grantTurnExtension(ctx, browserEnv(), request(), decision)).toBe("granted")
+    const saved = await recordTurnWait(storage, { dispatch: binding, sessionID: proposal.sessionID,
+      sequence: 1, requestID: "private-wait", action: "open", kind: "approval", atMs: Date.now() })
+    expect(await status()).toContain("15 min granted; included in the active limit")
+    expect(reply).toContain("effective active 55m")
+    expect(reply).toContain("Active time paused for approval")
+    expect(reply).toContain("not automatically stopped")
+    for (const hidden of [proposal.requestID, proposal.runtimeGeneration, "private-wait", reservation.reservationID,
+      saved?.extension?.grant?.owner ?? ""]) expect(reply).not.toContain(hidden)
+    runtime.recordGeneration("other")
+    expect(await status()).not.toMatch(/Deadline preview|Time extension/)
+    expect(await load(storage, binding)).toEqual(saved)
+    runtime.recordGeneration(proposal.runtimeGeneration)
+    const cancellation = { requested: true, observedStop: false, settled: false }
+    await store.patch({ turns: (await store.get()).turns?.map(turn => ({ ...turn, cancellation })) })
+    expect(await status()).toContain("Stop requested; termination has not been verified.")
+    await storage.delete(key)
+    expect(await status()).not.toMatch(/Deadline preview|Time extension|Stop requested/)
+  })
 })

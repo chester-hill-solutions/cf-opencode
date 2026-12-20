@@ -5,7 +5,7 @@ import type { ConversationState } from "../state"
 import { browserQuestionTurn } from "./browser-questions"
 import type { ConversationTransactionStorage } from "./mutation"
 import { currentClock, extensionRequest, stateBinding } from "./turn-deadline-clock"
-import { decideTurnExtension, eligible, matches } from "./turn-deadline-extension"
+import { decideTurnExtension, extensionStatus, matches } from "./turn-deadline-extension"
 
 export const extensionOwnerHeader = "x-aboiteau-extension-owner"
 export const extensionPrefix = "turn-time-"
@@ -30,8 +30,7 @@ async function review(storage: ConversationTransactionStorage, owner: string) {
   const { minutes, requestID, sessionID, runtimeGeneration, requestedAt } = saved
   const input = { minutes, requestID, sessionID, runtimeGeneration }
   const id = extensionPrefix + await sha256Hex(JSON.stringify([owner, binding, input, requestedAt]))
-  const status = saved.grant ? "granted" : saved.decline ? "declined" :
-    eligible(state, clock, input, Date.now()) ? "pending" : "unavailable"
+  const status = extensionStatus(state, clock, saved, Date.now())
   const view: WorkExtension = { id, turnID, minutes, status,
     activeLimitMs: clock.policy.stopAfterMs, wallLimitMs: clock.policy.wallAfterMs }
   return { view, decision: { binding, input } }
