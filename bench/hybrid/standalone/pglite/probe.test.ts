@@ -74,14 +74,21 @@ function run(command: "probe" | "qualify") {
   }
 }
 
-test.skipIf(process.platform !== "linux")("real NodeFS restarts recover only acknowledged pairs in both startup modes", () => {
+test.skipIf(process.platform !== "linux")("real NodeFS restarts preserve exact commit boundaries and caller knowledge in both startup modes", () => {
   const cases = run("probe")
   for (const mode of ["default", "fsync-on"]) {
-    for (const point of ["before-commit", "after-ack", "next-open"]) {
-      const expected = point === "before-commit" ? [] : [first]
+    for (const [point, acknowledged, observed, callerOutcome] of [
+      ["before-commit", [], [], "not-committed"],
+      ["after-commit-before-ack", [], [first], "unknown"],
+      ["after-ack", [first], [first], "acknowledged"],
+      ["next-open", [first], [first], "acknowledged"],
+    ] as const) {
       expect(cases[`${mode}/${point}`]).toMatchObject({
         status: "PASS",
-        evidence: { signal: "SIGKILL", acknowledged: expected, observed: expected },
+        evidence: {
+          signal: "SIGKILL", acknowledged, observed,
+          callerOutcome,
+        },
       })
     }
     const sync = cases[`${mode}/sync`]
