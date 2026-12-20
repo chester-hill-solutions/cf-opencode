@@ -5,6 +5,7 @@ import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
 import { isSecretField, parseFormAnswer, visibleFields, type Form, type FormAnswer, type FormField } from "../slack-forms"
 import { SecretFieldError, sealSecretAnswers } from "../secret-fields"
+import { answerExtension, extensionOwnerHeader, extensionPrefix, withExtension } from "./work-extension"
 import { browserAccess, browserAnswer, browserQuestionTurn, permissionScope } from "./browser-questions"
 import { slackConnected } from "./turn-list"
 import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, validAnswerIdempotencyKey, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
@@ -312,10 +313,13 @@ export class ConversationControlPlane {
 
   questionHandlers(request: Request) {
     const access = browserAccess(request)
+    const owner = access === "manager" ? request.headers.get(extensionOwnerHeader) ?? undefined : undefined
     const caller = callerFromRequest(request)
     return {
-      questions: () => this.onQuestions(access),
-      answer: (id: string, body: unknown) => this.answerQuestion(id, body, access, caller),
+      questions: async () => withExtension(await this.onQuestions(access), this.options.storage, owner),
+      answer: (id: string, body: unknown) => id.startsWith(extensionPrefix)
+        ? answerExtension(this.options.storage, owner, id, body)
+        : this.answerQuestion(id, body, access, caller),
     }
   }
 

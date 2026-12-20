@@ -9,6 +9,15 @@ import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOL
  * the MCP `questions` tool, describe them the same way.
  */
 
+export interface WorkExtension {
+  id: string
+  turnID: string
+  minutes: 15 | 30
+  status: "pending" | "granted" | "declined" | "unavailable"
+  activeLimitMs: number
+  wallLimitMs: number
+}
+
 interface PendingInteraction {
   id: string
   prompt: string

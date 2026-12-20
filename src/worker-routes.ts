@@ -4,6 +4,7 @@
  * route table and nothing else.
  */
 
+import { extensionOwnerHeader, extensionPrefix } from "./conversation/work-extension"
 import { BROWSER_QUESTIONS_HEADER, type BrowserQuestionAccess } from "./questions"
 import { bearerAuthorized } from "./control-auth"
 import type { Env } from "./env"
@@ -87,8 +88,10 @@ function conversationPostPath(suffix: string[]): string | undefined {
   return undefined
 }
 
+const questionsPath = "/questions"
+
 function conversationInteractionPath(method: string, suffix: string[]): string | undefined {
-  if (method === "GET" && suffix.length === 1 && suffix[0] === "questions") return "/questions"
+  if (method === "GET" && suffix.length === 1 && suffix[0] === "questions") return questionsPath
   return method === "POST" ? conversationPostPath(suffix) : undefined
 }
 
@@ -98,23 +101,32 @@ export function isConversationInteractionRequest(request: Request, url: URL): bo
   return conversationInteractionPath(request.method, parts.slice(3)) !== undefined
 }
 
+async function stampExtension(headers: Record<string, string>, path: string, load?: () => Promise<string | undefined>) {
+  if (headers[BROWSER_QUESTIONS_HEADER] !== "manager" || !load) return
+  if (path !== questionsPath && !path.startsWith("/questions/" + extensionPrefix)) return
+  const owner = await load()
+  if (owner) headers[extensionOwnerHeader] = owner
+}
+
 /** The shared API gate authorizes the tenant and checks CSRF before this handler runs. */
 export async function conversationInteractionsRoute(
   request: Request,
   suffix: string[],
   conversation: ConversationHandle,
-  { record, questions, callerHeaders }: { record(): void; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> },
+  { record, questions, callerHeaders, extensionOwner }: { record(): void; extensionOwner?(): Promise<string | undefined>; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> },
 ): Promise<Response | undefined> {
   const path = conversationInteractionPath(request.method, suffix)
   if (!path) return undefined
   record()
   const headers: Record<string, string> = { ...(request.method === "POST" ? callerHeaders ?? {} : {}) }
   if (questions && suffix[0] === "questions") headers[BROWSER_QUESTIONS_HEADER] = questions
+  const body = request.method === "POST" ? await request.text() : undefined
+  await stampExtension(headers, path, extensionOwner)
   if (request.method === "GET") return conversation.fetch(`https://conversation${path}`, { headers })
   return conversation.fetch(`https://conversation${path}`, {
     method: "POST",
     headers: { ...headers, "content-type": "application/json" },
-    body: await request.text(),
+    body,
   })
 }
 

@@ -37,6 +37,7 @@ const clockSchema = z.strictObject({
   }),
   maxActiveMs: duration.optional(),
   extension: extensionRequest.extend({ requestedAt: time,
+    decline: z.strictObject({ owner: z.hex().length(64), at: time }).optional(),
     grant: z.strictObject({ owner: z.hex().length(64), at: time, originalStopMs: duration }).optional(),
   }).optional(),
   previousNowMs: time, completedWaitMs: count, history: waitHistory.optional(),
@@ -166,13 +167,18 @@ function validHistory(clock: TurnDeadlineClock, expired: boolean) {
   return clock.waiting?.kind === (expired ? undefined : waitKind(clock))
 }
 
+function validDecisionTime(at: number, requestedAt: number, clock: TurnDeadlineClock) {
+  return at >= requestedAt && at < clock.runStartedAt + clock.policy.wallAfterMs
+}
+
 function validExtension(clock: TurnDeadlineClock) {
   const { extension, maxActiveMs, policy } = clock
   if (maxActiveMs !== undefined && policy.stopAfterMs > maxActiveMs) return false
   if (!extension) return true
   if (!maxActiveMs || extension.requestedAt < clock.runStartedAt) return false
-  const { grant, minutes } = extension
-  return !grant || (grant.at >= extension.requestedAt && grant.at < clock.runStartedAt + policy.wallAfterMs &&
+  const { grant, decline, minutes } = extension
+  if (decline) return !grant && validDecisionTime(decline.at, extension.requestedAt, clock)
+  return !grant || (validDecisionTime(grant.at, extension.requestedAt, clock) &&
     grant.originalStopMs + minutes * 60_000 === policy.stopAfterMs)
 }
 

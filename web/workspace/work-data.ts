@@ -1,5 +1,5 @@
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
-import type { PendingQuestion } from "../../src/questions"
+import type { PendingQuestion, WorkExtension } from "../../src/questions"
 import type { FormAnswer } from "../../src/slack-forms"
 import { WORKSPACE_REVIEW_SUMMARY_PATH, type WorkspaceReview } from "../../src/workspace-review"
 import type { WorkOrder, WorkOrderInput } from "../../src/work-order"
@@ -248,7 +248,7 @@ export type QuestionAnswer =
   | { answer: FormAnswer }
 
 export function readQuestions(token: string, key: string, signal: AbortSignal) {
-  return read<{ questions: PendingQuestion[] }>(token, `${conversationPath(key)}/questions`, signal)
+  return read<{ questions: PendingQuestion[]; extension?: WorkExtension }>(token, `${conversationPath(key)}/questions`, signal)
 }
 
 export function sendAnswer(token: string, key: string, question: PendingQuestion, answer: QuestionAnswer) {
