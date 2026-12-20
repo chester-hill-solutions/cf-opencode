@@ -1,14 +1,18 @@
 {
   "vault": {
-    "commit": "5c1a53cff78b0789a197d696f609425b03d6a142",
+    "commit": "bfd44a5e9f664f243fa7ac928060e44f9fdb2879",
     "packages": {
       "vault": {
-        "version": "0.9.0",
-        "sha256": "17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928"
+        "version": "0.11.0",
+        "sha256": "964ac1e9925d27451d075e9929a9b0d72d85e42194d1864d2c35745930a20090"
       },
       "credential-catalog": {
-        "version": "0.4.0",
-        "sha256": "4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962"
+        "version": "0.5.2",
+        "sha256": "6444d8253522c894bcb0f2f931631a4b362cff8c324730504bb58c51e210810c"
+      },
+      "credential-broker": {
+        "version": "0.1.2",
+        "sha256": "db70e2e3c5f9a61790f5c88f27c705da415aa4d71976e3ebb5d2de3c6bbd2665"
       }
     }
   },
