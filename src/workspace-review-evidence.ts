@@ -3,7 +3,7 @@ import {
   PUBLICATION_UUID as UUID, publicationInteger as integerField, publicationString as stringField,
   WorkspacePublicationError, type PublicationFailureReason, type PullRequest,
 } from "./workspace-publication-contract"
-import { parseWorkspaceCheckArgv } from "./workspace-check"
+import { CHECK_OUTCOMES as OUTCOMES, parseWorkspaceCheckArgv } from "./workspace-check"
 
 /**
  * Durable review evidence bound to one publication revision.
@@ -19,8 +19,7 @@ export type ReviewEvidenceDelivery = "pending" | "delivered" | "failed"
 export type ReviewEvidenceState = ReviewEvidenceDelivery | "disabled"
 export type ReviewEvidenceFailureReason = PublicationFailureReason
 export type ReviewEvidenceCheckStatus = "requested" | "exported" | "queued" | "claimed" | "completed"
-export type ReviewEvidenceCheckOutcome =
-  "passed" | "failed" | "timeout" | "oom" | "collector_error" | "not_run" | "cleanup_unknown"
+export type ReviewEvidenceCheckOutcome = typeof OUTCOMES[number]
 export type ReviewEvidenceCleanup = "confirmed" | "reconciled" | "unconfirmed"
 
 export interface ReviewEvidenceCapability {
@@ -84,8 +83,6 @@ export interface ReviewEvidenceComposition {
 }
 
 const STATUSES: readonly ReviewEvidenceCheckStatus[] = ["requested", "exported", "queued", "claimed", "completed"]
-const OUTCOMES: readonly ReviewEvidenceCheckOutcome[] =
-  ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"]
 const CLEANUPS: readonly ReviewEvidenceCleanup[] = ["confirmed", "reconciled", "unconfirmed"]
 const DELIVERIES: readonly ReviewEvidenceDelivery[] = ["pending", "delivered", "failed"]
 const STATES: readonly ReviewEvidenceState[] = ["pending", "delivered", "failed", "disabled"]

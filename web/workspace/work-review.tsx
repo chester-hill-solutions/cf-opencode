@@ -18,7 +18,7 @@ type ReviewSource = WorkOrderReviewSource & { scope: string | null; slackConnect
 type CheckResult = NonNullable<WorkspaceReviewCheck["result"]>
 
 const outcomeLabel: Record<CheckResult["outcome"], string> = {
-  passed: "Passed", failed: "Failed", timeout: "Timed out", oom: "Out of memory",
+  passed: "Passed", failed: "Failed", timeout: "Timed out", cancelled: "Cancelled", oom: "Out of memory",
   collector_error: "Checker error", not_run: "Not run", cleanup_unknown: "Cleanup could not be confirmed",
 }
 const statusLabel: Record<WorkspaceReviewCheck["status"], string> = {

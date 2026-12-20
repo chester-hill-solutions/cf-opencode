@@ -31,6 +31,15 @@ export interface VerifiedWorkspaceCheckSnapshot extends WorkspaceCheckSnapshot {
   snapshotSHA256: string
 }
 
+/** Never open a caller path on the host or follow a staged link. */
+export function workspaceCheckStdin(snapshot: VerifiedWorkspaceCheckSnapshot, path: string) {
+  const file = snapshot.files.find(entry => entry.path === path)
+  if (!file || file.contentBase64.length > 87384) throw new Error("Invalid check stdin")
+  const bytes = Buffer.from(file.contentBase64, "base64")
+  if (bytes.byteLength > 65536) throw new Error("Invalid check stdin")
+  return bytes
+}
+
 export class WorkspaceCheckSnapshotError extends Error {
   readonly code = "INVALID_WORKSPACE_CHECK_SNAPSHOT"
   constructor() { super("Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."); this.name = "WorkspaceCheckSnapshotError" }

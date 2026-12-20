@@ -206,7 +206,7 @@ export function offlineQemuBackend(identity: OfflineQemuIdentity, execute = runO
     identityHash,
     async collect(input) {
       if (input.identityHash !== identityHash || input.request.imageID !== identity.imageID ||
-        input.request.argv.join("\0") !== "bun\0test") throw new Error("Offline VM request is not eligible")
+        input.request.stdinPath !== undefined || input.request.argv.join("\0") !== "bun\0test") throw new Error("Offline VM request is not eligible")
       if (input.before !== "matched") return saveNotRun(input, identityHash, identity.identityHash)
       const startedAt = Date.now()
       const result = await execute({ request: input.request, snapshot: JSON.parse(input.snapshot.canonicalJSON) }, {
@@ -242,7 +242,7 @@ export function offlineQemuBackend(identity: OfflineQemuIdentity, execute = runO
 
 async function recoverableMachineResult(input: Omit<WorkspaceCheckMachineInput, "before">,
   identity: OfflineQemuIdentity, identityHash: string): Promise<Extract<SavedMachineResult, { state: "completed" }> | undefined> {
-  if (input.identityHash !== identityHash || input.request.imageID !== identity.imageID || input.request.argv.join("\0") !== "bun\0test") return undefined
+  if (input.identityHash !== identityHash || input.request.imageID !== identity.imageID || input.request.stdinPath !== undefined || input.request.argv.join("\0") !== "bun\0test") return undefined
   const saved = await readResult(input.directory)
   if (!saved || saved.identityHash !== identityHash || saved.state !== "completed" || !matchesRecoveredInput(input, identity, saved.result)) return undefined
   assertVMSettled(saved.result)

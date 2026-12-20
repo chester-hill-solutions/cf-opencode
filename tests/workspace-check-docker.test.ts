@@ -1,3 +1,4 @@
+import { sameWorkspaceCheckRequest, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest } from "../src/workspace-check"
 import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -143,4 +144,42 @@ else console.log(JSON.stringify({token:process.env.ABOITEAU_API_KEY,provider:pro
   expect(new TextDecoder().decode(hang.stdout)).toContain("child launched")
   await new Promise(resolve => setTimeout(resolve, 750))
   expect(await Bun.file(marker).exists()).toBe(false)
+})
+
+test("local stdin binds a verified regular file, capped at 64 KiB, without changing grants", async () => {
+  const snapshot = await checkSnapshot("x".repeat(65536))
+  const request = { ...await checkRequest(), commitOID: snapshot.commit, stdinPath: "check.ts" }
+  expect(() => parseWorkspaceCheckRequest(request)).toThrow()
+  expect(sameWorkspaceCheckRequest(request, { ...request, stdinPath: "other" })).toBe(false)
+  const docker = fakeCheckDocker()
+  const options = { directory: await directory(), request, snapshot, docker: docker.runner,
+    before: "matched" as const, after: async () => "matched" as const }
+  expect((await collectWorkspaceCheck(options)).request).toEqual(request)
+  expect((await readLocalCheck(options.directory)).receipt?.request).toEqual(request)
+  const oversized = await checkSnapshot("x".repeat(65537))
+  for (const [source, stdinPath] of [[oversized, "check.ts"], [snapshot, "../check.ts"], [snapshot, "missing"]] as const) {
+    await expect(collectWorkspaceCheck({ ...options, directory: await directory(), snapshot: source,
+      request: { ...request, commitOID: source.commit, stdinPath } })).rejects.toThrow()
+  }
+  expect(docker.calls.filter(([command]) => command === "start")).toHaveLength(1)
+})
+
+test("abort before creation starts nothing; cancellation needs clean containment and no exit", async () => {
+  const docker = fakeCheckDocker()
+  const receipt = await collectWorkspaceCheck({ directory: await directory(), request: await checkRequest(),
+    snapshot: await checkSnapshot(), docker: docker.runner, signal: AbortSignal.abort(),
+    before: "matched", after: async () => "matched" })
+  expect(receipt.outcome).toBe("not_run")
+  expect(docker.calls).toEqual([])
+  const cancelled = { ...receipt, outcome: "cancelled" }
+  expect(() => parseWorkspaceCheckLocalReceipt({ ...cancelled, exitCode: 0 })).toThrow()
+  expect(() => parseWorkspaceCheckLocalReceipt({ ...cancelled, cleanupConfirmed: false })).toThrow()
+})
+
+test("abort interrupts only the attached client before its deadline", async () => {
+  const controller = new AbortController()
+  const run = boundedDockerRunner([process.execPath, "-e", "setInterval(() => {}, 1000)"])
+  const active = run([], { signal: controller.signal, timeoutMs: 2000 })
+  controller.abort()
+  expect(await active).toMatchObject({ cancelled: true, timedOut: false })
 })

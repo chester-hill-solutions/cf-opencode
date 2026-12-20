@@ -11,6 +11,8 @@ export interface WorkspaceCheckRequest {
   imageID: string
   timeoutMs: number
   target?: "bound_base"
+  /** Local Docker only: a bounded regular file from the verified snapshot. */
+  stdinPath?: string
 }
 
 export interface WorkspaceCheckIntent extends WorkspaceCheckRequest {
@@ -36,6 +38,8 @@ export type WorkspaceCheckMachineExecution =
   | { state: "not_started"; machineIdentitySHA256: string }
   | { state: "measured"; startedAt: number; stoppedAt: number; machineIdentitySHA256: string; receiptSHA256: string }
 
+export const CHECK_OUTCOMES = ["passed", "failed", "timeout", "cancelled", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
+
 export interface WorkspaceCheckLocalReceipt {
   schemaVersion: 1
   mode: "committed_only"
@@ -47,7 +51,7 @@ export interface WorkspaceCheckLocalReceipt {
   platform: string
   startedAt: number
   finishedAt: number
-  outcome: "passed" | "failed" | "timeout" | "oom" | "collector_error" | "not_run" | "cleanup_unknown"
+  outcome: typeof CHECK_OUTCOMES[number]
   exitCode: number | null
   cleanupConfirmed: boolean
   freshness: { before: "matched" | "stale" | "unknown"; after: "matched" | "stale" | "unknown" }
@@ -145,6 +149,15 @@ export function parseWorkspaceCheckRequest(value: unknown): WorkspaceCheckReques
   }
 }
 
+/** Remote intents and grants keep their existing strict request shape. */
+export function parseLocalCheckRequest(value: unknown): WorkspaceCheckRequest {
+  if (!value || typeof value !== "object" || !Object.hasOwn(value, "stdinPath")) return parseWorkspaceCheckRequest(value)
+  const { stdinPath, ...request } = value as Record<string, unknown>
+  if (typeof stdinPath !== "string" || stdinPath.length > 240 ||
+    !stdinPath.split("/").every(part => /^[a-zA-Z0-9_.-]+$/.test(part) && part !== "." && part !== "..")) return invalid()
+  return { ...parseWorkspaceCheckRequest(request), stdinPath }
+}
+
 function parseTarget(value: unknown): "bound_base" {
   return value === "bound_base" ? value : invalid()
 }
@@ -153,7 +166,8 @@ function parseTarget(value: unknown): "bound_base" {
 export function workspaceCheckRequestFrom(value: WorkspaceCheckRequest | Record<string, unknown>): WorkspaceCheckRequest {
   const request = Object.fromEntries(requestKeys.map(key => [key, value[key as keyof WorkspaceCheckRequest]]))
   if (Object.hasOwn(value, "target")) request.target = value.target
-  return parseWorkspaceCheckRequest(request)
+  if (Object.hasOwn(value, "stdinPath")) request.stdinPath = value.stdinPath
+  return parseLocalCheckRequest(request)
 }
 
 function matchesCheckBinding(request: WorkspaceCheckRequest, binding: WorkspaceRepositoryReceipt): boolean {
@@ -190,12 +204,19 @@ function log(value: unknown): WorkspaceCheckLog {
   return { sha256: identifier(record.sha256, digest), bytes, capturedBytes, truncated: record.truncated }
 }
 
+function validateLocalOutcome(record: Record<string, unknown>, request: WorkspaceCheckRequest,
+  { outcome, exitCode, freshness }: Pick<WorkspaceCheckLocalReceipt, "outcome" | "exitCode" | "freshness">) {
+  if (record.machineExecution !== undefined && (request.stdinPath !== undefined || outcome === "cancelled")) return invalid()
+  if (outcome === "cancelled" && (exitCode !== null || freshness.before !== "matched")) return invalid()
+}
+
 export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckLocalReceipt {
   const record = receiptFields(value)
-  const request = parseWorkspaceCheckRequest(record.request), binding = parseWorkspaceRepositoryReceipt(record.binding)
+  const request = parseLocalCheckRequest(record.request), binding = parseWorkspaceRepositoryReceipt(record.binding)
   const outcome = parseOutcome(record.outcome), freshness = parseFreshness(record.freshness)
   const startedAt = integer(record.startedAt), finishedAt = integer(record.finishedAt), exitCode = parseExitCode(record.exitCode)
   if (record.schemaVersion !== 1 || record.mode !== "committed_only" || record.provenance !== "local_operator" || !matchesCheckBinding(request, binding) || !outcome || record.worktreeChanges !== "unverified" || record.baselineChecks !== "not_run" || record.testOrConfigChanges !== "not_evaluated" || typeof record.cleanupConfirmed !== "boolean" || finishedAt < startedAt || typeof record.platform !== "string" || !/^[a-z0-9_]+\/[a-z0-9_]+$/.test(record.platform)) return invalid()
+  validateLocalOutcome(record, request, { outcome, exitCode, freshness })
   if (outcome === "passed" && (exitCode !== 0 || !record.cleanupConfirmed)) return invalid()
   if (!record.cleanupConfirmed && outcome !== "cleanup_unknown") return invalid()
   const treeOID = identifier(record.treeOID, oid)
@@ -212,8 +233,7 @@ function receiptFields(value: unknown): Record<string, unknown> {
   return record
 }
 function parseOutcome(value: unknown): WorkspaceCheckLocalReceipt["outcome"] {
-  const outcomes = ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
-  const outcome = outcomes.find(candidate => candidate === value)
+  const outcome = CHECK_OUTCOMES.find(candidate => candidate === value)
   return outcome ?? invalid()
 }
 function parseFreshness(value: unknown): WorkspaceCheckLocalReceipt["freshness"] {

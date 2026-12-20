@@ -1,3 +1,4 @@
+import { CHECK_OUTCOMES } from "../workspace-check"
 import { z } from "zod"
 import { hasControl } from "./canonical"
 import { validCalendarDate as validDate } from "../calendar-date"
@@ -399,7 +400,7 @@ const checkExecution = z.strictObject({
   queuedAt: isoTime,
   claimedAt: nullableTime,
   completedAt: nullableTime,
-  outcome: z.enum(["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"]).nullable(),
+  outcome: z.enum(CHECK_OUTCOMES).nullable(),
   exitCode: z.int().nullable(),
   finishedAt: nullableTime,
   cleanupConfirmed: z.boolean().nullable(),
@@ -459,7 +460,7 @@ const reviewEvidenceRecord = z.strictObject({
       requestID: boundedId,
       argv: z.array(z.string().max(2048)).max(64).nullable(),
       status: z.enum(["requested", "exported", "queued", "claimed", "completed"]),
-      outcome: z.enum(["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"]).nullable(),
+      outcome: z.enum(CHECK_OUTCOMES).nullable(),
       exitCode: z.int().nullable(),
       finishedAt: nullableTime,
       provenance: nullableBounded,
