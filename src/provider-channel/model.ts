@@ -1,3 +1,5 @@
+import type { HarnessSettings } from "../settings"
+import { exceedsObjectiveBudget } from "../objective-authority"
 import { z } from "zod"
 import type { Env } from "../env"
 import type { AgentRef } from "../tenancy"
@@ -61,6 +63,12 @@ export async function infer(env: Env, agent: AgentRef & { revision?: number; bef
   const response = await proxyProviderRequest(request, scope, {
     credential: async () => key,
     fetch: async outbound => {
+      // Recheck at the egress boundary too: an unresolved liability may appear
+      // after the hold was acquired but before this provider request is sent.
+      if (!await budgetCheckedSettings(env, agent).catch(() => undefined)) {
+        rejected = true
+        return new Response(null, { status: 403 })
+      }
       // A host may require a last authority check after the Vault read and hold.
       if (agent.beforeSend && !await agent.beforeSend(outbound.url).catch(() => false)) {
         rejected = true
@@ -89,7 +97,28 @@ export function modelReservation(reservationID: string) {
   return { conversationID: "provider-" + reservationID, reservationID }
 }
 
+function validUsage(usage: { date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }, ceiling: number) {
+  return usage.historicalUsageUnreconciled === false && usage.date === new Date().toISOString().slice(0, 10) &&
+    Number.isFinite(ceiling) && ceiling > 0 && usage.admittedUSD >= 0 && !exceedsObjectiveBudget(usage.admittedUSD, ceiling)
+}
+
+export async function budgetCheckedSettings(env: Env, actor: AgentRef) {
+  const service = env.SETTINGS.getByName(agentSettingsName(actor))
+  const config = await service.fetch("https://settings/get")
+  if (!config.ok) return undefined
+  const settings = await config.json<HarnessSettings>()
+  // Zero means unlimited for the direct channel. Repository dispatch requires a positive ceiling.
+  if (settings.dailyBudgetUSD === 0) return settings
+  const today = await service.fetch("https://settings/usage/today")
+  if (!today.ok) return undefined
+  const usage = await today.json<Parameters<typeof validUsage>[0]>()
+  return validUsage(usage, settings.dailyBudgetUSD) ? settings : undefined
+}
+
 export async function reserveModel(env: Env, agent: AgentRef, execution: string): Promise<ModelHold | number> {
+  // A released hold with an acknowledged-unknown receipt is still an unresolved
+  // spend liability. Do not treat its missing actual USD as free ceiling headroom.
+  if (!await budgetCheckedSettings(env, agent).catch(() => undefined)) return 503
   const owner = modelReservation(execution)
   // Reserve at the catalog-derived worst-case bound, pinning its price version.
   const res = await ledger(env, agent, "/reserve", {

@@ -97,7 +97,7 @@ export class Settings extends DurableObject<Env> {
       const pathname = new URL(request.url).pathname
       if (pathname === "/github/code" || pathname === "/github/code/credential") return agentGithubCodeRoute(request, this.ctx, this.env)
       const response = pathname === "/credentials/use" && request.method === "POST"
-        ? await credentialUseForSettings({ request, vault: this.vaultOrError(), workspaceId: settingsVaultWorkspace(this.ctx.id.name), state: this.ctx, restrictGithub: this.env.VAULT_GITHUB_CONSENT === "1" })
+        ? await credentialUseForSettings({ request, vault: () => this.vaultOrError(), workspaceId: settingsVaultWorkspace(this.ctx.id.name), state: this.ctx, env: this.env })
         : await (providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
       if (settingsMutatesUsage(pathname, request.method)) await this.syncQuotaUsage().catch(() => undefined)
       return response

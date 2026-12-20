@@ -9,6 +9,13 @@ export interface StandaloneToolCall {
   callID: string
 }
 
+export interface NativeResultInput {
+  requestID: string
+  sessionID: string
+  call: StandaloneToolCall
+  inspect?: true
+}
+
 interface SessionRoutes {
   conversationID: string
   apiToken: string
@@ -17,7 +24,7 @@ interface SessionRoutes {
   activeToolOwner(call: StandaloneToolCall): Promise<{ operationID: string } | undefined>
   editDecision?(request: EditDecisionRequest): Promise<unknown>
   startNativeWriter?(input: { revisionID: string; call: StandaloneToolCall }): Promise<unknown>
-  waitNativeWriter?(input: { requestID: string; sessionID: string; call: StandaloneToolCall }): Promise<unknown>
+  waitNativeWriter?(input: NativeResultInput): Promise<unknown>
 }
 
 function conversationPath(pathname: string, id: string): boolean {
@@ -35,7 +42,7 @@ async function readBody(request: Request, maxBytes: number): Promise<unknown> {
   catch { return Response.json({ error: "invalid json" }, { status: 400 }) }
 }
 
-function validToolCall(input: unknown): input is StandaloneToolCall {
+export function validToolCall(input: unknown): input is StandaloneToolCall {
   if (!input || typeof input !== "object" || Object.keys(input).sort().join(",") !== "callID,messageID,sessionID") return false
   return Object.values(input).every(value => typeof value === "string" && /^[a-zA-Z0-9_.:-]{1,256}$/.test(value))
 }
@@ -63,12 +70,21 @@ async function nativeStartRequest(host: SessionRoutes, input: Record<string, unk
   }
 }
 
+export function nativeResultInput(body: unknown): NativeResultInput | undefined {
+  const input = inputRecord(body)
+  if (!input || !validToolCall(input.call) || typeof input.requestID !== "string" || typeof input.sessionID !== "string") return
+  const fields = Object.keys(input).sort().join(",")
+  const { requestID, sessionID, call } = input
+  if (fields === "call,requestID,sessionID") return { requestID, sessionID, call }
+  if (fields === "call,inspect,requestID,sessionID" && input.inspect === true) return { requestID, sessionID, call, inspect: true }
+  return undefined
+}
+
 async function nativeResultRequest(host: SessionRoutes, input: Record<string, unknown>): Promise<Response> {
-  const call = validToolCall(input.call) ? input.call : undefined
-  if (!host.waitNativeWriter || Object.keys(input).sort().join(",") !== "call,requestID,sessionID" || !call ||
-    typeof input.requestID !== "string" || typeof input.sessionID !== "string") return new Response(null, { status: 404 })
+  const parsed = nativeResultInput(input)
+  if (!host.waitNativeWriter || !parsed) return new Response(null, { status: 404 })
   try {
-    return Response.json(await host.waitNativeWriter({ requestID: input.requestID, sessionID: input.sessionID, call }),
+    return Response.json(await host.waitNativeWriter(parsed),
       { headers: { "cache-control": "no-store" } })
   } catch {
     return Response.json({ ok: false, error: "native writer request was refused" }, { status: 409 })

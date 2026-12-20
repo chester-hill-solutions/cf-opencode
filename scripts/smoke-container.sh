@@ -267,13 +267,17 @@ verify_pinned_native() {
   [[ "$digest" == "$EXPECTED_STOW_SHA256" ]] || fail "unexpected native Stow binary digest: ${digest}"
 }
 
-verify_cold_restore() {
-  copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
+restore_cold_workspace() {
   wait_for_control
   curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false' >/dev/null \
     || fail "fresh local cold-restore container was unexpectedly initialized"
   curl -fsS "${AUTH[@]}" -X POST --data-binary "@${WS_ARCHIVE}" \
     "${BASE}/restore?part=workspace" >/dev/null || fail "cold workspace archive restore failed"
+}
+
+verify_cold_restore() {
+  copy_to_main "$ROOT/scripts/stow-s3-probe.ts" /tmp/stow-s3-probe.ts
+  restore_cold_workspace
   curl -fsS "${AUTH[@]}" -X POST --data-binary "@${STATE_ARCHIVE}" \
     "${BASE}/restore?part=state" >/dev/null || fail "cold state archive restore failed"
   curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" -o "$WORK/cold-start.json" \
@@ -308,7 +312,17 @@ receive_handoff() {
   STATE_ARCHIVE="$bundle/state.tar.gz"
   source_workspace_id="$(cat "$bundle/workspace-id.txt")"
   [[ -n "$source_workspace_id" ]] || fail "handoff has no workspace identity"
+  # Interrupt between parts, before the state marker or runtime may exist.
+  restore_cold_workspace
+  restart_control
+  curl -fsS "${AUTH[@]}" "${BASE}/status" | jq -e '.initialized == false and .running == false' >/dev/null \
+    || fail "interrupted workspace-only restore was marked ready"
+  exec_in test -f /workspace/smoke.txt || fail "interruption did not retain the partial workspace"
+  exec_in touch /workspace/partial-only
   verify_cold_restore
+  exec_in sh -c 'test ! -e /workspace/partial-only' || fail "retry retained stale workspace data"
+  [[ "$(exec_in stat -c '%u:%g' /workspace/smoke.txt)" == 1001:1001 ]] || fail "restored file owner mismatch"
+  ok "recipient retried both parts after workspace-only SIGKILL and restored file ownership"
   restart_native_fixture recipient
   [[ "$(exec_in jq -er .workspace_id /var/lib/aboiteau/state/stow/identity.json)" == "$source_workspace_id" ]] \
     || fail "recipient restart replaced the workspace identity"
@@ -318,6 +332,7 @@ receive_handoff() {
       --arg stow "$EXPECTED_STOW_SHA256" \
       '{schemaVersion:1, fixture:"synthetic-stow", sourceRevision:$revision, manifestSHA256:$manifest,
         stowSHA256:$stow, distinctBoots:true, senderRestart:true, recipientRestart:true,
+        workspaceOnlyKillRetry:true, smokeFileOwner:"1001:1001",
         workspaceIdentity:true, fileAndObjectContent:true, metadata:true}' >"$STOW_HANDOFF_EVIDENCE"
   fi
   ok "separate native runner restored the synthetic checkpoint"
@@ -332,10 +347,14 @@ export_handoff() {
   (cd "$bundle" && sha256sum workspace.tar.gz state.tar.gz workspace-id.txt source-host.txt source-revision.txt > SHA256SUMS)
 }
 
-restart_native_fixture() {
+restart_control() {
   docker kill --signal KILL "$NAME" >/dev/null
   docker start "$NAME" >/dev/null
   wait_for_control
+}
+
+restart_native_fixture() {
+  restart_control
   curl -fsS "${AUTH[@]}" -X POST "${BASE}/start" | jq -e '.ok' >/dev/null
   [[ "$(exec_in cat /workspace/smoke.txt)" == smoke ]] || fail "saved file was lost on interruption"
   run_agent_probe workspace-root-native-restarted | jq -e \

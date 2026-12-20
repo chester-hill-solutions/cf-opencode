@@ -3,7 +3,8 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { ConversationScheduler, ConversationSchedulerOptions } from "../src/conversation/scheduler"
 import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs, makeConversationJobsDue } from "./helpers/conversation-jobs"
+import { driveConversationJobs, makeConversationJobsDue, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { deferred } from "./helpers/delegation-fixture"
 import { usageLogResponse } from "./helpers/usage-log"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 
@@ -90,6 +91,103 @@ describe("Conversation Lifecycle job cutover", () => {
     })
     expect(row).toMatchObject({ id: "recovery:wake", fn: "recoveryWake", capability: "conversation-jobs" })
   })
+
+  it("fences a delayed completion after two cold requests race a recovery alarm and its owner is evicted", async () => {
+    const stub = env.CONVERSATION.getByName("C1:jobs-cold-owner")
+    const kind = "recovery:wake"
+    const admissionID = "original-admission"
+    const claims = (storage: DurableObjectStorage) =>
+      storage.get<Record<string, { claimID: string; until: number }>>("conversationJobClaims")
+    const activations: ConversationScheduler[] = []
+    let delayed: ((txn: DurableObjectTransaction) => Promise<void>) | undefined
+    await runInDurableObject(stub, async (instance, runtime) => {
+      await instance.fetch(stateRequest())
+      await runtime.storage.put("state", { phase: "admitting", admissionID, seen: [], pending: {} } satisfies ConversationState)
+      const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+      await scheduler.schedule(kind, Date.now() + 60_000, { admissionID, reason: "stale-admission-recovery" })
+    })
+    await evictDurableObject(stub)
+    const logs = vi.spyOn(console, "log")
+    try {
+      vi.setSystemTime(Date.now() + 61_000)
+      const old = await runInDurableObject(stub, async (instance, runtime) => {
+        const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+        const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
+        const recover = options.work.recoveryWake
+        const finished = deferred()
+        let failure: unknown
+        options.work.recoveryWake = async payload => {
+          activations.push(scheduler)
+          try {
+            const result = await recover(payload)
+            expect((await options.store.get()).phase).toBe("idle")
+            const peer = await env.CONVERSATION.getByName("C1:jobs-cold-peer").fetch(stateRequest())
+            expect(peer.status).toBe(200)
+            await peer.text()
+            // Hold only the completion transaction, never the durable claim or domain work.
+            const storage = options.storage
+            options.storage = new Proxy(storage, {
+              get(target, key) {
+                if (key !== "transaction") return Reflect.get(target, key, target)
+                return async (commit: typeof delayed) => {
+                  delayed = commit
+                  options.storage = storage
+                  finished.resolve()
+                }
+              },
+            })
+            return result
+          } catch (error) { failure = error; finished.resolve(); throw error }
+        }
+        const [a, b] = await Promise.all([instance.fetch(stateRequest()), instance.fetch(stateRequest()), instance.alarm()])
+        expect([a.status, b.status]).toEqual([200, 200])
+        await finished.promise
+        if (failure) throw failure
+        const claim = (await claims(runtime.storage))?.[kind]
+        if (!claim) throw new Error("Missing original claim")
+        return claim
+      })
+      await evictDurableObject(stub)
+      vi.setSystemTime(old.until + 1)
+      await runInDurableObject(stub, async (instance, runtime) => {
+        const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
+        const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
+        const recover = options.work.recoveryWake
+        const entered = deferred()
+        const release = deferred()
+        options.work.recoveryWake = async payload => {
+          activations.push(scheduler)
+          entered.resolve()
+          await release.promise
+          return recover(payload)
+        }
+        const alarm = instance.alarm()
+        try {
+          await entered.promise
+          const replacement = (await claims(runtime.storage))?.[kind]
+          if (!replacement || !delayed) throw new Error("Missing replacement claim or delayed completion")
+          expect(replacement.claimID).not.toBe(old.claimID)
+          const wake = scheduler.capability.getPayload(kind)
+          expect(wake).toMatchObject({ admissionID, claimID: replacement.claimID, dueAt: replacement.until })
+          await runtime.storage.transaction(delayed)
+          expect((await claims(runtime.storage))?.[kind]).toEqual(replacement)
+          expect(scheduler.capability.getPayload(kind)).toEqual(wake)
+        } finally {
+          release.resolve()
+          await alarm
+        }
+        await waitForConversationJobs(runtime.storage)
+        expect(scheduler.has(kind)).toBe(false)
+        expect((await options.store.get()).phase).toBe("idle")
+      })
+      expect(activations).toHaveLength(2)
+      expect(new Set(activations).size).toBe(2)
+      expect(logs.mock.calls.filter(([line]) => String(line).includes('"event":"admission.stale"'))).toHaveLength(1)
+    } finally {
+      logs.mockRestore()
+      vi.useRealTimers()
+    }
+  }, 10_000)
 
   it("replaces a distant recovery wake after eviction and dispatches only the earlier intent", async () => {
     const stub = env.CONVERSATION.getByName("C1:jobs-distant-replacement")

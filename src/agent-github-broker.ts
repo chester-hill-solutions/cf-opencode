@@ -5,6 +5,7 @@ import {
 } from "./agent-github"
 import { githubConsentBrokerURL } from "./agent-credential-consent"
 import { handleGithubCodeCommand } from "./agent-github-code-broker"
+import { githubConsentMode } from "./github-consent-mode"
 import { handleGithubConsentBroker, inspectGrant, type StoredGithubConnection } from "./agent-github-consent-broker"
 import { beginGithubFlow, clearGithubFlow, finishGithubFlow, type GithubAppBinding } from "./agent-github-flow"
 import { githubApp } from "./github-app"
@@ -65,9 +66,11 @@ async function inspect(broker: Broker, vault: Vault, saved: Stored, resource: st
 type Change = { connection: GithubConnection["connection"]; token?: string; binding?: GithubAppBinding; digest?: string }
 
 function connectionResponse(env: Env, { revision, connection }: GithubConnection) {
+  const mode = githubConsentMode(env)
   return githubResponse(200, {
     revision, connection, app: githubApp(env),
-    ...(env.VAULT_GITHUB_CONSENT === "1" ? { inspectionApprovals: true } : {}),
+    ...(mode !== "off" ? { inspectionApprovals: true } : {}),
+    ...(mode === "paused" ? { inspectionPaused: true } : {}),
   })
 }
 

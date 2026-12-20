@@ -173,8 +173,50 @@ it("rejects capability confusion, invalid input, oversized bodies and budget exh
   expect(fetch).not.toHaveBeenCalled()
 }, 12_000)
 
+async function expectRefusedModel(secret: string, model: string, code?: string) {
+  const submitted = await send(secret, "responses", { input: "hello", model })
+  const { id } = await submitted.json<{ id: string }>()
+  await vi.waitFor(async () => {
+    const result = await (await send(secret, "responses/" + id)).json()
+    expect(result).toMatchObject({ status: "failed", ...(code ? { error: { code } } : {}) })
+  }, { timeout: 5000 })
+}
+
+it("does not dispatch a model call while an acknowledged unknown liability remains", async () => {
+  const { secret, aliases } = await create()
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 1 }) })
+  await runInDurableObject(settings, async (_object, ctx) => {
+    await ctx.storage.put("operator-reconciliation:receipt:synthetic-unknown", { kind: "acknowledged_unknown" })
+  })
+
+  await expectRefusedModel(secret, aliases.model, "budget_unavailable")
+  expect(fetch).not.toHaveBeenCalled()
+  const usage = await (await settings.fetch("https://settings/usage/today")).json<{ reservedUSD: number; historicalUsageUnreconciled: boolean }>()
+  expect(usage).toMatchObject({ reservedUSD: 0, historicalUsageUnreconciled: true })
+})
+
+it("rechecks unresolved liabilities at provider egress after reserving", async () => {
+  const { secret, aliases } = await create()
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 1 }) })
+  const original = Settings.prototype.fetch
+  let usageReads = 0
+  vi.spyOn(Settings.prototype, "fetch").mockImplementation(async function (this: Settings, request: Request) {
+    if (new URL(request.url).pathname === "/usage/today" && ++usageReads === 2) {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx
+      await ctx.storage.put("operator-reconciliation:receipt:synthetic-unknown", { kind: "acknowledged_unknown" })
+    }
+    return original.call(this, request)
+  })
+
+  await expectRefusedModel(secret, aliases.model)
+  expect(fetch).not.toHaveBeenCalled()
+  const usage = await (await settings.fetch("https://settings/usage/today")).json<{ reservedUSD: number; historicalUsageUnreconciled: boolean }>()
+  expect(usage).toMatchObject({ reservedUSD: 0, historicalUsageUnreconciled: true })
+})
+
 it("retains an uncertain usage hold without repeating the provider call", async () => {
   const { secret, aliases } = await create()
+  await settings.fetch("https://settings/put", { method: "POST", body: JSON.stringify({ dailyBudgetUSD: 0.266 }) })
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { message: upstream } }, { status: 502 })))
   const submit = () => send(secret, "responses", { input: "hello", model: aliases.model }, "lost")
   for (const response of [await submit(), await submit()]) {
@@ -182,6 +224,7 @@ it("retains an uncertain usage hold without repeating the provider call", async 
     expect(body).toMatchObject({ status: "failed", error: { code: "usage_unknown" } })
     expect(JSON.stringify(body)).not.toContain(upstream)
   }
+  expect((await send(secret, "responses", { input: "another", model: aliases.model })).status).toBe(429)
   const usage = await (await settings.fetch("https://settings/usage/today")).json()
   expect(usage).toMatchObject({ reservedUSD: 0.266, costUSD: 0 })
   expect(fetch).toHaveBeenCalledTimes(1)

@@ -18,7 +18,10 @@ export async function answerStorage(conv: string) {
     const receipts = await runtime.storage.list({ prefix: "answerReceipt:" })
     const intents = await runtime.storage.list({ prefix: "answerIntent:" })
     const state = await runtime.storage.get<{ pending?: Record<string, string> }>("state")
-    return { receipts: [...receipts.keys()], intents: [...intents.keys()], pending: state?.pending ?? {} }
+    return {
+      receipts: [...receipts.keys()], receiptRecords: [...receipts.values()],
+      intents: [...intents.keys()], pending: state?.pending ?? {},
+    }
   })
 }
 
@@ -40,6 +43,7 @@ export type RuntimeOptions = {
   failReply?: boolean
   replyGate?: { entered: () => void; release: Promise<void> }
   storageFault?: { on: "put" | "list"; prefix: string }
+  replyEffects?: unknown[]
 }
 
 export function faultyStorage(storage: DurableObjectStorage, fault: { on: "put" | "list"; prefix: string }): DurableObjectStorage {
@@ -63,8 +67,8 @@ export function faultyStorage(storage: DurableObjectStorage, fault: { on: "put" 
   })
 }
 
-export async function installRuntime(conv: string, turnID: string, options: RuntimeOptions = {}) {
-  const replies: unknown[] = []
+export async function bindRuntime(conv: string, options: RuntimeOptions = {}) {
+  const replies = options.replyEffects ?? []
   const secretForm = {
     id: "form-secret", sessionID: "ses_q", title: "Credential question",
     state: { status: "pending" },
@@ -105,6 +109,13 @@ export async function installRuntime(conv: string, turnID: string, options: Runt
     controlOptions.scheduleObservation = async () => {}
     controlOptions.writeSecret = async () => {}
     if (options.storageFault) controlOptions.storage = faultyStorage(runtime.storage, options.storageFault)
+  })
+  return replies
+}
+
+export async function installRuntime(conv: string, turnID: string, options: RuntimeOptions = {}) {
+  const replies = await bindRuntime(conv, options)
+  await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, runtime) => {
     const store = new ConversationStore(runtime.storage)
     await store.transitionTurn(turnID, { state: "running", sessionID: "ses_q" })
     await store.patch({ phase: "running", sessionID: "ses_q", turnID, pending: { "perm-1": "ses_q" } })

@@ -5,7 +5,8 @@ import { ConversationStore, type KeyValueStorage } from "../../src/state"
 import { UnknownUsagePriceError } from "../../src/usage"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { conversationKey } from "../../src/tenancy"
-import { localName } from "../../tests/fixtures/fetch-session"
+import { turnDigest, type TurnRecord } from "../../src/turns"
+import { input, localName } from "../../tests/fixtures/fetch-session"
 
 type Phase = "held" | "reported" | "settled"
 const amounts = { costUSD: 0.01, input: 2, output: 1 }
@@ -59,6 +60,51 @@ export function qualificationLedger(
   return { date, phase, heldUSD: phase === "settled" ? 0 : 0.1, costUSD: phase === "held" ? null : amounts.costUSD }
 }
 
+// Compare private witnesses in memory. A failed comparison must not dump a
+// bearer, conversation key, prompt, response body or Settings inventory.
+export async function qualifyReconnect({
+  queued, current, owner, prompts, phase, inventory, peer, replay, retry, status,
+}: {
+  queued: TurnRecord
+  current: TurnRecord | undefined
+  owner: ReleaseUsageInput
+  prompts: string[]
+  phase: "held" | "settled"
+  inventory: ReadonlyMap<string, unknown>
+  peer: Response
+  replay: Response
+  retry: Response
+  status: Response
+}) {
+  if (!current?.sessionID) throw new Error("Missing dispatched session")
+  await verifyQueuedIdentity(queued, current, owner, prompts)
+  if (phase === "settled" && current.state !== "completed") throw new Error("Settlement without completion")
+  if (![401, 403, 404].includes(peer.status)) throw new Error("Peer read was not denied")
+  await verifyReplayedReceipts(queued.id, replay, retry)
+  await verifyPublicStatus(queued.id, phase, status)
+  qualificationLedger(inventory, owner, phase, current.sessionID)
+}
+
+async function verifyPublicStatus(id: string, phase: Phase, status: Response) {
+  const view = await status.json() as { turn?: { id?: string; accounting?: { state?: string } } }
+  if (!status.ok || view.turn?.id !== id || view.turn.accounting?.state !== phase) throw new Error("Public accounting mismatch")
+}
+
+async function verifyQueuedIdentity(queued: TurnRecord, current: TurnRecord, owner: ReleaseUsageInput, prompts: string[]) {
+  const digest = await turnDigest({ text: input.text, delivery: "queue" })
+  if (queued.state !== "queued" || !queued.queueID || queued.digest !== digest ||
+      current.id !== queued.id || current.digest !== digest ||
+      current.reservationID !== owner.reservationID ||
+      !isDeepStrictEqual(prompts, ["msg_" + owner.reservationID])) throw new Error("Lost queued operation identity")
+}
+
+async function verifyReplayedReceipts(id: string, replay: Response, retry: Response) {
+  for (const response of [replay, retry]) {
+    const receipt = await response.json() as { replayed?: boolean; turn?: { id?: string } }
+    if (!response.ok || receipt.replayed !== true || receipt.turn?.id !== id) throw new Error("Original receipt not replayed")
+  }
+}
+
 interface Authority {
   conversationID: string
   settings: SettingsHandle
@@ -78,7 +124,17 @@ async function post(actor: Authority, suffix: string, body: object, status = 200
 async function reserve(actor: Authority) {
   const reservationID = "original-operation"
   const { conversationID } = actor
-  const response = await post(actor, "/reserve", { conversationID, reservationID, costUSD: 0.1 })
+  const response = await actor.settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD: 0.1 }),
+  })
+  if (response.status === 429) {
+    const refusal = await response.json() as { code: string; reservedUSD: number; budgetUSD: number }
+    if (refusal.code !== "budget_exceeded" || refusal.reservedUSD !== 0.1 || refusal.budgetUSD !== 0.1) {
+      throw new Error("Expected the final allocation to be held")
+    }
+    return undefined
+  }
+  if (!response.ok) throw new Error("Unexpected reservation response")
   const grant = await response.json() as { date: string; reservationID: string; ok: boolean }
   if (grant.ok !== true || grant.reservationID !== reservationID || !/^\d{4}-\d\d-\d\d$/.test(grant.date)) {
     throw new Error("Invalid Settings grant")
@@ -157,29 +213,55 @@ async function raceLateUsage(actor: Authority, owner: ReleaseUsageInput) {
   await actor.restart()
 }
 
+export const allocationReceipt: ReturnType<typeof qualificationLedger>[] = [
+  { date: "2026-12-16", phase: "settled", costUSD: 0.01, heldUSD: 0 },
+  { date: "2026-12-16", phase: "held", costUSD: null, heldUSD: 0.1 },
+]
+
+async function contend(a: Authority, b: Authority) {
+  if (a.conversationID === b.conversationID) throw new Error("Expected distinct conversations")
+  const [left, right] = await Promise.all([reserve(a), reserve(b)])
+  if (left && !right) return { first: a, loser: b, owner: left }
+  if (right && !left) return { first: b, loser: a, owner: right }
+  throw new Error("Expected exactly one final allocation")
+}
+
 // Adapter qualification only. Generation fencing belongs before /usage: the
 // Settings report has no generation. A duplicate is not proof of that fence.
-export async function exerciseAccounting(open: (name: string, key: string) => Promise<Authority>) {
-  const connect = (tenantID: string) => {
+export async function exerciseAccounting(
+  open: (name: string, key: string) => Promise<Authority>, advance: (at: Date) => void,
+) {
+  const connect = (tenantID: string, name: string) => {
     const agent = { tenantID, agentID: "default" }
-    return open(agentSettingsName(agent), conversationKey(agent, localName))
+    return open(agentSettingsName(agent), conversationKey(agent, name))
   }
-  const first = await connect("oracle-a")
-  const other = await connect("oracle-b")
-  const owner = await reserve(first)
+  const a = await connect("oracle-a", localName)
+  const b = await connect("oracle-a", localName + ":second")
+  const { first, loser, owner } = await contend(a, b)
+  const other = await connect("oracle-b", first === a ? localName : localName + ":second")
   const pending = await reserve(other)
+  if (!pending) throw new Error("Sibling scope lost its independent balance")
   await replay(other, pending.date, "unknown")
+  const liability = await other.rows()
+  advance(new Date("2026-12-17T00:01:00Z"))
+  await first.restart()
+  if (new Date().toISOString().slice(0, 10) !== "2026-12-17") throw new Error("Expected UTC rollover")
+  const held = await first.rows()
+  qualificationLedger(held, owner, "held")
+  if (await reserve(loser)) throw new Error("Rollover admitted another conversation")
+  assertNoAccountingWrite(held, await first.rows())
   await replay(first, owner.date, "lost")
   await first.restart()
   qualificationLedger(await first.rows(), owner, "reported")
   await replay(first, owner.date, "retry")
   const before = await first.rows()
-  await post(first, "/release", { ...owner, date: "2000-01-01" }, 409)
+  await post(first, "/release", { ...owner, date: "2026-12-17" }, 409)
   assertNoAccountingWrite(before, await first.rows())
   qualificationLedger(before, owner, "reported")
   await post(first, "/release", owner)
   await raceLateUsage(first, owner)
   await other.restart()
+  assertNoAccountingWrite(liability, await other.rows())
   return [
     qualificationLedger(await first.rows(), owner, "settled"),
     qualificationLedger(await other.rows(), pending, "held"),

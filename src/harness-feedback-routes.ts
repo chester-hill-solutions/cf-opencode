@@ -26,7 +26,7 @@ async function fileReport(request: Request, env: Env): Promise<Response> {
   const token = feedbackReportToken(env)
   if (!token || !feedbackRepository(env) || !env.HARNESS_FEEDBACK_GITHUB_TOKEN) return empty(503)
   if (!bearerAuthorized(request.headers.get("authorization"), token)) return empty(401)
-  const limit = await enforceRateLimit(env.API_RATE_LIMIT, request, "harness-feedback")
+  const limit = await enforceRateLimit(env.API_RATE_LIMIT, request, "harness-feedback", { kind: "feedback" })
   if (limit) return limit
   const bytes = await readBoundedResponseBytes(new Response(request.body, { headers: request.headers }), FEEDBACK_REPORT_BYTES, 5_000).catch(() => undefined)
   if (!bytes) return empty(400)

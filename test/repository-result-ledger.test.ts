@@ -9,6 +9,7 @@ import { brokerState, readSession, recoverRepositoryCall, settleCall, type Sessi
 import { reservationRetirementKey } from "../src/settings-reservations"
 import { agentSettingsName } from "../src/vault"
 import { repositoryFixture } from "./helpers/repository-fixture"
+import { assertNoAccountingWrite } from "./helpers/qualification-ledger"
 import { db, prepareTenant } from "./helpers/repository-runtime"
 import { applyMigration } from "./helpers/tenancy-schema"
 
@@ -235,6 +236,20 @@ it("keeps the restarted unknown hold intact when another tenant requests release
   expect(fetch).toHaveBeenCalledTimes(3)
 })
 
+function compareRecovery(committed: Map<string, unknown>, before: Map<string, unknown>, hold: ModelHold) {
+  const recovered = new Map(before)
+  // Successful duplicate reports refresh only these two timestamps.
+  const sourceKey = "usage-source:" + JSON.stringify([hold.conversationID, hold.reservationID, hold.reservationID])
+  for (const key of [sourceKey, "usage:" + hold.date + ":" + hold.conversationID]) {
+    for (const rows of [committed, recovered]) {
+      const row = rows.get(key) as { updatedAt: number }
+      expect(row.updatedAt).toBeGreaterThan(0)
+      rows.set(key, { ...row, updatedAt: 0 })
+    }
+  }
+  assertNoAccountingWrite(committed, recovered)
+}
+
 it("replays late usage once after release and a failed final broker write, without moving cost between attempts", async () => {
   const { host, stub, session } = await run(true)
   const hold = session.calls[2]?.hold
@@ -243,6 +258,11 @@ it("replays late usage once after release and a failed final broker write, witho
   expect(release.ok).toBe(true)
   const pending = await costs(session)
   expect(pending.costUSD).toBeNull()
+  const originalFetch = fetch
+  const sibling = await run(true)
+  const siblingFetch = fetch
+  const liability = await costs(sibling.session)
+  expect(liability).toMatchObject({ costUSD: null, heldUSD: 0.266 })
   const charge = { input: 12, output: 5, costUSD: 0.01 }
   const interrupted = {
     ...host.storage,
@@ -254,11 +274,13 @@ it("replays late usage once after release and a failed final broker write, witho
   }
   await expect(settleCall({ ...host, storage: interrupted }, actor, hold, charge)).rejects.toThrow("Final write failed")
   await restart(stub)
-  expect((await readSession(host)).calls.at(-1)).toMatchObject({ phase: "settling", charge })
+  const attempt = { id: hold.reservationID, hold, charge }
+  expect((await readSession(host)).calls.at(-1)).toMatchObject({ ...attempt, phase: "settling" })
+  const committed = await records()
   await expect(costs(session)).rejects.toThrow(unavailable)
   await expect(costs(await readSession(host))).rejects.toThrow(unavailable)
   const today = async () => (await settings().fetch("https://settings/usage/today")).json()
-  const billed = { reservedUSD: 0, admittedUSD: expect.closeTo(0.01004, 10) }
+  const billed = { reservedUSD: 0.266, admittedUSD: expect.closeTo(0.27608, 10) }
   expect(await today()).toMatchObject(billed)
 
   // Let both recoveries read the durable settling phase before either
@@ -287,13 +309,19 @@ it("replays late usage once after release and a failed final broker write, witho
   const [first, second, last] = current.calls
   if (!first?.charge || !second || !last?.charge) throw new Error("Missing settlements")
   const before = await records()
+  expect(last).toMatchObject({ ...attempt, phase: "settled" })
+  compareRecovery(committed, before, hold)
+  await restart(sibling.stub)
+  expect(await costs(await readSession(sibling.host))).toEqual(liability)
+  expect(siblingFetch).toHaveBeenCalledTimes(3)
   const final = await costs(current)
-  expect(final).toMatchObject({ settledCalls: 3, heldUSD: 0, knownUSD: billed.admittedUSD, costUSD: billed.admittedUSD })
+  const original = expect.closeTo(0.01004, 10)
+  expect(final).toMatchObject({ settledCalls: 3, heldUSD: 0, knownUSD: original, costUSD: original })
   expect(final.ledgerSHA256).not.toBe(pending.ledgerSHA256)
   const swapped = [{ ...first, charge: last.charge }, second, { ...last, charge: first.charge }]
   await expect(costs({ ...current, calls: swapped })).rejects.toThrow(unavailable)
   expect(await costs(current)).toEqual(final)
   expect(await records()).toEqual(before)
   expect(await today()).toMatchObject(billed)
-  expect(fetch).toHaveBeenCalledTimes(3)
+  expect(originalFetch).toHaveBeenCalledTimes(3)
 })

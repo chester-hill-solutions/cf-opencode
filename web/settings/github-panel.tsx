@@ -472,7 +472,8 @@ function MetadataSection({ props, name }: { props: Props; name: string }) {
     {editor.error && <p role="alert" ref={showError} tabIndex={-1}>{editor.error}</p>}
     <Controls editor={editor} blocked={blocked} props={props} expired={expired} />
     {editor.saved?.inspectionApprovals === true &&
-      <GithubConsentPanel key={editor.saved.revision} disabled={blocked} name={name} />}
+      <GithubConsentPanel key={editor.saved.revision + ":" + String(editor.saved.inspectionPaused === true)}
+        disabled={blocked} name={name} paused={editor.saved.inspectionPaused === true} />}
   </div>
 }
 

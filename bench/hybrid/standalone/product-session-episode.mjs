@@ -18,7 +18,7 @@ const text = "Use CodeMode to read README.md at the current revision, append the
 const body = { text, idempotencyKey: "standalone-read-edit-restart" }
 
 /** Exercise the ordinary authenticated message path, using the pinned local model and server. */
-export async function productSessionEpisode(root, workspaceDirectory, client, native = undefined, joined = undefined) {
+export async function productSessionEpisode(root, workspaceDirectory, client, native = undefined, joined = undefined, binding = native?.binding) {
   const stateDirectory = join(root, "conversation")
   const settingsDirectory = join(root, "settings")
   for (const directory of [stateDirectory, settingsDirectory]) {
@@ -30,9 +30,8 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   let store = new ConversationStore(readState.storage)
   // Provision the normal embedded owner and repository binding through the
   // same selection/receipt methods used by the product path.
-  if (native?.binding) {
+  if (binding) {
     await verifySessionOwner(readState, true)
-    const binding = native.binding
     const selection = { repository: binding.repository, baseBranch: binding.baseBranch, workingBranch: binding.workingBranch }
     const selected = await store.selectWorkspaceRepository(selection, binding.bindingID)
     assert.ok(selected.kind === "selected" || selected.kind === "existing")
@@ -103,7 +102,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
   // The verifier choreographs the interruption, so only the reopening host
   // after the pause runs automatic wakes.
   await host.suspendWakes()
-  const receipts = await openStandaloneWorkspaceLedger(join(root, "workspace-ledger"))
+  // The OpenCode process owns the edit ledger. Do not contend for it at startup.
   let retiring = false
   const route = standaloneSessionRoutes({
     conversationID, apiToken, toolPeer, message: input => host.message(input),
@@ -121,7 +120,11 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
     editDecision(input) {
       const active = host
       return standaloneEditDecision({
-        conversation: readState, receipts, activeToolOwner: call => active.activeToolOwner(call),
+        conversation: readState, activeToolOwner: call => active.activeToolOwner(call),
+        receipts: { async transaction(read) {
+          const ledger = await openStandaloneWorkspaceLedger(join(root, "workspace-ledger"))
+          try { return await ledger.transaction(read) } finally { await ledger.close() }
+        } },
         current: () => !retiring && active === host && active.isLive(),
       }, input)
     },
@@ -289,7 +292,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
     async close() {
       retiring = true
       await server.stop(true)
-      await Promise.all([host.close(), readState.close(), settings.close(), receipts.close()])
+      await Promise.all([host.close(), readState.close(), settings.close()])
     },
   }
 }

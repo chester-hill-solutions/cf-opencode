@@ -1,4 +1,5 @@
 // Synthetic owner and independent Stow process only. Private local fixture data.
+import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-workspace-ownership.ts"
 import { Database } from "bun:sqlite"
 import { acquireLedgerWorkspace, bindLedgerWorkspace } from "./ledger-workspace-lifetime.ts"
 import { acquire, bind, ownerKey } from "./workspace-lifetime.ts"
@@ -81,8 +82,17 @@ async function runOwner(input, reopen) {
   return admission.withLockedLedger(input.root, input.marker, store => exercise(input, reopen, store))
 }
 
-async function exercise({ root, ready, point, expectedRevision, previous, marker, held }, reopen, store) {
-  const { generation, state } = await acquire(store, previous)
+function toolsFor(binding, workspace) {
+  return registeredTools(createWorkspaceToolsPlugin({
+    workspace, ledger: binding.ledger, operationID: async () => operationID, readPaths: [path], writePaths: [path],
+  }))
+}
+
+async function exercise({ root, ready, point, expectedRevision, previous, marker, held, ledgerOwner }, reopen, store) {
+  const live = ledgerOwner ? await openStandaloneWorkspaceOwnership(store, { disconnect: release }) : undefined
+  const turn = { sessionID: context.sessionID, turnID: "edit-turn", operationID }
+  if (live) await live.bindTurn(turn)
+  const { generation, state } = live ? await live.readAdmission() : await acquire(store, previous)
   let connection
   function disconnect() {
     connection?.disconnect()
@@ -97,7 +107,7 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
   // Route its old token to the reopened store to exercise the fence.
   let target = store
   const controller = { transaction: run => target.transaction(run) }
-  let handle = bind(controller, generation, release)
+  let handle = live ?? bind(controller, generation, release)
   assert.equal(state, point === "repeat" ? "released" : point === "unknown-lost" ? "draining" : "active")
   function connect({ endpoint, accessKeyId, secretAccessKey, region }) {
     assert.equal(new URL(endpoint).hostname, "127.0.0.1")
@@ -117,7 +127,7 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
       const observed = await workspacePhase({
         ...api,
         async put(key, bytes, options) {
-          const dispatch = () => handle.effect(() => api.put(key, bytes, options))
+          const dispatch = () => handle.effect(() => api.put(key, bytes, options), turn)
           if (point === "takeover" && key === HEAD_KEY) {
             const contender = marker ? admission.requireBusy(root, marker) : "not exercised"
             crash(point, payload.candidate, api.writeCount(), {
@@ -139,6 +149,7 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
       }, name, payload)
       if (point === "lost-reply" && name === "workspace-edit" && observed.status === "committed") {
         assert.equal(await handle.dispose(), "draining")
+        assert.equal(disconnects, 0)
         crash(point, observed.revisionID, api.writeCount())
       }
       if (point.startsWith("unknown") && calls.length === 1) {
@@ -165,10 +176,7 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
       assert.deepEqual(await api.get(HEAD_KEY), head)
       assert.equal(disconnects, 0)
     }
-    const toolsFor = binding => registeredTools(createWorkspaceToolsPlugin({
-      workspace, ledger: binding.ledger, operationID: async () => operationID, readPaths: [path], writePaths: [path],
-    }))
-    let tools = await toolsFor(handle)
+    let tools = await toolsFor(handle, workspace)
     const edit = tools.get(workspaceToolNames.edit)
     const input = { expectedRevision, edits: [{ path, text: content }] }
     const result = JSON.parse((await edit.execute(input, context)).content)
@@ -229,7 +237,7 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
       await assert.rejects(handle.effect(async () => assert.fail("stale PUT")), /stale generation/)
       await assert.rejects(inspect(), /stale generation/)
       handle = bind(controller, next.generation, release)
-      tools = await toolsFor(handle)
+      tools = await toolsFor(handle, workspace)
       rollback.reopenedState = next.state
       rollback.staleLookupRejected = true
       assert.equal(disconnects, 0)
@@ -252,9 +260,9 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
   }
 }
 
-function owner(root, ready, expectedRevision, point, previous = 0, marker) {
+function owner(root, ready, expectedRevision, point, previous = 0, marker, ledgerOwner = false) {
   const child = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", import.meta.path, "--owner", ...(pglite ? ["--pglite"] : [])], {
-    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous, marker })),
+    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous, marker, ledgerOwner })),
     timeout: 20000, killSignal: "SIGKILL",
   })
   if (cuts.includes(point)) {
@@ -387,6 +395,101 @@ async function editCase(point) {
       takeover: held ? { contender: held.contender, drainingContender, staleHeadRejectedWithCurrentETag: true } : undefined,
       lookupAfterServiceRestart: true, recoveryWrites: 0, replayStorageCalls: 0 }
   }, Boolean(marker))
+}
+
+// Unlike the generation-only controller matrix, use the actual SQLite lifecycle,
+// its pending index and its nonce. Restart Stow before opening a replacement.
+async function ledgerEditCase(point) {
+  return withStore(async (root, initial, restart) => {
+    await (await openStore(root, true)).close()
+    const base = await initial.api("workspace-create", { files: [
+      { path, data: "base\n" }, { path: "bin/tool", data: binary, executable: true },
+    ] })
+    const expected = base.revisionID
+    const { candidate } = owner(root, initial.ready, expected, point, 0, undefined, true)
+    const service = await restart("before controller recovery")
+    const staged = point === "stage"
+    const prior = staged ? expected : candidate
+    assert.equal((await service.api("workspace-head")).revisionID, prior)
+    await checkBytes(service.api, candidate, content, expected)
+
+    let disconnects = 0
+    const calls = []
+    let withheld
+    async function recover(store, withhold) {
+      const live = await openStandaloneWorkspaceOwnership(store, { disconnect: () => { disconnects++ } })
+      const workspace = live.guardWorkspace({
+        async fetch(request) {
+          const name = new URL(request.url).pathname.slice(1)
+          calls.push(name)
+          assert.equal(name, "workspace-inspect")
+          const result = await service.api(name, await request.json())
+          assert.equal(result.writes, 0)
+          if (withhold) {
+            withheld = result
+            throw new Error("Lost inspection acknowledgement")
+          }
+          return Response.json(result)
+        },
+      })
+      const tools = await toolsFor(live, workspace)
+      const lookup = () => tools.get(workspaceToolNames.editResult).execute({ candidateRevision: candidate }, context)
+        .then(reply => JSON.parse(reply.content))
+      return { live, lookup }
+    }
+
+    const first = await openStore(root)
+    let retired, pending
+    try {
+      pending = await intent(first)
+      assert.equal(pending.candidateID, candidate)
+      assert.equal(pending.operationID, operationID)
+      assert.equal(pending.expectedRevision, expected)
+      assert.equal(pending.result, undefined)
+      const { live, lookup } = await recover(first, true)
+      retired = live.fence
+      assert.equal(await live.status(), point === "lost-reply" ? "draining" : "active")
+      const unresolved = await lookup()
+      assert.equal(unresolved.status, "unknown")
+      assert.equal(unresolved.candidateRevision, candidate)
+      assert.equal(withheld.status, staged ? "unknown" : "committed")
+      assert.equal(withheld.writes, 0)
+      assert.equal(await live.dispose(), "draining")
+      assert.equal(disconnects, 0)
+      assert.deepEqual(await intent(first), pending)
+    } finally { await first.close() }
+
+    // A separate writer advances HEAD; its writes must not count as recovery.
+    const writer = managed(service.ready)
+    const later = await applyWorkspaceEdits(writer, prior, [{ path, data: "later\n" }])
+    assert.equal(later.status, "committed")
+    const outcome = staged
+      ? { status: "conflict", parentRevision: expected, candidateRevision: candidate, headRevision: later.revisionID }
+      : { status: "committed", parentRevision: expected, revisionID: candidate }
+    const next = await openStore(root)
+    try {
+      const { live, lookup } = await recover(next, false)
+      assert.ok(live.fence.generation > retired.generation)
+      assert.notEqual(live.fence.ownerNonce, retired.ownerNonce)
+      assert.equal(await live.status(), "draining")
+      const stale = bindLedgerWorkspace(next, retired, () => assert.fail("stale disconnect"))
+      await assert.rejects(stale.effect(() => assert.fail("stale dispatch")), { code: "STANDALONE_LEDGER_STALE_GENERATION" })
+      await assert.rejects(stale.dispose(), { code: "STANDALONE_LEDGER_STALE_GENERATION" })
+      assert.equal(await live.dispose(), "draining")
+      assert.equal(disconnects, 0)
+      assert.deepEqual(await intent(next), pending)
+      assert.deepEqual(await lookup(), outcome)
+      assert.equal(await live.status(), "released")
+      assert.deepEqual(await lookup(), outcome)
+      assert.equal(disconnects, 1)
+    } finally { await next.close() }
+    assert.deepEqual(await readIntent(root), { ...pending, result: outcome })
+    assert.deepEqual(calls, ["workspace-inspect", "workspace-inspect"])
+    await checkBytes(service.api, candidate, content, expected)
+    assert.equal(service.objects.writeCount(), 0)
+    assert.equal((await service.api("workspace-head")).revisionID, later.revisionID)
+    return { point, operationID, expected, candidate, outcome, recoveryWrites: 0, disconnects, drainingReopened: true }
+  })
 }
 
 // Roll back only closed, private SQLite files. The Stow process and its
@@ -540,6 +643,8 @@ async function run() {
   const sha256 = async file => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex")
   const edits = []
   for (const point of cuts) edits.push(await editCase(point))
+  const ledgerEdits = []
+  if (!pglite) for (const point of ["stage", "publish", "lost-reply"]) ledgerEdits.push(await ledgerEditCase(point))
   if (admission) {
     const takeover = edits.find(edit => edit.result.point === "takeover").result.takeover
     assert.deepEqual(takeover, { contender: "busy", drainingContender: "busy", staleHeadRejectedWithCurrentETag: true })
@@ -553,7 +658,7 @@ async function run() {
     platform, bun: Bun.version, version, binarySHA256: await sha256(binaryPath),
     lockSHA256: await sha256(join(import.meta.dir, "bun.lock")), fixtureSHA256: await sha256(import.meta.path),
     ...(pglite && { controllerLockSHA256: await sha256(join(import.meta.dir, "../standalone/pglite/bun.lock")) }),
-    ...(!pglite && { staleRestore: await staleRestoreCase(), fencedRestore: await staleRestoreCase(true) }),
+    ...(!pglite && { ledgerEdits, staleRestore: await staleRestoreCase(), fencedRestore: await staleRestoreCase(true) }),
     edits, writers: await fenceCase(), contract: await contractCase(),
     staleHeadDispatchRejected: true, disposalBeforeLostReply: true,
   }

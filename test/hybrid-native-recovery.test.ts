@@ -65,7 +65,8 @@ async function workspace(extraFiles: Array<{ path: string; data: string }> = [])
 
 type Workspace = Awaited<ReturnType<typeof workspace>>
 
-function connect(storage: DurableObjectStorage, fixture: Workspace, losePublicationReply = false) {
+function connect(storage: DurableObjectStorage, fixture: Workspace, losePublicationReply = false,
+  delayed?: Array<() => Promise<unknown>>) {
   const { api, conversationID, collectorID, source, operations } = fixture
   const store = new ConversationStore(storage), usage = new NativeExecutionUsage(storage)
   const grants = new OperatorNativeCheckGrants({ storage, store, source, conversationID, writeAvailable: true,
@@ -78,6 +79,10 @@ function connect(storage: DurableObjectStorage, fixture: Workspace, losePublicat
       operations.push(name)
       if (name !== "workspace-try-native-writer" && name !== "workspace-inspect-native-writer" &&
         name !== "workspace-publish-native-edits" && name !== "workspace-abort-native-writer") throw new Error("Unexpected phase")
+      if (delayed && name === "workspace-publish-native-edits") {
+        delayed.push(() => workspacePhase(api, name, payload))
+        throw new Error("Publication still in flight")
+      }
       const result = await workspacePhase(api, name, payload)
       if (name === "workspace-publish-native-edits" && losePublicationReply) throw new Error("Lost publication reply")
       return result
@@ -160,17 +165,20 @@ async function editor(fixture: Workspace, stub: DurableObjectStub, operationID: 
 }
 
 function invokeTool(tools: Awaited<ReturnType<typeof registeredTools>>) {
-  return async (name: string, input: unknown) => {
+  return async (name: string, input: unknown, sessionID = call.sessionID) => {
     const tool = tools.get(name)
     if (!tool) throw new Error("Missing workspace tool")
-    const response = await tool.execute(input, { sessionID: call.sessionID, messageID: call.messageID, id: name })
+    const response = await tool.execute(input, { sessionID, messageID: call.messageID, id: name })
     return JSON.parse(response.content) as Record<string, unknown>
   }
 }
 
 async function nativeResult(host: StowNativeWriterHost, requestID: string) {
-  const invoke = invokeTool(await registeredTools(host.tools()))
-  return invoke("native_writer_result", { requestID })
+  return invokeTool(await registeredTools(host.tools()))("native_writer_result", { requestID })
+}
+
+async function nativeInspect(host: StowNativeWriterHost, requestID: string, sessionID = call.sessionID) {
+  return invokeTool(await registeredTools(host.tools()))("native_writer_inspect", { requestID }, sessionID)
 }
 
 async function reviewAt({ source, binding }: Pick<Workspace, "source" | "binding">, revisionID: string) {
@@ -247,7 +255,14 @@ it("retains the competing edit and recovers one native publication after lost ac
     expect(await host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: true, replayed: true, bundle })
     await host.submitProof(requestID, claimNonce, receipt(bundle))
     expect(await usage.get(owner.turnID)).toEqual(measured)
+    await expect(nativeInspect(host, requestID, "foreign_session")).rejects.toThrow("another operation")
     expect(await nativeResult(host, requestID)).toEqual({ status: "unknown", requestID, inputRevision })
+    const beforeInspection = fixture.writes()
+    const beforePhases = operations.length
+    expect(await nativeInspect(host, requestID)).toEqual({ status: "unverified", candidateRevision, parentRevision: inputRevision,
+      changes: [{ path: "result.bin", change: "added", bytes: 2 }], omitted: 0 })
+    expect(fixture.writes()).toBe(beforeInspection)
+    expect(operations).toHaveLength(beforePhases)
     expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(true)
   })
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: candidateRevision })
@@ -270,6 +285,7 @@ it("retains the competing edit and recovers one native publication after lost ac
   expect(await resumed(workspaceToolNames.editResult, { candidateRevision: loser })).toEqual(discarded)
   await runInDurableObject(stub, async (_, runtime) => {
     const { host, writer, usage } = connect(runtime.storage, fixture)
+    await expect(nativeInspect(host, requestID)).rejects.toThrow("superseded")
     const recovered = await writer.reconcile(requestID)
     expect(recovered).toEqual({ status: "published", inputRevision, requestID, publishedRevision: candidateRevision, nativeOutcome: "passed" })
     expect(await host.review(bundle.job)).toEqual({
@@ -385,6 +401,7 @@ it("refuses stale input before handoff and preserves the newer revision with zer
     const { requestID, turnID } = await admit(fixture, ports)
     const changed = await applyWorkspaceEdits(api, inputRevision, [{ path: "input.txt", data: "changed" }], later)
     expect(changed).toMatchObject({ status: "committed" })
+    await expect(nativeInspect(ports.host, requestID)).rejects.toThrow("inspection unavailable")
     expect(await ports.host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: false })
     const stale = { requestID, inputRevision, status: "finished", nativeOutcome: "stale" }
     expect(await ports.writer.reconcile(requestID)).toEqual(stale)
@@ -395,7 +412,7 @@ it("refuses stale input before handoff and preserves the newer revision with zer
   expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: later })
 })
 
-it("rejects mismatched proof and discards verified output after revocation while retaining measured usage", async () => {
+it.each(["before", "after"])("revocation %s stop proof blocks publication through native_writer_result and retains usage", async timing => {
   const fixture = await workspace()
   const { conversationID, collectorID, api, operations, inputRevision } = fixture
   const stub = env.CONVERSATION.getByName(conversationID)
@@ -429,15 +446,26 @@ it("rejects mismatched proof and discards verified output after revocation while
     const competing = { jobID: crypto.randomUUID(), expectedRevision: inputRevision,
       candidateRevisionID: crypto.randomUUID(), intentSHA256: "1".repeat(64) }
     expect(await workspacePhase(api, "workspace-try-native-writer", competing)).toMatchObject({ status: "busy" })
+    if (timing === "before") {
+      expect(await grants.revoke(owner.turnID)).toBe(true)
+      await expect(nativeInspect(host, requestID)).rejects.toThrow("no longer authorized")
+      expect(await nativeResult(host, requestID)).toEqual({ status: "unknown", requestID, inputRevision })
+      await expect(host.review(bundle.job)).rejects.toThrow("unresolved")
+      expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(true)
+      expect(await usage.get(owner.turnID)).toMatchObject({ state: "pending", costUSD: null })
+      expect(operations).toEqual(["workspace-try-native-writer"])
+      expect(await readWorkspaceHead(api)).toMatchObject({ revisionID: inputRevision })
+    }
     await host.submitProof(requestID, claimNonce, receipt(bundle))
-    expect(await grants.revoke(owner.turnID)).toBe(true)
+    if (timing === "after") expect(await grants.revoke(owner.turnID)).toBe(true)
   })
   await evictDurableObject(stub)
   await runInDurableObject(stub, async (_, runtime) => {
     const { writer, usage, host } = connect(runtime.storage, fixture)
     const revoked = { status: "finished", nativeOutcome: "revoked", requestID, inputRevision }
-    expect(await writer.reconcile(requestID)).toEqual(revoked)
     expect(await nativeResult(host, requestID)).toEqual(revoked)
+    expect(await writer.reconcile(requestID)).toEqual(revoked)
+    await expect(host.review(bundle.job)).rejects.toThrow("unresolved")
     expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(false)
     expect(await usage.get(owner.turnID)).toEqual(measured)
   })
@@ -446,6 +474,46 @@ it("rejects mismatched proof and discards verified output after revocation while
   await expect(readWorkspaceRevision(api, bundle.job.candidateRevision)).rejects.toMatchObject({ status: 404 })
   const next = await applyWorkspaceEdits(api, inputRevision, [{ path: "other.txt", data: "released" }], crypto.randomUUID())
   expect(next).toMatchObject({ status: "committed" })
+})
+
+it("native_writer_result preserves a dispatched decision across revocation and a late original receipt", async () => {
+  const fixture = await workspace()
+  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const { api, inputRevision, operations } = fixture
+  const delayed: Array<() => Promise<unknown>> = []
+  const job = await runInDurableObject(stub, async (_, { storage }) => {
+    const ports = connect(storage, fixture, false, delayed)
+    const issued = await claim(fixture, ports)
+    const { requestID, owner } = issued.job
+    await ports.host.submitProof(requestID, claimNonce, receipt(issued))
+    expect(await nativeResult(ports.host, requestID)).toEqual({ status: "unknown", inputRevision, requestID })
+    expect(await ports.grants.revoke(owner.turnID)).toBe(true)
+    return issued.job
+  })
+  await evictDurableObject(stub)
+  const { requestID, owner, candidateRevision } = job
+  await runInDurableObject(stub, async (_, { storage }) => {
+    const { host, writer } = connect(storage, fixture)
+    expect(await nativeResult(host, requestID)).toEqual({ status: "unknown", inputRevision, requestID })
+    expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(true)
+    await expect(host.review(job)).rejects.toThrow("unresolved")
+  })
+  expect(await readWorkspaceHead(api)).toEqual({ revisionID: inputRevision })
+  // Deliver only the already-issued request. The caller cannot send another.
+  expect(delayed).toHaveLength(1)
+  const deliver = delayed.pop()
+  if (!deliver) throw new Error("Missing original publication")
+  await deliver()
+  await evictDurableObject(stub)
+  const before = fixture.writes()
+  await runInDurableObject(stub, async (_, { storage }) => {
+    const { host, writer } = connect(storage, fixture)
+    expect(await nativeResult(host, requestID)).toMatchObject({ status: "published", requestID, publishedRevision: candidateRevision })
+    expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(false)
+  })
+  expect(fixture.writes()).toBe(before)
+  expect(operations).toEqual(["workspace-try-native-writer", "workspace-publish-native-edits",
+    "workspace-inspect-native-writer", "workspace-inspect-native-writer"])
 })
 
 it("keeps interrupted publication read-only even when Stow still reports stopped", async () => {
@@ -483,4 +551,53 @@ it("keeps interrupted publication read-only even when Stow still reports stopped
   })
   expect(operations).toEqual(["workspace-publish-native-edits", "workspace-inspect-native-writer", "workspace-inspect-native-writer"])
   expect(await readWorkspaceHead(fixture.api)).toEqual({ revisionID: fixture.inputRevision })
+})
+
+it("native_writer_inspect inspects staged changes without replay and hides them after revocation", async () => {
+  const fixture = await workspace()
+  const { api, inputRevision, operations } = fixture
+  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const job = await runInDurableObject(stub, async (_, { storage }) => {
+    const ports = connect(storage, fixture)
+    const issued = await claim(fixture, ports)
+    const { job } = issued
+    await ports.host.submitProof(job.requestID, claimNonce, receipt(issued))
+    const put = api.put
+    api.put = async (...args) => {
+      const stored = await put(...args)
+      if (args[0] === "workspace/revisions/" + job.candidateRevision) throw new Error("Lost staging reply")
+      return stored
+    }
+    try { expect(await ports.writer.reconcile(job.requestID)).toEqual({ status: "unknown", requestID: job.requestID, inputRevision }) }
+    finally { api.put = put }
+    return job
+  })
+  await evictDurableObject(stub)
+  const { requestID, candidateRevision, owner } = job
+  const before = fixture.writes()
+  await runInDurableObject(stub, async (_, { storage }) => {
+    const { host, writer, grants } = connect(storage, fixture)
+    const beforePhases = operations.length
+    expect(await nativeInspect(host, requestID)).toEqual({
+      status: "unverified", candidateRevision, parentRevision: inputRevision,
+      changes: [{ path: "result.bin", change: "added", bytes: 2 }], omitted: 0,
+    })
+    // Lose the grant during the asynchronous proof read, before delivery.
+    const inspect = host.inspect.bind(host)
+    host.inspect = async job => {
+      const summary = await inspect(job)
+      expect(await grants.revoke(owner.turnID)).toBe(true)
+      return summary
+    }
+    await expect(nativeInspect(host, requestID)).rejects.toThrow("no longer authorized")
+    await expect(nativeInspect(host, requestID)).rejects.toThrow("no longer authorized")
+    expect(operations).toHaveLength(beforePhases)
+    expect(await writer.hasUnresolvedJob(requestID, owner)).toBe(true)
+    await expect(host.review(job)).rejects.toThrow("unresolved")
+  })
+  expect(await readWorkspaceHead(api)).toEqual({ revisionID: inputRevision })
+  expect(fixture.writes()).toBe(before)
+  expect(operations).toEqual([
+    "workspace-try-native-writer", "workspace-publish-native-edits",
+  ])
 })

@@ -215,7 +215,7 @@ describe("split checkpoints", () => {
       prunePageCount++
       return list({ ...options, limit: Math.min(options?.limit ?? 1000, 5) })
     })
-    let keys: { prefix: string; workspaces: string[]; states: string[]; unknown: string }
+    let keys: { prefix: string; workspaces: string[]; states: string[]; unknown: string; enumerated: string[] }
     try {
       keys = await runInDurableObject(stub, async (instance, state) => {
         const prefix = `workspaces/${state.id.toString()}/`
@@ -235,14 +235,19 @@ describe("split checkpoints", () => {
             createdAt: 100,
           },
         })
-        const checkpoints = (instance as unknown as { checkpoints: { prune(): Promise<void> } }).checkpoints
+        const checkpoints = (instance as unknown as { checkpoints: { prune(): Promise<void>; objects(): Promise<{ key: string }[]> } }).checkpoints
+        const enumerated = await checkpoints.objects()
+        expect(prunePageCount).toBeGreaterThan(1)
+        prunePageCount = 0
         await checkpoints.prune()
-        return { prefix, workspaces, states, unknown }
+        return { prefix, workspaces, states, unknown, enumerated: enumerated.map(({ key }) => key) }
       })
     } finally {
       listSpy.mockRestore()
     }
     expect(prunePageCount).toBeGreaterThan(1)
+    expect(keys.enumerated).toHaveLength(26)
+    expect(new Set(keys.enumerated).size).toBe(26)
 
     const all = await runInDurableObject(stub, async (_instance, state) => {
       const prefix = `workspaces/${state.id.toString()}/`

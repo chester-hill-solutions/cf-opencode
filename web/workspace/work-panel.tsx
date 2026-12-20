@@ -200,7 +200,7 @@ function RestoreFailure({ failure, download }: { failure: SourceRestoreFailureRe
   )
 }
 
-function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
+export function WorkSourceRecovery({ recovery, token, conversation }: RecoverySource & { recovery?: ConversationTurnList["sourceRecovery"] }) {
   if (!recovery) return null
   const { source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending } = recovery
   if (![source, sourceFailure, sourceRestoreFailureRecord, workspaceFailure, activityAfterCapture, checkpointPending].some(Boolean)) return null

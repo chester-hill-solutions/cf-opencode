@@ -26,7 +26,7 @@ import type { WorkOrder } from "./work-order"
 import { deleteDelegationRecord, readDelegationRecord, type DelegationRecord } from "./delegation-ledger"
 import { benignTombstone, hasBenignSlackControlHistory } from "./slack-control-provenance"
 import type { WorkspaceRevisionBlock } from "./workspace-revision"
-import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
+import { abandonedTurn, admitTurn, existingTurnKey, blockedQueuedRevision, cancelWaitingTurns, dispatchConversationTurn, hasInterruptionEvidence, hasVerifiedStop, isTerminalTurn, transitionedTurn, turnByID, turnOutput, waitingTarget, withoutQueueEntry, type DispatchTurnOptions, type TurnBeginResult, type TurnFailureReason, type TurnRecord } from "./turns"
 
 import {
   benignSlackControlCommand,
@@ -332,15 +332,16 @@ export class ConversationStore {
   }
 
   /** Attach Settings' origin day without replacing another or dispatched hold. */
-  async setBudgetReservationDate(reservationID: string, date: string): Promise<boolean> {
+  async setBudgetReservationDate(reservationID: string, date: string, queueID?: string): Promise<boolean> {
     return this.transact((state) => {
       const reservation = state.budgetReservation
       if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
         return { result: false }
       }
-      if (reservation.date === date) return { result: true }
+      if (reservation.cancelled) return { result: false }
+      if (reservation.date === date && reservation.queueID === queueID) return { result: true }
       return {
-        next: { ...state, budgetReservation: { ...reservation, date } },
+        next: { ...state, budgetReservation: { ...reservation, date, queueID } },
         result: true,
       }
     })
@@ -358,7 +359,7 @@ export class ConversationStore {
       if (!reservation || reservation.reservationID !== reservationID || reservation.date !== date) {
         return { result: false }
       }
-      if (reservation.dispatched) return { result: false }
+      if (reservation.dispatched || reservation.cancelled) return { result: false }
       if (options.queueID !== undefined && state.queue?.[0]?.id !== options.queueID) return { result: false }
       return { next: dispatchConversationTurn(state, reservation, turnBaseline, options), result: true, prune: Boolean(options.turn) }
     })
@@ -534,14 +535,13 @@ export class ConversationStore {
 
   /** Remove a waiting item and record cancellation in one serialized write. */
   async cancelQueuedTurn(id: string): Promise<"removed" | "removed_head" | "not_queued"> {
+    const delegation = await readDelegationRecord(this.storage, id)
     return this.transact((state) => {
-      const turn = turnByID(state, id)
-      if (turn?.state !== "queued" || !turn.queueID) return { result: "not_queued" }
-      const index = (state.queue ?? []).findIndex((entry) => entry.id === turn.queueID && entry.turnID === id)
-      if (index < 0 || (index === 0 && state.phase === "admitting")) return { result: "not_queued" }
-      // The exact queue entry and its turn were just found in this snapshot.
-      const without = withoutQueueEntry(state, index)
+      const target = waitingTarget(state, id)
+      if (!target?.without || (target.claimed && !delegation)) return { result: "not_queued" }
+      const { turn, index, claimed, without } = target
       const moved = transitionedTurn(without, id, {
+        reservationID: claimed ? without.budgetReservation?.reservationID : turn.reservationID,
         state: "cancelled",
         finishedAt: Date.now(),
         cancellation: { requested: true, observedStop: false, settled: true },

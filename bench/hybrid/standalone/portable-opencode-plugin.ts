@@ -283,15 +283,34 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
   const scoped: Parameters<ScopedToolPlugin["setup"]>[0] = { tool: { async transform(register) {
     await ctx.tool.transform(tools => register({ add: tool => tools.add(admissionPath ? tool : hostedTool(tool)) }))
   } } }
-  const store = await localLedger()
-  const ownership = await openStandaloneWorkspaceOwnership(store).catch(async error => {
-    await store.close()
-    throw error
-  })
+  // Reopening a terminal session for observation must not claim the edit ledger.
+  async function openTools() {
+    const store = await localLedger()
+    try {
+      const owner = await openStandaloneWorkspaceOwnership(store)
+      return { store, owner, workspace: owner.guardWorkspace(workspace) }
+    } catch (error) {
+      await store.close()
+      throw error
+    }
+  }
+  let opening: ReturnType<typeof openTools> | undefined
+  let closed = false
+  function tools() {
+    if (closed) throw new Error("Workspace tools closed")
+    return opening ??= openTools()
+  }
+  async function close() {
+    closed = true
+    const active = await opening
+    if (!active) return
+    try { await active.owner.dispose() } finally { await active.store.close() }
+  }
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
       editTurnID: admissionPath ? undefined : editTurnID,
-      workspace: ownership.guardWorkspace(workspace), ledger: ownership.ledger,
+      workspace: { async fetch(request) { return (await tools()).workspace.fetch(request) } },
+      ledger: { async transaction(run) { return (await tools()).owner.ledger.transaction(run) } },
       readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
       async operationID(call) {
         if (!admissionPath) {
@@ -320,6 +339,14 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     await workspacePlugin.setup(scoped)
     if (nativeWriterEnabled) {
       if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted native writer peer required")
+      const readWriter = async (requestID: string, sessionID: string, call: NativeToolCall, inspect?: true) => {
+        const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
+          method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+          body: JSON.stringify({ requestID, sessionID, call, inspect }), redirect: "error", signal: AbortSignal.timeout(90_000),
+        })
+        if (!response.ok) throw new Error("standalone admission refused the native writer result")
+        return response.json()
+      }
       const nativePlugin = nativeWriterTools(() => ({
         async start(revisionID, call) {
           const response = await fetch(new URL("/private/session/native-writer/start", ownerOrigin), {
@@ -329,23 +356,14 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
           if (!response.ok) throw new Error("standalone admission refused the native writer start")
           return response.json()
         },
-        async wait(requestID, sessionID, call) {
-          const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
-            method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
-            body: JSON.stringify({ requestID, sessionID, call }), redirect: "error", signal: AbortSignal.timeout(90_000),
-          })
-          if (!response.ok) throw new Error("standalone admission refused the native writer result")
-          return response.json()
-        },
+        wait: readWriter,
+        inspect: (requestID, sessionID, call) => readWriter(requestID, sessionID, call, true),
       }))
       await nativePlugin.setup(scoped)
     }
   } catch (error) {
-    await ownership.dispose().catch(() => {})
-    await store.close()
+    await close()
     throw error
   }
-  return async () => {
-    try { await ownership.dispose() } finally { await store.close() }
-  }
+  return close
 } })
