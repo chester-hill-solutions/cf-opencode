@@ -1,20 +1,14 @@
 # #481/#487 Portable lifecycle triage (PORT-2)
 
-Date: 2026-12-17. Scope: read-only review of the Worker lifecycle path and the
-standalone session-job boundary, plus one local portable refusal-policy slice.
-No authority was invented, no new Cloudflare/DO/D1/R2/Worker surface was added,
-and no lifecycle kind was activated. The sovereignty and portability reference
-path remains the standalone/Linux host; the Worker path is the current
-implementation baseline.
+Updated 2026-12-20. Local portable lifecycle evidence; no production activation.
 
 ## Summary
 
-Standalone supports exactly 3 of 13 `ConversationJobKind` descriptors
-(`turn:observe`, `admission:retry`, `recovery:wake`). The other 10 remain
-refused. `scripts/standalone-session-jobs.ts` now carries one policy map for
-all 13 kinds; unsupported scheduling fails with an explicit code and missing
-host/producer, and structurally valid foreign/legacy wake rows are proven inert
-rather than silently claimed or executed.
+The default standalone host supports three of thirteen descriptors:
+`turn:observe`, `admission:retry` and `recovery:wake`. Two more have separate
+trusted bindings for narrow operations: a workspace checkpoint retry and one
+existing-lease renewal. Neither is enabled by a wake or an unrelated binding.
+The remaining eight are refused. The Worker still owns the broader lifecycle.
 
 Two blockers dominate every remaining kind:
 
@@ -22,7 +16,7 @@ Two blockers dominate every remaining kind:
    committed through the current standalone SQLite binding is not qualified to
    survive acknowledged reset/disk loss. #457/#458 own cross-process ownership,
    atomic state+wake claims and completion fences.
-2. **Missing portable host/producer authority.** Checkpoint retry, Slack/reply
+2. **Missing portable host/producer authority.** Slack/reply
    delivery, workspace sync, automations, GitHub review and feedback verification
    need trusted local producers/hosts that do not exist in standalone today.
    None may be bootstrapped from a marker, token or inferred authority.
@@ -34,7 +28,7 @@ Two blockers dominate every remaining kind:
 | `turn:observe` | `turnObserver.run`: observe/reconcile a dispatched turn, no prompt resend; exact message receipt fence. | Supported (`prepareObservation`, no-client observation). | Configured observation client, exact owner/receipt fence; #456 durability for acknowledged pairs. | Misattributed reply or duplicate settlement if owner changes; currently fenced. | **Implemented; keep exact.** |
 | `admission:retry` | `processAdmissionRetry`: drain queued head under epoch/claim fence. | Supported (`startupWakes`, `retryAdmission`, reserved claim); one prompt, unknown hold visible. | Durable state+wake commit (#456); ownership/generation fences (#457/#458). | Duplicate dispatch after crash past external prompt; fenced by reservation + observation. | **Implemented; keep exact.** |
 | `recovery:wake` | Worker stale-admission recovery and dispatched observation/reconciliation. | Supported as dispatched observation/reconciliation wake; queues are covered by `admission:retry`; Worker stale-admission branch is not ported. | Full stale-admission parity would need a fenced producer/phase reset (#458). | Narrow semantic divergence; documented, not silently expanded. | **Keep in supported 3; separate slice only if needed.** |
-| `checkpoint:retry` | `processCheckpointRetry`: retry encrypted workspace/state archive to R2 after `checkpointPending` with bounded backoff. | Refused: `dependency-blocked` (no trusted retry producer/store). | Portable checkpoint store/key custody, trusted retry producer, #456 durability, #458 atomic claim/ack; #487 helper unregistered. | Duplicate/partial archives, key mismatch, retry loops, data loss. | **Later slice after #456/#458; never derive a token from a marker.** |
+| `checkpoint:retry` | Worker split archive and bounded retry. | [Opt-in workspace checkpoint](port-452-qualification.md); default refused. | Pinned source, private archive and host-held key. | Partial upload or lost reply. | Verify immutable readback before receipt publication. |
 | `legacy:bootstrap` | Worker v1 alarm marker migration: rehydrate local jobs; sealed consumes marker once without work. | Refused: `host-only`; marker-only test proves no schedule/claim. | None portable: standalone has no legacy Worker alarm/migration marker. | Marker could be mistaken for authority/token. | **Explicit permanent refusal for standalone; keep Worker-only migration.** |
 | `lease:renew` | `processLeaseRenew`: quota-aware container lease renew/adopt/release with idle-close scheduling. | Opt-in [pinned host renewal](../../scripts/standalone-lease-renewal.ts); default refused. | Existing scoped lease and quota authority required; supervisor integration open. | Unbounded renewal, quota bypass, pinned slot. | One authorized renewal; no adoption or release. |
 | `container:idle` | `idleClose.run`: quiescence proof, encrypted checkpoint, stop, lease release after idle deadline. | Refused: `host-only` (no managed container idle close). | Portable container lifecycle, quiescence proof, shutdown, checkpoint and lease integration. | High: data loss, leaked processes or leases. | **Host/Worker-only until supervisor/checkpoint/lease are ported.** |
@@ -45,7 +39,7 @@ Two blockers dominate every remaining kind:
 | `github-review:run` | `githubReviews.wake`: GitHub review journal/runner, provider credential, accounting and review scope. | Refused: `provider-unported`. | Portable GitHub webhook/intake, credential custody, review accounting and journal fences, #456/#458. | Credential misuse, duplicate PR effects/charges. | **Host/Worker-only until portable GitHub provider/host exists.** |
 | `harness-feedback:verify` | `verifyDeferredHarnessFeedback`: deferred GitHub approval lookup then enqueue trusted agent turn. | Refused: `provider-unported`. | Portable GitHub feedback intake/approval lookup, assistant tool host, configuration and admission, #456/#458. | Untrusted issue input reaching agent tools; duplicate turns. | **Host/Worker-only/later after portable GitHub intake and tool host.** |
 
-## Implemented slice (PORT-2-TRIAGE)
+## Original default-policy slice (PORT-2-TRIAGE, 2026-12-17)
 
 - `scripts/standalone-session-jobs.ts`: single `sessionJobPolicies` table for
   all 13 kinds, deriving `sessionJobCapabilities`; refusal errors include the
@@ -61,10 +55,10 @@ Two blockers dominate every remaining kind:
 ## Next bounded slices
 
 1. **Blocked foundation:** #456 durability authority and #457/#458 ownership,
-   state+wake claims, completion fences and atomic marker/ack commit. Nothing
-   in the ten refused kinds should be enabled before this.
-2. **Group A:** `checkpoint:retry`, `lease:renew`, `container:idle` only after
-   portable checkpoint store and supervisor/lease host definitions exist;
+   state+wake claims, completion fences and atomic marker/ack commit. Local opt-in tests
+   cannot authorize deployment or authority transfer.
+2. **Group A:** Full checkpoint recovery, recurring lease supervision and
+   `container:idle` still require portable runtime authority;
    `legacy:bootstrap` remains permanently refused on standalone. Acceptance:
    normal delivery, restart catch-up, duplicate delivery, changed owner,
    cancellation, invalid payload and crash before acknowledgement, with one

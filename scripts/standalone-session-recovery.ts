@@ -246,7 +246,7 @@ function repairableObservation(state: ConversationState) {
   if (state.phase !== "running" && state.phase !== "settling") return
   if (!state.budgetReservation?.dispatched || state.closedTurn || state.settlementError) return
   const owner = observationOwner(state)
-  if (owner.sessionID && owner.reservationID && owner.reservationDate) return owner
+  return owner.sessionID && owner.reservationID && owner.reservationDate ? owner : undefined
 }
 
 function observationOwner(state: ConversationState) {
