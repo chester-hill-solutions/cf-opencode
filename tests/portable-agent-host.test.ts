@@ -14,7 +14,7 @@ function restoreEnv(saved: Record<string, string | undefined>) {
   }
 }
 
-test("portable agent host wires both loopback proxies and a scoped runtime end to end", async () => {
+test("portable agent host wires both loopback proxies and refuses an unbound conversation end to end", async () => {
   const root = mkdtempSync(join(tmpdir(), "aboiteau-agent-host-"))
   const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL",
     "ABOITEAU_GIT_CREDENTIAL", "OPENAI_API_KEY", "GITHUB_TOKEN", "GIT_PROXY_TOKEN"]
@@ -55,8 +55,8 @@ test("portable agent host wires both loopback proxies and a scoped runtime end t
   let seen: PortableAgentRuntimeContext | undefined
   let providerStatus = 0, providerSSE = "", gitStatus = 0, gitBody = "", wrongGrant = 0
   try {
+    await expect(startPortableAgentHost(root, { conversationID: "team-a:task-a" })).rejects.toThrow("Provider dispatch")
     const host = await startPortableAgentHost(root, {
-      conversationID: "team-a:task-a",
       gitRepository: "acme/repo",
       async runtime(context) {
         seen = context

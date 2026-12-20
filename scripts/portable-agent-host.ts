@@ -1,3 +1,4 @@
+import type { StandaloneProviderDispatch } from "./standalone-session-recovery"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { once } from "node:events"
 import { createServer } from "node:net"
@@ -30,6 +31,7 @@ export interface PortableAgentRuntimeHandle {
 export type PortableAgentRuntimeLauncher = (context: PortableAgentRuntimeContext) => PortableAgentRuntimeHandle | Promise<PortableAgentRuntimeHandle>
 
 export interface PortableAgentHostOptions {
+  providerDispatch?: StandaloneProviderDispatch
   alias?: string
   configPath?: string
   conversationID?: string
@@ -192,9 +194,14 @@ function createHostClose(resources: HostResources): () => Promise<void> {
 }
 
 function resolvedOptions(options: PortableAgentHostOptions) {
+  const conversationID = options.conversationID ?? "portable-agent"
+  if (options.providerDispatch && !options.providerDispatch.active()) throw new Error("Invalid provider activation")
+  if (("conversationID" in options || "providerDispatch" in options) && options.providerDispatch?.conversationID !== conversationID) {
+    throw new Error("Provider dispatch belongs to a different conversation")
+  }
   return {
     alias: options.alias ?? "portable",
-    conversationID: options.conversationID ?? "portable-agent",
+    conversationID,
     gitOperation: options.gitOperation ?? "fetch",
     gitRepository: options.gitRepository,
   }
@@ -218,15 +225,15 @@ async function cleanupFailedStart(failed: FailedStart): Promise<void> {
 /** Compose the loopback provider and git proxies with one scoped runtime.
  * Fails closed before starting either listener when credentials are absent. */
 export async function startPortableAgentHost(root: string, options: PortableAgentHostOptions = {}): Promise<PortableAgentHost> {
-  preflight()
   const { alias, conversationID, gitOperation, gitRepository } = resolvedOptions(options)
+  preflight()
   let providerProxy: Awaited<ReturnType<typeof localProviderProxy>> | undefined
   let gitProxy: ReturnType<typeof localGitProxy> | undefined
   let tempDirectory: string | undefined
   let configPath = options.configPath
   let wroteConfig = false
   try {
-    providerProxy = await localProviderProxy(root, alias)
+    providerProxy = await localProviderProxy(root, alias, options.providerDispatch)
     const provider = providerProxy
     gitProxy = localGitProxy(root)
     const git = gitProxy

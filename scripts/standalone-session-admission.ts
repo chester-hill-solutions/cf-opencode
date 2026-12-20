@@ -9,7 +9,7 @@ import { ConversationMessagePipeline } from "../src/conversation/message-pipelin
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
-  AdmissionStore, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
+  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
   retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
@@ -100,6 +100,7 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  providerDispatch(): StandaloneProviderDispatch | undefined
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
   /** Never claims an unowned store or admits a missing request. */
@@ -440,8 +441,10 @@ async function createSessionHost(
   }
   const deliver = async (event: ConversationEvent) => { if (!state.closed) await options.delivery.event(event) }
   const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
+  const provider = providerDispatch(handle, options.conversationID, () => !state.closed)
   const prompt = async (sessionID: string, text: string, operationID: string) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
+    provider.issued(sessionID, operationID)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
@@ -702,6 +705,7 @@ async function createSessionHost(
   }
   return {
     isLive: () => !state.closed,
+    providerDispatch: provider.current,
     async replay(input) {
       if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
         return badRequest("conversation unavailable", 404)

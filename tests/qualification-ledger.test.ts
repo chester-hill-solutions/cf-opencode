@@ -1,3 +1,4 @@
+import { startPortableAgentHost } from "../scripts/portable-agent-host"
 import { expect, setSystemTime, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -170,6 +171,56 @@ async function contend(host: Controller, authority: Authority, log: ReturnType<t
   return { winner, loser, owner, turn }
 }
 
+async function exerciseProxy(session: StandaloneSessionAdmission, ambiguous: boolean) {
+  const dispatch = session.providerDispatch()
+  if (!dispatch) throw new Error("Missing provider dispatch")
+  const saved = globalThis.fetch
+  const upstream = "https://provider.example.test/v1/chat/completions"
+  let sends = 0
+  globalThis.fetch = (async (request: Request) => {
+    if (request.url !== upstream) throw new Error("Unexpected upstream")
+    sends++
+    if (ambiguous) throw new Error("Reply lost")
+    return Response.json({ ok: true })
+  }) as typeof fetch
+  const prior = { ...process.env }
+  try {
+    process.env.ABOITEAU_PROVIDER_CREDENTIAL = "synthetic"
+    process.env.ABOITEAU_PROVIDER_UPSTREAM = upstream
+    delete process.env.ABOITEAU_PROVIDER_MODEL
+    process.env.ABOITEAU_GIT_CREDENTIAL = "synthetic"
+    const proxy = await startPortableAgentHost(".", {
+      conversationID: dispatch.conversationID, providerDispatch: dispatch,
+      runtime: () => ({ async close() {} }),
+    })
+    try {
+      const provider = Object.values(proxy.config.providers)[0]
+      if (!provider) throw new Error("Missing provider")
+      const send = () => saved(proxy.providerBase + "/v1/chat/completions", {
+        method: "POST", headers: { authorization: "Bearer " + provider.settings.apiKey, "content-type": "application/json" },
+        body: JSON.stringify({ model: "portable", stream: false, messages: [] }),
+      })
+      const scope = { conversationID: dispatch.conversationID, operationID: dispatch.operationID,
+        model: "portable", audience: "provider" as const, principal: ambiguous ? sibling : agent, revision: dispatch.generation }
+      expect(await dispatch.claim({ ...scope, revision: scope.revision + 1 })).toBe(false)
+      expect(await dispatch.claim({ ...scope, operationID: "replaced" })).toBe(false)
+      expect(await dispatch.claim({ ...scope, conversationID: "other" })).toBe(false)
+      expect(sends).toBe(0)
+      const first = await send()
+      expect(first.ok).toBe(!ambiguous)
+      expect((await send()).ok).toBe(false)
+      expect(sends).toBe(1)
+    } finally { await proxy.close() }
+  } finally {
+    globalThis.fetch = saved
+    for (const key of ["ABOITEAU_GIT_CREDENTIAL", "ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL"]) {
+      if (prior[key] === undefined) delete process.env[key]
+      else process.env[key] = prior[key]
+    }
+  }
+  return dispatch
+}
+
 test("standalone final allocation survives UTC rollover and replacement of the mutable workspace", async () => {
   const root = await mkdtemp(join(tmpdir(), "accounting-rollover-"))
   const stores = new Set<StandaloneConversationStorage>()
@@ -194,6 +245,11 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     expect((await independent.message(input)).status).toBe(200)
     const peerRows = await peer.rows()
     qualificationLedger(peerRows, host.held(peerID), "held")
+    const original = await exerciseProxy(winner.session, false)
+    expect(original.operationID).toBe(owner.reservationID)
+    expect(loser.session.providerDispatch()).toBeUndefined()
+    await exerciseProxy(independent, true)
+    assertNoAccountingWrite(peerRows, await peer.rows())
     const held = await authority.rows()
     const late = winner.session.observe()
     await old.entered
@@ -207,6 +263,10 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     assertNoAccountingWrite(held, await authority.rows())
     expect(winner.session.isLive()).toBe(false)
     expect(reopened.isLive()).toBe(true)
+    expect(original.active()).toBe(false)
+    await expect(startPortableAgentHost(".", { conversationID: owner.conversationID, providerDispatch: original }))
+      .rejects.toThrow("Invalid provider activation")
+    expect(reopened.providerDispatch()).toBeUndefined()
     const retry = await host.open(loser.conversationID, authority.settings, current)
     await retry.startup
     const refused = await retry.message(input)
