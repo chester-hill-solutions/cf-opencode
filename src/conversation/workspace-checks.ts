@@ -363,7 +363,11 @@ export class ConversationWorkspaceChecks {
       if (metadata.sourceSHA256 !== value.snapshotSHA256) throw new Error("source digest mismatch")
       source = value
     }, observer?.stream, observer?.object)
-    await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS) })
+    // Release the verification deadline before the collector can lose its host.
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
+    try { await body.pipeThrough(verified).pipeTo(new WritableStream(), { signal: abort.signal }) }
+    finally { clearTimeout(timer) }
     if (!source) throw new Error("source verification incomplete")
     return { ...(source as WorkspaceCheckSnapshotIdentity), etag: object.etag }
   }

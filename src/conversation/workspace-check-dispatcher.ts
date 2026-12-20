@@ -5,8 +5,8 @@ import type { SlackTarget } from "../state"
 import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
-import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
-import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../workspace-check"
+import { sameOwner, type NativeExecutionSample, type NativeExecutionUsage } from "./native-execution-usage"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckObservation, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckObservation, type WorkspaceCheckRequest } from "../workspace-check"
 import type { BrowserWorkspaceCheckRequest } from "../workspace-check-request"
 import { CheckError } from "./workspace-check-source"
 import { WorkspaceRepositoryValidationError } from "../workspace-repository"
@@ -129,6 +129,19 @@ export class ConversationWorkspaceCheckDispatcher {
   async get(id: string): Promise<WorkspaceCheckExecution | undefined> {
     const key = this.key(id), value = await this.options.storage.get(key)
     return value === undefined ? undefined : this.parseStoredExecution(key, value)
+  }
+  async turnObservation(turnID: string, usage?: NativeExecutionUsage) {
+    const binding = await usage?.getRequestBinding(turnID)
+    if (!binding) return undefined
+    const owner = await this.options.checks.turnOwner(binding.requestID)
+    if (!owner || !sameOwner(owner, binding.owner)) return undefined
+    return this.observation(binding.requestID)
+  }
+  /** Read the dispatcher-retained completion by its bound request ID; no scans or recovery. */
+  async observation(requestID: string): Promise<WorkspaceCheckObservation | undefined> {
+    const row = await this.get(requestID)
+    if (!row || row.status !== "completed" || !row.receipt || row.receipt.request.requestID !== requestID) return undefined
+    try { return workspaceCheckObservation(row.receipt) } catch { return undefined }
   }
   async hasUnresolved(): Promise<boolean> { return (await this.rows()).some(row => row.status === "queued" || unresolved(row) || row.notification.status === "pending") }
 

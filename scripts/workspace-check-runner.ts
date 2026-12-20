@@ -93,6 +93,12 @@ async function capturedLog(directory: string, stream: "stdout" | "stderr", recei
   } finally { await fd.close() }
 }
 
+export async function retainedCompletion(directory: string, claim: Claim, receipt: WorkspaceCheckLocalReceipt) {
+  if (!matches(receipt, claim)) throw new Error("Receipt identity mismatch")
+  const logs = { stdoutBase64: await capturedLog(directory, "stdout", receipt), stderrBase64: await capturedLog(directory, "stderr", receipt) }
+  return parseWorkspaceCheckCollectorCompletion({ collectorID: claim.collectorID, claimRequestID: claim.claimRequestID, attemptID: claim.attemptID, receipt, logs })
+}
+
 /** Local operator only. Serialize acknowledgements independently of the running
  * collector. A lost acknowledgement can repeat bytes, never an execution. */
 export async function consumeWorkspaceCheckOutput(directory: string, expected: WorkspaceCheckHandle,
@@ -216,10 +222,8 @@ export async function runWorkspaceCheckRunner(options: RunnerOptions): Promise<R
     if (!receipt) receipt = await collectEvidence({ options, api, journal, claim, root, evidence, route })
     receipt = parseWorkspaceCheckLocalReceipt(receipt)
     if (journal.machineIdentity !== null) await validateMachineReceipt({ options, identity: journal.machineIdentity, evidence, receipt, claim })
-    if (!matches(receipt, claim)) throw new Error("Receipt identity mismatch")
+    const completion = await retainedCompletion(evidence, claim, receipt)
     journal.phase = "receipt_ready"; await save(root, "active.json", journal)
-    const logs = { stdoutBase64: await capturedLog(evidence, "stdout", receipt), stderrBase64: await capturedLog(evidence, "stderr", receipt) }
-    const completion = parseWorkspaceCheckCollectorCompletion({ collectorID: journal.collectorID, claimRequestID: journal.claimRequestID, attemptID: claim.attemptID, receipt, logs })
     // Freeze the exact body before the first upload; retries never reinterpret test stdout.
     const savedCompletion = await readJSON(join(attemptRoot, "completion.json"), 200000)
     if (savedCompletion !== undefined && JSON.stringify(savedCompletion) !== JSON.stringify(completion)) throw new Error("Completion changed")
@@ -300,7 +304,7 @@ async function collectEvidence(input: { options: RunnerOptions; api: RunnerAPI; 
   if (!machine) throw new Error("Pinned machine backend unavailable")
   return machine.collect({ directory: evidence, request, snapshot, before, after: freshness, identityHash: journal.machineIdentity })
 }
-function assertSnapshotIdentity(snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>, intent: Claim["workspaceCheck"]) {
+export function assertSnapshotIdentity(snapshot: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>, intent: Claim["workspaceCheck"]) {
   if (snapshot.commit !== intent.commitOID || snapshot.tree !== intent.source?.treeOID ||
     snapshot.snapshotSHA256 !== intent.source?.sourceSHA256 || JSON.stringify(snapshot.workspaceRepository) !== JSON.stringify(intent.binding)) {
     throw new Error("Source identity mismatch")

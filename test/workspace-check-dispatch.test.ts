@@ -140,6 +140,16 @@ describe("trusted workspace check dispatch", () => {
     expect(replay.status).toBe(200)
     expect(samples).toHaveLength(3)
     expect(samples[1]).toEqual(samples[2])
+    const { requestID } = claimValue.workspaceCheck
+    await runInDurableObject(env.CONVERSATION.getByName(key), async instance => {
+      const observation = await dispatcher(instance).observation(requestID)
+      expect(observation).toMatchObject({
+        request: { requestID },
+        outcome: "passed", cleanup: "confirmed", argv: "withheld", output: "redacted",
+      })
+      expect(JSON.stringify(observation)).not.toContain("bun")
+      expect(JSON.stringify(observation)).not.toContain("receiptSHA256")
+    })
   })
 
   it("accepts a legacy unpinned collector receipt without treating its timing as measured", async () => {

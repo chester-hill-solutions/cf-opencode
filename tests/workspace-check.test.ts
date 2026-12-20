@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckRequestFrom, workspaceCheckRequestSHA256, type WorkspaceCheckMachineExecution } from "../src/workspace-check"
+import { parseWorkspaceCheckIntent, parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckObservation, workspaceCheckRequestFrom, workspaceCheckRequestSHA256, type WorkspaceCheckMachineExecution } from "../src/workspace-check"
 import { checkBinding, checkRequest } from "./fixtures/workspace-check"
 
 test("check requests strictly bind bounded argv, full object ID, image and idempotency identity", async () => {
@@ -62,6 +62,19 @@ test("local receipt validator never upgrades incomplete cleanup or relabels prov
   const receipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding: checkBinding, treeOID: "b".repeat(40), sourceSHA256: "c".repeat(64), platform: "linux/amd64", startedAt: 10, finishedAt: 20, outcome: "passed", exitCode: 0, cleanupConfirmed: true, freshness: { before: "matched", after: "matched" }, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: log, stderr: log } }
   expect(parseWorkspaceCheckLocalReceipt(receipt).outcome).toBe("passed")
   expect(parseWorkspaceCheckLocalReceipt(receipt).machineExecution).toBeUndefined()
+  expect(workspaceCheckObservation(receipt)).toEqual({
+    request: { requestID: request.requestID, bindingID: request.expectedBindingID, commitOID: request.commitOID },
+    outcome: "passed", exitCode: 0, cleanup: "confirmed",
+    streams: { stdout: { bytes: 0, capturedBytes: 0, truncated: false }, stderr: { bytes: 0, capturedBytes: 0, truncated: false } },
+    argv: "withheld", output: "redacted",
+  })
+  expect(workspaceCheckObservation({ ...receipt, outcome: "cleanup_unknown", cleanupConfirmed: false, exitCode: null }))
+    .toMatchObject({ outcome: "cleanup_unknown", cleanup: "unknown", exitCode: null })
+  const observation = JSON.stringify(workspaceCheckObservation({ ...receipt, logs: { stdout: { ...log, bytes: 100000, capturedBytes: 65536, truncated: true }, stderr: log } }))
+  expect(observation).toContain('"bytes":100000')
+  expect(observation).toContain('"truncated":true')
+  for (const secret of [request.argv[0], receipt.sourceSHA256, log.sha256, "stdout.log", '"logs"']) expect(observation).not.toContain(secret)
+  expect(() => workspaceCheckObservation({ ...receipt, outcome: "passed", exitCode: null })).toThrow("invalid or unsupported")
   const machineExecution: WorkspaceCheckMachineExecution = { state: "measured", startedAt: 10, stoppedAt: 20, machineIdentitySHA256: "e".repeat(64), receiptSHA256: "f".repeat(64) }
   expect(parseWorkspaceCheckLocalReceipt({ ...receipt, machineExecution }).machineExecution).toEqual(machineExecution)
   const notStarted: WorkspaceCheckMachineExecution = { state: "not_started", machineIdentitySHA256: "e".repeat(64) }
