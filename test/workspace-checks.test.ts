@@ -144,7 +144,27 @@ describe("immutable workspace check exports", () => {
       expect((await create(instance, f.request)).status).toBe(409)
       const current = await checks.freshness(intent)
       expect(await current.json()).toMatchObject({ status: "current", observedCommitOID: f.snapshot.commit })
+      const url = "https://conversation/workspace/review"
+      const { bindingID, baseCommit: base } = f.binding
+      const { commit, tree } = f.snapshot
+      const summary = () => instance.fetch(new Request(url + "/summary?" + new URLSearchParams({ bindingID, base, commit, tree })))
+      const review = await instance.fetch(new Request(url))
+      expect(await review.json()).toMatchObject({ head: { commit, tree }, checks: [{ comparison: "matches", status: "exported", result: null }] })
+      const download = await summary()
+      expect(download.status).toBe(200)
+      expect(await download.text()).toContain("This revision is unverified")
       const embeddedSource = checks.options.embeddedSource
+      let samples = 0
+      checks.options.embeddedSource = { ...embeddedSource, async head() {
+        return ++samples === 1 ? { revisionID, commit, tree } : { revisionID: crypto.randomUUID(), commit: "b".repeat(40), tree }
+      } }
+      const moved = await summary()
+      expect(moved.status).toBe(409)
+      await moved.body?.cancel()
+      checks.options.embeddedSource = { ...embeddedSource, async head() { throw new Error("Stow unavailable") } }
+      checks.options.isWarm = () => true
+      expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({ head: null, checks: [{ comparison: "unknown" }] })
+      checks.options.isWarm = () => false
       checks.options.embeddedSource = undefined
       const unavailable = await checks.freshness(intent)
       expect(await unavailable.json()).toMatchObject({ status: "unknown", observedCommitOID: null, observedTreeOID: null })
