@@ -6,7 +6,7 @@ import { defaultConversationKey, defaultTenantKey, issueTestTenantKey, tenantKey
 import { ConversationStore } from "../src/state"
 import { exportDelegationLedger, pruneExpiredDelegationRecords } from "../src/delegation-ledger"
 import { recordAnswerReceipt } from "../src/conversation/answer-receipts"
-import { answerStorage, deferred, installRuntime, patchState, storageSnapshot } from "./helpers/delegation-fixture"
+import { answerStorage, bindRuntime, deferred, installRuntime, patchState, storageSnapshot } from "./helpers/delegation-fixture"
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext
 const allCaps = ["conversations:read", "conversations:submit", "conversations:control"] as const
@@ -387,6 +387,11 @@ describe("cross-surface questions and answers", () => {
     const turnID = (submit.turn as { id: string }).id
     const replies = await installRuntime(conv, turnID)
 
+    await evictDurableObject(env.CONVERSATION.getByName(conv))
+    await bindRuntime(conv, { replyEffects: replies })
+    expect((await answerStorage(conv)).pending).toEqual({ "perm-1": "ses_q" })
+    const retained = await http(conv, tokenB, `/turns/${turnID}`)
+    expect(await retained.json()).toMatchObject({ turn: { id: turnID }, handle: { turnID, conversation: conv } })
     const questions = toolValue(await mcpTool(tokenB, "questions", { conversation: conv }))
     const list = questions.questions as Array<Record<string, unknown>>
     expect(list).toContainEqual(expect.objectContaining({ id: "perm-1", kind: "permission" }))
@@ -409,15 +414,23 @@ describe("cross-surface questions and answers", () => {
     })
     expect(first.headers.get("x-aboiteau-answer-ack")).toBe(firstBody.answer.digest)
     expect(replies).toHaveLength(1)
-
-    const retry = toolValue(await mcpTool(tokenB, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1",
-    }))
+    const acceptedStorage = await answerStorage(conv)
+    expect(acceptedStorage.receipts).toHaveLength(1)
+    await evictDurableObject(env.CONVERSATION.getByName(conv))
+    await bindRuntime(conv, { replyEffects: replies })
+    expect(await answerStorage(conv)).toEqual(acceptedStorage)
+    const otherWinner = await mcpTool(tokenA, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-other" })
+    expect(toolText(otherWinner)).toContain("409 not_pending")
+    const sameTokenOtherActor = await mcpTool(tokenA, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1" })
+    expect(toolText(sameTokenOtherActor)).toContain("409 idempotency_conflict")
+    expect(replies).toHaveLength(1)
+    const retry = toolValue(await mcpTool(tokenB, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1" }))
     expect(retry).toMatchObject({
       ok: true, accepted: true, replayed: true,
-      answer: { digest: firstBody.answer.digest, disposition: "replayed" },
+      answer: { digest: firstBody.answer.digest, receiptID: firstBody.answer.receiptID, disposition: "replayed" },
     })
     expect(replies).toHaveLength(1)
+    expect((await answerStorage(conv)).receiptRecords).toEqual(acceptedStorage.receiptRecords)
 
     const changedBody = await mcpTool(tokenB, "answer", {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "reject", message: "changed after acceptance", idempotencyKey: "answer-http-1",
@@ -425,14 +438,6 @@ describe("cross-surface questions and answers", () => {
     expect(toolText(changedBody)).toContain("409 idempotency_conflict")
     expect(replies).toHaveLength(1)
 
-    const otherWinner = await mcpTool(tokenA, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-other",
-    })
-    expect(toolText(otherWinner)).toContain("409 not_pending")
-    const sameTokenOtherActor = await mcpTool(tokenA, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1",
-    })
-    expect(toolText(sameTokenOtherActor)).toContain("409 idempotency_conflict")
     const reader = await defaultTenantKey(env, ["conversations:read"], "answer reader")
     const deniedCapability = await mcpTool(reader, "answer", {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "once",
@@ -566,7 +571,7 @@ describe("cross-surface questions and answers", () => {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "ambiguous-answer-1",
     })
     expect(toolText(retry)).toContain("503 permission_dispatch_unknown")
-    expect(await answerStorage(conv)).toEqual({ receipts: [], intents: [], pending: { "perm-1": "ses_q" } })
+    expect(await answerStorage(conv)).toEqual({ receipts: [], receiptRecords: [], intents: [], pending: { "perm-1": "ses_q" } })
     expect(replies).toHaveLength(0)
   }, 15_000)
 

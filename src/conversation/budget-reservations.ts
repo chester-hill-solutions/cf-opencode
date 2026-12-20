@@ -162,11 +162,21 @@ function ownsReservation(state: ConversationState | undefined, reservation: Budg
 export class ConversationBudgetReservations {
   constructor(private readonly options: ConversationBudgetReservationsOptions) {}
 
+  private async proposal(): Promise<BudgetReservation> {
+    const store = this.options.store
+    const hold = await store.ensureBudgetReservation(crypto.randomUUID())
+    if (!hold.cancelled) return hold
+    if (hold.dispatched || !await this.release(hold)) throw new Error("cancelled reservation release pending")
+    const next = await store.ensureBudgetReservation(crypto.randomUUID())
+    if (next.cancelled) throw new Error("reservation ownership changed")
+    return next
+  }
+
   /** Persist a proposed owner before contacting Settings, so ambiguous calls can be retried safely. */
-  async acquire(): Promise<BudgetReservationResult> {
+  async acquire(queueID?: string): Promise<BudgetReservationResult> {
     let proposed: BudgetReservation
     try {
-      proposed = await this.options.store.ensureBudgetReservation(crypto.randomUUID())
+      proposed = await this.proposal()
     } catch (error) {
       return { kind: "unavailable", message: errorMessage(error) }
     }
@@ -210,7 +220,7 @@ export class ConversationBudgetReservations {
       await releaseQuotaHold(this.options, proposed.reservationID)
       return { kind: "unavailable", message: "budget authority returned an invalid reservation reference" }
     }
-    const saved = await this.options.store.setBudgetReservationDate(proposed.reservationID, date).catch(() => false)
+    const saved = await this.options.store.setBudgetReservationDate(proposed.reservationID, date, queueID).catch(() => false)
     if (!saved) {
       await releaseQuotaHold(this.options, proposed.reservationID)
       return { kind: "unavailable", message: "local reservation ownership changed" }
