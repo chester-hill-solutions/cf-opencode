@@ -71,13 +71,15 @@ describe("buildOpencodeEnv", () => {
     expect(env.CONTROL_TOKEN).toBeUndefined()
   })
 
-  test("only an opted-in scoped conversation receives the consent tool", async () => {
+  test("only an active opted-in scoped conversation receives the consent tool", async () => {
     const { agentToolEnvironment } = await import("../src/agent-tool-config")
     const key = "tenant:test:agent:default:review"
     const config = { AGENT_TOOLS_ORIGIN: "https://aboiteau.example", AGENT_TOOLS_CONVERSATIONS: key }
     const runtime = (flag?: string, conversation = key) => buildOpencodeEnv(
       agentToolEnvironment({ ...config, VAULT_GITHUB_CONSENT: flag }, conversation, "control-secret"), "pw", readiness)
     expect(runtime().ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("paused").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
+    expect(runtime("true").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
     expect(runtime("1", key + "-other").ABOITEAU_GITHUB_CONSENT).toBeUndefined()
     expect(runtime("1").ABOITEAU_GITHUB_CONSENT).toBe("1")
   })

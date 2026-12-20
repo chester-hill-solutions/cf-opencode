@@ -60,6 +60,15 @@ import {
   githubResponse,
   type GithubConnection,
 } from "./agent-github"
+import {
+  GITHUB_CONSENT_CONTAINMENT_KEY,
+  effectiveGithubConsentPolicyRevision,
+  githubConsentMode,
+  githubConsentPausedResponse,
+  parseGithubConsentContainment,
+  type GithubConsentContainment,
+  type GithubConsentMode,
+} from "./github-consent-mode"
 import type { GithubAppBinding } from "./agent-github-flow"
 import { githubAppSelected } from "./github-app"
 import type { Env } from "./env"
@@ -90,6 +99,7 @@ interface UseOutcome {
 
 const consentDenied = () => githubResponse(403, { error: "GitHub access denied." })
 const consentNotFound = () => githubResponse(404, { error: "Consent request not found." })
+const consentPaused = () => githubConsentPausedResponse("GitHub repository inspection is paused; only owner history review and revoke are available.")
 const consentUnavailable = () => githubResponse(503, { error: "GitHub inspection is unavailable." })
 const consentDisabled = () => githubResponse(404, { error: "Not found." })
 const consentStale = () => githubResponse(409, { error: "The GitHub connection or your approval changed. Reload and try again.", code: "stale" })
@@ -155,16 +165,83 @@ function connectionState(
   return expiryAllows(connection, now) ? "ok" : "expired"
 }
 
-function bindingChecks(
-  saved: StoredGithubConnection,
-  binding: DelegationBinding,
-  agent: AgentRef,
-  workspaceId: string,
-): boolean {
+type ConsentPolicy = { paused: boolean; policyRevision: string }
+
+function usableConsentPolicy(policy: ConsentPolicy | undefined): policy is { paused: false; policyRevision: string } {
+  return policy?.paused === false
+}
+
+async function currentConsentPolicy(
+  storage: { get<T>(key: string): Promise<T | undefined> },
+): Promise<ConsentPolicy | undefined> {
+  const raw = await storage.get<unknown>(GITHUB_CONSENT_CONTAINMENT_KEY)
+  if (raw === undefined) {
+    return { paused: false, policyRevision: effectiveGithubConsentPolicyRevision(GITHUB_CONSENT_POLICY_REVISION, undefined) }
+  }
+  const containment = parseGithubConsentContainment(raw)
+  if (!containment) return undefined
+  return {
+    paused: containment.paused,
+    policyRevision: effectiveGithubConsentPolicyRevision(GITHUB_CONSENT_POLICY_REVISION, containment),
+  }
+}
+
+/**
+ * Record the observed operator mode in the same DO storage as the ledger.
+ * Pausing increments the containment epoch so every earlier binding's policy
+ * revision becomes stale; resuming clears only the paused bit, never the
+ * epoch. Corrupt containment records fail closed and normalize to a paused
+ * epoch 1 so a later resume still invalidates older approvals.
+ */
+function transitionConsentMode(
+  current: GithubConsentContainment,
+  mode: Exclude<GithubConsentMode, "off">,
+): GithubConsentContainment {
+  if (mode === "paused" && !current.paused) return { epoch: current.epoch + 1, paused: true }
+  if (mode === "active" && current.paused) return { epoch: current.epoch, paused: false }
+  return current
+}
+
+function nextContainmentRecord(raw: unknown, mode: Exclude<GithubConsentMode, "off">): {
+  containment: GithubConsentContainment
+  write: boolean
+} {
+  const parsed = raw === undefined ? undefined : parseGithubConsentContainment(raw)
+  const current: GithubConsentContainment = parsed ?? (raw === undefined
+    ? { epoch: 0, paused: false }
+    : { epoch: 1, paused: true })
+  const containment = transitionConsentMode(current, mode)
+  const write = containment !== current || (raw !== undefined && parsed === undefined)
+  return { containment, write }
+}
+
+async function observeConsentMode(
+  storage: DurableObjectStorage,
+  mode: Exclude<GithubConsentMode, "off">,
+): Promise<{ contained: boolean; policyRevision: string }> {
+  const containment = await storage.transaction(async txn => {
+    const next = nextContainmentRecord(await txn.get<unknown>(GITHUB_CONSENT_CONTAINMENT_KEY), mode)
+    if (next.write) await txn.put(GITHUB_CONSENT_CONTAINMENT_KEY, next.containment)
+    return next.containment
+  })
+  return {
+    contained: containment.paused,
+    policyRevision: effectiveGithubConsentPolicyRevision(GITHUB_CONSENT_POLICY_REVISION, containment),
+  }
+}
+
+function bindingChecks(input: {
+  saved: StoredGithubConnection
+  binding: DelegationBinding
+  agent: AgentRef
+  workspaceId: string
+  policyRevision: string
+}): boolean {
+  const { saved, binding, agent, workspaceId, policyRevision } = input
   return [
     Boolean(saved.connection),
     saved.revision === binding.credentialRevision,
-    binding.policyRevision === GITHUB_CONSENT_POLICY_REVISION,
+    binding.policyRevision === policyRevision,
     binding.operation === GITHUB_CONSENT_OPERATION,
     binding.reference === PILOT_REFERENCE,
     binding.credentialRef === GITHUB_CONSENT_CREDENTIAL_REF,
@@ -180,9 +257,10 @@ function validStoredConnection(input: {
   agent: AgentRef
   workspaceId: string
   now: number
+  policyRevision: string
 }): boolean {
-  const { saved, binding, agent, workspaceId, now } = input
-  return bindingChecks(saved, binding, agent, workspaceId) && connectionState(saved, binding, now) === "ok"
+  const { saved, binding, agent, workspaceId, now, policyRevision } = input
+  return bindingChecks({ saved, binding, agent, workspaceId, policyRevision }) && connectionState(saved, binding, now) === "ok"
 }
 
 function createConsentLedger(
@@ -191,9 +269,15 @@ function createConsentLedger(
   storage: DurableObjectStorage,
 ): DelegationLedger {
   const recheckCurrent = async (binding: DelegationBinding, txn: VaultKeyValueStorage) => {
-    const saved = await txn.get<StoredGithubConnection>(GITHUB_CONSENT_METADATA_KEY)
-    const valid = saved ? validStoredConnection({ saved, binding, agent, workspaceId, now: Date.now() }) : false
-    if (!saved || !valid) return null
+    const [saved, policy] = await Promise.all([
+      txn.get<StoredGithubConnection>(GITHUB_CONSENT_METADATA_KEY),
+      currentConsentPolicy(txn),
+    ])
+    if (!saved || !usableConsentPolicy(policy)) return null
+    const valid = validStoredConnection({
+      saved, binding, agent, workspaceId, now: Date.now(), policyRevision: policy.policyRevision,
+    })
+    if (!valid) return null
     const connection = saved.connection
     const credentialExpiresAt = connection ? connection.expiresAt ?? null : null
     return {
@@ -285,6 +369,7 @@ async function requestConsent(
   broker: ConsentBroker,
   command: GithubConsentCommand,
   action: Extract<GithubConsentCommand["action"], { method: "CONSENT_REQUEST" }>,
+  policyRevision: string,
 ): Promise<Response> {
   const parsed = parseGitHubInspectRequest({
     ref: action.ref, operation: action.operation, resource: action.resource,
@@ -309,7 +394,7 @@ async function requestConsent(
     reference: parsed.request.reference.ref,
     credentialRef: parsed.request.reference.credentialRef,
     credentialRevision: saved.revision,
-    policyRevision: GITHUB_CONSENT_POLICY_REVISION,
+    policyRevision,
     operation: parsed.request.operation,
     resource: parsed.request.resource,
     credentialExpiresAt: saved.connection.expiresAt ?? null,
@@ -407,19 +492,27 @@ function consentLeaseRefusal(status: DelegationStatus): DelegationRefusal | unde
   return status.lease.state === "expired" ? "expired" : "consumed"
 }
 
-async function replayExistingAttempt(
-  broker: ConsentBroker,
-  status: DelegationStatus,
-  action: Extract<GithubConsentCommand["action"], { method: "CONSENT_USE" }>,
-  now: number,
-): Promise<Response | undefined> {
+async function replayExistingAttempt(input: {
+  broker: ConsentBroker
+  status: DelegationStatus
+  action: Extract<GithubConsentCommand["action"], { method: "CONSENT_USE" }>
+  now: number
+  policyRevision: string
+}): Promise<Response | undefined> {
+  const { broker, status, action, now, policyRevision } = input
   const existing = status.attempts.find(attempt => attempt.operationId === action.operationId)
   if (!existing) return undefined
   if (existing.requestId !== status.request.id || !sameDelegationBinding(existing.binding, status.request.binding)) {
     return refusalResponse("duplicate_operation")
   }
+  const policy = await currentConsentPolicy(broker.storage)
+  if (policy?.paused) return consentPaused()
+  if (!policy || policy.policyRevision !== policyRevision) return consentStale()
   const saved = await metadata(broker.storage)
-  if (!validStoredConnection({ ...broker, saved, binding: status.request.binding, now })) return consentStale()
+  if (!validStoredConnection({
+    saved, binding: status.request.binding, agent: broker.agent, workspaceId: broker.workspaceId, now,
+    policyRevision: policy.policyRevision,
+  })) return consentStale()
   return replayAttemptResponse(existing)
 }
 
@@ -429,7 +522,12 @@ async function consentConnectionCurrent(
   binding: DelegationBinding,
 ): Promise<boolean> {
   if (!await currentGithubConsentAccess(broker.env, broker.agent, command.authority, "CONSENT_USE")) return false
-  return connectionState(await metadata(broker.storage), binding, Date.now()) === "ok"
+  const policy = await currentConsentPolicy(broker.storage)
+  if (!policy || policy.paused) return false
+  return validStoredConnection({
+    saved: await metadata(broker.storage), binding, agent: broker.agent, workspaceId: broker.workspaceId,
+    now: Date.now(), policyRevision: policy.policyRevision,
+  })
 }
 
 async function consentAuthorize(input: {
@@ -531,9 +629,18 @@ function createConsentOperation(input: {
   return { operation, grantRequest }
 }
 
-function stateRefusal(saved: StoredGithubConnection, binding: DelegationBinding, now: number): Response | undefined {
+function stateRefusal(input: {
+  broker: ConsentBroker
+  saved: StoredGithubConnection
+  binding: DelegationBinding
+  now: number
+  policyRevision: string
+}): Response | undefined {
+  const { broker, saved, binding, now, policyRevision } = input
+  if (validStoredConnection({
+    saved, binding, agent: broker.agent, workspaceId: broker.workspaceId, now, policyRevision,
+  })) return undefined
   const state = connectionState(saved, binding, now)
-  if (state === "ok") return undefined
   return state === "expired" ? refusalResponse("expired") : consentStale()
 }
 
@@ -575,18 +682,19 @@ async function useConsent(
   broker: ConsentBroker,
   command: GithubConsentCommand,
   action: Extract<GithubConsentCommand["action"], { method: "CONSENT_USE" }>,
+  policyRevision: string,
 ): Promise<Response> {
   const now = Date.now()
   const loaded = await loadConsentStatus({ broker, command, requestId: action.requestId, now, check: "authority" })
   if (loaded instanceof Response) return loaded
   const { ledger, status } = loaded
-  const replay = await replayExistingAttempt(broker, status, action, now)
+  const replay = await replayExistingAttempt({ broker, status, action, now, policyRevision })
   if (replay) return replay
   const leaseRefusal = consentLeaseRefusal(status)
   if (leaseRefusal) return refusalResponse(leaseRefusal)
   const binding = status.request.binding
   const saved = await metadata(broker.storage)
-  const refused = stateRefusal(saved, binding, now)
+  const refused = stateRefusal({ broker, saved, binding, now, policyRevision })
   if (refused) return refused
   const lease = status.lease
   if (!lease) return refusalResponse("lease_inactive")
@@ -630,17 +738,21 @@ async function decideConsent(
   return after ? githubResponse(200, githubConsentView(after)) : consentUnavailable()
 }
 
-function dispatchConsent(broker: ConsentBroker, command: GithubConsentCommand): Promise<Response> {
+function dispatchConsent(
+  broker: ConsentBroker,
+  command: GithubConsentCommand,
+  policyRevision: string,
+): Promise<Response> {
   const action = command.action
   switch (action.method) {
     case "CONSENT_DISCOVER":
       return discoverConsent(broker)
     case "CONSENT_REQUEST":
-      return requestConsent(broker, command, action)
+      return requestConsent(broker, command, action, policyRevision)
     case "CONSENT_STATUS":
       return statusConsent(broker, command, action.requestId)
     case "CONSENT_USE":
-      return useConsent(broker, command, action)
+      return useConsent(broker, command, action, policyRevision)
     case "CONSENT_RELEASE":
       return closeConsentFor({ broker, command, requestId: action.requestId, check: "authority", refuseExpired: true, ownerView: false })
     case "CONSENT_LIST":
@@ -656,7 +768,9 @@ function dispatchConsent(broker: ConsentBroker, command: GithubConsentCommand): 
 }
 
 export async function handleGithubConsentBroker(broker: ConsentBroker): Promise<Response> {
-  if (broker.env.VAULT_GITHUB_CONSENT !== "1") return consentDisabled()
+  const mode = githubConsentMode(broker.env)
+  if (mode === "off") return consentDisabled()
+  const observation = await observeConsentMode(broker.storage, mode)
   const command = parseGithubConsentCommand(broker.value)
   if (!command) return githubResponse(400, { error: "Invalid GitHub consent command." })
   if (
@@ -666,8 +780,11 @@ export async function handleGithubConsentBroker(broker: ConsentBroker): Promise<
   if (!await currentGithubConsentAccess(broker.env, broker.agent, command.authority, command.action.method)) {
     return consentDenied()
   }
+  if (observation.contained && command.action.method !== "CONSENT_LIST" && command.action.method !== "CONSENT_REVOKE") {
+    return consentPaused()
+  }
   try {
-    return await dispatchConsent(broker, command)
+    return await dispatchConsent(broker, command, observation.policyRevision)
   } catch {
     return consentUnavailable()
   }

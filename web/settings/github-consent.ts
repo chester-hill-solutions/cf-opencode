@@ -66,7 +66,11 @@ export function parseGithubConsentList(value: unknown): GithubConsentView[] {
 
 export type ConsentAction = "allow" | "deny" | "revoke"
 
-export function consentActions(view: GithubConsentView): ConsentAction[] {
+export function consentActions(view: GithubConsentView, paused = false): ConsentAction[] {
+  if (paused) {
+    if (view.state === "pending" || (view.state === "approved" && view.leaseState === "active")) return ["revoke"]
+    return []
+  }
   if (view.state === "pending") return ["allow", "deny"]
   if (view.state === "approved" && view.leaseState === "active") return ["revoke"]
   return []
@@ -97,6 +101,7 @@ export function consentFailureMessage(error: unknown): string {
     case 404: return "This approval request is no longer available."
     case 409: return "The request or connection changed. Refresh approvals before trying again."
     case 410: return "This approval expired or was already handled."
+    case 423: return "GitHub repository inspection is paused by the operator. Only history review and revoke are available."
   }
   return "Couldn’t update the approval. Refresh and try again."
 }

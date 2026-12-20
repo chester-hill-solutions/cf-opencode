@@ -7,6 +7,7 @@
 import { parseConversationKey } from "./tenancy"
 import { isBranchConversation } from "./conversation-key"
 import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
+import { githubConsentActive } from "./github-consent-mode"
 
 export interface AgentToolEnv {
   VAULT_GITHUB_CONSENT?: string
@@ -31,6 +32,6 @@ export function agentToolEnvironment(env: AgentToolEnv, key: string | undefined,
     ABOITEAU_ORIGIN: env.AGENT_TOOLS_ORIGIN,
     ABOITEAU_CONVERSATION: key,
     ABOITEAU_TOOL_TOKEN: agentToolToken(controlToken),
-    ...(env.VAULT_GITHUB_CONSENT === "1" && parseConversationKey(key) ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}),
+    ...(githubConsentActive(env) && parseConversationKey(key) ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}),
   }
 }

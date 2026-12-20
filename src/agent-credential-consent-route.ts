@@ -24,6 +24,7 @@ import {
   type GithubConsentCommandAction,
 } from "./agent-credential-consent"
 import { githubBrokerPrefix, type GithubAuthority } from "./agent-github"
+import { githubConsentMode, githubConsentPausedResponse } from "./github-consent-mode"
 import { captureCredentialConsentSession, readCredentialConsentSession } from "./credential-consent-session"
 import { parseConversationKey } from "./tenancy"
 import { agentSettingsName, type SettingsHandle } from "./vault"
@@ -34,7 +35,7 @@ const error = (status: number, message: string, code?: string) =>
   Response.json({ error: message, ...(code ? { code } : {}) }, { status, headers: noStore })
 
 function featureEnabled(env: Env): boolean {
-  return env.VAULT_GITHUB_CONSENT === "1"
+  return githubConsentMode(env) !== "off"
 }
 
 function consentBroker(env: Env, agent: { tenantID: string; agentID: string }): SettingsHandle {
@@ -65,6 +66,24 @@ function browserAuthority(actor: Extract<AuthActor, { kind: "session" }>, worksp
   }
 }
 
+async function consentDecisionRoute(
+  request: Request,
+  env: Env,
+  workspace: AuthorizedWorkspace,
+  authority: GithubAuthority,
+): Promise<Response> {
+  const value = await readBoundedJsonResponse(new Response(request.body), 2048, 5_000).catch(() => undefined)
+  const parsed = parseGithubConsentDecision(value)
+  if (!parsed) return error(400, "A request ID and allow, deny or revoke decision are required.")
+  if (githubConsentMode(env) === "paused" && parsed.decision !== "revoke") {
+    return githubConsentPausedResponse("GitHub inspection is paused; only owner history review and revoke are available.")
+  }
+  const action: GithubConsentCommandAction = parsed.decision === "revoke"
+    ? { method: "CONSENT_REVOKE", requestId: parsed.requestId }
+    : { method: "CONSENT_DECISION", requestId: parsed.requestId, decision: parsed.decision }
+  return sendConsent(env, workspace.agent, authority, action)
+}
+
 /** Browser owner routes: list consent status/history and allow/deny/revoke once. */
 export async function agentCredentialConsentRoute(
   request: Request,
@@ -81,13 +100,7 @@ export async function agentCredentialConsentRoute(
     return sendConsent(env, workspace.agent, authority, { method: "CONSENT_LIST" })
   }
   if (url.pathname === githubConsentDecisionPath && request.method === "POST") {
-    const value = await readBoundedJsonResponse(new Response(request.body), 2048, 5_000).catch(() => undefined)
-    const parsed = parseGithubConsentDecision(value)
-    if (!parsed) return error(400, "A request ID and allow, deny or revoke decision are required.")
-    const action: GithubConsentCommandAction = parsed.decision === "revoke"
-      ? { method: "CONSENT_REVOKE", requestId: parsed.requestId }
-      : { method: "CONSENT_DECISION", requestId: parsed.requestId, decision: parsed.decision }
-    return sendConsent(env, workspace.agent, authority, action)
+    return consentDecisionRoute(request, env, workspace, authority)
   }
   return error(404, "Not found.")
 }
@@ -99,7 +112,9 @@ export async function handleAgentCredentialConsent(input: {
   storage: { get<T>(key: string): Promise<T | undefined> }
   body: string
 }): Promise<Response> {
-  if (!featureEnabled(input.env)) return error(404, "Not found.")
+  const mode = githubConsentMode(input.env)
+  if (mode === "off") return error(404, "Not found.")
+  if (mode === "paused") return githubConsentPausedResponse()
   const agent = parseConversationKey(input.conversationKey)
   if (!agent) return error(403, "This conversation is not bound to an agent.")
   const session = await readCredentialConsentSession(input.env, input.conversationKey, input.storage)
