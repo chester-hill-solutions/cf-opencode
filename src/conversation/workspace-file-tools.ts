@@ -2,7 +2,7 @@ import type { ConversationState } from "../conversation-state"
 import { readBoundedJsonResponse } from "../http-json"
 import { validateWorkspaceRevisionPath } from "../workspace-revision-snapshot"
 import { checkedEditText, WORKSPACE_TOOL_LIMITS } from "../workspace-file-limits"
-import { openCodeToolIdentity, type ScopedTool, type ScopedToolPlugin } from "./native-check-tools"
+import { openCodeToolIdentity, toolSignal, type ScopedTool, type ScopedToolPlugin } from "./native-check-tools"
 export const workspaceToolNames = Object.freeze({
   head: "workspace_head",
   read: "workspace_read_file",
@@ -156,10 +156,12 @@ function editHandleKey(operationID: string, sessionID: string, candidateID: stri
   return "workspace-edit-handle:v1:" + JSON.stringify([operationID, sessionID, candidateID])
 }
 
-async function postWorkspace(workspace: WorkspaceStub, operation: string, payload: unknown): Promise<unknown> {
+async function postWorkspace(workspace: WorkspaceStub, operation: string, payload: unknown, context?: unknown): Promise<unknown> {
+  const active = toolSignal(context)
+  const timeout = AbortSignal.timeout(15_000)
   const response = await workspace.fetch(new Request(`https://workspace/${operation}`, {
     method: "POST",
-    signal: AbortSignal.timeout(15_000),
+    signal: active ? AbortSignal.any([active, timeout]) : timeout,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
   }))
@@ -266,20 +268,21 @@ function savedResult(intent: Intent): EditResult | undefined {
   return terminal(stored) ? stored : undefined
 }
 
-async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent): Promise<EditResult> {
-  return savedResult(intent) ?? saveResult(options.ledger, key, intent, await inspectIntent(options.workspace, intent))
+async function resultIntent(options: WorkspaceToolsPluginOptions, key: string, intent: Intent, context: unknown): Promise<EditResult> {
+  toolSignal(context)
+  return savedResult(intent) ?? saveResult(options.ledger, key, intent, await inspectIntent(options.workspace, intent, context))
 }
 
 function unknownResult(intent: Intent, headRevision = "unknown"): EditResult {
   return { status: "unknown", candidateRevision: intent.candidateID, parentRevision: intent.expectedRevision, headRevision }
 }
 
-async function inspectIntent(workspace: WorkspaceStub, intent: Intent): Promise<EditResult> {
+async function inspectIntent(workspace: WorkspaceStub, intent: Intent, context: unknown): Promise<EditResult> {
   try {
     const value = await postWorkspace(workspace, "workspace-inspect", {
       revisionID: intent.candidateID,
       parentRevision: intent.expectedRevision,
-    })
+    }, context)
     const result = validateResult(value, intent, true)
     const observedHead = record(value) && (value.headRevision === "unknown" || typeof value.headRevision === "string" && uuid.test(value.headRevision))
       ? value.headRevision
@@ -308,8 +311,9 @@ async function resolveEdit(
     ...(turnID ? { turnID } : {}),
     expectedRevision: input.expectedRevision,
   }
+  toolSignal(context)
   const claimed = await claimIntent(options.ledger, key, proposed)
-  if (!claimed.created) return resultIntent(options, key, claimed.intent)
+  if (!claimed.created) return resultIntent(options, key, claimed.intent, context)
   // A refused post-claim edit leaves its original intent for inspection only.
   if (options.editTurnID && await options.editTurnID(identity, operationID) !== turnID) {
     throw new Error("Workspace edit turn changed")
@@ -320,11 +324,12 @@ async function resolveEdit(
       expected: input.expectedRevision,
       candidate: claimed.intent.candidateID,
       edits: input.edits.map(edit => ({ path: edit.path, data: edit.text, ...(edit.executable === undefined ? {} : { executable: edit.executable }) })),
-    })
+    }, context)
     const result = validateResult(value, claimed.intent) ?? unknownResult(claimed.intent)
     return await saveResult(options.ledger, key, claimed.intent, result)
   } catch {
-    return resultIntent(options, key, claimed.intent)
+    toolSignal(context)
+    return resultIntent(options, key, claimed.intent, context)
   }
 }
 
@@ -333,7 +338,7 @@ function toolText(value: unknown): string {
 }
 
 async function discardConflict(options: WorkspaceToolsPluginOptions, tx: LedgerTransaction, intent: Intent,
-  { call, turnID, key }: { call: ToolIdentity; turnID?: string; key: string }) {
+  { call, turnID, key, context }: { call: ToolIdentity; turnID?: string; key: string; context: unknown }) {
   if (validateResult(intent.result, intent)?.status !== "conflict") throw new Error("Inspect a confirmed conflict before discarding")
   if (options.editTurnID) {
     const active = await options.editTurnID(call, intent.operationID, tx)
@@ -342,6 +347,7 @@ async function discardConflict(options: WorkspaceToolsPluginOptions, tx: LedgerT
     throw new Error("Workspace edit operation changed")
   }
   const discarded: Intent = { ...intent, discarded: true }
+  toolSignal(context)
   await tx.put(key, discarded)
   return discarded
 }
@@ -361,11 +367,11 @@ async function editReceipt(options: WorkspaceToolsPluginOptions, raw: unknown, c
       throw new Error("No edit receipt for this operation")
     }
     if (discard && !intent.discarded) {
-      return { key, intent: await discardConflict(options, tx, intent, { call, turnID, key }) }
+      return { key, intent: await discardConflict(options, tx, intent, { call, turnID, key, context }) }
     }
     return { key, intent }
   })
-  return resultIntent(options, receipt.key, receipt.intent)
+  return resultIntent(options, receipt.key, receipt.intent, context)
 }
 
 function readFileTool(options: WorkspaceToolsPluginOptions, readPaths: readonly string[]): ScopedTool {
@@ -381,7 +387,7 @@ function readFileTool(options: WorkspaceToolsPluginOptions, readPaths: readonly 
     async execute(raw, context) {
       const input = checkedReadInput(raw, readPaths)
       boundedID(await options.operationID(openCodeToolIdentity(context)), "operation id")
-      const result = await postWorkspace(options.workspace, "workspace-file", input)
+      const result = await postWorkspace(options.workspace, "workspace-file", input, context)
       if (!record(result) || result.revisionID !== input.revisionID) throw new Error("workspace returned the wrong named revision")
       if (result.file === null) return { content: toolText({ revisionID: input.revisionID, path: input.path, missing: true }) }
       if (!record(result.file) || result.file.path !== input.path || !Array.isArray(result.file.data) ||
@@ -414,7 +420,7 @@ export function createWorkspaceToolsPlugin(options: WorkspaceToolsPluginOptions)
         async execute(raw, context) {
           if (!record(raw) || Object.keys(raw).length !== 0) throw new TypeError("workspace tool: head takes no arguments")
           boundedID(await options.operationID(openCodeToolIdentity(context)), "operation id")
-          const result = await postWorkspace(options.workspace, "workspace-head", {})
+          const result = await postWorkspace(options.workspace, "workspace-head", {}, context)
           if (!record(result) || typeof result.revisionID !== "string" || !uuid.test(result.revisionID)) {
             throw new Error("workspace returned an invalid head")
           }

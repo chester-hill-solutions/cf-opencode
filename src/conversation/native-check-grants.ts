@@ -22,6 +22,8 @@ export class OperatorNativeCheckGrantDenied extends Error {
 
 export type OperatorNativeCheckGrant = GrantPaths & {
   schemaVersion: 1
+  policy: string
+  generation?: string
   conversationID: string
   turnID: string
   idempotencyKey: string
@@ -41,7 +43,28 @@ export interface OperatorNativeCheckGrantsOptions {
   checks: { assertTurnOwner(owner: WorkspaceCheckTurnOwner, expectedBinding?: WorkspaceCheckIntent["binding"]): Promise<void> }
   source: EmbeddedWorkspaceCheckSource
   writeAvailable?: boolean
+  config?: () => import("./workspace-check-dispatcher").NativeCollectorConfig
+  generation?: () => string | undefined
   now?: () => number
+}
+
+export const nativePlan = Object.freeze(["bun", "test"])
+
+// Bind only the server-selected, non-secret collector identity. These tools
+// never accept an environment or a credential grant from the caller.
+function policy(options: OperatorNativeCheckGrantsOptions, request: NativeCheckGrantRequest) {
+  const config = options.config?.()
+  const paths = typeof request === "string" ? [] : [...request.paths].sort()
+  return JSON.stringify({ argv: nativePlan, paths, secretScope: "none", target: config ?? null })
+}
+
+function generation(state: ConversationState, options: OperatorNativeCheckGrantsOptions) {
+  const dispatched = state.turns?.find(turn => turn.id === state.turnID)?.runtimeGeneration
+  const current = options.generation?.()
+  if (current && dispatched && current !== dispatched) throw new OperatorNativeCheckGrantDenied()
+  // Embedded sessions need not have a container. Bind the durable dispatch
+  // and both generation sources separately; losing either is a change too.
+  return JSON.stringify([state.sessionID, state.budgetReservation?.reservationID, dispatched, current])
 }
 
 function grantKey(turnID: string): string { return `${GRANT_PREFIX}${turnID}` }
@@ -123,12 +146,12 @@ interface AdmissionGrantIdentity {
   now: number
 }
 
-function isReplayGrant(existing: OperatorNativeCheckGrant | undefined, expected: AdmissionGrantIdentity): boolean {
-  if (!existing) return false
-  return existing.schemaVersion === 1 && existing.conversationID === expected.conversationID &&
+function isReplayGrant(existing: OperatorNativeCheckGrant, expected: AdmissionGrantIdentity): boolean {
+  return existing.schemaVersion === 1 && validStoredGrantPaths(existing) && validGrantLifetime(existing, expected.now) &&
+    validPin(existing) && existing.conversationID === expected.conversationID &&
     existing.turnID === expected.turnID && existing.idempotencyKey === expected.idempotencyKey &&
     sameGrantRequest(existing, expected.request) && sameAdmissionBinding(existing.binding, expected.binding) &&
-    existing.revokedAt === undefined && existing.expiresAt > expected.now
+    existing.revokedAt === undefined
 }
 
 interface ActiveGrantIdentity {
@@ -139,9 +162,23 @@ interface ActiveGrantIdentity {
 }
 
 function validGrantCore(grant: OperatorNativeCheckGrant, expected: ActiveGrantIdentity): boolean {
-  return grant.schemaVersion === 1 && validStoredGrantPaths(grant) && grant.conversationID === expected.conversationID &&
-    grant.turnID === expected.owner.turnID && grant.revokedAt === undefined && grant.expiresAt > expected.now &&
+  return grant.schemaVersion === 1 && validStoredGrantPaths(grant) && validGrantLifetime(grant, expected.now) && validPin(grant) &&
+    grant.conversationID === expected.conversationID &&
+    grant.turnID === expected.owner.turnID && grant.revokedAt === undefined &&
     sameAdmissionBinding(grant.binding, expected.binding)
+}
+
+/** A durable pin is atomic: request and revision are either both absent or both valid. */
+function validPin(grant: OperatorNativeCheckGrant): boolean {
+  return (grant.requestID === undefined && grant.revisionID === undefined && grant.generation === undefined) ||
+    (typeof grant.generation === "string" && typeof grant.requestID === "string" && UUID.test(grant.requestID) &&
+      typeof grant.revisionID === "string" && UUID.test(grant.revisionID))
+}
+
+function validGrantLifetime(grant: OperatorNativeCheckGrant, now: number): boolean {
+  return Number.isSafeInteger(grant.issuedAt) && Number.isSafeInteger(grant.expiresAt) &&
+    grant.issuedAt >= 0 && grant.issuedAt <= now && grant.expiresAt === grant.issuedAt + GRANT_LIFETIME_MS &&
+    grant.expiresAt > now
 }
 
 function validGrantUse(grant: OperatorNativeCheckGrant, owner: WorkspaceCheckTurnOwner, requestID: string): boolean {
@@ -184,13 +221,13 @@ export class OperatorNativeCheckGrants {
     const key = grantKey(turnID)
     const existing = await scope.storage.get<OperatorNativeCheckGrant>(key)
     if (existing) {
-      if (isReplayGrant(existing, { conversationID: this.options.conversationID, turnID, idempotencyKey,
+      if (existing.policy === policy(this.options, request) && isReplayGrant(existing, { conversationID: this.options.conversationID, turnID, idempotencyKey,
         binding, request, now: this.now() })) return
       throw new Error("Operator check grant conflict")
     }
     const issuedAt = this.now()
     const grant: OperatorNativeCheckGrant = {
-      schemaVersion: 1, ...requestFields(request), conversationID: this.options.conversationID,
+      schemaVersion: 1, policy: policy(this.options, request), ...requestFields(request), conversationID: this.options.conversationID,
       turnID, idempotencyKey, binding, issuedAt, expiresAt: issuedAt + GRANT_LIFETIME_MS,
     }
     await scope.storage.put(key, grant)
@@ -201,7 +238,7 @@ export class OperatorNativeCheckGrants {
     const grant = await this.loadAndAssert(owner, requestID, binding)
     if (grant.scope !== OPERATOR_NATIVE_CHECK_SCOPE) throw new OperatorNativeCheckGrantDenied()
     await this.pinRequest(grant, owner, requestID, binding)
-    return ["bun", "test"]
+    return [...nativePlan]
   }
 
   /** Authorize and durably pin a writer grant to one request and immutable input revision. */
@@ -234,15 +271,49 @@ export class OperatorNativeCheckGrants {
     await this.assertCurrentOwner(grant, owner, binding)
   }
 
+  private readonly revocations = new EventTarget()
+
+  /** Stop local waits on revocation/expiry. Recheck durable authority on both
+   * sides of the wake; a signal is never a substitute for the stored grant. */
+  async whileGranted<T>(owner: WorkspaceCheckTurnOwner, requestID: string, operation: (signal: AbortSignal) => Promise<T>) {
+    const { turnID } = owner
+    const controller = new AbortController()
+    const stop = () => controller.abort(new OperatorNativeCheckGrantDenied())
+    this.revocations.addEventListener(turnID, stop)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const grant = await this.assertWaiting(owner, requestID)
+      controller.signal.throwIfAborted()
+      timer = setTimeout(stop, grant.expiresAt - this.now())
+      const result = await operation(controller.signal)
+      controller.signal.throwIfAborted()
+      await this.assertWaiting(owner, requestID)
+      return result
+    } finally {
+      clearTimeout(timer)
+      this.revocations.removeEventListener(turnID, stop)
+    }
+  }
+
+  private async assertWaiting(owner: WorkspaceCheckTurnOwner, requestID: string) {
+    const binding = parseWorkspaceRepositoryReceipt((await this.options.store.get()).workspaceRepository)
+    const grant = await this.loadAndAssert(owner, requestID, binding)
+    if (grant.requestID !== requestID) throw new OperatorNativeCheckGrantDenied()
+    await this.assertCurrentOwner(grant, owner, binding)
+    return grant
+  }
+
   async revoke(turnID: string): Promise<boolean> {
     if (!TURN_ID.test(turnID)) return false
-    return this.options.storage.transaction(async tx => {
+    const revoked = await this.options.storage.transaction(async tx => {
       const key = grantKey(turnID)
       const grant = await tx.get<OperatorNativeCheckGrant>(key)
       if (!grant || grant.conversationID !== this.options.conversationID) return false
       if (grant.revokedAt === undefined) await tx.put(key, { ...grant, revokedAt: this.now() })
       return true
     })
+    if (revoked) this.revocations.dispatchEvent(new Event(turnID))
+    return revoked
   }
 
   private async loadAndAssert(owner: WorkspaceCheckTurnOwner, requestID: string,
@@ -260,15 +331,19 @@ export class OperatorNativeCheckGrants {
     const currentBinding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
     if (!sameBinding(currentBinding, binding) || !sameSelection(grant.binding, currentBinding) ||
       !currentAdmissionMatches(state, grant, owner)) throw new Error("Operator check grant owner conflict")
-    if (grant.requestID) return grant
+    const active = generation(state, this.options)
+    if (grant.requestID) {
+      if (grant.generation !== active) throw new OperatorNativeCheckGrantDenied()
+      return grant
+    }
     const head = await this.options.source.head(binding)
     if (head.revisionID !== owner.revisionID) throw new Error("Operator check grant source changed")
-    const pinned = { ...grant, binding: currentBinding, requestID, revisionID: owner.revisionID }
+    const pinned = { ...grant, generation: active, binding: currentBinding, requestID, revisionID: owner.revisionID }
     const key = grantKey(owner.turnID)
     await this.options.storage.transaction(async tx => {
       const current = await tx.get<OperatorNativeCheckGrant>(key)
       this.assertGrant(current, owner, requestID, binding)
-      if (!current || current.scope !== grant.scope || !sameGrantPaths(current, grant) ||
+      if (!current || (current.requestID && current.generation !== active) || current.scope !== grant.scope || !sameGrantPaths(current, grant) ||
         (current.requestID && (current.requestID !== requestID || current.revisionID !== owner.revisionID))) {
         throw new Error("Operator check grant already used")
       }
@@ -281,13 +356,14 @@ export class OperatorNativeCheckGrants {
     binding: WorkspaceCheckIntent["binding"]): Promise<void> {
     await this.options.checks.assertTurnOwner(owner, binding)
     const state = await this.options.store.get()
+    if (grant.generation !== generation(state, this.options)) throw new OperatorNativeCheckGrantDenied()
     if (!currentAdmissionMatches(state, grant, owner)) throw new Error("Operator check publication authority conflict")
   }
 
   private assertGrant(grant: OperatorNativeCheckGrant | undefined, owner: WorkspaceCheckTurnOwner,
     requestID: string, binding: WorkspaceCheckIntent["binding"]): asserts grant is OperatorNativeCheckGrant {
     if (!grant || !validGrantCore(grant, { conversationID: this.options.conversationID, owner, binding, now: this.now() }) ||
-      !validGrantUse(grant, owner, requestID)) throw new OperatorNativeCheckGrantDenied()
+      !validGrantUse(grant, owner, requestID) || grant.policy !== policy(this.options, grant.paths ? { scope: OPERATOR_NATIVE_WRITE_SCOPE, paths: grant.paths } : OPERATOR_NATIVE_CHECK_SCOPE)) throw new OperatorNativeCheckGrantDenied()
   }
 
   private now(): number { return (this.options.now ?? Date.now)() }

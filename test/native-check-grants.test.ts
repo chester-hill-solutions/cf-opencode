@@ -39,10 +39,12 @@ function fixture() {
     async head() { return { revisionID, commit: "b".repeat(40), tree: "c".repeat(40) } },
     async snapshot() { throw new Error("unused") },
   }
-  const grants = new OperatorNativeCheckGrants({ conversationID, storage: storage as never, store: store as never,
+  const config = { collectorID: id(), imageID: "sha256:" + "a".repeat(64), timeoutMs: 1000, platform: "linux/amd64" as const }
+  const runtime: { generation: string | undefined } = { generation: undefined }
+  const grants = new OperatorNativeCheckGrants({ generation: () => runtime.generation, config: () => config, conversationID, storage: storage as never, store: store as never,
     checks: { async assertTurnOwner() {} } as never, source, writeAvailable: true, now: () => now })
   const owner: WorkspaceCheckTurnOwner = { turnID, sessionID, operationID, revisionID }
-  return { grants, state, storage, values, binding, turnID, owner, requestID, idempotencyKey, revisionID,
+  return { grants, runtime, config, state, storage, values, binding, turnID, owner, requestID, idempotencyKey, revisionID,
     activate: () => {
       state.phase = "running"
       state.sessionID = sessionID
@@ -84,6 +86,39 @@ describe("operator-issued native check grants", () => {
     await value.grants.assertPublication(value.owner, value.requestID, value.binding)
   })
 
+  it.each(["plan", "target", "secret", "generation"])("refuses a changed %s after a real check pin", async change => {
+    const value = fixture()
+    await value.grants.reserveAdmission(value.turnID, value.idempotencyKey, OPERATOR_NATIVE_CHECK_SCOPE)
+    value.activate()
+    const command = () => value.grants.command(value.owner, value.requestID, value.binding)
+    expect(await command()).toEqual(["bun", "test"])
+    const stored = [...value.values.values()][0] as { policy: string }
+    if (change === "target") value.config.collectorID = id()
+    if (change === "generation") value.state.turns = [{ id: value.turnID, sessionID: value.owner.sessionID,
+      reservationID: value.owner.operationID, state: "running", runtimeGeneration: "replacement" }]
+    if (change === "plan") stored.policy = stored.policy.replace('"test"', '"other"')
+    if (change === "secret") stored.policy = stored.policy.replace('"none"', '"expanded"')
+    await expect(command()).rejects.toThrow()
+    await expect(value.grants.assertPublication(value.owner, value.requestID, value.binding)).rejects.toThrow()
+  })
+
+  it("rejects loss of runtime generation and a policy change during a pending wait", async () => {
+    const value = fixture()
+    await value.grants.reserveAdmission(value.turnID, value.idempotencyKey, OPERATOR_NATIVE_CHECK_SCOPE)
+    value.activate()
+    const { owner, grants, requestID, binding } = value
+    value.state.turns = [{ id: owner.turnID, sessionID: owner.sessionID, reservationID: owner.operationID,
+      state: "running", runtimeGeneration: "dispatch" }]
+    value.runtime.generation = "dispatch"
+    await grants.command(owner, requestID, binding)
+    value.runtime.generation = undefined
+    await expect(grants.command(owner, requestID, binding)).rejects.toThrow("unavailable")
+    value.runtime.generation = "dispatch"
+    await expect(grants.whileGranted(owner, requestID, async () => {
+      value.config.imageID = "sha256:" + "b".repeat(64)
+    })).rejects.toThrow("unavailable")
+  })
+
   it("denies a wrong owner, changed repository binding, and revoked grant", async () => {
     const value = fixture()
     await value.grants.reserveAdmission(value.turnID, value.idempotencyKey, OPERATOR_NATIVE_CHECK_SCOPE)
@@ -107,6 +142,19 @@ describe("operator-issued native check grants", () => {
     await value.grants.reserveAdmission(value.turnID, value.idempotencyKey, OPERATOR_NATIVE_CHECK_SCOPE)
     value.activate()
     value.advanceTime(30 * 60_000)
+    await expect(value.grants.command(value.owner, value.requestID, value.binding)).rejects.toThrow("unavailable")
+  })
+
+  it("rejects stored grants with incomplete revision pins or a changed lifetime", async () => {
+    const value = fixture()
+    await value.grants.reserveAdmission(value.turnID, value.idempotencyKey, OPERATOR_NATIVE_CHECK_SCOPE)
+    const key = [...value.values.keys()][0]
+    if (!key) throw new Error("Missing admission grant")
+    const original = value.values.get(key) as Record<string, unknown>
+    value.values.set(key, { ...original, requestID: value.requestID })
+    value.activate()
+    await expect(value.grants.command(value.owner, value.requestID, value.binding)).rejects.toThrow("unavailable")
+    value.values.set(key, { ...original, expiresAt: (original.expiresAt as number) + 1 })
     await expect(value.grants.command(value.owner, value.requestID, value.binding)).rejects.toThrow("unavailable")
   })
 

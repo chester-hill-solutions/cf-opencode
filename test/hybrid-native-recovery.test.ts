@@ -1,7 +1,7 @@
+import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { completion } from "./helpers/check-completion"
 import type { Conversation } from "../src/conversation"
 import { TurnNativeChecks } from "../src/conversation/turn-native-check"
-import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { parseWorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import { nativeCheckTools, nativeWriterTools } from "../src/conversation/native-check-tools"
 import { scopedProgram } from "../runtime/opencode/scoped-program"
@@ -640,12 +640,9 @@ it("Code Mode recovers one native writer after lost enqueue acknowledgement and 
       return Response.json(await workspacePhase(fixture.api, "workspace-file", await request.json()))
     } },
   }))
-  const code = `
-    const source = JSON.parse(await tools.workspace_read_file({revisionID:"${inputRevision}",path:"task.json"}));
-    const count = JSON.parse(source.text).count + 1;
+  const code = `const source = JSON.parse(await tools.workspace_read_file({revisionID:"${inputRevision}",path:"task.json"}));
     const job = JSON.parse(await tools.native_writer_start({revisionID:source.revisionID}));
-    return {count, job};
-  `
+    return {count: JSON.parse(source.text).count + 1, job};`
   const { value, calls } = await scopedProgram(code, tools, call)
   expect(value).toMatchObject({ count: increment(41), job: { status: "unknown", inputRevision } })
   expect(calls.map(item => item.name)).toEqual(["workspace_read_file", "native_writer_start"])
@@ -721,22 +718,38 @@ function checkHost(instance: Conversation, storage: DurableObjectStorage, fixtur
     if (!response.ok) throw new Error(await response.text())
     return response.json<Record<string, unknown>>()
   }
-  return { store, dispatcher, port, collector }
+  return { store, dispatcher, port, collector, grants }
+}
+
+async function checkProgram(fault: "lost acknowledgement" | "revoke") {
+  const fixture = await workspace()
+  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const { turnID } = await runInDurableObject(stub, (_, { storage }) => activate(fixture, connect(storage, fixture)))
+  const tools = await registeredTools(nativeCheckTools(() => ({
+    async start(revision, identity, signal) {
+      const queued = await runInDurableObject(stub, (instance, { storage }) =>
+        checkHost(instance, storage, fixture).port.start(revision, identity, signal))
+      if (fault === "lost acknowledgement") throw new Error("Lost check acknowledgement")
+      return queued
+    },
+    wait: (id, session, identity, signal) => runInDurableObject(stub, (instance, { storage }) => {
+      if (fault !== "revoke") throw new Error("No automatic retry")
+      const { port, dispatcher, grants } = checkHost(instance, storage, fixture)
+      const wait = dispatcher.waitForCompletion.bind(dispatcher)
+      dispatcher.waitForCompletion = async (request, active) => {
+        const pending = wait(request, active)
+        await grants.revoke(turnID)
+        return pending
+      }
+      return port.wait(id, session, identity, signal)
+    }),
+  })))
+  return { tools, stub, fixture }
 }
 
 it("Code Mode check reuses one collector attempt after eviction and a late completion cannot settle its successor", async () => {
-  const fixture = await workspace()
-  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const { tools, stub, fixture } = await checkProgram("lost acknowledgement")
   const { inputRevision, collectorID } = fixture
-  await runInDurableObject(stub, (_, { storage }) => activate(fixture, connect(storage, fixture)))
-  const tools = await registeredTools(nativeCheckTools(() => ({
-    async start(revision, identity) {
-      await runInDurableObject(stub, (instance, { storage }) =>
-        checkHost(instance, storage, fixture).port.start(revision, identity))
-      throw new Error("Lost check acknowledgement")
-    },
-    async wait() { throw new Error("No automatic retry") },
-  })))
   const code = `try { return await tools.native_check_start({revisionID:"${inputRevision}"}) } catch { return "no receipt" }`
   const { calls, value } = await scopedProgram(code, tools, call)
   expect(value).toBe("no receipt")
@@ -774,4 +787,13 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     expect(await store.get()).toEqual(before)
     expect((await collector("pending", {})).pending).toEqual([])
   })
+})
+
+it("denies escalation and interrupts a registered native result wait on operator revocation", async () => {
+  const { tools, fixture } = await checkProgram("revoke")
+  const denied = JSON.stringify({ revisionID: fixture.inputRevision, argv: ["sh"], secrets: ["token"] })
+  await expect(scopedProgram(`return await tools.native_check_start(${denied})`, tools, call)).rejects.toThrow()
+  const code = `const job=JSON.parse(await tools.native_check_start({revisionID:"${fixture.inputRevision}"}));
+    return await tools.native_check_result({requestID:job.requestID})`
+  await expect(scopedProgram(code, tools, call)).rejects.toThrow(/grant unavailable/)
 })
