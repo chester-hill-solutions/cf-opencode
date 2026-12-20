@@ -4,7 +4,7 @@ import { readBoundedResponseBytes } from "../http-json"
 import type { ContainerPort } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { parseWorkspacePatch, workspacePatchFilename } from "../workspace-patch"
-import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
+import { parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection } from "../workspace-repository"
 import { SOURCE_PATCH_LIMIT, WORKSPACE_SOURCE_CHECKPOINT, parseSourceRestoreFailure, sourceCheckpointSHA256,
   type CheckpointFailure, type SourceCheckpointError, type SourceCheckpointReceipt, type SourceCheckpointStatus,
   type SourceRestoreFailureCode, type StoredSourceCheckpoint } from "../workspace-source-checkpoint"
@@ -56,6 +56,14 @@ function matchingSource(state: ConversationState): StoredSourceCheckpoint | unde
   const source = state.sourceCheckpoint
   const binding = state.workspaceRepository
   return source && binding?.status === "bound" && source.bindingID === binding.bindingID && source.base === binding.baseCommit ? source : undefined
+}
+
+function sameSourceBinding(value: unknown, expected: ReturnType<typeof parseWorkspaceRepositoryReceipt>): boolean {
+  try {
+    const current = parseWorkspaceRepositoryReceipt(value)
+    return current.bindingID === expected.bindingID && current.baseCommit === expected.baseCommit &&
+      sameWorkspaceRepositorySelection(current, expected)
+  } catch { return false }
 }
 
 function publicSource({ key: _key, encrypted: _encrypted, ...receipt }: StoredSourceCheckpoint): SourceCheckpointReceipt {
@@ -182,8 +190,9 @@ export class ConversationSourceCheckpoint {
     const metadata = { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) }
     try {
       await this.ports.bucket.put(key, encoded, metadata)
-      const [, current] = await Promise.all([this.verifiedBytes(source), this.ports.store.get()])
-      if (current.workspaceRepository?.bindingID !== binding.bindingID) throw new Error("The binding changed.")
+      await this.verifiedBytes(source)
+      const current = await this.ports.store.get()
+      if (!sameSourceBinding(current.workspaceRepository, binding)) throw new Error("The binding changed.")
       if (!retained) await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
       return source
     } catch (error) {
@@ -266,7 +275,10 @@ export class ConversationSourceCheckpoint {
   async restorable(): Promise<{ source: SourceCheckpointReceipt; bytes: Uint8Array<ArrayBuffer> } | null> {
     const source = matchingSource(await this.ports.store.get())
     if (!source) return null
-    return { source: publicSource(source), bytes: await this.verifiedBytes(source) }
+    const bytes = await this.verifiedBytes(source)
+    // A newer publication may have won while the archive was being read.
+    if (matchingSource(await this.ports.store.get())?.key !== source.key) throw new SourceCheckpointReadError("checkpoint_unavailable")
+    return { source: publicSource(source), bytes }
   }
 
   private assertSourceKey(source: StoredSourceCheckpoint): void {
