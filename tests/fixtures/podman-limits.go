@@ -39,13 +39,13 @@ func checkStorage(marker string) {
 }
 
 func main() {
+	if os.Getenv("CHECK_STORAGE") == "1" {
+		checkStorage(read("/marker"))
+	}
 	if os.Getpid() != 1 || os.Getuid() != 1001 || os.Getgid() != 1001 ||
 		read("/proc/self/cgroup") != "0::/" || read("/sys/fs/cgroup/cgroup.procs") != "1" {
 		fmt.Fprintln(os.Stderr, "expected private cgroup v2 root containing only the 1001:1001 probe")
 		os.Exit(1)
-	}
-	if os.Getenv("CHECK_STORAGE") == "1" {
-		checkStorage(read("/marker"))
 	}
 	fmt.Println(read("/marker"))
 	for _, file := range []string{"cpu.max", "memory.max", "pids.max"} {

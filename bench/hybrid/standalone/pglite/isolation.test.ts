@@ -11,6 +11,7 @@ async function withStores(root: string, marker: string, run: () => Promise<void>
   await mkdir(workspaceRoot, { mode: 0o700 })
   const stores: Awaited<ReturnType<typeof openStandaloneConversationStorage>>[] = []
   // PGlite has a Linux comparison owner, not a live controller binding.
+  // The Linux owner rejects every path outside this exact disposable namespace.
   const pg = await mkdtemp("/tmp/port-journal-")
   try {
     const sqlite = [stateDirectory, settingsDirectory, ledgerStateDirectory]
