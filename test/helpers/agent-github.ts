@@ -1,6 +1,7 @@
 import { registerAppConnectionTests } from "./agent-github-app"
 import { registerGithubCodeTests } from "./agent-github-code"
 import { registerGithubConsentTests } from "./agent-github-consent"
+import { registerGithubConsentPauseTests } from "./agent-github-consent-pause"
 import { client, fakeGithub, initial, path, repository, second, target, token, type Owner } from "./agent-github-fixture"
 import { runInDurableObject } from "cloudflare:test"
 import { describe, expect, it, vi } from "vitest"
@@ -66,6 +67,7 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
   registerAppConnectionTests(env, login, signIn)
   registerGithubCodeTests(environment, login)
   registerGithubConsentTests(environment, login)
+  registerGithubConsentPauseTests(environment, login)
   describe("agent GitHub broker", () => {
     it("checks only the selected repository, replaces atomically and revokes without revealing a secret", async () => {
       const app = await client(env, await login())

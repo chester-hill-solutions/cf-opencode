@@ -24,13 +24,13 @@ import { client, fakeGithub } from "./agent-github-fixture"
 
 const ORIGIN = "https://app.test"
 const CONTROL = "synthetic-github-consent-control-token"
-const TARGET = "example/project"
-const TOKEN = "github_pat_" + "test".repeat(17)
+export const TARGET = "example/project"
+export const TOKEN = "github_pat_" + "test".repeat(17)
 const CONSENT_TOOL = "/api/agent/credential-consent"
-const CREDENTIAL_USE_TOOL = "/api/agent/credential-use"
+export const CREDENTIAL_USE_TOOL = "/api/agent/credential-use"
 
-type Login = Parameters<typeof client>[1]
-type Environment = (overrides?: Partial<Env>) => Env
+export type Login = Parameters<typeof client>[1]
+export type Environment = (overrides?: Partial<Env>) => Env
 type Client = Awaited<ReturnType<typeof client>>
 type View = Awaited<ReturnType<ReturnType<typeof browser>["read"]>>
 
@@ -38,11 +38,11 @@ function agentOf(owner: Login): AgentRef {
   return { tenantID: owner.tenantID, agentID: owner.agentID }
 }
 
-function brokerStub(env: Env, owner: Login) {
+export function brokerStub(env: Env, owner: Login) {
   return env.SETTINGS.getByName(githubBrokerPrefix + agentSettingsName(agentOf(owner)))
 }
 
-async function storeControl(env: Env, key: string) {
+export async function storeControl(env: Env, key: string) {
   await runInDurableObject(env.CONVERSATION.getByName(key), async (instance, runtime) => {
     await runtime.storage.put("controlToken", CONTROL)
     const control = Reflect.get(instance, "controlPlane") as { token(): Promise<string> }
@@ -50,7 +50,7 @@ async function storeControl(env: Env, key: string) {
   })
 }
 
-async function tool(env: Env, key: string, body: unknown, path = CONSENT_TOOL): Promise<Response> {
+export async function tool(env: Env, key: string, body: unknown, path = CONSENT_TOOL): Promise<Response> {
   return browserRequest(env, new Request(ORIGIN + path, {
     method: "POST",
     headers: {
@@ -75,7 +75,7 @@ async function sendBrowserMessage(input: { env: Env; owner: Login; view: View; k
   }))
 }
 
-async function consensusFixture(environment: Environment, login: () => Promise<Login>, env: Env) {
+export async function consensusFixture(environment: Environment, login: () => Promise<Login>, env: Env) {
   const owner = await login()
   const app = await client(env, owner)
   const github = fakeGithub()
@@ -89,7 +89,7 @@ async function consensusFixture(environment: Environment, login: () => Promise<L
   return { owner, app, github, saved, key }
 }
 
-async function requestConsent(env: Env, key: string, resource = TARGET): Promise<string> {
+export async function requestConsent(env: Env, key: string, resource = TARGET): Promise<string> {
   const response = await tool(env, key, {
     action: "request", ref: GITHUB_CONSENT_REFERENCE, operation: GITHUB_CONSENT_OPERATION, resource,
   })
@@ -99,13 +99,13 @@ async function requestConsent(env: Env, key: string, resource = TARGET): Promise
   return body.requestId
 }
 
-async function decide(app: Client, requestId: string, decision: "allow" | "deny" | "revoke"): Promise<GithubConsentView> {
+export async function decide(app: Client, requestId: string, decision: "allow" | "deny" | "revoke"): Promise<GithubConsentView> {
   const response = await app.call(app.view, githubConsentDecisionPath, { requestId, decision })
   expect(response.status).toBe(200)
   return response.json<GithubConsentView>()
 }
 
-async function withPilot<T>(environment: Environment, run: (env: Env) => Promise<T>): Promise<T> {
+export async function withPilot<T>(environment: Environment, run: (env: Env) => Promise<T>): Promise<T> {
   const row = platformEnv as unknown as Record<string, unknown>
   const prior = { flag: row.VAULT_GITHUB_CONSENT, secret: row.BETTER_AUTH_SECRET }
   const env = environment({ VAULT_GITHUB_CONSENT: "1" } as Partial<Env>)
@@ -121,7 +121,7 @@ async function withPilot<T>(environment: Environment, run: (env: Env) => Promise
   }
 }
 
-async function abortDurable(stub: DurableObjectStub) {
+export async function abortDurable(stub: DurableObjectStub) {
   await expect(runInDurableObject(stub, (_instance, state) => state.abort())).rejects.toThrow(/abort/i)
 }
 
@@ -160,7 +160,7 @@ async function storedToken(env: Env, owner: Login): Promise<string> {
   })
 }
 
-async function browserList(app: Client): Promise<GithubConsentList> {
+export async function browserList(app: Client): Promise<GithubConsentList> {
   const response = await app.call(app.view, githubConsentPath)
   expect(response.status).toBe(200)
   expect(response.headers.get("cache-control")).toContain("no-store")
@@ -179,7 +179,7 @@ interface ConsentPlugin {
 }
 
 /** Register the real OpenCode capability plugin and route only its exact consented tool URL to the Worker. */
-async function registerConsentPlugin(input: { key: string; requestEnv: () => Env }): Promise<ConsentPlugin> {
+export async function registerConsentPlugin(input: { key: string; requestEnv: () => Env }): Promise<ConsentPlugin> {
   const environment = agentToolEnvironment({
     VAULT_GITHUB_CONSENT: "1",
     AGENT_TOOLS_ORIGIN: ORIGIN,
@@ -215,7 +215,7 @@ async function registerConsentPlugin(input: { key: string; requestEnv: () => Env
   return { tool, outbound, external }
 }
 
-function consentRequestFromMessage(message: string): string {
+export function consentRequestFromMessage(message: string): string {
   const requestId = /request (req_[A-Za-z0-9-]+)/.exec(message)?.[1]
   if (!requestId) throw new Error("Missing request ID in " + message)
   return requestId

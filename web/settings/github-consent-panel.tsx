@@ -12,7 +12,7 @@ import {
   type ConsentAction,
 } from "./github-consent"
 
-type Props = { disabled: boolean; name: string }
+type Props = { disabled: boolean; name: string; paused?: boolean }
 
 function actionLabel(action: ConsentAction) {
   if (action === "allow") return "Allow once"
@@ -30,6 +30,7 @@ type RowControlProps = {
   item: GithubConsentView
   pending: string | undefined
   blocked: boolean
+  paused: boolean
   onDecide: (requestId: string, action: ConsentAction) => void
   onConfirm: (requestId: string | undefined) => void
 }
@@ -48,8 +49,8 @@ function RowReview({ item, pending, blocked, onDecide, onConfirm }: RowControlPr
   </div>
 }
 
-function RowActions({ item, pending, blocked, onDecide, onConfirm }: RowControlProps) {
-  const actions = consentActions(item)
+function RowActions({ item, pending, blocked, paused, onDecide, onConfirm }: RowControlProps) {
+  const actions = consentActions(item, paused)
   return <div className="agent-name-actions">
     {actions.map(action => <Button key={action} size="sm"
       variant={action === "allow" ? "default" : "outline"}
@@ -62,15 +63,16 @@ function RowActions({ item, pending, blocked, onDecide, onConfirm }: RowControlP
   </div>
 }
 
-function Row({ item, pending, confirmRevoke, blocked, onDecide, onConfirm }: {
+function Row({ item, pending, confirmRevoke, blocked, paused, onDecide, onConfirm }: {
   item: GithubConsentView
   pending: string | undefined
   confirmRevoke: string | undefined
   blocked: boolean
+  paused: boolean
   onDecide: (requestId: string, action: ConsentAction) => void
   onConfirm: (requestId: string | undefined) => void
 }) {
-  const controls = { item, pending, blocked, onDecide, onConfirm }
+  const controls = { item, pending, blocked, paused, onDecide, onConfirm }
   return <li>
     <div className="agent-name-heading">
       <Status tone={consentStatusTone(item)}>{consentStatusLabel(item)}</Status>
@@ -92,12 +94,13 @@ function PanelBody(props: {
   pending: string | undefined
   confirmRevoke: string | undefined
   blocked: boolean
+  paused: boolean
   notice: string
   error: string
   onDecide: (requestId: string, action: ConsentAction) => void
   onConfirm: (requestId: string | undefined) => void
 }) {
-  const { items, loading, pending, confirmRevoke, blocked, notice, error, onDecide, onConfirm } = props
+  const { items, loading, pending, confirmRevoke, blocked, paused, notice, error, onDecide, onConfirm } = props
   return <>
     {notice && <p role="status" tabIndex={-1}>{notice}</p>}
     {error && <p role="alert" tabIndex={-1}>{error}</p>}
@@ -105,7 +108,7 @@ function PanelBody(props: {
     {items && items.length === 0 && <p role="status">No repository inspection requests yet.</p>}
     {items && items.length > 0 && <ul className="github-consent-list">
       {items.map(item => <Row key={item.requestId} item={item} pending={pending} confirmRevoke={confirmRevoke}
-        blocked={blocked} onDecide={onDecide} onConfirm={onConfirm} />)}
+        blocked={blocked} paused={paused} onDecide={onDecide} onConfirm={onConfirm} />)}
     </ul>}
   </>
 }
@@ -132,7 +135,7 @@ function reduceApprovals(list: ApprovalList, event: ApprovalEvent): ApprovalList
   }
 }
 
-export function GithubConsentPanel({ disabled, name }: Props) {
+export function GithubConsentPanel({ disabled, name, paused = false }: Props) {
   const [list, dispatch] = useReducer(reduceApprovals, { phase: "loading" })
   const [pending, setPending] = useState<string>()
   const [confirmRevoke, setConfirmRevoke] = useState<string>()
@@ -192,8 +195,10 @@ export function GithubConsentPanel({ disabled, name }: Props) {
     <h3>Repository inspection approvals</h3>
     <p>Allow <strong>{name}</strong> to inspect one connected repository’s metadata once. Each approval is one use,
       expires automatically and never reveals the GitHub credential. A connection change or disconnect cancels it.</p>
+    {paused && <p role="status">GitHub repository inspection is paused by the operator. Review history and revoke
+      requests here; new requests, allows and denies are unavailable until the operator resumes.</p>}
     <PanelBody items={list.items} loading={loading} pending={pending} confirmRevoke={confirmRevoke} blocked={blocked}
-      notice={notice} error={loadError || error} onDecide={handleDecide} onConfirm={setConfirmRevoke} />
+      paused={paused} notice={notice} error={loadError || error} onDecide={handleDecide} onConfirm={setConfirmRevoke} />
     <div className="agent-name-actions">
       <Button size="sm" variant="ghost" pending={loading} pendingLabel="Refreshing…" isDisabled={disabled || Boolean(pending)}
         onPress={() => void load()}>Refresh approvals</Button>

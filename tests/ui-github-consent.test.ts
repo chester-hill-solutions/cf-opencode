@@ -56,6 +56,16 @@ test("only pending requests can be allowed or denied and active approvals can be
   expect(consentActions(view({ state: "expired" }))).toEqual([])
 })
 
+test("pause keeps review and revoke controls but removes allow and deny", () => {
+  expect(consentActions(view(), true)).toEqual(["revoke"])
+  expect(consentActions(view({ state: "approved", leaseState: "active" }), true)).toEqual(["revoke"])
+  expect(consentActions(view({ state: "approved", leaseState: "revoked" }), true)).toEqual([])
+  expect(consentActions(view({ state: "approved", leaseState: "consumed" }), true)).toEqual([])
+  expect(consentActions(view({ state: "denied" }), true)).toEqual([])
+  expect(consentActions(view({ state: "cancelled" }), true)).toEqual([])
+  expect(consentActions(view({ state: "expired" }), true)).toEqual([])
+})
+
 test("approval status copy reports negative and uncertain outcomes without claiming access", () => {
   expect(consentStatusLabel(view({ state: "approved", attemptState: "succeeded" }))).toContain("completed")
   expect(consentStatusLabel(view({ state: "approved", attemptState: "refused", reason: "insufficient_scope" }))).toContain("refused")
@@ -70,5 +80,6 @@ test("approval errors explain stale, expired and unauthorized outcomes", () => {
   expect(consentFailureMessage(Object.assign(new Error("no"), { status: 409 }))).toContain("Refresh")
   expect(consentFailureMessage(Object.assign(new Error("no"), { status: 410 }))).toContain("expired")
   expect(consentFailureMessage(Object.assign(new Error("no"), { status: 403 }))).toContain("owner")
+  expect(consentFailureMessage(Object.assign(new Error("no"), { status: 423 }))).toContain("paused")
   expect(consentFailureMessage(new Error("offline"))).toContain("Refresh")
 })

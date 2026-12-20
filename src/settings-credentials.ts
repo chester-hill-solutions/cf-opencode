@@ -5,6 +5,7 @@ import { recordCredentialAudit, type CredentialAuditStorage } from "./settings-c
 import { credentialOperations } from "./credential-operations"
 import { decideSecretRead } from "./secret-read-policy"
 import { vaultSecretResponse } from "./vault-access"
+import { githubConsentMode, githubConsentPausedResponse, requestUsesGithubCredential, type GithubConsentEnv } from "./github-consent-mode"
 
 interface AuditSink {
   storage: CredentialAuditStorage
@@ -41,30 +42,23 @@ export async function credentialUse(
   })
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-async function githubCredentialRequested(request: Request): Promise<boolean> {
-  const value: unknown = await request.clone().json().catch(() => undefined)
-  return isRecord(value) && value.provider === "github"
-}
-
-/** Optional pilot gate before the legacy provider credential broker. */
+/** Optional pilot/containment gate before the legacy provider credential broker. */
 export async function credentialUseForSettings(input: {
   request: Request
-  vault: Vault | Response
+  vault: () => Vault | Response
   workspaceId: string
   state?: AuditSink
-  restrictGithub: boolean
+  env: GithubConsentEnv
 }): Promise<Response> {
-  if (input.restrictGithub && await githubCredentialRequested(input.request)) {
+  const mode = githubConsentMode(input.env)
+  if (mode !== "off" && await requestUsesGithubCredential(input.request)) {
+    if (mode === "paused") return githubConsentPausedResponse("Generic GitHub credential use is paused by the operator.")
     return Response.json({
       error: "Use the approved GitHub repository inspection flow instead of generic credential use.",
       code: "pilot_consent_required",
     }, { status: 403, headers: { "cache-control": "private, no-store" } })
   }
-  return credentialUse(input.request, input.vault, input.workspaceId, input.state)
+  return credentialUse(input.request, input.vault(), input.workspaceId, input.state)
 }
 
 /** Decide before obtaining the vault so refused names cannot trigger decryption. */
