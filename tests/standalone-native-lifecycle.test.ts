@@ -1,3 +1,5 @@
+import { withOfflineImage } from "./standalone-podman-fixture"
+import { openStandaloneWorkspaceOwnership } from "../scripts/standalone-workspace-ownership"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -60,12 +62,14 @@ test("a terminal observation for a superseded turn cannot settle it", async () =
 })
 
 const executionID = "c537ca17-403d-44e6-a9dd-fbb9ca2b9c3e"
-const identity = { executionID, generation: "9007199254740993", imageDigest: `sha256:${"b".repeat(64)}` }
-const intent = { ...identity, phase: "create_requested", epoch: 3, turnID: owner.turnID,
-  sessionID: owner.sessionID, operationID: owner.budgetReservation?.reservationID }
+const identity = { executionID, generation: "1", imageDigest: `sha256:${"b".repeat(64)}` }
+const intent = { ...identity, phase: "create_requested" as const, epoch: 3, turnID: "turn_active",
+  sessionID: "session_active", operationID: "hold_active", stowWorkspaceID: "workspace-1",
+  stowRevision: crypto.randomUUID(), planDigest: `sha256:${"e".repeat(64)}` }
 const candidate = { ...identity, containerID: "a".repeat(64) }
 
-async function withReopenedIntent(check: (storage: ConversationTransactionStorage) => Promise<void>) {
+const defaultIntent = intent
+async function withReopenedIntent(check: (storage: ConversationTransactionStorage) => Promise<void>, intent = defaultIntent) {
   const directory = await mkdtemp(join(tmpdir(), "podman-discovery-"))
   try {
     await provisionStandaloneConversationStorage(directory)
@@ -77,11 +81,47 @@ async function withReopenedIntent(check: (storage: ConversationTransactionStorag
         await tx.put("conversationJobEpoch", intent.epoch)
         await tx.put("state", { ...owner, turns: [{ id: intent.turnID, sessionID: intent.sessionID,
           reservationID: intent.operationID, state: "running", startedAt: 1 }] })
-        await tx.put(PODMAN_CREATE_INTENT, intent)
       })
+      const workspace = await openStandaloneWorkspaceOwnership({
+        fence: original.fence,
+        transaction: (run, current, fence) => original.transaction(tx => run(tx), current, fence),
+      })
+      const config = { store: { get: async () => owner }, handle: original, current: () => true }
+      const record = (value: typeof intent) =>
+        createStandaloneNativeLifecycle({ ...config, authorizePodman: () => value }).recordNativeCreate()
+      expect(await createStandaloneNativeLifecycle(config).recordNativeCreate()).toBe("disabled")
+      expect(await record(intent)).toBe("quarantined")
+      await workspace.bindTurn({ turnID: intent.turnID, operationID: intent.operationID, sessionID: intent.sessionID })
+      expect(await record({ ...intent, generation: "9" })).toBe("quarantined")
+      expect(await original.storage.get(PODMAN_CREATE_INTENT)).toBeUndefined()
+      let authorized = true
+      const retired = createStandaloneNativeLifecycle({ ...config, authorizePodman: () => authorized ? intent : undefined })
+      const pending = retired.recordNativeCreate()
+      authorized = false
+      expect(await pending).toBe("quarantined")
+      expect(await original.storage.get(PODMAN_CREATE_INTENT)).toBeUndefined()
+      const unknown = { ...intent, phase: "unknown" }
+      await original.storage.put(PODMAN_CREATE_INTENT, unknown)
+      expect(await record(intent)).toBe("quarantined")
+      expect(await original.storage.get(PODMAN_CREATE_INTENT)).toEqual(unknown)
+      await original.storage.delete(PODMAN_CREATE_INTENT)
+      expect(await record(intent)).toBe("recorded")
+      expect(await record(intent)).toBe("unchanged")
+      for (const change of [
+        { executionID: crypto.randomUUID() }, { stowWorkspaceID: "other" }, { stowRevision: crypto.randomUUID() },
+        { planDigest: identity.imageDigest }, { imageDigest: intent.planDigest }, { epoch: 4 },
+        { operationID: "other" }, { sessionID: "other" }, { turnID: "other" },
+      ]) expect(await record({ ...intent, ...change })).toBe("quarantined")
+      expect(await original.storage.get(PODMAN_CREATE_INTENT)).toEqual(intent)
     } finally { await original.close() }
     const reopened = await open()
-    try { await check(createNativeStoragePorts(reopened).storage) }
+    try {
+      const reader = createStandaloneNativeLifecycle({ store: { get: async () => owner }, handle: reopened,
+        current: () => true, authorizePodman: () => ({ ...intent, generation: String(reopened.fence.generation) }) })
+      expect(await reader.recordNativeCreate()).toBe("quarantined")
+      expect(await reopened.storage.get(PODMAN_CREATE_INTENT)).toEqual(intent)
+      await check(createNativeStoragePorts(reopened).storage)
+    }
     finally { await reopened.close() }
   } finally { await rm(directory, { recursive: true, force: true }) }
 }
@@ -150,6 +190,22 @@ if (process.env.ABOITEAU_PODMAN_READ_ONLY === "1") test("rootless Podman: an abs
     })
     expect(inventory).toEqual([])
     expect(result).toEqual({ status: "quarantined" })
-    console.log("Rootless local Podman: empty lookup only; positive owner recovery unqualified")
+    console.log("Rootless local Podman: absent execution quarantined")
   })
 })
+
+if (process.env.ABOITEAU_PODMAN_FIXTURE === "1") test("rootless Podman: stopped offline fixtures after reopen", async () => {
+  await withOfflineImage(async (executionID, imageDigest, create) => {
+    const pinned = { ...intent, executionID, imageDigest }
+    await withReopenedIntent(async storage => {
+      const lifecycle = createStandaloneNativeLifecycle({ store: { get: async () => owner }, storage, current: () => true })
+      const lookup = () => lifecycle.discoverNativeCreate(readRootlessPodman)
+      const containerID = await create(pinned.generation)
+      expect(await lookup()).toEqual({ status: "observed", containerID })
+      expect(await create("2")).not.toBe(containerID)
+      expect(await lookup()).toEqual({ status: "quarantined" })
+      expect(await storage.get(PODMAN_CREATE_INTENT)).toEqual(pinned)
+      console.log("Rootless local Podman: stopped exact match observed; second generation quarantined; no start")
+    }, pinned)
+  })
+}, 60_000)

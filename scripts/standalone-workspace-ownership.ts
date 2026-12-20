@@ -160,7 +160,7 @@ async function requireOwner(tx: Reader, fence: StandaloneLedgerFence): Promise<W
   return owner
 }
 
-async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: WorkspaceOwnershipTurn): Promise<WorkspaceLifecycleOwner> {
+export async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: WorkspaceOwnershipTurn): Promise<WorkspaceLifecycleOwner> {
   const owner = await requireOwner(tx, fence)
   if (!turn) return owner
   const expected = checkedTurn(turn)
