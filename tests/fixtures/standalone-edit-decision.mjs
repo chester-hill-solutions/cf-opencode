@@ -192,8 +192,12 @@ try {
   await assert.rejects(discard(), /not confirmed/)
   rollback = false
   assert.equal(active.isLive(), false)
-  active = await openStandaloneSessionAdmission(options)
+  const authorized = { ...options, authorizePodman: () => undefined }
+  active = await openStandaloneSessionAdmission(authorized)
   await active.startup
+  assert.equal(await openStandaloneSessionAdmission(authorized), active)
+  await assert.rejects(openStandaloneSessionAdmission(options), /different host bindings/)
+  await assert.rejects(openStandaloneSessionAdmission({ ...options, authorizePodman: () => undefined }), /different host bindings/)
   assert.equal(attempts, 1)
   assert.equal((await decisions()).size, 0)
   assert.deepEqual(await inspect(), conflict)

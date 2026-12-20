@@ -351,7 +351,7 @@ const activations = new Map<string, Activation>()
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
   return a.workspaceDirectory === b.workspaceDirectory && a.openCode === b.openCode && a.settings === b.settings &&
     a.observation === b.observation && a.beforeDispatch === b.beforeDispatch && a.recovery === b.recovery &&
-    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter
+    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter && a.authorizePodman === b.authorizePodman
 }
 
 export async function openStandaloneSessionAdmission(

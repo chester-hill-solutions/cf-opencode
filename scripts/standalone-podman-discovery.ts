@@ -10,7 +10,8 @@ const containerID = z.string().regex(/^[a-f0-9]{64}$/)
 
 async function local(args: string[]) {
   const { stdout, stderr } = await exec("/usr/bin/podman", ["--remote=false", ...args], {
-    timeout: 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8",
+    // A cold local info probe can initialize rootless storage on a fresh Linux runner.
+    timeout: args[0] === "info" ? 15_000 : 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8",
     env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR },
   })
   if (stderr.trim()) throw new Error("Podman observation was incomplete")
