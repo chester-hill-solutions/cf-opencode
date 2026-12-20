@@ -406,11 +406,16 @@ export function providerDispatch(
 ) {
   const principal = parseConversationKey(conversationID)
   let current: ReturnType<typeof bind> | undefined
-  function bind(sessionID: string, operationID: string, reservationDate: string) {
+  function bind(sessionID: string, operationID: string, reservationDate: string, prompt?: string) {
     let consumed = false
     const active = () => live() && current === grant
     const grant = {
-      conversationID, operationID, reservationDate, generation, active,
+      conversationID, sessionID, operationID, reservationDate, generation, active,
+      beginPrompt(text: string) {
+        if (!active() || consumed || prompt === undefined || text !== prompt) return false
+        prompt = undefined
+        return true
+      },
       async claim(scope: ScopedProviderCall) {
         if (scope.audience !== "provider" || !principal || !active() || consumed || scope.conversationID !== conversationID ||
             scope.operationID !== operationID || scope.revision !== generation ||
@@ -429,8 +434,8 @@ export function providerDispatch(
     return Object.freeze(grant)
   }
   return {
-    issued(sessionID: string, operationID: string, date?: string) {
-      current = date ? bind(sessionID, operationID, date) : undefined
+    issued(sessionID: string, operationID: string, date?: string, text?: string) {
+      current = date ? bind(sessionID, operationID, date, text) : undefined
     },
     current: () => live() ? current : undefined,
   }

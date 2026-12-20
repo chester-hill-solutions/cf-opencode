@@ -425,7 +425,7 @@ async function createSessionHost(
     (read, active) => handle.transaction(read, active, fence))
   const prompt: ConversationAdmissionsOptions["prompt"] = async (...[sessionID, text, operationID, , date]) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
-    provider.issued(sessionID, operationID, date)
+    provider.issued(sessionID, operationID, date, text)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
