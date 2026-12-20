@@ -43,7 +43,7 @@ test("rootless alone, legacy cgroups and partial resource controls fail closed",
 if (process.env.ABOITEAU_PODMAN_CAPABILITIES === "1") test("observe local Podman capabilities without creating a container", async () => {
   const result = await readPodmanCapabilities()
   if (result.status === "unsupported") {
-    const detail = "missing" in result && result.missing ? `missing controllers: ${result.missing.join(",")}` : result.reason
+    const detail = "missing" in result && Array.isArray(result.missing) ? `missing controllers: ${result.missing.join(",")}` : result.reason
     console.log(`::notice::Podman capabilities unsupported: ${detail}`)
     return
   }
