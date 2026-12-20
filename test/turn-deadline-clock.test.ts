@@ -491,7 +491,18 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     const finish = { ...question, sequence: 4, action: "close", atMs: event.atMs + 9 }
     const done = await recordTurnWait(storage, finish)
     expect(done).toMatchObject({ completedWaitMs: 9, version: 4, openQuestions: 0 })
+    if (!done) throw new Error("Missing completed wait clock")
     expect(await recordTurnWait(storage, finish)).toEqual(done)
     await expect(recordTurnWait(storage, { ...event, sequence: 5, atMs: finish.atMs })).rejects.toThrow()
+
+    const { history: _lost, ...incomplete } = done
+    await storage.put(key, incomplete)
+    expect(await load(storage, event.dispatch)).toBeUndefined()
+    expect(await advance(storage, event.dispatch, {
+      version: incomplete.version + 1, atMs: finish.atMs + 1, complete: true,
+      openQuestions: 0, openApprovals: 0,
+    })).toBeUndefined()
+    expect(await recordTurnWait(storage, { ...finish, sequence: 5, atMs: finish.atMs + 1 })).toBeUndefined()
+    expect(await storage.get(key)).toEqual(incomplete)
   })
 })
