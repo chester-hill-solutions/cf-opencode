@@ -399,6 +399,11 @@ jobs:
         run: |
           bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
           bash scripts/smoke-provider-boundary.sh
+      - name: Provision a disposable native workspace after MCP caller exit
+        timeout-minutes: 5
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun --no-env-file --no-install scripts/smoke-work-cli-recovery.ts --delegation --native-guest
       - name: Restore sessions across an image upgrade and rollback
         if: github.event_name != 'workflow_dispatch' || inputs.transition_base
         env:

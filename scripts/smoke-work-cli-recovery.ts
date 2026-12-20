@@ -2,7 +2,7 @@
 /** Offline, loopback-only regression for one CLI issue turn across a Worker restart. */
 import assert from "node:assert/strict"
 import { builtinModules } from "node:module"
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { readdir, chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -15,13 +15,24 @@ import { applyMigration } from "../test/helpers/tenancy-schema"
 import { usageLogResponse } from "../test/helpers/usage-log"
 import { setAccountQuotaPolicy, setTenantQuotaPolicy } from "../src/tenancy-quota"
 
+import { delegationGuest } from "./delegation-guest"
+import { parseDelegationSubmission, delegationPrompt } from "../src/delegation"
+import type { DelegationHandle } from "../src/delegation-handle"
+
 const project = dirname(import.meta.dir)
 const conversation = "tenant:portable:agent:issue:work"
 const sessionID = "ses_portable_issue"
 const approvalID = "perm_portable_issue"
 const issueURL = "https://github.com/example/portable-fixture/issues/42"
 const issue = { title: "Check the synthetic handoff", body: "Return a bounded fixture report.", url: issueURL }
-const prompt = `# ${issue.title}\n\nSource: ${issueURL}\n\n${issue.body}`
+const delegated = process.argv.includes("--delegation")
+const delegation = { version: 1, goal: issue.title, workspace: { class: "disposable" },
+  context: [{ kind: "caller_note", content: issue.body }], acceptanceCriteria: ["Return the report"], policy: { actionGrants: ["edit"] } }
+const parsed = parseDelegationSubmission({ delegation, text: issue.title, idempotencyKey: "delegation-134" })
+assert.ok(parsed.envelope)
+const allowStart = Promise.withResolvers<boolean>()
+let guest: Awaited<ReturnType<typeof delegationGuest>> | undefined
+const prompt = delegated ? delegationPrompt(issue.title, parsed.envelope) : `# ${issue.title}\n\nSource: ${issueURL}\n\n${issue.body}`
 const partial = "The synthetic issue is open."
 const reply = "The synthetic issue handoff was verified."
 const apiToken = "local-synthetic-api-token"
@@ -56,6 +67,7 @@ function runtimeFixture() {
     const value = payload.text ?? payload.parts?.map(part => part.text).join("")
     assert.equal(value, prompt)
     assert.equal(typeof payload.id, "string")
+    await guest?.accept(String(payload.id))
     prompts.push(String(payload.id))
     return lostAck ? new Response(null, { status: 503 }) : data({})
   }
@@ -105,10 +117,12 @@ function runtimeFixture() {
     if (pathname === "/api/event") return new Response("")
     throw new Error(`Unexpected synthetic runtime request ${pathname}`)
   }
-  function control(pathname: string): Response {
-    if (pathname === "/status") return Response.json({ initialized: true })
+  async function control(pathname: string): Promise<Response> {
+    if (pathname === "/status") return Response.json(guest ? await guest.status() : { initialized: true })
     if (pathname === "/start") {
+      if (delegated && !await allowStart.promise) throw new Error("Caller did not finish")
       starts++
+      if (guest) return Response.json(await guest.start())
       return Response.json(accountingPolicyStart)
     }
     if (pathname === "/configure") return Response.json({ ok: true })
@@ -172,12 +186,16 @@ async function mcp(origin: string, name: string, args: Record<string, unknown>):
   const response = await rpc(origin, name, args)
   const raw = await response.text()
   assert.equal(response.status, 200, raw)
+  return parseRPC(raw)
+}
+
+function parseRPC(raw: string) {
   const line = raw.split("\n").find(row => row.startsWith("data: "))
   return (JSON.parse(line?.slice(6) ?? raw) as { result: RPC }).result
 }
 
 async function waitFor<T>(label: string, read: () => Promise<T | undefined>): Promise<T> {
-  const until = Date.now() + 20_000
+  const until = Date.now() + (guest ? 60_000 : 20_000)
   for (;;) {
     const value = await read()
     if (value !== undefined) return value
@@ -287,6 +305,7 @@ const directory = await mkdtemp(join(tmpdir(), "aboiteau-portable-cli-"))
 const fixture = runtimeFixture()
 let local: LocalWorker | undefined
 try {
+  if (delegated && process.argv.includes("--native-guest")) guest = await delegationGuest()
   const gh = join(directory, "gh")
   await writeFile(gh, '#!/bin/sh\n[ "$#" -eq 5 ] && [ "$1" = issue ] && [ "$2" = view ] && [ "$3" = https://github.com/example/portable-fixture/issues/42 ] && [ "$4" = --json ] && [ "$5" = title,body,url ] && [ -z "${OPERATOR_TOKEN+x}" ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 12\nprintf \'%s\' "$GH_FIXTURE_JSON"\n')
   await chmod(gh, 0o700)
@@ -320,14 +339,19 @@ try {
     assert.equal((await local.ready).origin, origin)
     return local
   }
-  if (lostAck) await unattendedWake(origin, fixture, restart)
+  if (delegated) await verifyDelegation(origin, restart)
+  else if (lostAck) await unattendedWake(origin, fixture, restart)
   else await verifyIssue(origin, restart)
 } catch (error) {
   console.error("Synthetic runtime calls", fixture.routes)
   throw error
 } finally {
-  await local?.dispose()
-  await rm(directory, { recursive: true, force: true })
+  allowStart.resolve(false)
+  try { await local?.dispose() }
+  finally {
+    try { await guest?.close() }
+    finally { await rm(directory, { recursive: true, force: true }) }
+  }
 }
 
 async function verifyIssue(origin: string, restart: () => Promise<LocalWorker>) {
@@ -352,4 +376,62 @@ async function verifyIssue(origin: string, restart: () => Promise<LocalWorker>) 
   assert.equal(fixture.prompts.length, 1)
   console.log(JSON.stringify({ status: "passed", fixture: "offline local Worker + durable SQLite + synthetic issue/runtime", turnID,
     linkedExactTurn: true, workerRestarted: true, scopeAndSecondClientVerified: true, accountingSettled: true, promptCount: fixture.prompts.length, approvalCount: fixture.decisions.length }))
+}
+
+async function submitFromEmptyHome(origin: string, input: object) {
+  const home = await mkdtemp(join(tmpdir(), "delegating-caller-"))
+  try {
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "-e", `
+      const { url, token, body } = await Bun.stdin.json()
+      const response = await fetch(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
+        headers: { authorization: "Bearer " + token, accept: "application/json, text/event-stream", "content-type": "application/json" },
+        body: JSON.stringify(body) })
+      if (!response.ok) process.exit(1)
+      process.stdout.write(await response.text())
+    `], { cwd: home, env: { HOME: home, TMPDIR: home }, stdout: "pipe", stderr: "ignore",
+      stdin: new Blob([JSON.stringify({ url: origin + "/mcp", token: tenantKey, body: {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit", arguments: { conversation, ...input } },
+      } })]) })
+    const [status, raw] = await Promise.all([child.exited, new Response(child.stdout).text()])
+    assert.equal(status, 0)
+    assert.deepEqual(await readdir(home), [])
+    return parseRPC(raw)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+async function verifyDelegation(origin: string, restart: () => Promise<LocalWorker>) {
+  const input = { text: issue.title, idempotencyKey: "delegation-134", delegation }
+  const receipt = await submitFromEmptyHome(origin, input)
+  assert.ok(!receipt.isError)
+  const value = receipt.structuredContent as { handle: DelegationHandle; queued: boolean; replayed: boolean }
+  const { turnID, workspace } = value.handle
+  assert.equal(value.handle.conversation, conversation)
+  assert.equal(value.handle.state, "queued")
+  assert.ok(value.queued && !value.replayed && turnID)
+  assert.deepEqual(workspace, { requestedClass: "disposable", status: "not_provisioned", reference: null })
+  assert.equal(fixture.prompts.length, 0)
+  const post = (body: object) => fetch(`${origin}/api/conversations/${encodeURIComponent(conversation)}/messages`, {
+    method: "POST", headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+    body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(10_000),
+  })
+  const conflict = await post({ ...input, delegation: { ...delegation, acceptanceCriteria: ["Different"] } })
+  assert.equal(conflict.status, 409)
+  assert.equal((await conflict.json() as { error: string }).error, "idempotency_conflict")
+  assert.equal(fixture.starts(), 0)
+  allowStart.resolve(true)
+  await waitFor("Delegated approval", () => visibleApproval(origin, turnID))
+  await restart()
+  await verifySecondClient(origin, turnID, fixture)
+  const replay = await post(input)
+  assert.equal(replay.status, 200)
+  const result = await replay.json() as typeof value
+  assert.ok(result.replayed)
+  assert.equal(result.handle.turnID, turnID)
+  assert.equal(fixture.prompts.length, 1)
+  const [message] = fixture.prompts
+  assert.ok(message)
+  await guest?.verify(message)
+  console.log("Delegation: empty caller exited before startup, conflict refused, one prompt, one answer, HTTP replay after Worker restart")
 }
