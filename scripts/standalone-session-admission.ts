@@ -14,9 +14,8 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
-import {
-  createNativeStoragePorts, openStandaloneConversationStorage,
-} from "./standalone-conversation-storage"
+import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
+import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata, verifySessionOwner } from "../src/conversation/session-owner"
 import { dispatchedWorkspaceOperation } from "../src/conversation/workspace-file-tools"
