@@ -20,6 +20,7 @@ import { conversationKey, type AgentRef } from "../../src/tenancy"
 import plugin from "../../runtime/opencode/agent-capabilities/server.ts"
 import { agentSettingsName } from "../../src/vault"
 import { browser, browserRequest } from "./agent-switch"
+import { deferred } from "./delegation-fixture"
 import { client, fakeGithub } from "./agent-github-fixture"
 
 const ORIGIN = "https://app.test"
@@ -225,6 +226,30 @@ function consentReceiptFromMessage(message: string): string {
   const receiptId = /receipt (att_[A-Za-z0-9-]+)/.exec(message)?.[1]
   if (!receiptId) throw new Error("Missing receipt ID in " + message)
   return receiptId
+}
+
+async function overlappingUses<T>(github: ReturnType<typeof fakeGithub>, use: () => Promise<T>) {
+  const entered = deferred()
+  const release = deferred()
+  const original = github.beforeReply
+  github.beforeReply = async () => {
+    github.beforeReply = original
+    entered.resolve()
+    await release.promise
+  }
+  const first = use()
+  let pending: T
+  try {
+    await Promise.race([
+      entered.promise,
+      first.then(() => { throw new Error("Consent use finished before GitHub dispatch") }),
+    ])
+    pending = await use()
+  } finally {
+    github.beforeReply = original
+    release.resolve()
+  }
+  return { completed: await first, pending }
 }
 
 export function registerGithubConsentTests(environment: Environment, login: () => Promise<Login>) {
@@ -444,18 +469,22 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        github.beforeReply = async () => { await new Promise(resolve => setTimeout(resolve, 25)) }
-        const [first, second] = await Promise.all([
-          tool(env, key, { action: "use", requestId, operationId: "op-concurrent" }),
-          tool(env, key, { action: "use", requestId, operationId: "op-concurrent" }),
-        ])
-        const firstBody = await first.json<Record<string, unknown>>()
-        const secondBody = await second.json<Record<string, unknown>>()
-        expect([first.status, second.status].sort()).toEqual([200, 202])
-        expect(firstBody.accessible ?? secondBody.accessible).toBe(true)
+        const use = async () => {
+          const response = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
+          return { status: response.status, body: await response.json<Record<string, unknown>>() }
+        }
+        const { completed, pending } = await overlappingUses(github, use)
+        expect(pending.status).toBe(202)
+        expect(pending.body.outcome).toBe("uncertain")
+        expect(completed.status).toBe(200)
+        expect(completed.body.accessible).toBe(true)
+        expect(completed.body.receiptId).toMatch(/^att_/)
+        expect(completed.body.receiptId).toBe(pending.body.receiptId)
+        expect(github.calls).toHaveLength(before + 1)
+        expect(await use()).toEqual(completed)
         expect(github.calls).toHaveLength(before + 1)
         const after = await browserList(app)
-        expect(after.items[0]).toMatchObject({ requestId, attemptState: "succeeded", unresolved: false })
+        expect(after.items[0]).toMatchObject({ requestId, attemptState: "succeeded", leaseState: "consumed", receiptId: completed.body.receiptId, unresolved: false })
         expect(await storedToken(env, owner)).not.toContain(TOKEN)
       })
     })
@@ -597,16 +626,12 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        github.beforeReply = async () => { await new Promise(resolve => setTimeout(resolve, 25)) }
-        const [first, second] = await Promise.all([
-          consent.tool.execute({ action: "use", requestId }, {}),
-          consent.tool.execute({ action: "use", requestId }, {}),
-        ])
-        const messages = [first.content, second.content]
-        const succeeded = messages.find(message => message.includes("succeeded"))
-        const uncertain = messages.find(message => message.includes("outcome is uncertain"))
-        if (!succeeded || !uncertain) throw new Error("Expected one successful and one uncertain concurrent use.")
-        const receiptId = consentReceiptFromMessage(succeeded)
+        const use = () => consent.tool.execute({ action: "use", requestId }, {})
+        const { completed, pending } = await overlappingUses(github, use)
+        expect(pending.content).toContain("outcome is uncertain")
+        expect(completed.content).toContain("succeeded")
+        const receiptId = consentReceiptFromMessage(completed.content)
+        expect(consentReceiptFromMessage(pending.content)).toBe(receiptId)
         expect(github.calls).toHaveLength(before + 1)
         const replay = await consent.tool.execute({ action: "use", requestId }, {})
         expect(replay.content).toContain("succeeded")
@@ -614,7 +639,7 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         expect(github.calls).toHaveLength(before + 1)
         const finished = await browserList(app)
         expect(finished.items.find(item => item.requestId === requestId)).toMatchObject({
-          attemptState: "succeeded", leaseState: "consumed", unresolved: false,
+          attemptState: "succeeded", leaseState: "consumed", receiptId, unresolved: false,
         })
         expect(consent.external).toEqual([])
       })
