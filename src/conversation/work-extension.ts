@@ -1,4 +1,4 @@
-import type { WorkExtension } from "../questions"
+import type { BrowserQuestionAccess, WorkExtension } from "../questions"
 import { z } from "zod"
 import { sha256Hex } from "../control-auth"
 import type { ConversationState } from "../state"
@@ -39,7 +39,7 @@ async function review(storage: ConversationTransactionStorage, owner: string) {
 
 const headers = { "cache-control": "no-store" }
 
-export async function withExtension(response: Response, storage: ConversationTransactionStorage, owner?: string) {
+async function withExtension(response: Response, storage: ConversationTransactionStorage, owner?: string) {
   if (!owner || !response.ok) return response
   const result = await review(storage, owner)
   if (!result) return response
@@ -51,7 +51,7 @@ const answer = z.strictObject({
   turnID: z.string().min(1), minutes: extensionRequest.shape.minutes, decision: z.enum(["grant", "decline"]),
 })
 
-export async function answerExtension(storage: ConversationTransactionStorage, owner: string | undefined, id: string, body: unknown) {
+async function answerExtension(storage: ConversationTransactionStorage, owner: string | undefined, id: string, body: unknown) {
   if (!owner) return new Response(null, { status: 403 })
   const value = answer.safeParse(body)
   if (!value.success) return new Response(null, { status: 400 })
@@ -61,4 +61,21 @@ export async function answerExtension(storage: ConversationTransactionStorage, o
   const result = await decideTurnExtension(storage, current.decision, { owner, action: value.data.decision })
   if (!result) return new Response(null, { status: 409 })
   return Response.json({ status: result }, { headers })
+}
+
+interface QuestionHandlers {
+  questions(): Promise<Response>
+  answer(id: string, body: unknown): Promise<Response>
+}
+
+export function withExtensionHandlers(
+  request: Request, access: BrowserQuestionAccess | undefined, storage: ConversationTransactionStorage, handlers: QuestionHandlers,
+): QuestionHandlers {
+  const owner = access === "manager" ? request.headers.get(extensionOwnerHeader) ?? undefined : undefined
+  return {
+    questions: async () => withExtension(await handlers.questions(), storage, owner),
+    answer: (id, body) => id.startsWith(extensionPrefix)
+      ? answerExtension(storage, owner, id, body)
+      : handlers.answer(id, body),
+  }
 }
