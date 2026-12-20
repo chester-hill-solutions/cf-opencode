@@ -82,7 +82,7 @@ if (import.meta.main) {
   throw new Error("Collector exited before interruption")
 }
 
-async function processes(name) {
+export async function processes(name) {
   const result = await runDocker(["top", name, "-eo", "pid,ppid,comm"], { timeoutMs: 5000 })
   assert.equal(result.exitCode, 0)
   assert.ok(!result.timedOut && !result.outputExceeded)

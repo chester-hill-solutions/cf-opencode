@@ -14,6 +14,7 @@ import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTr
 import { appendDelegationEvent, readIssuedDelegation, readDelegationRecord, type DelegationRecord } from "../delegation-ledger"
 import { projectDelegationHandle, publicDelegationSummary } from "../delegation-handle"
 import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
+import type { WorkspaceCheckObservation } from "../workspace-check"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -194,6 +195,7 @@ function cancelTarget(request: Request, pathname: string): string | undefined {
  */
 export interface TurnControl {
   nativeUsage?: UsageReader
+  turnCheckObservation?(turnID: string): Promise<WorkspaceCheckObservation | undefined>
   storage?: KeyValueStorage
   recent?(): Promise<Response>
   questions(): Promise<Response>
@@ -243,7 +245,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   if (pathname === "/turns") return turnListReceipt(store, control.nativeUsage)
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID, control.storage)
-  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage, control.storage)
+  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control)
   return undefined
 }
 
@@ -276,19 +278,21 @@ async function delegationFields(
   return retainedDelegationFields(delegation, turn, state)
 }
 
-export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader, storage?: KeyValueStorage): Promise<Response> {
-  let id: string
-  try {
-    id = decodeURIComponent(rawID)
-  } catch {
-    return Response.json({ error: "invalid turn id" }, { status: 400 })
-  }
+function decodedTurnID(rawID: string) {
+  try { return decodeURIComponent(rawID) } catch { return undefined }
+}
+
+export async function turnStatusReceipt(store: ConversationStore, rawID: string,
+  { nativeUsage, storage, turnCheckObservation }: Pick<TurnControl, "nativeUsage" | "storage" | "turnCheckObservation"> = {}): Promise<Response> {
+  const id = decodedTurnID(rawID)
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
   const snapshot = await store.readTurnOutput(id, true)
   if (!snapshot) return missingTurnResponse(id, storage)
   const { state, turn: stored, output, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
-  const nativeExecution = await usage?.get(turn.id)
+  const [nativeExecution, workspaceCheck, delegation] = await Promise.all([
+    nativeUsage?.get(turn.id), turnCheckObservation?.(turn.id), delegationFields(id, turn, state, storage),
+  ])
   return Response.json({
     turn: {
       ...publicTurn(turn, {
@@ -298,12 +302,13 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
       }),
       workOrder,
       progress: withNativeUsage(turnProgress(state, turn), nativeExecution),
+      workspaceCheck,
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
       retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
       output,
     },
-    ...(await delegationFields(id, turn, state, storage)),
+    ...delegation,
   })
 }
 

@@ -59,6 +59,39 @@ export interface WorkspaceCheckLocalReceipt {
   machineExecution?: WorkspaceCheckMachineExecution
 }
 
+/** Safe Work-facing summary. Never includes argv, paths, raw logs, or digests. */
+export interface WorkspaceCheckObservation {
+  request: { requestID: string; bindingID: string; commitOID: string; target?: "bound_base" }
+  outcome: WorkspaceCheckLocalReceipt["outcome"]
+  exitCode: number | null
+  cleanup: "confirmed" | "unknown"
+  streams: Record<"stdout" | "stderr", { bytes: number; capturedBytes: number; truncated: boolean }>
+  argv: "withheld"
+  output: "redacted"
+}
+
+/** Project an untrusted receipt to an explicit, allowlisted Work observation. */
+export function workspaceCheckObservation(value: unknown): WorkspaceCheckObservation {
+  const receipt = parseWorkspaceCheckLocalReceipt(value)
+  return {
+    request: {
+      requestID: receipt.request.requestID,
+      bindingID: receipt.request.expectedBindingID,
+      commitOID: receipt.request.commitOID,
+      ...(receipt.request.target ? { target: receipt.request.target } : {}),
+    },
+    outcome: receipt.outcome,
+    exitCode: receipt.exitCode,
+    cleanup: receipt.cleanupConfirmed ? "confirmed" : "unknown",
+    streams: {
+      stdout: { bytes: receipt.logs.stdout.bytes, capturedBytes: receipt.logs.stdout.capturedBytes, truncated: receipt.logs.stdout.truncated },
+      stderr: { bytes: receipt.logs.stderr.bytes, capturedBytes: receipt.logs.stderr.capturedBytes, truncated: receipt.logs.stderr.truncated },
+    },
+    argv: "withheld",
+    output: "redacted",
+  }
+}
+
 export class WorkspaceCheckValidationError extends Error {
   readonly code = "INVALID_WORKSPACE_CHECK"
   constructor() { super("Workspace check metadata is invalid or unsupported."); this.name = "WorkspaceCheckValidationError" }
