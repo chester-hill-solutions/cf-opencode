@@ -4,7 +4,8 @@ import { AgentProviderStore } from "../src/agent-provider-store"
 import { AgentProviderAccount } from "../src/conversation/agent-providers"
 import { makeClient } from "../src/opencode"
 import { renewDevice } from "../src/conversation/opencode-device"
-import { agentSettingsName } from "../src/vault"
+import { agentSettingsName, agentVaultWorkspace } from "../src/vault"
+import { deriveWorkspaceKey, encrypt, keyFingerprint, parseCiphertext } from "@chester-hill-solutions/vault/core"
 
 async function device(server = "https://opencode.ai/console") {
   const agent = { tenantID: "provider-tests", agentID: crypto.randomUUID() }
@@ -50,6 +51,52 @@ describe("scoped provider custody", () => {
     }))).rejects.toThrow(/changed/)
     await expect(renewDevice(store, current, async () => new Response("test-refresh", { status: 400 }))).rejects.toThrow(/could not renew/)
     expect(await store.load()).toEqual(current)
+  })
+
+  it("preserves a v3 ciphertext on replacement and rolls back failed or stale writes", async () => {
+    const { agent, stub, store, current } = await device()
+    const readCiphertext = async () => {
+      const response = await stub.fetch("https://settings/agent-providers")
+      return (await response.json<{ ciphertext: string }>()).ciphertext
+    }
+    const legacy = await readCiphertext()
+    expect(parseCiphertext(legacy).version).toBe("v2")
+    const put = (revision: number, ciphertext: string) => stub.fetch("https://settings/agent-providers", {
+      method: "PUT", body: JSON.stringify({ revision, ciphertext }),
+    })
+    const master = env.VAULT_MASTER_KEY
+    if (!master) throw new Error("Missing fixture key")
+    const key = await deriveWorkspaceKey(master, "agent-providers/" + agentVaultWorkspace(agent))
+    const revision = current.revision + 1
+    const v3 = await encrypt(JSON.stringify({ ...current, revision }), key, await keyFingerprint(master))
+    expect((await put(revision, v3)).ok).toBe(true)
+    expect((await put(revision + 1, legacy)).status).toBe(409)
+    expect(await readCiphertext()).toBe(v3)
+    await store.save(await store.load(), "opencode", {
+      active: true, integrationID: "opencode", id: "cred_replaced", label: "replacement",
+      value: { type: "key", key: "synthetic-replacement" },
+    })
+    expect(parseCiphertext(await readCiphertext()).version).toBe("v3")
+
+    const saved = await store.load()
+    const refusing = new AgentProviderStore({
+      async fetch(input, init) {
+        if (init?.method === "PUT") return new Response(null, { status: 503 })
+        return stub.fetch(input, init)
+      },
+    }, agent, env.VAULT_MASTER_KEY)
+    await expect(refusing.save(saved, "other", {
+      active: true, integrationID: "other", id: "cred_other", label: "other",
+      value: { type: "key", key: "synthetic-other" },
+    })).rejects.toThrow(/refused/)
+    expect(await store.load()).toEqual(saved)
+
+    await expect(store.save(current, "stale")).rejects.toThrow(/refused/)
+    expect(await store.load()).toEqual(saved)
+    await store.save(saved, "opencode")
+    const reopened = new AgentProviderStore(stub, agent, master)
+    expect(await reopened.load()).toEqual({ revision: saved.revision + 1, credentials: [], managed: ["opencode"] })
+    expect(parseCiphertext(await readCiphertext()).version).toBe("v3")
   })
 })
 

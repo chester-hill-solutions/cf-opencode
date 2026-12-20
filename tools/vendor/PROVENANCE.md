@@ -11,13 +11,20 @@ See the [pinned source table](#archive-identity) for each package.
 For example, to inspect Vault from outside CHS:
 
 ```sh
-git clone --branch aboiteau-75d2f81 --depth 1 https://github.com/chester-hill-solutions/vault.git
+git clone https://github.com/chester-hill-solutions/vault.git
 cd vault
+git checkout --detach 36b35034c44e8159dbc6a48bbe0c4807a89f44a8
 bun install --frozen-lockfile --ignore-scripts
 bun run verify
 bun run typecheck
 bun run test
 ```
+
+Aboiteau selects reader-first writes for account secrets and provider snapshots.
+Stage all readers, including restore and rollback builds, before any separately
+approved writer change. New and v2 rows stay v2. Existing v3 rows require
+dual readers even after rollback. Retain keys, revisions and revocations;
+never restore older credentials to resolve a conflict. The broker is excluded.
 
 The original three snapshots share the `aboiteau-75d2f81` tag. Each verifier downloads
 the corresponding archives at that Aboiteau revision, checks their SHA-256
@@ -83,8 +90,8 @@ source tags available for people reviewing old releases.
 
 | Public source | Package | Version | Archive SHA-256 |
 |---|---|---|---|
-| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/vault) | `@chester-hill-solutions/vault` | 0.9.0 | `17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928` |
-| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/credential-catalog) | `@chester-hill-solutions/credential-catalog` | 0.4.0 | `4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962` |
+| [vault @ 36b35034](https://github.com/chester-hill-solutions/vault/tree/36b35034c44e8159dbc6a48bbe0c4807a89f44a8/packages/vault) | `@chester-hill-solutions/vault` | 0.10.1 | `9be8583f81e13f0eb4836bc432f10d2c9a8469213527e981f6698c389d178438` |
+| [vault @ 36b35034](https://github.com/chester-hill-solutions/vault/tree/36b35034c44e8159dbc6a48bbe0c4807a89f44a8/packages/credential-catalog) | `@chester-hill-solutions/credential-catalog` | 0.5.1 | `f57889e29e79106dcb22970453e70e04c5751dd343fa3e3a61a07b2b401e2b10` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/app-origin) | `@chester-hill-solutions/app-origin` | 0.2.0 | `272d7e3c50c6d4630ce0f8095c2f3e422224eb77e2863e71c87a80f9d595bb2a` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth) | `@chester-hill-solutions/auth` | 0.16.0 | `ddf51b8e023aa8bab974d919aaf0be32f14422d18536b38ebdbb4dee458f8145` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth-d1) | `@chester-hill-solutions/auth-d1` | 0.11.1 | `f75751209413d816b7556f3ff47435d4eea56353cb19430d0ffc873327e793f0` |

@@ -1,7 +1,7 @@
-import { decrypt, deriveWorkspaceKey, encrypt, keyFingerprint } from "@chester-hill-solutions/vault/core"
+import { decrypt, deriveWorkspaceKey, encryptForWrite, keyFingerprint, parseCiphertext } from "@chester-hill-solutions/vault/core"
 import type { CredentialEntry } from "@opencode/client"
 import type { HarnessSettings } from "./settings"
-import { agentVaultWorkspace, settingsAgent, type SettingsHandle } from "./vault"
+import { agentVaultWorkspace, settingsAgent, vaultWriteMode, type SettingsHandle } from "./vault"
 import { conversationKey, parseConversationKey, type AgentRef } from "./tenancy"
 import type { makeClient } from "./opencode"
 
@@ -29,6 +29,17 @@ export async function providerRevision(storage: DurableObjectStorage) {
   return (await storage.get<SealedProviders>(record))?.revision
 }
 
+// Reject old writers at the authority too, even if they have the next revision.
+function compatibleSnapshot(saved: SealedProviders | undefined, next: SealedProviders) {
+  if (typeof next.ciphertext !== "string" || next.ciphertext.length > 100_000) return false
+  try {
+    const version = parseCiphertext(next.ciphertext).version
+    return !saved || parseCiphertext(saved.ciphertext).version !== "v3" || version === "v3"
+  } catch {
+    return false
+  }
+}
+
 /** Settings serializes these writes with other edits. Only ciphertext crosses the binding. */
 export async function providerStoreRoute(request: Request, ctx: DurableObjectState, current: HarnessSettings) {
   if (!settingsAgent(ctx.id.name)) return new Response(null, { status: 403 })
@@ -37,7 +48,7 @@ export async function providerStoreRoute(request: Request, ctx: DurableObjectSta
   if (request.method !== "PUT") return new Response(null, { status: 405 })
   const next = await request.json<SealedProviders>()
   if (next.revision !== (saved?.revision ?? 0) + 1 ||
-    typeof next.ciphertext !== "string" || next.ciphertext.length > 100_000) return new Response(null, { status: 409 })
+    !compatibleSnapshot(saved, next)) return new Response(null, { status: 409 })
   // One atomic put. A credential edit must not invalidate a pending preferences draft.
   const onboarding = { ...current.onboarding, providerRevision: next.revision, providerExpiresAt: next.expires }
   await ctx.storage.put({ [record]: next, settings: { ...current, onboarding } })
@@ -54,10 +65,14 @@ export class AgentProviderStore {
     return deriveWorkspaceKey(this.master, "agent-providers/" + agentVaultWorkspace(this.agent))
   }
 
-  async load(): Promise<ProviderSnapshot> {
+  private async sealed() {
     const response = await this.settings.fetch(path)
     if (!response.ok) throw new Error("provider storage unavailable")
-    const data = await response.json<SealedProviders | null>()
+    return response.json<SealedProviders | null>()
+  }
+
+  async load(): Promise<ProviderSnapshot> {
+    const data = await this.sealed()
     if (data === null) return { revision: 0, credentials: [], managed: [] }
     const current = JSON.parse(await decrypt(data.ciphertext, await this.key())) as ProviderSnapshot
     if (current.revision !== data.revision) throw new Error("provider revision mismatch")
@@ -70,7 +85,11 @@ export class AgentProviderStore {
     const managed = [...new Set([...current.managed, id])]
     const revision = current.revision + 1
     if (!this.master) throw new Error("provider storage unavailable")
-    const ciphertext = await encrypt(JSON.stringify({ revision, credentials, managed }), await this.key(), await keyFingerprint(this.master))
+    const previous = (await this.sealed())?.ciphertext ?? null
+    const ciphertext = await encryptForWrite(
+      JSON.stringify({ revision, credentials, managed }), await this.key(), await keyFingerprint(this.master),
+      { mode: vaultWriteMode, previous },
+    )
     const oauth = credentials.find(item => item.value.type === "oauth")?.value
     const expires = oauth?.type === "oauth" ? oauth.expires : undefined
     const saved = await this.settings.fetch(path, { method: "PUT", body: JSON.stringify({ revision, ciphertext, expires }) })
