@@ -578,7 +578,7 @@ export class Conversation extends DurableObject<Env> {
       control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""),
       blocked: async () => this.admissions.active || this.turnExecution.isPumping || this.recoveryActions.active || await this.runtimeUpgrades.hasPending(),
     })
-    const nativeCheckGrants = createOperatorNativeCheckGrants({ embedded, conversationID: ctx.id.toString(), storage: ctx.storage, store: this.store, checks: this.workspaceChecks })
+    const nativeCheckGrants = createOperatorNativeCheckGrants({ embedded, env, generation: () => this.runtime.generation, conversationID: ctx.id.toString(), storage: ctx.storage, store: this.store, checks: this.workspaceChecks })
     this.checkDispatcher = new ConversationWorkspaceCheckDispatcher({
       id: ctx.id.toString(), key: () => this.key ?? ctx.id.name ?? ctx.id.toString(), storage: ctx.storage,
       checks: this.workspaceChecks, checkpoints: this.checkpoints, bucket: env.CHECKPOINTS, usage: this.nativeUsage,

@@ -13,6 +13,8 @@ import { TurnNativeWriter } from "./turn-native-writer"
 import { OperatorNativeCheckGrants } from "./native-check-grants"
 
 export function createOperatorNativeCheckGrants(input: {
+  env: Env
+  generation(): string | undefined
   embedded?: EmbeddedSessionHost
   conversationID: string
   storage: DurableObjectStorage
@@ -21,7 +23,7 @@ export function createOperatorNativeCheckGrants(input: {
 }): OperatorNativeCheckGrants | undefined {
   const source = input.embedded?.nativeChecks?.source
   if (!source) return undefined
-  const grants = new OperatorNativeCheckGrants({ ...input, source, writeAvailable: Boolean(input.embedded?.nativeChecks?.writer) })
+  const grants = new OperatorNativeCheckGrants({ ...input, source, config: () => checkCollectorConfig(input.env), writeAvailable: Boolean(input.embedded?.nativeChecks?.writer) })
   grantAuthorities.set(input.store, grants)
   return grants
 }

@@ -3,7 +3,7 @@ import { CHECK_UUID } from "../workspace-check-dispatch"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../workspace-check"
 import { verifyWorkspaceCheckSnapshot } from "../workspace-check-snapshot"
 import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "../workspace-repository"
-import { OperatorNativeCheckGrantDenied, type OperatorNativeCheckGrants } from "./native-check-grants"
+import { nativePlan, OperatorNativeCheckGrantDenied, type OperatorNativeCheckGrants } from "./native-check-grants"
 import type { NativeExecutionSample, NativeExecutionUsage } from "./native-execution-usage"
 import { nativeWriterUsageSample } from "./native-writer-settlement"
 import type { NativeToolCall } from "./native-check-tools"
@@ -57,7 +57,7 @@ interface Options {
   source: EmbeddedWorkspaceCheckSource
   host: EmbeddedNativeWriter
   config(): { imageID: string; timeoutMs: number }
-  grants: Pick<OperatorNativeCheckGrants, "writeGrant" | "assertWritePublication">
+  grants: Pick<OperatorNativeCheckGrants, "writeGrant" | "assertWritePublication"> & Partial<Pick<OperatorNativeCheckGrants, "whileGranted">>
   usage?: Pick<NativeExecutionUsage, "record">
   admission<T>(operation: () => Promise<T>): Promise<T>
 }
@@ -144,7 +144,8 @@ function reduceHandoff(handoff: NonNullable<Row["handoff"]>, event: "prepared" |
 export class TurnNativeWriter {
   constructor(private readonly options: Options) {}
 
-  async start(revisionID: string, call: NativeToolCall): Promise<Result> {
+  async start(revisionID: string, call: NativeToolCall, signal?: AbortSignal): Promise<Result> {
+    signal?.throwIfAborted()
     if (!CHECK_UUID.test(revisionID) || [call.sessionID, call.messageID, call.callID].some(id =>
       typeof id !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(id))) throw new Error("Invalid native writer call")
     return this.options.admission(async () => {
@@ -155,10 +156,11 @@ export class TurnNativeWriter {
       const requestID = await workspaceCheckRequestID("embedded-native-writer-v1", JSON.stringify([owner.turnID, operationID, call.sessionID, call.messageID, call.callID]))
       const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
       const paths = await this.options.grants.writeGrant(owner, requestID, binding)
+      signal?.throwIfAborted()
       const row = await this.options.storage.get<Row>(rowKey(requestID)) ?? await this.prepare(requestID, owner, binding, paths)
       this.assertIntent(row.job, owner, paths)
       if (row.notStartedResult) return this.finishNotStarted(row, row.notStartedResult)
-      return this.enqueue(row)
+      return this.enqueue(row, signal)
     })
   }
 
@@ -168,11 +170,12 @@ export class TurnNativeWriter {
       JSON.stringify(job.paths) !== JSON.stringify(paths)) throw new Error("Native writer intent changed")
   }
 
-  private async enqueue(row: Row): Promise<Result> {
+  private async enqueue(row: Row, signal?: AbortSignal): Promise<Result> {
     if (row.result) return row.result
     if (!row.enqueued && !row.claimed) {
       try {
         await this.recordUsage(row.job, { state: "pending" })
+        signal?.throwIfAborted()
         await this.options.host.start(row.job)
       }
       catch { return result(row.job, "unknown") }
@@ -186,7 +189,7 @@ export class TurnNativeWriter {
     const verified = await verifyWorkspaceCheckSnapshot(await this.options.source.snapshot(owner.revisionID, binding))
     if (JSON.stringify(verified.workspaceRepository) !== JSON.stringify(binding)) throw new Error("Native writer snapshot belongs to another repository")
     const request = parseWorkspaceCheckRequest({ requestID, expectedBindingID: binding.bindingID, commitOID: verified.commit,
-      ...this.machineConfig(), argv: ["bun", "test"] })
+      ...this.machineConfig(), argv: [...nativePlan] })
     const job = { requestID, inputRevision: owner.revisionID, candidateRevision: crypto.randomUUID(), owner, binding,
       paths: [...paths], request, treeOID: verified.tree, snapshotSHA256: verified.snapshotSHA256 }
     const row: Row = { job, claimed: false, enqueued: false }
@@ -314,8 +317,9 @@ export class TurnNativeWriter {
     return row
   }
 
-  async observe(requestID: string, sessionID: string): Promise<Result> {
-    return this.options.admission(async () => this.reconcileOwned(await this.callerJob(requestID, sessionID)))
+  async observe(requestID: string, sessionID: string, signal?: AbortSignal): Promise<Result> {
+    signal?.throwIfAborted()
+    return this.options.admission(async () => this.reconcileOwned(await this.callerJob(requestID, sessionID), signal))
   }
 
   /** Inspection never reconciles or dispatches a disposition. */
@@ -370,18 +374,35 @@ export class TurnNativeWriter {
     return this.options.admission(async () => this.reconcileOwned(await this.load(requestID)))
   }
 
-  async wait(requestID: string, sessionID: string): Promise<Result> {
+  async wait(requestID: string, sessionID: string, _call?: NativeToolCall, signal?: AbortSignal): Promise<Result> {
     const until = Date.now() + 25_000
-    const poll = async (): Promise<Result> => {
-      const current = await this.observe(requestID, sessionID)
-      if (current.status !== "queued" && current.status !== "running" || Date.now() >= until) return current
-      await new Promise(resolve => setTimeout(resolve, 250))
-      return poll()
+    const first = await this.observe(requestID, sessionID, signal)
+    if (first.status !== "queued" && first.status !== "running") return first
+    const { job } = await this.callerJob(requestID, sessionID)
+    const poll = async (grant?: AbortSignal): Promise<Result> => {
+      const active = signal && grant ? AbortSignal.any([signal, grant]) : grant ?? signal
+      const next = async (): Promise<Result> => {
+        active?.throwIfAborted()
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer)
+            active?.removeEventListener("abort", done)
+            resolve()
+          }
+          const timer = setTimeout(done, 250)
+          active?.addEventListener("abort", done, { once: true })
+        })
+        const current = await this.observe(requestID, sessionID, active)
+        if (current.status !== "queued" && current.status !== "running" || Date.now() >= until) return current
+        return next()
+      }
+      return next()
     }
-    return poll()
+    return this.options.grants.whileGranted ? this.options.grants.whileGranted(job.owner, requestID, poll) : poll()
   }
 
-  private async reconcileOwned(row: Row): Promise<Result> {
+  private async reconcileOwned(row: Row, signal?: AbortSignal): Promise<Result> {
+    signal?.throwIfAborted()
     if (row.notStartedResult) return this.finishNotStarted(row, row.notStartedResult)
     if (row.result) return row.result
     const terminal = await this.reconcileHandoffFence(row)
@@ -389,7 +410,7 @@ export class TurnNativeWriter {
     const isAuthorized = await this.authorized(row.job)
     if (!row.claimed && !isAuthorized) return this.finishNotStarted(row, result(row.job, "finished", { nativeOutcome: "revoked" }))
     if (await this.reconcileRevokedPreparing(row, isAuthorized)) return row.result ?? result(row.job, "unknown")
-    return this.reconcileObservation(row)
+    return this.reconcileObservation(row, signal)
   }
 
   private async reconcileHandoffFence(row: Row): Promise<Result | undefined> {
@@ -405,24 +426,27 @@ export class TurnNativeWriter {
     return true
   }
 
-  private async reconcileObservation(row: Row): Promise<Result> {
+  private async reconcileObservation(row: Row, signal?: AbortSignal): Promise<Result> {
     const job = row.job
     const seen = await this.options.host.observe(job).catch((): NativeWriterObservation => ({ status: "unknown" }))
+    signal?.throwIfAborted()
     if (this.hasUnidentifiedUncertainClaim(row, seen)) return result(job, "unknown")
     if (!row.claimed) return result(job, seen.status === "queued" ? "queued" : "unknown")
     if (seen.status === "settling") return this.finishAcceptedDecision(row, seen.decision)
     if (seen.status !== "stopped") return this.observed(row, seen)
-    return this.settleStopped(row, seen.outcome)
+    return this.settleStopped(row, seen.outcome, signal)
   }
 
   private hasUnidentifiedUncertainClaim(row: Row, seen: NativeWriterObservation): boolean {
     return row.claimed && !row.handoff && !row.legacyHandoffReady && seen.status !== "stopped" && seen.status !== "settling"
   }
 
-  private async settleStopped(row: Row, outcome: "passed" | "failed") {
+  private async settleStopped(row: Row, outcome: "passed" | "failed", signal?: AbortSignal) {
     const allowed = await this.authorized(row.job)
+    signal?.throwIfAborted()
     const decision = row.decision === "revoked" || !allowed ? "revoked" : outcome === "failed" ? "failed" : "publish"
     if (row.decision !== decision) { row.decision = decision; await this.save(row) }
+    signal?.throwIfAborted()
     return this.settle(row, decision === "publish" ? "publish" : "discard")
   }
 

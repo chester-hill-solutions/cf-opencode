@@ -89,7 +89,7 @@ interface Options {
   bucket: CheckPersistence["bucket"]
   checkpoints: CheckPersistence["checkpoints"]
   admission<T>(operation: () => Promise<T>): Promise<T>
-  config(): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }
+  config(): NativeCollectorConfig
   offlineSetupPin?(): { imageID: string; platform: "linux/amd64" | "linux/arm64" } | undefined
   offlineSetupReport?(request: Request): Promise<Response>
   projectSetup?: { create(request: Request): Promise<Response>; report(request: Request): Promise<Response>; approvalSHA256(): string | undefined }
@@ -133,8 +133,11 @@ export class ConversationWorkspaceCheckDispatcher {
   async hasUnresolved(): Promise<boolean> { return (await this.rows()).some(row => row.status === "queued" || unresolved(row) || row.notification.status === "pending") }
 
   /** The stored execution is authoritative across evictions. A local wake avoids polling while this host is alive. */
-  async waitForCompletion(requestID: string) {
+  async waitForCompletion(requestID: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     const listener = new AbortController()
+    const stop = () => listener.abort()
+    signal?.addEventListener("abort", stop, { once: true })
     const ready = new Promise<void>(resolve => {
       this.completions.addEventListener(requestID, () => resolve(), { once: true, signal: listener.signal })
       listener.signal.addEventListener("abort", () => resolve(), { once: true })
@@ -142,26 +145,33 @@ export class ConversationWorkspaceCheckDispatcher {
     const timer = setTimeout(() => listener.abort(), 25_000)
     try {
       if ((await this.get(requestID))?.status !== "completed") await ready
+      signal?.throwIfAborted()
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener("abort", stop)
       listener.abort()
     }
   }
 
   /** Queue an already exported request supplied by a trusted host integration. */
-  async enqueueExported(requestValue: WorkspaceCheckRequest, target: SlackTarget | null = null): Promise<WorkspaceCheckExecution> {
+  async enqueueExported(requestValue: WorkspaceCheckRequest, target: SlackTarget | null = null, signal?: AbortSignal): Promise<WorkspaceCheckExecution> {
+    signal?.throwIfAborted()
     const request = parseWorkspaceCheckRequest(requestValue)
-    return this.enqueueVerifiedExported(request, target)
+    return this.enqueueVerifiedExported(request, target, signal)
   }
 
-  private async enqueueVerifiedExported(request: WorkspaceCheckRequest, target: SlackTarget | null): Promise<WorkspaceCheckExecution> {
+  private async enqueueVerifiedExported(request: WorkspaceCheckRequest, target: SlackTarget | null, signal?: AbortSignal): Promise<WorkspaceCheckExecution> {
     return this.options.admission(async () => {
+      signal?.throwIfAborted()
       const intent = await this.options.checks.get(request.requestID)
+      signal?.throwIfAborted()
       const config = this.options.config()
       if (!matchesExportedRequest(intent, request, config)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
       await this.authorizeTurn(intent)
+      signal?.throwIfAborted()
       // Register discovery before the row becomes claimable by the external runner.
       await this.options.register()
+      signal?.throwIfAborted()
       const prior = await this.get(request.requestID)
       if (prior) {
         await this.recordUsage(intent, { state: "pending" })
@@ -173,6 +183,7 @@ export class ConversationWorkspaceCheckDispatcher {
         machinePlatform: config.machineIdentitySHA256 ? config.platform : null })
       // The admission lock keeps collectors from claiming the row until both are durable.
       await this.recordUsage(intent, { state: "pending" })
+      signal?.throwIfAborted()
       await this.options.storage.put(this.key(request.requestID), row)
       return row
     })
@@ -491,3 +502,5 @@ export class ConversationWorkspaceCheckDispatcher {
 
   async clear(): Promise<void> { for (const key of (await this.options.storage.list({ prefix: PREFIX })).keys()) await this.options.storage.delete(key) }
 }
+
+export type NativeCollectorConfig = { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string }

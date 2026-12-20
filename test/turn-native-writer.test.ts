@@ -430,3 +430,29 @@ it("cancels a privately prepared bundle only when the coordinator never issued i
     expect(operations).toEqual(["workspace-try-native-writer", "workspace-cancel-unissued-native-writer"])
   })
 })
+
+it("does not enqueue a writer cancelled during preparation", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("writer-deadline"), async (_, runtime) => {
+    const deadline = new AbortController()
+    const f = await fixture(runtime.storage, undefined, { async record() { deadline.abort() } })
+    expect(await f.connect().start(f.revision, f.call, deadline.signal)).toMatchObject({ status: "unknown" })
+    expect(f.machine.attempts).toBe(0)
+  })
+})
+
+it("stops a writer wait before publishing a stop observed after cancellation", async () => {
+  await runInDurableObject(env.CONVERSATION.getByName("writer-poll-deadline"), async (_, runtime) => {
+    const f = await fixture(runtime.storage)
+    const writer = f.connect()
+    const job = await writer.start(f.revision, f.call)
+    expect(await writer.claim(job.requestID, async () => {})).toBe(true)
+    const deadline = new AbortController()
+    f.host.observe = async () => {
+      deadline.abort()
+      return { status: "stopped", outcome: "passed" }
+    }
+    await expect(writer.wait(job.requestID, f.call.sessionID, f.call, deadline.signal)).rejects.toMatchObject({ name: "AbortError" })
+    expect(f.machine.publish).toBe(0)
+    expect(f.machine.attempts).toBe(1)
+  })
+})

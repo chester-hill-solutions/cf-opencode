@@ -7,7 +7,7 @@ import { readBoundedJsonResponse } from "../../../src/http-json.ts"
 import { MAX_WORKSPACE_REQUEST_BYTES, WORKSPACE_TOOL_LIMITS } from "../../../src/workspace-file-limits.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-workspace-ownership.ts"
-import { nativeWriterTools, openCodeToolIdentity, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
+import { nativeWriterTools, openCodeToolIdentity, toolSignal, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
 const providerID = Provider.ID.make("portable-opencode-fixture")
@@ -172,6 +172,11 @@ function lockedOperationID(path: string | undefined, sessionID: string): string 
   return ticket.operationID
 }
 
+function deadline(ms: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
 function peerTools(config: string, operationPath?: string): ScopedTool[] {
   const { origin, peer, generation, tools } = JSON.parse(config)
   const names = [workspaceToolNames.head, workspaceToolNames.read, workspaceToolNames.edit, workspaceToolNames.editResult]
@@ -186,7 +191,7 @@ function peerTools(config: string, operationPath?: string): ScopedTool[] {
       if (Buffer.byteLength(body) > MAX_WORKSPACE_REQUEST_BYTES) throw new Error("Oversized tool request")
       const response = await fetch(new URL("/private/turn/" + tool.name, origin), {
         method: "POST", headers: { authorization: "Bearer " + peer, "content-type": "application/json" },
-        body, redirect: "error", signal: AbortSignal.timeout(15000),
+        body, redirect: "error", signal: deadline(15000, toolSignal(context)),
       })
       if (!response.ok) throw new Error("Controller refused scoped tool")
       const result = await readBoundedJsonResponse(response, WORKSPACE_TOOL_LIMITS.maxResponseBytes, 5000)
@@ -339,25 +344,25 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     await workspacePlugin.setup(scoped)
     if (nativeWriterEnabled) {
       if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted native writer peer required")
-      const readWriter = async (requestID: string, sessionID: string, call: NativeToolCall, inspect?: true) => {
+      const readWriter = async (requestID: string, sessionID: string, call: NativeToolCall, { signal, inspect }: { signal?: AbortSignal; inspect?: true }) => {
         const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
           method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
-          body: JSON.stringify({ requestID, sessionID, call, inspect }), redirect: "error", signal: AbortSignal.timeout(90_000),
+          body: JSON.stringify({ requestID, sessionID, call, inspect }), redirect: "error", signal: deadline(90_000, signal),
         })
         if (!response.ok) throw new Error("standalone admission refused the native writer result")
         return response.json()
       }
       const nativePlugin = nativeWriterTools(() => ({
-        async start(revisionID, call) {
+        async start(revisionID, call, signal) {
           const response = await fetch(new URL("/private/session/native-writer/start", ownerOrigin), {
             method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
-            body: JSON.stringify({ revisionID, call }), redirect: "error", signal: AbortSignal.timeout(10_000),
+            body: JSON.stringify({ revisionID, call }), redirect: "error", signal: deadline(10_000, signal),
           })
           if (!response.ok) throw new Error("standalone admission refused the native writer start")
           return response.json()
         },
-        wait: readWriter,
-        inspect: (requestID, sessionID, call) => readWriter(requestID, sessionID, call, true),
+        wait: (requestID, sessionID, call, signal) => readWriter(requestID, sessionID, call, { signal }),
+        inspect: (requestID, sessionID, call, signal) => readWriter(requestID, sessionID, call, { signal, inspect: true }),
       }))
       await nativePlugin.setup(scoped)
     }

@@ -25,6 +25,14 @@ export function openCodeToolIdentity(context: unknown): NativeToolCall {
   return { sessionID: identifier(sessionID), messageID: identifier(messageID), callID: identifier(id) }
 }
 
+export function toolSignal(context: unknown) {
+  if (!context || typeof context !== "object" || !("signal" in context)) return
+  const signal = context.signal
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw new Error("Invalid OpenCode abort signal")
+  signal?.throwIfAborted()
+  return signal
+}
+
 function inputID(input: unknown, key: string) {
   if (!input || typeof input !== "object" || Object.keys(input).length !== 1 || !Object.hasOwn(input, key)) throw new Error("Invalid native check arguments")
   const id = (input as Record<string, unknown>)[key]
@@ -34,9 +42,9 @@ function inputID(input: unknown, key: string) {
 
 type ToolCall = ReturnType<typeof openCodeToolIdentity>
 interface JobPort {
-  start(revisionID: string, call: ToolCall): Promise<unknown>
-  wait(requestID: string, sessionID: string, call: ToolCall): Promise<unknown>
-  inspect?(requestID: string, sessionID: string, call: ToolCall): Promise<unknown>
+  start(revisionID: string, call: ToolCall, signal?: AbortSignal): Promise<unknown>
+  wait(requestID: string, sessionID: string, call: ToolCall, signal?: AbortSignal): Promise<unknown>
+  inspect?(requestID: string, sessionID: string, call: ToolCall, signal?: AbortSignal): Promise<unknown>
 }
 
 /** Expose only the server-granted command and an operation-scoped receipt handle to CodeMode. */
@@ -49,11 +57,14 @@ export function nativeWriterTools(port: () => JobPort, onError?: (error: unknown
 }
 
 function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promise<void>) | undefined, writer: boolean): ScopedToolPlugin {
-  function tool(name: string, key: string, description: string, run: (id: string, call: ToolCall) => Promise<unknown>): ScopedTool {
+  function tool(name: string, key: string, description: string, run: (id: string, call: ToolCall, signal?: AbortSignal) => Promise<unknown>): ScopedTool {
     return { name, description, options: { codemode: true },
       input: { type: "object", properties: { [key]: { type: "string" } }, required: [key], additionalProperties: false },
       async execute(input, context) {
-        try { return { content: JSON.stringify(await run(inputID(input, key), openCodeToolIdentity(context))) } }
+        try {
+          const signal = toolSignal(context)
+          return { content: JSON.stringify(await run(inputID(input, key), openCodeToolIdentity(context), signal)) }
+        }
         catch (error) { await onError?.(error); throw error }
       },
     }
@@ -64,17 +75,17 @@ function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promi
       tools.add(tool(prefix + "_start", "revisionID", writer
         ? "Request the authorized native job for this immutable revision. Only the operator-granted paths may change."
         : "Request the granted check for this immutable workspace revision.",
-        (id, call) => port().start(id, call)))
+        (id, call, signal) => port().start(id, call, signal)))
       tools.add(tool(prefix + "_result", "requestID", writer
         ? "Reconcile this turn's writer request. If unknown, use native_writer_inspect for a read-only summary when available."
         : "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
-        (id, call) => port().wait(id, call.sessionID, call)))
+        (id, call, signal) => port().wait(id, call.sessionID, call, signal)))
       if (writer) tools.add(tool("native_writer_inspect", "requestID",
         "Read a bounded, explicitly unverified summary of this original request's unresolved candidate. Does not publish, settle, retry or discard.",
-        (id, call) => {
+        (id, call, signal) => {
           const selected = port()
           if (!selected.inspect) throw new Error("Native writer inspection is unavailable")
-          return selected.inspect(id, call.sessionID, call)
+          return selected.inspect(id, call.sessionID, call, signal)
         }))
     })
   } }

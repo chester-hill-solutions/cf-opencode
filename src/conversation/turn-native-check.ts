@@ -34,46 +34,70 @@ interface Options {
   host: EmbeddedNativeChecks
   config(): { imageID: string; timeoutMs: number }
   admission<T>(operation: () => Promise<T>): Promise<T>
-  grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication">
+  grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication"> & Partial<Pick<OperatorNativeCheckGrants, "whileGranted">>
 }
 
 /** Only the trusted embedded tool adapter receives this port. */
 export class TurnNativeChecks {
   constructor(private readonly options: Options) {}
 
-  async start(revisionID: string, call: NativeToolCall) {
+  async start(revisionID: string, call: NativeToolCall, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     this.validateInput(revisionID, call)
     const { owner, binding } = await this.activeOwner(revisionID, call.sessionID)
+    signal?.throwIfAborted()
     await this.options.checks.assertTurnOwner(owner, binding)
+    signal?.throwIfAborted()
     const requestID = await this.requestIDFor(owner, call)
     const argv = await this.options.grants.command(owner, requestID, binding)
     const request = await this.requestFor(owner, binding, requestID, argv)
-    await this.options.checks.exportForTurn(request, owner, () => this.assertGrantCommand(owner, requestID, binding, argv))
-    const execution = await this.options.dispatcher.enqueueExported(request)
+    await this.options.checks.exportForTurn(request, owner, async () => {
+      signal?.throwIfAborted()
+      await this.assertGrantCommand(owner, requestID, binding, argv)
+      signal?.throwIfAborted()
+    })
+    signal?.throwIfAborted()
+    const execution = await this.options.dispatcher.enqueueExported(request, null, signal)
     return { requestID: request.requestID, inputRevision: revisionID, status: execution.status }
   }
 
-  async observe(requestID: string, sessionID: string) {
-    return this.options.admission(() => this.observeOwned(requestID, sessionID))
+  async observe(requestID: string, sessionID: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    const result = await this.options.admission(() => this.observeOwned(requestID, sessionID, signal))
+    signal?.throwIfAborted()
+    return result
   }
 
-  async wait(requestID: string, sessionID: string) {
-    const first = await this.observe(requestID, sessionID)
+  async wait(requestID: string, sessionID: string, _call?: NativeToolCall, signal?: AbortSignal) {
+    const first = await this.observe(requestID, sessionID, signal)
     if (first.status !== "queued" && first.status !== "claimed") return first
-    await this.options.dispatcher.waitForCompletion(requestID)
-    return this.observe(requestID, sessionID)
+    const owner = await this.ownedRequest(requestID, sessionID)
+    const wait = async (grant?: AbortSignal) => {
+      const active = signal && grant ? AbortSignal.any([signal, grant]) : grant ?? signal
+      await this.options.dispatcher.waitForCompletion(requestID, active)
+      return this.observe(requestID, sessionID, active)
+    }
+    return this.options.grants.whileGranted ? this.options.grants.whileGranted(owner, requestID, wait) : wait()
   }
 
-  private async observeOwned(requestID: string, sessionID: string) {
-    if (!CHECK_UUID.test(requestID)) throw new Error("Invalid native check identity")
+  private async ownedRequest(requestID: string, sessionID: string) {
     const owner = await this.options.checks.turnOwner(requestID)
     if (!owner || owner.sessionID !== sessionID) throw new Error("Native check belongs to another operation")
+    return owner
+  }
+
+  private async observeOwned(requestID: string, sessionID: string, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    if (!CHECK_UUID.test(requestID)) throw new Error("Invalid native check identity")
+    const owner = await this.ownedRequest(requestID, sessionID)
+    signal?.throwIfAborted()
     await this.options.checks.assertTurnOwner(owner)
+    signal?.throwIfAborted()
     const execution = await this.options.dispatcher.get(requestID)
     const receipt = execution?.receipt
     const job = { requestID, inputRevision: owner.revisionID }
     if (!execution || !receipt) return { ...job, status: execution?.status ?? "unknown" }
-    return this.observeReceipt(owner, execution, receipt, job)
+    return this.observeReceipt(owner, execution, job, signal)
   }
 
   private validateInput(revisionID: string, call: NativeToolCall): void {
@@ -109,14 +133,18 @@ export class TurnNativeChecks {
     if (JSON.stringify(allowed) !== JSON.stringify(argv)) throw new Error("Native check command is not server-pinned")
   }
 
-  private async observeReceipt(owner: WorkspaceCheckTurnOwner, execution: WorkspaceCheckExecution, receipt: NonNullable<WorkspaceCheckExecution["receipt"]>,
-    job: { requestID: string; inputRevision: string }) {
-    if (!receipt.cleanupConfirmed || !execution.completionSHA256) return { ...job, status: "unknown" }
+  private async observeReceipt(owner: WorkspaceCheckTurnOwner, execution: WorkspaceCheckExecution,
+    job: { requestID: string; inputRevision: string }, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    const receipt = execution.receipt
+    if (!receipt?.cleanupConfirmed || !execution.completionSHA256) return { ...job, status: "unknown" }
     if (receipt.outcome !== "passed") return { ...job, status: "finished", nativeOutcome: receipt.outcome }
     await this.options.checks.assertTurnOwner(owner, receipt.binding)
     const argv = await this.options.grants.command(owner, job.requestID, receipt.binding)
+    signal?.throwIfAborted()
     if (JSON.stringify(argv) !== JSON.stringify(receipt.request.argv)) throw new Error("Native check grant changed")
     await this.options.grants.assertPublication(owner, job.requestID, receipt.binding)
+    signal?.throwIfAborted()
     const publication = await this.options.host.publish({ ...job, completionSHA256: execution.completionSHA256 })
     if (publication.status === "committed") return { ...job, status: "published", publishedRevision: publication.revisionID, nativeOutcome: receipt.outcome }
     return { ...job, status: publication.status, candidateRevision: publication.candidateRevision, nativeOutcome: receipt.outcome }
