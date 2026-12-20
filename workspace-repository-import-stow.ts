@@ -109,8 +109,7 @@ export function stowWorkspaceObjectAPI(readiness: WorkspaceReadiness): Workspace
 }
 
 /** Adapt the validated local Stow credentials to the immutable workspace API. */
-export function stowWorkspaceRepositoryImportStore(readiness: WorkspaceReadiness): WorkspaceRepositoryImportStore {
-  const api = stowWorkspaceObjectAPI(readiness)
+export function stowWorkspaceRepositoryImportStore(readiness: WorkspaceReadiness, api = stowWorkspaceObjectAPI(readiness)): WorkspaceRepositoryImportStore {
   return {
     async create(files, candidateRevisionID) {
       const result = await createWorkspace(api, files, candidateRevisionID)

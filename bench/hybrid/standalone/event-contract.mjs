@@ -198,6 +198,32 @@ async function controller(client, sessionID, requestID) {
   }
 }
 
+// Observe the real live pair without promoting it to ordered deadline evidence.
+async function observeApproval(client, location, calls) {
+  const types = ["permission.asked", "permission.replied"]
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
+  const events = client.event.subscribe({ types, signal })[Symbol.asyncIterator]()
+  try {
+    assert.equal((await events.next()).value.type, "server.connected")
+    const approval = await permissionCase(client, location, "approve", calls)
+    const asked = (await events.next()).value
+    const replied = (await events.next()).value
+    assert.deepEqual([asked.type, replied.type], types)
+    assert.equal(asked.data.sessionID, approval.sessionID)
+    assert.equal(replied.data.sessionID, approval.sessionID)
+    assert.equal(asked.data.id, approval.requestID)
+    assert.equal(asked.data.id, replied.data.requestID)
+    assert.equal(replied.data.reply, "once")
+    assert.ok(!asked.durable && !replied.durable)
+    assert.ok(approval.sequence.every(row => !types.includes(row.type)))
+    return { ...approval, wait: { types, cursor: null } }
+  } finally {
+    controller.abort()
+    await events.return?.()
+  }
+}
+
 async function permissionCase(client, location, scenario, calls, mode = "") {
   const guarded = mode === "guarded"
   const initial = await calls()
@@ -240,7 +266,7 @@ async function permissionCase(client, location, scenario, calls, mode = "") {
       assert.equal(await calls(), before + "approved\ncontinuation\n")
       assert.deepEqual(await snapshot(client, sessionID), rows)
     }
-    return { ...await evidence(), decision: "once" }
+    return { ...await evidence(), decision: "once", requestID: permission.id }
   }
 
   // Minimal upstream reproducer: only the synthetic callback can append a marker.
@@ -308,7 +334,7 @@ export async function episode({ startServer, stopServer, waitForFixtureModel, wo
   delete unpriced.find(row => row.type === "session.step.ended").data.cost
   assert.throws(() => usageProof(unpriced, sessionID), UnknownUsagePriceError)
 
-  const approval = await permissionCase(resumed, location, "approve", calls)
+  const approval = await observeApproval(resumed, location, calls)
   const cancellation = await permissionCase(resumed, location, "cancel", calls)
   const denial = await permissionCase(resumed, location, "deny", calls)
   Bun.plugin({ name: "offline-tracing", setup(build) {

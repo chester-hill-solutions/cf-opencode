@@ -280,8 +280,14 @@ it("projects read-only status previews with pauses, remaining time and stop reas
     expect(await read("debug")).toMatchObject({ due: "stop", stopReason: "active", enforced: false })
 
     const waitingAt = runStartedAt + 25 * 60_000
-    expect((await advance(storage, binding, {
+    const before = await storage.get(key)
+    await expect(advance(storage, binding, {
       version: 1, atMs: waitingAt, complete: true, openQuestions: 1, openApprovals: 0,
+    })).rejects.toThrow("Expected ordered wait receipts")
+    expect(await storage.get(key)).toEqual(before)
+    expect((await recordTurnWait(storage, {
+      dispatch: binding, sessionID: turn.sessionID, sequence: 1, atMs: waitingAt,
+      requestID: "question-a", kind: "question", action: "open",
     }))?.waiting).toEqual({ kind: "question", sinceMs: waitingAt })
     const paused = await read("state")
     expect(paused).toMatchObject({

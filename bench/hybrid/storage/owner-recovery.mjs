@@ -1,10 +1,11 @@
 // Synthetic owner and independent Stow process only. Private local fixture data.
 import { Database } from "bun:sqlite"
+import { acquireLedgerWorkspace, bindLedgerWorkspace } from "./ledger-workspace-lifetime.ts"
 import { acquire, bind, ownerKey } from "./workspace-lifetime.ts"
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { writeSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
+import { copyFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as commands from "@aws-sdk/client-s3"
@@ -17,7 +18,7 @@ import { registeredTools } from "../harness/scoped-tool-fixture.ts"
 import { phase } from "./contract.mjs"
 import { makeNativeAPI, startNativeWorkspaceStore } from "./native-service.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
-import { HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters } from "./workspace.mjs"
+import { acquireWorkspacePublisher, applyWorkspaceEdits, HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters, reconcileWorkspaceEdit } from "./workspace.mjs"
 
 const operationID = "owner-recovery-464"
 const context = { sessionID: "fixture", messageID: "edit", id: "call" }
@@ -388,6 +389,81 @@ async function editCase(point) {
   }, Boolean(marker))
 }
 
+// Roll back only closed, private SQLite files. The Stow process and its
+// object directory stay live. No lost process, key or socket is resurrected.
+async function staleRestoreCase(transferFirst = false) {
+  return withStore(async (root, { api, objects, ready }) => {
+    await (await openStore(root, true)).close()
+    await objects.create()
+    const base = await api("workspace-create", { files: [{ path, data: "base\\n" }] })
+    assert.equal(base.status, "committed")
+    const { candidate, held } = owner(root, ready, base.revisionID, "takeover")
+    const database = join(root, "workspace-tools.sqlite")
+    const snapshot = join(root, "pending.sqlite")
+    assert.deepEqual(await readIntent(root), held.pending)
+    assert.equal(held.pending.result, undefined)
+    await copyFile(database, snapshot)
+
+    // The child supplied the request. Acquire a real lifecycle token here
+    // (not the child’s generation-only fixture token) to test rollback.
+    const prior = await openStore(root)
+    let previous
+    try { previous = await acquireLedgerWorkspace(prior) } finally { await prior.close() }
+    await copyFile(snapshot, database)
+    const restored = await openStore(root)
+    const deliver = () => objects.put(HEAD_KEY, Uint8Array.from(held.bytes), held.options)
+    try {
+      const current = await acquireLedgerWorkspace(restored)
+      assert.equal(current.generation, previous.generation)
+      assert.notEqual(current.ownerNonce, previous.ownerNonce)
+      const bindRestored = token => bindLedgerWorkspace(restored, token, () => {})
+      const stale = bindRestored(previous)
+      const writes = objects.writeCount()
+      await assert.rejects(stale.effect(deliver), { code: "STANDALONE_LEDGER_STALE_GENERATION" })
+      assert.equal(objects.writeCount(), writes)
+      const live = await bindRestored(current).effect(() => objects.get(HEAD_KEY))
+      assert.ok(live.etag)
+      assert.equal(live.etag, held.options.ifMatch)
+      assert.equal((await api("workspace-head")).revisionID, base.revisionID)
+      if (transferFirst) {
+        const publisher = await bindRestored(current).effect(() => acquireWorkspacePublisher(objects))
+        const pinned = await objects.get(HEAD_KEY)
+        assert.notEqual(pinned.etag, live.etag)
+        assert.equal((await api("workspace-head")).revisionID, base.revisionID)
+        await assert.rejects(deliver(), objects.precondition)
+        assert.deepEqual(await objects.get(HEAD_KEY), pinned)
+        const next = await applyWorkspaceEdits(publisher, base.revisionID, [{ path, data: "successor" }])
+        assert.equal(next.status, "committed")
+        assert.equal((await api("workspace-head")).revisionID, next.revisionID)
+        return { unchangedRevision: true, delayedWriteRejected: true, successorCommitted: true }
+      }
+      // Storage-only control: deliver the captured conditional request as
+      // if already in transit. The controller nonce is not a Stow precondition.
+      await deliver()
+      assert.equal((await api("workspace-head")).revisionID, candidate)
+    } finally { await restored.close() }
+
+    // No terminal ACK was recorded. Restore the pending intent behind Stow.
+    await copyFile(snapshot, database)
+    const pending = await readIntent(root)
+    assert.deepEqual(pending, held.pending)
+    assert.equal(pending.operationID, operationID)
+    assert.equal(pending.candidateID, candidate)
+    assert.equal(pending.expectedRevision, base.revisionID)
+    const writes = objects.writeCount()
+    const outcome = await reconcileWorkspaceEdit(objects, {
+      revisionID: pending.candidateID, parentRevision: pending.expectedRevision,
+    })
+    assert.deepEqual(outcome, { status: "committed", revisionID: candidate, parentRevision: base.revisionID })
+    assert.equal(objects.writeCount(), writes)
+    // Separate negative control, never a recovery retry.
+    await assert.rejects(deliver(), objects.precondition)
+    assert.equal((await api("workspace-head")).revisionID, candidate)
+    return { repeatedGeneration: previous.generation, oldNonceRejected: true,
+      unchangedETagAccepted: true, changedETagRejected: true, recoveryWrites: 0, outcome }
+  })
+}
+
 async function fenceCase() {
   return withStore(async (_, initial, restart) => {
     const { revisionID } = await initial.api("workspace-create", { files: [{ path, data: "base" }] })
@@ -477,6 +553,7 @@ async function run() {
     platform, bun: Bun.version, version, binarySHA256: await sha256(binaryPath),
     lockSHA256: await sha256(join(import.meta.dir, "bun.lock")), fixtureSHA256: await sha256(import.meta.path),
     ...(pglite && { controllerLockSHA256: await sha256(join(import.meta.dir, "../standalone/pglite/bun.lock")) }),
+    ...(!pglite && { staleRestore: await staleRestoreCase(), fencedRestore: await staleRestoreCase(true) }),
     edits, writers: await fenceCase(), contract: await contractCase(),
     staleHeadDispatchRejected: true, disposalBeforeLostReply: true,
   }
