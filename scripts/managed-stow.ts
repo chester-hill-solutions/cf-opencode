@@ -1,3 +1,4 @@
+import { waitForExit } from "./managed-process"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeSync } from "node:fs"
@@ -14,18 +15,6 @@ type ImportScope = ReturnType<typeof parseImportScope>
 type ManagedStowConfig = { binaryPath: string; binarySHA256: string }
 function isRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null && child.pid !== undefined
-}
-
-async function waitForExit(exited: Promise<void>, timeoutMs: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      exited.then(() => true),
-      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
 }
 
 function privateSubdirectory(path: string): void {

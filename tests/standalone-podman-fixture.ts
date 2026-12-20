@@ -23,10 +23,12 @@ async function podman(args: string[]) {
   return stdout.trim()
 }
 
-// Discovery remains stopped and inert. Only the separately gated limits probe is runnable.
+// Discovery remains stopped and inert. Only the separately gated offline probe is runnable.
 export async function withOfflineImage(check: (executionID: string, digest: string,
-  create: (generation: string) => Promise<string>) => Promise<void>, probe = false) {
-  if ((probe ? process.env.ABOITEAU_PODMAN_LIMITS : process.env.ABOITEAU_PODMAN_FIXTURE) !== "1") throw new Error("Hosted fixture disabled")
+  create: (generation: string) => Promise<string>) => Promise<void>, probe: boolean | "supervised" = false) {
+  const enabled = probe === "supervised" ? process.env.ABOITEAU_PODMAN_SUPERVISOR :
+    probe ? process.env.ABOITEAU_PODMAN_LIMITS : process.env.ABOITEAU_PODMAN_FIXTURE
+  if (enabled !== "1") throw new Error("Hosted fixture disabled")
   await requireRootlessPodman()
   const executionID = randomUUID()
   const reference = `localhost/aboiteau-${executionID}:test`
@@ -53,14 +55,14 @@ export async function withOfflineImage(check: (executionID: string, digest: stri
         "--label", `org.aboiteau.execution=${executionID}`,
         "--label", `org.aboiteau.generation=${generation}`,
         ...(probe ? [...limits, "--user=1001:1001", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
-          "--cgroupns=private", "--pid=private", "--timeout=8", reference, "/probe"] : [reference, "/never-start"])])
+          "--cgroupns=private", "--pid=private", "--timeout=8", ...(probe === "supervised" ? ["--interactive", reference, "/probe", "supervised"] : [reference, "/probe"])] : [reference, "/never-start"])])
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Missing fixture ID")
       containers.push(id)
       return id
     })
   } finally {
     try {
-      if (containers.length) await podman(["rm", ...(probe ? ["--force"] : []), ...containers])
+      if (containers.length) await podman(["rm", ...(probe === true ? ["--force"] : []), ...containers])
       if (imported) await podman(["rmi", reference])
     } finally { await rm(temp, { recursive: true, force: true }) }
   }

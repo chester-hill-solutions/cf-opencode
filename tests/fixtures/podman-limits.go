@@ -22,8 +22,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "expected private cgroup v2 root containing only the 1001:1001 probe")
 		os.Exit(1)
 	}
-	fmt.Println(read("/marker"))
+	marker := read("/marker")
+	fmt.Println(marker)
 	for _, file := range []string{"cpu.max", "memory.max", "pids.max"} {
 		fmt.Println(file, read("/sys/fs/cgroup/"+file))
+	}
+	if len(os.Args) == 2 && os.Args[1] == "supervised" {
+		var command string
+		if _, err := fmt.Scanln(&command); err != nil || command != "exit:"+marker {
+			os.Exit(2)
+		}
+		fmt.Println("accepted:" + marker)
 	}
 }

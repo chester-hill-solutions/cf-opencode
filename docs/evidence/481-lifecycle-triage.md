@@ -121,6 +121,33 @@ SQLite and a loopback sibling with synthetic Settings and native reads.
 They do not prove a live runtime idle, replay financial logs or qualify
 checkpoint, shutdown, lease release or crash recovery.
 
+## #466/#487 · Owned disposable workload supervisor
+
+[Supervisor](../../scripts/standalone-disposable-supervisor.ts) is a host
+control for one empty, already-bound scope and a creator-held private channel.
+It cannot start or adopt a workload. Inventory alone is never authority. The
+host must supply its current-ownership and synchronous quiescence checks and
+the same runtime gate used by all work. A prior observation digest is not
+accepted. The target is the execution UUID, generation, manifest digest, full
+container ID and start timestamp. No caller chooses a PID or shutdown command.
+
+An exclusive attempt commits `unknown` before the effect. Rootless discovery
+must find exactly one running incarnation. Retirement, new demand, ledger
+activity or lost quiescence veto the request. The host issues one cooperative
+request without yielding after the final check. A matching reply, child exit
+and independent clean exit readback are all required. Timeout, conflicting
+inventory and lost reply remain unknown; reopening cannot resend or transfer
+the original authority. The stop receipt is a terminal row in this dedicated
+scope. There is no automatic reconciliation.
+
+[Linux qualification](../../tests/fixtures/podman-supervisor.ts) reuses the
+offline rootless limits probe with a private stdin channel, no network, the
+same cgroup limits and eight-second lifetime. It checks the sibling listener
+and removes only its own fixture. [Isolated faults](../../tests/standalone-disposable-supervisor.test.ts)
+cover ambiguity, owner rotation, activity and lost acknowledgements.
+A cooperative, childless probe does not qualify arbitrary descendants, native
+OpenCode shutdown, checkpoint publication, capacity release or `container:idle`.
+
 ## Local verification
 
 All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-triage`:

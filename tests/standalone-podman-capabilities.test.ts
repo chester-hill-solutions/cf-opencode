@@ -74,3 +74,9 @@ if (process.env.ABOITEAU_PODMAN_LIMITS === "1") test("read effective rootless cg
   }
   console.log(`Rootless Podman kernel readback: ${result.readback}; probe exited and removed`)
 }, 180_000)
+
+if (process.env.ABOITEAU_PODMAN_SUPERVISOR === "1") test("confirm the explicitly owned rootless workload exits on its private channel", async () => {
+  const { observeOwnedExit } = await import("./fixtures/podman-supervisor")
+  await observeOwnedExit()
+  console.log("Rootless supervisor verified: pinned running incarnation, one private request, matching clean exit, sibling healthy")
+}, 120_000)
