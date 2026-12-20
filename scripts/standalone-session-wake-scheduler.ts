@@ -25,10 +25,11 @@ export function createWakeScheduler(
   function armWake(delay: number | undefined): void {
     if (wakeTimer !== undefined) { clearTimeout(wakeTimer); wakeTimer = undefined }
     if (delay === undefined || options.aborted()) return
+    // Longer delays overflow to 1 ms in Bun. Each sweep rechecks the durable due time.
     wakeTimer = setTimeout(() => {
       wakeTimer = undefined
       void scanWakes("sweep").catch(() => {})
-    }, Math.max(0, delay))
+    }, Math.min(2_147_483_647, Math.max(0, delay)))
     wakeTimer.unref?.()
   }
   function scanWakes(scan: WakeScan): Promise<boolean> {
