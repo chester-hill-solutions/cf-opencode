@@ -64,11 +64,9 @@ export function checkpointRetryHost(host: Host, binding: CheckpointRetryBinding)
   }
 
   async function enqueue(tx: Tx, state: ConversationState, row: Omit<Operation, "token">, at: number) {
-    const jobs = standaloneSessionJobs(tx, true)
-    await jobs.schedule(kind, at, { claimID: id.requestID, epoch: row.epoch, dueAt: at })
-    const wake = (await jobs.pending()).find(item => item.kind === kind)
-    if (!wake) throw new Error("Checkpoint wake missing")
-    const pending = { ...row, token: wake.token }
+    const jobs = standaloneSessionJobs(tx, ["checkpoint:retry"])
+    const token = await jobs.scheduleScoped(kind, at, { claimID: id.requestID, epoch: row.epoch, dueAt: at })
+    const pending = { ...row, token }
     await tx.put("state", { ...state, checkpointPending: true, checkpointRetryAt: at, checkpointAttempts: row.attempts })
     await tx.put(recordKey, pending)
     return pending
@@ -97,7 +95,7 @@ export function checkpointRetryHost(host: Host, binding: CheckpointRetryBinding)
   async function selected(tx: Tx, due?: StandaloneSessionWake) {
     const row = await read(tx)
     if (row?.status !== "pending" || row.epoch !== await tx.get(epochKey)) return
-    const jobs = standaloneSessionJobs(tx, true)
+    const jobs = standaloneSessionJobs(tx, ["checkpoint:retry"])
     const wake = (await jobs.pending()).find(job => job.kind === kind)
     if (!wake || wake.payload.claimID !== id.requestID || wake.payload.epoch !== row.epoch ||
       (due && due.token !== wake.token)) return

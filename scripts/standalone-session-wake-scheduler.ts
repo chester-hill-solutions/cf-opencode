@@ -1,5 +1,5 @@
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
-import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { standaloneSessionJobs, type ScopedJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { currentWake, startupWakes } from "./standalone-session-recovery"
 
 const WAKE_INTERVAL_MS = 1_000
@@ -77,12 +77,12 @@ export function createWakeScheduler(
 
 export function sessionWakeLoop(
   storage: ConversationTransactionStorage, dispatchWake: (due: StandaloneSessionWake) => Promise<boolean>,
-  shutdown: AbortController, options: { state: { closed: boolean }; observer: boolean; checkpoint: boolean },
+  shutdown: AbortController, options: { state: { closed: boolean }; observer: boolean; enabled: ScopedJobs },
 ) {
-  const { state, observer, checkpoint } = options
-  const sessionJobs = standaloneSessionJobs(storage, checkpoint)
-  const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due, checkpoint))
-  const actionable = (due: StandaloneSessionWake) => due.kind === "checkpoint:retry" ? checkpoint : observer || due.kind === "admission:retry"
+  const { state, observer, enabled } = options
+  const sessionJobs = standaloneSessionJobs(storage, enabled)
+  const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due, enabled))
+  const actionable = (due: StandaloneSessionWake) => observer || due.kind === "admission:retry" || enabled.some(kind => kind === due.kind)
   async function processWake(due: StandaloneSessionWake): Promise<boolean> {
     if (!await canDispatch(due) || shutdown.signal.aborted) return false
     return dispatchWake(due)
@@ -105,7 +105,7 @@ export function sessionWakeLoop(
     scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
   }
   async function runWakes(scan: WakeScan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage, checkpoint) : sessionJobs.pending())
+    const pending = await (scan === "startup" ? startupWakes(storage, enabled) : sessionJobs.pending())
     const progressed = await drainDueWakes(pending, scan)
     await armNextWake()
     return !state.closed && progressed

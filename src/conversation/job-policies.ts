@@ -6,13 +6,19 @@ export type SessionJobPolicy =
   | { readonly supported: true }
   | { readonly supported: false; readonly code: SessionJobRefusalCode; readonly requires: string }
 
+export type ScopedJob = "checkpoint:retry" | "lease:renew"
+
+export function isScopedJob(kind: ConversationJobKind): kind is ScopedJob {
+  return kind === "checkpoint:retry" || kind === "lease:renew"
+}
+
 const policyTable = {
   "turn:observe": { supported: true },
   "admission:retry": { supported: true },
   "recovery:wake": { supported: true },
   "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "explicit standalone checkpoint binding with pinned workspace, key and private archive" },
   "legacy:bootstrap": { supported: false, code: "host-only", requires: "Worker legacy alarm migration; standalone has no legacy alarm to migrate" },
-  "lease:renew": { supported: false, code: "host-only", requires: "container lease authority and quota renewal host binding" },
+  "lease:renew": { supported: false, code: "host-only", requires: "explicit renewal binding with active scoped quota lease and bound workspace" },
   "container:idle": { supported: false, code: "host-only", requires: "managed container idle-close, quiescence proof and shutdown host" },
   "check:notify": { supported: false, code: "delivery-unported", requires: "workspace check delivery outbox and Slack notify host" },
   "reply:deliver": { supported: false, code: "delivery-unported", requires: "Slack final-reply outbox and Slack delivery host" },

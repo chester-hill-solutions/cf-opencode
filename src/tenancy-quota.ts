@@ -556,6 +556,15 @@ export async function renewQuotaLease(
   return result
 }
 
+export async function activePinnedQuotaLease(
+  db: QuotaDatabase, identity: LeaseIdentity, pin: Pick<QuotaLeaseRecord, "acquiredAt" | "renewedAt" | "expiresAt">,
+  now = Date.now(),
+) {
+  const existing = await readLeaseRow(db, identity.leaseID)
+  return !!existing && isOwnedActiveLease(existing, identity, now) && existing.acquired_at === pin.acquiredAt &&
+    existing.renewed_at === pin.renewedAt && existing.expires_at === pin.expiresAt
+}
+
 /** Compare the original lease inside the existing quota decision. No insert or refresh of a replacement. */
 export async function renewPinnedQuotaLease(
   db: QuotaDatabase, identity: LeaseIdentity,
@@ -573,9 +582,7 @@ export async function renewPinnedQuotaLease(
       window.startMs, window.endMs, pin.acquiredAt, pin.renewedAt, pin.expiresAt,
     ).first<Pick<QuotaLeaseRow, "renewed_at" | "expires_at">>()
     if (row) return { kind: "renewed", renewedAt: row.renewed_at, expiresAt: row.expires_at } as const
-    const existing = await readLeaseRow(db, identity.leaseID)
-    if (!existing || !isOwnedActiveLease(existing, identity, now) || existing.acquired_at !== pin.acquiredAt ||
-        existing.renewed_at !== pin.renewedAt || existing.expires_at !== pin.expiresAt) return { kind: "not_found" } as const
+    if (!await activePinnedQuotaLease(db, identity, pin, now)) return { kind: "not_found" } as const
     const denial = await diagnoseStatementFailure(db, identity, now)
     return denial.kind === "refused" ? denial : { kind: "unavailable" } as const
   } catch {

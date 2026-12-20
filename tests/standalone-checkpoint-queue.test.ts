@@ -21,7 +21,7 @@ test("checkpoint retry is opt-in, strict, indexed and token-acknowledged without
     const payload = { epoch: 1, claimID: operation, dueAt }
     await expect(standaloneSessionJobs(storage).schedule("checkpoint:retry", dueAt, payload))
       .rejects.toThrow("Unsupported standalone session job")
-    const jobs = standaloneSessionJobs(storage, true)
+    const jobs = standaloneSessionJobs(storage, ["checkpoint:retry"])
     for (const invalid of [
       { ...payload, extra: true }, { ...payload, epoch: 0 }, { ...payload, epoch: 1.5 },
       { ...payload, claimID: "not-uuid" }, { ...payload, dueAt: dueAt + 1 },
@@ -63,7 +63,7 @@ test("configured reader rejects a malformed persisted checkpoint before acknowle
   try {
     await provisionStandaloneConversationStorage(directory)
     opened = await openStandaloneConversationStorage(directory, "checkpoint-corrupt")
-    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction }, true)
+    const jobs = standaloneSessionJobs({ ...opened.storage, transaction: opened.transaction }, ["checkpoint:retry"])
     const at = Date.now() + 60_000
     await opened.storage.put("sessionJob:checkpoint:retry", {
       version: 1, kind: "checkpoint:retry", fn: "checkpointRetry", token: crypto.randomUUID(), time: at,

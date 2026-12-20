@@ -11,7 +11,7 @@ import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conver
 import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
 import { turnByID } from "../src/turns"
-import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { standaloneSessionJobs, type ScopedJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 
 export const OBSERVE_RETRY_MS = DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS
 
@@ -39,7 +39,7 @@ function supportedHead(head: NonNullable<ConversationState["queue"]>[number]) {
 
 async function reservedOwner(tx: KeyValueStorage, state: ConversationState, retry: StandaloneSessionWake) {
   const head = state.queue?.[0]
-  if (!head?.turnID || !supportedHead(head) || !waitingRetryOwner(state, retry)) return
+  if (!head?.turnID || !supportedHead(head) || !waitingRetryOwner(state, retry.payload.queueID)) return
   const turn = turnByID(state, head.turnID)
   if (!turn || turn.revision || turn.requestedModel) return
   const epoch = await tx.get("conversationJobEpoch")
@@ -152,9 +152,9 @@ function queueClaim(state: ConversationState): boolean {
   return state.admissionID === undefined && state.admissionStartedAt === undefined && state.turnID === undefined
 }
 
-function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWake): boolean {
+function waitingRetryOwner(state: ConversationState, queueID: string | undefined): boolean {
   const head = state.queue?.[0]
-  if (!head?.turnID || head.id !== retry.payload.queueID) return false
+  if (!head?.turnID || head.id !== queueID) return false
   const turn = turnByID(state, head.turnID)
   return turn?.state === "queued" && turn.queueID === head.id && !turn.cancellation?.requested
 }
@@ -162,20 +162,20 @@ function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWak
 // Only the opening sweep knows the previous local admission lock has retired.
 // Restore the phase atomically with reading the retry; its token and deadline
 // still govern dispatch. A dispatched prompt belongs to receipt recovery.
-export function startupWakes(storage: ConversationTransactionStorage, checkpoint = false) {
+export function startupWakes(storage: ConversationTransactionStorage, enabled: ScopedJobs = []) {
   return storage.transaction(async tx => {
-    const pending = await standaloneSessionJobs(tx, checkpoint).pending()
+    const pending = await standaloneSessionJobs(tx, enabled).pending()
     const retry = pending.find(wake => wake.kind === "admission:retry")
     if (!retry || !await embeddedOwner(tx)) return pending
     const store = new ConversationStore(tx)
     const state = await store.recoveryState()
-    if (!state.budgetReservation && queueClaim(state) && waitingRetryOwner(state, retry)) await store.advance("queued")
+    if (!state.budgetReservation && queueClaim(state) && waitingRetryOwner(state, retry.payload.queueID)) await store.advance("queued")
     return pending
   })
 }
 
-export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake, checkpoint = false) {
-  return await embeddedOwner(tx) && standaloneSessionJobs(tx, checkpoint).current(due)
+export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake, enabled: ScopedJobs = []) {
+  return await embeddedOwner(tx) && standaloneSessionJobs(tx, enabled).current(due)
 }
 
 export type ReservedDispatch = ReturnType<typeof guardedDispatch>
@@ -228,6 +228,25 @@ export async function retryAdmission(
     await jobs.schedule("admission:retry", retryAt, due.payload)
     return false
   })
+}
+
+/** Repair only standalone-owned domain work. Never revive an exhausted unknown receipt. */
+export async function repairLeaseWakes(tx: KeyValueStorage, state: ConversationState) {
+  const jobs = standaloneSessionJobs(tx)
+  const pending = await jobs.pending()
+  const queued = state.queue?.[0]
+  if (queued && supportedHead(queued) && waitingRetryOwner(state, queued.id) && !pending.some(wake => wake.kind === "admission:retry")) {
+    await jobs.schedule("admission:retry", queued.nextAttemptAt ?? Date.now(), { queueID: queued.id })
+  }
+  const owner = repairableObservation(state)
+  if (owner && !pending.some(wake => wake.kind === "turn:observe")) await jobs.observe(Date.now(), owner)
+}
+
+function repairableObservation(state: ConversationState) {
+  if (state.phase !== "running" && state.phase !== "settling") return
+  if (!state.budgetReservation?.dispatched || state.closedTurn || state.settlementError) return
+  const owner = observationOwner(state)
+  if (owner.sessionID && owner.reservationID && owner.reservationDate) return owner
 }
 
 function observationOwner(state: ConversationState) {
