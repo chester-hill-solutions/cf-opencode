@@ -137,6 +137,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+      - name: Reopen interrupted PGlite commits and migrations without transferring authority
+        timeout-minutes: 8
+        working-directory: bench/hybrid/standalone/pglite
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun --no-env-file --no-install test ./probe.test.ts ./owner.test.ts
       - name: Build, audit and rehearse the packaged Linux installer
         run: |
           set -euo pipefail
