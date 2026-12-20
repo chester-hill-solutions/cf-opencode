@@ -61,7 +61,7 @@ async function fakeUpstream(outbound: Request, step: number) {
 
 async function listener() {
   const { token, scope } = await createProviderProxyGrant("synthetic-repository", channelModel)
-  let count = 0
+  let count = 0, sends = 0
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0, maxRequestBodySize: 65536,
     async fetch(request) {
@@ -77,14 +77,48 @@ async function listener() {
       return proxyProviderRequest(new Request(endpoint, {
         method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
         body: JSON.stringify(input.upstream),
-      }), scope, { credential: async () => marker, fetch: request => fakeUpstream(request, step) })
+      }), scope, { credential: async () => marker, fetch: request => { sends++; return fakeUpstream(request, step) } })
     },
   })
   const config = providerProxyConfig(channelModel, token)
   const settings = config.providers["aboiteau-proxy"]?.settings
   if (!settings) throw new Error("Missing scoped configuration")
   settings.baseURL = "http://127.0.0.1:" + server.port + "/v1"
-  return { config, stop: () => server.stop(true), calls: () => count }
+  const reject = async (key: string, model: string) => {
+    const response = await fetch(settings.baseURL + "/chat/completions", {
+      method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+      body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "synthetic" }] }),
+    })
+    assertClean(await response.text())
+    return response.status
+  }
+  async function verifyRefusals() {
+    const other = await createProviderProxyGrant("other-repository", channelModel)
+    expect(await reject(other.token, channelModel)).toBe(401)
+    expect(await reject(token, "wrong-model")).toBe(403)
+    const expiry = scope.expiresAt
+    scope.expiresAt = Date.now() - 1
+    try { expect(await reject(token, channelModel)).toBe(403) } finally { scope.expiresAt = expiry }
+    expect(sends).toBe(0)
+  }
+  let stopping: Promise<void> | undefined
+  return { config, verifyRefusals, stop: () => stopping ??= server.stop(true), calls: () => sends }
+}
+
+async function verifyStopped(client: Awaited<ReturnType<typeof startRuntime>>["client"], root: string, signal: AbortSignal) {
+  const offline = await client.session.create({ location: { directory: root }, title: "Stopped repository broker",
+    model: { providerID: "aboiteau-proxy", id: channelModel } })
+  await client.session.prompt({ sessionID: offline.id, text: "Read the contract.", delivery: "queue" })
+  let refused = false
+  for await (const event of client.experimental.session.log({ sessionID: offline.id, after: 0, follow: true }, { signal })) {
+    assertClean(JSON.stringify(event))
+    expect(["session.step.first-token", "session.tool.success", "session.execution.succeeded"]).not.toContain(event.type)
+    if (event.type === "session.retry.scheduled" || event.type === "session.execution.failed") {
+      refused = true
+      break
+    }
+  }
+  expect(refused).toBe(true)
 }
 
 async function run(directory: string) {
@@ -95,6 +129,7 @@ async function run(directory: string) {
   await checkout(root, source, "aboiteau/broker/contract")
   const local = await listener()
   try {
+    await local.verifyRefusals()
     assertClean(JSON.stringify(local.config))
     const signal = AbortSignal.timeout(40_000)
     const runtime = await startRuntime({ home, root, config: local.config, signal })
@@ -105,6 +140,9 @@ async function run(directory: string) {
       await client.session.prompt({ sessionID, text: "Change the contract to mills.", delivery: "queue" })
       await client.session.wait({ sessionID }, { signal })
       await verifyHistory(client, sessionID)
+      expect(local.calls()).toBe(3)
+      await local.stop()
+      await verifyStopped(client, root, signal)
     } finally { await runtime.close() }
     expect(local.calls()).toBe(3)
     expect(await readFile(join(root, path), "utf8")).toBe(edited + "\n")
@@ -113,6 +151,7 @@ async function run(directory: string) {
     })
     if (archive.exitCode !== 0 || !archive.stdout.includes(edited) || !archive.stdout.includes("home/")) throw new Error("Archive unavailable")
     expect(archive.stdout.includes(marker)).toBe(false)
+    console.log("Repository broker loopback: rejects 0 sends; read/patch/finish 3; stopped broker no completion or additional send")
   } finally { await local.stop() }
 }
 
