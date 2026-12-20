@@ -98,10 +98,17 @@ async function makeSource(scratch, plan) {
   return { receipt, snapshot, captured, initial }
 }
 
-// Read only the original operation, never the latest effect or workspace HEAD.
-async function readJoinedReceipt(authority, identity, binding, pin) {
+// Current independent-reader authorization is checked before any raw receipt
+// lookup, and again before returning it. This is distinct from verdict review.
+async function readJoinedReceipt(authority, identity, binding, pin, access) {
+  const authorizeRead = () => {
+    if (!access.reviewer || access.reviewer === identity.agentID || access.principal !== access.reviewer || access.currentReviewer() !== access.reviewer ||
+        access.scope !== identity.key) throw new Error("Evidence read denied")
+  }
+  authorizeRead()
   const operationID = identity.turnID + ":patch_contract"
   const operation = await authority.readOperationReceipt(operationID, identity.key)
+  authorizeRead()
   assert.equal(operation.settled, true)
   const { retirement, effects } = operation
   assert.equal(retirement?.released, true)
@@ -136,6 +143,7 @@ async function readJoinedReceipt(authority, identity, binding, pin) {
   assert.deepEqual(observed.result, usage.result)
   for (const field of ["input", "output", "costUSD"]) assert.equal(observed.result[field], effect.lookup[field])
   assert.equal(adapter.counters().dispatches, 0)
+  authorizeRead()
   return { operation, selection, check, source: { snapshot, captured: Buffer.from(patch, "base64") }, costUSD: observed.result.costUSD }
 }
 
@@ -423,18 +431,53 @@ export async function runJoinedP0Proof() {
     authority = await openFencedAuthority(fenceDir, { scope: fence.scope, expectedMinimumGeneration: fenceEvidence.successorGeneration })
     const before = await authority.readSettingsRows()
     assert.equal([...before.keys()].filter(key => key.startsWith("usage-source:")).length, 1)
-    const read = (store = authority) => readJoinedReceipt(store, identity, receipt, pin)
+    let currentEvidenceReader = reviewSelection.reviewer
+    let rawReceiptReads = 0
+    const read = (principal = reviewSelection.reviewer, scope = identity.key, store = authority) => {
+      const counted = {
+        scope: store.scope,
+        read: task => store.read(task),
+        getEffect: (...args) => store.getEffect(...args),
+        readOperationReceipt(...args) {
+          rawReceiptReads++
+          return store.readOperationReceipt(...args)
+        },
+      }
+      return readJoinedReceipt(counted, identity, receipt, pin, {
+        principal, scope, reviewer: reviewSelection.reviewer,
+        currentReviewer: () => currentEvidenceReader,
+      })
+    }
+    await assert.rejects(read(identity.agentID, identity.key), /Evidence read denied/)
+    await assert.rejects(read(reviewSelection.reviewer, "foreign-conversation"), /Evidence read denied/)
+    currentEvidenceReader = undefined
+    await assert.rejects(read(reviewSelection.reviewer, identity.key), /Evidence read denied/)
+    currentEvidenceReader = reviewSelection.reviewer
+    assert.equal(rawReceiptReads, 0, "foreign, revoked and wrong-scope readers must be denied before loading the receipt")
+    const deniedRawReads = rawReceiptReads
+    const retained = await read()
+    assert.equal(rawReceiptReads, 1, "authorized read loads the original retained receipt once")
+    const authorizedReadsBeforeVerdict = rawReceiptReads - deniedRawReads
+    await assert.rejects(read(reviewSelection.reviewer, identity.key, {
+      ...authority,
+      async readOperationReceipt(...args) {
+        const row = await authority.readOperationReceipt(...args)
+        currentEvidenceReader = undefined
+        return row
+      },
+    }), /Evidence read denied/)
+    currentEvidenceReader = reviewSelection.reviewer
+    const { operation, selection, source, check, costUSD } = retained
+    assert.equal(backup.checkpoint.revisionID, selection.revisionID)
+    assert.notEqual(later, selection.revisionID)
+    assert.equal(digest(source.captured), check.patch, "authorized read returns the selected bytes after the competing commit")
     // Hide only the Settings source. A committed effect and retirement are insufficient.
-    await assert.rejects(read({
+    await assert.rejects(read(reviewSelection.reviewer, identity.key, {
       ...authority,
       read: task => authority.read(tx => task({
         ...tx, get: key => key.includes("usage-source:") ? undefined : tx.get(key),
       })),
     }), /Missing or inconsistent usage source/)
-    const retained = await read()
-    const { operation, selection, source, check, costUSD } = retained
-    assert.equal(backup.checkpoint.revisionID, selection.revisionID)
-    assert.notEqual(later, selection.revisionID)
     const associationsBefore = await admitted.client.associations()
     const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, check)
     const decision = await reviewRecoveredPatch(read, reviewSelection, source.captured)
@@ -447,6 +490,7 @@ export async function runJoinedP0Proof() {
     assert.deepEqual(await admitted.client.associations(), associationsBefore)
     assert.deepEqual(await read(), retained)
     assert.deepEqual(await authority.readSettingsRows(), before)
+
     await authority.close()
     authority = undefined
 
@@ -706,6 +750,13 @@ export async function runJoinedP0Proof() {
       codingDecision: {
         ...decision, changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
         historicalRevision: history.revisionID !== pendingCandidate, historicalVerdict: history.verdict,
+      },
+      independentRead: {
+        authorized: true, selectedRevision: selection.revisionID, laterRevision: later,
+        originalBytesMatch: digest(source.captured) === check.patch,
+        foreignDenied: true, revokedDenied: true, wrongScopeDenied: true,
+        deniedRawReads, authorizedReadsBeforeVerdict,
+        noDispatchOrWrite: recovery.recoveryWrites === 0 && operation.effects[0].result.dispatches === 1,
       },
       check: { checker: check.checker, pass: check.pass, signed: true, tree: check.tree,
         workspace: check.workspace, patch: check.patch },

@@ -9,6 +9,11 @@ export interface JoinedP0Proof {
     verdict: string; reviewer: string; grantsAuthority: false; changedCriteriaRefused: true
     changedBytesRefused: true; revokedVerifierRefused: true; historicalRevision: true; historicalVerdict: string
   }
+  independentRead: {
+    authorized: true; selectedRevision: string; laterRevision: string; originalBytesMatch: true
+    foreignDenied: true; revokedDenied: true; wrongScopeDenied: true; deniedRawReads: 0
+    authorizedReadsBeforeVerdict: number; noDispatchOrWrite: true
+  }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
     settlement: { operationID: string; costUSD: number; date: string; sourceID: string }

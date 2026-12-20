@@ -25,6 +25,11 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
     changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
     historicalRevision: true, historicalVerdict: "accept",
   })
+  expect(proof.independentRead).toMatchObject({
+    authorized: true, selectedRevision: proof.selection.revisionID, laterRevision: proof.headAfterAdvance,
+    originalBytesMatch: true, foreignDenied: true, revokedDenied: true, wrongScopeDenied: true,
+    deniedRawReads: 0, authorizedReadsBeforeVerdict: 1, noDispatchOrWrite: true,
+  })
   expect(proof.recovery).toMatchObject({
     status: "committed", recoveryWrites: 0, repeatedStable: true, freshProcess: true,
   })
