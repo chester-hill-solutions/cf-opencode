@@ -1,14 +1,17 @@
 # Aboiteau
 
-**Aboiteau is an open-source, API-first platform for delegating work to AI agents.**
-You own the work across clients and beyond an agent’s session. Set permissions
-and budgets, follow progress, and review the results and costs before deciding
-whether to accept a change.
+**Delegate the work. Keep control of the outcome.**
 
-Ask one agent to [fix a retry bug](#check-the-retry-fix). The test for
-a timed-out page load passes. But could a retry charge a customer twice?
-Reopen the same conversation, ask for a simulated payment test and check what
-the extra work cost. Look for two page requests and just one payment attempt.
+You ask an AI agent to [fix a retry bug](#check-the-retry-fix), close your
+laptop and come back to “Done.” What changed? What did you authorize?
+What did it cost? Is it safe to ship, or could a timeout charge a customer
+twice?
+
+With Aboiteau, set a budget and choose which commands need approval before
+you step away. Reopen the same conversation from another authorized tool.
+If the agent only tested page loads, ask for a simulated payment test.
+In Work, review the diff and reported cost, then check the test results:
+two page requests, just one payment attempt. You decide whether to publish.
 
 [Start here: can I stand behind this work?](START-HERE.md) ·
 [MIT license](LICENSE) · [Inspect and reproduce vendored packages](tools/vendor/PROVENANCE.md)
@@ -25,9 +28,9 @@ the extra work cost. Look for two page requests and just one payment attempt.
 
 ## What it is
 
-Aboiteau keeps a durable record of work for individuals and small teams.
+Aboiteau is an open-source, API-first platform for individuals and small teams.
 You or someone on your team runs the service and controls its integrations.
-Choose a provider and model, then set limits on what the agent can do and
+Start with one agent, choose a provider and limit what the agent can do and
 spend. When you close the client, the conversation keeps your request,
 pending questions, approvals, results and recorded costs.
 
