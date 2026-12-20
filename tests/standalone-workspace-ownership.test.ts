@@ -256,6 +256,7 @@ test("composer ownership guard limits concurrent edits to one head and retains e
     expect(statuses).toEqual(["committed", "conflict"])
     const winner = first.status === "committed" ? first : second
     const conflict = first.status === "conflict" ? first : second
+    const conflictText = conflict === first ? "winner\n" : "loser\r\n"
     const winnerRevision = winner.revisionID
     if (typeof winnerRevision !== "string") throw new Error("missing committed revision")
     expect(winnerRevision).not.toBe(conflict.candidateRevision)
@@ -263,7 +264,7 @@ test("composer ownership guard limits concurrent edits to one head and retains e
     expect(await invoke(workspaceToolNames.read, {
       revisionID: winnerRevision, path: "README.md",
     }, "read-winner")).toMatchObject({
-      revisionID: winnerRevision, path: "README.md", executable: true,
+      revisionID: winnerRevision, path: "README.md", executable: true, text: winner === first ? "winner\n" : "loser\r\n",
     })
 
     const writesAfterConflict = stow.writes()
@@ -279,13 +280,12 @@ test("composer ownership guard limits concurrent edits to one head and retains e
     expect(stow.writes()).toBe(writesAfterConflict)
     expect(await invoke(workspaceToolNames.read, {
       revisionID: conflict.candidateRevision, path: "README.md",
-    }, "read-candidate")).toMatchObject({ text: "loser\r\n", executable: true })
+    }, "read-candidate")).toMatchObject({ text: conflictText, executable: true })
     const discarded = await invoke(workspaceToolNames.discard, {
       candidateRevision: conflict.candidateRevision,
     }, "discard")
     expect(discarded).toEqual({ ...inspected, status: "discarded" })
     expect(stow.writes()).toBe(writesAfterConflict)
-    const conflictText = conflict === first ? "winner\n" : "loser\r\n"
     const conflictID = conflict === first ? "call-winner" : "call-loser"
     const replay = await invoke(workspaceToolNames.edit, {
       expectedRevision: baseRevision,

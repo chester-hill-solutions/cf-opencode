@@ -43,12 +43,16 @@ jobs:
       - run: bun install --cwd runtime/opencode --frozen-lockfile
       - name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
+      - name: Observe rootless UID mapping and cgroup controllers without launching
+        run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check read-only discovery when local rootless Podman is available
         run: |
-          if ! bun --no-env-file --no-install -e 'import { requireRootlessPodman } from "./scripts/standalone-podman-discovery"; await requireRootlessPodman()'; then
-            echo "::notice::Rootless Podman unavailable or preflight failed; discovery unqualified"
+          probe=$(bun --no-env-file --no-install -e 'import { rootlessPreflight } from "./scripts/standalone-podman-discovery"; console.log(await rootlessPreflight())')
+          test -n "$probe"
+          if [ "$probe" != ready ]; then
+            echo "::notice::Rootless Podman unsupported: $probe; discovery unqualified"
             exit 0
           fi
           /usr/bin/podman --version
