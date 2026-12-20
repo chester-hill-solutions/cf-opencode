@@ -21,7 +21,7 @@ export const accountingPolicyConfig = [
 
 export function accountingRuntime(messages: (promptID: string) => UsageLogMessage[], fault?: "lose-reply" | "refuse-session") {
   const prompts: string[] = []
-  const context = () => prompts.length ? messages(prompts[0]) : []
+  const context = () => prompts[0] ? messages(prompts[0]) : []
   const fixed = new Map<string, unknown>([
     ["/status", { initialized: true }], ["/start", accountingPolicyStart], ["/configure", { ok: true }],
     ["/api/config", accountingPolicyConfig], ["/api/session", { data: { id: "ses_1" } }],
