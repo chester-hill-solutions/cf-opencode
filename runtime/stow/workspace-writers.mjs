@@ -3,7 +3,7 @@ import {
   decoder, digest, equal, fail, hex, isRecord, jsonBytes, normalizedEdits,
 } from "./workspace-format.mjs"
 import {
-  currentRevision, encodeHead, getHead, isMissingObject, isPrecondition, makeManifest, readManifest,
+  assertWorkspacePublisher, currentRevision, encodeHead, getHead, isMissingObject, isPrecondition, makeManifest, readManifest,
   readWorkspaceRevision, stageRevision, validateManifest, validateNativePublication, validateWriterState,
   verifiedAncestry, verifyRevisionBlobLengths,
 } from "./workspace-core.mjs"
@@ -45,8 +45,9 @@ async function mutateWriterState(api, mutate) {
     const decision = mutate(state, head)
     if (!decision.changed) return { ...decision, head }
     validateWriterState(state)
+    const nextHead = encodeHead(api, head.revisionID, state)
     try {
-      await api.put(HEAD_KEY, encodeHead(head.revisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+      await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
       return { ...decision, head: { ...head, writers: state } }
     } catch (error) {
       if (isPrecondition(api, error)) continue
@@ -145,8 +146,9 @@ async function settledNativeReservation(api, request) {
 
 async function writeWriterReservation(api, head, state, result) {
   validateWriterState(state)
+  const nextHead = encodeHead(api, head.revisionID, state)
   try {
-    await api.put(HEAD_KEY, encodeHead(head.revisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+    await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
     return result
   } catch (error) {
     if (isPrecondition(api, error)) return undefined
@@ -187,6 +189,7 @@ async function readCancelObject(api, prefix, request, { withResult = false } = {
 }
 
 async function persistCancelObject(api, prefix, request, result = undefined) {
+  assertWorkspacePublisher(api, (await getHead(api)).writers)
   const record = cancelRecord(request, result)
   const bytes = jsonBytes(record)
   try {
@@ -552,8 +555,9 @@ async function fastPublishLightCandidate(api, request, candidate) {
   state.completed.push({ request: writerRequestFields(request), fence, result, stopEvidenceSHA256: null, outputFilesSHA256: null })
   if (state.completed.length > WRITER_MAX_RECEIPTS) state.completed.splice(0, state.completed.length - WRITER_MAX_RECEIPTS)
   validateWriterState(state)
+  const nextHead = encodeHead(api, request.candidateRevisionID, state)
   try {
-    await api.put(HEAD_KEY, encodeHead(request.candidateRevisionID, state), { ifMatch: head.etag, contentType: "application/json" })
+    await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
     return result
   } catch (error) {
     if (isPrecondition(api, error)) return undefined
@@ -581,7 +585,7 @@ async function commitOwnedLightCandidate(api, owner, candidate) {
       if (relation === "parent-behind") return writerPublicResult(owner, "conflict", head.revisionID)
       return writerPublicResult(owner, "unknown", head.revisionID)
     }
-    const nextHead = encodeHead(owner.candidateRevisionID, head.writers)
+    const nextHead = encodeHead(api, owner.candidateRevisionID, head.writers)
     try {
       await api.put(HEAD_KEY, nextHead, { ifMatch: head.etag, contentType: "application/json" })
       return writerPublicResult(owner, "committed")
@@ -737,6 +741,7 @@ async function persistFailureMarker(api, request, fence, proof) {
 }
 
 async function persistNativeFailureRecord(api, record) {
+  assertWorkspacePublisher(api, (await getHead(api)).writers)
   const bytes = jsonBytes(record)
   try {
     await api.put(WRITER_FAILURE_PREFIX + record.request.jobID, bytes, { ifNoneMatch: "*", contentType: "application/json" })

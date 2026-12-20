@@ -34,7 +34,9 @@ function validateNativePublication(value, manifest) {
 }
 
 function validateWriterState(value) {
-  if (!isRecord(value) || Object.keys(value).length !== 5 || value.schemaVersion !== WRITER_VERSION ||
+  const pinned = isRecord(value) && Object.hasOwn(value, "publisher")
+  if (!isRecord(value) || Object.keys(value).length !== (pinned ? 6 : 5) || (pinned && !validPublisher(value.publisher)) ||
+    value.schemaVersion !== WRITER_VERSION ||
     !Number.isSafeInteger(value.nextFence) || value.nextFence < 1 ||
     !(value.owner === null || validWriterEntry(value.owner, { owner: true })) ||
     !Array.isArray(value.queue) || value.queue.length > WRITER_MAX_QUEUE || value.queue.some(entry => !validWriterEntry(entry)) ||
@@ -60,8 +62,62 @@ function validateWriterState(value) {
   return value
 }
 
-function encodeHead(revisionID, writers) {
+// Only the trusted host with the raw object client may transfer ownership.
+// A writer handle never adopts a newer publisher by rereading HEAD on retry.
+const publishers = new WeakMap()
+
+function validPublisher(value) {
+  return isRecord(value) && Object.keys(value).length === 2 &&
+    Number.isSafeInteger(value.epoch) && value.epoch > 0 &&
+    typeof value.nonce === "string" && WRITER_UUID.test(value.nonce)
+}
+
+function samePublisher(a, b) {
+  return a?.epoch === b?.epoch && a?.nonce === b?.nonce
+}
+
+export function assertWorkspacePublisher(api, writers) {
+  if (!samePublisher(publishers.get(api), writers.publisher)) fail("workspace publisher is stale")
+}
+
+function encodeHead(api, revisionID, writers) {
+  assertWorkspacePublisher(api, writers)
   return jsonBytes({ schemaVersion: WORKSPACE_VERSION, revisionID, writers })
+}
+
+/** Call once under exclusive host authority, before admitting writes.
+ * Never retry a contested takeover against a freshly observed ETag. */
+export async function acquireWorkspacePublisher(api) {
+  if (publishers.has(api)) fail("publisher handles cannot transfer ownership")
+  let head
+  try { head = await getHead(api) }
+  catch (error) { if (!isMissingObject(error)) throw error }
+  const publisher = { epoch: (head?.writers.publisher?.epoch ?? 0) + 1, nonce: crypto.randomUUID() }
+  if (!validPublisher(publisher)) fail("workspace publisher epoch exhausted")
+  const handle = {
+    get: key => api.get(key),
+    put: (key, data, options) => {
+      if (key === HEAD_KEY && (!(options?.ifMatch || options?.ifNoneMatch === "*") ||
+        !samePublisher(validateHead(data).writers.publisher, publisher))) {
+        fail("invalid publisher write")
+      }
+      return api.put(key, data, options)
+    },
+    precondition: error => isPrecondition(api, error),
+  }
+  publishers.set(handle, publisher)
+  if (!head) return handle
+  // Preserve pending reservations for inspection and recovery; takeover never releases them.
+  const data = encodeHead(handle, head.revisionID, { ...head.writers, publisher })
+  try {
+    await api.put(HEAD_KEY, data, { ifMatch: head.etag, contentType: "application/json" })
+  } catch (error) {
+    if (isPrecondition(api, error)) fail("workspace changed during publisher takeover")
+    // Lost ACK: require the exact proposed bytes, never issue a second PUT.
+    const observed = await api.get(HEAD_KEY)
+    if (!equal(observed.data, data) || !observed.etag || observed.etag === head.etag) throw error
+  }
+  return handle
 }
 
 function decodeJSON(value) {
@@ -346,7 +402,10 @@ async function verifiedAncestry(api, headRevision, candidateRevision, parentRevi
 }
 
 async function publish(api, candidate, condition) {
-  const head = jsonBytes({ schemaVersion: WORKSPACE_VERSION, revisionID: candidate.revisionID })
+  const publisher = publishers.get(api)
+  const head = publisher
+    ? encodeHead(api, candidate.revisionID, { ...emptyWriterState(), publisher })
+    : jsonBytes({ schemaVersion: WORKSPACE_VERSION, revisionID: candidate.revisionID })
   try {
     await api.put(HEAD_KEY, head, { ...condition, contentType: "application/json" })
     return { status: "committed", ...candidate }
