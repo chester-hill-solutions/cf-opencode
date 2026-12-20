@@ -738,8 +738,10 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     expect(await collector(route + "/freshness", undefined)).toMatchObject({ status: "current" })
     return { claim: result, source: await collector(route + "/source", undefined) }
   })
-  const complete = await checkCompletion(claimed, source)
+  // Evict with the durable claim outstanding, before a long external check
+  // can let workerd retire the idle actor on its own.
   await evictDurableObject(stub)
+  const complete = await checkCompletion(claimed, source)
   const successor = await runInDurableObject(stub, async (instance, { storage }) => {
     const { collector, port, store, dispatcher } = checkHost(instance, storage, fixture)
     expect((await collector("claim", claimRequest)).claim).toEqual(claimed)
