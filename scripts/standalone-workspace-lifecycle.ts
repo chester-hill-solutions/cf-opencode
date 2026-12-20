@@ -109,7 +109,7 @@ async function ensurePendingIndex(tx: Tx): Promise<void> {
   await tx.put(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY, { version: 1 })
 }
 
-async function requirePendingIndex(tx: Tx): Promise<void> {
+export async function requirePendingIndex(tx: Tx): Promise<void> {
   if (!validPendingIndexMeta(await tx.get<unknown>(WORKSPACE_LIFECYCLE_PENDING_INDEX_META_KEY))) {
     throw new Error("Workspace lifecycle pending index metadata is missing or malformed")
   }

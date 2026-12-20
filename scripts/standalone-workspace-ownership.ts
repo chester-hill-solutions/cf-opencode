@@ -14,8 +14,7 @@
 //
 // This is local synthetic product-runtime wiring only. It does not create a
 // deployed controller, transfer authority, or replace #456/#455/#452/#459.
-import type { KeyValueStorage } from "../src/state"
-import type { StandaloneConversationStorage } from "./standalone-conversation-storage"
+import type { StandaloneConversationStorage, StandaloneConversationTransaction } from "./standalone-conversation-storage"
 import type { StandaloneLedgerTransaction as Tx } from "./standalone-workspace-ledger"
 import { StandaloneLedgerStaleGenerationError, type StandaloneLedgerFence } from "./standalone-workspace-ledger"
 import {
@@ -175,10 +174,9 @@ async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: W
 
 /** Check the existing binding inside the same scoped transaction as the write.
  * This never acquires ownership or binds a turn on behalf of the caller. */
-export function boundWorkspaceTransaction(handle: StandaloneConversationStorage) {
-  const fence = handle.fence
+export function boundWorkspaceTransaction(handle: StandaloneConversationStorage, fence = handle.fence) {
   return async <T>(turn: WorkspaceOwnershipTurn, generation: string, current: () => boolean,
-    run: (tx: KeyValueStorage) => Promise<T>) => handle.transaction(async tx => {
+    run: (tx: StandaloneConversationTransaction) => Promise<T>) => handle.transaction(async tx => {
     const owner = await requireBinding(tx, fence, turn)
     if (owner.state !== "active" || generation !== String(fence.generation)) throw new WorkspaceOwnershipBindingError()
     return run(tx)

@@ -5,6 +5,31 @@ arm64, Bun 1.4.4. Only disposable local processes, synthetic identities,
 session replies and amounts. No provider or hosted execution. The
 [roadmap](../roadmap.md#hybrid-execution) retains all release decisions.
 
+## #487 · Offline standalone workspace checkpoint
+
+`bun test tests/standalone-checkpoint.test.ts` exercises the [writer](../../scripts/standalone-checkpoint.ts).
+A trusted offline caller supplies an already bound session, turn and operation,
+a scoped standalone ledger lease, the exclusive local workspace object API,
+a trusted `readWorkspaceCheckpoint` pin and a nonextractable AES-GCM key.
+The caller must fence all source writers through the same ledger. The writer
+cannot establish exclusion against an unrelated process mutating the source.
+
+The writer holds the conversation transaction while checking the active owner,
+idle state and pending index, exporting the selected revision and ancestors,
+and writing a fresh encrypted object to a **different** private SQLite directory.
+It uses the `put`/`head`/`get` subset of #465's `ArchiveRepository`. The local
+adapter uses the ciphertext digest as version. Readback must match size and
+digest, decrypt and pass `verifyWorkspaceSnapshot` against the original pin.
+The source head must still match before the receipt replaces the previous one.
+An interruption can leave an unreferenced immutable object. No pruning here.
+
+This is a workspace-only logical set (16 objects, 1 MiB aggregate backup limit,
+2 MiB encrypted object cap). It is not a split runtime/session checkpoint.
+No key is exported or persisted by the writer. The test retains its generated
+key in process across database reopen. Independent key recovery, host-selected
+source/key provisioning, quota, durable retry production and dispatch remain
+open. `checkpoint:retry` stays unsupported.
+
 ## Reproduce from frozen root and runtime dependencies
 
 ```sh
