@@ -360,11 +360,11 @@ export function providerDispatch(
 ) {
   const principal = parseConversationKey(conversationID)
   let current: ReturnType<typeof bind> | undefined
-  function bind(sessionID: string, operationID: string) {
+  function bind(sessionID: string, operationID: string, reservationDate: string) {
     let consumed = false
     const active = () => live() && current === grant
     const grant = {
-      conversationID, operationID, generation, active,
+      conversationID, operationID, reservationDate, generation, active,
       async claim(scope: ScopedProviderCall) {
         if (scope.audience !== "provider" || !principal || !active() || consumed || scope.conversationID !== conversationID ||
             scope.operationID !== operationID || scope.revision !== generation ||
@@ -374,7 +374,7 @@ export function providerDispatch(
           const state = await new ConversationStore(tx).get()
           return Boolean(activeProviderTurn(state) &&
             (state.phase === "running" || state.phase === "admitting") && state.sessionID === sessionID &&
-            state.budgetReservation?.dispatched && state.budgetReservation.date &&
+            state.budgetReservation?.dispatched && state.budgetReservation.date === reservationDate &&
             state.budgetReservation.reservationID === operationID &&
             await embeddedOwner(tx))
         }, active)
@@ -383,7 +383,9 @@ export function providerDispatch(
     return Object.freeze(grant)
   }
   return {
-    issued(sessionID: string, operationID: string) { current = bind(sessionID, operationID) },
+    issued(sessionID: string, operationID: string, date?: string) {
+      current = date ? bind(sessionID, operationID, date) : undefined
+    },
     current: () => live() ? current : undefined,
   }
 }

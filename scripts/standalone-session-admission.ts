@@ -428,9 +428,9 @@ async function createSessionHost(
   const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
   const provider = providerDispatch(options.conversationID, fence.generation, () => !state.closed,
     (read, active) => handle.transaction(read, active, fence))
-  const prompt = async (sessionID: string, text: string, operationID: string) => {
+  const prompt: ConversationAdmissionsOptions["prompt"] = async (...[sessionID, text, operationID, , date]) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
-    provider.issued(sessionID, operationID)
+    provider.issued(sessionID, operationID, date)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
@@ -620,7 +620,7 @@ async function createSessionHost(
       if ((await options.openCode.getSession(sessionID)).id !== sessionID) return false
       const baseline = await sessions.baseline(sessionID)
       if (!await budget.markDispatched(claim.hold, baseline, { queueID: claim.head.id })) return false
-      await prompt(sessionID, claim.head.text, claim.hold.reservationID)
+      await prompt(sessionID, claim.head.text, claim.hold.reservationID, "http", claim.hold.date)
     } catch {
       // Before the marker, keep the retry. After it, only observation may reconcile.
       return false
