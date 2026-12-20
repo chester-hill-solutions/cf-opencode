@@ -98,11 +98,12 @@ let primaryFailure
 let cleanupFailure
 const initialManifest = productMode || eventMode || ownerMode ? await sourceManifest() : undefined
 
-async function makeNativeBaseSnapshot() {
+async function makeNativeBaseSnapshot(writer = true) {
   const { workspaceCheckObjectOID, verifyWorkspaceCheckSnapshot } = await import("../../../src/workspace-check-snapshot.ts")
   const interruptionDelay = nativeInterruptionMode ? "  await Bun.sleep(45_000)\n" : ""
   const testSource = `import { test, expect } from "bun:test"\nimport { readFileSync, writeFileSync } from "node:fs"\ntest("authorized native result", async () => {\n${interruptionDelay}  writeFileSync("native-result.txt", "native collector proof\\n")\n  expect(readFileSync("native-result.txt", "utf8")).toBe("native collector proof\\n")\n})\n`
-  const files = [{ path: "README.md", data: "standalone seeded base\n" }, { path: "native-writer.test.ts", data: testSource }]
+  const files = [{ path: "README.md", data: "standalone seeded base\n" }]
+  if (writer) files.push({ path: "native-writer.test.ts", data: testSource })
   const binding = { schemaVersion: 1, bindingID: randomUUID(), status: "bound", repository: "https://github.com/example/portable-native-fixture",
     baseBranch: "main", workingBranch: "agent/portable-native-fixture", baseCommit: "0".repeat(40) }
   const objects = []
@@ -157,7 +158,7 @@ if (primaryFailure) throw primaryFailure
 if (cleanupFailure) throw cleanupFailure
 
 async function verifyWorkspace() {
-  const nativeBase = nativeWriterMode ? await makeNativeBaseSnapshot() : undefined
+  const nativeBase = nativeWriterMode || mode === "--product" ? await makeNativeBaseSnapshot(nativeWriterMode) : undefined
   const scope = parseImportScope({
     schemaVersion: 1,
     tenantID: "portable-opencode-tenant",
@@ -178,7 +179,7 @@ async function verifyWorkspace() {
   startedServices.push(managedStow)
   const api = stowWorkspaceObjectAPI(managedStow.readiness)
   const baseFiles = [{ path: "README.md", data: "standalone seeded base\n" },
-    ...(nativeBase ? [{ path: "native-writer.test.ts", data: nativeBase.testSource }] : [])]
+    ...(nativeWriterMode ? [{ path: "native-writer.test.ts", data: nativeBase.testSource }] : [])]
   const base = await createWorkspace(api, baseFiles, randomUUID())
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
@@ -211,17 +212,10 @@ async function verifyWorkspace() {
     } else if (nativeWriterMode && nativeBase) {
       const { getOfflineQemuIdentity, PINNED_CHECKER_IMAGE } = await import("../vm/run.ts")
       const { StowNativeWriterHost } = await import("../../../src/conversation/stow-native-writer.ts")
-      const { StowWorkspaceCheckSource } = await import("../../../src/stow-workspace-check-source.ts")
+      const { checkSource } = await import("./selected-check.mjs")
       const identity = await getOfflineQemuIdentity("hvf")
       const binding = nativeBase.snapshot.workspaceRepository
-      const source = new StowWorkspaceCheckSource({
-        head: async () => (await readWorkspaceHead(api)).revisionID,
-        async read(revisionID) {
-          const revision = await readWorkspaceRevision(api, revisionID)
-          return { ...revision, files: revision.files.map(({ path, mode, data }) => ({ path, mode, data })) }
-        },
-        base: async () => ({ revisionID: baseRevision, snapshot: JSON.parse(nativeBase.snapshot.canonicalJSON) }),
-      })
+      const source = checkSource(api, nativeBase, baseRevision)
       const collectorID = randomUUID(), collectorRoot = join(providerState, "native-collector")
       const runningCollectors = new Map()
       let proofAckDropped = false
@@ -318,7 +312,7 @@ async function verifyWorkspace() {
         onWait(interrupted) { product.interrupted = interrupted },
       })
     } else {
-      product = await productSessionEpisode(providerState, workspaceRoot, () => client)
+      product = await productSessionEpisode(providerState, workspaceRoot, () => client, undefined, undefined, nativeBase.binding)
     }
     delete baseEnvironment.PORTABLE_ADMISSION
     if (!lockedProductMode) {
@@ -501,6 +495,10 @@ async function verifyWorkspace() {
       const nativeRead = await readWorkspaceFile(api, editedHead.revisionID, "native-result.txt")
       assert.equal(new TextDecoder().decode(nativeRead.data), "native collector proof\n")
     }
+    const recoverCheck = mode === "--product" ? await (await import("./selected-check.mjs")).selectedCheck({
+      api, base: nativeBase, baseRevision, selected: finalPayload.revisionID,
+      directory: join(temporaryRoot, "selected-check"), imageID: process.argv[5],
+    }) : undefined
     const completedMessageID = finalAssistant.id
     await stopServer()
     const firstReceiptCheck = await assertCommittedEdit({ operationID, sessionID: session.id, expectedRevision: baseRevision,
@@ -585,6 +583,7 @@ async function verifyWorkspace() {
         baseReadAfterRestartSHA256: createHash("sha256").update(baseRead.data).digest("hex"),
         editedReadAfterRestartSHA256: createHash("sha256").update(restartedEdit.data).digest("hex"),
         editReceipt: restartedReceiptCheck,
+        selectedCheck: await recoverCheck?.(),
       },
       sourceManifest: manifest,
     }
@@ -695,7 +694,7 @@ async function startServer() {
       await Promise.allSettled([stdoutTask, stderrTask])
       throw new Error(`OpenCode exited with status ${server.exitCode}`)
     }
-    if (await client.session.list().then(() => true, () => false)) return client
+    if (await client.session.list({ location: { directory: workspaceRoot } }).then(() => true, () => false)) return client
     await Bun.sleep(100)
   }
   throw new Error("OpenCode startup timed out")
@@ -747,6 +746,7 @@ async function sourceManifest() {
   ]
   const base = [
     ...launch,
+    ...(nativeWriterMode || mode === "--product" ? ["bench/hybrid/standalone/selected-check.mjs", "scripts/workspace-check-docker.ts", "src/stow-workspace-check-source.ts"] : []),
     ...(ownerMode ? ["bench/hybrid/standalone/portable-owner-interruption.mjs", "bench/hybrid/storage/workspace-lifetime.ts"] : []),
     ...(lockedSource ? ["bench/hybrid/standalone/portable-locked-turn.mjs", "bench/hybrid/standalone/portable-turn-controller.mjs",
       "bench/hybrid/storage/locked-owner.mjs", "bench/hybrid/standalone/pglite/owner.ts", "bench/hybrid/standalone/pglite/postgres-kv.ts",

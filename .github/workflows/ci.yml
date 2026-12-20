@@ -68,6 +68,13 @@ jobs:
           # SHA-256 of bin/stow-s3 from the frozen 0.4.4 Linux x64 package.
           bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
             "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --locked-turn-product
+      - name: Reconnect and cancel an offline checker on the selected Stow edit
+        timeout-minutes: 5
+        run: |
+          docker build --platform linux/amd64 -f runtime/check/Dockerfile -t selected-check .
+          stow="$(cd bench/hybrid/storage && bun --no-env-file --no-install -e 'import { resolveStowBinary } from "@chester-hill-solutions/stow-s3"; console.log(resolveStowBinary())')"
+          bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
+            "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --product "$(docker image inspect selected-check --format '{{.Id}}')"
       - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
         run: bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts
       - name: Run the local CI gate
