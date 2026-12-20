@@ -12,6 +12,7 @@ import { agentApi } from "./agent-api"
 import {
   checkAccess, checkCodeAccess, connectionFailure, returnMessage, startAuthorization, validated, validatedCode,
 } from "./github-access"
+import { GithubConsentPanel } from "./github-consent-panel"
 
 export type GithubEdit = "app" | "token" | "disconnect" | "code" | "code-disconnect"
 type Props = {
@@ -494,6 +495,7 @@ function CodeSection({ props, name }: { props: Props; name: string }) {
 function Panel({ props, name }: { props: Props; name: string }) {
   return <>
     <MetadataSection props={props} name={name} />
+    <GithubConsentPanel disabled={props.disabled} name={name} />
     <CodeSection props={props} name={name} />
   </>
 }

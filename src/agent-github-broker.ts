@@ -3,9 +3,11 @@ import { createCredentialOperation, type Vault } from "@chester-hill-solutions/v
 import {
   currentGithubAccess, githubBrokerPrefix, githubBrokerURL, githubCodeBrokerURL, githubRefusal, githubResponse, type GithubCommand, type GithubConnection,
 } from "./agent-github"
+import { githubConsentBrokerURL } from "./agent-credential-consent"
 import { handleGithubCodeCommand } from "./agent-github-code-broker"
+import { handleGithubConsentBroker, inspectGrant, type StoredGithubConnection } from "./agent-github-consent-broker"
 import { beginGithubFlow, clearGithubFlow, finishGithubFlow, type GithubAppBinding } from "./agent-github-flow"
-import { githubApp, githubAppSelected } from "./github-app"
+import { githubApp } from "./github-app"
 import type { Env } from "./env"
 import { logEvent } from "./log"
 import type { AgentRef } from "./tenancy"
@@ -27,7 +29,7 @@ interface Broker {
   env: Env
 }
 
-type Stored = GithubConnection & { binding?: GithubAppBinding }
+type Stored = StoredGithubConnection
 
 async function metadata(storage: Pick<DurableObjectStorage, "get">): Promise<Stored> {
   return await storage.get<Stored>(metadataKey) ?? { revision: "initial", connection: null }
@@ -35,16 +37,6 @@ async function metadata(storage: Pick<DurableObjectStorage, "get">): Promise<Sto
 
 async function authorized({ env, agent, command }: Broker) {
   return currentGithubAccess(env, agent, command)
-}
-
-async function inspectGrant(env: Env, saved: Stored, token: string) {
-  const { connection, binding } = saved
-  const refused = { ok: false, reason: "insufficient_scope" } as const
-  if (!connection) return refused
-  if (token.startsWith("github_pat_") && !binding && !connection.expiresAt) return inspectGitHubRepository(token, connection.resource)
-  if (!binding || binding.appID !== env.GITHUB_APP_ID || !connection.expiresAt || connection.expiresAt <= Date.now()) return refused
-  const selected = await githubAppSelected(env, token, connection.resource, binding)
-  return selected ? { ok: true } as const : refused
 }
 
 async function inspect(broker: Broker, vault: Vault, saved: Stored, resource: string) {
@@ -118,14 +110,31 @@ function mutate(broker: Broker, saved: Stored, vault: Vault) {
   return denied()
 }
 
+const BROKER_URLS = new Set([githubBrokerURL, githubCodeBrokerURL, githubConsentBrokerURL])
+
+async function dispatchBroker(input: {
+  request: Request
+  ctx: DurableObjectState
+  env: Env
+  agent: AgentRef
+  value: unknown
+}): Promise<Response> {
+  const { request, ctx, env, agent, value } = input
+  const workspaceId = agentVaultWorkspace(agent)
+  if (request.url === githubConsentBrokerURL) {
+    return handleGithubConsentBroker({ env, agent, workspaceId, storage: ctx.storage, value })
+  }
+  const command = value as GithubCommand
+  if (command.scope === "code") return handleGithubCodeCommand({ env, agent, workspaceId, command }, request.url)
+  if (request.url !== githubBrokerURL) return denied()
+  return handle({ env, storage: ctx.storage, agent, workspaceId, command })
+}
+
 export async function githubBroker(request: Request, ctx: DurableObjectState, env: Env): Promise<Response> {
   const agent = settingsAgent(ctx.id.name?.slice(githubBrokerPrefix.length))
-  if (!agent || request.method !== "POST" || (request.url !== githubBrokerURL && request.url !== githubCodeBrokerURL)) return denied()
+  if (!agent || request.method !== "POST" || !BROKER_URLS.has(request.url)) return denied()
   try {
-    const command = await request.json<GithubCommand>()
-    if (command.scope === "code") return await handleGithubCodeCommand({ env, agent, workspaceId: agentVaultWorkspace(agent), command }, request.url)
-    if (request.url !== githubBrokerURL) return denied()
-    return await handle({ env, storage: ctx.storage, agent, workspaceId: agentVaultWorkspace(agent), command })
+    return await dispatchBroker({ request, ctx, env, agent, value: await request.json() })
   } catch { return unavailable() }
 }
 

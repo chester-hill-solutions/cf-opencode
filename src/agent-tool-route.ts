@@ -4,6 +4,7 @@
  * The master API token is never accepted here.
  */
 
+import { agentCredentialConsentApiPath } from "./agent-credential-consent"
 import { KEY_PATTERN, safeDecode } from "./conversation-key"
 import type { Env } from "./env"
 import { conversationStub } from "./worker-routes"
@@ -11,7 +12,7 @@ import { WORKSPACE_STATUS_AGENT_PATH } from "./workspace-access"
 
 const AGENT_PATHS = new Set([
   "/api/agent/triage", "/api/agent/publish", "/api/agent/code-chat", "/api/agent/commit",
-  "/api/agent/credential-use", `/api${WORKSPACE_STATUS_AGENT_PATH}`,
+  "/api/agent/credential-use", agentCredentialConsentApiPath, `/api${WORKSPACE_STATUS_AGENT_PATH}`,
 ])
 
 export function isAgentToolRoute(path: string): boolean {
