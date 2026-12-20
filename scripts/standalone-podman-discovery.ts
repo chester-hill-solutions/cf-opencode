@@ -51,16 +51,32 @@ export async function rootlessPreflight() {
 
 // Search by execution alone: filtering on generation or digest could hide a
 // second claimant. Inspect by full ID, then check for inventory churn.
-export const readRootlessPodman: PodmanInventory = async executionID => {
+async function inspectRootless(executionID: string) {
   z.uuid().lowercase().parse(executionID)
   await requireRootlessPodman()
   const list = () => local(["ps", "--all", "--no-trunc", "--filter", `label=${execution}=${executionID}`, "--format", "{{.ID}}"])
   const ids = await list()
-  if (!ids) return []
+  if (!ids) return
   const id = singlePodmanID(ids)
   const data = await local(["container", "inspect", id])
   if (await list() !== id) throw new Error("Podman inventory changed")
-  return podmanObservation(id, JSON.parse(data))
+  return { id, data: JSON.parse(data) as unknown }
+}
+
+export const readRootlessPodman: PodmanInventory = async executionID => {
+  const found = await inspectRootless(executionID)
+  return found ? podmanObservation(found.id, found.data) : []
+}
+
+export async function readRootlessWorkload(executionID: string) {
+  const found = await inspectRootless(executionID)
+  if (!found) return []
+  const [owner] = podmanObservation(found.id, found.data)
+  const [row] = z.tuple([z.object({ State: z.object({
+    StartedAt: z.string(), Status: z.string(), Running: z.boolean(), ExitCode: z.int(),
+  }) })]).parse(found.data)
+  const { StartedAt, Status, Running, ExitCode } = row.State
+  return [{ ...owner, startedAt: StartedAt, status: Status, running: Running, exitCode: ExitCode }]
 }
 
 export class AmbiguousPodmanInventory extends Error {}

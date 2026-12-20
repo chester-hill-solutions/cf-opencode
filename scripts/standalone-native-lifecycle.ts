@@ -21,7 +21,7 @@ const createIntent = identity.extend({
   phase: z.literal("create_requested"), epoch: z.int().nonnegative(),
   turnID: ownerID, sessionID: ownerID, operationID: ownerID,
 })
-const observation = identity.extend({ containerID: z.string().regex(/^[0-9a-f]{64}$/) })
+export const podmanIdentity = identity.extend({ containerID: z.string().regex(/^[0-9a-f]{64}$/) })
 export type PodmanInventory = (executionID: string) => Promise<unknown>
 type Discovery = { status: "disabled" | "quarantined" } | { status: "observed"; containerID: string }
 
@@ -74,7 +74,7 @@ async function currentIntent(storage: ConversationTransactionStorage) {
 async function discover(storage: ConversationTransactionStorage, inventory: PodmanInventory): Promise<Discovery> {
   const intent = await currentIntent(storage)
   if (!intent) return { status: "quarantined" }
-  const [candidate] = z.tuple([observation]).parse(await inventory(intent.executionID))
+  const [candidate] = z.tuple([podmanIdentity]).parse(await inventory(intent.executionID))
   if (candidate.executionID !== intent.executionID || candidate.generation !== intent.generation ||
     candidate.imageDigest !== intent.imageDigest ||
     JSON.stringify(await currentIntent(storage)) !== JSON.stringify(intent)) return { status: "quarantined" }
