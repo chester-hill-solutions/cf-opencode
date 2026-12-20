@@ -1,21 +1,30 @@
 import assert from "node:assert/strict"
+import { mkdir } from "node:fs/promises"
 import { resolve } from "node:path"
 import { chromium, type Page, type Route } from "playwright"
 
 // Run after `bun run build:ui`. Real Chromium + real built Work bundle;
 // all API traffic is intercepted and answered synthetically in-process.
 // The browser session, CSRF token and responses are synthetic. This proves the browser
-// half (exact scoped choices, reconnect survival, stale-answer surfacing);
+// half (exact scoped choices, reconnect survival, one-time decisions, stale-answer surfacing);
 // grant audit/auto-apply/expiry enforcement is Worker-level evidence in
 // test/repository-inspection.test.ts. Hosted full-stack proof remains G1-C.
 
 const publicDirectory = resolve(import.meta.dir, "../public")
+const screenshots = Bun.env.WORK_INSPECTION_SCREENSHOTS
 const origin = "https://workspace-inspection.invalid"
 const agent = { tenantID: "local", agentID: "default", name: "Cove", personal: true, slack: false }
 const key = "tenant:local:agent:default:work-123e4567-e89b-42d3-a456-426614174000"
 const base = "/api/conversations/" + encodeURIComponent(key)
 const turnID = "turn_inspection_fixture"
 const questionID = "per_inspection_fixture"
+const nextID = "per_inspection_repeat"
+const inspection = {
+  kind: "permission", id: questionID,
+  prompt: "repository_inspection: README.md",
+  options: ["once", "allow_repository_inspection", "reject"],
+  turnID,
+}
 
 const overview = { date: "2026-12-07", costUSD: 0, reservedUSD: 0, admittedUSD: 0, budgetUSD: 1 }
 
@@ -43,9 +52,14 @@ function runningWork(pendingApprovals: number) {
   }
 }
 
-function fixture(answerStatus: number, answerJson: object | undefined) {
+function fixture(answerStatus: number, answerJson: object | undefined, repeat = false) {
   const answers: AnswerCall[] = []
+  const posts: string[] = []
   let answered = false
+  function pending() {
+    if (!answered) return inspection
+    if (repeat) return { ...inspection, id: nextID }
+  }
   function interaction(route: Route, path: string): boolean {
     const answer = /\/questions\/([^/]+)$/.exec(path)?.[1]
     if (answer && route.request().method() === "POST") {
@@ -54,17 +68,10 @@ function fixture(answerStatus: number, answerJson: object | undefined) {
       route.fulfill(answerStatus === 204 ? { status: 204 } : { status: answerStatus, json: answerJson })
       return true
     }
-    if (!path.endsWith("/questions")) return false
-    route.fulfill({
-      json: {
-        questions: answered ? [] : [{
-          kind: "permission", id: questionID,
-          prompt: "repository_inspection: README.md",
-          options: ["once", "allow_repository_inspection", "reject"],
-          turnID,
-        }],
-      },
-    })
+    if (path !== base + "/questions") return false
+    assert.equal(route.request().method(), "GET")
+    const question = pending()
+    route.fulfill({ json: { questions: question ? [question] : [] } })
     return true
   }
 
@@ -92,37 +99,42 @@ function fixture(answerStatus: number, answerJson: object | undefined) {
     if (path.endsWith("/events")) return route.fulfill({ status: 204 })
     if (path.endsWith("/reply")) return route.fulfill({ json: { available: false, replay: "none", reply: "" } })
     if (path.endsWith("/turns/" + turnID)) return route.fulfill({ json: { turn: runningWork(1).turns[0] } })
-    if (path.endsWith("/turns")) return route.fulfill({ json: runningWork(answered ? 0 : 1) })
+    if (path.endsWith("/turns")) return route.fulfill({ json: runningWork(pending() ? 1 : 0) })
     if (interaction(route, path)) return
     return route.fulfill({ status: 404, json: { error: "fixture endpoint unavailable" } })
   }
   function intercept(route: Route) {
     const url = new URL(route.request().url())
+    if (route.request().method() === "POST") posts.push(url.href)
     if (url.origin !== origin) return route.abort()
     if (url.pathname.startsWith("/api/")) return authenticate(route, url.pathname)
     const path = url.pathname === "/workspace/" ? "/workspace/index.html" : url.pathname
     return route.fulfill({ path: resolve(publicDirectory, "." + path) })
   }
-  return { answers, intercept }
+  return { answers, posts, intercept }
 }
 
 interface Scenario {
   name: string
+  width?: number
+  repeat?: boolean
   answerStatus: number
   answerJson: object | undefined
   check: (page: Page, f: ReturnType<typeof fixture>) => Promise<void>
 }
 
-async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, answerStatus, answerJson, check }: Scenario) {
-  const context = await browser.newContext({ serviceWorkers: "block" })
+async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, repeat, answerStatus, answerJson, check }: Scenario) {
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: width ? { width, height: 800 } : undefined })
   try {
     const page = await context.newPage()
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.setDefaultTimeout(5000)
-    const f = fixture(answerStatus, answerJson)
+    const f = fixture(answerStatus, answerJson, repeat)
     await page.route("**/*", f.intercept)
-    await page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
+    const open = () => page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
+    if (repeat) await verifyRead(page, f, questionID, open)
+    else await open()
     await check(page, f)
     assert.deepEqual(errors, [], "Unexpected exceptions in the Work page.")
     console.log(`PASS ${name}`)
@@ -164,6 +176,78 @@ async function staleAnswerSurfaces(page: Page, f: ReturnType<typeof fixture>) {
   assert.deepEqual(f.answers[0]?.body, { decision: "allow_repository_inspection", turnID })
 }
 
+async function capture(page: Page, stage: string) {
+  if (!screenshots) return
+  const path = resolve(screenshots, `work-inspection-${stage}-${page.viewportSize()?.width}.png`)
+  await page.screenshot({ path, fullPage: true, animations: "disabled" })
+}
+
+const sendDecision = (page: Page) => card(page).getByRole("button", { name: "Send decision", exact: true })
+
+async function verifyRead(page: Page, f: ReturnType<typeof fixture>, id: string, trigger: () => Promise<unknown>) {
+  const [request] = await Promise.all([
+    page.waitForRequest(r => r.url() === origin + base + "/questions" && (id === questionID || f.posts.length > 0)),
+    trigger(),
+  ])
+  assert.equal(request.method(), "GET")
+  const response = await request.response()
+  assert(response?.ok())
+  assert.deepEqual(await response.json(), { questions: [{ ...inspection, id }] })
+}
+
+async function unselectedInspection(page: Page) {
+  const request = card(page)
+  await request.getByText(inspection.prompt, { exact: true }).waitFor()
+  assert.equal(await request.count(), 1)
+  assert.deepEqual((await request.locator("label.question-option").allTextContents()).map(text => text.trim()),
+    ["Allow once", "Allow repository inspection", "Reject"])
+  for (const name of ["Allow once", "Allow repository inspection", "Reject"]) {
+    const radio = request.getByRole("radio", { name, exact: true })
+    await radio.waitFor()
+    assert(await radio.isEnabled())
+    assert(!await radio.isChecked())
+  }
+  await sendDecision(page).waitFor()
+  assert(await sendDecision(page).isDisabled())
+}
+
+// After expiry the Worker presents a normal pending request. A subsequent
+// inspection of the same path differs only by ID and needs its own decision.
+async function allowOnce(page: Page, f: ReturnType<typeof fixture>) {
+  await unselectedInspection(page)
+  assert(nextID.trim())
+  assert.notEqual(nextID, questionID)
+  const original = await card(page).elementHandle()
+  const once = card(page).getByRole("radio", { name: "Allow once", exact: true })
+  await once.focus()
+  assert(await once.evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  await capture(page, "once")
+  await page.keyboard.press("Space")
+  assert(await once.isChecked())
+  await page.keyboard.press("Tab")
+  assert(await sendDecision(page).evaluate(node => node === document.activeElement && node.matches(":focus-visible")))
+  assert.deepEqual(f.posts, [])
+  await capture(page, "send")
+
+  const checkRepeat = async () => {
+    await unselectedInspection(page)
+    assert.deepEqual(f.posts, [origin + base + "/questions/" + questionID])
+    assert.deepEqual(f.answers, [{ questionID, body: { decision: "once", turnID } }])
+  }
+  await verifyRead(page, f, nextID, () => page.keyboard.press("Enter"))
+  await page.getByText("Allowed once.", { exact: true }).waitFor()
+  await page.waitForFunction(node => !node.isConnected, original)
+  await checkRepeat()
+  const heading = page.getByRole("heading", { name: "Questions and approvals", exact: true })
+  assert(await heading.evaluate(node => node === document.activeElement))
+  await capture(page, "fresh")
+  await verifyRead(page, f, nextID, () => page.reload())
+  await checkRepeat()
+  await capture(page, "reload")
+  assert.equal(f.posts.length, 1)
+}
+
+if (screenshots) await mkdir(screenshots, { recursive: true })
 const browser = await chromium.launch(
   process.env.SMOKE_CHROMIUM_PATH ? { executablePath: process.env.SMOKE_CHROMIUM_PATH } : undefined,
 )
@@ -176,6 +260,12 @@ try {
     name: "stale (expired) answer surfaces notice and reconciles",
     answerStatus: 409, answerJson: { error: "not_pending" }, check: staleAnswerSurfaces,
   })
+  for (const width of [320, 1280]) {
+    await scenario(browser, {
+      name: `Allow once leaves the next identical inspection pending across reload at ${width}px`,
+      width, repeat: true, answerStatus: 204, answerJson: undefined, check: allowOnce,
+    })
+  }
 } finally {
   await browser.close()
 }
