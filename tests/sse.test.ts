@@ -53,4 +53,29 @@ describe("createSseParser", () => {
     parse('data: {"type":"settled"}\n\n')
     expect(messages).toEqual([{ data: '{"type":"settled"}' }])
   })
+
+  test("flushes trailing data without a frame delimiter once", () => {
+    const { messages, parse } = collect()
+    parse("event: settled\ndata: done")
+    parse.flush()
+    parse.flush()
+    expect(messages).toEqual([{ event: "settled", data: "done" }])
+  })
+
+  test("flushes a trailing CR as a line ending after split CRLF input", () => {
+    const { messages, parse } = collect()
+    parse("data: first\r")
+    parse("\ndata: done\r")
+    parse.flush()
+    expect(messages).toEqual([{ data: "first\ndone" }])
+  })
+
+  test("flush ignores trailing comments and empty input", () => {
+    const { messages, parse } = collect()
+    parse.flush()
+    parse(": heartbeat")
+    parse.flush()
+    parse.flush()
+    expect(messages).toEqual([])
+  })
 })
