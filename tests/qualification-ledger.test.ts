@@ -247,6 +247,7 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     qualificationLedger(peerRows, host.held(peerID), "held")
     const original = await exerciseProxy(winner.session, false)
     expect(original.operationID).toBe(owner.reservationID)
+    expect(original.reservationDate).toBe(owner.date)
     expect(loser.session.providerDispatch()).toBeUndefined()
     await exerciseProxy(independent, true)
     assertNoAccountingWrite(peerRows, await peer.rows())
