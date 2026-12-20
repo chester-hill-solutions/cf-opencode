@@ -677,11 +677,11 @@ export class ConversationWorkspaceChecks {
 
   /** Read-only Review can observe Stow without a VM. Publication and ancestry
    * checks still require the warm checkout through reviewHead. */
-  async reviewSourceHead(binding: WorkspaceCheckIntent["binding"]) {
+  async reviewSourceHead(binding: WorkspaceCheckIntent["binding"]): Promise<{ commit: string; tree: string; observedAt: number; revisionID?: string } | null> {
     if (!this.options.embeddedSource) return this.reviewHead(binding)
     try {
-      const { commit, tree } = await this.embeddedHead(binding)
-      return { commit, tree, observedAt: Date.now() }
+      const { commit, tree, revisionID } = await this.embeddedHead(binding)
+      return { commit, tree, revisionID, observedAt: Date.now() }
     } catch { return null }
   }
 
