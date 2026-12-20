@@ -263,7 +263,29 @@ test("frozen restore needs a current independent pin even when archive and suppl
   assert.deepEqual(await exportWorkspaceObjects(destination, b.revisionID, workspaceID), latest.snapshot)
 })
 
-test("verifyWorkspaceSnapshot checks bytes and checkpoint but does not check destination ancestry", async () => {
+test("incomplete workspace ancestry refuses dry run and rerun before any destination access", async () => {
+  const { source, base, selected } = await fixture()
+  const original = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
+  const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
+  const incomplete = structuredClone(original)
+  incomplete.objects = incomplete.objects.filter(object => object.key !== `workspace/revisions/${base.revisionID}`)
+  assert.equal(incomplete.objects.length, original.objects.length - 1)
+  // A consistent outer inventory does not prove that every referenced part exists.
+  const cut = { ...checkpoint, sha256: await snapshotDigest(workspaceID, selected.revisionID, incomplete) }
+  const before = structuredClone(incomplete)
+  const writes = source.writeCount()
+  const untouched = new Proxy({}, { get() { assert.fail("unexpected destination access") } })
+  for (const verify of [
+    () => verifyWorkspaceSnapshot(incomplete, cut),
+    () => restoreWorkspaceObjects(untouched, incomplete, cut),
+    () => restoreWorkspaceObjectsResuming(untouched, incomplete, cut),
+  ]) await assert.rejects(verify(), /missing workspace snapshot part/)
+  assert.deepEqual(incomplete, before)
+  assert.equal(source.writeCount(), writes)
+  assert.deepEqual(await exportWorkspaceObjects(source, selected.revisionID, workspaceID), original)
+})
+
+test("verifyWorkspaceSnapshot checks bytes, checkpoint and selected ancestry", async () => {
   const { source, selected } = await fixture()
   const checkpoint = await readWorkspaceCheckpoint(source, workspaceID)
   const snapshot = await exportWorkspaceObjects(source, selected.revisionID, workspaceID)
@@ -282,8 +304,7 @@ test("verifyWorkspaceSnapshot checks bytes and checkpoint but does not check des
   revision.parentRevision = null
   revisionObject.data = Buffer.from(JSON.stringify(revision)).toString("base64")
   const forgedCheckpoint = { ...checkpoint, sha256: await snapshotDigest(workspaceID, checkpoint.revisionID, forged) }
-  const forgedVerified = await verifyWorkspaceSnapshot(forged, forgedCheckpoint)
-  assert.equal(forgedVerified.restoredObjects, forged.objects.length, "verifyWorkspaceSnapshot has no ancestry check")
+  await assert.rejects(verifyWorkspaceSnapshot(forged, forgedCheckpoint), /workspace ancestry key set differs/)
   const destination = memoryApi()
   await assert.rejects(restoreWorkspaceObjectsResuming(destination, forged, forgedCheckpoint), /workspace ancestry key set differs/)
   assert.equal(destination.objects.has(HEAD), false, "ancestry refusal must precede head publication")

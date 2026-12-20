@@ -50,6 +50,7 @@ jobs:
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun --version
+          node --test bench/hybrid/storage/backup.test.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs --pglite
           test -x /usr/bin/flock
