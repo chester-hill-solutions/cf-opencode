@@ -20,7 +20,7 @@ const emptySession = z.strictObject({
 
 async function quiet(tx: StandaloneConversationTransaction, sessionID: string) {
   emptySession.parse(await requireQuiet(tx, sessionID))
-  const rows = await tx.list({ limit: allowed.size })
+  const rows = await tx.list({ limit: allowed.size + 1 })
   if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, rows.get(SESSION_OWNER_KEY)) ||
     [...rows.keys()].some(key => !allowed.has(key))) throw new Error("Unverified disposable scope")
 }

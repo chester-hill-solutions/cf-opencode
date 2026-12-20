@@ -121,3 +121,10 @@ test("idle service refuses early delivery and a pending workspace tool receipt",
   expect(await health(slow.origin)).toBe("ok")
   expect(await health(f.service.origin)).toBe("ok")
 })
+
+test("idle service refuses an unknown effect sorted after every allowed ledger row", async () => {
+  await using f = await fixture()
+  await f.handle.storage.put("zzz:effect", { status: "unknown" })
+  await expect(f.service.arm()).rejects.toThrow("Unverified disposable scope")
+  expect(await health(f.service.origin)).toBe("ok")
+})
