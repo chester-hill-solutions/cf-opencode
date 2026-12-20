@@ -36,7 +36,7 @@ Two blockers dominate every remaining kind:
 | `recovery:wake` | Worker stale-admission recovery and dispatched observation/reconciliation. | Supported as dispatched observation/reconciliation wake; queues are covered by `admission:retry`; Worker stale-admission branch is not ported. | Full stale-admission parity would need a fenced producer/phase reset (#458). | Narrow semantic divergence; documented, not silently expanded. | **Keep in supported 3; separate slice only if needed.** |
 | `checkpoint:retry` | `processCheckpointRetry`: retry encrypted workspace/state archive to R2 after `checkpointPending` with bounded backoff. | Refused: `dependency-blocked` (no trusted retry producer/store). | Portable checkpoint store/key custody, trusted retry producer, #456 durability, #458 atomic claim/ack; #487 helper unregistered. | Duplicate/partial archives, key mismatch, retry loops, data loss. | **Later slice after #456/#458; never derive a token from a marker.** |
 | `legacy:bootstrap` | Worker v1 alarm marker migration: rehydrate local jobs; sealed consumes marker once without work. | Refused: `host-only`; marker-only test proves no schedule/claim. | None portable: standalone has no legacy Worker alarm/migration marker. | Marker could be mistaken for authority/token. | **Explicit permanent refusal for standalone; keep Worker-only migration.** |
-| `lease:renew` | `processLeaseRenew`: quota-aware container lease renew/adopt/release with idle-close scheduling. | Refused: `host-only` (no standalone container lease). | Portable container/lease authority and renewal host binding; #456 authority. | Unbounded renewal, quota bypass, pinned slot. | **Host/Worker-only until portable supervisor/lease host exists.** |
+| `lease:renew` | `processLeaseRenew`: quota-aware container lease renew/adopt/release with idle-close scheduling. | Job refused; [pinned host renewal](../../scripts/standalone-lease-renewal.ts) only. | Existing scoped lease and quota authority required; supervisor and job integration open. | Unbounded renewal, quota bypass, pinned slot. | **Host/Worker-only until portable supervisor/lease host exists.** |
 | `container:idle` | `idleClose.run`: quiescence proof, encrypted checkpoint, stop, lease release after idle deadline. | Refused: `host-only` (no managed container idle close). | Portable container lifecycle, quiescence proof, shutdown, checkpoint and lease integration. | High: data loss, leaked processes or leases. | **Host/Worker-only until supervisor/checkpoint/lease are ported.** |
 | `check:notify` | `checkDispatcher.notify`: deliver workspace-check result notifications via Slack outbox. | Refused: `delivery-unported`. | Standalone workspace-check host, durable outbox/ack, Slack notify host; #458/#456. | Duplicate or missing notifications. | **Later slice (group B) after #458 with local recorder.** |
 | `reply:deliver` | `finalReplies.deliver` + `automations.deliverPending`: Slack final-reply and automation delivery outbox. | Refused: `delivery-unported` (standalone HTTP has no Slack host). | Standalone Slack transport/outbox with persisted delivery receipts, idempotency, #458/#456. | Duplicate Slack messages or lost replies. | **Later slice (group B) after #458 and Slack host.** |
@@ -102,3 +102,25 @@ All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-t
   durability authority.
 - Standalone `recovery:wake` covers dispatched observation/reconciliation, not
   the Worker's separate stale-admission recovery branch.
+
+### #487 · Standalone renewal prerequisite
+
+Worker [maintenance](../../src/conversation/lease.ts) calls acquire-or-refresh
+and may adopt a running container. The standalone host must never use that
+path. Its optional binding uses the Settings activation and conversation
+scope, an already bound workspace turn, and an independently supplied active
+lease pin. The existing quota UPDATE checks tenant, agent, account and minute
+limits and compares the original acquisition, renewal and expiry in the same
+statement. No host route acquires, releases or migrates a lease.
+
+The host commits an unknown receipt before calling Settings. A lost caller
+reply replays the completed receipt. A lost Settings reply or retirement
+during the call leaves the original operation unknown and blocks another
+renewal pending reconciliation. The quota update and local acknowledgement
+are separate commits. A cold host must independently establish the original
+workspace binding; a receipt is historical evidence, not permission to run.
+
+`bun test tests/standalone-lease-renewal.test.ts` uses a private on-disk
+conversation ledger and synthetic in-memory SQLite quota rows. It exercises
+the real renewal SQL, not a live Settings deployment. No supervisor, timer,
+job acknowledgement, automatic reconciliation or authority transfer.
