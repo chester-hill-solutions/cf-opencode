@@ -204,6 +204,31 @@ describe("structured delegation submit", () => {
     expect(after.state?.turns).toHaveLength(1)
   }, 15_000)
 
+  it("preserves the issuer on authorized replay and denies a revoked caller without redispatch", async () => {
+    const conv = conversation("replay-caller")
+    const original = await defaultTenantKey(env, [...allCaps], "original caller")
+    const other = await defaultTenantKey(env, [...allCaps], "other caller")
+    const input = { conversation: conv, text: goal, idempotencyKey: "caller-replay", delegation }
+    const accepted = toolValue(await mcpTool(original, "submit", input))
+    const turnID = (accepted.turn as { id: string }).id
+    expect(toolValue(await mcpTool(other, "submit", input))).toMatchObject({
+      replayed: true, duplicate: true, turn: { id: turnID },
+    })
+
+    await (env.TENANCY as D1Database).prepare(
+      "UPDATE api_keys SET revoked_at = ?1, revoked_by = ?2 WHERE id = ?3",
+    ).bind(Date.now(), "test", other.split("_")[2]).run()
+    const revoked = await mcpTool(other, "submit", input)
+    expect(revoked.kind).toBe("error")
+    expect(toolText(revoked)).toContain("revoked")
+    const snapshot = await storageSnapshot(conv, turnID)
+    expect(snapshot.state?.queue).toHaveLength(1)
+    expect(snapshot.state?.turns).toHaveLength(1)
+    expect(snapshot.events.filter(event => event.type === "issued")).toMatchObject([
+      { actor: { kind: "api_key", id: original.split("_")[2] } },
+    ])
+  }, 15_000)
+
   it("rejects repository, budget and host-path fields and never creates repository or reservation work", async () => {
     const conv = conversation("no-repo")
     const token = await defaultTenantKey(env)
