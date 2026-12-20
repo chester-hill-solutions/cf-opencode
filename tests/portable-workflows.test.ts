@@ -140,6 +140,9 @@ test("provider keys scope models, retrieval and cancellation independently", () 
 })
 
 const delegatedMutations = [
+  ["src/agent-github.ts", 'CONSENT_DISCOVER: "github.inspect"', 'CONSENT_DISCOVER: "work.use"'],
+  ["src/agent-credential-consent-route.ts", 'case "discover":', 'case "enumerate":'],
+  ["src/agent-credential-consent.ts", 'case "discover":', 'case "enumerate":'],
   ["src/provider-channel/modes.ts", 'value === "brokered-both"', 'value === "off"'],
   ["src/provider-channel/modes.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
   ["src/provider-channel/keys.ts", "enabledModes(env)[key.mode]", "true"],

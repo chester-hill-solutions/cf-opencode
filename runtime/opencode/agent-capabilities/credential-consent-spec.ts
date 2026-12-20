@@ -3,15 +3,18 @@ import { Schema } from "effect"
 /**
  * The shared tool contract for the fixed hosted GitHub repository inspection.
  *
- * The hosted capability plugin forwards only request/status/use/release to the
- * Worker's credential-consent route. The operation, reference and owner
+ * The hosted capability plugin forwards only discover/request/status/use/release
+ * to the Worker's credential-consent route. The operation, reference and owner
  * decision stay host-owned; the model never supplies credentials, provider
  * URLs, arbitrary operations or approval decisions.
  */
 
 export const GITHUB_REPOSITORY_INSPECTION_REFERENCE = "vault://connection/github"
 export const GITHUB_REPOSITORY_INSPECTION_OPERATION = "github.repository.inspect"
-export const CREDENTIAL_CONSENT_ACTIONS = ["request", "status", "use", "release"] as const
+export const GITHUB_SETUP_PATH = "/settings/#github"
+export const CREDENTIAL_CONSENT_DISCOVER_STATES = ["missing", "expired", "approval_required"] as const
+export type CredentialConsentDiscoverState = (typeof CREDENTIAL_CONSENT_DISCOVER_STATES)[number]
+export const CREDENTIAL_CONSENT_ACTIONS = ["discover", "request", "status", "use", "release"] as const
 export type CredentialConsentAction = (typeof CREDENTIAL_CONSENT_ACTIONS)[number]
 
 export interface CredentialConsentInput {
@@ -22,7 +25,7 @@ export interface CredentialConsentInput {
 }
 
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/
-const REPOSITORY = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/
+export const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/
 
 function requestIdOf(input: CredentialConsentInput): string {
   const requestId = input.requestId?.trim()
@@ -33,7 +36,7 @@ function requestIdOf(input: CredentialConsentInput): string {
 function repositoryOf(input: CredentialConsentInput): string {
   const repository = input.repository?.trim()
   const name = repository?.split("/")[1]
-  if (!repository || !REPOSITORY.test(repository) || name === "." || name === "..") {
+  if (!repository || !GITHUB_REPOSITORY_PATTERN.test(repository) || name === "." || name === "..") {
     throw new Error("Provide a GitHub repository as owner/name.")
   }
   return repository
@@ -42,6 +45,8 @@ function repositoryOf(input: CredentialConsentInput): string {
 /** Build the exact Worker agent-tool payload for one allowed action. */
 export function credentialConsentRequest(input: CredentialConsentInput) {
   switch (input.action) {
+    case "discover":
+      return { action: "discover" }
     case "request":
       return {
         action: "request",
@@ -60,14 +65,14 @@ export function credentialConsentRequest(input: CredentialConsentInput) {
     case "release":
       return { action: "release", requestId: requestIdOf(input) }
     default:
-      throw new Error("Action must be request, status, use or release.")
+      throw new Error("Action must be discover, request, status, use or release.")
   }
 }
 
 export function credentialConsentSpec(execute: (input: CredentialConsentInput) => Promise<string>) {
   return {
     name: "github_repository_inspection",
-    description: "Request and use workspace-owner approval for one fixed GitHub repository metadata inspection (github.repository.inspect). The host attaches the connected credential; it is never shown. Actions: request (repository owner/name) creates a pending owner approval; status (requestId) reports approval/use state; use (requestId, optional operationId) performs the approved single-use inspection; release (requestId) cancels a pending request or releases an unused approval. The workspace owner allows, denies or revokes only in Settings > GitHub; never ask for approval in chat. Request first, then ask the owner to review Settings > GitHub > Repository inspection approvals and use status before use. Only safe inspection outcomes and receipt IDs are returned.",
+    description: "Check and use workspace-owner approval for one fixed GitHub repository metadata inspection (github.repository.inspect). The host attaches the connected credential; it is never shown. Always start with action discover (no other fields) to check GitHub setup and get the next step. Actions: discover (no input) reports whether setup is missing, expired or ready for owner approval; request (repository owner/name) creates a pending owner approval; status (requestId) reports approval/use state; use (requestId, optional operationId) performs the approved single-use inspection; release (requestId) cancels a pending request or releases an unused approval. The workspace owner allows, denies or revokes only in Settings > GitHub; never ask for approval or secrets in chat. Request first, then ask the owner to review Settings > GitHub > Repository inspection approvals and use status before use. Only safe inspection outcomes, status and receipt IDs are returned.",
     options: { codemode: false },
     input: Schema.Struct({
       action: Schema.Literals(CREDENTIAL_CONSENT_ACTIONS),
