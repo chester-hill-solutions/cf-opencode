@@ -54,7 +54,11 @@ interface ReviewPublicationRequest {
 }
 
 export interface WorkspacePublicationReview {
-  pending: (ReviewPublicationRequest & { draftRejection?: DraftRejectionStatus }) | null
+  pending: (ReviewPublicationRequest & {
+    pushStatus?: "not_attempted" | "unknown" | "verified"
+    draftStatus?: "not_attempted" | "matched" | "rejected" | "unknown"
+    draftRejection?: DraftRejectionStatus
+  }) | null
   publication: PublicationReceipt | null
   evidence?: ReviewEvidenceSummary | null
   stale: ReviewPublicationRequest | null

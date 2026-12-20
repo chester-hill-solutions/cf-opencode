@@ -273,10 +273,13 @@ export async function readWorkspacePublicationReview(
   }
 }
 
-function pendingReview(entry: Entry) {
+function pendingReview(entry: Entry): NonNullable<WorkspacePublicationReview["pending"]> {
   const { requestID, revision } = entry.input
   const draftRejection = entry.stage === "pushed" ? entry.draftRejection : undefined
-  return { requestID, revision, ...(draftRejection ? { draftRejection } : {}) }
+  const draftStatus = entry.stage !== "pushed" || entry.draft === "ready" ? "not_attempted" :
+    entry.draft === "matched" ? "matched" : draftRejection ? "rejected" : "unknown"
+  const pushStatus = entry.stage === "pushed" ? "verified" : entry.stage === "attempting" ? "unknown" : "not_attempted"
+  return { requestID, revision, pushStatus, draftStatus, ...(draftRejection ? { draftRejection } : {}) }
 }
 
 async function readSelection(deps: WorkspacePublishDeps, binding: WorkspaceRepositoryReceipt, token?: string): Promise<WorkspaceRevisionSelection | null> {
@@ -486,12 +489,20 @@ async function reconcile(deps: WorkspacePublishDeps, history: Entry[], intent: P
   const { revision, requestID } = intent.input
   const remote = await observeRemote(intent.binding, token)
   if (remote === undefined) return pending(requestID)
-  if (remote === revision.commit && (intent.stage === "pushed" || (intent.stage === "attempting" && remote !== revision.remoteHead))) {
+  if (remote === revision.commit && intent.stage !== "prepared" && (intent.stage === "pushed" || remote !== revision.remoteHead)) {
     return confirmAndFinish(deps, history, intent, token)
   }
-  if (intent.stage !== "pushed" && remote === revision.remoteHead) return pushAndFinish(deps, history, intent, token)
-  const effect = intent.stage === "pushed" ? "branch_verified" : intent.stage === "attempting" ? "possible" : undefined
-  return finishStale(deps.storage, history, intent, effect)
+  // A stale ref cannot prove a dispatched push failed. Only a known pre-dispatch
+  // refusal restores the prepared state and permits the first actual push.
+  if (remote === revision.remoteHead) {
+    if (intent.stage === "attempting") return pending(requestID)
+    if (intent.stage === "prepared") return pushAndFinish(deps, history, intent, token)
+  }
+  return finishStale(deps.storage, history, intent, staleEffect(intent.stage))
+}
+
+function staleEffect(stage: PendingIntent["stage"]) {
+  return stage === "pushed" ? "branch_verified" : stage === "attempting" ? "possible" : undefined
 }
 
 async function finishStale(storage: PublicationStorage, history: Entry[], intent: PublicationIntent, effect?: StaleEffect) {
