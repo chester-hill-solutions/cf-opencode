@@ -1,3 +1,4 @@
+import { controllerPaths } from "./controller-paths.ts"
 import assert from "node:assert/strict"
 import { createServer } from "node:net"
 import { createHash, randomUUID, randomBytes } from "node:crypto"
@@ -51,9 +52,8 @@ const temporaryRoot = await mkdtemp(join(tmpdir(), "portable-opencode-"))
 await chmod(temporaryRoot, 0o700)
 const home = join(temporaryRoot, "home")
 const stowRoot = join(temporaryRoot, "stow")
-const workspaceRoot = join(temporaryRoot, "checkout")
-const providerState = join(temporaryRoot, "provider-state")
-const ledgerStateDirectory = join(providerState, "workspace-ledger")
+const paths = controllerPaths(temporaryRoot)
+const { workspaceRoot, providerState, ledgerStateDirectory } = paths
 const admissionPath = join(providerState, "admission.json")
 const environmentReportPath = join(providerState, "environment.json")
 const pluginSourcePath = fileURLToPath(new URL("./portable-opencode-plugin.ts", import.meta.url))
@@ -214,7 +214,7 @@ async function verifyWorkspace() {
     const { productSessionEpisode } = await import("./product-session-episode.mjs")
     if (lockedProductMode) {
       baseEnvironment.PORTABLE_LOCKED_OPERATION = admissionPath
-      product = await productSessionEpisode(providerState, workspaceRoot, () => client, undefined, joined)
+      product = await productSessionEpisode(paths, () => client, undefined, joined)
     } else if (nativeWriterMode && nativeBase) {
       const { getOfflineQemuIdentity, PINNED_CHECKER_IMAGE } = await import("../vm/run.ts")
       const { StowNativeWriterHost } = await import("../../../src/conversation/stow-native-writer.ts")
@@ -249,7 +249,7 @@ async function verifyWorkspace() {
         if (runnerMode === "execute" && !executeFinished) { executeFinished = true; resolveExecuteCollectorFinished({ requestID: id, mode: runnerMode }) }
         if (runnerMode === "recover" && !recoveryFinished) { recoveryFinished = true; resolveRecoveryCollectorFinished({ requestID: id, mode: runnerMode }) }
       }
-      product = await productSessionEpisode(providerState, workspaceRoot, () => client, {
+      product = await productSessionEpisode(paths, () => client, {
         binding,
         grant: { scope: "workspace-write-v1", paths: ["native-result.txt"] },
         admission: {
@@ -318,7 +318,7 @@ async function verifyWorkspace() {
         onWait(interrupted) { product.interrupted = interrupted },
       })
     } else {
-      product = await productSessionEpisode(providerState, workspaceRoot, () => client, undefined, undefined, nativeBase.binding)
+      product = await productSessionEpisode(paths, () => client, undefined, undefined, nativeBase.binding)
     }
     delete baseEnvironment.PORTABLE_ADMISSION
     if (!lockedProductMode) {
@@ -366,7 +366,7 @@ async function verifyWorkspace() {
       assert.equal(environmentReport.clean, true)
       const receipt = await lockedProductReceipt({ binaryPath, binarySHA256, submitted, joined, evidence,
         lookupBefore: lookupAccounting[0], lookupAfter: await product.accounting(), state: await product.state(),
-        head: await readWorkspaceHead(api), baseRevision, journalDirectory, settingsDirectory: join(providerState, "settings"),
+        head: await readWorkspaceHead(api), baseRevision, journalDirectory, settingsDirectory: paths.settingsDirectory,
         manifest: initialManifest, childEnvironment: environmentReport.actualEnvKeys })
       process.stdout.write(JSON.stringify(receipt, null, 2) + "\n")
       return
