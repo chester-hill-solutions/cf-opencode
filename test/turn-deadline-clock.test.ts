@@ -1,9 +1,11 @@
+import { browserRequest } from "./helpers/agent-switch"
+import type { WorkExtension } from "../src/questions"
 import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
 import { agentToolToken } from "../src/agent-tool-token"
 import { grantTurnExtension, requestTurnExtension } from "../src/conversation/turn-deadline-extension"
 import { projectStoredTurnObservation } from "../src/conversation/turn-deadline-observation"
 import { acceptedPatch } from "../src/conversation/admission-bookkeeping"
-import { A1, AUTH_ORIGIN, browserEnv, browserLogin, conversation, matrixDb, prepareIsolationMatrix } from "./helpers/isolation-matrix"
+import { A1, B1, AUTH_ORIGIN, browserEnv, browserLogin, conversation, matrixDb, prepareIsolationMatrix } from "./helpers/isolation-matrix"
 import { env, runInDurableObject } from "cloudflare:test"
 import { afterEach, expect, it } from "vitest"
 import type { Conversation } from "../src/conversation"
@@ -541,7 +543,7 @@ async function extensionFixture(maxMinutes: number) {
     if (!state.runStartedAt) throw new Error("Missing dispatch")
     return { reservationID: reservation.reservationID, reservationDate: reservation.date, turnID: turn.id, runStartedAt: state.runStartedAt }
   })
-  return { request, proposal, binding, now: () => binding.runStartedAt + minute }
+  return { owner, request, proposal, binding, now: () => binding.runStartedAt + minute }
 }
 
 it.each([15, 30])("only a verified owner extends a persisted dispatch by %i minutes once across eviction", async minutes => {
@@ -676,4 +678,73 @@ it("scoped tool proposes only for the original active call; retries cannot move 
     expect(await store.get()).toEqual(before.state)
     expect(await projectStoredTurnObservation(store, storage, now())).toEqual(before.preview)
   })
+})
+
+async function workProposal() {
+  const { owner, proposal, binding } = await extensionFixture(70)
+  const host = browserEnv()
+  const path = AUTH_ORIGIN + "/api/conversations/" + encodeURIComponent(name) + "/questions"
+  const read = async () => {
+    const response = await browserRequest(host, new Request(path, { headers: await owner.headers() }))
+    expect(response.status).toBe(200)
+    return (await response.json<{ extension: WorkExtension }>()).extension
+  }
+  await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const options = Reflect.get(Reflect.get(instance, "controlPlane"), "options")
+    options.withWarmClient = (use: (client: unknown) => unknown) => use({
+      permission: { list: () => [] }, session: { form: { list: () => [] } },
+    })
+    expect(await requestTurnExtension(storage, { binding, input: proposal })).toBe("pending")
+  })
+  const pending = await read()
+  expect(pending).toEqual({ id: expect.stringMatching(/^turn-time-[0-9a-f]{64}$/), turnID: binding.turnID,
+    minutes: 15, status: "pending", activeLimitMs: 40 * minute, wallLimitMs: 90 * minute })
+  const post = async (decision: string, extra = {}, { login = owner, headers = {}, id = pending.id } = {}) =>
+    browserRequest(host, new Request(path + "/" + id, {
+      method: "POST", headers: await login.headers({ "content-type": "application/json", ...headers }),
+      body: JSON.stringify({ turnID: pending.turnID, minutes: pending.minutes, decision, ...extra }),
+    }))
+  const snapshot = () => runInDurableObject(fresh(), async (_, { storage }) =>
+    ({ clock: await load(storage, binding), state: await storage.get("state") }))
+  return { owner, read, post, snapshot, path, host }
+}
+
+it.each(["grant", "decline"])("Work owners can %s only the reviewed time request and replay across eviction", async decision => {
+  const { owner, read, post, snapshot } = await workProposal()
+  const before = await snapshot()
+  expect((await post(decision, { minutes: 30 })).status).toBe(409)
+  expect((await post(decision, { turnID: "foreign" })).status).toBe(409)
+  expect((await post(decision, { budget: 1 })).status).toBe(400)
+  expect((await post(decision, {}, { id: "turn-time-" + "0".repeat(64) })).status).toBe(409)
+  expect(await snapshot()).toEqual(before)
+  const status = decision === "grant" ? "granted" : "declined"
+  expect(await (await post(decision)).json()).toEqual({ status })
+  expect(await read()).toMatchObject({ status, activeLimitMs: (decision === "grant" ? 55 : 40) * minute,
+    wallLimitMs: 90 * minute })
+  const saved = await snapshot()
+  expect(saved.state).toEqual(before.state)
+  expect((await post(decision === "grant" ? "decline" : "grant")).status).toBe(409)
+  await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
+  expect(await (await post(decision)).json()).toEqual({ status: "replayed" })
+  expect(await snapshot()).toEqual(saved)
+  await matrixDb().prepare("DELETE FROM session WHERE id = ?1").bind(owner.sessionID).run()
+  expect((await post(decision)).status).toBe(401)
+  expect(await snapshot()).toEqual(saved)
+})
+
+it("Work refuses foreign sessions, stale selection, forged scope, CSRF failure and revoked ownership", async () => {
+  const { owner, post, snapshot, host, path } = await workProposal()
+  const foreign = await browserLogin(B1.tenantID, B1.agentID)
+  const before = await snapshot()
+  const forged = { "x-aboiteau-extension-owner": "a".repeat(64), "x-aboiteau-browser-questions": "manager" }
+  const response = await browserRequest(host, new Request(path, { headers: await foreign.headers(forged) }))
+  expect(response.ok).toBe(false)
+  expect((await post("grant", {}, { login: foreign, headers: forged })).ok).toBe(false)
+  expect((await post("grant", {}, { headers: { "x-csrf-token": "bad" } })).status).toBe(403)
+  expect((await post("grant", {}, { headers: { "x-aboiteau-agent-scope": "old" } })).ok).toBe(false)
+  await matrixDb().prepare("UPDATE tenants SET owner_user_id = NULL WHERE id = ?1").bind(A1.tenantID).run()
+  const revoked = await browserRequest(host, new Request(path, { headers: await owner.headers(forged) }))
+  expect(await revoked.text()).not.toContain("turn-time-")
+  expect((await post("grant", {}, { headers: forged })).ok).toBe(false)
+  expect(await snapshot()).toEqual(before)
 })

@@ -1,6 +1,7 @@
+import { WorkExtensionCard } from "./work-extension"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@aboiteau/ui"
-import type { PendingQuestion } from "../../src/questions"
+import type { PendingQuestion, WorkExtension } from "../../src/questions"
 import { QuestionCard, type AnswerOutcome } from "./question-card"
 import type { ConversationTurnList } from "../../src/conversation/turn-list"
 import { ApiError } from "../shared/api"
@@ -20,9 +21,14 @@ function canAnswerTurn(turn: ConversationTurnList["turns"][number], session: str
     ["running", "dispatched"].includes(turn.state)
 }
 
+function ownerRequest(request: WorkExtension | undefined, turnID: string, browserWork: boolean) {
+  return browserWork && request?.turnID === turnID ? request : undefined
+}
+
 function useQuestions(token: string, conversation: string, turnID: string, onWaiting?: (value: boolean) => void) {
-  const [{ items, error, checking }, setList] = useState({
+  const [{ items, error, checking, extension }, setList] = useState({
     items: [] as PendingQuestion[],
+    extension: undefined as WorkExtension | undefined,
     error: "",
     checking: true,
   })
@@ -42,6 +48,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     read.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
     const retries = createQuestionRetrySchedule()
+    const browserWork = !onWaiting && !token
     async function poll() {
       if (controller.signal.aborted) return
       try {
@@ -51,16 +58,17 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
         const items = data.questions.filter((question) =>
           question.turnID === turnID && !removed.current.has(question.id),
         )
-        setList({ items, error: "", checking: false })
+        const extension = ownerRequest(data.extension, turnID, browserWork)
+        setList({ items, extension, error: "", checking: false })
         onWaiting?.(items.length > 0)
       } catch (cause) {
         if (controller.signal.aborted) return
         onWaiting?.(true)
         if (cause instanceof ApiError && [401, 403, 409].includes(cause.status)) {
-          setList({ items: [], checking: false, error: "This request is no longer available here. Check access in Work." })
+          setList({ items: [], extension: undefined, checking: false, error: "This request is no longer available here. Check access in Work." })
           return
         }
-        setList((current) => ({ ...current, checking: false, error: errorMessage(cause) }))
+        setList((current) => ({ ...current, extension: undefined, checking: false, error: errorMessage(cause) }))
         const retryDelay = retries.failed()
         if (retryDelay !== null) timer = setTimeout(() => void poll(), retryDelay)
         return
@@ -89,6 +97,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     // A stale choice can still have a live request with a narrower set of options.
     if (outcome === "answered" && reset !== undefined) removed.current.add(reset)
     setList((current) => ({
+      extension: undefined,
       items: current.items.filter(({ id }) => id !== reset),
       error: "",
       checking: true,
@@ -96,7 +105,7 @@ function useQuestions(token: string, conversation: string, turnID: string, onWai
     setRevision((current) => current + 1)
   }
 
-  return { items, error, checking, begin, reconcile }
+  return { items, extension, error, checking, begin, reconcile }
 }
 
 const resultNotice: Record<AnswerOutcome, string> = {
@@ -152,7 +161,7 @@ function QuestionStatus({ count, checking, error, retry }: {
 }
 
 export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh, inline, stale }: WorkQuestionsProps) {
-  const { items, error, checking, begin, reconcile } = useQuestions(token, conversation, turnID, inline?.onWaiting)
+  const { items, extension, error, checking, begin, reconcile } = useQuestions(token, conversation, turnID, inline?.onWaiting)
   const heading = useRef<HTMLHeadingElement>(null)
 
   const notified = useRef(false)
@@ -171,12 +180,25 @@ export function WorkQuestions({ token, conversation, turnID, onNotice, onRefresh
     heading.current.focus()
   }
 
-  if (quiet(inline, items, error)) return null
+  function finishExtension(message: string) {
+    if (!heading.current) return
+    notified.current = true
+    reconcile()
+    onNotice(message)
+    onRefresh()
+    heading.current?.focus()
+  }
+
+  if (!extension && quiet(inline, items, error)) return null
   const disabled = stale || checking || Boolean(error)
   return (
     <section className="work-questions" aria-labelledby="questions-heading" onChangeCapture={clearNotice}>
       <h3 id="questions-heading" ref={heading} tabIndex={-1}>Questions and approvals</h3>
-      <QuestionStatus count={items.length} error={error} checking={checking} retry={() => reconcile()} />
+      {extension && <WorkExtensionCard key={extension.id} request={extension} conversation={conversation}
+        disabled={disabled} begin={begin} finish={finishExtension} />}
+      {(!extension || items.length > 0 || error) && (
+        <QuestionStatus count={items.length} error={error} checking={checking} retry={() => reconcile()} />
+      )}
       {items.map((question) => (
         <QuestionCard key={JSON.stringify(question)} question={question} token={token} conversation={conversation}
           disabled={disabled} begin={begin} onOutcome={applyOutcome} />

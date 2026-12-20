@@ -20,7 +20,7 @@ interface Decision {
 
 type Proposal = z.infer<typeof extensionRequest>
 
-function matches(state: ConversationState, proposal: Proposal) {
+export function matches(state: ConversationState, proposal: Proposal) {
   const turn = state.turns?.find(item => item.id === state.turnID)
   return turn?.state === "running" && !turn.cancellation?.requested &&
     turn.runtimeGeneration === proposal.runtimeGeneration &&
@@ -33,7 +33,7 @@ function sameRequest(saved: Proposal | undefined, input: Proposal) {
     saved.runtimeGeneration === input.runtimeGeneration && saved.sessionID === input.sessionID
 }
 
-function eligible(state: ConversationState, clock: TurnDeadlineClock, input: Proposal, now: number) {
+export function eligible(state: ConversationState, clock: TurnDeadlineClock, input: Proposal, now: number) {
   if (!clock.maxActiveMs || now < clock.previousNowMs) return false
   const preview = previewTurnDeadline(state, now, clock)
   if (!preview || preview.due === "stop") return false
@@ -42,21 +42,30 @@ function eligible(state: ConversationState, clock: TurnDeadlineClock, input: Pro
     preview.remainingActiveMs + extra <= preview.remainingWallMs
 }
 
-function replay(grantedBy: string, owner?: string) {
-  return grantedBy === owner ? "replayed" : undefined
+interface Ruling { owner: string; action: "grant" | "decline" }
+
+function decided(saved: TurnDeadlineClock["extension"]): saved is NonNullable<TurnDeadlineClock["extension"]> & ({ grant: object } | { decline: object }) {
+  return Boolean(saved?.grant || saved?.decline)
 }
 
-function nextExtension(clock: TurnDeadlineClock, input: Proposal, at: number, owner?: string) {
+function replay(saved: NonNullable<TurnDeadlineClock["extension"]>, ruling?: Ruling) {
+  if (ruling && saved[ruling.action]?.owner === ruling.owner) return "replayed"
+  return undefined
+}
+
+function nextExtension(clock: TurnDeadlineClock, input: Proposal, at: number, ruling?: Ruling) {
   const saved = clock.extension
-  if (!owner) return saved ? undefined : { ...clock, extension: { ...input, requestedAt: at } }
+  if (!ruling) return saved ? undefined : { ...clock, extension: { ...input, requestedAt: at } }
   if (!saved || at < saved.requestedAt) return
+  const { owner, action } = ruling
+  if (action === "decline") return { ...clock, extension: { ...saved, decline: { owner, at } } }
   const extension = { ...saved, grant: { owner, at, originalStopMs: clock.policy.stopAfterMs } }
   const policy = { ...clock.policy, stopAfterMs: clock.policy.stopAfterMs + input.minutes * 60_000 }
   return { ...clock, extension, policy }
 }
 
 // One proposal per dispatch. Keep the wait receipt sequence independent.
-async function update(storage: ConversationTransactionStorage, decision: Decision, owner?: string) {
+export async function decideTurnExtension(storage: ConversationTransactionStorage, decision: Decision, ruling?: Ruling) {
   const { binding, now = Date.now } = decision
   const input = extensionRequest.parse(decision.input)
   if (!binding.turnID) return
@@ -66,19 +75,23 @@ async function update(storage: ConversationTransactionStorage, decision: Decisio
     const { clock, state } = current
     const saved = clock.extension
     if (!sameRequest(saved, input)) return
-    if (saved?.grant) return replay(saved.grant.owner, owner)
+    if (decided(saved)) return replay(saved, ruling)
     const at = now()
     if (!eligible(state, clock, input, at)) return
-    const next = nextExtension(clock, input, at, owner)
+    const next = nextExtension(clock, input, at, ruling)
     if (next) await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
-    else if (owner) return
-    return owner ? "granted" : "pending"
+    else if (ruling) return
+    return ruling ? outcome(ruling) : "pending"
   })
+}
+
+function outcome(ruling: Ruling) {
+  return ruling.action === "grant" ? "granted" : "declined"
 }
 
 /** Internal agent ingress only. No authority to change the clock or spend limit. */
 export function requestTurnExtension(storage: ConversationTransactionStorage, decision: Decision) {
-  return update(storage, decision)
+  return decideTurnExtension(storage, decision)
 }
 
 /** Private host operation, not a public route. Reauthenticate even on replay. */
@@ -86,12 +99,19 @@ export async function grantTurnExtension(
   context: Pick<DurableObjectState, "id" | "storage">, env: Env, request: Request,
   decision: Decision,
 ) {
-  const agent = parseConversationKey(context.id.name)
-  if (!agent || request.method !== "POST") return
+  if (request.method !== "POST") return
+  const owner = await extensionOwner(request, env, context.id.name)
+  if (owner) return decideTurnExtension(context.storage, decision, { owner, action: "grant" })
+  return undefined
+}
+
+export async function extensionOwner(request: Request, env: Env, key?: string) {
+  const agent = parseConversationKey(key)
+  if (!agent) return
   const auth = await authenticateRequest(request, env, { tenantID: agent.tenantID })
   if (!auth.ok || auth.actor.kind !== "session") return
   if (await workspaceManager(request, env, auth.actor, agent) !== "owner") return
   const owner = await ownerIdentity(env, agent)
   if (!owner || owner.userID !== auth.actor.userID) return
-  return update(context.storage, decision, owner.hash)
+  return owner.hash
 }

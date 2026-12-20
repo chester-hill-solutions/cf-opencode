@@ -52,11 +52,14 @@ function runningWork(pendingApprovals: number) {
   }
 }
 
-function fixture(answerStatus: number, answerJson: object | undefined, repeat = false) {
+const timeID = "turn-time-" + "a".repeat(64)
+
+function fixture(answerStatus: number, answerJson: object | undefined, repeat = false, time = false) {
   const answers: AnswerCall[] = []
   const posts: string[] = []
   let answered = false
   function pending() {
+    if (time) return
     if (!answered) return inspection
     if (repeat) return { ...inspection, id: nextID }
   }
@@ -71,7 +74,9 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     if (path !== base + "/questions") return false
     assert.equal(route.request().method(), "GET")
     const question = pending()
-    route.fulfill({ json: { questions: question ? [question] : [] } })
+    const extension = time ? { id: timeID, turnID, minutes: 15, status: answered ? "granted" : "pending",
+      activeLimitMs: (answered ? 55 : 40) * 60_000, wallLimitMs: 90 * 60_000 } : undefined
+    route.fulfill({ json: { questions: question ? [question] : [], extension } })
     return true
   }
 
@@ -86,7 +91,7 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
     assert.equal(headers["x-aboiteau-agent-scope"], "agent-scope")
     if (route.request().method() !== "GET") {
       assert.equal(headers["x-csrf-token"], "csrf")
-      assert.equal(path, base + "/questions/" + questionID)
+      assert.equal(path, base + "/questions/" + (time ? timeID : questionID))
     }
     if (path === "/api/usage") return route.fulfill({ json: overview })
     if (path === "/api/work-run-transfers/results") return route.fulfill({ json: { results: [] } })
@@ -117,20 +122,21 @@ function fixture(answerStatus: number, answerJson: object | undefined, repeat = 
 interface Scenario {
   name: string
   width?: number
+  time?: boolean
   repeat?: boolean
   answerStatus: number
   answerJson: object | undefined
   check: (page: Page, f: ReturnType<typeof fixture>) => Promise<void>
 }
 
-async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, repeat, answerStatus, answerJson, check }: Scenario) {
+async function scenario(browser: Awaited<ReturnType<typeof chromium.launch>>, { name, width, repeat, time, answerStatus, answerJson, check }: Scenario) {
   const context = await browser.newContext({ serviceWorkers: "block", viewport: width ? { width, height: 800 } : undefined })
   try {
     const page = await context.newPage()
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.setDefaultTimeout(5000)
-    const f = fixture(answerStatus, answerJson, repeat)
+    const f = fixture(answerStatus, answerJson, repeat, time)
     await page.route("**/*", f.intercept)
     const open = () => page.goto(origin + "/workspace/?" + new URLSearchParams({ conversation: key, turn: turnID }))
     if (repeat) await verifyRead(page, f, questionID, open)
@@ -252,6 +258,22 @@ const browser = await chromium.launch(
   process.env.SMOKE_CHROMIUM_PATH ? { executablePath: process.env.SMOKE_CHROMIUM_PATH } : undefined,
 )
 try {
+  await scenario(browser, {
+    name: "Work shows a pending preview and reads the granted limit after reload",
+    time: true, width: 320, answerStatus: 200, answerJson: { status: "granted" },
+    async check(page, f) {
+      await page.getByText(/40 min active time, 90 min total elapsed time/).waitFor()
+      await page.getByText(/won’t stop automatically/).waitFor()
+      await page.getByRole("button", { name: "Decline extension" }).waitFor()
+      assert.deepEqual(f.posts, [])
+      await page.getByRole("button", { name: "Grant 15 minutes" }).click()
+      await page.getByText(/55 min active time/).waitFor()
+      await page.reload()
+      await page.getByText(/Granted 15 more minutes of active time/).waitFor()
+      assert.equal(await card(page).getByRole("button").count(), 0)
+      assert.deepEqual(f.answers, [{ questionID: timeID, body: { turnID, minutes: 15, decision: "grant" } }])
+    },
+  })
   await scenario(browser, {
     name: "exact scoped choices survive reconnect and send turn-checked answer",
     answerStatus: 204, answerJson: undefined, check: exactChoicesSurviveReconnect,

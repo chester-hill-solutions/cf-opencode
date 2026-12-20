@@ -8,6 +8,7 @@ import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { callerContextHeaders } from "./caller-context"
 import { credentialConsentSessionHeaders } from "./credential-consent-session"
 import { removeConversationIndexes } from "./recent-request-route"
+import { extensionOwner } from "./conversation/turn-deadline-extension"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { API_APPROVAL_HEADERS } from "./conversation/approval-context"
 import { annotate, traceId } from "./telemetry"
@@ -181,7 +182,7 @@ async function workspaceAccessMigrationRoute(request: Request, suffix: string[],
   return conversation.fetch(`https://conversation${WORKSPACE_ACCESS_MIGRATE_PATH}`, { method: "POST" })
 }
 
-async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> }): Promise<Response | undefined> {
+async function routeScopedApiOperations(request: Request, suffix: string[], conversation: { fetch(input: string, init?: RequestInit): Promise<Response> }, options: { record(): void; browser: boolean; extensionOwner(): Promise<string | undefined>; questions?: BrowserQuestionAccess; callerHeaders?: Record<string, string> }): Promise<Response | undefined> {
   return await conversationInteractionsRoute(request, suffix, conversation, options) ??
     await workspaceAccessMigrationRoute(request, suffix, conversation) ?? nativeCheckGrantRevokeRoute(request, suffix, conversation)
 }
@@ -336,7 +337,7 @@ async function handleApi(
   const suffix = parts.slice(3)
   if (suffix.length === 1 && suffix[0] === "slack-intake") return slackIntakeRoute(request, env, key)
   const conversation = conversationStub(env, key)
-  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser, questions, callerHeaders: callerContextHeaders(actor, "http") })
+  const scopedOperation = await routeScopedApiOperations(request, suffix, conversation, { record: recordConversation, browser, questions, extensionOwner: () => extensionOwner(request, env, key), callerHeaders: callerContextHeaders(actor, "http") })
   if (scopedOperation) return scopedOperation
   if (suffix.length === 2 && suffix[0] === "workspace" && ["profile", "discard"].includes(suffix[1]!)) {
     const allowed = suffix[1] === "profile" ? ["GET", "PUT"] : ["GET", "POST"]
