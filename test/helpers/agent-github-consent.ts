@@ -1,6 +1,7 @@
 import { env as platformEnv, runInDurableObject } from "cloudflare:test"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  GITHUB_CONSENT_METADATA_KEY,
   GITHUB_CONSENT_OPERATION,
   GITHUB_CONSENT_REFERENCE,
   githubConsentDecisionPath,
@@ -174,12 +175,49 @@ export function registerGithubConsentTests(environment: Environment, login: () =
       const app = await client(env, owner)
       const key = conversationKey(agentOf(owner), "work-consent-off-" + crypto.randomUUID())
       await storeControl(env, key)
+      expect((await tool(env, key, { action: "discover" })).status).toBe(404)
       expect((await app.call(app.view, githubConsentPath)).status).toBe(404)
       expect((await app.call(app.view, githubConsentDecisionPath, { requestId: "req_off", decision: "allow" })).status).toBe(404)
       expect((await tool(env, key, { action: "request", ref: GITHUB_CONSENT_REFERENCE, operation: GITHUB_CONSENT_OPERATION, resource: TARGET })).status).toBe(404)
       const generic = await tool(env, key, { provider: "github", method: "GET", path: "/repos/example/project" }, CREDENTIAL_USE_TOOL)
       expect(generic.status).not.toBe(403)
       expect(await generic.text()).not.toContain("pilot_consent_required")
+    })
+
+    it("discovers only local GitHub scope through setup and expiry without authorizing a use", async () => {
+      await withPilot(environment, async env => {
+        const owner = await login()
+        const app = await client(env, owner)
+        const github = fakeGithub()
+        const key = conversationKey(agentOf(owner), "work-discovery-" + crypto.randomUUID())
+        await storeControl(env, key)
+        expect((await tool(env, key, { action: "discover" })).status).toBe(403)
+        expect((await sendBrowserMessage({ env, owner, view: app.view, key })).ok).toBe(true)
+        async function discover(state: string, resource: string | null) {
+          const before = await storedToken(env, owner)
+          const calls = github.calls.length
+          const reply = await tool(env, key, { action: "discover" })
+          expect(reply.status).toBe(200)
+          expect(reply.headers.get("cache-control")).toContain("no-store")
+          expect(await reply.json()).toEqual({
+            ref: GITHUB_CONSENT_REFERENCE, provider: "github", operation: GITHUB_CONSENT_OPERATION,
+            state, resource, setupPath: "/settings/#github",
+          })
+          expect(await storedToken(env, owner)).toBe(before)
+          expect(github.calls).toHaveLength(calls)
+        }
+        await discover("missing", null)
+        const saved = await (await app.connect()).json<GithubConnection>()
+        await discover("approval_required", TARGET)
+        expect((await browserList(app)).items).toEqual([])
+        await runInDurableObject(brokerStub(env, owner), (_instance, state) =>
+          state.storage.put(GITHUB_CONSENT_METADATA_KEY, {
+            revision: saved.revision, connection: { ...saved.connection, expiresAt: Date.now() - 1 },
+          }))
+        await discover("expired", TARGET)
+        expect((await app.remove(saved.revision)).ok).toBe(true)
+        await discover("missing", null)
+      })
     })
 
     it("allows one inspected repository once, replays safely and exposes no raw credential", async () => {
@@ -325,6 +363,7 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         expect(github.calls).toHaveLength(callsAfterReplace)
 
         await revokeAuthBinding(env, owner, owner.sessionID)
+        expect((await tool(env, key, { action: "discover" })).status).toBe(403)
         const revokedId = await tool(env, key, { action: "request", ref: GITHUB_CONSENT_REFERENCE, operation: GITHUB_CONSENT_OPERATION, resource: TARGET })
         expect(revokedId.status).toBe(403)
         expect(github.calls).toHaveLength(callsAfterReplace)
@@ -381,6 +420,7 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         expect((await admin.call(adminView, githubConsentDecisionPath, { requestId: "req_admin", decision: "allow" })).status).toBe(403)
         const message = await sendBrowserMessage({ env, owner: adminOwner, view: adminView, key, text: "admin hello" })
         expect(message.ok).toBe(true)
+        expect((await tool(env, key, { action: "discover" })).status).toBe(403)
         const denied = await tool(env, key, { action: "request", ref: GITHUB_CONSENT_REFERENCE, operation: GITHUB_CONSENT_OPERATION, resource: TARGET })
         expect(denied.status).toBe(403)
         expect(github.calls).toHaveLength(before)

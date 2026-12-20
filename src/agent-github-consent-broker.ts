@@ -13,6 +13,8 @@ import { inspectGitHubRepository } from "@chester-hill-solutions/credential-cata
 import {
   classifyInspectResult,
   createGitHubInspectExecutor,
+  describeCredentialReference,
+  normalizeGitHubRepositoryResource,
   GITHUB_INSPECT_OPERATION,
   parseGitHubInspectRequest,
   PILOT_REFERENCE,
@@ -263,6 +265,20 @@ async function listConsents(
   const history = await ledger.history(now)
   const items: GithubConsentView[] = history.map(githubConsentView).reverse()
   return githubResponse(200, { items } satisfies { items: GithubConsentView[] })
+}
+
+/** Local metadata only: availability is not authorization or a live GitHub check. */
+async function discoverConsent(broker: ConsentBroker): Promise<Response> {
+  const descriptor = describeCredentialReference(PILOT_REFERENCE)
+  if (!descriptor?.operations.includes(GITHUB_INSPECT_OPERATION)) return consentUnavailable()
+  const { connection } = await metadata(broker.storage)
+  const resource = connection && normalizeGitHubRepositoryResource(connection.resource)
+  if (connection && !resource) return consentUnavailable()
+  const state = !connection ? "missing" : expiryAllows(connection, Date.now()) ? "approval_required" : "expired"
+  return githubResponse(200, {
+    ref: descriptor.ref, provider: descriptor.provider, operation: GITHUB_INSPECT_OPERATION,
+    state, resource, setupPath: "/settings/#github",
+  })
 }
 
 async function requestConsent(
@@ -617,6 +633,8 @@ async function decideConsent(
 function dispatchConsent(broker: ConsentBroker, command: GithubConsentCommand): Promise<Response> {
   const action = command.action
   switch (action.method) {
+    case "CONSENT_DISCOVER":
+      return discoverConsent(broker)
     case "CONSENT_REQUEST":
       return requestConsent(broker, command, action)
     case "CONSENT_STATUS":

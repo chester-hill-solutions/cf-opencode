@@ -47,6 +47,8 @@ test("agent consent input is exact and never accepts caller identity or extra fi
     { action: "request", ref: GITHUB_CONSENT_REFERENCE, operation: GITHUB_CONSENT_OPERATION, resource: "owner/repo", userId: "attacker", action2: "x" },
     { action: "status", requestId: "req_1", sessionId: "attacker" },
     { action: "use", requestId: "req_1", operationId: "op bad" },
+    { action: "discover", ref: "vault://connection/other" },
+    { action: "discover", agentId: "other" },
     { action: "release", requestId: "" },
     { action: "approve", requestId: "req_1" },
   ]) expect(parseAgentConsentInput(invalid)).toBeUndefined()
@@ -57,6 +59,7 @@ test("internal broker commands and decisions reject unknown fields and invalid a
   expect(command?.action.method).toBe("CONSENT_USE")
   for (const invalid of [
     null,
+    { authority, action: { method: "CONSENT_DISCOVER", resource: "other/repo" } },
     { authority, action: { method: "CONSENT_LIST" }, extra: true },
     { authority: { ...authority, userID: "" }, action: { method: "CONSENT_LIST" } },
     { authority: { ...authority, role: "owner" }, action: { method: "CONSENT_LIST" } },
