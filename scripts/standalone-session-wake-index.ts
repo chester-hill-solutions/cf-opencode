@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto"
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
 import {
-  isSupportedSessionJobKind, sessionJobPolicies, type SupportedSessionJobKind,
+  isScopedJob, type ScopedJob, isSupportedSessionJobKind, sessionJobPolicies, type SupportedSessionJobKind,
 } from "../src/conversation/job-policies"
 import { decideWakeFence } from "../src/conversation/dispatcher"
 import type { StandaloneLedgerFence } from "./standalone-ledger-owner"
 import { openStandaloneWorkspaceLedger } from "./standalone-workspace-ledger"
 
-type WakeIndexKind = SupportedSessionJobKind | "checkpoint:retry"
+type WakeIndexKind = SupportedSessionJobKind | ScopedJob
 const WAKE_INDEX_PREFIX = "wakeIndex:"
 export const STANDALONE_WAKE_INDEX_MAX_ENTRIES = 256
 export const STANDALONE_WAKE_TOKEN_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -81,7 +81,7 @@ function parseWakeIndexKey(key: string): { hash: string; kind: WakeIndexKind } {
     throw new Error("Invalid standalone wake index key")
   }
   const jobKind = kind as ConversationJobKind
-  if (!isSupportedSessionJobKind(jobKind) && jobKind !== "checkpoint:retry") throw new Error("Unsupported standalone wake index kind")
+  if (!isSupportedSessionJobKind(jobKind) && !isScopedJob(jobKind)) throw new Error("Unsupported standalone wake index kind")
   return { hash, kind: jobKind }
 }
 
@@ -128,7 +128,7 @@ function indexEntry(input: {
 export function createWakeIndexWriter(transaction: IndexTransaction, hash: string, fence: StandaloneLedgerFence): StandaloneWakeIndexWriter {
   return {
     async write({ kind, token, time }) {
-      if (!isSupportedSessionJobKind(kind) && kind !== "checkpoint:retry") throw new Error("Unsupported standalone wake index kind")
+      if (!isSupportedSessionJobKind(kind) && !isScopedJob(kind)) throw new Error("Unsupported standalone wake index kind")
       const key = wakeIndexKey(hash, kind)
       const existing = await transaction.get<unknown>(key)
       if (existing === undefined) {
@@ -165,7 +165,7 @@ function missingLedger(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT"
 }
 
-export function validCheckpointPayload(payload: unknown, time: number): payload is { claimID: string; epoch: number; dueAt: number } {
+export function validScopedPayload(payload: unknown, time: number): payload is { claimID: string; epoch: number; dueAt: number } {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
   const value = payload as Record<string, unknown>
   return Object.keys(value).sort().join(",") === "claimID,dueAt,epoch" &&
@@ -183,8 +183,8 @@ function indexedWakeMatches(raw: unknown, entry: StandaloneWakeIndexEntry): bool
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false
   const wake = raw as Record<string, unknown>
   const matches = wakeMatchesEntry(wake, entry)
-  if (!matches || entry.kind !== "checkpoint:retry") return matches
-  if (!validCheckpointPayload(wake.payload, entry.time)) throw new Error("Invalid standalone checkpoint retry wake")
+  if (!matches || !isScopedJob(entry.kind)) return matches
+  if (!validScopedPayload(wake.payload, entry.time)) throw new Error("Invalid standalone scoped wake")
   return true
 }
 

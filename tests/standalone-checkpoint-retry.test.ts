@@ -3,25 +3,16 @@ import { join } from "node:path"
 import { fixture, turn } from "./fixtures/standalone-checkpoint"
 import { CHECKPOINT_RECEIPT_KEY, writeStandaloneCheckpoint, type Capture, type Receipt } from "../scripts/standalone-checkpoint"
 import type { CheckpointRetryBinding } from "../scripts/standalone-checkpoint-binding"
-import { openStandaloneSessionAdmission, type StandaloneSessionAdmission } from "../scripts/standalone-session-admission"
+import { openAdmission, unexpected } from "./fixtures/standalone-admission"
+import type { StandaloneSessionAdmission } from "../scripts/standalone-session-admission"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
 import { WORKSPACE_OWNERSHIP_BINDING_KEY } from "../scripts/standalone-workspace-ownership"
 import { decryptBytes } from "../src/archive-crypto"
 import { verifyWorkspaceSnapshot } from "../bench/hybrid/storage/backup.mjs"
 
 const conversationID = "conversation-checkpoint"
-const pending = async () => false
-function unexpected(): never { throw new Error("No live session, provider or accounting call expected") }
-
-async function open(root: string, checkpointRetry?: CheckpointRetryBinding) {
-  return openStandaloneSessionAdmission({
-    conversationID, stateDirectory: join(root, "state"), workspaceDirectory: root, checkpointRetry,
-    settings: { fetch: unexpected }, beforeDispatch: unexpected,
-    recovery: { active: () => false, pumping: () => false, pendingUpgrade: pending,
-      workspacePending: pending, providerRepairPending: pending, upgradePending: pending },
-    delivery: { event: unexpected, count: unexpected, waitUntil: unexpected },
-    openCode: { createSession: unexpected, getSession: unexpected, context: unexpected, prompt: unexpected },
-  })
+function open(root: string, checkpointRetry?: CheckpointRetryBinding) {
+  return openAdmission(join(root, "state"), conversationID, { checkpointRetry })
 }
 
 function binding(input: Capture): CheckpointRetryBinding {
@@ -42,7 +33,7 @@ async function scheduled(root: string, config: CheckpointRetryBinding, deadline:
 }
 
 async function next(input: Capture) {
-  return input.handle.transaction(tx => standaloneSessionJobs(tx, true).next())
+  return input.handle.transaction(tx => standaloneSessionJobs(tx, ["checkpoint:retry"]).next())
 }
 
 test("configured checkpoint retry catches up on cold open and replays the original encrypted receipt once", () =>

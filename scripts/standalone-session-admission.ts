@@ -14,6 +14,8 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import type { CheckpointRetryBinding, CheckpointRetryControl } from "./standalone-checkpoint-binding"
+import type { LeaseWakeBinding, LeaseWakeControl } from "./standalone-lease-binding"
+import { standaloneLeaseRenewal } from "./standalone-lease-renewal"
 import { checkpointRetryHost } from "./standalone-checkpoint-retry"
 import { sessionWakeLoop } from "./standalone-session-wake-scheduler"
 import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
@@ -79,6 +81,7 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  leaseRenewal?: LeaseWakeBinding
   checkpointRetry?: CheckpointRetryBinding
   /** Trusted host only: current verified Stow identity and immutable authorized plan. */
   authorizePodman?: PodmanAuthorization
@@ -103,6 +106,7 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  leaseRenewal(): LeaseWakeControl
   checkpointRetry(): CheckpointRetryControl
   providerDispatch(): StandaloneProviderDispatch | undefined
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
@@ -337,7 +341,7 @@ type Activation = {
 const activations = new Map<string, Activation>()
 
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
-  return (["checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
+  return (["leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
     "recovery", "delivery", "queueLimit", "nativeWriter", "authorizePodman"] as const).every(key => a[key] === b[key])
 }
 
@@ -626,12 +630,19 @@ async function createSessionHost(
     nextLookup = Date.now() + 5_000
     return resumeReserved(dispatch)
   }
+  if (options.leaseRenewal && options.leaseRenewal.conversationID !== options.conversationID) throw new Error("Lease binding scope mismatch")
+  const lease = options.leaseRenewal && standaloneLeaseRenewal(handle, { ...options.leaseRenewal, activation })
+  const enabled = [
+    ...(lease ? ["lease:renew" as const] : []),
+    ...(options.checkpointRetry ? ["checkpoint:retry" as const] : []),
+  ]
   const checkpoint = options.checkpointRetry && checkpointRetryHost({
     handle, ownership, conversationID: options.conversationID, current: () => !state.closed,
     blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
     arm: () => { void scanWakes("sweep").catch(() => {}) },
   }, options.checkpointRetry)
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
+    if (due.kind === "lease:renew") return lease ? admissions.withLock(() => lease.dispatch(due)) : false
     if (due.kind === "checkpoint:retry") return checkpoint ? checkpoint.dispatch(due) : false
     if (due.kind === "admission:retry") return admissionWake(due)
     // A dispatched turn's recovery wake asks for the same reconciliation as
@@ -641,10 +652,22 @@ async function createSessionHost(
   }
   const shutdown = new AbortController()
   const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes } = sessionWakeLoop(
-    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), checkpoint: Boolean(checkpoint) },
+    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), enabled },
   )
   return {
     isLive: () => !state.closed,
+    leaseRenewal() {
+      if (!lease) throw new StandaloneCapabilityUnsupportedError("lease:renew")
+      return {
+        ...lease.control,
+        async schedule(at) {
+          const result = await admissions.withLock(() => lease.control.schedule(at))
+          void scanWakes("sweep").catch(() => {})
+          return result
+        },
+        cancel: () => admissions.withLock(lease.control.cancel),
+      }
+    },
     checkpointRetry() {
       if (!checkpoint) throw new StandaloneCapabilityUnsupportedError("checkpoint:retry")
       return checkpoint.control
