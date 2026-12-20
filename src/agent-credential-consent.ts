@@ -44,6 +44,7 @@ export const agentCredentialConsentApiPath = "/api/agent/credential-consent"
 export type GithubConsentDecision = "allow" | "deny" | "revoke"
 
 export type ConsentActionMethod =
+  | "CONSENT_DISCOVER"
   | "CONSENT_REQUEST"
   | "CONSENT_STATUS"
   | "CONSENT_USE"
@@ -53,6 +54,7 @@ export type ConsentActionMethod =
   | "CONSENT_REVOKE"
 
 export type GithubConsentCommandAction =
+  | { readonly method: "CONSENT_DISCOVER" }
   | { readonly method: "CONSENT_REQUEST"; readonly sessionExpiresAt: number; readonly ref: string; readonly operation: string; readonly resource: string; readonly requestId: string }
   | { readonly method: "CONSENT_STATUS"; readonly requestId: string }
   | { readonly method: "CONSENT_USE"; readonly requestId: string; readonly operationId: string; readonly attemptId: string }
@@ -189,6 +191,7 @@ function decisionConsentAction(action: Record<string, unknown>) {
 type ConsentActionParser = (action: Record<string, unknown>) => GithubConsentCommandAction | undefined
 
 const CONSENT_ACTION_PARSERS = new Map<string, ConsentActionParser>([
+  ["CONSENT_DISCOVER", action => exactKeys(action, ["method"]) ? { method: "CONSENT_DISCOVER" } : undefined],
   ["CONSENT_REQUEST", requestConsentAction],
   ["CONSENT_STATUS", action => requestIdAction(action, "CONSENT_STATUS")],
   ["CONSENT_USE", useConsentAction],
@@ -221,6 +224,7 @@ export function parseGithubConsentDecision(value: unknown): { requestId: string;
 }
 
 export type AgentConsentInput =
+  | { readonly action: "discover" }
   | { readonly action: "request"; readonly ref: string; readonly operation: string; readonly resource: string }
   | { readonly action: "status"; readonly requestId: string }
   | { readonly action: "use"; readonly requestId: string; readonly operationId: string }
@@ -252,6 +256,7 @@ function useAgentConsent(value: Record<string, unknown>): AgentConsentInput | un
 export function parseAgentConsentInput(value: unknown): AgentConsentInput | undefined {
   if (!record(value) || typeof value.action !== "string") return undefined
   switch (value.action) {
+    case "discover": return exactKeys(value, ["action"]) ? { action: "discover" } : undefined
     case "request": return requestAgentConsent(value)
     case "status": return simpleAgentConsent(value, "status")
     case "use": return useAgentConsent(value)

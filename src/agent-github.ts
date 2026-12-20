@@ -38,7 +38,7 @@ export type GithubCommand = { authority: GithubAuthority; scope: GithubScope; ac
 const METADATA_GITHUB_PERMISSIONS = new Map<string, WorkspacePermission>(Object.entries({
   GET: "github.read", CALLBACK: "github.manage", START: "github.manage", PUT: "github.manage",
   POST: "github.inspect", DELETE: "github.disconnect",
-  CONSENT_REQUEST: "github.inspect", CONSENT_USE: "github.inspect",
+  CONSENT_DISCOVER: "github.inspect", CONSENT_REQUEST: "github.inspect", CONSENT_USE: "github.inspect",
   CONSENT_STATUS: "github.read", CONSENT_RELEASE: "github.read",
   CONSENT_LIST: "github.manage", CONSENT_DECISION: "github.manage", CONSENT_REVOKE: "github.manage",
 } as const))

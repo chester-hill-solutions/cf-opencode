@@ -182,6 +182,117 @@ test("registers the fixed GitHub inspection consent tool and keeps unsafe values
   })
 })
 
+test("discovers GitHub setup status and guides setup, stale and resource mismatch errors", async () => {
+  await withEnvironment({ ...values, ABOITEAU_GITHUB_CONSENT: "1" }, async () => {
+    const originalFetch = globalThis.fetch
+    const outbound: string[] = []
+    const actions: Array<Record<string, unknown>> = []
+    let mode = "approval_required"
+    const status = (state: string, resource: string | null) => ({
+      ref: "vault://connection/github", provider: "github", operation: "github.repository.inspect",
+      state, resource, setupPath: "/settings/#github", secret: "raw-secret-value",
+    })
+    const discoverResponses: Record<string, Record<string, unknown>> = {
+      approval_required: status("approval_required", "example/repo"),
+      missing: status("missing", null),
+      expired: status("expired", "example/repo"),
+      inconsistent: status("approval_required", null),
+      malformed: { ...status("missing", null), setupPath: "https://evil.invalid/settings" },
+    }
+    const errors: Record<string, string> = {
+      setup_error: "github_setup_required", stale: "stale", mismatch: "resource_mismatch",
+    }
+    const ports = {
+      controlToken: containerToken,
+      binding: async () => undefined,
+      token: async () => { throw new Error("Unexpected GitHub credential lookup") },
+      notify: async () => { throw new Error("Unexpected notification") },
+      useWarm: <T>(task: () => Promise<T>) => task(),
+      control: () => ({ fetch: async () => { throw new Error("Unexpected container call") } }),
+      credentialConsent: async (body: string) => {
+        const parsed = JSON.parse(body) as Record<string, unknown>
+        actions.push(parsed)
+        if (parsed.action === "discover") {
+          const response = discoverResponses[mode]
+          return response ? Response.json(response) : Response.json({ error: "Unexpected action." }, { status: 400 })
+        }
+        const code = errors[mode]
+        if (code) return Response.json({ error: "host error", code, secret: "raw-secret-value" }, { status: 409 })
+        return Response.json({ error: "Unexpected action." }, { status: 400 })
+      },
+    }
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init)
+      outbound.push(request.url)
+      expect(request.headers.get("x-aboiteau-conversation")).toBe(conversation)
+      const path = new URL(request.url).pathname.slice("/api".length)
+      return handleAgentTool(request, path, ports)
+    }) as typeof fetch
+    try {
+      const tools = await setupPlugin()
+      const tool = tools.get("github_repository_inspection")
+      if (!tool) throw new Error("Missing consent tool")
+
+      const approval = await tool.execute({ action: "discover" }, {})
+      expect(approval.content).toContain("approval_required")
+      expect(approval.content).toContain("example/repo")
+      expect(approval.content).toContain("/settings/#github")
+      expect(approval.content).toContain("Allow once")
+      expect(approval.content).not.toContain("raw-secret-value")
+      expect(actions.at(-1)).toEqual({ action: "discover" })
+
+      await tool.execute({ action: "discover", repository: "evil/other" }, {})
+      expect(actions.at(-1)).toEqual({ action: "discover" })
+
+      mode = "missing"
+      const missing = await tool.execute({ action: "discover" }, {})
+      expect(missing.content).toContain("missing")
+      expect(missing.content).toContain("Settings > GitHub")
+      expect(missing.content).toContain("/settings/#github")
+      expect(missing.content).toContain("connect")
+      expect(missing.content).toContain("discover again")
+      expect(missing.content).not.toContain("raw-secret-value")
+
+      mode = "expired"
+      const expired = await tool.execute({ action: "discover" }, {})
+      expect(expired.content).toContain("expired")
+      expect(expired.content).toContain("example/repo")
+      expect(expired.content).toContain("/settings/#github")
+      expect(expired.content).toContain("reconnect")
+      expect(expired.content).not.toContain("raw-secret-value")
+
+      mode = "inconsistent"
+      expect((await tool.execute({ action: "discover" }, {})).content).toContain("unrecognized status")
+      mode = "malformed"
+      const malformed = await tool.execute({ action: "discover" }, {})
+      expect(malformed.content).toContain("unrecognized status")
+      expect(malformed.content).not.toContain("evil.invalid")
+      expect(malformed.content).not.toContain("raw-secret-value")
+
+      mode = "setup_error"
+      const setup = await tool.execute({ action: "request", repository: "example/repo" }, {})
+      expect(setup.content).toContain("github_setup_required")
+      expect(setup.content).toContain("/settings/#github")
+      expect(setup.content).toContain("discover again")
+      expect(setup.content).not.toContain("raw-secret-value")
+
+      mode = "stale"
+      const stale = await tool.execute({ action: "status", requestId: "req_1" }, {})
+      expect(stale.content).toContain("stale")
+      expect(stale.content).toContain("discover again")
+
+      mode = "mismatch"
+      const mismatch = await tool.execute({ action: "request", repository: "example/repo" }, {})
+      expect(mismatch.content).toContain("resource_mismatch")
+      expect(mismatch.content).toContain("discover")
+      expect(mismatch.content).toContain("/settings/#github")
+      expect(outbound.every(url => url === origin + "/api/agent/credential-consent")).toBe(true)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+})
+
 test("makes no startup requests for legacy conversation keys", async () => {
   const legacy = { ...values, ABOITEAU_CONVERSATION: "synthetic" }
   await withEnvironment(legacy, async () => {

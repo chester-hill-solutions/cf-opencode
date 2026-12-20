@@ -14,6 +14,25 @@ read only the code/publish connection, and only when its recorded repository
 matches the workspace's bound repository. Absence, replacement and
 disconnection fail closed; there is no global fallback in strict tenancy.
 
+## Discover access before asking for approval
+
+In an opted-in Work conversation, the agent calls `github_repository_inspection`
+with `{"action":"discover"}`. The signed session must still have inspection
+permission for the selected agent. The host returns only the public GitHub
+reference, provider, fixed operation, setup path, state and repository (or null).
+It reads connection metadata without decrypting the credential, contacting
+GitHub or creating an approval request.
+
+| State | Next step |
+| --- | --- |
+| `missing` | The owner opens [Settings → GitHub](/settings/#github) for the intended agent and connects one repository for metadata access. |
+| `expired` | The owner reconnects in Settings. Run discovery again after setup. |
+| `approval_required` | Check that the returned repository matches the task. Request one inspection and wait for the owner’s decision in Settings. |
+
+Keep credentials out of chat. Discovery reports local connection state, not
+live provider health. A revoked provider grant can still fail at use. Use
+`status` with the request ID to check an existing decision.
+
 ## Operator setup
 
 Create a dedicated [GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
