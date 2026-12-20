@@ -258,7 +258,8 @@ describe("reviewed workspace publish route", () => {
     await expectCode(await publish(deps), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
     expect(f.store.size).toBe(0)
     connected = true
-    await expectCode(await publish({ ...deps, useReadyControl: async () => new Response(null, { status: 503 }) }), 503, "WORKSPACE_PUBLICATION_PENDING")
+    const unavailable = () => Promise.resolve(Response.json({ code: "WORKSPACE_PUBLICATION_RESTORE_UNAVAILABLE" }, { status: 503 }))
+    await expectCode(await publish({ ...deps, useReadyControl: unavailable }), 503, "WORKSPACE_PUBLICATION_PENDING")
     connected = false
     expect(await (await status(deps)).json()).toMatchObject({ blocked: "GITHUB_CREDENTIAL_UNAVAILABLE", pending: { requestID, revision } })
     await expectCode(await publish(deps, { requestID }), 409, "GITHUB_CREDENTIAL_UNAVAILABLE")
@@ -303,6 +304,27 @@ describe("reviewed workspace publish route", () => {
     expect(await readPublication(f.deps().storage)).toBeNull()
   })
 
+  test("a stale remote read cannot authorize another push after a lost acknowledgement", async () => {
+    const f = fixture()
+    f.github()
+    const first = await publish(f.deps({ useReadyControl: async init => {
+      await f.push(init)
+      f.remote.head = revision.remoteHead
+      throw new Error("lost acknowledgement before ref visibility")
+    } }))
+    await expectCode(first, 503, "WORKSPACE_PUBLICATION_PENDING")
+    const before = structuredClone(f.store)
+    await expectCode(await publish(f.deps(), { requestID }), 503, "WORKSPACE_PUBLICATION_PENDING")
+    expect(f.controlBodies).toHaveLength(1)
+    expect(f.store).toEqual(before)
+    expect(await (await status(f.deps())).json()).toMatchObject({
+      pending: { requestID, pushStatus: "unknown", draftStatus: "not_attempted" }, publication: null,
+    })
+    f.remote.head = revision.commit
+    expect((await publish(f.deps(), { requestID })).status).toBe(200)
+    expect(f.controlBodies).toHaveLength(1)
+  })
+
   test("recovers a lost push acknowledgement across route restart without another push", async () => {
     const f = fixture()
     f.github()
@@ -332,6 +354,14 @@ describe("reviewed workspace publish route", () => {
     const first = await publish(f.deps())
     expect(first.status).toBe(503)
     expect(await first.json()).toMatchObject({ code: "WORKSPACE_PUBLICATION_PENDING", requestID })
+    const actions = [...f.actions]
+    const journal = structuredClone(f.store.get("workspacePublicationJournal"))
+    expect(await (await status(f.deps())).json()).toMatchObject({
+      pending: { requestID, draftStatus: "unknown" }, publication: null,
+    })
+    expect(f.actions).toEqual(actions)
+    expect(f.store.get("workspacePublicationJournal")).toEqual(journal)
+    expect(f.controlBodies).toHaveLength(1)
     f.remote.offline = false
     const recovered = await publish(f.deps())
     expect(recovered.status).toBe(200)
