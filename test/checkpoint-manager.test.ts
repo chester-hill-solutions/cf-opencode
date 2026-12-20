@@ -1,4 +1,3 @@
-import { DEFAULT_CHUNK_SIZE } from "../src/archive-crypto"
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationCheckpoints } from "../src/conversation/checkpoints"
@@ -8,6 +7,7 @@ import type { ContainerPort } from "../src/opencode"
 import { sourceCheckpointSHA256, WORKSPACE_SOURCE_CHECKPOINT } from "../src/workspace-source-checkpoint"
 import { workspacePatchHeader } from "../src/workspace-patch"
 import { workspaceID } from "../src/vault"
+import { DEFAULT_CHUNK_SIZE } from "../src/archive-crypto"
 import { runtimeCache } from "./helpers/runtime-cache"
 import { newTurn } from "../src/turns"
 import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
@@ -104,7 +104,7 @@ describe("ConversationCheckpoints publication fence", () => {
         } }),
       })
       expect(await new ConversationCheckpoints(options).captureOwned()).toBe(true)
-      const reads = new Map<string, number[]>()
+      const reads = new Map<string, { bytes: number }[]>()
       const checkpoints = new ConversationCheckpoints({ ...options, bucket: {
         ...options.bucket,
         async get(key) {
@@ -112,14 +112,15 @@ describe("ConversationCheckpoints publication fence", () => {
           if (!object) return null
           const counts = reads.get(key) ?? []
           reads.set(key, counts)
-          const index = counts.push(0) - 1
+          const read = { bytes: 0 }
+          counts.push(read)
           const body = object.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
             transform(chunk, controller) {
-              counts[index] = counts[index]! + chunk.byteLength
+              read.bytes += chunk.byteLength
               controller.enqueue(chunk)
             },
           }))
-          const version = changed && index === 1 ? "changed" : object.version
+          const version = changed && counts.length === 2 ? "changed" : object.version
           return { key, version, size: object.size, customMetadata: object.customMetadata, body }
         },
       } })
@@ -130,10 +131,12 @@ describe("ConversationCheckpoints publication fence", () => {
       const restored = await checkpoints.latest()
       if (!restored?.state) throw new Error("missing split restore")
       for (const part of [restored.workspace, restored.state]) {
-        const counts = reads.get(part.key)!
+        const counts = reads.get(part.key) ?? []
         expect(counts).toHaveLength(2)
-        expect(counts[0]).toBe(part.size)
-        expect(counts[1]).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE)
+        const [verified, reopened] = counts
+        if (!verified || !reopened) throw new Error("missing verification or reopen")
+        expect(verified.bytes).toBe(part.size)
+        expect(reopened.bytes).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE)
         const clear = await checkpoints.decryptBody(part.body, true, part.customMetadata)
         let received = 0
         await clear.pipeTo(new WritableStream<Uint8Array>({
@@ -141,11 +144,11 @@ describe("ConversationCheckpoints publication fence", () => {
             expect(chunk.byteLength).toBe(DEFAULT_CHUNK_SIZE)
             expect(chunk[0]).toBe(received / DEFAULT_CHUNK_SIZE + 1)
             received += chunk.byteLength
-            expect(counts[1]! - received).toBeLessThan(2 * DEFAULT_CHUNK_SIZE)
+            expect(reopened.bytes - received).toBeLessThan(2 * DEFAULT_CHUNK_SIZE)
           },
         }))
         expect(received).toBe(size)
-        expect(counts[1]).toBe(part.size)
+        expect(reopened.bytes).toBe(part.size)
       }
     })
   }, 30_000)
