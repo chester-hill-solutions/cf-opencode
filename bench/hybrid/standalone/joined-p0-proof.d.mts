@@ -7,7 +7,8 @@ export interface JoinedP0Proof {
   publication: { operationID: string; generation: number; attempts: number }
   promptDispatches: number
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
-  codingDecision: {
+  codingDecision: JoinedP0Proof["selection"] & {
+    approvalSHA256: string; turnID: string
     verdict: string; reviewer: string; grantsAuthority: false; changedCriteriaRefused: true
     changedBytesRefused: true; revokedVerifierRefused: true; historicalRevision: true; historicalVerdict: string
   }

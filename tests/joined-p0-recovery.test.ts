@@ -11,7 +11,7 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
     target: "contract",
   })
   expect(proof.binding.bindingSHA256).toMatch(/^[0-9a-f]{64}$/)
-  expect(proof.selection.operationID).toMatch(/:patch_contract$/)
+  expect(proof.selection.operationID).toBe(`${proof.binding.turnID}:patch_contract`)
   expect(proof.promptDispatches).toBe(1)
   expect(proof.publication).toMatchObject({ operationID: proof.selection.operationID, attempts: 1 })
   expect(proof.publication.generation).toBeGreaterThan(0)
@@ -24,6 +24,7 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   // WP-08/09: decide independently from the exact signed coding receipt
   // recovered from the cold retained operation, not a detached fixture.
   expect(proof.codingDecision).toMatchObject({
+    ...proof.selection, approvalSHA256: proof.binding.approvalSHA256, turnID: proof.binding.turnID,
     verdict: "accept", reviewer: "fixture-independent-verifier", grantsAuthority: false,
     changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
     historicalRevision: true, historicalVerdict: "accept",
