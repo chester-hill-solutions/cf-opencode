@@ -302,7 +302,7 @@ function coldDownload(binding: WorkspaceRepositoryReceipt, first: Uint8Array, se
     cwd: join(import.meta.dir, ".."), timeout: 75_000,
     env: { ...Bun.env, COLD_PATCH_FIXTURE: fixture },
   })
-  const output = child.stdout.toString()
+  const output = Bun.stripANSI(child.stdout.toString())
   const marker = "COLD_PATCH_RESULT="
   const reports = output.split("\n").filter(line => line.startsWith(marker))
   const [report] = reports
