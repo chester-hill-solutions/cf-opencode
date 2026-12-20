@@ -1,3 +1,5 @@
+import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
+import { agentToolToken } from "../src/agent-tool-token"
 import { grantTurnExtension, requestTurnExtension } from "../src/conversation/turn-deadline-extension"
 import { projectStoredTurnObservation } from "../src/conversation/turn-deadline-observation"
 import { acceptedPatch } from "../src/conversation/admission-bookkeeping"
@@ -14,7 +16,7 @@ import {
 } from "../src/conversation/turn-deadline-clock"
 import { ConversationStore, type ConversationState } from "../src/state"
 import { resolveTurnDeadline } from "../src/turn-deadline"
-import { newTurn, type TurnRecord } from "../src/turns"
+import { newTurn, turnDigest, type TurnRecord } from "../src/turns"
 import { clearAlarm } from "./helpers/alarms"
 
 const reservation = { reservationID: "hold-a", date: "2026-12-14", dispatched: false }
@@ -531,7 +533,7 @@ async function extensionFixture(maxMinutes: number) {
   const binding = await runInDurableObject(fresh(), async (instance, { storage }) => {
     const store = await setup(instance, storage)
     await store.patch({ sessionID: proposal.sessionID })
-    const turn = newTurn({ state: "accepted", delivery: "queue", digest: "extension" })
+    const turn = newTurn({ state: "accepted", delivery: "queue", digest: await turnDigest({ text: "extension", delivery: "queue" }) })
     const admin = { enabled: true, maxActiveMs: maxMinutes * minute, maxWallMs: 90 * minute }
     expect(await reservations(instance).markDispatched(reservation, "initial", { turn }, { admin })).toBe(true)
     const state = await store.get()
@@ -615,5 +617,63 @@ it("keeps a pending extension across eviction but never borrows from the wall de
     const late = () => now() + 21 * minute
     expect(await grantTurnExtension(ctx, browserEnv(), request(), { binding, input, now: late })).toBeUndefined()
     expect(await load(ctx.storage, binding)).toEqual(pending)
+  })
+})
+
+function extensionLog(sessionID: string) {
+  const types = ["inbox.enqueued", "execution.started", "inbox.delivered", "step.started",
+    "tool.input.started", "tool.input.ended", "tool.called"]
+  return [...types.map((type, index) => ({
+    id: "event-" + index, type: "session." + type, durable: { aggregateID: sessionID, seq: index + 1 },
+    data: { sessionID, inboxID: "msg_" + reservation.reservationID, assistantMessageID: "assistant",
+      item: { type: "user", delivery: "queue", payload: { text: "extension" } },
+      id: "call", name: "request_turn_extension", input: { minutes: 15 }, executed: false },
+  })), { type: "log.synced", aggregateID: sessionID, seq: types.length }]
+}
+
+it("scoped tool proposes only for the original active call; retries cannot move the deadline or budget", async () => {
+  const { binding, proposal, now } = await extensionFixture(70)
+  const { sessionID, runtimeGeneration, minutes } = proposal
+  const call = { sessionID, messageID: "assistant", callID: "call", minutes }
+  const token = crypto.randomUUID()
+  const url = "https://tools.example.com/api/agent/turn-extension"
+  expect(isAgentToolRoute(new URL(url).pathname)).toBe(true)
+  const post = (extra = {}, bearer = agentToolToken(token)) => agentToolRoute(new Request(url, {
+    method: "POST", headers: { authorization: "Bearer " + bearer, "x-aboiteau-conversation": name },
+    body: JSON.stringify({ ...call, ...extra }),
+  }), env)
+  const before = await runInDurableObject(fresh(), async (instance, { storage }) => {
+    await storage.put("controlToken", token)
+    await Reflect.get(instance, "controlPlane").token()
+    Reflect.set(instance, "env", { ...env, AGENT_TOOLS_ORIGIN: new URL(url).origin, AGENT_TOOLS_CONVERSATIONS: name })
+    Reflect.get(instance, "runtime").recordGeneration(runtimeGeneration)
+    Reflect.get(instance, "host").warm = (use: (client: unknown) => unknown) =>
+      use({ experimental: { session: { log: () => extensionLog(sessionID) } } })
+    const store = new ConversationStore(storage)
+    return { state: await store.get(), preview: await projectStoredTurnObservation(store, storage, now()) }
+  })
+  expect((await post({}, agentToolToken("foreign"))).status).toBe(401)
+  for (const extra of [{ grant: true }, { budget: 2 }, { turnID: binding.turnID }, { minutes: 30 },
+    { sessionID: "foreign" }, { messageID: "stale" }, { callID: "foreign" }]) {
+    expect((await post(extra)).status).toBe(409)
+  }
+  await runInDurableObject(fresh(), async (instance, { storage }) => {
+    expect((await load(storage, binding))?.extension).toBeUndefined()
+    Reflect.get(instance, "runtime").recordGeneration("successor")
+  })
+  expect((await post()).status).toBe(409)
+  await runInDurableObject(fresh(), instance => { Reflect.get(instance, "runtime").recordGeneration(runtimeGeneration) })
+  const response = await post()
+  expect(response.status).toBe(202)
+  expect(await response.json()).toEqual({ status: "pending" })
+  const saved = await runInDurableObject(fresh(), (_, { storage }) => load(storage, binding))
+  expect(saved?.extension).toMatchObject({ sessionID, runtimeGeneration, minutes })
+  expect(saved?.extension?.grant).toBeUndefined()
+  expect((await post()).status).toBe(202)
+  await runInDurableObject(fresh(), async (_, { storage }) => {
+    const store = new ConversationStore(storage)
+    expect(await load(storage, binding)).toEqual(saved)
+    expect(await store.get()).toEqual(before.state)
+    expect(await projectStoredTurnObservation(store, storage, now())).toEqual(before.preview)
   })
 })

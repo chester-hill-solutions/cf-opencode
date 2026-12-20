@@ -208,7 +208,7 @@ function validStart(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 }
 
-function stateBinding(state: ConversationState): TurnDeadlineBinding | undefined {
+export function stateBinding(state: ConversationState): TurnDeadlineBinding | undefined {
   const hold = state.budgetReservation
   if (!hold?.dispatched || !nonemptyString(hold.reservationID) || !nonemptyString(hold.date)) return undefined
   if (!validStart(state.runStartedAt)) return undefined

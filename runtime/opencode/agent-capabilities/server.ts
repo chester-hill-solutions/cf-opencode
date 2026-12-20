@@ -421,6 +421,20 @@ export default Plugin.define({
       })
 
 
+      tools.add({
+        name: "request_turn_extension",
+        description: "As your first tool, ask the owner for 15 or 30 extra minutes. Pending does not extend the deadline or budget.",
+        options: { codemode: false },
+        input: Schema.Struct({ minutes: Schema.Literals([15, 30]) }),
+        output: Schema.Struct({ message: Schema.String }),
+        execute: async ({ minutes }, { sessionID, messageID, id }) => {
+          const result = await post(target, "turn-extension", { minutes, sessionID, messageID, callID: id },
+            { timeout: 10_000 }).catch(() => undefined)
+          const message = result?.status === 202 ? "Pending owner approval; deadline unchanged." : "Extension unavailable."
+          return { output: { message }, content: message }
+        },
+      })
+
       tools.add(credentialRequestTool())
 
 
