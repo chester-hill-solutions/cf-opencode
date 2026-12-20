@@ -175,6 +175,20 @@ host transport. Keep the checkout, state, run directory and ownership database
 together across restarts. A second listener for the same directory refuses to
 start. Use a separate directory and Stow bucket for another workspace.
 
+Managed startup verifies the scope marker and takes the local lock before
+serving edits. The first import pins a publisher in `workspace/head`. On
+restart, a conditional write rotates its epoch and nonce without changing
+the revision, receipts or outstanding reservations. A delayed write against
+the previous ETag then fails. If a publication wins the race, startup refuses
+the conflicting takeover. Inspect the winning revision and original operation
+receipt before restarting; never reissue the edit to discover its outcome.
+
+Keep the raw Stow client private to the trusted host. This fence applies to
+one continuing Stow store, not two restored copies or independent holders of
+storage credentials. Upgrade readers before opening an existing managed scope:
+older strict readers reject the added publisher field. For rollback use a
+quiescent matching backup and reconcile later work before resuming admission.
+
 For a managed workspace backup, stop its foreground service and wait for both
 processes to exit. Copy the entire scope as one owner-private directory,
 including the checkout, Git import receipt, SQLite ownership database,

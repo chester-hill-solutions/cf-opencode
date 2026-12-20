@@ -18,7 +18,7 @@ import { registeredTools } from "../harness/scoped-tool-fixture.ts"
 import { phase } from "./contract.mjs"
 import { makeNativeAPI, startNativeWorkspaceStore } from "./native-service.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
-import { HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters, reconcileWorkspaceEdit } from "./workspace.mjs"
+import { acquireWorkspacePublisher, applyWorkspaceEdits, HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters, reconcileWorkspaceEdit } from "./workspace.mjs"
 
 const operationID = "owner-recovery-464"
 const context = { sessionID: "fixture", messageID: "edit", id: "call" }
@@ -391,7 +391,7 @@ async function editCase(point) {
 
 // Roll back only closed, private SQLite files. The Stow process and its
 // object directory stay live. No lost process, key or socket is resurrected.
-async function staleRestoreCase() {
+async function staleRestoreCase(transferFirst = false) {
   return withStore(async (root, { api, objects, ready }) => {
     await (await openStore(root, true)).close()
     await objects.create()
@@ -425,6 +425,18 @@ async function staleRestoreCase() {
       assert.ok(live.etag)
       assert.equal(live.etag, held.options.ifMatch)
       assert.equal((await api("workspace-head")).revisionID, base.revisionID)
+      if (transferFirst) {
+        const publisher = await bindRestored(current).effect(() => acquireWorkspacePublisher(objects))
+        const pinned = await objects.get(HEAD_KEY)
+        assert.notEqual(pinned.etag, live.etag)
+        assert.equal((await api("workspace-head")).revisionID, base.revisionID)
+        await assert.rejects(deliver(), objects.precondition)
+        assert.deepEqual(await objects.get(HEAD_KEY), pinned)
+        const next = await applyWorkspaceEdits(publisher, base.revisionID, [{ path, data: "successor" }])
+        assert.equal(next.status, "committed")
+        assert.equal((await api("workspace-head")).revisionID, next.revisionID)
+        return { unchangedRevision: true, delayedWriteRejected: true, successorCommitted: true }
+      }
       // Storage-only control: deliver the captured conditional request as
       // if already in transit. The controller nonce is not a Stow precondition.
       await deliver()
@@ -541,7 +553,7 @@ async function run() {
     platform, bun: Bun.version, version, binarySHA256: await sha256(binaryPath),
     lockSHA256: await sha256(join(import.meta.dir, "bun.lock")), fixtureSHA256: await sha256(import.meta.path),
     ...(pglite && { controllerLockSHA256: await sha256(join(import.meta.dir, "../standalone/pglite/bun.lock")) }),
-    ...(!pglite && { staleRestore: await staleRestoreCase() }),
+    ...(!pglite && { staleRestore: await staleRestoreCase(), fencedRestore: await staleRestoreCase(true) }),
     edits, writers: await fenceCase(), contract: await contractCase(),
     staleHeadDispatchRejected: true, disposalBeforeLostReply: true,
   }
