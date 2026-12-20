@@ -74,13 +74,13 @@ type Layout = { uid: number; gid: number }
 
 /** Report availability only. No proof of applied limits or permission to launch.
  * Restore callers must supply the previously pinned host layout. */
-export function podmanCapabilities(info: unknown, caller: Layout, expected?: Layout) {
+export function podmanCapabilities(info: unknown, caller: Layout, expected?: Layout | null) {
   const parsed = hostInfo.safeParse(info)
   if (!parsed.success) return { status: "unsupported", reason: "host-info" } as const
   const { idMappings, cgroupVersion, cgroupControllers } = parsed.data.host
   const uid = mappedAgent(idMappings.uidmap, caller.uid)
   const gid = mappedAgent(idMappings.gidmap, caller.gid)
-  if (!uid || !gid || (expected && (uid !== expected.uid || gid !== expected.gid))) {
+  if (!uid || !gid || (expected !== undefined && (uid !== expected?.uid || gid !== expected.gid))) {
     return { status: "unsupported", reason: "agent-mapping" } as const
   }
   if (cgroupVersion !== "v2") return { status: "unsupported", reason: "cgroup-version" } as const
@@ -89,7 +89,7 @@ export function podmanCapabilities(info: unknown, caller: Layout, expected?: Lay
   return { status: "available", layout: { uid, gid } } as const
 }
 
-export async function readPodmanCapabilities(expected?: Layout) {
+export async function readPodmanCapabilities(expected?: Layout | null) {
   try {
     await requireRootlessPodman()
     const uid = process.geteuid?.()

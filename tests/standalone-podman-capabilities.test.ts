@@ -13,7 +13,7 @@ const host = { security: { rootless: true }, idMappings, cgroupVersion: "v2", cg
 test("default rootless layout translates both agent IDs and refuses changed restore ownership", () => {
   const layout = { uid: 101000, gid: 201000 }
   expect(podmanCapabilities({ host }, caller, layout)).toEqual({ status: "available", layout })
-  for (const changed of [{ ...layout, uid: 1001 }, { ...layout, gid: 1001 }]) {
+  for (const changed of [null, { ...layout, uid: 1001 }, { ...layout, gid: 1001 }]) {
     expect(podmanCapabilities({ host }, caller, changed)).toEqual({ status: "unsupported", reason: "agent-mapping" })
   }
 })
@@ -30,7 +30,7 @@ test("missing, overlapping, truncated or malformed UID/GID mappings never qualif
 })
 
 test("rootless alone, legacy cgroups and partial resource controls fail closed", () => {
-  for (const missing of ["cpu", "memory", "pids"]) {
+  for (const missing of ["cpu", "memory", "pids"] as const) {
     const cgroupControllers = host.cgroupControllers.filter(name => name !== missing)
     expect(podmanCapabilities({ host: { ...host, cgroupControllers } }, caller))
       .toEqual({ status: "unsupported", reason: "controllers", missing: [missing] })
