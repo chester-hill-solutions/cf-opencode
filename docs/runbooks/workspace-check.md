@@ -209,3 +209,19 @@ logs in R2, and persists an outbox addressed to the initiating Slack thread.
 Delivery retries do not execute checks again. Slack gets the bounded outcome,
 commit, exit and freshness summary; repository-controlled raw output is never
 rendered into Slack. See [runner and release readiness](../evidence/slack-check-runner-readiness-2026-11-15.md).
+
+### Original Work turn
+
+For an embedded turn with a retained check completion, read `GET /turns/:id`
+on the original conversation. `turn.workspaceCheck` identifies the request,
+binding and commit and reports the recorded outcome, nullable exit code,
+cleanup evidence, and observed and captured byte counts per stream. Output
+is redacted and argv is withheld. Counts cover only bytes the collector saw.
+A timeout can have a null exit code. A missing observation gives no evidence
+of termination and never authorizes another start. In particular, losing the
+collector before it saved a receipt can leave only local retained prefixes.
+
+The dispatcher validates the exact attempt and source before accepting the
+completion. Replaying it leaves the successor unchanged. Native accounting
+remains pending until independent machine evidence arrives; Docker wall time
+does not establish a billable measurement.

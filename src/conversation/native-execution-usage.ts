@@ -55,7 +55,7 @@ function parseOwner(value: unknown): WorkspaceCheckTurnOwner {
   }
 }
 
-function sameOwner(left: WorkspaceCheckTurnOwner, right: WorkspaceCheckTurnOwner): boolean {
+export function sameOwner(left: WorkspaceCheckTurnOwner, right: WorkspaceCheckTurnOwner): boolean {
   return OWNER_FIELDS.every(field => left[field as keyof WorkspaceCheckTurnOwner] === right[field as keyof WorkspaceCheckTurnOwner])
 }
 
@@ -209,6 +209,17 @@ export class NativeExecutionUsage {
   async get(turnIDInput: string): Promise<NativeExecutionSummary | undefined> {
     const turnID = identity(turnIDInput, "turn ID")
     return readSummary(await this.storage.get<unknown>(turnKey(turnID)), turnID)
+  }
+
+  /** Exact retained request binding for passive receipt reads; never searches other turns. */
+  async getRequestBinding(turnIDInput: string): Promise<{ owner: WorkspaceCheckTurnOwner; requestID: string } | undefined> {
+    const turnID = identity(turnIDInput, "turn ID")
+    const value = await this.storage.get<unknown>(turnKey(turnID))
+    if (value === undefined) return undefined
+    const row = parseStored(value, turnID)
+    const binding = parseRequestBinding(await this.storage.get<unknown>(requestKey(row.requestID)), row.requestID)
+    if (binding.turnID !== turnID || !sameOwner(binding.owner, row.owner)) invalid("stored turn and request binding disagree")
+    return { owner: row.owner, requestID: row.requestID }
   }
 
   async getMany(turnIDInputs: string[]): Promise<Map<string, NativeExecutionSummary>> {
