@@ -1,14 +1,24 @@
 import { readFile, stat } from "node:fs/promises"
 import { basename, join } from "node:path"
 
+/** crun's default systemd subgroup is "container". Keep the full scope ID
+ * and observe the actual member leaf, never an arbitrary nested group. */
+export function podmanContainmentLayout(path: string, containerID: string) {
+  if (!/^[a-f0-9]{64}$/.test(containerID) || !path.startsWith("/") || path.split("/").includes("..")) return
+  const scope = `libpod-${containerID}.scope`
+  if (path.endsWith(`/${scope}/container`)) return "systemd-container"
+  if ([containerID, `libpod-${containerID}`, scope].includes(basename(path))) return "direct"
+}
+
 async function containmentPath(containerID: string, pid: number, runtime: "docker" | "podman") {
   const membership = await readFile(`/proc/${pid}/cgroup`, "utf8")
   const path = /^0::(\/[^\n]+)\n?$/.exec(membership)?.[1]
-  const name = path ? basename(path) : ""
-  const expected = runtime === "docker"
-    ? [containerID, `docker-${containerID}.scope`]
-    : [containerID, `libpod-${containerID}`, `libpod-${containerID}.scope`]
-  if (!path || path.split("/").includes("..") || !expected.includes(name)) {
+  if (!path || path.split("/").includes("..")) throw new Error("Checker containment unavailable")
+  if (runtime === "podman") {
+    const layout = podmanContainmentLayout(path, containerID)
+    if (!layout) throw new Error("Unrecognized rootless Podman containment layout")
+    console.log("Rootless Podman containment layout:", layout)
+  } else if (![containerID, `docker-${containerID}.scope`].includes(basename(path))) {
     throw new Error("Checker containment unavailable")
   }
   return path

@@ -1,6 +1,18 @@
+import { podmanContainmentLayout } from "../scripts/workspace-check-containment"
 import { expect, test } from "bun:test"
 import { podmanCapabilities, readPodmanCapabilities } from "../scripts/standalone-podman-discovery"
 import { observeLimits, verifyLimits } from "./standalone-podman-fixture"
+
+test("Podman containment binds the exact scope ID and the crun container leaf", () => {
+  const id = "a".repeat(64)
+  const scope = "/user.slice/libpod-" + id + ".scope"
+  expect(podmanContainmentLayout(scope, id)).toBe("direct")
+  expect(podmanContainmentLayout(scope + "/container", id)).toBe("systemd-container")
+  for (const path of [scope + "/other", scope + "/nested/container", "/container",
+    scope.replace(id, "b".repeat(64)) + "/container", "/.." + scope, "/docker-" + id + ".scope"]) {
+    expect(podmanContainmentLayout(path, id)).toBeUndefined()
+  }
+})
 
 const caller = { uid: 1000, gid: 2000 }
 const root = { container_id: 0, host_id: caller.uid, size: 1 }
