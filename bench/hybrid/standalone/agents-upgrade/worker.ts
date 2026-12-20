@@ -38,7 +38,7 @@ export class Trial extends DurableObject {
   private readonly store: ConversationStore
   private readonly scheduler: ConversationScheduler
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env)
     this.lifecycle = new Lifecycle(this)
     this.store = new ConversationStore(ctx.storage)
