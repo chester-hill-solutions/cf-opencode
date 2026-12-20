@@ -104,6 +104,7 @@ async function makeNativeBaseSnapshot(writer = true) {
   const testSource = `import { test, expect } from "bun:test"\nimport { readFileSync, writeFileSync } from "node:fs"\ntest("authorized native result", async () => {\n${interruptionDelay}  writeFileSync("native-result.txt", "native collector proof\\n")\n  expect(readFileSync("native-result.txt", "utf8")).toBe("native collector proof\\n")\n})\n`
   const files = [{ path: "README.md", data: "standalone seeded base\n" }]
   if (writer) files.push({ path: "native-writer.test.ts", data: testSource })
+  else files.push((await import("./selected-check.mjs")).executable)
   const binding = { schemaVersion: 1, bindingID: randomUUID(), status: "bound", repository: "https://github.com/example/portable-native-fixture",
     baseBranch: "main", workingBranch: "agent/portable-native-fixture", baseCommit: "0".repeat(40) }
   const objects = []
@@ -112,10 +113,10 @@ async function makeNativeBaseSnapshot(writer = true) {
     const bytes = Buffer.from(file.data)
     const blob = await workspaceCheckObjectOID("blob", bytes, "SHA-1")
     objects.push({ oid: blob, type: "blob", contentBase64: bytes.toString("base64") })
-    entries.push({ path: file.path, blob })
+    entries.push({ path: file.path, blob, executable: file.executable })
   }
-  const treeBytes = Buffer.concat(entries.map(({ path, blob }) => Buffer.concat([
-    Buffer.from(`100644 ${path}\0`), Buffer.from(blob, "hex"),
+  const treeBytes = Buffer.concat(entries.map(({ path, blob, executable }) => Buffer.concat([
+    Buffer.from(`${executable ? "100755" : "100644"} ${path}\0`), Buffer.from(blob, "hex"),
   ])))
   const tree = await workspaceCheckObjectOID("tree", treeBytes, "SHA-1")
   objects.push({ oid: tree, type: "tree", contentBase64: treeBytes.toString("base64") })
@@ -125,7 +126,7 @@ async function makeNativeBaseSnapshot(writer = true) {
   binding.baseCommit = commit
   const snapshot = await verifyWorkspaceCheckSnapshot({ schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified",
     workspaceRepository: binding, commit, tree, objects })
-  return { binding, snapshot, testSource, files }
+  return { binding, snapshot, files }
 }
 
 try {
@@ -163,7 +164,7 @@ async function verifyWorkspace() {
     schemaVersion: 1,
     tenantID: "portable-opencode-tenant",
     conversationID: "portable-opencode-conversation",
-    workspaceID: "portable-opencode",
+    workspaceID: mode === "--product" ? randomUUID() : "portable-opencode",
     bucket: "portable-opencode",
     binding: nativeBase?.binding ?? {
       schemaVersion: 1,
@@ -178,8 +179,7 @@ async function verifyWorkspace() {
   const managedStow = await startManagedStow(stowRoot, { binaryPath, binarySHA256 }, scope)
   startedServices.push(managedStow)
   const api = stowWorkspaceObjectAPI(managedStow.readiness)
-  const baseFiles = [{ path: "README.md", data: "standalone seeded base\n" },
-    ...(nativeWriterMode ? [{ path: "native-writer.test.ts", data: nativeBase.testSource }] : [])]
+  const baseFiles = nativeBase?.files ?? [{ path: "README.md", data: "standalone seeded base\n" }]
   const base = await createWorkspace(api, baseFiles, randomUUID())
   assert.equal(base.status, "committed")
   const baseRevision = base.revisionID
@@ -496,7 +496,7 @@ async function verifyWorkspace() {
       assert.equal(new TextDecoder().decode(nativeRead.data), "native collector proof\n")
     }
     const recoverCheck = mode === "--product" ? await (await import("./selected-check.mjs")).selectedCheck({
-      api, base: nativeBase, baseRevision, selected: finalPayload.revisionID,
+      api, base: { ...nativeBase, workspaceID: scope.workspaceID }, baseRevision, selected: finalPayload.revisionID,
       directory: join(temporaryRoot, "selected-check"), imageID: process.argv[5],
     }) : undefined
     const completedMessageID = finalAssistant.id
@@ -747,6 +747,8 @@ async function sourceManifest() {
   const base = [
     ...launch,
     ...(nativeWriterMode || mode === "--product" ? ["bench/hybrid/standalone/selected-check.mjs", "scripts/workspace-check-docker.ts", "src/stow-workspace-check-source.ts"] : []),
+    ...(nativeWriterMode || mode === "--product" ? ["backup.mjs", "native-service.mjs", "workspace-api.mjs",
+      "workspace-check.mjs", "workspace.mjs", "package.json", "bun.lock"].map(name => "bench/hybrid/storage/" + name) : []),
     ...(ownerMode ? ["bench/hybrid/standalone/portable-owner-interruption.mjs", "bench/hybrid/storage/workspace-lifetime.ts"] : []),
     ...(lockedSource ? ["bench/hybrid/standalone/portable-locked-turn.mjs", "bench/hybrid/standalone/portable-turn-controller.mjs",
       "bench/hybrid/storage/locked-owner.mjs", "bench/hybrid/standalone/pglite/owner.ts", "bench/hybrid/standalone/pglite/postgres-kv.ts",
