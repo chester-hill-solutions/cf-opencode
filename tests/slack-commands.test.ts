@@ -185,6 +185,7 @@ describe("handleSlackCommand", () => {
     const general = fake({ getState: async () => ({ phase: "idle" }) })
     await handleSlackCommand("!status", general.service)
     expect(general.replies[0]).toContain("Workspace: general; a repository is optional")
+    expect(general.replies[0]).not.toContain("Full workspace checkpoint pending.")
     expect(general.calls).toEqual([])
     const registered = fake({ getState: async () => ({ phase: "idle", workspaceRepository: {
       schemaVersion: 1, bindingID: "11111111-1111-4111-8111-111111111111", status: "pending", baseCommit: null,
@@ -209,9 +210,9 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("Settlement error")
   })
 
-  test("status summarizes source recovery state for the thread", async () => {
+  test.each([true, false])("status reports source recovery independently of checkpointPending=%s", async checkpointPending => {
     const blocked = fake({ getState: async () => ({
-      phase: "idle",
+      phase: "idle", checkpointPending,
       sourceRestoreFailure: { schemaVersion: 1, reason: "head_mismatch", at: 1_700_000_000_000, base: "a".repeat(40), head: "b".repeat(40) },
     }) })
     await handleSlackCommand("!status", blocked.service)
@@ -221,19 +222,28 @@ describe("handleSlackCommand", () => {
     expect(blocked.replies[0]).toContain("Expected commit aaaaaaa; the checkout is at bbbbbbb")
 
     const verified = fake({ getState: async () => ({
-      phase: "idle",
+      phase: "idle", checkpointPending,
       sourceCheckpoint: { capturedAt: 1_700_000_000_000, base: "a".repeat(40), bytes: 123 },
-      sourceCheckpointFailure: { phase: "source", reason: "timeout", at: 1_700_000_000_000 },
+      lastProgress: { turnID: "turn_later", kind: "completed", observedAt: 1_700_000_010_000 },
+      sourceCheckpointFailure: { phase: "source", reason: "timeout", at: 1_700_000_020_000 },
+      workspaceCheckpointFailure: { phase: "workspace", reason: "unavailable", at: 1_700_000_030_000 },
     }) })
     await handleSlackCommand("!status", verified.service)
     expect(verified.replies[0]).toContain("Verified source checkpoint:")
     expect(verified.replies[0]).toContain("base aaaaaaa")
+    expect(verified.replies[0]).toContain("Last progress: Turn completed")
     expect(verified.replies[0]).toContain("Latest source capture: Source capture timed out")
+    expect(verified.replies[0]).toContain("Full checkpoint failure: Workspace capture unavailable")
 
-    const clean = fake({ getState: async () => ({ phase: "idle" }) })
+    const clean = fake({ getState: async () => ({ phase: "idle", checkpointPending }) })
     await handleSlackCommand("!status", clean.service)
     expect(clean.replies[0]).not.toContain("Source recovery")
     expect(clean.replies[0]).not.toContain("Verified source checkpoint")
+
+    for (const { replies } of [blocked, verified, clean]) {
+      expect(replies[0]?.split("\n").includes("Full workspace checkpoint pending.")).toBe(checkpointPending)
+      expect(replies[0]).not.toMatch(/capturing|retry/i)
+    }
   })
 
   test("steer requires text and delegates the trimmed guidance", async () => {
