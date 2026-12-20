@@ -288,7 +288,7 @@ async function activeOwnerSnapshot(
   const state = await store.get()
   const reservationID = state.budgetReservation?.reservationID
   const turn = state.turns?.find(candidate => candidate.id === state.turnID)
-  if (!activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
+  if (turn?.cancellation?.requested || !activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
   return { state, operationID: dispatchedWorkspaceOperation(state, identity), reservationID }
 }
 
