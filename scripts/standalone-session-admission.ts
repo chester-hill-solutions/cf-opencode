@@ -45,8 +45,6 @@ import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-ch
 import { parseNativeCheckGrant } from "../src/conversation/requests"
 import { CHECK_UUID } from "../src/workspace-check-dispatch"
 
-/** Look at the durable wake table at the product poll cadence. */
-
 export interface StandaloneOpenCodeAdmissionPort {
   createSession(input: { directory: string; title: string }): Promise<{ id: string }>
   getSession(sessionID: string): Promise<{ id: string }>

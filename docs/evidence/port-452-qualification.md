@@ -84,8 +84,8 @@ exact Settings rows. Held: USD 0.10 reserved, no usage. Settled: one USD
 0.01 source and aggregate, original retirement and no hold. Reconnect
 must preserve even accounting timestamps. Runtime responses are fixtures.
 
-**Default standalone capability limit:** only `admission:retry`, `turn:observe`
-and `recovery:wake` are supported. The [policy](../../src/conversation/job-policies.ts)
+**Standalone capability limit:** only `admission:retry`, `turn:observe`
+and `recovery:wake` are supported by default. The [policy](../../src/conversation/job-policies.ts)
 refuses `checkpoint:retry`, `legacy:bootstrap`, `lease:renew`, `container:idle`,
 `check:notify`, `reply:deliver`, `workspace:sync`, `automation:run`,
 `github-review:run` and `harness-feedback:verify`. **Bootstrap is unacknowledged.**

@@ -200,3 +200,36 @@ test.each(["payload", "binding", "epoch", "token"])("checkpoint retry refuses a 
       expect(await db.get("sessionJob:checkpoint:retry")).toBeDefined()
     } finally { setSystemTime(); await host.close() }
   }))
+
+test("configured checkpoint timer publishes without a client sweep and replays after SQLite reopen", () =>
+  fixture(async (input, reopen, root) => {
+    const config = binding(input)
+    const uploaded = Promise.withResolvers<void>()
+    let puts = 0
+    const host = await open(root, { ...config, archive: {
+      ...input.archive,
+      async put(...args) {
+        puts++
+        await input.archive.put(...args)
+        uploaded.resolve()
+      },
+    } })
+    const watchdog = setTimeout(() => uploaded.reject(new Error("Checkpoint timer did not fire")), 5_000)
+    try {
+      await host.startup
+      await host.checkpointRetry().schedule(Date.now() + 300)
+      await uploaded.promise
+      const row = await host.checkpointRetry().status()
+      if (!row?.receipt) throw new Error("Missing original checkpoint")
+      await host.close()
+      const cold = await reopen()
+      const replay = await open(root, { ...config, archive: cold.archive })
+      try {
+        await replay.startup
+        expect(await replay.checkpointRetry().schedule()).toEqual(row)
+        expect(await next(cold)).toBeUndefined()
+        expect(puts).toBe(1)
+        await verifyReceipt(cold, row.receipt)
+      } finally { await replay.close() }
+    } finally { clearTimeout(watchdog); await host.close() }
+  }), 10_000)
