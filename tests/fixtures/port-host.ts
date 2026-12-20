@@ -11,7 +11,7 @@ import { conversationKey } from "../../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { qualificationLedger } from "../../test/helpers/qualification-ledger"
 import { usageLogResponse } from "../../test/helpers/usage-log"
-import { input, localName, origin, sessionRequest } from "./fetch-session"
+import { input, localName, origin, sessionMessages, sessionRequest } from "./fetch-session"
 
 const pending = async () => false
 export const token = (tenant: string) => "fixture-" + tenant
@@ -83,11 +83,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
           if (mode !== "settle") throw new Error("No external receipt")
           const path = new URL(url instanceof Request ? url.url : url).pathname
           if (path.endsWith("/permission")) return Response.json({ data: [] })
-          const messages = [
-            { id: readFileSync(accepted(directory, tenant), "utf8").trim(), type: "user", content: [{ type: "text", text: input.text }] },
-            { id: "answer", type: "assistant", finish: "stop", cost: 0.01, tokens: { input: 2, output: 1 },
-              content: [{ type: "text", text: tenant + " final" }] },
-          ]
+          const messages = sessionMessages(tenant, readFileSync(accepted(directory, tenant), "utf8").trim())
           if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
           if (path.endsWith("/context")) return Response.json({ data: messages })
           throw new Error("Unexpected observation")
@@ -112,6 +108,9 @@ if (import.meta.main) {
   const host = await launch(directory, mode)
   if (mode === "submit") {
     for (const { tenant, actor } of host.scopes) {
+      const unsupported = await host.fetch(sessionRequest(tenant, token(tenant), "messages", { body: { ...input, replaceQueue: true } }))
+      assert.equal(unsupported.status, 400)
+      assert.deepEqual(await unsupported.json(), { ok: false, error: "unsupported message capability" })
       const response = await host.fetch(sessionRequest(tenant, token(tenant), "messages", { body: input }))
       assert.equal(response.status, 202)
       const receipt = await response.json() as { turn: { id: string }; queue: { id: string } }

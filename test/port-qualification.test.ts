@@ -1,21 +1,92 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
-import { expect, it } from "vitest"
+import { expect, it, vi } from "vitest"
+import type { ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
-import { input, localName, sessionRequest } from "../tests/fixtures/fetch-session"
+import { agentSettingsName } from "../src/vault"
+import { input, localName, sessionMessages, sessionRequest } from "../tests/fixtures/fetch-session"
+import { accountingRuntime } from "./helpers/accounting-policy"
+import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect } from "./helpers/qualification-ledger"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 
-it("Worker Fetch: authenticated queued receipt and scheduled intent survive actor eviction", async () => {
+it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
+  const tenant = "default"
+  const agent = { tenantID: tenant, agentID: "default" }
+  const stub = env.CONVERSATION.getByName(conversationKey(agent, localName))
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const token = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const other = await issueTestTenantKey(env, tenantKeyScope("second"), ["conversations:read"])
+  const send = (action: string, credential = token) => SELF.fetch(sessionRequest(tenant, credential, action, { body: input }))
+  const rows = () => runInDurableObject(settings, (_, state) => state.storage.list({ limit: 1000 }))
+  const updated = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(updated.ok).toBe(true)
+  // Same transient maintenance gate as the standalone host. Never seed a queue or wake.
+  await runInDurableObject(stub, instance => {
+    const options: ConversationAdmissionsOptions = Reflect.get(Reflect.get(instance, "admissions"), "options")
+    vi.spyOn(options.recovery, "pendingMaintenance").mockResolvedValueOnce(true)
+  })
+  const response = await send("messages")
+  expect(response.status).toBe(202)
+  const { turn, queue } = await response.json<{ turn: { id: string }; queue: { id: string } }>()
+  const queued = await runInDurableObject(stub, async (_, { storage }) => {
+    const state = await new ConversationStore(storage).get()
+    expect(storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = 'admission:retry'").toArray()).toHaveLength(1)
+    expect(state.turns).toMatchObject([{ id: turn.id, state: "queued", queueID: queue.id }])
+    expect(state.queue).toMatchObject([{ id: queue.id, turnID: turn.id }])
+    expect(state.budgetReservation).toBeUndefined()
+    return state.turns?.[0]
+  })
+  if (!queued) throw new Error("Missing queued turn")
+  await evictDurableObject(stub)
+  let answered = false
+  const sdk = accountingRuntime(id => answered ? sessionMessages(tenant, id) : [], "lose-reply")
+  const owner = await runInDurableObject(stub, async (instance, { storage, id }) => {
+    instance.transport = sdk.transport
+    await driveConversationJobs(instance, storage, ["admission:retry"], { queued: true })
+    const hold = (await new ConversationStore(storage).get()).budgetReservation
+    if (!hold?.dispatched || !hold.date) throw new Error("Missing dated dispatch")
+    return { conversationID: id.toString(), reservationID: hold.reservationID, date: hold.date }
+  })
+  qualificationLedger(await rows(), owner, "held")
+  for (const phase of ["held", "settled"] as const) {
+    answered = phase === "settled"
+    const current = await runInDurableObject(stub, async (instance, { storage }) => {
+      instance.transport = sdk.transport
+      await driveConversationJobs(instance, storage, ["turn:observe"])
+      const state = await new ConversationStore(storage).get()
+      expect(state.turns).toHaveLength(1)
+      if (phase === "settled") expect(state.budgetReservation).toBeUndefined()
+      else expect(state.budgetReservation).toMatchObject({ reservationID: owner.reservationID, dispatched: true })
+      expect(state.queue).toEqual([])
+      return state.turns?.[0]
+    })
+    const inventory = await rows()
+    const peer = await send("messages/replay", other)
+    expect([403, 404]).toContain(peer.status)
+    await qualifyReconnect({
+      queued, current, owner, prompts: sdk.prompts, phase, inventory, peer,
+      replay: await send("messages/replay"), retry: await send("messages"),
+      status: await SELF.fetch(sessionRequest(tenant, token, "turns/" + turn.id)),
+    })
+    assertNoAccountingWrite(inventory, await rows())
+  }
+})
+
+it("Worker Fetch: authenticated queued receipt wakes after eviction and retains a bounded offline retry", async () => {
+  const name = localName + ":replace"
   const body = { ...input, replaceQueue: true }
   const scopes = await Promise.all(["default", "second"].map(async tenant => {
-    const key = conversationKey({ tenantID: tenant, agentID: "default" }, localName)
+    const key = conversationKey({ tenantID: tenant, agentID: "default" }, name)
     const stub = env.CONVERSATION.getByName(key)
     const token = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
     return { tenant, stub, token }
   }))
   const ids = new Set<string>()
   for (const { tenant, stub, token } of scopes) {
-    const send = (action: string, credential = token) => SELF.fetch(sessionRequest(tenant, credential, action, { body }))
+    const send = (action: string, credential = token) => SELF.fetch(sessionRequest(tenant, credential, action, { body, name }))
     const other = scopes.find(scope => scope.tenant !== tenant)
     if (!other) throw new Error("Missing peer")
     const response = await send("messages")
@@ -24,21 +95,50 @@ it("Worker Fetch: authenticated queued receipt and scheduled intent survive acto
     ids.add(turn.id)
     const snapshot = () => runInDurableObject(stub, async (_, state) => {
       const saved = await new ConversationStore(state.storage).get()
-      const jobs = state.storage.sql.exec("SELECT id, time FROM cf_agents_jobs WHERE id = 'admission:retry'").toArray()
-      return { jobs, turns: saved.turns, queue: saved.queue, hold: saved.budgetReservation }
+      const jobs = state.storage.sql.exec("SELECT id, time, capability FROM cf_agents_jobs WHERE id = 'admission:retry'").toArray()
+      return { jobs, turns: saved.turns, queue: saved.queue, hold: saved.budgetReservation, alarm: await state.storage.getAlarm() }
     })
     const committed = await snapshot()
     expect(committed.jobs).toHaveLength(1)
     expect(committed.turns).toMatchObject([{ id: turn.id, state: "queued" }])
     expect(committed.queue).toMatchObject([{ id: queue.id, turnID: turn.id }])
     expect(committed.hold).toBeUndefined()
+    expect(committed.alarm).toBeTypeOf("number")
     await evictDurableObject(stub)
+    if (tenant === "default") {
+      // Let the persisted retry become due, then invoke the Worker alarm after
+      // eviction. Offline session creation refuses before prompt dispatch: no
+      // provider result or settlement is synthesized.
+      const sdk = accountingRuntime(() => [], "refuse-session")
+      const before = Date.now()
+      await runInDurableObject(stub, async (instance, state) => {
+        instance.transport = sdk.transport
+        await driveConversationJobs(instance, state.storage, ["admission:retry"], { queued: true })
+      })
+      expect(sdk.count()).toBe(0)
+      const awakened = await snapshot()
+      expect(awakened.turns).toMatchObject([{ id: turn.id, state: "queued" }])
+      expect(awakened.queue).toMatchObject([{ id: queue.id, turnID: turn.id, attempts: 1 }])
+      const head = awakened.queue?.[0]
+      if (!head) throw new Error("Missing retry head")
+      expect(head.lastError).toContain("offline runtime unavailable")
+      expect(head.nextAttemptAt).toBeGreaterThan(before)
+      expect(head.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 5_000)
+      expect(awakened.hold).toBeUndefined()
+      expect(awakened.jobs).toMatchObject([{ id: "admission:retry", capability: "conversation-jobs" }])
+      expect(awakened.jobs[0]?.time).toBe(head.nextAttemptAt)
+      expect(awakened.alarm).toBe(awakened.jobs[0]?.time)
+    } else {
+      expect(await snapshot()).toEqual(committed)
+    }
+    const stable = await snapshot()
+
     expect([403, 404]).toContain((await send("messages/replay", other.token)).status)
     for (const path of ["messages/replay", "messages"]) {
       const replay = await send(path)
-      expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
+      expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id, state: "queued" } })
     }
-    expect(await snapshot()).toEqual(committed)
+    expect(await snapshot()).toEqual(stable)
   }
   expect(ids.size).toBe(2)
 })

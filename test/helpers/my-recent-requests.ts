@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { runInDurableObject } from "cloudflare:test"
 import { expect, it, onTestFinished, vi } from "vitest"
 import { ensureSessionBinding } from "../../src/auth-session"
-import type { Conversation } from "../../src/conversation"
 import type { Env } from "../../src/env"
 import { Settings } from "../../src/settings-do"
 import { keyFingerprint } from "../../src/turn-receipts"
@@ -10,11 +9,10 @@ import { newTurn, turnDigest, TURN_RETENTION_MS, type TurnRecord } from "../../s
 import { ConversationStore } from "../../src/state"
 import { conversationKey, type AgentRef } from "../../src/tenancy"
 import { agentSettingsName } from "../../src/vault"
-import { accountingPolicyConfig, accountingPolicyStart } from "./accounting-policy"
+import { accountingRuntime } from "./accounting-policy"
 import { browser, browserRequest } from "./agent-switch"
 import { driveConversationJobs } from "./conversation-jobs"
 import { join } from "./objective-record"
-import { usageLogResponse } from "./usage-log"
 import { issueTestTenantKey, tenantKeyScope } from "./tenant-api-key"
 
 type Login = Parameters<typeof browser>[1]
@@ -37,32 +35,12 @@ function fixtureKey(env: Env, owner: Bound, name: string) {
 
 // Only the runtime is synthetic. Exercise admission, alarm settlement and the actual usage ledger.
 function runtime() {
-  let prompts = 0
   const messages = [
     { id: "u1", type: "user", content: [{ type: "text", text: input.text }] },
     { id: "a1", type: "assistant", content: [{ type: "text", text: "private-reply" }],
       finish: "stop", cost: 0.04, tokens: { input: 10, output: 20 }, time: { created: Date.now(), completed: Date.now() + 1 } },
   ]
-  const fixed = new Map<string, unknown>([
-    ["/status", { initialized: true }], ["/start", accountingPolicyStart], ["/configure", { ok: true }],
-    ["/api/config", accountingPolicyConfig], ["/api/session", { data: { id: "ses_1" } }],
-    ["/api/session/ses_1", { data: { id: "ses_1" } }],
-  ])
-  const transport: NonNullable<Conversation["transport"]> = () => ({ async fetch(request) {
-    const route = new URL(new Request(request).url).pathname
-    if (fixed.has(route)) return Response.json(fixed.get(route))
-    switch (route) {
-      case "/checkpoint":
-      case "/api/session/ses_1/model": return new Response(null, { status: 204 })
-      case "/api/session/ses_1/prompt":
-        prompts++
-        return Response.json({ data: {} })
-      case "/api/session/ses_1/context": return Response.json({ data: prompts ? messages : [] })
-      case "/api/experimental/session/ses_1/log": return usageLogResponse(request, "ses_1", prompts ? messages : [])
-      default: return Response.json({ data: [] })
-    }
-  } })
-  return { transport, count: () => prompts }
+  return accountingRuntime(() => messages)
 }
 
 async function loseResponse(env: Env, owner: Bound, key: string) {

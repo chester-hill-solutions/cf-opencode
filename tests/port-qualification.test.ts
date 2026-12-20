@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "../scripts/standalone-session-jobs"
 import { prepareObservation, unresolvedDispatch } from "../scripts/standalone-session-recovery"
-import { assertNoAccountingWrite, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { assertNoAccountingWrite, qualifyReconnect } from "../test/helpers/qualification-ledger"
 import type { ReleaseUsageInput } from "../src/settings-reservations"
 import { ConversationStore } from "../src/state"
 import type { TurnRecord } from "../src/turns"
@@ -85,19 +85,20 @@ for (const mode of ["settle", "unknown"] as const) {
         } else {
           expect((await store.readTurnOutput(turn.id))?.reply).toBe(tenant + " final")
         }
-        return { ...scope, turn, wake, operation, owner, observation }
+        return { ...scope, turn, wake, operation, owner, observation, currentTurn: state.turns?.[0] }
       }))
       expect(new Set(outcomes.map(o => o.turn.id)).size).toBe(2)
       expect(new Set(outcomes.map(o => o.operation)).size).toBe(2)
-      for (const { tenant, actor, ledger, turn, wake, operation, owner, observation } of outcomes) {
+      for (const { tenant, actor, ledger, turn, wake, operation, owner, observation, currentTurn } of outcomes) {
         const other = tenant === "default" ? "second" : "default"
         const send = (action: string, body?: unknown) =>
           current.fetch(sessionRequest(tenant, token(tenant), action, { body, headers: { "last-event-id": "0" } }))
         expect((await current.fetch(sessionRequest(tenant, token(other), "turns/" + turn.id))).status).toBe(401)
+        const peer = await current.fetch(sessionRequest(tenant, token(other), "messages/replay", { body: input }))
+        expect(peer.status).toBe(401)
         const rows = () => ledger.transaction(tx => tx.list({ limit: 1000 }))
         const inventory = await rows()
         const phase = mode === "settle" ? "settled" : "held"
-        qualificationLedger(inventory, owner, phase, observation.payload.sessionID)
         expect(Date.now()).toBeGreaterThanOrEqual(observation.time)
         const delayed = prepareObservation({ ...actor.storage, transaction: actor.transaction }, observation,
           async sessionID => [{ sessionID, type: "user", id: "msg_" + operation }], new AbortController().signal)
@@ -108,14 +109,13 @@ for (const mode of ["settle", "unknown"] as const) {
           expect(await jobs.pending()).toEqual(before)
         })
         const [replay, retry, events] = await Promise.all([send("messages/replay", input), send("messages", input), send("events"), late])
-        for (const response of [replay, retry]) {
-          expect(await response.json()).toMatchObject({ replayed: true, turn: { id: turn.id } })
-        }
+        const prompts = (await readFile(accepted(directory, tenant), "utf8")).trim().split("\n")
+        await qualifyReconnect({
+          queued: turn, current: currentTurn, owner, prompts, phase, inventory, peer, replay, retry,
+          status: await send("turns/" + turn.id),
+        })
         expect(await delayed).toBe("stale")
         assertNoAccountingWrite(inventory, await rows())
-        expect(await (await send("turns/" + turn.id)).json()).toMatchObject({
-          turn: { id: turn.id, accounting: { state: phase } },
-        })
         const text = await reconnect(events)
         expect(text).not.toContain(other + " final")
         if (mode === "settle") {

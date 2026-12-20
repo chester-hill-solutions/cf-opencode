@@ -63,6 +63,10 @@ test("sealed bootstrap: marker and synthetic acknowledgement survive restart tog
       expect(before.get(LEGACY_ALARM_MIGRATION_KEY)).toEqual(marker)
       expect(before.has("sessionJob:legacy:bootstrap")).toBe(false)
       expect(await db.transaction(tx => standaloneSessionJobs(tx).pending())).toEqual([])
+      // A caller crossing the untyped boundary cannot acknowledge the marker.
+      const jobs = standaloneSessionJobs({ ...db.storage, transaction: db.transaction })
+      // @ts-expect-error Bootstrap is not a supported standalone acknowledgement.
+      await expect(jobs.acknowledge(wake.kind, wake.token)).rejects.toThrow("Unsupported standalone session job: legacy:bootstrap")
       expect(await attempt(db)).toBe(false)
       expect(await db.transaction(tx => tx.list())).toEqual(before)
       await db.storage.put(pending, wake.token)

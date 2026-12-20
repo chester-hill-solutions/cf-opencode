@@ -5,7 +5,8 @@ import { ConversationStore, type KeyValueStorage } from "../../src/state"
 import { UnknownUsagePriceError } from "../../src/usage"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { conversationKey } from "../../src/tenancy"
-import { localName } from "../../tests/fixtures/fetch-session"
+import { turnDigest, type TurnRecord } from "../../src/turns"
+import { input, localName } from "../../tests/fixtures/fetch-session"
 
 type Phase = "held" | "reported" | "settled"
 const amounts = { costUSD: 0.01, input: 2, output: 1 }
@@ -57,6 +58,51 @@ export function qualificationLedger(
   }
   if (accounting.size) throw new Error(`Extra Settings evidence: ${phase}`)
   return { date, phase, heldUSD: phase === "settled" ? 0 : 0.1, costUSD: phase === "held" ? null : amounts.costUSD }
+}
+
+// Compare private witnesses in memory. A failed comparison must not dump a
+// bearer, conversation key, prompt, response body or Settings inventory.
+export async function qualifyReconnect({
+  queued, current, owner, prompts, phase, inventory, peer, replay, retry, status,
+}: {
+  queued: TurnRecord
+  current: TurnRecord | undefined
+  owner: ReleaseUsageInput
+  prompts: string[]
+  phase: "held" | "settled"
+  inventory: ReadonlyMap<string, unknown>
+  peer: Response
+  replay: Response
+  retry: Response
+  status: Response
+}) {
+  if (!current?.sessionID) throw new Error("Missing dispatched session")
+  await verifyQueuedIdentity(queued, current, owner, prompts)
+  if (phase === "settled" && current.state !== "completed") throw new Error("Settlement without completion")
+  if (![401, 403, 404].includes(peer.status)) throw new Error("Peer read was not denied")
+  await verifyReplayedReceipts(queued.id, replay, retry)
+  await verifyPublicStatus(queued.id, phase, status)
+  qualificationLedger(inventory, owner, phase, current.sessionID)
+}
+
+async function verifyPublicStatus(id: string, phase: Phase, status: Response) {
+  const view = await status.json() as { turn?: { id?: string; accounting?: { state?: string } } }
+  if (!status.ok || view.turn?.id !== id || view.turn.accounting?.state !== phase) throw new Error("Public accounting mismatch")
+}
+
+async function verifyQueuedIdentity(queued: TurnRecord, current: TurnRecord, owner: ReleaseUsageInput, prompts: string[]) {
+  const digest = await turnDigest({ text: input.text, delivery: "queue" })
+  if (queued.state !== "queued" || !queued.queueID || queued.digest !== digest ||
+      current.id !== queued.id || current.digest !== digest ||
+      current.reservationID !== owner.reservationID ||
+      !isDeepStrictEqual(prompts, ["msg_" + owner.reservationID])) throw new Error("Lost queued operation identity")
+}
+
+async function verifyReplayedReceipts(id: string, replay: Response, retry: Response) {
+  for (const response of [replay, retry]) {
+    const receipt = await response.json() as { replayed?: boolean; turn?: { id?: string } }
+    if (!response.ok || receipt.replayed !== true || receipt.turn?.id !== id) throw new Error("Original receipt not replayed")
+  }
 }
 
 interface Authority {
