@@ -14,7 +14,7 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
-import { nativeResultInput, validToolCall, type NativeResultInput, type StandaloneToolCall } from "./standalone-session-routes"
+import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
 import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
@@ -110,7 +110,7 @@ export interface StandaloneSessionAdmission {
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
   /** Serialize an authorized native start against terminal settlement. */
   startNativeWriter(input: { revisionID: string; call: unknown }): Promise<unknown>
-  waitNativeWriter(input: NativeResultInput): Promise<unknown>
+  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown; inspect?: true }): Promise<unknown>
   /** Reconcile and settle the currently persisted dispatched turn. */
   observe(): Promise<boolean>
   /** Run the earliest due durable wake, if any. The host calls this on a timer. */
