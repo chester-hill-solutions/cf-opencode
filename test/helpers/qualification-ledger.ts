@@ -167,7 +167,7 @@ async function raceLateUsage(actor: Authority, owner: ReleaseUsageInput) {
   await actor.restart()
 }
 
-export const allocationReceipt = [
+export const allocationReceipt: ReturnType<typeof qualificationLedger>[] = [
   { date: "2026-12-16", phase: "settled", costUSD: 0.01, heldUSD: 0 },
   { date: "2026-12-16", phase: "held", costUSD: null, heldUSD: 0.1 },
 ]

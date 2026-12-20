@@ -236,6 +236,20 @@ it("keeps the restarted unknown hold intact when another tenant requests release
   expect(fetch).toHaveBeenCalledTimes(3)
 })
 
+function compareRecovery(committed: Map<string, unknown>, before: Map<string, unknown>, hold: ModelHold) {
+  const recovered = new Map(before)
+  // Successful duplicate reports refresh only these two timestamps.
+  const sourceKey = "usage-source:" + JSON.stringify([hold.conversationID, hold.reservationID, hold.reservationID])
+  for (const key of [sourceKey, "usage:" + hold.date + ":" + hold.conversationID]) {
+    for (const rows of [committed, recovered]) {
+      const row = rows.get(key) as { updatedAt: number }
+      expect(row.updatedAt).toBeGreaterThan(0)
+      rows.set(key, { ...row, updatedAt: 0 })
+    }
+  }
+  assertNoAccountingWrite(committed, recovered)
+}
+
 it("replays late usage once after release and a failed final broker write, without moving cost between attempts", async () => {
   const { host, stub, session } = await run(true)
   const hold = session.calls[2]?.hold
@@ -295,18 +309,8 @@ it("replays late usage once after release and a failed final broker write, witho
   const [first, second, last] = current.calls
   if (!first?.charge || !second || !last?.charge) throw new Error("Missing settlements")
   const before = await records()
-  const recovered = new Map(before)
   expect(last).toMatchObject({ ...attempt, phase: "settled" })
-  // Successful duplicate reports refresh only these two timestamps.
-  const sourceKey = "usage-source:" + JSON.stringify([hold.conversationID, hold.reservationID, hold.reservationID])
-  for (const key of [sourceKey, "usage:" + hold.date + ":" + hold.conversationID]) {
-    for (const rows of [committed, recovered]) {
-      const row = rows.get(key) as { updatedAt: number }
-      expect(row.updatedAt).toBeGreaterThan(0)
-      rows.set(key, { ...row, updatedAt: 0 })
-    }
-  }
-  assertNoAccountingWrite(committed, recovered)
+  compareRecovery(committed, before, hold)
   await restart(sibling.stub)
   expect(await costs(await readSession(sibling.host))).toEqual(liability)
   expect(siblingFetch).toHaveBeenCalledTimes(3)
