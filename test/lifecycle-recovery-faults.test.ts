@@ -7,7 +7,7 @@ import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 import { operatorQuiescenceDigest } from "../src/operator-reconciliation"
 import { brokerState } from "../src/provider-channel/repository-turn"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { driveLegacyBootstrap, driveConversationJobs } from "./helpers/conversation-jobs"
 
 const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 const stub = (key: string) => env.CONVERSATION.getByName(`C1:${key}`)
@@ -455,7 +455,7 @@ describe("Conversation recovery fault regressions", () => {
       // Cold startup must translate the old alarm before state-derived typed
       // deadlines are relied on. Run that one-time bootstrap explicitly.
       await (await instance.fetch(new Request("https://conversation/health"))).text()
-      await driveConversationJobs(instance, runtime.storage, ["legacy:bootstrap"])
+      await driveLegacyBootstrap(instance, runtime.storage)
       const before = runtime.storage.sql.exec<{ id: string; payload: string }>(
         "SELECT id, payload FROM cf_agents_jobs WHERE capability = ? ORDER BY id",
         "conversation-jobs",

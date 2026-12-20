@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { driveLegacyBootstrap, driveConversationJobs, startConversationJobs, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { emptySessionResponse } from "./helpers/usage-log"
 import type { ConversationState } from "../src/conversation-state"
 
@@ -381,13 +381,7 @@ describe("admission queue", () => {
       // Consume the one-time legacy alarm translation while the queued item is
       // still future-dated; then explicitly fire its typed admission job below.
       await (await instance.fetch(new Request("https://conversation/health"))).text()
-      state.storage.sql.exec(
-        "UPDATE cf_agents_jobs SET time = ?, running = 0, execution_started_at = NULL WHERE id = ? AND capability = ?",
-        Date.now(),
-        "legacy:bootstrap",
-        "conversation-jobs",
-      )
-      await instance.alarm()
+      await driveLegacyBootstrap(instance, state.storage)
       const draining = await startConversationJobs(instance, state.storage, ["admission:retry"], { queued: true })
       await entered
       const followup = await instance.fetch(

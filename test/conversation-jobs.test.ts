@@ -3,7 +3,7 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import type { ConversationScheduler, ConversationSchedulerOptions } from "../src/conversation/scheduler"
 import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs, makeConversationJobsDue, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { driveLegacyBootstrap, driveConversationJobs, makeConversationJobsDue, waitForConversationJobs } from "./helpers/conversation-jobs"
 import { deferred } from "./helpers/delegation-fixture"
 import { usageLogResponse } from "./helpers/usage-log"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
@@ -497,12 +497,7 @@ describe("Conversation Lifecycle job cutover", () => {
         "SELECT time FROM cf_agents_jobs WHERE id = ?",
         "legacy:bootstrap",
       ).toArray()[0]
-      runtime.storage.sql.exec(
-        "UPDATE cf_agents_jobs SET time = ?, running = 0, execution_started_at = NULL WHERE id = ?",
-        Date.now(),
-        "legacy:bootstrap",
-      )
-      await instance.alarm()
+      await driveLegacyBootstrap(instance, runtime.storage)
       for (let attempt = 0; attempt < 100; attempt++) {
         const migration = await runtime.storage.get<{ consumed: boolean }>("lifecycleLegacyAlarmMigration")
         if (migration?.consumed) break

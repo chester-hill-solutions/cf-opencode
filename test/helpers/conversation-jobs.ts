@@ -1,3 +1,4 @@
+import { vi } from "vitest"
 import type { ConversationState } from "../../src/state"
 import { isContainerIdleRecord } from "../../src/conversation/idle-state"
 import type { ConversationJobKind } from "../../src/conversation/jobs"
@@ -74,4 +75,13 @@ export async function driveConversationJobs(
   const started = await startConversationJobs(instance, storage, ids, options)
   await started.completion
   await waitForConversationJobs(storage)
+}
+
+// Advance the logical clock too: changing only the SDK alarm must not
+// bypass the persisted deadline of the translated legacy delivery.
+export async function driveLegacyBootstrap(instance: { alarm(): Promise<void> }, storage: DurableObjectStorage) {
+  const marker = await storage.get<{ dueAt: number }>("lifecycleLegacyAlarmMigration")
+  if (!marker?.dueAt) throw new Error("missing legacy alarm deadline")
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Math.max(Date.now(), marker.dueAt))
+  try { await instance.alarm() } finally { clock.mockRestore() }
 }

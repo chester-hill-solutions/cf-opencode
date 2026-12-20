@@ -52,7 +52,7 @@ const OWNER_FIELDS = [
   "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
 ] as const
 
-export function conversationJobDescriptor(kind: ConversationJobKind) {
+export function conversationJobDescriptor<K extends ConversationJobKind>(kind: K) {
   return JOBS[kind]
 }
 
