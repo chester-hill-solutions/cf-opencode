@@ -4,7 +4,7 @@ import { errorMessage } from "./error-message"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 import { recoveryOwner } from "../recovery"
 import type { DispatchTurnOptions } from "../turns"
-import { bindTurnDeadlineClock, resolveDispatchDeadline, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
+import { bindTurnDeadlineClock, dispatchClockLimits, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
 import { quotaRefusal, utcDayWindow, type QuotaRefusal } from "../tenancy-quota-contract"
 
 const POLL_MS = 2000
@@ -238,7 +238,7 @@ export class ConversationBudgetReservations {
     if (!reservation.date) return false
     try {
       // Resolve trusted settings separately from the options forwarded by existing callers.
-      const policy = resolveDispatchDeadline(deadlinePolicy)
+      const { policy, maxActiveMs } = dispatchClockLimits(deadlinePolicy)
       await this.options.beforeDispatch()
       await options.verify?.()
       return await mutateConversation(this.options, async ({ storage, store, jobs }) => {
@@ -250,7 +250,7 @@ export class ConversationBudgetReservations {
         )
         if (!marked) return false
         const state = await store.get()
-        await bindTurnDeadlineClock(storage, state, policy)
+        await bindTurnDeadlineClock(storage, state, policy, maxActiveMs)
         // The port omits the wake token: this caller cancels the queued admission
         // inside the same serialized state+wake transaction that just marked the
         // matching hold dispatched, so no other writer can replace that wake.

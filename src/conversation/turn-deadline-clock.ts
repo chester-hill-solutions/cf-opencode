@@ -1,7 +1,7 @@
 import { z } from "zod"
 import type { ConversationState, KeyValueStorage } from "../state"
 import {
-  previewTurnDeadline, resolveTurnDeadline,
+  parseTurnDeadlineAdmin, previewTurnDeadline, resolveTurnDeadline,
   type TurnDeadlineContext, type TurnDeadlinePolicy,
 } from "../turn-deadline"
 import type { ConversationTransactionStorage } from "./mutation"
@@ -26,11 +26,19 @@ const waitChange = z.strictObject({
 })
 const waitReceipt = waitChange.extend({ dispatch: identity, sessionID: z.string().min(1).max(256), sequence: duration })
 const waitHistory = z.strictObject({ sessionID: waitReceipt.shape.sessionID, changes: z.array(waitChange).min(1).max(128) })
+export const extensionRequest = z.strictObject({
+  requestID: z.uuid(), minutes: z.union([z.literal(15), z.literal(30)]),
+  runtimeGeneration: z.string().min(1).max(256), sessionID: waitReceipt.shape.sessionID,
+})
 const clockSchema = z.strictObject({
   ...identity.shape, ...counts, schemaVersion: z.literal(1), version: count,
   policy: z.strictObject({
     warnAfterMs: duration.nullable(), steerAfterMs: duration.nullable(), stopAfterMs: duration, wallAfterMs: duration,
   }),
+  maxActiveMs: duration.optional(),
+  extension: extensionRequest.extend({ requestedAt: time,
+    grant: z.strictObject({ owner: z.hex().length(64), at: time, originalStopMs: duration }).optional(),
+  }).optional(),
   previousNowMs: time, completedWaitMs: count, history: waitHistory.optional(),
   waitHistoryVersion: z.literal(1).optional(),
   waiting: z.strictObject({ kind: z.enum(["question", "approval"]), sinceMs: time }).optional(),
@@ -57,10 +65,15 @@ function dispatchPolicyInput(input: unknown) {
   return fields
 }
 
-export function resolveDispatchDeadline(input?: DispatchDeadlinePolicy) {
-  if (input === undefined) return null
+export function dispatchClockLimits(input?: DispatchDeadlinePolicy) {
+  if (input === undefined) return { policy: null, maxActiveMs: undefined }
   const fields = dispatchPolicyInput(input)
-  return resolveTurnDeadline(fields.admin, fields.agent, fields.workOrder)
+  const policy = resolveTurnDeadline(fields.admin, fields.agent, fields.workOrder)
+  return { policy, maxActiveMs: policy ? parseTurnDeadlineAdmin(fields.admin).maxActiveMs : undefined }
+}
+
+export function resolveDispatchDeadline(input?: DispatchDeadlinePolicy) {
+  return dispatchClockLimits(input).policy
 }
 
 /** Build trusted dispatch input only from persisted settings or a trusted caller. */
@@ -108,14 +121,14 @@ function dispatchBinding(state: ConversationState, policy: TurnDeadlinePolicy) {
 }
 
 /** Called only inside the dispatch transaction, after the queue head and hold have been bound. */
-export async function bindTurnDeadlineClock(tx: KeyValueStorage, state: ConversationState, policy: TurnDeadlinePolicy | null) {
+export async function bindTurnDeadlineClock(tx: KeyValueStorage, state: ConversationState, policy: TurnDeadlinePolicy | null, maxActiveMs?: number) {
   if (!policy) {
     if (await tx.get(TURN_DEADLINE_CLOCK_KEY) !== undefined) await tx.delete(TURN_DEADLINE_CLOCK_KEY)
     return
   }
   const binding = dispatchBinding(state, policy)
   await tx.put(TURN_DEADLINE_CLOCK_KEY, {
-    schemaVersion: 1, ...binding, policy, previousNowMs: binding.runStartedAt,
+    schemaVersion: 1, ...binding, policy, ...(maxActiveMs ? { maxActiveMs } : {}), previousNowMs: binding.runStartedAt,
     version: 0, completedWaitMs: 0, openQuestions: 0, openApprovals: 0,
   } satisfies TurnDeadlineClock)
 }
@@ -132,7 +145,7 @@ function sameBinding(binding: TurnDeadlineBinding, clock: TurnDeadlineClock) {
 }
 
 function ownsClock(state: ConversationState, clock: TurnDeadlineClock, binding: TurnDeadlineBinding) {
-  return sameBinding(binding, clock) && state.budgetReservation?.date === clock.reservationDate && ownsTurn(state, clock)
+  return validExtension(clock) && sameBinding(binding, clock) && state.budgetReservation?.date === clock.reservationDate && ownsTurn(state, clock)
 }
 
 function possibleWaitHistory(clock: TurnDeadlineClock) {
@@ -153,7 +166,17 @@ function validHistory(clock: TurnDeadlineClock, expired: boolean) {
   return clock.waiting?.kind === (expired ? undefined : waitKind(clock))
 }
 
-async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBinding) {
+function validExtension(clock: TurnDeadlineClock) {
+  const { extension, maxActiveMs, policy } = clock
+  if (maxActiveMs !== undefined && policy.stopAfterMs > maxActiveMs) return false
+  if (!extension) return true
+  if (!maxActiveMs || extension.requestedAt < clock.runStartedAt) return false
+  const { grant, minutes } = extension
+  return !grant || (grant.at >= extension.requestedAt && grant.at < clock.runStartedAt + policy.wallAfterMs &&
+    grant.originalStopMs + minutes * 60_000 === policy.stopAfterMs)
+}
+
+export async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBinding) {
   const [state, raw] = await Promise.all([tx.get<ConversationState>("state"), tx.get(TURN_DEADLINE_CLOCK_KEY)])
   const parsed = clockSchema.safeParse(raw)
   if (!state || !parsed.success || !ownsClock(state, parsed.data, binding)) return undefined
