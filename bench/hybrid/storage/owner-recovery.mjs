@@ -88,14 +88,14 @@ function toolsFor(binding, workspace) {
   }))
 }
 
-async function exercise({ root, ready, point, expectedRevision, previous, marker, held, ledgerOwner }, reopen, store) {
+async function exercise({ root, ready, point, expectedRevision, previous, marker, held, ledgerOwner, transport }, reopen, store) {
   const live = ledgerOwner ? await openStandaloneWorkspaceOwnership(store, { disconnect: release }) : undefined
   const turn = { sessionID: context.sessionID, turnID: "edit-turn", operationID }
   if (live) await live.bindTurn(turn)
   const { generation, state } = live ? await live.readAdmission() : await acquire(store, previous)
   let connection
   function disconnect() {
-    connection?.disconnect()
+    connection?.disconnect?.()
     connection = undefined
   }
   let disconnects = 0
@@ -111,7 +111,15 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
   assert.equal(state, point === "repeat" ? "released" : point === "unknown-lost" ? "draining" : "active")
   function connect({ endpoint, accessKeyId, secretAccessKey, region }) {
     assert.equal(new URL(endpoint).hostname, "127.0.0.1")
-    connection?.disconnect()
+    disconnect()
+    if (transport === "managed") {
+      // The managed signed-HTTP adapter is stateless; release drops its handle.
+      const client = managed({ endpoint, accessKeyId, secretAccessKey, region })
+      connection = client
+      let writes = 0
+      return { ...client, writeCount: () => writes, put(...args) { writes++; return client.put(...args) } }
+    }
+    assert.equal(transport, "Stow.connect")
     connection = Stow.connect({ endpoint, accessKeyId, secretAccessKey, region })
     return makeNativeAPI(connection.client, commands, { count: 0 })
   }
@@ -260,9 +268,9 @@ async function exercise({ root, ready, point, expectedRevision, previous, marker
   }
 }
 
-function owner(root, ready, expectedRevision, point, previous = 0, marker, ledgerOwner = false) {
+function owner(root, ready, expectedRevision, point, previous = 0, marker, ledgerOwner = false, transport = "Stow.connect") {
   const child = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", import.meta.path, "--owner", ...(pglite ? ["--pglite"] : [])], {
-    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous, marker, ledgerOwner })),
+    env: { HOME: root }, stdin: Buffer.from(JSON.stringify({ root, ready, expectedRevision, point, previous, marker, ledgerOwner, transport })),
     timeout: 20000, killSignal: "SIGKILL",
   })
   if (cuts.includes(point)) {
@@ -338,7 +346,7 @@ async function readIntent(root, marker) {
   try { return await intent(store) } finally { await store.close() }
 }
 
-async function editCase(point) {
+async function editCase(point, transport) {
   const marker = admission && point === "takeover" ? crypto.randomUUID() : undefined
   return withStore(async (root, initial, restart) => {
     const peer = randomBytes(32).toString("base64url")
@@ -351,7 +359,7 @@ async function editCase(point) {
     ] })
     assert.equal(base.status, "committed")
     const expected = base.revisionID
-    const { candidate, held } = owner(root, initial.ready, expected, point, 0, marker)
+    const { candidate, held } = owner(root, initial.ready, expected, point, 0, marker, false, transport)
     const previous = point === "handoff" ? 2 : 1
     const staged = stagedCuts.has(point)
     const pending = held ? held.pending : await readIntent(root, marker)
@@ -365,7 +373,7 @@ async function editCase(point) {
     // New owner, same live service. A staged candidate has no terminal status.
     let service, later
     const { outcome: recovered, rollback, disconnects, drainingContender } = await runOwner({
-      root, ready: initial.ready, expectedRevision: expected, previous, marker, held,
+      root, ready: initial.ready, expectedRevision: expected, previous, marker, held, transport,
       point: staged ? "inspect" : point === "lost-reply" ? "unknown-lost" : "unknown",
     }, async (unknown, store) => {
       assert.equal(unknown.candidateRevision, candidate)
@@ -384,12 +392,12 @@ async function editCase(point) {
     assert.deepEqual(recovered, result)
     assert.deepEqual((await readIntent(root, marker)).result, result)
     const recoveredGeneration = previous + (rollback ? 2 : 1)
-    assert.deepEqual(owner(root, service.ready, expected, "repeat", recoveredGeneration, marker), result)
+    assert.deepEqual(owner(root, service.ready, expected, "repeat", recoveredGeneration, marker, false, transport), result)
     await checkBytes(api, expected, "base\n", null)
     await checkBytes(api, candidate, content, expected)
     await checkBytes(api, later.revisionID, "later\n", priorHead)
     assert.equal((await api("workspace-head")).revisionID, later.revisionID)
-    return { point, operationID, expected, candidate, later: later.revisionID, outcome: recovered,
+    return { point, transport, operationID, expected, candidate, later: later.revisionID, outcome: recovered,
       generationAtCrash: previous, recoveredGeneration, rollback, disconnects, disposal: "draining → released",
       ownerSignal: "SIGKILL", pendingRetained: true, bytesModesAndParentsVerified: true,
       takeover: held ? { contender: held.contender, drainingContender, staleHeadRejectedWithCurrentETag: true } : undefined,
@@ -689,12 +697,23 @@ async function run() {
   assert.equal(version, "0.4.4")
   const sha256 = async file => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex")
   const edits = []
-  for (const point of cuts) edits.push(await editCase(point))
+  const managedEdits = []
+  for (const point of cuts) {
+    const sdk = await editCase(point, "Stow.connect")
+    const http = await editCase(point, "managed")
+    assert.equal(http.result.outcome.status, sdk.result.outcome.status)
+    assert.equal(http.result.recoveredGeneration, sdk.result.recoveredGeneration)
+    edits.push(sdk)
+    managedEdits.push(http)
+  }
+  console.error("Stow owner parity: managed HTTP + Stow.connect; stage, publish, lost-reply, handoff, takeover; zero recovery writes")
   const ledgerEdits = []
   if (!pglite) for (const point of ["stage", "publish", "lost-reply"]) ledgerEdits.push(await ledgerEditCase(point))
   if (admission) {
-    const takeover = edits.find(edit => edit.result.point === "takeover").result.takeover
-    assert.deepEqual(takeover, { contender: "busy", drainingContender: "busy", staleHeadRejectedWithCurrentETag: true })
+    for (const matrix of [edits, managedEdits]) {
+      const takeover = matrix.find(edit => edit.result.point === "takeover").result.takeover
+      assert.deepEqual(takeover, { contender: "busy", drainingContender: "busy", staleHeadRejectedWithCurrentETag: true })
+    }
   }
   return {
     controllerSHA256: await sha256(join(import.meta.dir, "workspace-lifetime.ts")),
@@ -706,7 +725,7 @@ async function run() {
     lockSHA256: await sha256(join(import.meta.dir, "bun.lock")), fixtureSHA256: await sha256(import.meta.path),
     ...(pglite && { controllerLockSHA256: await sha256(join(import.meta.dir, "../standalone/pglite/bun.lock")) }),
     ...(!pglite && { ledgerEdits, staleRestore: await staleRestoreCase(), fencedRestore: await staleRestoreCase(true) }),
-    edits, writers: await fenceCase(), contract: await contractCase(),
+    edits, managedEdits, writers: await fenceCase(), contract: await contractCase(),
     staleHeadDispatchRejected: true, disposalBeforeLostReply: true,
   }
 }
