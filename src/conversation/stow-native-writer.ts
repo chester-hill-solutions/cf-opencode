@@ -1,7 +1,9 @@
+import { Buffer } from "node:buffer"
+import { buildWorkspaceRevisionSnapshot } from "../workspace-revision-snapshot"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { nativeWriterIntentSHA256 } from "../native-writer-intent"
 import { verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../workspace-check-snapshot"
-import { inspectNativeWriterSettlement, nativeWriterUsageSample, settleNativeWriterProof, validateNativeWriterProof } from "./native-writer-settlement"
+import { inspectNativeWriterSettlement, nativeWriterUsageSample, reviewNativeWriterEdits, settleNativeWriterProof, validateNativeWriterProof } from "./native-writer-settlement"
 import { nativeWriterTools } from "./native-check-tools"
 import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "./native-writer-proof-store"
 import type { KeyValueStorage } from "../state"
@@ -309,21 +311,50 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     await this.recordProofUsage(job, row)
     if (row.result) return row.result
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
-    if (row.decision) {
-      const previously = await inspectNativeWriterSettlement({ job, proof, decision: row.decision, post: this.options.post })
-      if (complete(previously)) return this.finish(row, previously)
-      if (!this.canSettle(previously, decision)) return { status: "unknown" }
+    // The durable decision is a dispatch claim. A stale stopped observation
+    // cannot distinguish a lost reply from an outstanding publication.
+    const claimed = await this.options.storage.transaction(async tx => {
+      const current = await tx.get<JobRow>(key(job.requestID))
+      if (!current || current.cancelled || current.decision || current.result ||
+          current.proof?.sha256 !== row.proof?.sha256 || !sameJob(current.job, job)) return false
+      await tx.put(key(job.requestID), { ...current, decision })
+      return true
+    })
+    if (!claimed) {
+      const observed = await this.observe(job)
+      return complete(observed) ? observed : { status: "unknown" }
     }
-    if (decision !== row.decision) {
-      row.decision = decision
-      await this.options.storage.put(key(job.requestID), row)
-    }
+    row.decision = decision
     const seen = await settleNativeWriterProof({ job, proof, decision, post: this.options.post })
     return complete(seen) ? this.finish(row, seen) : seen
   }
 
-  private canSettle(observation: NativeWriterObservation, decision: Decision) {
-    return observation.status === "stopped" || observation.status === "settling" && observation.decision === decision
+  /** Private read-only handoff. Rebuild the selected tree from the pinned
+   * parent and certified edits; never substitute the current workspace head. */
+  async review(job: NativeWriterJob) {
+    const row = await this.row(job.requestID)
+    const result = row.result
+    if (!sameJob(row.job, job) || !result || (result.status !== "published" && result.status !== "conflict")) {
+      throw new Error("Native candidate unresolved")
+    }
+    const selected = result.status === "published" ? result.revisionID : result.candidateRevision
+    if (selected !== job.candidateRevision) throw new Error("Native candidate changed")
+    const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
+    const edits = reviewNativeWriterEdits(job, proof)
+    const { snapshot } = await this.input(job.requestID)
+    const base = await verifyWorkspaceCheckSnapshot(snapshot)
+    const files = new Map(base.files.map(file => [file.path, {
+      path: file.path, mode: Number.parseInt(file.mode, 8) & 0o777, data: Buffer.from(file.contentBase64, "base64"),
+    }]))
+    for (const edit of edits) {
+      if ("delete" in edit) files.delete(edit.path)
+      else files.set(edit.path, { path: edit.path, mode: edit.executable ? 0o755 : 0o644, data: Buffer.from(edit.data) })
+    }
+    const expected = await buildWorkspaceRevisionSnapshot(job.binding, base.commit, selected, [...files.values()])
+    const actual = await verifyWorkspaceCheckSnapshot(await this.options.snapshot(selected, job.binding))
+    if (actual.commit !== expected.commit || actual.tree !== expected.tree) throw new Error("Native candidate changed")
+    return { status: result.status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
+      commit: actual.commit, tree: actual.tree, allowedPaths: [...job.paths], edits }
   }
 
   private async finish(row: JobRow, result: NativeWriterObservation) {
