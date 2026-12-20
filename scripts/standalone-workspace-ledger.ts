@@ -84,6 +84,16 @@ const DATABASE_NAME = "workspace-tools.sqlite"
 export const STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS = 64
 const transactionTails = new Map<string, Promise<unknown>>()
 const pendingTransactions = new Map<string, number>()
+// All exclusive handles for this directory share the same frozen fence. A
+// submission invalidates a quiet interval immediately, even if it later rolls
+// back or restores identical state. No durable activity or authority is minted.
+const quietIntervals = new WeakMap<StandaloneLedgerFence, object>()
+export function watchLedgerActivity(fence: StandaloneLedgerFence) {
+  const interval = quietIntervals.get(fence) ?? {}
+  quietIntervals.set(fence, interval)
+  return () => quietIntervals.get(fence) === interval
+}
+
 const nestedTransactions = new AsyncLocalStorage<{ key: string; active: boolean }>()
 
 export interface StandaloneWorkspaceLedger {
@@ -607,6 +617,7 @@ export async function openStandaloneWorkspaceLedger(
     if ((pendingTransactions.get(ledgerKey) ?? 0) + 1 > STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS) {
       return Promise.reject(new StandaloneLedgerOverloadError())
     }
+    quietIntervals.delete(fence)
     adjustPendingTransactions(ledgerKey, 1)
     const previous = tail
     const run = () => runTransaction(callback, current, expectedFence)
@@ -701,6 +712,7 @@ export async function openStandaloneWorkspaceLedger(
     importLegacyFixture,
     close(): Promise<void> {
       if (closing) return closing
+      quietIntervals.delete(fence)
       closing = (async () => {
         try {
           await tail

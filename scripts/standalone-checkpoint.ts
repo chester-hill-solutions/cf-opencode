@@ -70,7 +70,7 @@ function idle(state: ConversationState | undefined, sessionID: string) {
     !state.admissionID && !state.turnRetry && !state.budgetReservation && !state.queue?.length && !state.lifecycleJobsSealed
 }
 
-async function requireQuiet(tx: StandaloneConversationTransaction, sessionID: string) {
+export async function requireQuiet(tx: StandaloneConversationTransaction, sessionID: string) {
   const state = await tx.get<ConversationState>("state")
   if (!idle(state, sessionID)) throw new Error("Workspace is not idle")
   await requirePendingIndex(tx)
@@ -79,6 +79,7 @@ async function requireQuiet(tx: StandaloneConversationTransaction, sessionID: st
   for (const prefix of [WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX, "nativeWriterHost:v1:", "sessionJob:"]) {
     if ((await tx.list({ prefix, limit: 1 })).size) throw new Error("Workspace has pending work")
   }
+  return state
 }
 
 function validSize(size: number) {
