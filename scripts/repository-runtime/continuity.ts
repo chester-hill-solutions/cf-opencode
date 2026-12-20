@@ -17,6 +17,7 @@ type Selection = Omit<Outcome, "status">
 const resolveStore = (target: string | ObjectiveStoreResolver) =>
   typeof target === "string" ? localObjectiveStoreResolver(target) : target
 export type Recovery = {
+  identity: unknown; binding: unknown
   snapshot: RepositorySourceSnapshot; selection: Selection; patch: string
 }
 
@@ -166,11 +167,21 @@ export async function openContinuity(
 export async function openRecovery(target: string | ObjectiveStoreResolver, identity: unknown, binding: unknown) {
   const verified = storeIdentitySchema.parse(identity)
   const receipt = parseWorkspaceRepositoryReceipt(binding)
-  const resolved = await resolveStore(target).resolve(verified, storeBinding(receipt))
+  const resolver = resolveStore(target)
+  const bound = storeBinding(receipt)
+  const resolved = await resolver.resolve(verified, bound)
+  // An open handle can outlive its association, including during Git review.
+  async function confirmAssociation() {
+    const current = await resolver.resolve(verified, bound)
+    assert.deepEqual(current, resolved, "Recovery association changed")
+  }
   const store = await openObjectiveReader(resolved.directory, resolved.storeID)
   return {
     close: store.close,
-    async recover({ snapshot, selection, patch }: Recovery) {
+    async recover({ identity: owner, binding: repository, snapshot, selection, patch }: Recovery) {
+      assert.deepEqual(storeIdentitySchema.parse(owner), verified, "Recovery identity changed")
+      assert.deepEqual(parseWorkspaceRepositoryReceipt(repository), receipt, "Recovery binding changed")
+      await confirmAssociation()
       assert.equal(snapshot.turnID, verified.turnID, "Recovery identity changed")
       assert.equal(snapshot.objectiveID, verified.objectiveID, "Recovery identity changed")
       assert.equal(snapshot.approvalSHA256, verified.approvalSHA256, "Recovery identity changed")
@@ -196,7 +207,9 @@ export async function openRecovery(target: string | ObjectiveStoreResolver, iden
         plan, patch: Uint8Array.from(Buffer.from(patch, "base64")),
       }, snapshot, base, selected)
       assert.equal(await store.head(), head)
-      return { ...outcome, head, check, recoveryWrites: await store.writes() - before }
+      const recoveryWrites = await store.writes() - before
+      await confirmAssociation()
+      return { ...outcome, head, check, recoveryWrites }
     },
   }
 }

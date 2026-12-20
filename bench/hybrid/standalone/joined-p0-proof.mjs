@@ -20,7 +20,7 @@ import { orders, pilot } from "../../../integrations/harness/objective-spec.ts"
 import { captureWorkspaceSource } from "../../../workspace-source-checkpoint.ts"
 import { createObjectiveControllerClient } from "../../../scripts/repository-runtime/controller-client.ts"
 import { startObjectiveControllerService } from "../../../scripts/repository-runtime/controller-service.ts"
-import { openContinuity } from "../../../scripts/repository-runtime/continuity.ts"
+import { openContinuity, openRecovery } from "../../../scripts/repository-runtime/continuity.ts"
 import { startObjectiveReaderProcess } from "../../../scripts/repository-runtime/reader-process.ts"
 import { authenticatedObjectiveStoreResolver, storeBinding } from "../../../scripts/repository-runtime/store-map.ts"
 import { capture, freezeChecker, independentChecker } from "../../../scripts/repository-runtime/check.ts"
@@ -196,7 +196,8 @@ async function verifyRecovery(controller, auth, identity, receipt, source, selec
     const pid = await reader.open(identity, receipt)
     assert.notEqual(pid, process.pid)
     const patch = Buffer.from(source.captured).toString("base64")
-    const first = await reader.recover({ snapshot: source.snapshot, selection, patch })
+    const request = { identity, binding: receipt, snapshot: source.snapshot, selection, patch }
+    const first = await reader.recover(request)
     assert.equal(first.status, "committed")
     assert.equal(first.operationID, selection.operationID)
     assert.equal(first.parentRevision, selection.parentRevision)
@@ -207,9 +208,11 @@ async function verifyRecovery(controller, auth, identity, receipt, source, selec
     assert.deepEqual(Object.keys(first).sort(), [
       "check", "head", "operationID", "parentRevision", "recoveryWrites", "revisionID", "status",
     ])
-    const repeated = await reader.recover({ snapshot: source.snapshot, selection, patch })
+    const repeated = await reader.recover(request)
     assert.deepEqual(repeated, first)
     const refusals = [
+      ["changed-owner", { identity: { ...identity, ownerHash: digest("other") } }, /Recovery identity changed/],
+      ["changed-binding", { binding: { ...receipt, bindingID: randomUUID() } }, /Recovery binding changed/],
       ["same-bytes-substitution", { selection: { ...selection, revisionID: later } }, /Different selection/],
       ["wrong-operation", { selection: { ...selection, operationID: "turn_other:patch_contract" } }, /Different operation|Different selection/],
       ["wrong-parent", { selection: { ...selection, parentRevision: later } }, /Different operation|Different selection/],
@@ -221,13 +224,32 @@ async function verifyRecovery(controller, auth, identity, receipt, source, selec
     ]
     const refused = []
     for (const [name, change, pattern] of refusals) {
-      await assert.rejects(reader.recover({ snapshot: source.snapshot, selection, patch, ...change }), pattern)
+      await assert.rejects(reader.recover({ ...request, ...change }), pattern)
       refused.push(name)
     }
     return { status: first.status, recoveryWrites: first.recoveryWrites, repeatedStable: true, refused, freshProcess: true }
   } finally {
     await reader.close()
   }
+}
+
+// Simulate replacement at the final controller read while the old store is intact.
+async function verifyAssociationChange(resolver, identity, receipt, source, selection) {
+  let reads = 0
+  const reader = await openRecovery({
+    async resolve(owner, binding) {
+      const current = await resolver.resolve(owner, binding)
+      return ++reads < 3 ? current : { ...current, associationSHA256: digest("replacement") }
+    },
+  }, identity, receipt)
+  try {
+    const request = {
+      identity, binding: receipt, snapshot: source.snapshot, selection, patch: Buffer.from(source.captured).toString("base64"),
+    }
+    await assert.rejects(reader.recover(request), /Recovery association changed/)
+    await assert.rejects(reader.recover(request), /Recovery association changed/)
+    assert.equal(reads, 4)
+  } finally { await reader.close() }
 }
 
 async function verifyIdentityRefusals(controller, auth, identity, receipt) {
@@ -327,6 +349,7 @@ export async function runJoinedP0Proof() {
       checker: check.checker,
     })
     assert.deepEqual(await admitted.client.associations(), associationsBefore)
+    await verifyAssociationChange(resolver, identity, receipt, source, selection)
     const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
     assert.deepEqual(await admitted.client.associations(), associationsBefore)
     await authority.close()
