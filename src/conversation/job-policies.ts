@@ -10,7 +10,7 @@ const policyTable = {
   "turn:observe": { supported: true },
   "admission:retry": { supported: true },
   "recovery:wake": { supported: true },
-  "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "trusted checkpoint retry producer, durable checkpoint store and #456/#458 integration" },
+  "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "explicit standalone checkpoint binding with pinned workspace, key and private archive" },
   "legacy:bootstrap": { supported: false, code: "host-only", requires: "Worker legacy alarm migration; standalone has no legacy alarm to migrate" },
   "lease:renew": { supported: false, code: "host-only", requires: "container lease authority and quota renewal host binding" },
   "container:idle": { supported: false, code: "host-only", requires: "managed container idle-close, quiescence proof and shutdown host" },

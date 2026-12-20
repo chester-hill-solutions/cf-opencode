@@ -2,6 +2,9 @@ import { isContainerIdleRecord } from "./idle-state"
 import { parseConversationJobPayload, type ConversationJobKind, type ConversationJobPayload } from "./job-descriptors"
 import type { LegacyAlarmMigration } from "./job-state"
 
+export const CHECKPOINT_RETRY_LIMIT = 3
+export const CHECKPOINT_RETRY_MS = 30_000
+
 type DomainOutcome = { rescheduleAt: number } | undefined
 type DomainHandler = (payload: ConversationJobPayload) => Promise<DomainOutcome>
 
