@@ -1,3 +1,4 @@
+import { localProviderProxy } from "../scripts/portable-provider-proxy"
 import { startPortableAgentHost } from "../scripts/portable-agent-host"
 import { expect, setSystemTime, spyOn, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
@@ -18,11 +19,11 @@ import { input } from "./fixtures/fetch-session"
 import { allocationReceipt, assertNoAccountingWrite, exerciseAccounting, exerciseCapacityScan, qualificationLedger } from "../test/helpers/qualification-ledger"
 
 async function sqliteAuthority(directory: string, stores: Set<StandaloneConversationStorage>,
-  name: string, dailyBudgetUSD: number) {
+  name: string, dailyBudgetUSD?: number) {
   const open = () => openStandaloneConversationStorage(directory, name)
   let store = await open()
   stores.add(store)
-  await store.storage.put("settings", { dailyBudgetUSD })
+  if (dailyBudgetUSD !== undefined) await store.storage.put("settings", { dailyBudgetUSD })
   const requests: string[] = []
   let report: string | undefined
   return {
@@ -208,6 +209,100 @@ async function contend(host: Controller, authority: Authority, log: ReturnType<t
 }
 
 const marker = "qualification-private-" + crypto.randomUUID()
+
+const crashCase = "provider acceptance survives controller SIGKILL before reply with one original charge"
+test(crashCase, async () => {
+  // Only the child owns the controller and proxy. The receiver outlives both.
+  const childRoot = process.env.ABOITEAU_TEST_CRASH_ROOT
+  if (childRoot) {
+    setSystemTime(started)
+    const host = controller(childRoot)
+    const authority = await sqliteAuthority(childRoot, new Set(), agentSettingsName(agent), 0.1)
+    const { winner, owner, turn } = await contend(host, authority, terminalLog())
+    const dispatch = winner.session.providerDispatch()
+    if (!dispatch || dispatch.operationID !== owner.reservationID) throw new Error("Missing original dispatch")
+    await writeFile(join(childRoot, "original"), JSON.stringify({ owner, turnID: turn.id }), { flag: "wx" })
+    const upstream = "https://provider.example.test/v1/chat/completions"
+    process.env.ABOITEAU_PROVIDER_UPSTREAM = upstream
+    const send = globalThis.fetch
+    globalThis.fetch = (async (request: Request) => {
+      if (request.url !== upstream) throw new Error("Unexpected upstream")
+      return send(`http://127.0.0.1:${Number(process.env.ABOITEAU_TEST_PORT)}/`, {
+        method: "POST", headers: request.headers, body: await request.text(), redirect: "manual",
+      })
+    }) as typeof fetch
+    const proxy = await localProviderProxy(host.workspaceDirectory, "portable", dispatch)
+    await send(proxy.base + "/v1/chat/completions", {
+      method: "POST", headers: { authorization: "Bearer " + proxy.token, "content-type": "application/json" },
+      body: JSON.stringify({ model: "portable", stream: false, messages: [] }),
+    })
+    throw new Error("Provider reply must remain pending")
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "accounting-crash-"))
+  const stores = new Set<StandaloneConversationStorage>()
+  const host = controller(root)
+  const log = terminalLog()
+  const accepted = Promise.withResolvers<void>()
+  const reply = Promise.withResolvers<Response>()
+  let sends = 0
+  const receiver = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      sends++
+      const body = await request.json() as { model?: string }
+      if (request.headers.get("authorization") !== "Bearer " + marker || body.model !== "portable") {
+        return new Response(null, { status: 403 })
+      }
+      accepted.resolve()
+      return reply.promise
+    },
+  })
+  try {
+    await provisionStandaloneConversationStorage(root)
+    await mkdir(host.workspaceDirectory)
+    await writeFile(join(host.workspaceDirectory, "version"), "restored")
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "test", import.meta.path, "-t", crashCase], {
+      env: { HOME: root, ABOITEAU_TEST_CRASH_ROOT: root, ABOITEAU_TEST_PORT: String(receiver.port),
+        ABOITEAU_PROVIDER_CREDENTIAL: marker }, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+    })
+    const timeout = setTimeout(() => child.kill("SIGTERM"), 10_000)
+    try {
+      await Promise.race([accepted.promise, child.exited.then(() => { throw new Error("Child exited before acceptance") })])
+    } finally {
+      clearTimeout(timeout)
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+      await child.exited
+    }
+    expect(child.signalCode).toBe("SIGKILL")
+    const { owner, turnID } = JSON.parse(await readFile(join(root, "original"), "utf8"))
+    setSystemTime(Date.parse(nextDay + "T00:01:00Z"))
+    const authority = await sqliteAuthority(root, stores, agentSettingsName(agent))
+    const held = await authority.rows()
+    qualificationLedger(held, owner, "held")
+    const session = await host.open(owner.conversationID, authority.settings, log)
+    await Promise.race([log.entered, session.startup.then(() => { throw new Error("Missing reconciliation") })])
+    assertNoAccountingWrite(held, await authority.rows())
+    expect(session.providerDispatch()).toBeUndefined()
+    log.release()
+    await session.startup
+    expect(await (await session.replay(input)).json()).toMatchObject({
+      replayed: true, turn: { id: turnID, state: "completed", accounting: { state: "settled" } },
+    })
+    qualificationLedger(await authority.rows(), owner, "settled")
+    expect(host.prompts).toHaveLength(0)
+    expect(sends).toBe(1)
+    expect(authority.requests).toEqual(["/usage/cutover", "/usage", "/usage/release"])
+  } finally {
+    reply.resolve(new Response(null, { status: 503 }))
+    await receiver.stop(true)
+    log.release()
+    setSystemTime()
+    await host.close()
+    for (const store of stores) await store.close()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 20_000)
 
 async function agentRequest(env: Record<string, string>, error?: string) {
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", join(import.meta.dir, "qualification-provider.ts")],
