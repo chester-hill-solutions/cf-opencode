@@ -18,9 +18,10 @@ describe("clientKey", () => {
     ).toBe("203.0.113.9")
   })
 
-  test("falls back to x-real-ip and the first forwarded address", () => {
-    expect(clientKey(request({ "x-real-ip": "198.51.100.4" }))).toBe("198.51.100.4")
-    expect(clientKey(request({ "x-forwarded-for": "10.0.0.1, 10.0.0.2" }))).toBe("10.0.0.1")
+  test("ignores caller-controlled IP headers", () => {
+    expect(
+      clientKey(request({ "x-real-ip": "198.51.100.4", "x-forwarded-for": "10.0.0.1" })),
+    ).toBe("unknown")
     expect(clientKey(request({}))).toBe("unknown")
   })
 })
@@ -43,6 +44,46 @@ describe("enforceRateLimit", () => {
       await enforceRateLimit(binding, request({ "cf-connecting-ip": "203.0.113.9" }), "messages"),
     ).toBeUndefined()
     expect(keys).toEqual(["messages:203.0.113.9"])
+  })
+
+  test("authenticated callers sharing an IP exhaust independent buckets", async () => {
+    const counts = new Map<string, number>()
+    const keys: string[] = []
+    const binding = {
+      async limit({ key }: { key: string }) {
+        keys.push(key)
+        const count = (counts.get(key) ?? 0) + 1
+        counts.set(key, count)
+        return { success: count <= 1 }
+      },
+    }
+    const caller = (userID: string) => ({ kind: "session" as const, userID })
+    const sharedIP = request({ "cf-connecting-ip": "203.0.113.9" })
+
+    expect(await enforceRateLimit(binding, sharedIP, "messages", caller("user-a"))).toBeUndefined()
+    expect(await enforceRateLimit(binding, sharedIP, "messages", caller("user-a"))).toMatchObject({
+      status: 429,
+    })
+    expect(await enforceRateLimit(binding, sharedIP, "messages", caller("user-b"))).toBeUndefined()
+    expect(new Set(keys).size).toBe(2)
+    expect(keys.every((key) => !key.includes("user-a") && !key.includes("user-b"))).toBe(true)
+  })
+
+  test("limits the same credential across addresses without pooling tenant keys or operators", async () => {
+    const seen = new Set<string>()
+    const binding = { async limit({ key }: { key: string }) {
+      const success = !seen.has(key)
+      seen.add(key)
+      return { success }
+    } }
+    const send = (tenantID: string, id: string, ip: string) =>
+      enforceRateLimit(binding, request({ "cf-connecting-ip": ip }), "messages", { kind: "apiKey", apiKey: { tenantID, id } })
+    expect(await send("team-a", "first", "192.0.2.1")).toBeUndefined()
+    expect((await send("team-a", "first", "192.0.2.2"))?.status).toBe(429)
+    expect(await send("team-a", "second", "192.0.2.1")).toBeUndefined()
+    expect(await send("team-b", "first", "192.0.2.1")).toBeUndefined()
+    expect(await enforceRateLimit(binding, request({}), "messages", { kind: "operator" })).toBeUndefined()
+    expect([...seen].every(key => /^messages:actor:v1:[a-f0-9]{64}$/.test(key))).toBe(true)
   })
 
   test("returns the CHS rate-limit contract when the limit is exhausted", async () => {

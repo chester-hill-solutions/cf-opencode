@@ -62,7 +62,7 @@ async function operation(ctx: ObjectiveContext, path: string, value: StoredObjec
     if (details instanceof Response) return details
     return details.result ? Response.json(details.result, { headers }) : stale()
   }
-  const limited = await enforceRateLimit(ctx.env.API_RATE_LIMIT, ctx.request, "messages")
+  const limited = await enforceRateLimit(ctx.env.API_RATE_LIMIT, ctx.request, "messages", { kind: "session", userID: ctx.userID })
   if (limited) return limited
   const input = objectiveDispatch.safeParse(await ctx.request.json().catch(() => null))
   if (!input.success) return issue(422, "Confirm a saved revision and the one-response profile.")

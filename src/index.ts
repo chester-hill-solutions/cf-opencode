@@ -243,9 +243,9 @@ async function permissionRoute(
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
-async function limitManualAdmission(env: Env, request: Request, parts: string[]): Promise<Response | undefined> {
+async function limitManualAdmission(env: Env, request: Request, parts: string[], actor: ApiAccess["actor"]): Promise<Response | undefined> {
   if (request.method !== "POST" || !isManualAdmission(parts)) return undefined
-  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
+  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages", actor)
 }
 
 async function handleApi(
@@ -257,8 +257,8 @@ async function handleApi(
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
   // Message creation is the cost-driving endpoint; keep it behind the
-  // per-client rate limit before any container work is scheduled.
-  const limited = await limitManualAdmission(env, request, parts)
+  // per-principal rate limit before any container work is scheduled.
+  const limited = await limitManualAdmission(env, request, parts, actor)
   if (limited) return limited
 
   if (parts[1] === "health" && request.method === "GET") {
