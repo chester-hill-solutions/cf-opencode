@@ -1,3 +1,4 @@
+import { DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES } from "../src/conversation/dispatcher"
 import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -5,7 +6,7 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { openStandaloneFetch } from "../scripts/standalone-fetch"
 import { standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { prepareObservation } from "../scripts/standalone-session-recovery"
+import { prepareObservation, recoverObservation } from "../scripts/standalone-session-recovery"
 import { discoverDueStandaloneConversationKeys } from "../scripts/standalone-session-wake-index"
 import { verifySessionOwner } from "../src/conversation/session-owner"
 import { makeClient } from "../src/opencode"
@@ -176,6 +177,55 @@ test("startup hands only matching recovery wakes to receipt observation without 
     await restarted.close()
     expect(await inspect(directory, matching)).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
     expect(await inspect(directory, delayed)).toEqual({ state: "dispatched", wake: delayed.wake })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the last unknown receipt read retires a delayed recovery for that operation across restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-cap-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const item = await seed(directory, "exhausted")
+    const ledger = await openStandaloneConversationStorage(directory, item.key)
+    async function exhaust() {
+      const storage = { ...ledger.storage, transaction: ledger.transaction }
+      const jobs = standaloneSessionJobs(storage)
+      const store = new ConversationStore(ledger.storage)
+      const hold = (await store.get()).budgetReservation
+      expect(hold).toMatchObject({ reservationID: item.wake.payload.reservationID, dispatched: true })
+      await jobs.acknowledge(item.wake.kind, item.wake.token)
+      await jobs.schedule("recovery:wake", 0, item.wake.payload)
+      const recovery = await jobs.next()
+      if (!recovery) throw new Error("missing recovery")
+      expect(await recoverObservation(storage, recovery)).toBe(true)
+      expect(await jobs.acknowledge(recovery.kind, recovery.token)).toBe(false)
+      const signal = new AbortController().signal
+      for (let attempt = 1; attempt <= DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES; attempt++) {
+        const due = await jobs.next()
+        if (!due) throw new Error("missing observation")
+        expect(await prepareObservation(storage, due, async () => [], signal)).toBe("unknown")
+        const next = await jobs.next()
+        if (!next) throw new Error("missing renewal")
+        expect(next.payload).toMatchObject({ reservationID: hold?.reservationID, unknownRetries: attempt })
+        expect((await store.get()).budgetReservation).toEqual(hold)
+        await jobs.observe(0, next.payload)
+      }
+      const last = await jobs.next()
+      if (!last) throw new Error("Missing final retry")
+      await jobs.schedule("recovery:wake", 1, item.wake.payload)
+      expect(await prepareObservation(storage, last, async () => [], signal)).toBe("unknown-stop")
+      expect((await store.get()).budgetReservation).toEqual(hold)
+      let reads = 0
+      expect(await prepareObservation(storage, last, async () => { reads++; return [] }, signal)).toBe("stale")
+      expect(reads).toBe(0)
+    }
+    try { await exhaust() } finally { await ledger.close() }
+    const settings = new Map([[agentSettingsName(item.agent), { fetch: unexpected }]])
+    const host = await openStandaloneFetch({ origin, settings, bindings: [binding(directory, item, unexpected)] })
+    await host.close()
+    expect(await inspect(directory, item)).toEqual({ state: "dispatched", wake: undefined })
+    expect(await discoverDueStandaloneConversationKeys({ stateDirectory: directory, authorizedConversationKeys: [item.key], now: Date.now() })).toEqual([])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

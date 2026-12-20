@@ -75,7 +75,7 @@ its own queue, turn and retry. The default scope is the common path.
 | Unknown | Kill after both prompt accepts before return. Reopen with no receipt. Original holds and renewed observations survive. | Lose the prompt reply. Observe without a terminal log and reconnect while held. No resend. |
 | Settlement | Separate clean dispatch run with a terminal log. The ambiguous run stays held. | Supply the terminal log on the **same interrupted turn**. Observe again and reconnect after settlement. |
 | Isolation | Peer denied status and replay. Cursor-zero SSE returns tenant output or no settlement. | Peer denied replay. Authenticated HTTP status and retries. Cursor replay is [separate](../../test/conversation-events.test.ts). |
-| Replacement only | Refused before ordinary admission with the same key. | Two distinct tenant receipts. Default tenant session-start refusal sends zero prompts, preserves the queue and matches the bounded retry to the job and physical alarm. A second tenant key does not provision another D1 agent with the same primary key. |
+| Replacement only | Refused before ordinary admission with the same key. | Two distinct tenant receipts. Default tenant session-start refusal reaches the retry limit. The second queue is cancelled before eviction. A second tenant key does not provision another D1 agent with the same primary key. |
 
 The [shared outcome check](../../test/helpers/qualification-ledger.ts)
 compares the ordinary digest, original turn, one prompt tied to the dated
@@ -83,6 +83,18 @@ reservation, peer denial, replay, submit retry, public accounting and
 exact Settings rows. Held: USD 0.10 reserved, no usage. Settled: one USD
 0.01 source and aggregate, original retirement and no hold. Reconnect
 must preserve even accounting timestamps. Runtime responses are fixtures.
+
+### #458 · Retry and cancellation on the three shared jobs
+
+| Job | Worker after actor eviction | Standalone after SQLite reopen |
+| --- | --- | --- |
+| `admission:retry` | [Named alarms](../../test/port-qualification.test.ts) match the original queue deadline and physical alarm at 5, 10, 15 and 20 seconds. Failure five ends that turn with `session_start_retry_limit`. A cancelled queue stays empty after alarm delivery. | [Fresh processes](../../tests/standalone-session-jobs.test.ts) use the same delays and terminal reason. A sixth open makes no session attempt. Cancellation while blocked cannot revive the head. Neither host sends a prompt on these paths. |
+| `recovery:wake` | [Automatic recovery](../../test/conversation-jobs.test.ts) restores a missing observation, ignores a stale session and preserves a matching deferred observation. An explicit operator retry can still request an earlier check. | [Startup](../../tests/standalone-wake-startup.test.ts) preserves a matching later wake. The last unresolved receipt read retires the matching fallback in the same transaction so restart cannot reset the retry count. |
+| `turn:observe` | Lost acknowledgement retains the hold until the original turn supplies terminal usage. Running turns use polling, backoff and deadlines. | An interrupted dispatch with no receipt gets five renewals at two seconds. The sixth unresolved read ends automatic lookup, not liability. A stale token cannot read again. |
+
+Session-start failures are distinct from capacity or maintenance deferrals.
+The five-renewal receipt limit is specific to standalone pre-acknowledgement
+recovery. It is not a cutoff for observing a running provider turn.
 
 **Standalone capability limit:** only `admission:retry`, `turn:observe`
 and `recovery:wake` are supported by default. The [policy](../../src/conversation/job-policies.ts)
@@ -156,3 +168,25 @@ operation IDs and receipts still require reconciliation.
 - **#480 / #462:** #480 closed via #704 (11f7704). #462 closed for the
   private Fetch entry point via #751 ([main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50165702817)).
   These runs do not establish Linux host parity or deployment readiness.
+
+## #487 · Worker legacy alarm delivery
+
+#482 is closed. #458 remains open. Standalone has no checkpoint writer,
+pre-Lifecycle physical alarm, container lease authority or idle supervisor.
+The first group therefore adds **zero** standalone kinds. The shared inventory
+remains three of thirteen. Workspace verification is not checkpoint creation.
+
+The Worker translates its existing physical alarm to a scheduled v1 marker.
+Delivery compares the SDK row and persisted epoch, validates the raw payload
+and marker with `prepareLifecycleJob`, and honors the original deadline.
+Open delivery repairs absent typed wakes; sealed delivery consumes only.
+One local transaction records consumption and removes the row before reply.
+Malformed input leaves the marker unconsumed and records a job error.
+Cancellation and replacement prevent the old callback from consuming it.
+
+Run `bun run test:workers test/lifecycle-startup.test.ts test/conversation-jobs.test.ts`
+for cold catch-up, early, invalid, cancelled, replaced and stale deliveries,
+lost callback reply and replay. Alarms are driven in the test runtime.
+Run `bun test tests/standalone-bootstrap-restart.test.ts tests/lifecycle-handlers.test.ts`
+for refusal on reopen and shared decisions. The separate synthetic token
+probe demonstrates storage behavior only, not a standalone producer or ACK.

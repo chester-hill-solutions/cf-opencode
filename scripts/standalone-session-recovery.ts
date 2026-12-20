@@ -323,6 +323,14 @@ async function lookup(read: ReadContext, sessionID: string, signal: AbortSignal)
   }
 }
 
+// Do not let a delayed fallback restart an exhausted receipt loop on reopen.
+async function retireRecoveryFallback(jobs: ReturnType<typeof standaloneSessionJobs>, due: StandaloneSessionWake) {
+  const recovery = (await jobs.pending()).find(wake => wake.kind === "recovery:wake")
+  if (recovery && sameConversationJobOwner(recovery.payload, due.payload)) {
+    await jobs.acknowledge(recovery.kind, recovery.token)
+  }
+}
+
 /** No transaction spans the external read. The second snapshot owns both
  * the durable receipt transition and the next observation, or neither. */
 export async function prepareObservation(
@@ -351,6 +359,7 @@ export async function prepareObservation(
       })
       if (decision.action === "stop") {
         await jobs.acknowledge(due.kind, due.token)
+        await retireRecoveryFallback(jobs, due)
         return "unknown-stop"
       }
       await jobs.observe(decision.at, {
