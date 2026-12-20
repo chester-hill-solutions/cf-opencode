@@ -26,6 +26,13 @@ The native replay, approval, denial and cancellation paths recorded 1, 2, 1 and 
 
 With OpenCode 2.6.4 fixed, the same eight Worker suites passed 100 tests per version. A transform trace confirmed that the candidate loaded `agents/dist/lifecycle/index.js`. Both harness paths used synthetic providers. The [reset fixture](../../bench/hybrid/standalone/agents-upgrade/run.mjs) exercises the SDK queue, production scheduler error handling and reservation dispatch fence. It replaces the job body for fault injection. The fixture advances due and hung timestamps to trigger retries; the SDK owns claim counts. A reschedule resets attempts to zero. The persisted dispatch fence must therefore prevent another send.
 
+Two fault locations produced different schedules on macOS arm64:
+
+- **SDK callback:** A queued 0.34.1 job migrated to 0.37.1. Three resets left attempts 1, 2 and 3. The second followed acceptance by a separate Miniflare receiver. The next alarm invoked the scheduler error handler, reset attempts and scheduled a retry 30 seconds later. While rolled back, 0.34.1 delivered the peer key. After re-upgrade, a real alarm fired at or after the saved deadline. One original turn remained, the queue entry had been consumed once and the dispatched reservation stayed held with an unknown result. The receiver saw one send.
+- **Inside scheduler work:** The scheduler installed a replacement wake before invoking the synthetic admission handler. Each reset left a distinct two-minute claim with zero SDK attempts. The test expired the lease and advanced the due clock to exercise recovery without waiting two minutes. After three resets the fourth invocation still had one original turn, one acceptance and an unresolved hold. The SDK interruption threshold cannot bound application work after handoff.
+
+These are local synthetic results. They do not establish a production retry ceiling, provider-side exactly-once delivery, faster submissions or permission to settle an unknown reservation.
+
 ### Reproduction
 
 Use the evidence revision with the root, `runtime/opencode` and `bench/hybrid/harness` frozen installs. Run separately from the repository root:

@@ -24,6 +24,7 @@ case "${1:-}" in
       )
     done
     node "$probe/agents-upgrade/run.mjs" "$scratch"
+    node "$probe/agents-upgrade/run.mjs" "$scratch" --handoff
     node "$harness/verify.mjs" "$scratch/$harness"
     ;;
   opencode)

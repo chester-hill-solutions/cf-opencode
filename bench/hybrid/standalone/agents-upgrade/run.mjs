@@ -6,9 +6,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
 const here = dirname(fileURLToPath(import.meta.url))
-const baselineRoot = resolve(process.argv[3] ?? process.cwd())
+const baselineRoot = process.cwd()
+const handoff = process.argv[3] === "--handoff"
+let originalTurn
 const candidateRoot = resolve(process.argv[2] ?? "")
-if (!process.argv[2]) throw new Error("usage: node run.mjs <candidate-root-with-agents-0.37.1> [baseline-root-with-agents-0.34.1]")
+if (!process.argv[2]) throw new Error("usage: node run.mjs <candidate-root-with-agents-0.37.1> [--handoff]")
 const versions = ["0.34.1", "0.37.1"]
 const baselineRequire = createRequire(resolve(baselineRoot, "package.json"))
 const candidateRequire = createRequire(resolve(candidateRoot, "package.json"))
@@ -53,6 +55,7 @@ async function open(candidate) {
     resourcePersistencePath: statePath,
     workers: [{
       name: "agents-upgrade",
+      bindings: { CUT: handoff ? "handoff" : "callback" },
       modules: true,
       script: bundle.outputFiles[0].text,
       compatibilityDate: "2026-10-01",
@@ -103,6 +106,12 @@ function sameJobIdentity(row, original) {
 }
 function assertOwner(data, expected = { sent: undefined }) {
   assert.equal(data.trial.id, "original")
+  assert.equal(data.turns.length, 1)
+  assert.equal(data.turns[0].id, originalTurn)
+  assert.equal(data.turns[0].queueID, "original")
+  assert.equal(data.turns[0].state, expected.sent ? "dispatched" : "queued")
+  assert.equal(data.queued, expected.sent ? 0 : 1)
+  if (expected.sent) assert.equal(data.active, originalTurn)
   assert.equal(data.hold?.reservationID, "original")
   assert.equal(data.hold?.date, "2026-12-20")
   if (expected.sent === true) {
@@ -125,7 +134,38 @@ async function waitFor(predicate, timeoutMs, message, key = "original") {
   throw new Error(message)
 }
 
-try {
+async function verifyHandoff() {
+  // The real scheduler writes a replacement wake before starting domain work.
+  // Interrupting that work tests a different boundary from an SDK callback reset.
+  const claims = new Set()
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const start = Date.now()
+    try {
+      await read("drive")
+    } catch (error) {
+      if (attempt === 4) throw error
+      assert.match(String(error), /fixture reset|fetch failed|disconnected|aborted/i)
+    }
+    const current = await waitFor(data => data.trial.entries === attempt &&
+      (attempt < 4 || data.rows.length === 0), 3000, "missing domain callback")
+    assertOwner(current, { sent: attempt >= 2 })
+    assert.equal(sendWitness.length, attempt >= 2 ? 1 : 0)
+    if (attempt === 4) break
+    const [row] = current.rows
+    const payload = JSON.parse(row.payload)
+    assert.equal(payload.queueID, "original")
+    assert.equal(payload.epoch, 1)
+    assert.ok(payload.claimID && !claims.has(payload.claimID))
+    claims.add(payload.claimID)
+    assert.equal(row.time, payload.dueAt)
+    assert.ok(row.time >= start + 120000 && row.time <= Date.now() + 120000)
+    assert.equal(row.attempts, 0)
+    assert.equal(current.error, undefined)
+  }
+  console.log(JSON.stringify({ event: "handoff", claims: claims.size, sdkAttempts: 0, sends: sendWitness.length }))
+}
+
+async function qualify() {
   await open(false)
   const baseline = await read("seed")
   assert.ok(baseline.alarm)
@@ -134,6 +174,8 @@ try {
   assert.ok(originalIdentity)
   assert.equal(originalIdentity.id, "admission:retry")
   assert.equal(originalIdentity.attempts ?? null, null)
+  originalTurn = baseline.turns[0].id
+  assert.ok(originalTurn)
   assertOwner(baseline, { sent: false })
   const pendingPeer = await read("seed", "peer")
   assert.equal(pendingPeer.rows[0]?.id, originalIdentity.id)
@@ -145,6 +187,8 @@ try {
   sameJobIdentity(migrated.rows[0], originalIdentity)
   assert.equal(migrated.rows[0].attempts, 0)
   assertOwner(migrated, { sent: false })
+
+  if (handoff) return verifyHandoff()
 
   // Three abrupt callback resets on the same v0.37.1 queue row. /drive forces
   // only the due/hung timestamps; it does not simulate elapsed retry backoff.
@@ -209,6 +253,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, remainingRealWait))
   const retried = await waitFor(data => data.trial.entries === 4 && data.rows.length === 0, 10_000,
     "real follow-up alarm did not deliver the first post-exhaustion retry")
+  assertOwner(retried, { sent: true })
   assert.equal(retried.trial.sends, 1, "first retry after exhaustion must be fenced from a second send")
   assert.equal(sendWitness.length, 1, "independent outbound witness must record exactly one accepted send across rollback/re-upgrade")
   assert.equal(retried.trial.id, "original", "first retry must remain on the original operation")
@@ -223,6 +268,10 @@ try {
     originalHold: retried.hold, originalUnknown: retried.unknown,
     rollbackPeerDeliveries: peerDelivered.trial.entries, reupgradePassed: true,
     syntheticSendWitness: sendWitness }))
+}
+
+try {
+  await qualify()
 } finally {
   await miniflare?.dispose()
   await rm(statePath, { recursive: true, force: true })
