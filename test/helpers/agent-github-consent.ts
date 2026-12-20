@@ -227,6 +227,24 @@ function consentReceiptFromMessage(message: string): string {
   return receiptId
 }
 
+function firstDispatchBarrier() {
+  let markDispatched!: () => void
+  let unblock!: () => void
+  const dispatched = new Promise<void>(resolve => { markDispatched = resolve })
+  const blocked = new Promise<void>(resolve => { unblock = resolve })
+  let first = true
+  return {
+    dispatched,
+    release: () => unblock(),
+    beforeReply: async () => {
+      if (!first) return
+      first = false
+      markDispatched()
+      await blocked
+    },
+  }
+}
+
 export function registerGithubConsentTests(environment: Environment, login: () => Promise<Login>) {
   describe("hosted GitHub credential consent", () => {
     afterEach(() => {
@@ -444,18 +462,33 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        github.beforeReply = async () => { await new Promise(resolve => setTimeout(resolve, 25)) }
-        const [first, second] = await Promise.all([
-          tool(env, key, { action: "use", requestId, operationId: "op-concurrent" }),
-          tool(env, key, { action: "use", requestId, operationId: "op-concurrent" }),
-        ])
-        const firstBody = await first.json<Record<string, unknown>>()
-        const secondBody = await second.json<Record<string, unknown>>()
-        expect([first.status, second.status].sort()).toEqual([200, 202])
-        expect(firstBody.accessible ?? secondBody.accessible).toBe(true)
+        const barrier = firstDispatchBarrier()
+        github.beforeReply = barrier.beforeReply
+        const firstUse = (async () => {
+          const response = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
+          return { status: response.status, body: await response.json<Record<string, unknown>>() }
+        })()
+        let pending: { status: number; body: Record<string, unknown> } | undefined
+        try {
+          await barrier.dispatched
+          const response = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
+          pending = { status: response.status, body: await response.json<Record<string, unknown>>() }
+        } finally {
+          barrier.release()
+        }
+        const completed = await firstUse
+        expect(pending?.status).toBe(202)
+        expect(pending?.body.outcome).toBe("uncertain")
+        expect(completed.status).toBe(200)
+        expect(completed.body.accessible).toBe(true)
+        expect(completed.body.receiptId).toBe(pending?.body.receiptId)
+        expect(github.calls).toHaveLength(before + 1)
+        const replay = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
+        expect(replay.status).toBe(200)
+        expect(await replay.json()).toEqual(completed.body)
         expect(github.calls).toHaveLength(before + 1)
         const after = await browserList(app)
-        expect(after.items[0]).toMatchObject({ requestId, attemptState: "succeeded", unresolved: false })
+        expect(after.items[0]).toMatchObject({ requestId, attemptState: "succeeded", leaseState: "consumed", receiptId: completed.body.receiptId, unresolved: false })
         expect(await storedToken(env, owner)).not.toContain(TOKEN)
       })
     })
@@ -597,16 +630,21 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        github.beforeReply = async () => { await new Promise(resolve => setTimeout(resolve, 25)) }
-        const [first, second] = await Promise.all([
-          consent.tool.execute({ action: "use", requestId }, {}),
-          consent.tool.execute({ action: "use", requestId }, {}),
-        ])
-        const messages = [first.content, second.content]
-        const succeeded = messages.find(message => message.includes("succeeded"))
-        const uncertain = messages.find(message => message.includes("outcome is uncertain"))
-        if (!succeeded || !uncertain) throw new Error("Expected one successful and one uncertain concurrent use.")
-        const receiptId = consentReceiptFromMessage(succeeded)
+        const barrier = firstDispatchBarrier()
+        github.beforeReply = barrier.beforeReply
+        const firstUse = consent.tool.execute({ action: "use", requestId }, {})
+        let pending: Awaited<typeof firstUse> | undefined
+        try {
+          await barrier.dispatched
+          pending = await consent.tool.execute({ action: "use", requestId }, {})
+        } finally {
+          barrier.release()
+        }
+        const completed = await firstUse
+        expect(pending?.content).toContain("outcome is uncertain")
+        expect(completed.content).toContain("succeeded")
+        const receiptId = consentReceiptFromMessage(completed.content)
+        expect(consentReceiptFromMessage(pending?.content ?? "")).toBe(receiptId)
         expect(github.calls).toHaveLength(before + 1)
         const replay = await consent.tool.execute({ action: "use", requestId }, {})
         expect(replay.content).toContain("succeeded")
@@ -614,7 +652,7 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         expect(github.calls).toHaveLength(before + 1)
         const finished = await browserList(app)
         expect(finished.items.find(item => item.requestId === requestId)).toMatchObject({
-          attemptState: "succeeded", leaseState: "consumed", unresolved: false,
+          attemptState: "succeeded", leaseState: "consumed", receiptId, unresolved: false,
         })
         expect(consent.external).toEqual([])
       })
