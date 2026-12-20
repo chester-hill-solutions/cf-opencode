@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { podmanCapabilities, readPodmanCapabilities } from "../scripts/standalone-podman-discovery"
+import { observeLimits, verifyLimits } from "./standalone-podman-fixture"
 
 const caller = { uid: 1000, gid: 2000 }
 const root = { container_id: 0, host_id: caller.uid, size: 1 }
@@ -50,3 +51,26 @@ if (process.env.ABOITEAU_PODMAN_CAPABILITIES === "1") test("observe local Podman
   expect(await readPodmanCapabilities(result.layout)).toEqual(result)
   console.log("Podman capabilities observed: stable 1001:1001 mapping; cgroup v2 cpu,memory,pids advertised; enforcement untested")
 }, 65_000)
+
+test("kernel readback rejects wrong jobs, missing, unlimited, malformed or mismatched limits", () => {
+  const lines = ["cpu.max 100000 100000", "memory.max 536870912", "pids.max 64"]
+  const output = ["job", ...lines].join("\n")
+  expect(verifyLimits("job", output)).toBe(lines.join("; "))
+  expect(() => verifyLimits("other", output)).toThrow("wrong offline fixture")
+  for (const line of lines) {
+    for (const changed of ["", line.split(" ")[0] + " max", line + "0", line + "\n" + line]) {
+      expect(() => verifyLimits("job", output.replace(line, changed))).toThrow("unqualified")
+    }
+  }
+  expect(() => verifyLimits("job", output.replace("100000 100000", "max 100000"))).toThrow("unqualified")
+})
+
+if (process.env.ABOITEAU_PODMAN_LIMITS === "1") test("read effective rootless cgroup limits in a disposable offline job", async () => {
+  const result = await observeLimits()
+  if (result.status === "unsupported") {
+    const detail = "missing" in result && Array.isArray(result.missing) ? result.missing.join(",") : result.reason
+    console.log(`::notice::Podman limits unsupported: ${detail}; enforcement unqualified`)
+    return
+  }
+  console.log(`Rootless Podman kernel readback: ${result.readback}; probe exited and removed`)
+}, 180_000)

@@ -45,6 +45,9 @@ jobs:
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
       - name: Observe rootless UID mapping and cgroup controllers without launching
         run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
+      - name: Read effective limits in one offline rootless job when supported
+        timeout-minutes: 4
+        run: ABOITEAU_PODMAN_LIMITS=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check rootless discovery with stopped offline fixtures when supported
