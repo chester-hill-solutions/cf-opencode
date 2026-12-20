@@ -441,7 +441,8 @@ async function createSessionHost(
   }
   const deliver = async (event: ConversationEvent) => { if (!state.closed) await options.delivery.event(event) }
   const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
-  const provider = providerDispatch(handle, options.conversationID, () => !state.closed)
+  const provider = providerDispatch(options.conversationID, fence.generation, () => !state.closed,
+    (read, active) => handle.transaction(read, active, fence))
   const prompt = async (sessionID: string, text: string, operationID: string) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
     provider.issued(sessionID, operationID)

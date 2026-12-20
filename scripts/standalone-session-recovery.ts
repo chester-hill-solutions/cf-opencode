@@ -1,6 +1,5 @@
 import { parseConversationKey } from "../src/tenancy"
 import type { ScopedProviderCall } from "../src/provider-channel/scoped-provider-call"
-import type { StandaloneConversationStorage } from "./standalone-conversation-storage"
 import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
 import { sha256Hex } from "../src/settings-usage-ledger"
 import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
@@ -355,28 +354,30 @@ function activeProviderTurn(state: ConversationState) {
 
 // Mint only at the original prompt handoff. Reopening a dispatched turn
 // permits observation, never another grant for the same operation.
-export function providerDispatch(handle: StandaloneConversationStorage, conversationID: string, live: () => boolean) {
+export function providerDispatch(
+  conversationID: string, generation: number, live: () => boolean,
+  readCurrent: (read: (tx: KeyValueStorage) => Promise<boolean>, active: () => boolean) => Promise<boolean>,
+) {
   const principal = parseConversationKey(conversationID)
-  const fence = handle.fence
   let current: ReturnType<typeof bind> | undefined
   function bind(sessionID: string, operationID: string) {
     let consumed = false
     const active = () => live() && current === grant
     const grant = {
-      conversationID, operationID, generation: fence.generation, active,
+      conversationID, operationID, generation, active,
       async claim(scope: ScopedProviderCall) {
         if (scope.audience !== "provider" || !principal || !active() || consumed || scope.conversationID !== conversationID ||
-            scope.operationID !== operationID || scope.revision !== fence.generation ||
+            scope.operationID !== operationID || scope.revision !== generation ||
             scope.principal.tenantID !== principal.tenantID || scope.principal.agentID !== principal.agentID) return false
         consumed = true
-        return handle.transaction(async tx => {
+        return readCurrent(async tx => {
           const state = await new ConversationStore(tx).get()
           return Boolean(activeProviderTurn(state) &&
             (state.phase === "running" || state.phase === "admitting") && state.sessionID === sessionID &&
             state.budgetReservation?.dispatched && state.budgetReservation.date &&
             state.budgetReservation.reservationID === operationID &&
             await embeddedOwner(tx))
-        }, active, fence)
+        }, active)
       },
     }
     return Object.freeze(grant)
