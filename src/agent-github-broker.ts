@@ -64,6 +64,13 @@ async function inspect(broker: Broker, vault: Vault, saved: Stored, resource: st
  * revision, so a tab from before the first connection cannot resurrect it. */
 type Change = { connection: GithubConnection["connection"]; token?: string; binding?: GithubAppBinding; digest?: string }
 
+function connectionResponse(env: Env, { revision, connection }: GithubConnection) {
+  return githubResponse(200, {
+    revision, connection, app: githubApp(env),
+    ...(env.VAULT_GITHUB_CONSENT === "1" ? { inspectionApprovals: true } : {}),
+  })
+}
+
 async function commit(broker: Broker, expected: string, { connection, token, binding, digest }: Change) {
   const { env, storage, workspaceId } = broker
   if (!await authorized(broker)) return denied()
@@ -79,7 +86,7 @@ async function commit(broker: Broker, expected: string, { connection, token, bin
   })
   if (!changed) return stale()
   logEvent("github.connection.changed", { workspaceId, actorId: broker.command.authority.userID, revision: next.revision, connected: !!connection })
-  return githubResponse(200, { ...next, app: githubApp(env) })
+  return connectionResponse(env, next)
 }
 
 async function handle(broker: Broker) {
@@ -88,8 +95,8 @@ async function handle(broker: Broker) {
   const vault = accountVault(env, storage)
   if (!vault) return unavailable()
   const saved = await metadata(storage)
-  const { revision, connection } = saved
-  if (action.method === "GET") return githubResponse(200, { revision, connection, app: githubApp(env) })
+  const { revision } = saved
+  if (action.method === "GET") return connectionResponse(env, saved)
   if (action.method === "CALLBACK") {
     const verified = await finishGithubFlow(broker, action, revision)
     return verified instanceof Response ? verified : commit(broker, revision, verified)

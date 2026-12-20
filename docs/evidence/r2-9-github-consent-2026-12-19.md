@@ -18,7 +18,7 @@ does not probe the host or grant permission. The host checks access on each call
 1. The owner sends a message in the signed-in Work conversation.
 2. The agent calls `github_repository_inspection` with action `request` and
    repository `owner/name`. The host creates the request ID.
-3. The owner reviews the repository in Settings → GitHub and allows once or denies.
+3. The owner opens Settings → GitHub → View GitHub connection and allows once or denies.
 4. The agent checks `status` with the request ID, then calls `use` if approved.
    The request ID is the default idempotency key. Check status after an unknown
    outcome; do not repeat the provider operation. Use `release` to cancel or
@@ -60,6 +60,9 @@ does not probe the host or grant permission. The host checks access on each call
   renders nothing.
 
 ## Local verification
+
+The agent-switch smoke initially detected unexpected approval reads on default-off
+hosts. Settings now waits for an explicit opt-in from GitHub connection metadata.
 
 [Initial PR CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50571316973)
 stopped at the #482 workflow inventory. Registered the consent tool and agent/owner

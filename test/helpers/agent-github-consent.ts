@@ -77,6 +77,7 @@ async function consensusFixture(environment: Environment, login: () => Promise<L
   const app = await client(env, owner)
   const github = fakeGithub()
   const saved = await (await app.connect()).json<GithubConnection>()
+  expect(saved.inspectionApprovals).toBe(true)
   expect(saved.connection).toEqual({ login: "fixture", resource: TARGET })
   const key = conversationKey(agentOf(owner), "work-consent-" + crypto.randomUUID())
   await storeControl(env, key)

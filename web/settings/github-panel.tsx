@@ -471,6 +471,8 @@ function MetadataSection({ props, name }: { props: Props; name: string }) {
     {editor.notice && <p role="status" tabIndex={-1} ref={focusDetails}>{editor.notice}</p>}
     {editor.error && <p role="alert" ref={showError} tabIndex={-1}>{editor.error}</p>}
     <Controls editor={editor} blocked={blocked} props={props} expired={expired} />
+    {editor.saved?.inspectionApprovals === true &&
+      <GithubConsentPanel key={editor.saved.revision} disabled={blocked} name={name} />}
   </div>
 }
 
@@ -495,7 +497,6 @@ function CodeSection({ props, name }: { props: Props; name: string }) {
 function Panel({ props, name }: { props: Props; name: string }) {
   return <>
     <MetadataSection props={props} name={name} />
-    <GithubConsentPanel disabled={props.disabled} name={name} />
     <CodeSection props={props} name={name} />
   </>
 }
