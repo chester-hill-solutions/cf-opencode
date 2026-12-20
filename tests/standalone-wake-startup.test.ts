@@ -142,6 +142,45 @@ test("Fetch startup discovers unopened bound wakes without requests and fences t
   }
 })
 
+test("startup hands only matching recovery wakes to receipt observation without replacing a future retry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "wake-owner-"))
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    const future = Date.now() + 60_000
+    const matching = await seed(directory, "matching")
+    const delayed = await seed(directory, "delayed", future)
+    const stale = await seed(directory, "stale")
+    const seeds = [matching, delayed, stale]
+    for (const item of seeds) {
+      const ledger = await openStandaloneConversationStorage(directory, item.key)
+      try {
+        await ledger.transaction(async tx => {
+          const jobs = standaloneSessionJobs(tx)
+          if (item !== delayed) await jobs.acknowledge(item.wake.kind, item.wake.token)
+          await jobs.schedule("recovery:wake", 0, {
+            ...item.wake.payload, ...(item === stale ? { reservationDate: "2026-12-18" } : {}),
+          })
+        })
+      } finally {
+        await ledger.close()
+      }
+    }
+    const settings = new Map(seeds.map(({ agent }) => [agentSettingsName(agent), { fetch: unexpected }]))
+    const bindings = seeds.map(item => binding(directory, item, async () => [item.receipt]))
+    const host = await openStandaloneFetch({ origin, settings, bindings })
+    await host.close()
+    expect(await inspect(directory, stale)).toEqual({ state: "dispatched", wake: undefined })
+    expect(await inspect(directory, delayed)).toEqual({ state: "dispatched", wake: delayed.wake })
+    expect(await inspect(directory, matching)).toMatchObject({ state: "dispatched", wake: { kind: "turn:observe" } })
+    const restarted = await openStandaloneFetch({ origin, settings, bindings })
+    await restarted.close()
+    expect(await inspect(directory, matching)).toMatchObject({ state: "running", wake: { payload: { reason: "dispatch-reconciled" } } })
+    expect(await inspect(directory, delayed)).toEqual({ state: "dispatched", wake: delayed.wake })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test("a blocked receipt leaves a startup slot for another tenant to commit and advance", async () => {
   const directory = await mkdtemp(join(tmpdir(), "wake-barrier-"))
   try {
