@@ -2,7 +2,7 @@ import type { ConversationState } from "./state"
 import type { TurnRecord, TurnState } from "./turns"
 import { turnAttention, turnProgress } from "./work-progress"
 import type { WorkAttention } from "./work-progress"
-import type { DelegationRecord } from "./delegation-ledger"
+import { delegationRecordMatchesTurn, type DelegationRecord } from "./delegation-ledger"
 
 /**
  * One explicit safe handle projection shared by HTTP and MCP receipts/status.
@@ -37,6 +37,9 @@ export interface DelegationHandle {
     delegationID: string
     issuedAt: string
     policyRevision: { schemaVersion: 1; id: string }
+    direction: "issuer_to_recipient"
+    authorization: "api_key"
+    executor: "turn_session" | "unobserved"
   }
   nextAction: {
     action: "status" | "questions" | "read"
@@ -82,8 +85,9 @@ export function projectDelegationHandle(input: {
   turn: TurnRecord
   state?: ConversationState
   attention?: WorkAttention | null
-}): DelegationHandle {
+}): DelegationHandle | undefined {
   const { record, turn, state } = input
+  if (!delegationRecordMatchesTurn(record, turn)) return undefined
   const attention = input.attention !== undefined ? input.attention : state ? turnAttention(state, turn) : null
   const progress = state ? turnProgress(state, turn) : { turnID: turn.id, kind: turn.state, observedAt: turn.finishedAt ?? null }
   return {
@@ -109,6 +113,9 @@ export function projectDelegationHandle(input: {
       delegationID: record.delegationID,
       issuedAt: new Date(record.issuedAt).toISOString(),
       policyRevision: record.policyRevision,
+      direction: "issuer_to_recipient",
+      authorization: record.authority.actorKind,
+      executor: turn.sessionID && state?.turnID === turn.id && state.sessionID === turn.sessionID ? "turn_session" : "unobserved",
     },
     nextAction: followUp(record, turn, attention),
   }
