@@ -7,7 +7,7 @@ import { inspectNativeWriterSettlement, nativeWriterUsageSample, reviewNativeWri
 import { nativeWriterTools } from "./native-check-tools"
 import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "./native-writer-proof-store"
 import type { KeyValueStorage } from "../state"
-import type { EmbeddedNativeWriter, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
+import type { EmbeddedNativeWriter, NativeWriterCandidateInspection, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
 import type { ConversationTransactionStorage } from "./mutation"
 
 export interface StowNativeWriterStorage extends ConversationTransactionStorage {
@@ -102,7 +102,7 @@ function assertInputSnapshot(job: NativeWriterJob, verified: Awaited<ReturnType<
   }
 }
 
-/** The public tools receive only start/result. These collector and Stow methods belong to the trusted host. */
+/** Tools receive start, result and bounded inspection only. These collector and Stow methods belong to the trusted host. */
 export class StowNativeWriterHost implements EmbeddedNativeWriter {
   private port?: TurnNativeWriter
   constructor(private readonly options: StowNativeWriterOptions) {
@@ -354,6 +354,38 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
   async review(job: NativeWriterJob) {
     const row = await this.row(job.requestID)
     const { selected, status } = selectedCandidate(row, job)
+    const { base, actual, edits } = await this.reconstruct(job, row)
+    return { status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
+      commit: actual.commit, tree: actual.tree, allowedPaths: [...job.paths], edits }
+  }
+
+  private async inspectionRow(job: NativeWriterJob) {
+    const row = await this.row(job.requestID)
+    if (!sameJob(row.job, job) || row.result || row.cancelled || row.decision !== "publish" || row.outcome !== "passed" || !row.proof) {
+      throw new Error("Native candidate inspection unavailable")
+    }
+    return row
+  }
+
+  /** Return metadata only when the exact unresolved candidate reconstructs from its pinned proof. */
+  async inspect(job: NativeWriterJob): Promise<NativeWriterCandidateInspection> {
+    const row = await this.inspectionRow(job)
+    const { base, edits } = await this.reconstruct(job, row)
+    const changes: NativeWriterCandidateInspection["changes"] = edits.slice(0, 16).map(edit => {
+      if ("delete" in edit) return { path: edit.path, change: "deleted" as const }
+      const before = base.files.find(file => file.path === edit.path)
+      const change = !before ? "added" : Number.parseInt(before.mode, 8) !== (edit.executable ? 0o755 : 0o644)
+        ? "mode_changed" : "modified"
+      return { path: edit.path, change, bytes: edit.data.byteLength }
+    })
+    return {
+      status: "unverified", candidateRevision: job.candidateRevision, parentRevision: job.inputRevision,
+      changes, omitted: edits.length - changes.length,
+    }
+  }
+
+  private async reconstruct(job: NativeWriterJob, row: JobRow) {
+    const selected = job.candidateRevision
     const [proof, base, actual] = await Promise.all([
       readNativeWriterProof(this.options.storage, job.requestID, row.proof),
       this.options.snapshot(job.inputRevision, job.binding).then(verifyWorkspaceCheckSnapshot),
@@ -370,8 +402,13 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     }
     const expected = await buildWorkspaceRevisionSnapshot(job.binding, base.commit, selected, [...files.values()])
     if (actual.commit !== expected.commit || actual.tree !== expected.tree) throw new Error("Native candidate changed")
-    return { status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
-      commit: actual.commit, tree: actual.tree, allowedPaths: [...job.paths], edits }
+    // The read may span many proof chunks. A settled or replaced candidate
+    // must not be returned as an unresolved inspection after reconstruction.
+    if (!row.result) {
+      const current = await this.inspectionRow(job)
+      if (current.proof?.sha256 !== row.proof?.sha256) throw new Error("Native candidate inspection changed")
+    }
+    return { base, actual, edits }
   }
 
   private async finish(row: JobRow, result: NativeWriterObservation) {

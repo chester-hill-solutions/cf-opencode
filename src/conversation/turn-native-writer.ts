@@ -30,6 +30,14 @@ export type NativeWriterObservation =
   | { status: "conflict"; candidateRevision: string }
   | { status: "discarded" }
 
+export interface NativeWriterCandidateInspection {
+  status: "unverified"
+  candidateRevision: string
+  parentRevision: string
+  changes: Array<{ path: string; change: "added" | "modified" | "mode_changed" | "deleted"; bytes?: number }>
+  omitted: number
+}
+
 /** Private adapter. start only enqueues. A collector must acquire claim before launch.
  * observe reconciles a lost settlement acknowledgement against Stow before returning.
  * settle verifies the immutable machine output, stopped VM and Stow fence on every use. */
@@ -39,6 +47,7 @@ export interface EmbeddedNativeWriter {
   /** Cancel only a prepared Stow reservation with affirmative proof that no machine was issued. */
   cancelUnissued(job: NativeWriterJob, identity: NativeWriterHandoffIdentity): Promise<boolean>
   observe(job: NativeWriterJob): Promise<NativeWriterObservation>
+  inspect(job: NativeWriterJob): Promise<NativeWriterCandidateInspection>
   settle(job: NativeWriterJob, outcome: "publish" | "discard"): Promise<NativeWriterObservation>
 }
 
@@ -298,13 +307,40 @@ export class TurnNativeWriter {
     return row.handoff?.phase === "cancelling" && this.sameHandoff(row.handoff, claim)
   }
 
+  private async callerJob(requestID: string, sessionID: string) {
+    const [row, state] = await Promise.all([this.load(requestID), this.options.store.get()])
+    if (row.job.owner.sessionID !== sessionID || state.sessionID !== sessionID || row.job.owner.turnID !== state.turnID ||
+      row.job.owner.operationID !== state.budgetReservation?.reservationID) throw new Error("Native writer belongs to another operation")
+    return row
+  }
+
   async observe(requestID: string, sessionID: string): Promise<Result> {
+    return this.options.admission(async () => this.reconcileOwned(await this.callerJob(requestID, sessionID)))
+  }
+
+  /** Inspection never reconciles or dispatches a disposition. */
+  async inspect(requestID: string, sessionID: string): Promise<NativeWriterCandidateInspection> {
     return this.options.admission(async () => {
-      const [row, state] = await Promise.all([this.load(requestID), this.options.store.get()])
-      if (row.job.owner.sessionID !== sessionID || state.sessionID !== sessionID || row.job.owner.turnID !== state.turnID ||
-        row.job.owner.operationID !== state.budgetReservation?.reservationID) throw new Error("Native writer belongs to another operation")
-      return this.reconcileOwned(row)
+      const row = await this.callerJob(requestID, sessionID)
+      await this.assertInspectable(row)
+      const summary = await this.options.host.inspect(row.job)
+      if (summary.candidateRevision !== row.job.candidateRevision || summary.parentRevision !== row.job.inputRevision) {
+        throw new Error("Native candidate changed")
+      }
+      const current = await this.callerJob(requestID, sessionID)
+      if (JSON.stringify(current.job) !== JSON.stringify(row.job)) throw new Error("Native candidate changed")
+      await this.assertInspectable(current)
+      return summary
     })
+  }
+
+  private async assertInspectable({ job, decision, result }: Row) {
+    if (result || !await this.authorized(job)) throw new Error("Native candidate inspection is no longer authorized")
+    if (decision !== "publish") throw new Error("Native candidate inspection unavailable")
+    const head = await this.options.source.head(job.binding)
+    if (head.revisionID !== job.inputRevision && head.revisionID !== job.candidateRevision) {
+      throw new Error("Native candidate superseded")
+    }
   }
 
   /** Exact owner-keyed unresolved lookup for the terminal lifecycle fence. */
