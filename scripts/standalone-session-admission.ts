@@ -14,7 +14,6 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
-import { createStandaloneWorkspaceOwnershipGate, sameWorkspaceTurn } from "./standalone-workspace-ownership"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
 import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
@@ -29,6 +28,7 @@ import {
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
+import { createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
@@ -750,7 +750,7 @@ async function createSessionHost(
       const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
       await config.afterWait?.(parsed.requestID, result)
       const current = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
-      if (state.closed || !current || !sameWorkspaceTurn(current, owner)) throw new Error("Native writer result owner changed")
+      if (state.closed || !current || !ownership.sameTurn(current, owner)) throw new Error("Native writer result owner changed")
       return result
     },
     observe,

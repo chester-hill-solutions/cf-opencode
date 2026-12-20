@@ -107,7 +107,7 @@ function checkedTurn(turn: WorkspaceOwnershipTurn): WorkspaceOwnershipTurn {
   }
 }
 
-export function sameWorkspaceTurn(left: WorkspaceOwnershipTurn, right: WorkspaceOwnershipTurn): boolean {
+function sameTurn(left: WorkspaceOwnershipTurn, right: WorkspaceOwnershipTurn): boolean {
   return left.sessionID === right.sessionID && left.turnID === right.turnID && left.operationID === right.operationID
 }
 
@@ -165,7 +165,7 @@ async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: W
   if (!turn) return owner
   const expected = checkedTurn(turn)
   const binding = parseBinding(await tx.get<unknown>(WORKSPACE_OWNERSHIP_BINDING_KEY))
-  if (!binding || binding.generation !== fence.generation || binding.ownerNonce !== fence.ownerNonce || !sameWorkspaceTurn(binding, expected)) {
+  if (!binding || binding.generation !== fence.generation || binding.ownerNonce !== fence.ownerNonce || !sameTurn(binding, expected)) {
     throw new WorkspaceOwnershipBindingError()
   }
   return owner
@@ -218,7 +218,7 @@ export async function openStandaloneWorkspaceOwnership(
         const current = await requireOwner(tx, fence)
         if (current.state !== "active") throw new Error("workspace closing")
         const binding = parseBinding(await tx.get<unknown>(WORKSPACE_OWNERSHIP_BINDING_KEY))
-        if (binding && binding.generation === fence.generation && binding.ownerNonce === fence.ownerNonce && sameWorkspaceTurn(binding, turn)) {
+        if (binding && binding.generation === fence.generation && binding.ownerNonce === fence.ownerNonce && sameTurn(binding, turn)) {
           return binding
         }
         const next: WorkspaceOwnershipBinding = {
@@ -268,6 +268,7 @@ export async function openStandaloneWorkspaceOwnership(
 }
 
 export type StandaloneWorkspaceOwnershipGate = {
+  sameTurn: typeof sameTurn
   acquire(): Promise<StandaloneWorkspaceOwnership>
   bind(turn: WorkspaceOwnershipTurn): Promise<WorkspaceOwnershipBinding>
   dispose(): Promise<"draining" | "released" | undefined>
@@ -303,6 +304,7 @@ export function createStandaloneWorkspaceOwnershipGate(
 
   return {
     acquire,
+    sameTurn,
     async bind(turn) { return (await acquire()).bindTurn(turn) },
     async dispose() {
       const pending = opening
