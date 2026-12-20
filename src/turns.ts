@@ -549,15 +549,15 @@ export function blockedQueuedRevision(state: ConversationState, queueID: string,
   })?.next
 }
 
-/** A claimed delegation can be withdrawn only before its dated dispatch marker. */
+/** A claimed delegation can be withdrawn only before its dispatch marker. */
 function withdrawClaim(state: ConversationState, queueID: string): ConversationState | undefined {
   const hold = state.budgetReservation
-  if (state.admissionID || state.turnID || !hold?.date || hold.dispatched !== false ||
-    hold.cancelled || hold.queueID !== queueID) return undefined
+  if (state.admissionID || state.turnID) return undefined
+  if (hold && (hold.dispatched !== false || hold.cancelled || hold.queueID !== queueID)) return undefined
   const next = withoutQueueEntry(state, 0)
   const phase = next.queue?.length ? "queued" : "idle"
   // Fence both the delayed dispatch and reuse of its hold by another turn.
-  return { ...next, phase, budgetReservation: { ...hold, cancelled: true } }
+  return hold ? { ...next, phase, budgetReservation: { ...hold, cancelled: true } } : { ...next, phase }
 }
 
 export function waitingTarget(state: ConversationState, id: string) {

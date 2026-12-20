@@ -386,6 +386,7 @@ export class ConversationAdmissions {
     const blocked = queued.automation && await this.verifyAutomationOwner(queued.automation)
     if (blocked) return this.blockQueuedAutomation(queued, blocked)
     const quota = await this.options.quota?.preflight()
+    if ((await this.options.store.get()).queue?.[0]?.id !== queued.id) return false
     if (quota?.kind === "refused") {
       await blockQueuedQuota(this.options, queued, quota.refusal, this.quotaHost)
       return false
@@ -398,7 +399,7 @@ export class ConversationAdmissions {
     try { session = await this.prepareQueuedSession(queued) }
     catch (error) { return this.queuedSessionFailed(queued, error) }
     const reservation = await this.reserveQueued(queued)
-    if (!reservation) return false
+    if (!reservation || await this.releaseWithdrawn(queued.id, reservation)) return false
     return this.dispatchQueued(queued, session, reservation)
   }
 

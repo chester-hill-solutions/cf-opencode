@@ -162,12 +162,12 @@ function ownsReservation(state: ConversationState | undefined, reservation: Budg
 export class ConversationBudgetReservations {
   constructor(private readonly options: ConversationBudgetReservationsOptions) {}
 
-  private async proposal(): Promise<BudgetReservation> {
+  private async proposal(queueID?: string): Promise<BudgetReservation> {
     const store = this.options.store
-    const hold = await store.ensureBudgetReservation(crypto.randomUUID())
+    const hold = await store.ensureBudgetReservation(crypto.randomUUID(), queueID)
     if (!hold.cancelled) return hold
     if (hold.dispatched || !await this.release(hold)) throw new Error("cancelled reservation release pending")
-    const next = await store.ensureBudgetReservation(crypto.randomUUID())
+    const next = await store.ensureBudgetReservation(crypto.randomUUID(), queueID)
     if (next.cancelled) throw new Error("reservation ownership changed")
     return next
   }
@@ -176,7 +176,7 @@ export class ConversationBudgetReservations {
   async acquire(queueID?: string): Promise<BudgetReservationResult> {
     let proposed: BudgetReservation
     try {
-      proposed = await this.proposal()
+      proposed = await this.proposal(queueID)
     } catch (error) {
       return { kind: "unavailable", message: errorMessage(error) }
     }
