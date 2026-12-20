@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkout, digest, seed } from "../../../integrations/harness/objective-git"
@@ -10,6 +10,7 @@ import { objectiveVersions } from "../../../src/objective-acceptance"
 import { describeRepositorySource } from "../../../src/provider-channel/repository-source-snapshot"
 import { parseWorkspaceRepositoryReceipt } from "../../../src/workspace-repository"
 import { captureWorkspaceSource } from "../../../workspace-source-checkpoint"
+import { codingReview } from "./coding-decision"
 import { inspectCoding, witness } from "./reader"
 
 const hash = (value: unknown) => digest(JSON.stringify(value))
@@ -72,14 +73,57 @@ async function retained(scale: number) {
       ...identity, assignment, criteria, base, proof, passed: pass, checkSHA256: hash(check), pinSHA256: hash(pin),
       ledgerSHA256: hash([]), knownUSD: 0, costUSD: null, settledCalls: 0, status: "unsettled",
     }
-    return { rows: { pin, check, seal, source: { snapshot }, head, admission }, expected, scope }
+    return { rows: { pin, check, seal, source: { snapshot }, head, admission }, expected, scope, captured }
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
 }
 
+function assignment({ expected, scope, rows }: Awaited<ReturnType<typeof retained>>) {
+  return {
+    witness: expected, scope, reviewer: "fixture-reviewer", executor: rows.head.agentID,
+    revision: rows.head.revision, criteria: rows.pin.criteria,
+  }
+}
+
+test("independent coding review pins retained patch bytes and preserves the prior verdict after a revision", async () => {
+  const original = await retained(1000)
+  const grant = assignment(original)
+  let active: string | undefined = grant.reviewer
+  const decide = codingReview(grant, () => active)
+  const decision = await decide(original)
+  expect(decision).toMatchObject({ verdict: "accept", revision: 2, grantsAuthority: false })
+  const directory = await mkdtemp(join(tmpdir(), "coding-verdict-"))
+  try {
+    const path = join(directory, "decision.json")
+    const anchor = hash(decision)
+    await writeFile(path, JSON.stringify(decision), { flag: "wx", mode: 0o600 })
+    const self = codingReview({ ...grant, reviewer: grant.executor }, () => grant.executor)
+    await expect(self(original)).rejects.toThrow("Reviewer denied")
+    const pending = decide(original)
+    active = undefined
+    await expect(pending).rejects.toThrow("Reviewer denied")
+    active = grant.reviewer
+    const missing = codingReview({ ...grant, criteria: "" }, () => active)
+    await expect(missing(original)).rejects.toThrow("Evidence changed")
+    const changed = original.captured.slice()
+    changed[0] ^= 1
+    await expect(decide({ ...original, captured: changed })).rejects.toThrow("Evidence changed")
+    const later = structuredClone(original)
+    later.rows.head.revision++
+    await expect(decide(later)).rejects.toThrow("Evidence changed")
+    const history = await inspectCoding(later.rows, original.expected, original.scope)
+    expect(history.historicalRevision).toBe(true)
+    const recorded = JSON.parse(await readFile(path, "utf8"))
+    expect(hash(recorded)).toBe(anchor)
+    expect(recorded).toMatchObject({ revision: history.revision, verdict: "accept", witness: original.expected })
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
 test("the signed 999-mill failure survives loss of the checkout; a seal alone cannot establish failure", async () => {
-  const { rows, expected, scope } = await retained(999)
+  const failed = await retained(999)
+  const { rows, expected, scope } = failed
+  expect(await codingReview(assignment(failed), () => "fixture-reviewer")(failed)).toMatchObject({ verdict: "refuse", grantsAuthority: false })
   expect(await inspectCoding(rows, expected, scope)).toMatchObject({
     revision: 2, historicalRevision: false, check: "failed", completionClaim: true, reportedUsage: "unknown",
     currentByteAvailability: "unknown", accepted: false, grantsAuthority: false,
