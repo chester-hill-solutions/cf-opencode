@@ -1,4 +1,4 @@
-import { beforeAll, expect, it, vi } from "vitest"
+import { beforeEach, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { client } from "../tools/cli/client"
 import { ConversationStore, type BudgetReservation } from "../src/state"
@@ -15,7 +15,7 @@ const base = "a".repeat(40), commit = "b".repeat(40), tree = "c".repeat(40), pri
 const origin = "https://harness.test"
 const headers = { authorization: "Bearer test-token", "content-type": "application/json" }
 let tenantToken = ""
-beforeAll(async () => { tenantToken = await defaultTenantKey(env); headers.authorization = "Bearer " + tenantToken })
+beforeEach(async () => { tenantToken = await defaultTenantKey(env); headers.authorization = "Bearer " + tenantToken })
 type Submitted = { turn: { id: string; state: string } }
 
 async function fixture(key: string) {
@@ -31,13 +31,9 @@ async function fixture(key: string) {
   return { binding, input: { text: "Tighten the regression check", idempotencyKey: "request-one", revision: { bindingID: binding.bindingID, base, commit, tree, remoteHead: prior } } }
 }
 
-// Each fixture uses one synthetic client for both endpoints under the normal per-client limit.
-const clients = new Map<string, string>()
 function messages(key: string, body: unknown, suffix: "" | "/replay", token = tenantToken) {
-  const clientIP = clients.get(key) ?? "192.0.2." + (clients.size + 1)
-  clients.set(key, clientIP)
   return SELF.fetch(`${origin}/api/conversations/${key}/messages${suffix}`, {
-    method: "POST", headers: { ...headers, "cf-connecting-ip": clientIP, authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+    method: "POST", headers: { ...headers, authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   })
 }
 
