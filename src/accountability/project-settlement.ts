@@ -1,5 +1,5 @@
 import { bounded, finiteAmount, isoFromMs, nonNegativeInt, redaction } from "./redact"
-import { validDate } from "./schema"
+import { settlementStateValue, validDate } from "./schema"
 import type { ConversationState } from "../state"
 import { stateTurns } from "./sources"
 import {
@@ -78,13 +78,6 @@ function settlementOccurredAt(state: ConversationState): string | null {
   return null
 }
 
-function settlementStateValue(state: ConversationState): "paused" | "closed" | "hold" | "reconciled" {
-  if (state.settlementError !== undefined) return "paused"
-  if (state.closedTurn !== undefined) return "closed"
-  if (state.budgetReservation !== undefined) return "hold"
-  return "reconciled"
-}
-
 function settlementProgress(progress: ConversationState["settlementProgress"]) {
   if (!progress) return null
   return {
@@ -133,7 +126,7 @@ export function projectSettlement(ctx: ProjectionContext, state: ConversationSta
     }),
     kind: "usage.settlement",
     payload: {
-      state: settlementStateValue(state),
+      state: settlementStateValue(state.settlementError !== undefined, state.closedTurn !== undefined, Boolean(reservation)),
       turnID: optionalBounded(state.turnID),
       sessionID: optionalBounded(state.sessionID),
       holdActive: Boolean(reservation),

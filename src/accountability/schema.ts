@@ -242,6 +242,13 @@ const turnRecord = z.strictObject({
   }),
 })
 
+/** Declaration precedence shared by the projection and its offline consistency check. */
+export function settlementStateValue(paused: boolean, closed: boolean, held: boolean) {
+  if (paused) return "paused"
+  if (closed) return "closed"
+  return held ? "hold" : "reconciled"
+}
+
 const settlementRecord = z.strictObject({
   ...recordBase,
   kind: z.literal("usage.settlement"),

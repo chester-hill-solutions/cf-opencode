@@ -620,6 +620,24 @@ test("verifier enforces status invariants and exporter refuses silent gap clippi
   await expectsCode(exportAccountabilityBundle(totalOverflow), "bounds_exceeded")
 })
 
+test("offline verifier rejects settlement states that contradict retained source evidence", async () => {
+  const bundle = await decisionsBundle()
+  const settlement = recordOfKind(bundle, "usage.settlement")
+  expect(settlement.payload.state).toBe("paused")
+  expect(settlement.payload.holdActive).toBe(true)
+
+  // Refresh record and source digests so those checks alone cannot reject the change.
+  settlement.payload.state = "reconciled"
+  await resignBundle(bundle)
+  const result = await verifyAccountabilityBundle(bundle)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.map((error) => error.code)).toContain("settlement_state_mismatch")
+  settlement.payload.state = "paused"
+  settlement.payload.holdDispatched = null
+  const missing = await verifyAccountabilityBundle(await resignBundle(bundle))
+  expect(missing.ok === false && missing.errors.map(error => error.code)).toContain("settlement_hold_mismatch")
+})
+
 test("source gaps and invalid records are explicit and make completeness false", async () => {
   const fixture = accountabilityFixture()
   fixture.conversation.unavailable = [{ source: "conversation", reasonCode: "checks_unavailable" }]
