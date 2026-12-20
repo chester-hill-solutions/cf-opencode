@@ -161,19 +161,13 @@ export class ConversationCheckpoints {
     return objects
   }
   async deleteAll(): Promise<void> {
-    const prefix = this.prefix()
-    let cursor: string | undefined
-    const seenCursors = new Set<string>()
-    do {
-      const page = await this.options.bucket.list({ prefix, cursor })
-      cursor = nextArchiveCursor(page, seenCursors)
-      for (const object of page.objects) {
-        await Promise.all([
-          this.options.bucket.delete(object.key),
-          this.options.quota?.release(object.key),
-        ])
-      }
-    } while (cursor)
+    // Validate the complete inventory before deleting objects or releasing quota.
+    for (const object of await this.objects()) {
+      await Promise.all([
+        this.options.bucket.delete(object.key),
+        this.options.quota?.release(object.key),
+      ])
+    }
     const legacyKey = `workspaces/${this.options.conversationID}.tar.gz`
     await this.options.bucket.delete(legacyKey)
     await this.options.quota?.release(legacyKey)

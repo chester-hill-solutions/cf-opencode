@@ -70,7 +70,7 @@ describe("ConversationCheckpoints publication fence", () => {
         ...options.bucket,
         async list() {
           const index = calls++
-          const objects = index === cursors.length - 1 ? [{ key: "invalid-page", size: 1 }] : []
+          const objects = [{ key: `page-${index}`, size: 1 }]
           return { objects, truncated: index < cursors.length, cursor: cursors[index] }
         },
         async delete(key) { deleted.push(key) },
