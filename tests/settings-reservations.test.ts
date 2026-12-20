@@ -8,6 +8,7 @@ import {
   handleSettingsReservationRequest,
   releaseUsageHold,
   reserveUsageHold,
+  settingsReservationStorage,
   type SettingsReservationStorage,
 } from "../src/settings-reservations"
 import { durableUsageEvent } from "../src/usage"
@@ -108,6 +109,38 @@ test("portable reservation policy refuses malformed accounting rows and capped i
     expect(capped).toEqual({ kind: "unavailable" })
   } finally {
     await storage.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("concurrent budget contenders share the transaction that checks and writes holds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "settings-reservation-race-"))
+  await provisionStandaloneConversationStorage(directory)
+  const ledger = await openStandaloneConversationStorage(directory, "settings-global")
+  // Direct operations each start a new transaction; using them inside
+  // admission would attempt a nested transaction on the same ledger.
+  const storage = {
+    ...ledger.storage,
+    transaction: ledger.transaction,
+    list: <T>(options: { prefix?: string; limit?: number }) => ledger.transaction(tx => tx.list<T>(options)),
+  }
+  const adapter = settingsReservationStorage(storage)
+  try {
+    await storage.put("settings", { dailyBudgetUSD: 0.2 })
+    const contender = (suffix: string) => adapter.transaction(async transaction => reserveUsageHold(transaction, {
+      conversationID: `concurrent-${suffix}`,
+      reservationID: `hold-${suffix}`,
+      costUSD: 0.15,
+      budgetUSD: 0.2,
+    }))
+
+    const results = await Promise.all([contender("a"), contender("b")])
+    expect(results.filter(result => result.kind === "granted")).toHaveLength(1)
+    expect(results.filter(result => result.kind === "denied")).toHaveLength(1)
+    const holds = await adapter.transaction(transaction => transaction.list({ prefix: "reservation:" }))
+    expect(holds.size).toBe(1)
+  } finally {
+    await ledger.close()
     await rm(directory, { recursive: true, force: true })
   }
 })

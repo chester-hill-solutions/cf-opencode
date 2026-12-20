@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localVaultDirectory, openLocalVault } from "./local-vault.ts";
+import { createKeyValueVaultStore, Vault } from "@chester-hill-solutions/vault/core";
+import { createFileVaultStorage, localVaultDirectory, openLocalVault } from "./local-vault.ts";
 
 const MASTER = "a".repeat(64);
 
@@ -42,6 +43,37 @@ describe("local vault", () => {
     expect(text).toContain("v2:");
     expect((await stat(file)).mode & 0o777).toBe(0o600);
     expect((await stat(directory)).mode & 0o777).toBe(0o700);
+  });
+
+  test("a reopened writer preserves bound rows and sees revocation across handles", async () => {
+    const directory = await stateDirectory();
+    const file = join(directory, "secrets.json");
+    const env = { VAULT_MASTER_KEY: MASTER, VAULT_STATE_DIR: directory };
+    const earlier = required(openLocalVault(env)).vault;
+    const storage = createFileVaultStorage(file);
+    const current = new Vault(createKeyValueVaultStore(storage), MASTER);
+    await current.setSecret("local", "bound", "first");
+    expect(await earlier.getSecret("local", "bound")).toBe("first");
+    await earlier.setSecret("local", "bound", "second");
+    expect(await current.getSecret("local", "bound")).toBe("second");
+    expect(await readFile(file, "utf8")).toContain("v3:");
+    await current.deleteSecret("local", "bound");
+    expect(await earlier.getSecret("local", "bound")).toBeNull();
+    await earlier.setSecret("local", "other", "legacy");
+    expect(await current.getSecret("local", "bound")).toBeNull();
+    expect(await readFile(file, "utf8")).toContain("v2:");
+  });
+
+  test("a second handle cannot commit inside an active transaction", async () => {
+    const directory = await stateDirectory();
+    const file = join(directory, "secrets.json");
+    const storage = createFileVaultStorage(file);
+    const competing = createFileVaultStorage(file);
+    await required(storage.transaction?.(async view => {
+      await view.put("row", "winner");
+      await expect(competing.put("row", "lost")).rejects.toMatchObject({ code: "EEXIST" });
+    }));
+    expect(await competing.get("row")).toBe("winner");
   });
 
   test("reports a missing key instead of creating an empty vault", () => {

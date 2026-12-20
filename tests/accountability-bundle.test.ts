@@ -650,6 +650,23 @@ test("source gaps and invalid records are explicit and make completeness false",
   expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
 })
 
+test("missing settings accounting evidence is reported as unknown, not an empty source", async () => {
+  const fixture = accountabilityFixture()
+  delete fixture.settings.usageSources
+  const bundle = await exportAccountabilityBundle(fixture)
+
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps).toContainEqual({
+    source: "settings",
+    kind: "not_recorded",
+    reasonCode: "settings_usageSources_not_read",
+    from: null,
+    to: null,
+  })
+  expect(bundle.bundle.sources.find((source) => source.source === "settings")?.status).toBe("partial")
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
 let directory: string | undefined
 afterEach(async () => {
   if (directory) await rm(directory, { recursive: true, force: true })

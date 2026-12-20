@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
+import { Vault, createKeyValueVaultStore, type VaultKeyValueStorage } from "@chester-hill-solutions/vault/core"
 import { accountVault, GITHUB_TOKEN_KEY, workspaceID, type VaultEnv } from "../src/vault"
 
 const MASTER_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -58,5 +58,36 @@ describe("accountVault", () => {
     await vault!.setSecret("default", GITHUB_TOKEN_KEY, "ghs_secret_value")
     expect(await vault!.getSecret("default", GITHUB_TOKEN_KEY)).toBe("ghs_secret_value")
     expect(JSON.stringify([...storage.entries])).not.toContain("ghs_secret_value")
+  })
+
+  test("writes new account-vault records in the reader-first v2 format", async () => {
+    const storage = fakeStorage()
+    const vault = accountVault(env({ VAULT_MASTER_KEY: MASTER_KEY }), storage)
+    if (!vault) throw new Error("Missing fixture vault")
+
+    await vault.setSecret("default", GITHUB_TOKEN_KEY, "reader-first-secret")
+
+    const record = storage.entries.get(JSON.stringify(["vault:", "default", GITHUB_TOKEN_KEY])) as { encryptedValue: string }
+    expect(record.encryptedValue).toStartWith("v2:")
+    expect(await vault.getSecret("default", GITHUB_TOKEN_KEY)).toBe("reader-first-secret")
+  })
+
+  test("reads existing v3 records without migration and retains v3 on update", async () => {
+    const storage = fakeStorage()
+    const publishedVault = new Vault(createKeyValueVaultStore(storage), MASTER_KEY)
+    await publishedVault.setSecret("default", GITHUB_TOKEN_KEY, "existing-v3-secret")
+    const storageKey = JSON.stringify(["vault:", "default", GITHUB_TOKEN_KEY])
+    const beforeRead = storage.entries.get(storageKey) as { encryptedValue: string }
+    expect(beforeRead.encryptedValue).toStartWith("v3:")
+
+    const vault = accountVault(env({ VAULT_MASTER_KEY: MASTER_KEY }), storage)
+    if (!vault) throw new Error("Missing fixture vault")
+    expect(await vault.getSecret("default", GITHUB_TOKEN_KEY)).toBe("existing-v3-secret")
+    expect(storage.entries.get(storageKey)).toEqual(beforeRead)
+
+    await vault.setSecret("default", GITHUB_TOKEN_KEY, "updated-v3-secret")
+    const afterUpdate = storage.entries.get(storageKey) as { encryptedValue: string }
+    expect(afterUpdate.encryptedValue).toStartWith("v3:")
+    expect(await vault.getSecret("default", GITHUB_TOKEN_KEY)).toBe("updated-v3-secret")
   })
 })

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { inspectCoding } from "./reader"
+import { inspectCoding, type TrustedVerifierIdentity } from "./reader"
 
 // Synthetic role assignment, supplied independently of the retained coding rows.
 // A coding verdict does not authorize settlement, publication or another turn.
@@ -34,7 +34,7 @@ export function reviewCodingEvidence(selection: Selection, currentReviewer: () =
   }
 }
 
-export function codingReview(selection: Selection, currentReviewer: () => string | undefined) {
+export function codingReview(selection: Selection & { verifier: TrustedVerifierIdentity }, currentReviewer: () => string | undefined) {
   const { witness, scope } = selection
   const decide = reviewCodingEvidence(selection, currentReviewer)
   return async (input: {
@@ -42,7 +42,7 @@ export function codingReview(selection: Selection, currentReviewer: () => string
     captured: Uint8Array
   }) => decide(input.captured, async () => {
     const rows = structuredClone(input.rows)
-    const observed = await inspectCoding(rows, witness, scope)
+    const observed = await inspectCoding(rows, witness, scope, selection.verifier)
     if (observed.historicalRevision) throw new Error("Evidence changed")
     return {
       witness, revision: observed.revision, criteria: rows.pin.criteria, executor: rows.head.agentID,

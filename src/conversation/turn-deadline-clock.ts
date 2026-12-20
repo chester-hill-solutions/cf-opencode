@@ -20,12 +20,18 @@ const identity = z.strictObject({
 })
 const counts = { openQuestions: count, openApprovals: count }
 const sampleSchema = z.strictObject({ version: duration, atMs: time, complete: z.literal(true), ...counts })
+const waitChange = z.strictObject({
+  requestID: z.string().min(1).max(128), kind: z.enum(["approval", "question"]),
+  action: z.enum(["open", "close"]), atMs: time,
+})
+const waitReceipt = waitChange.extend({ dispatch: identity, sessionID: z.string().min(1).max(256), sequence: duration })
+const waitHistory = z.strictObject({ sessionID: waitReceipt.shape.sessionID, changes: z.array(waitChange).min(1).max(128) })
 const clockSchema = z.strictObject({
   ...identity.shape, ...counts, schemaVersion: z.literal(1), version: count,
   policy: z.strictObject({
     warnAfterMs: duration.nullable(), steerAfterMs: duration.nullable(), stopAfterMs: duration, wallAfterMs: duration,
   }),
-  previousNowMs: time, completedWaitMs: count,
+  previousNowMs: time, completedWaitMs: count, history: waitHistory.optional(),
   waiting: z.strictObject({ kind: z.enum(["question", "approval"]), sinceMs: time }).optional(),
 })
 
@@ -152,6 +158,7 @@ async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBinding) {
   if (!state || !parsed.success || !ownsClock(state, parsed.data, binding)) return undefined
   const clock = parsed.data
   try {
+    if (!consistentHistory(clock, state.sessionID)) return undefined
     // Validate the persisted effective thresholds without consulting current settings or adding defaults.
     const { stopAfterMs: maxActiveMs, wallAfterMs: maxWallMs } = clock.policy
     const policy = resolveTurnDeadline({ enabled: true, maxActiveMs, maxWallMs }, clock.policy)
@@ -249,10 +256,69 @@ export async function advanceTurnDeadlineClock(
     const current = await currentClock(tx, binding)
     if (!current) return undefined
     const { clock, state } = current
+    if (clock.history) throw new RangeError("Expected ordered wait receipts")
     if (replay(clock, parsed.data)) return clock
     const preview = previewTurnDeadline(state, parsed.data.atMs, clock)
     if (!preview) return undefined
     const next = nextClock(clock, parsed.data, preview.due === "stop")
+    await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
+    return next
+  })
+}
+
+// Rebuild the union from the complete dispatch-local prefix. Retain closed IDs
+// too: a repeated opening at a later sequence must not earn a second pause.
+function waitCounts(changes: z.infer<typeof waitChange>[]) {
+  const requests = new Map<string, "approval" | "question" | "closed">()
+  let previous = 0
+  let openQuestions = 0
+  let openApprovals = 0
+  for (const { requestID, kind, action, atMs } of changes) {
+    if (atMs < previous) throw new RangeError("Wait time regressed")
+    previous = atMs
+    const opening = action === "open"
+    if (requests.get(requestID) !== (opening ? undefined : kind)) throw new RangeError("Invalid wait lifecycle")
+    requests.set(requestID, opening ? kind : "closed")
+    if (kind === "question") openQuestions += opening ? 1 : -1
+    else openApprovals += opening ? 1 : -1
+  }
+  return { openQuestions, openApprovals }
+}
+
+function consistentHistory(clock: TurnDeadlineClock, sessionID?: string) {
+  const { history } = clock
+  if (!history) return true
+  const { changes } = history
+  const counts = waitCounts(changes)
+  return history.sessionID === sessionID && changes.length === clock.version &&
+    (changes[0]?.atMs ?? -1) >= clock.runStartedAt && changes.at(-1)?.atMs === clock.previousNowMs &&
+    counts.openQuestions === clock.openQuestions && counts.openApprovals === clock.openApprovals
+}
+
+function nextHistory(clock: TurnDeadlineClock, receipt: z.infer<typeof waitReceipt>) {
+  const { sessionID, sequence, dispatch: _dispatch, ...change } = receipt
+  const changes = clock.history?.changes ?? []
+  if (changes.length !== clock.version || (clock.history && clock.history.sessionID !== sessionID)) {
+    throw new RangeError("Missing wait history")
+  }
+  if (sequence <= changes.length && JSON.stringify(changes[sequence - 1]) === JSON.stringify(change)) return
+  if (sequence !== changes.length + 1 || change.atMs < clock.previousNowMs) throw new RangeError("Invalid wait sequence")
+  return waitHistory.parse({ sessionID, changes: [...changes, change] })
+}
+
+/** Trusted lifecycle ingress only. Never feed list snapshots or ephemeral events here. */
+export async function recordTurnWait(storage: ConversationTransactionStorage, input: unknown) {
+  const receipt = waitReceipt.parse(input)
+  return storage.transaction(async tx => {
+    const current = await currentClock(tx, receipt.dispatch)
+    if (!current || current.state.sessionID !== receipt.sessionID) return undefined
+    const { clock, state } = current
+    const history = nextHistory(clock, receipt)
+    if (!history) return clock
+    const preview = previewTurnDeadline(state, receipt.atMs, clock)
+    if (!preview) return undefined
+    const sample = { complete: true as const, version: receipt.sequence, atMs: receipt.atMs, ...waitCounts(history.changes) }
+    const next = { ...nextClock(clock, sample, preview.due === "stop"), history }
     await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
     return next
   })

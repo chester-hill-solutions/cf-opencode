@@ -21,7 +21,7 @@ import {
   buildLegacyArchiveFixture, buildLegacyVaultFixture, syntheticMarkerKeyBytes,
 } from "./key-envelope-fixture.mjs"
 import {
-  CONTRACT_GAP_CHECKS, MISSING_CONTRACT_APIS, VAULT_0_9_0_EXPORTS, VAULT_CONTRACT_PROBE_LABEL,
+  CONTRACT_GAP_CHECKS, MISSING_CONTRACT_APIS, VAULT_0_10_1_EXPORTS, VAULT_CONTRACT_PROBE_LABEL,
   assertVaultContractGap, probeVaultContract,
 } from "./vault-contract-probe.mjs"
 import {
@@ -347,32 +347,40 @@ test("T11 marker-secret scan covers logs, manifests, stores, errors, env/argv an
   expect(new TextDecoder().decode(legacyArchiveRestored.plaintext)).toContain(payloadMarker)
 })
 
-test("T12 upstream Vault 0.9.0 contract probe is a red gap sentinel for any API or behavior change", async () => {
+test("T12 upstream Vault 0.10.1 contract probe is strict about exports, key binding, and remaining gaps", async () => {
   const report = await probeVaultContract()
   expect(report.status).toBe("gap-confirmed")
   expect(report.synthetic).toBe(true)
   expect(report.label).toBe(VAULT_CONTRACT_PROBE_LABEL)
   expect(report.upstreamPackage).toBe("@chester-hill-solutions/vault")
-  expect(report.upstreamVersion).toBe("0.9.0")
-  expect(report.exportsMatch09).toBe(true)
-  expect(report.observedExports).toEqual(VAULT_0_9_0_EXPORTS)
+  expect(report.upstreamVersion).toBe("0.10.1")
+  expect(report.exportsMatch0101).toBe(true)
+  expect(report.observedExports).toEqual(VAULT_0_10_1_EXPORTS)
   expect(report.missingExports).toEqual(MISSING_CONTRACT_APIS)
   expect(report.checks.map(check => check.name)).toEqual([...CONTRACT_GAP_CHECKS])
-  expect(report.checks.every(check => check.gap)).toBe(true)
+  expect(report.checks).toEqual([
+    { name: "revision-cas-api", gap: true },
+    { name: "revision-cas-storage", gap: false },
+    { name: "key-name-purpose-aad", gap: false },
+    { name: "lineage-revocation-api", gap: true },
+    { name: "archive-envelope-api", gap: true },
+  ])
   expect(assertVaultContractGap(report)).toBe(report)
   const serialized = JSON.stringify(report)
-  expect(serialized).not.toContain("probe-value-not-bound-to-key-name")
+  expect(serialized).not.toContain("probe-value-bound-to-key-name")
   expect(serialized).not.toContain("probe-legacy-value")
   expect(serialized).not.toContain("probe-purpose-value")
   expect(() => assertVaultContractGap({ ...report, status: "contract-changed" }))
     .toThrow(/Upstream Vault contract changed/)
-  expect(() => assertVaultContractGap({ ...report, checks: [{ name: "key-name-purpose-aad", gap: false }] }))
+  expect(() => assertVaultContractGap({ ...report, checks: [{ name: "key-name-purpose-aad", gap: true }] }))
+    .toThrow(/Upstream Vault contract changed/)
+  expect(() => assertVaultContractGap({ ...report, checks: [...report.checks, { name: "unexpected", gap: false }] }))
     .toThrow(/Upstream Vault contract changed/)
   const substitutedMissing = [...MISSING_CONTRACT_APIS]
   substitutedMissing[substitutedMissing.length - 1] = "someFutureExport"
   expect(() => assertVaultContractGap({ ...report, missingExports: substitutedMissing }))
     .toThrow(/Upstream Vault contract changed/)
-  const changedObserved = [...VAULT_0_9_0_EXPORTS]
+  const changedObserved = [...VAULT_0_10_1_EXPORTS]
   changedObserved[changedObserved.length - 1] = "someFutureExport"
   expect(() => assertVaultContractGap({ ...report, observedExports: changedObserved }))
     .toThrow(/Upstream Vault contract changed/)

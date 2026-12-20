@@ -111,7 +111,7 @@ async function exchange(request: Request) {
   if (command.recover) return recoverStored(command.recover)
   if (command.pin && !reviewer) {
     reviewer = await independentChecker()
-    return reviewer.pin
+    return reviewer.identity
   }
   if (command.start && reviewer) return start(command.start, reviewer)
   throw new Error("Unexpected loopback command")

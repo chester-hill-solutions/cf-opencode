@@ -11,13 +11,22 @@ See the [pinned source table](#archive-identity) for each package.
 For example, to inspect Vault from outside CHS:
 
 ```sh
-git clone --branch aboiteau-75d2f81 --depth 1 https://github.com/chester-hill-solutions/vault.git
+git clone https://github.com/chester-hill-solutions/vault.git
 cd vault
+git checkout --detach bfd44a5e9f664f243fa7ac928060e44f9fdb2879
 bun install --frozen-lockfile --ignore-scripts
 bun run verify
 bun run typecheck
 bun run test
 ```
+
+Aboiteau selects reader-first writes for account secrets and provider snapshots.
+Stage all readers, including restore and rollback builds, before any separately
+approved writer change. New and v2 rows stay v2. Existing v3 rows require
+dual readers even after rollback. Retain keys, revisions and revocations;
+never restore older credentials to resolve a conflict. The broker is available to the trusted host; the package pin does not
+grant provider access. Vault, catalog and broker match the public source
+mirror of CHS 8340b99. Rebuild with the package versions and hashes below.
 
 The original three snapshots share the `aboiteau-75d2f81` tag. Each verifier downloads
 the corresponding archives at that Aboiteau revision, checks their SHA-256
@@ -44,7 +53,7 @@ To update a mirror:
 2. From Aboiteau, supply the full upstream and candidate commit IDs. Example:
 
    ```sh
-   python3 -B scripts/release-mirror.py vault vault credential-catalog \
+   python3 -B scripts/release-mirror.py vault vault credential-catalog credential-broker \
      --upstream ../chester-hill-solutions --source "$CHS_COMMIT" \
      --aboiteau "$PUBLIC_ARCHIVE_COMMIT"
    ```
@@ -83,8 +92,9 @@ source tags available for people reviewing old releases.
 
 | Public source | Package | Version | Archive SHA-256 |
 |---|---|---|---|
-| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/vault) | `@chester-hill-solutions/vault` | 0.9.0 | `17c45e1e27990a3086299e040b48075296400cc2f8a97b444ed638419842e928` |
-| [vault @ 5c1a53cf](https://github.com/chester-hill-solutions/vault/tree/5c1a53cff78b0789a197d696f609425b03d6a142/packages/credential-catalog) | `@chester-hill-solutions/credential-catalog` | 0.4.0 | `4d5be97909c7f9a876da12e0aaddb7ee2f2fa7878564e3bf5220df8db14a7962` |
+| [vault @ bfd44a5e](https://github.com/chester-hill-solutions/vault/tree/bfd44a5e9f664f243fa7ac928060e44f9fdb2879/packages/vault) | `@chester-hill-solutions/vault` | 0.11.0 | `964ac1e9925d27451d075e9929a9b0d72d85e42194d1864d2c35745930a20090` |
+| [vault @ bfd44a5e](https://github.com/chester-hill-solutions/vault/tree/bfd44a5e9f664f243fa7ac928060e44f9fdb2879/packages/credential-catalog) | `@chester-hill-solutions/credential-catalog` | 0.5.2 | `6444d8253522c894bcb0f2f931631a4b362cff8c324730504bb58c51e210810c` |
+| [vault @ bfd44a5e](https://github.com/chester-hill-solutions/vault/tree/bfd44a5e9f664f243fa7ac928060e44f9fdb2879/packages/credential-broker) | `@chester-hill-solutions/credential-broker` | 0.1.2 | `db70e2e3c5f9a61790f5c88f27c705da415aa4d71976e3ebb5d2de3c6bbd2665` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/app-origin) | `@chester-hill-solutions/app-origin` | 0.2.0 | `272d7e3c50c6d4630ce0f8095c2f3e422224eb77e2863e71c87a80f9d595bb2a` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth) | `@chester-hill-solutions/auth` | 0.16.0 | `ddf51b8e023aa8bab974d919aaf0be32f14422d18536b38ebdbb4dee458f8145` |
 | [auth @ 1c082c49](https://github.com/chester-hill-solutions/auth/tree/1c082c49b2ba775b9059128dddff2add72f40c11/packages/auth-d1) | `@chester-hill-solutions/auth-d1` | 0.11.1 | `f75751209413d816b7556f3ff47435d4eea56353cb19430d0ffc873327e793f0` |

@@ -3,10 +3,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -61,10 +63,31 @@ func own(args ...string) *exec.Cmd {
 	return cmd
 }
 
+// Persist the terminal observation before writing it to the controller pipe.
+// A disconnected controller can then recover this operation without dispatch.
+func persistTerminal(result receipt) {
+	data, err := json.Marshal(result)
+	must(err)
+	temp, err := os.CreateTemp(".", ".terminal-*.tmp")
+	must(err)
+	name := temp.Name()
+	defer os.Remove(name)
+	must(temp.Chmod(0600))
+	_, err = temp.Write(data)
+	must(err)
+	must(temp.Sync())
+	must(temp.Close())
+	must(os.Rename(name, filepath.Join(".", "terminal-"+result.Request.OperationID+".json")))
+	directory, err := os.Open(".")
+	must(err)
+	must(directory.Sync())
+	must(directory.Close())
+}
+
 // Same Setpgid, Wait and group-stop boundary as bench/hybrid/vm/guest-init.go.
 // No guest privileges or PID 1 reaping semantics.
 func supervise(r request, slot int) receipt {
-	if r.Version != 1 || r.Capture != 65536 || r.Limit != 1048576 || r.TimeoutMS < 1 || r.TimeoutMS > 4000 {
+	if _, err := hex.DecodeString(r.OperationID); err != nil || len(r.OperationID) != 64 || r.Version != 1 || r.Capture != 65536 || r.Limit != 1048576 || r.TimeoutMS < 1 || r.TimeoutMS > 4000 {
 		panic("invalid request")
 	}
 	overflow := make(chan struct{}, 1)
@@ -178,7 +201,9 @@ func main() {
 		}
 		var results []receipt
 		for i, r := range batch {
-			results = append(results, supervise(r, i))
+			result := supervise(r, i)
+			persistTerminal(result)
+			results = append(results, result)
 		}
 		must(json.NewEncoder(os.Stdout).Encode(results))
 	default:

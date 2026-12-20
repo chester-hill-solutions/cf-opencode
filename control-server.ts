@@ -970,7 +970,7 @@ export function buildOpencodeEnv(
 function opencodeAgentToolEnvironment(source: Record<string, string | undefined>): Record<string, string> {
   const { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN } = source
   if (!ABOITEAU_ORIGIN || !ABOITEAU_CONVERSATION || !ABOITEAU_TOOL_TOKEN) return {}
-  return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN }
+  return { ABOITEAU_ORIGIN, ABOITEAU_CONVERSATION, ABOITEAU_TOOL_TOKEN, ...(source.ABOITEAU_GITHUB_CONSENT === "1" ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}) }
 }
 
 function opencodeWorkspaceStatusEnvironment(source: Record<string, string | undefined>): Record<string, string> {

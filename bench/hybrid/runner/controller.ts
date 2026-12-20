@@ -42,6 +42,20 @@ function execute(arm: Arm, batch: Request[]) {
   return { receipts, wallNs, cpuUs: String(usage.cpuTime.total), maxRSS: usage.maxRSS }
 }
 
+async function recoverTerminal(batch: Request[]) {
+  const terminal: Receipt[] = []
+  for (const item of batch) {
+    const path = `terminal-${item.operationID}.json`
+    if (!existsSync(path)) return { status: "unknown" }
+    const file = Bun.file(path)
+    assert.ok(file.size <= 256 * 1024)
+    const result = await file.json()
+    checkReceipt(result, item)
+    terminal.push(result)
+  }
+  return { status: "recovered", digest: sha(JSON.stringify(terminal)), receipts: terminal }
+}
+
 async function reconcile(arm: Arm) {
   const batch: Request[] = await Bun.file("batch.json").json()
   validateBatch(batch)
@@ -51,7 +65,7 @@ async function reconcile(arm: Arm) {
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
     assert.equal(await Bun.file("claim").text(), claim)
-    if (!existsSync("receipt")) return { status: "unknown" }
+    if (!existsSync("receipt")) return recoverTerminal(batch)
     const result = await Bun.file("receipt").json()
     assert.equal(result.receipts.length, batch.length)
     batch.forEach((item, i) => checkReceipt(result.receipts[i], item))
