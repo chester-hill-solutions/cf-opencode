@@ -1,6 +1,6 @@
-// Declarations for the upstream Vault 0.9.0 contract gap probe (#461 T12).
+// Declarations for the upstream Vault 0.10.1 contract gap probe (#461 T12).
 export const VAULT_CONTRACT_PROBE_LABEL: string
-export const VAULT_0_9_0_EXPORTS: readonly string[]
+export const VAULT_0_10_1_EXPORTS: readonly string[]
 export const MISSING_CONTRACT_APIS: readonly string[]
 export const CONTRACT_GAP_CHECKS: readonly string[]
 
@@ -15,7 +15,7 @@ export interface VaultContractProbeReport {
   label: string
   upstreamPackage: string
   upstreamVersion: string
-  exportsMatch09: boolean
+  exportsMatch0101: boolean
   observedExports: string[]
   missingExports: string[]
   checks: VaultContractCheck[]

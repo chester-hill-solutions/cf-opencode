@@ -6,6 +6,7 @@
  * never reaches the agent's shell, and the master API token is not involved.
  */
 
+import { agentCredentialConsentPath } from "../agent-credential-consent"
 import { agentToolToken } from "../agent-tool-token"
 import { codeChatText } from "../code-chat"
 import { bearerAuthorized } from "../control-auth"
@@ -23,13 +24,14 @@ export const AGENT_PUBLISH_PATH = "/agent/publish"
 export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
 export const AGENT_COMMIT_PATH = "/agent/commit"
 export const AGENT_CREDENTIAL_USE_PATH = "/agent/credential-use"
+export const AGENT_CREDENTIAL_CONSENT_PATH = agentCredentialConsentPath
 
 const GITHUB_API = "https://api.github.com"
 const JSON_LIMIT = 64 * 1024
 
 export function isAgentToolPath(path: string): boolean {
   return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH ||
-    path === AGENT_COMMIT_PATH || path === AGENT_CREDENTIAL_USE_PATH
+    path === AGENT_COMMIT_PATH || path === AGENT_CREDENTIAL_USE_PATH || path === AGENT_CREDENTIAL_CONSENT_PATH
 }
 
 export interface AgentToolPorts {
@@ -43,6 +45,8 @@ export interface AgentToolPorts {
   control: () => { fetch: (input: string, init?: RequestInit) => Promise<Response> }
   /** Forward one credential-use request to the Settings broker. */
   credential?: (body: string) => Promise<Response>
+  /** Forward one fixed GitHub inspection consent action with the conversation's verified session. */
+  credentialConsent?: (body: string) => Promise<Response>
 }
 
 const reply = (body: unknown, status = 200) =>
@@ -62,6 +66,7 @@ export async function handleAgentTool(request: Request, path: string, ports: Age
   if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
   if (path === AGENT_COMMIT_PATH) return commitWorkspace(request, ports)
   if (path === AGENT_CREDENTIAL_USE_PATH) return credentialUse(request, ports)
+  if (path === AGENT_CREDENTIAL_CONSENT_PATH) return credentialConsent(request, ports)
   return publishTriage(request, ports)
 }
 
@@ -84,6 +89,15 @@ async function credentialUse(request: Request, ports: AgentToolPorts): Promise<R
     return reply({ error: "request is too large" }, 413)
   }
   return ports.credential(body)
+}
+
+async function credentialConsent(request: Request, ports: AgentToolPorts): Promise<Response> {
+  if (!ports.credentialConsent) return reply({ error: "credential consent is unavailable" }, 503)
+  const body = await request.text()
+  if (new TextEncoder().encode(body).byteLength > 8 * 1024) {
+    return reply({ error: "request is too large" }, 413)
+  }
+  return ports.credentialConsent(body)
 }
 
 async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {
