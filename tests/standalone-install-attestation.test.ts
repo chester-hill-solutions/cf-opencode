@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { createHash, verify as cryptoVerify } from "node:crypto"
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { exportPKCS8, exportSPKI, generateKeyPair } from "jose"
 import { openStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import {
@@ -64,7 +64,9 @@ function trustFor(keyId = issuerKeyId, publicKey = publicKeyPem, now = Date.now(
   }
 }
 
-async function makeBundle(options: { version?: string; binaryBytes?: Uint8Array; humanNotes?: string } = {}) {
+async function makeBundle(options: {
+  version?: string; binaryBytes?: Uint8Array; humanNotes?: string; signer?: "issuer" | "rotation"
+} = {}) {
   const dir = await sandbox()
   const releaseVersion = options.version ?? version
   await mkdir(join(dir, "bin"))
@@ -116,10 +118,15 @@ async function makeBundle(options: { version?: string; binaryBytes?: Uint8Array;
   })
   const manifestText = JSON.stringify(manifest)
   await writeFile(join(dir, "manifest.json"), manifestText)
-  const signature = await signReleaseAttestation({ manifestBytes: Buffer.from(manifestText), privateKeyPem })
+  const rotated = options.signer === "rotation"
+  const signature = await signReleaseAttestation({
+    manifestBytes: Buffer.from(manifestText),
+    privateKeyPem: rotated ? await exportPKCS8(rotation.privateKey) : privateKeyPem,
+  })
+  const trust = rotated ? trustFor(rotationKeyId, rotationPublicKeyPem) : trustFor()
   return {
     dir, manifest, manifestText, components, provenance, sbom, notes, signature,
-    trust: trustFor(), componentsText, sbomText, provenanceText,
+    trust, componentsText, sbomText, provenanceText,
   }
 }
 
@@ -133,9 +140,9 @@ async function attestationCli(args: string[], stdin = "", env: Record<string, st
   return { exit, out, err }
 }
 
-async function releaseCli(args: string[], executable = process.execPath) {
+async function releaseCli(args: string[], executable = process.execPath, installVersion = version) {
   const child = Bun.spawn([
-    executable, "--no-env-file", "--define", 'INSTALL_VERSION:"0.1.0"',
+    executable, "--no-env-file", "--define", "INSTALL_VERSION:" + JSON.stringify(installVersion),
     "scripts/standalone-install/cli.ts", ...args,
   ], { cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", env: {} })
   const [exit, out, err] = await Promise.all([
@@ -593,10 +600,85 @@ test("five-argument CLI install verifies attestation and refuses before any stat
   await expect(lstat(join(root, ".release-lock"))).rejects.toThrow()
 }, 30000)
 
+type FixtureBundle = Awaited<ReturnType<typeof makeBundle>>
+type CliResult = Awaited<ReturnType<typeof releaseCli>>
+
+async function stageInstaller(root: string, bundle: FixtureBundle, trust: string) {
+  const signature = join(dirname(root), bundle.signature.subjectDigest + ".sig.json")
+  await writeFile(signature, JSON.stringify(bundle.signature), { mode: 0o600 })
+  const args = [bundle.dir, signature, trust]
+  const executable = join(bundle.dir, "bin/aboiteau")
+  const releaseVersion = bundle.manifest.version
+  return {
+    async verify(keyId: string) {
+      const verified = await releaseCli(["verify", ...args], executable, releaseVersion)
+      expect(verified).toMatchObject({ exit: 0, err: "" })
+      expect(JSON.parse(verified.out)).toMatchObject({
+        ok: true, version: releaseVersion, keyId, subjectDigest: hash(bundle.manifestText),
+        payloadDigest: bundle.provenance.integrity.payload.digest, notesSha256: hash(bundle.notes),
+      })
+    },
+    install: () => releaseCli(["install", root, ...args], executable, releaseVersion),
+  }
+}
+
+function expectInstalled(result: CliResult, installedVersion: string, changed: boolean) {
+  expect(result).toMatchObject({ exit: 0, err: "" })
+  expect(JSON.parse(result.out)).toMatchObject({ ok: true, version: installedVersion, changed })
+}
+
+function expectRefusal(result: CliResult, reason: string) {
+  expect(result).toMatchObject({ exit: 1, out: "" })
+  expect(JSON.parse(result.err)).toEqual({
+    ok: false, error: "Check command arguments, verified bundle, private state and listener availability.", reason,
+  })
+}
+
+async function seedState(root: string) {
+  const state = join(root, "state")
+  const store = await openStandaloneConversationStorage(state, "fixture")
+  try { await store.storage.put("cursor", 17) } finally { await store.close() }
+  const database = join(state, "workspace-tools.sqlite")
+  const inode = (await lstat(database)).ino
+  const databaseHash = hash(await readFile(database))
+  return async () => {
+    expect((await lstat(database)).ino).toBe(inode)
+    expect(hash(await readFile(database))).toBe(databaseHash)
+    expect(await readFile(join(state, "data-version"), "utf8")).toBe("1\n")
+    for (const lock of [join(root, ".release-lock"), join(state, "serve.lock")]) {
+      await expect(lstat(lock)).rejects.toHaveProperty("code", "ENOENT")
+    }
+  }
+}
+
+async function captureSelection(root: string, current: FixtureBundle, previous?: FixtureBundle) {
+  const selected = [{ pointer: "current", bundle: current }]
+  if (previous) selected.push({ pointer: "previous", bundle: previous })
+  const paths = selected.flatMap(({ pointer, bundle }) => {
+    const release = join(root, "releases", bundle.manifest.version)
+    return [join(root, pointer), release, join(release, "manifest.json")]
+  })
+  const inodes = () => Promise.all(paths.map(async path => (await lstat(path)).ino))
+  const before = await inodes()
+  return async () => {
+    expect(await inodes()).toEqual(before)
+    if (!previous) await expect(lstat(join(root, "previous"))).rejects.toHaveProperty("code", "ENOENT")
+    for (const { pointer, bundle } of selected) {
+      const target = "releases/" + bundle.manifest.version
+      expect(await readlink(join(root, pointer))).toBe(target)
+      const release = join(root, target)
+      expect(await readFile(join(release, "manifest.json"), "utf8")).toBe(bundle.manifestText)
+      expect(await verifyBundle(release)).toEqual(bundle.manifest)
+    }
+  }
+}
+
 test("attested CLI refuses different signed contents under an installed version and accepts the original retry", async () => {
   const binaryBytes = await readFile(process.execPath)
   const original = await makeBundle({ binaryBytes, humanNotes: "Original fixture release." })
   const alternate = await makeBundle({ binaryBytes, humanNotes: "Alternate fixture release." })
+  expect(original.manifest.version).toBe(version)
+  expect(alternate.manifest.version).toBe(version)
   expect(alternate.signature.subjectDigest).not.toBe(original.signature.subjectDigest)
   expect(alternate.provenance.integrity.payload.digest).not.toBe(original.provenance.integrity.payload.digest)
 
@@ -604,64 +686,68 @@ test("attested CLI refuses different signed contents under an installed version 
   const root = join(side, "root")
   const trust = join(side, "release-trust.json")
   await writeFile(trust, JSON.stringify(original.trust), { mode: 0o600 })
-  async function verifiedInstaller(bundle: typeof original) {
-    const signature = join(side, bundle.signature.subjectDigest + ".sig.json")
-    await writeFile(signature, JSON.stringify(bundle.signature), { mode: 0o600 })
-    const args = [bundle.dir, signature, trust]
-    const executable = join(bundle.dir, "bin/aboiteau")
-    const verified = await releaseCli(["verify", ...args], executable)
-    expect(verified).toMatchObject({ exit: 0, err: "" })
-    expect(JSON.parse(verified.out)).toMatchObject({
-      ok: true, version, keyId: issuerKeyId, subjectDigest: hash(bundle.manifestText),
-      payloadDigest: bundle.provenance.integrity.payload.digest, notesSha256: hash(bundle.notes),
-    })
-    return () => releaseCli(["install", root, ...args], executable)
-  }
-  const installOriginal = await verifiedInstaller(original)
-  const installAlternate = await verifiedInstaller(alternate)
+  const first = await stageInstaller(root, original, trust)
+  const second = await stageInstaller(root, alternate, trust)
+  await first.verify(issuerKeyId)
+  await second.verify(issuerKeyId)
 
   // Give the rollback pointer a real target before installing the signed pair.
   const prior = await makeBundle({ version: "0.0.9" })
   await activateRelease(root, prior.dir)
-  const installed = await installOriginal()
-  expect(installed).toMatchObject({ exit: 0, err: "" })
-  expect(JSON.parse(installed.out)).toMatchObject({ ok: true, version, changed: true })
-  const state = join(root, "state")
-  const store = await openStandaloneConversationStorage(state, "fixture")
-  try { await store.storage.put("cursor", 17) } finally { await store.close() }
-  const database = join(state, "workspace-tools.sqlite")
-  const release = join(root, "releases", version)
-  const manifest = join(release, "manifest.json")
-  const current = join(root, "current")
-  const previous = join(root, "previous")
-  const paths = [current, previous, release, manifest, database]
-  const inodes = () => Promise.all(paths.map(async path => (await lstat(path)).ino))
-  const before = await inodes()
-  const databaseHash = hash(await readFile(database))
-  async function expectUnchanged() {
-    expect(await inodes()).toEqual(before)
-    expect(await readlink(current)).toBe("releases/" + version)
-    expect(await readlink(previous)).toBe("releases/" + prior.manifest.version)
-    expect(await readFile(manifest, "utf8")).toBe(original.manifestText)
-    expect(await verifyBundle(release)).toEqual(original.manifest)
-    expect(hash(await readFile(database))).toBe(databaseHash)
-    expect(await readFile(join(state, "data-version"), "utf8")).toBe("1\n")
-    for (const lock of [join(root, ".release-lock"), join(state, "serve.lock")]) {
-      await expect(lstat(lock)).rejects.toHaveProperty("code", "ENOENT")
-    }
-  }
-  const refused = await installAlternate()
-  expect(refused).toMatchObject({ exit: 1, out: "" })
-  expect(JSON.parse(refused.err)).toEqual({
-    ok: false, error: "Check command arguments, verified bundle, private state and listener availability.",
-    reason: "Release version already has different contents or staging changed",
-  })
-  await expectUnchanged()
-  const retry = await installOriginal()
-  expect(retry).toMatchObject({ exit: 0, err: "" })
-  expect(JSON.parse(retry.out)).toMatchObject({ ok: true, version, changed: false })
-  await expectUnchanged()
+  expectInstalled(await first.install(), version, true)
+  const expectStateUnchanged = await seedState(root)
+  const expectSelectionUnchanged = await captureSelection(root, original, prior)
+  expectRefusal(await second.install(), "Release version already has different contents or staging changed")
+  await expectSelectionUnchanged()
+  await expectStateUnchanged()
+  expectInstalled(await first.install(), version, false)
+  await expectSelectionUnchanged()
+  await expectStateUnchanged()
 }, 30000)
+
+test("attested CLI upgrades during signer overlap and refuses a newer release from the revoked signer", async () => {
+  const binaryBytes = await readFile(process.execPath)
+  const original = await makeBundle({ binaryBytes, version: "0.1.0", signer: "issuer" })
+  const upgrade = await makeBundle({ binaryBytes, version: "0.2.0", signer: "rotation" })
+  const newer = await makeBundle({ binaryBytes, version: "0.3.0", signer: "issuer" })
+  const side = await sandbox()
+  const root = join(side, "root")
+  const trust = join(side, "release-trust.json")
+  const first = await stageInstaller(root, original, trust)
+  const second = await stageInstaller(root, upgrade, trust)
+  const third = await stageInstaller(root, newer, trust)
+
+  await writeFile(trust, JSON.stringify(original.trust), { mode: 0o600 })
+  await first.verify(issuerKeyId)
+  expectInstalled(await first.install(), "0.1.0", true)
+  const expectStateUnchanged = await seedState(root)
+  const expectOriginal = await captureSelection(root, original)
+  expectRefusal(await second.install(), "Release attestation refused: unknown trust key")
+  await expect(lstat(join(root, "releases/0.2.0"))).rejects.toHaveProperty("code", "ENOENT")
+  await expectOriginal()
+  await expectStateUnchanged()
+
+  const keys = [...original.trust.keys, ...upgrade.trust.keys]
+  await writeFile(trust, JSON.stringify({ schemaVersion: 1, keys }))
+  await second.verify(rotationKeyId)
+  expectInstalled(await second.install(), "0.2.0", true)
+  await expectStateUnchanged()
+  const expectUpgrade = await captureSelection(root, upgrade, original)
+
+  // The exact same newer bundle verifies until the original signer is revoked.
+  expect(newer.manifest.version).toBe("0.3.0")
+  await third.verify(issuerKeyId)
+  const revoked = keys.map(key => key.keyId === issuerKeyId ? { ...key, status: "revoked" } : key)
+  await writeFile(trust, JSON.stringify({ schemaVersion: 1, keys: revoked }))
+  expectRefusal(await third.install(), "Release attestation refused: revoked trust key")
+  await expect(lstat(join(root, "releases/0.3.0"))).rejects.toHaveProperty("code", "ENOENT")
+  await expectUpgrade()
+  await expectStateUnchanged()
+  await second.verify(rotationKeyId)
+  expectInstalled(await second.install(), "0.2.0", false)
+  await expectUpgrade()
+  await expectStateUnchanged()
+}, 60000)
 
 test("signed documented bundles still activate through the release lifecycle", async () => {
   const bundle = await makeBundle()
