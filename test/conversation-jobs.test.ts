@@ -4,6 +4,7 @@ import type { ConversationScheduler, ConversationSchedulerOptions } from "../src
 import type { ConversationState } from "../src/state"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs, makeConversationJobsDue, waitForConversationJobs } from "./helpers/conversation-jobs"
+import { deferred } from "./helpers/delegation-fixture"
 import { usageLogResponse } from "./helpers/usage-log"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 
@@ -113,7 +114,8 @@ describe("Conversation Lifecycle job cutover", () => {
         const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
         const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
         const recover = options.work.recoveryWake
-        const finished = Promise.withResolvers<void>()
+        const finished = deferred()
+        let failure: unknown
         options.work.recoveryWake = async payload => {
           activations.push(scheduler)
           try {
@@ -135,11 +137,12 @@ describe("Conversation Lifecycle job cutover", () => {
               },
             })
             return result
-          } catch (error) { finished.reject(error); throw error }
+          } catch (error) { failure = error; finished.resolve(); throw error }
         }
         const [a, b] = await Promise.all([instance.fetch(stateRequest()), instance.fetch(stateRequest()), instance.alarm()])
         expect([a.status, b.status]).toEqual([200, 200])
         await finished.promise
+        if (failure) throw failure
         const claim = (await claims(runtime.storage))?.[kind]
         if (!claim) throw new Error("Missing original claim")
         return claim
@@ -150,8 +153,8 @@ describe("Conversation Lifecycle job cutover", () => {
         const scheduler = Reflect.get(instance, "scheduler") as ConversationScheduler
         const options = Reflect.get(scheduler, "options") as ConversationSchedulerOptions
         const recover = options.work.recoveryWake
-        const entered = Promise.withResolvers<void>()
-        const release = Promise.withResolvers<void>()
+        const entered = deferred()
+        const release = deferred()
         options.work.recoveryWake = async payload => {
           activations.push(scheduler)
           entered.resolve()
