@@ -586,7 +586,7 @@ export class ConversationAdmissions {
   }
 
   private async reserveQueued(queued: QueuedMessage): Promise<BudgetReservation | undefined> {
-    const reservation = await this.options.budgetReservations.acquire()
+    const reservation = await this.options.budgetReservations.acquire(queued.id)
     if (reservation.kind === "quota_refused") {
       await blockQueuedQuota(this.options, queued, reservation.refusal, this.quotaHost)
       return undefined
@@ -644,6 +644,14 @@ export class ConversationAdmissions {
     await this.scheduleQueuedRetry(queued, retryAt, { lastError: notice }, "queue-budget-reset")
   }
 
+  private async releaseWithdrawn(queueID: string, reservation: BudgetReservation): Promise<boolean> {
+    const hold = await this.reservation()
+    if (!hold?.cancelled || hold.dispatched || hold.reservationID !== reservation.reservationID ||
+      hold.date !== reservation.date || hold.queueID !== queueID) return false
+    await this.options.budgetReservations.release(hold)
+    return true
+  }
+
   private async dispatchQueued(queued: QueuedMessage, { sessionID, baseline, revision, model }: QueuedSession, reservation: BudgetReservation): Promise<boolean> {
     const dispatch = { sessionID, reservationID: reservation.reservationID, reservationDate: reservation.date,
       turnID: queued.turnID, generation: this.generation }
@@ -657,6 +665,7 @@ export class ConversationAdmissions {
     } catch (error) { return this.queuedSessionFailed(queued, error) }
     if (marked === "scope_changed") return this.blockQueuedAutomation(queued, marked)
     if (!marked) {
+      if (await this.releaseWithdrawn(queued.id, reservation)) return false
       this.admitting = false
       const retryAt = Date.now() + 30_000
       await this.scheduleQueuedRetry(queued, retryAt, { lastError: "could not persist dispatch state" }, "queue-dispatch-marker-retry")
