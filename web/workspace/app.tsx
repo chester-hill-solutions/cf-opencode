@@ -407,8 +407,18 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
   const bothFailed = overviewFailed(data)
   return (
     <>
+      <div inert={switching} className="work-focus">
+        {selection && (
+          <WorkPanel key={selection.key} token="" conversation={selection.key} fresh={selection.fresh}
+            branch={{ onSaved: recordAccepted, listed: conversations?.find(item => item.key === selection.key)?.branch,
+              attempt: attempts.find(item => item.conversation === selection.key) }}
+            focusPrompt={selection.focusPrompt} initialTurnID={selection.turnID} recoveryScope={recoveryScope}
+            submission={recovery.entries.find(entry => entry.conversation === selection.key)}
+            onSubmissions={recordSubmissions} onAccepted={recordAccepted} onClose={closeConversation} />
+        )}
+      </div>
       {account}
-      {foreignLink(agent) && <p role="alert">This conversation belongs to another workspace. Choose the matching agent or sign in with the account that received the link.</p>}
+      {foreignLink(agent) && <p role="alert">This conversation belongs to another workspace. Switch to the workspace and agent that started it, then reopen the link. If they’re missing, ask the sender for access.</p>}
       {!bothFailed && (
         <div className="work-actions" inert={switching}>
           <Button onPress={event => startConversation(pressTarget(event))}>New conversation</Button>
@@ -420,14 +430,6 @@ function SignedInWorkspace({ agent, userID, email, disconnect, autoRecover, chat
         </div>
       )}
       <div inert={switching}>
-        {selection && (
-          <WorkPanel key={selection.key} token="" conversation={selection.key} fresh={selection.fresh}
-            branch={{ onSaved: recordAccepted, listed: conversations?.find(item => item.key === selection.key)?.branch,
-              attempt: attempts.find(item => item.conversation === selection.key) }}
-            focusPrompt={selection.focusPrompt} initialTurnID={selection.turnID} recoveryScope={recoveryScope}
-            submission={recovery.entries.find(entry => entry.conversation === selection.key)}
-            onSubmissions={recordSubmissions} onAccepted={recordAccepted} onClose={closeConversation} />
-        )}
         <ConversationsSection data={data} conversations={conversations} filter={filter} onFilter={setFilter}
           onOpen={openConversation} onCreate={startConversation} />
         <UsageSection data={data} />
@@ -480,7 +482,6 @@ export function WorkspaceApp({ chat = false }: { chat?: boolean }) {
     <main id="main" className="content-layout">
       <div className="page-heading">
         <h1>Workspace</h1>
-        <p className="lead">Start agent work, return to a conversation, and review its replies.</p>
       </div>
       <WorkspaceSession chat={false} />
     </main>

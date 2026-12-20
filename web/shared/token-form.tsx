@@ -62,7 +62,7 @@ const MIN_PASSWORD = 12
 const copy: Record<AuthMode, { title: string; lead: string; submit: string; pending: string }> = {
   "sign-in": {
     title: "Sign in",
-    lead: "Use the email address and password for this Aboiteau deployment.",
+    lead: "Use your Aboiteau email and password. You can connect OpenCode after you sign in.",
     submit: "Sign in",
     pending: "Signing in…",
   },
@@ -310,7 +310,8 @@ function AuthFeedback({ state }: { state: AuthViewState }) {
     <>
       {state.error && (
         <Alert variant="destructive" role="alert">
-          <AlertTitle>That didn’t work</AlertTitle>
+          <AlertTitle>{state.mode === "sign-in" ? "Couldn’t sign in" :
+            state.mode === "sign-up" ? "Couldn’t create your account" : "Couldn’t request a reset link"}</AlertTitle>
           <AlertDescription>{state.error}</AlertDescription>
         </Alert>
       )}

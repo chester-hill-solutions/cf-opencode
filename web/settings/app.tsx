@@ -26,12 +26,12 @@ import { useSettings, type SettingsState } from "./use-settings"
 
 const sections = [
   { id: "connection", number: "01", accent: "ultramarine", title: "Aboiteau account" },
-  { id: "people", number: "02", accent: "yellow", title: "Workspace people" },
-  { id: "agent", number: "03", accent: "pink", title: "Name & automations" },
-  { id: "providers", number: "04", accent: "vermilion", title: "Providers & API keys" },
-  { id: "model-runtime", number: "05", accent: "yellow", title: "Model & progress" },
-  { id: "repository", number: "06", accent: "pink", title: "Repository defaults" },
-  { id: "permissions", number: "07", accent: "ultramarine", title: "Limits & rules" },
+  { id: "providers", number: "02", accent: "vermilion", title: "Providers & API keys" },
+  { id: "model-runtime", number: "03", accent: "yellow", title: "Model & progress" },
+  { id: "repository", number: "04", accent: "pink", title: "Repository defaults" },
+  { id: "permissions", number: "05", accent: "ultramarine", title: "Limits & rules" },
+  { id: "agent", number: "06", accent: "pink", title: "Name & automations" },
+  { id: "people", number: "07", accent: "yellow", title: "Workspace people" },
   { id: "channels", number: "08", accent: "vermilion", title: "Channels" },
   { id: "github", number: "09", accent: "ultramarine", title: "GitHub connection" },
 ] as const
@@ -152,7 +152,7 @@ function Preferences({ email }: { email: string }) {
         <Account email={email} />
         <AgentSwitcher />
       </Section>
-      <Section section={sections[1]}>
+      <Section section={sections[6]}>
         <YourAccess agent={current} />
         <a href="/workspace/">Open Work</a>
       </Section>
@@ -231,7 +231,7 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             <h1>Settings</h1>
             <p className="lead">{setup
               ? "Connect a provider, choose a model and open your first conversation. You can change these settings anytime."
-              : "Manage connections and set defaults for your agent."}</p>
+              : "Choose a provider and model for new requests."}</p>
             <details className="settings-jumps">
               <summary>Jump to a section</summary>
               <nav className="heading-spectrum" aria-label="Jump to a settings section"><SectionLinks /></nav>
@@ -241,31 +241,31 @@ function Editor({ state, email, setNameDirty, setScheduleDirty, setTeamDirty, se
             <Account email={email} />
             <AgentSwitcher disabled={github.switchingBlocked || githubEdit === "app" || githubEdit === "code"} dirty={dirty} onPendingChange={setSwitching} />
           </Section>
-          <Section section={sections[1]} description="Workspace roles apply to all agents. Slack access is separate.">
-            <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
-          </Section>
-          <Section section={sections[2]} description="Save name and schedule changes here, separately from agent defaults.">
-            <AgentName disabled={inactive} onDirtyChange={setNameDirty} />
-            <AgentAutomations disabled={inactive} onDirtyChange={setScheduleDirty} />
-          </Section>
-          <Section section={sections[3]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
+          <Section section={sections[1]} description="Bring your own API key or sign in to OpenCode. You don’t need an OpenCode account to use a provider key.">
             <Providers providers={providers} disabled={inactive} />
           </Section>
           <form id="settings" onSubmit={event => { event.preventDefault(); if (!editing && !reviewModel) submit() }}>
             <fieldset className="settings-fieldset" disabled={inactive} aria-busy={inactive}>
               <legend className="sr-only">Agent settings</legend>
-              <Section section={sections[4]}>
+              <Section section={sections[2]}>
                 <ModelChoice state={state} catalogue={models} />
                 <Progress state={state} />
               </Section>
-              <Section section={sections[5]} description="Existing workspaces keep their files and branches.">
+              <Section section={sections[3]} description="Existing workspaces keep their files and branches.">
                 <RepositoryChoice state={state} />
               </Section>
-              <Section section={sections[6]} description="Set limits for new requests and decide which commands need approval.">
+              <Section section={sections[4]} description="Set limits for new requests and decide which commands need approval.">
                 {state.saved?.policyBounds ? <Policy state={state} /> : <p>Ask your operator to enable policy editing for this agent.</p>}
               </Section>
             </fieldset>
           </form>
+          <Section section={sections[5]} description="Save name and schedule changes here, separately from agent defaults.">
+            <AgentName disabled={inactive} onDirtyChange={setNameDirty} />
+            <AgentAutomations disabled={inactive} onDirtyChange={setScheduleDirty} />
+          </Section>
+          <Section section={sections[6]} description="Workspace roles apply to all agents. Slack access is separate.">
+            <WorkspaceTeamPanel disabled={inactive} onDirtyChange={setTeamDirty} />
+          </Section>
           <Section section={sections[7]} description="Use Work in your browser with no other channels connected.">
             {canManageKeys && <OpenAIChannel disabled={inactive} onDirtyChange={setKeyDirty} />}
             <SlackAccess disabled={inactive} onDirtyChange={setSlackDirty} />

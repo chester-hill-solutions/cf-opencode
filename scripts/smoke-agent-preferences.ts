@@ -396,6 +396,7 @@ async function verifyRecovery(page: Page) {
   await page.goto(origin + "/workspace/?" + query + "&new=1")
   await page.getByText("This Work turn is no longer retained.").waitFor()
   assert.equal(page.url(), origin + "/workspace/?" + query)
+  await page.getByText("Workspace inspection and diagnostics", { exact: true }).press("Enter")
   assert(await page.getByText(linked, { exact: true }).isVisible())
   assert(await recover.isVisible())
   await page.goto(origin + "/workspace/?conversation=tenant:sample:agent:previous:work-123&turn=old-turn&new=1")

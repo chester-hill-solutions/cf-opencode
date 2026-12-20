@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react"
-import { Status } from "@aboiteau/ui"
+import { LinkButton, Status } from "@aboiteau/ui"
+import { workTurnPath } from "../../src/work-turn-link"
+import { Prompt } from "../chat/message"
 import { ApiError } from "../shared/api"
 import { dateTime, errorMessage, readTurn, type ListedTurn } from "./work-data"
 import { admissionFailureGuidance } from "../../src/work-progress"
@@ -32,8 +34,30 @@ export function turnNotice({ state, admissionFailure, failureReason, cancellatio
   return {}
 }
 
+function useReplyDisclosure(selection?: WorkTurnSelection) {
+  const [disclosure, setDisclosure] = useState<{ request?: number; open: boolean }>()
+  const open = disclosure && disclosure.request === selection?.request ? disclosure.open : Boolean(selection?.openReply)
+  return { open, toggle: (value: boolean) => setDisclosure({ request: selection?.request, open: value }) }
+}
+
+function TurnHelp({ failure, guidance }: { failure: ListedTurn["admissionFailure"]; guidance?: string }) {
+  if (!guidance) return null
+  if (failure !== "model_unavailable") return <p className="connection-note" role="status">{guidance}</p>
+  return (
+    <div className="work-actions my-3">
+      <LinkButton href="/settings/#model-runtime" target="_blank" rel="noopener noreferrer" size="sm">
+        Change model ↗
+      </LinkButton>
+      <p className="max-w-prose text-sm" role="status">
+        {guidance} Save the model in the new tab, then return here. Work creates the key for each new request.
+      </p>
+    </div>
+  )
+}
+
 function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: TurnControlContext; selection?: WorkTurnSelection }) {
-  const [open, setOpen] = useState(selection?.openReply ?? false)
+  const { open, toggle } = useReplyDisclosure(selection)
+  const link = workTurnPath(context.conversation, turn.id)
   const row = useRef<HTMLLIElement>(null)
   const focusRequest = selection?.request
   const { notice, failureReason } = turnNotice(turn)
@@ -52,18 +76,24 @@ function WorkTurn({ turn, context, selection }: { turn: ListedTurn; context: Tur
         <Status>{turnLabels[turn.state]}</Status>
         <time dateTime={turn.acceptedAt}>{dateTime(turn.acceptedAt)}</time>
         {turn.queuePosition !== null && <span>Queue position {turn.queuePosition}</span>}
-        {turn.accounting.state === "held" && <span>Usage hold active</span>}
+        {link && <a href={link} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
       </div>
-      <div className="conversation-key">{turn.id}</div>
-      {notice && <p className="connection-note" role="status">{notice}</p>}
+      <TurnHelp guidance={notice} failure={turn.admissionFailure} />
       <WorkTurnControls turn={turn} context={context} />
       {turn.state !== "queued" && (
-        <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <details open={open} onToggle={(event) => toggle(event.currentTarget.open)}>
           <summary>Read reply</summary>
-          {open && <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
-            state={turn.state} failureReason={failureReason} />}
+          {open && <>
+            <Prompt conversation={context.conversation} id={turn.id} token={context.token} author="Request" />
+            <WorkTurnReply source={{ token: context.token, conversation: context.conversation, turnID: turn.id }}
+              state={turn.state} failureReason={failureReason} />
+          </>}
         </details>
       )}
+      <details className="turn-info">
+        <summary>Turn details{turn.accounting.state === "held" && " · Usage hold active"}</summary>
+        <div className="conversation-key">{turn.id}</div>
+      </details>
     </li>
   )
 }
@@ -108,7 +138,8 @@ export function WorkTurns({ selection, ...context }: TurnControlContext & { sele
   const { retained, loading } = useRetainedTurn(context, selection)
   const recent = context.work.turns
   const extra = retained?.turn
-  const turns = extra && !recent.some((turn) => turn.id === extra.id) ? [extra, ...recent] : recent
+  const selected = recent.find(turn => turn.id === selection?.turnID) ?? extra
+  const turns = selected ? [selected, ...recent.filter(turn => turn.id !== selected.id)] : recent
   return (
     <>
       {loading && <p role="status">Reading the selected turn…</p>}
