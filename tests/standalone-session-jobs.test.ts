@@ -539,12 +539,18 @@ test("two first callers share the overdue wake while a different key stays respo
     expect(result).toMatchObject({
       shared: true, fresh: true, otherStatus: 200, otherPrompts: 1,
       receipts: [0, 1].map(() => ({ replayed: true, turn: { id: turnID } })),
-      staleProgress: false, staleRequest: 503, preserved: true, lateDeliveries: 0,
+      staleProgress: false, staleRequest: 503, staleAck: false, sharedReplacement: true, lateDeliveries: 0,
       status: { turnID, queuedCount: 0, dispatch: { outcome: "unknown" } },
     })
     const accepted = await readFile(join(directory, "accepted"), "utf8")
     expect(accepted).toMatch(/^msg_[\w-]+\n$/)
     expect(result).toMatchObject({ status: { dispatch: { operationID: accepted.trim().slice(4) } } })
+    const view = await openJobView(directory)
+    try {
+      const { observation } = await expectPendingObservation(view.store, view.jobs, turnID, join(directory, "accepted"))
+      expect(observation.time).toBe(start + 1_001)
+      expect(result).toMatchObject({ replaced: true, replacement: observation })
+    } finally { await view.opened.close() }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
