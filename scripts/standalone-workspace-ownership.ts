@@ -268,6 +268,7 @@ export async function openStandaloneWorkspaceOwnership(
 }
 
 export type StandaloneWorkspaceOwnershipGate = {
+  sameTurn: typeof sameTurn
   acquire(): Promise<StandaloneWorkspaceOwnership>
   bind(turn: WorkspaceOwnershipTurn): Promise<WorkspaceOwnershipBinding>
   dispose(): Promise<"draining" | "released" | undefined>
@@ -303,6 +304,7 @@ export function createStandaloneWorkspaceOwnershipGate(
 
   return {
     acquire,
+    sameTurn,
     async bind(turn) { return (await acquire()).bindTurn(turn) },
     async dispose() {
       const pending = opening
