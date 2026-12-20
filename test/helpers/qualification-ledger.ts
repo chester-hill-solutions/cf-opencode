@@ -80,8 +80,14 @@ export async function qualifyReconnect({
   await verifyQueuedIdentity(queued, current, owner, prompts)
   if (phase === "settled" && current.state !== "completed") throw new Error("Settlement without completion")
   if (![401, 403, 404].includes(peer.status)) throw new Error("Peer read was not denied")
-  await verifyReconnectedTurn(queued.id, phase, replay, retry, status)
+  await verifyReplayedReceipts(queued.id, replay, retry)
+  await verifyPublicStatus(queued.id, phase, status)
   qualificationLedger(inventory, owner, phase, current.sessionID)
+}
+
+async function verifyPublicStatus(id: string, phase: Phase, status: Response) {
+  const view = await status.json() as { turn?: { id?: string; accounting?: { state?: string } } }
+  if (!status.ok || view.turn?.id !== id || view.turn.accounting?.state !== phase) throw new Error("Public accounting mismatch")
 }
 
 async function verifyQueuedIdentity(queued: TurnRecord, current: TurnRecord, owner: ReleaseUsageInput, prompts: string[]) {
@@ -92,13 +98,11 @@ async function verifyQueuedIdentity(queued: TurnRecord, current: TurnRecord, own
       !isDeepStrictEqual(prompts, ["msg_" + owner.reservationID])) throw new Error("Lost queued operation identity")
 }
 
-async function verifyReconnectedTurn(id: string, phase: Phase, replay: Response, retry: Response, status: Response) {
+async function verifyReplayedReceipts(id: string, replay: Response, retry: Response) {
   for (const response of [replay, retry]) {
     const receipt = await response.json() as { replayed?: boolean; turn?: { id?: string } }
     if (!response.ok || receipt.replayed !== true || receipt.turn?.id !== id) throw new Error("Original receipt not replayed")
   }
-  const view = await status.json() as { turn?: { id?: string; accounting?: { state?: string } } }
-  if (!status.ok || view.turn?.id !== id || view.turn.accounting?.state !== phase) throw new Error("Public accounting mismatch")
 }
 
 interface Authority {
