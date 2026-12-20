@@ -2,7 +2,7 @@ import { branchReceipt } from "./branch-receipt"
 import type { ConversationState, ConversationStore, KeyValueStorage, QueuedMessage } from "../state"
 import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
-import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
+import { withNativeUsage, settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
 import { WORK_REPLY_CURSOR_HEADER } from "../events"
 import type { ConversationDeliveryControls } from "./delivery-controls"
 import type { QueueAdmissionOutcome } from "./admissions"
@@ -221,6 +221,16 @@ export async function passiveReadRoute(
   return passiveGetRoute(pathname, store, control)
 }
 
+async function turnListReceipt(store: ConversationStore, nativeUsage?: UsageReader) {
+  const list = turnList(await store.get())
+  const usage = await nativeUsage?.getMany(list.turns.map(turn => turn.id))
+  for (const turn of list.turns) {
+    turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
+  }
+  if (list.lastProgress) list.lastProgress = withNativeUsage(list.lastProgress, usage?.get(list.lastProgress.turnID))
+  return Response.json(list)
+}
+
 async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
   if (pathname.startsWith(WORK_RUN_TRANSFER_SOURCE_PATH)) return transferSource(store, pathname.slice(WORK_RUN_TRANSFER_SOURCE_PATH.length))
   const directRoutes: Record<string, () => Promise<Response>> = {
@@ -230,14 +240,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   }
   const directRoute = directRoutes[pathname]
   if (directRoute) return directRoute()
-  if (pathname === "/turns") {
-    const list = turnList(await store.get())
-    const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))
-    for (const turn of list.turns) {
-      turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
-    }
-    return Response.json(list)
-  }
+  if (pathname === "/turns") return turnListReceipt(store, control.nativeUsage)
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID, control.storage)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage, control.storage)
@@ -285,15 +288,16 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
   if (!snapshot) return missingTurnResponse(id, storage)
   const { state, turn: stored, output, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
+  const nativeExecution = await usage?.get(turn.id)
   return Response.json({
     turn: {
       ...publicTurn(turn, {
         activeReservationID: state.budgetReservation?.reservationID,
-        nativeExecution: await usage?.get(turn.id),
+        nativeExecution,
         ...completionOption(state, turn),
       }),
       workOrder,
-      progress: turnProgress(state, turn),
+      progress: withNativeUsage(turnProgress(state, turn), nativeExecution),
       attention: turnAttention(state, turn),
       settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
       retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,

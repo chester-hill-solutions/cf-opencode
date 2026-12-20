@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { boundedDockerRunner, checkerCreateArgs, collectWorkspaceCheck, inspectCheckerImage, observeWorkspaceCheck, readLocalCheck, readWorkspaceCheckHandle, resumeWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
+import { type DockerRunner, boundedDockerRunner, checkerCreateArgs, collectWorkspaceCheck, inspectCheckerImage, observeWorkspaceCheck, readLocalCheck, readWorkspaceCheckHandle, resumeWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
 import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { checkRequest, checkSnapshot, checkerImage, fakeCheckDocker } from "./fixtures/workspace-check"
 import "../runtime/check/bootstrap"
@@ -96,7 +96,10 @@ test("lost create acknowledgement never removes a different collector's containe
 
 test("collector persists an immutable execution handle and retained stream files before settlement", async () => {
   const dir = await directory(), request = await checkRequest(), snapshot = await checkSnapshot()
-  await collectWorkspaceCheck({ directory: dir, request, snapshot, before: "matched", after: async () => "matched", docker: fakeCheckDocker().runner })
+  const base = fakeCheckDocker(), client = boundedDockerRunner([process.execPath, "-e",
+    'process.stdout.write("x".repeat(65537));process.stderr.write("y".repeat(65536))'])
+  const docker: DockerRunner = (args, options) => args[0] === "start" ? client([], options) : base.runner(args, options)
+  await collectWorkspaceCheck({ directory: dir, request, snapshot, before: "matched", after: async () => "matched", docker })
   await rm(join(dir, "receipt.json"))
   const journal = await Bun.file(join(dir, "journal.json")).json()
   await writeFile(join(dir, "journal.json"), JSON.stringify({ ...journal, phase: "start_requested" }))
@@ -104,7 +107,9 @@ test("collector persists an immutable execution handle and retained stream files
   const handle = await readWorkspaceCheckHandle(dir)
   expect(handle).toMatchObject({ requestID: request.requestID, collectorID: journal.collectorID, containerID: "f".repeat(64), sourceSHA256: snapshot.snapshotSHA256 })
   expect(await resumeWorkspaceCheckOutput(dir, handle, { stdout: 0, stderr: 0 })).toMatchObject({
-    source: "retained", stdout: new Uint8Array(), stderr: new Uint8Array(), cursors: { stdout: 0, stderr: 0 },
+    source: "retained", stdout: new Uint8Array(65536).fill(120), stderr: new Uint8Array(65536).fill(121),
+    cursors: { stdout: 65536, stderr: 65536 },
+    streams: { stdout: { truncation: "proven", eof: false }, stderr: { truncation: "unknown", eof: false } },
   })
   expect(await resumeWorkspaceCheckOutput(dir, { ...handle, containerID: "a".repeat(64) }, { stdout: 0, stderr: 0 }))
     .toEqual({ source: "unavailable", outcome: "unknown" })

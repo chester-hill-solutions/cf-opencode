@@ -3,6 +3,8 @@ import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationTurnExecution } from "../src/conversation/turn-execution"
 import { createStandaloneNativeLifecycle } from "../scripts/standalone-native-lifecycle"
 import { ConversationUsage } from "../src/conversation/usage"
+import { passiveReadRoute } from "../src/conversation/turn-replies"
+import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import { makeClient } from "../src/opencode"
 import { defaultSettings } from "../src/settings"
 import { ConversationStore } from "../src/state"
@@ -140,6 +142,17 @@ describe("durable turn stop observation", () => {
         state: "cancelled", cancellation: { requested: true, observedStop: true, settled: true },
       })
       expect((await stop.store.get()).budgetReservation).toBeUndefined()
+      const nativeUsage = new NativeExecutionUsage(runtime.storage)
+      const unused = async (): Promise<Response> => { throw new Error("Unexpected action during observation") }
+      const read = async () => {
+        const result = await passiveReadRoute(new Request("https://conversation/turns"), stop.store,
+          { nativeUsage, cancel: unused, questions: unused, answer: unused })
+        return result?.json()
+      }
+      expect(await read()).toMatchObject({ lastProgress: { turnID: stop.turnID, kind: "stop_settled" } })
+      await nativeUsage.record({ turnID: stop.turnID, sessionID, operationID: reservationID, revisionID: "rev_original" },
+        "req_pending", { state: "pending" })
+      expect(await read()).toMatchObject({ lastProgress: { turnID: stop.turnID, kind: "stop_confirmed" } })
     })
   })
 
@@ -250,6 +263,10 @@ async function seedBoundWork(runtime: DurableObjectState) {
 it("retains exact progress through a controller reset, targeted stop and same-conversation follow-up", async () => {
   const stub = () => env.CONVERSATION.getByName(workKey)
   const { turnID, stepAt } = await runInDurableObject(stub(), async (_instance, runtime) => seedBoundWork(runtime))
+  const owner = { turnID, sessionID, operationID: reservationID, revisionID: "rev_original" }
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    await new NativeExecutionUsage(runtime.storage).record(owner, `native-${turnID}`, { state: "pending" })
+  })
   const progress = { turnID, kind: "step_observed", observedAt: stepAt }
   expect((await workSnapshot()).lastProgress).toEqual(progress)
 
@@ -262,7 +279,10 @@ it("retains exact progress through a controller reset, targeted stop and same-co
   expect(aborted).toBe(true)
   expect(await workSnapshot()).toMatchObject({ sessionID, activeTurnID: turnID, lastProgress: progress })
 
-  await runInDurableObject(stub(), async (instance) => {
+  await runInDurableObject(stub(), async (instance, runtime) => {
+    // This harness uses remote transport. Attach the embedded reader to the
+    // reopened actor without enabling a native executor or granting a command.
+    Reflect.set(instance, "nativeUsage", new NativeExecutionUsage(runtime.storage))
     instance.transport = () => ({ fetch: async () => Response.json({ data: {} }) })
     runtimeCache(instance).markVerified(instance.transport(4000), "reopened-generation", true)
   })
@@ -285,12 +305,34 @@ it("retains exact progress through a controller reset, targeted stop and same-co
     active.makeSettling()
     active.allowRelease()
     await active.pump()
+    expect((await active.store.get()).budgetReservation).toBeUndefined()
   })
   const original = await workRequest(`/turns/${turnID}`)
-  expect(await original.json()).toMatchObject({ turn: { id: turnID, state: "cancelled", progress: { kind: "stop_settled" } } })
-  expect(await workSnapshot()).toMatchObject({ sessionID, turns: expect.arrayContaining([
+  expect(await original.json()).toMatchObject({ turn: { id: turnID, state: "cancelled", progress: { kind: "stop_confirmed" },
+    accounting: { nativeExecution: { state: "pending", starts: null, activeMs: null, costUSD: null } } } })
+  expect(await workSnapshot()).toMatchObject({ sessionID, lastProgress: { turnID: queued.id, kind: "queued" }, turns: expect.arrayContaining([
+    expect.objectContaining({ id: turnID, accounting: expect.objectContaining({ nativeExecution: expect.objectContaining({ state: "pending" }) }) }),
     expect.objectContaining({ id: queued.id, state: "queued" }),
   ]) })
+
+  const measured = { state: "measured" as const, startedAt: 100, stoppedAt: 350,
+    machineIdentitySHA256: "a".repeat(64), receiptSHA256: "b".repeat(64) }
+  await runInDurableObject(stub(), async (_instance, runtime) => {
+    const nativeUsage = new NativeExecutionUsage(runtime.storage)
+    const rate = { activeUSDPerHour: 36 }
+    expect(await nativeUsage.charge(turnID, rate)).toEqual({ turnID, charge: { kind: "unknown", reason: "machine_pending" } })
+    await nativeUsage.record(owner, `native-${turnID}`, measured)
+    await nativeUsage.record(owner, `native-${turnID}`, measured)
+    await expect(nativeUsage.record({ ...owner, turnID: queued.id }, `native-${turnID}`, measured)).rejects.toThrow()
+    expect(await nativeUsage.charge(turnID, rate)).toEqual({ turnID, charge: { kind: "priced", costUSD: 0.0025 } })
+    expect(await nativeUsage.get(queued.id)).toBeUndefined()
+    expect(await nativeUsage.charge(turnID)).toEqual({ turnID, charge: { kind: "unknown", reason: "rate_unavailable" } })
+  })
+  expect((await workSnapshot()).lastProgress).toMatchObject({ turnID: queued.id, kind: "queued" })
+  expect(await (await workRequest(`/turns/${turnID}`)).json()).toMatchObject({ turn: {
+    id: turnID, progress: { kind: "stop_settled" },
+    accounting: { nativeExecution: { state: "measured", starts: 1, activeMs: 250, costUSD: null } },
+  } })
 })
 
 it("records newer tool activity without regressing to a repeated or historical sample", async () => {

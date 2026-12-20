@@ -1,3 +1,4 @@
+import type { NativeExecutionSummary } from "./native-execution"
 import type { ConversationState } from "./conversation-state"
 import type { AdmissionFailure, TurnRecord, TurnState } from "./turns"
 import { isTerminalTurn, reconcileLostQueueTurn } from "./turn-policy"
@@ -150,6 +151,12 @@ export function turnProgress(state: ConversationState, turn: TurnRecord): WorkPr
       observedAt: acceptanceTime(turn),
     }),
   }
+}
+
+/** Provider settlement can precede the native receipt on the same turn. */
+export function withNativeUsage(progress: WorkProgress, usage?: NativeExecutionSummary): WorkProgress {
+  return progress.kind === "stop_settled" && usage?.state === "pending"
+    ? { ...progress, kind: "stop_confirmed" } : progress
 }
 
 function acceptanceTime(turn: TurnRecord): number | null {

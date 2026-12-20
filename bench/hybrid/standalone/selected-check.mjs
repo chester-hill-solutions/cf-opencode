@@ -26,8 +26,13 @@ assert.equal(require("node:fs").statSync("verify.sh").mode & 0o777,0o755);`.repl
 const output = { stdout: "O".repeat(65536), stderr: "E".repeat(65536) }
 const offsets = { stdout: 5, stderr: 9 }
 // The descendant inherits ignored TERM through exec; validate that in /proc.
+// A new short sleep appears only after both writes succeeded. Comparing two
+// such PIDs *after* collector loss avoids relying on host/container clock sync.
+const writer = 'set -e; i=0; while [ "$i" -lt 45 ]; do sleep 1; printf "late-out-$i"; printf "late-err-$i" >&2; i=$((i+1)); done'
 const command = verifyFiles + `process.stdout.write("O".repeat(131072));process.stderr.write("E".repeat(131072));` +
-  `await Bun.spawn(["/bin/sh","-c",'trap "" TERM; exec /bin/sleep 90']).exited`
+  `const child=Bun.spawn(["/bin/sh","-c",'trap "" TERM; exec /bin/sleep 90']);` +
+  `const writer=Bun.spawn(["/bin/sh","-c",${JSON.stringify(writer)}],{stdout:"inherit",stderr:"inherit"});` +
+  `await Promise.all([child.exited,writer.exited])`
 
 async function replay(directory, handle) {
   const wrong = { ...handle, collectorID: randomUUID() }
@@ -39,6 +44,7 @@ async function replay(directory, handle) {
   assert.equal(exposed, false)
   const end = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
     for (const key of ["stdout", "stderr"]) {
+      assert.deepEqual(segment.streams[key], { truncation: "proven", eof: false })
       assert.equal(Buffer.from(segment[key]).toString(), output[key].slice(offsets[key]))
     }
     return segment.cursors
@@ -50,7 +56,8 @@ async function savePrefixes(directory, handle) {
   const deadline = performance.now() + 5000
   for (;;) {
     const saved = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
-      if (segment.stdout.length < output.stdout.length || segment.stderr.length < output.stderr.length) {
+      if (segment.streams.stdout.truncation !== "proven" || segment.streams.stderr.truncation !== "proven" ||
+          segment.stdout.length < output.stdout.length || segment.stderr.length < output.stderr.length) {
         return { stdout: 0, stderr: 0 }
       }
       assert.equal(Buffer.from(segment.stdout).toString(), output.stdout)
@@ -93,12 +100,29 @@ async function waitForChild(directory, collector) {
     const { journal } = await readLocalCheck(directory)
     if (journal?.phase === "start_requested" && (await observeWorkspaceCheck(directory)).status === "running") {
       const rows = await processes(journal.containerName)
-      const child = rows.find(row => row.comm === "sleep")
-      if (child && rows.some(row => row.pid === child.parent && row.comm === "bun")) return { journal, rows }
+      const writer = rows.find(row => row.comm === "sh" && rows.some(child => child.parent === row.pid && child.comm === "sleep"))
+      const sleeper = rows.find(row => row.comm === "sleep" && rows.some(parent => parent.pid === row.parent && parent.comm === "bun"))
+      if (writer && sleeper && writer.parent === sleeper.parent) return { journal, rows: rows.filter(row => row.parent !== writer.pid) }
     }
     await Bun.sleep(100)
   }
   throw new Error("No live checker descendant witnessed")
+}
+
+async function witnessLateWrites(handle, stable) {
+  const writer = stable.find(row => row.comm === "sh")
+  assert.ok(writer)
+  const deadline = performance.now() + 8000
+  let prior
+  while (performance.now() < deadline) {
+    const rows = await processes(handle.containerID)
+    assert.deepEqual(rows.filter(row => row.parent !== writer.pid), stable)
+    const tick = rows.find(row => row.parent === writer.pid && row.comm === "sleep")
+    if (tick && prior && tick.pid !== prior) return rows
+    if (tick) prior = tick.pid
+    await Bun.sleep(100)
+  }
+  throw new Error("No successful write pair observed after collector loss")
 }
 
 async function interrupt(directory, snapshot, imageID) {
@@ -126,20 +150,22 @@ async function interrupt(directory, snapshot, imageID) {
     await collector.exited
     assert.equal(collector.signalCode, "SIGKILL")
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "running", requestID: request.requestID, executionRetried: false })
+    const witnessed = await witnessLateWrites(handle, rows)
     const reader = Bun.spawn([process.execPath, "--no-env-file", "--no-install", import.meta.path], {
       stdin: new Blob([JSON.stringify({ directory, handle })]), stdout: "ignore", stderr: "inherit",
       env: { PATH: process.env.PATH }, timeout: 10000,
     })
     assert.equal(await reader.exited, 0)
-    assert.deepEqual(await processes(handle.containerID), rows)
+    const finalRows = await processes(handle.containerID)
+    for (const row of rows) assert.ok(finalRows.some(current => isDeepStrictEqual(current, row)))
     assert.equal(await empty(), false)
     assert.equal((await readFile(join(directory, "snapshot.json"), "utf8")), snapshot.canonicalJSON)
     assert.ok(await stopWorkspaceCheck(directory, handle))
     assert.equal(await empty(), true, "owned cgroup must be empty after removal")
-    for (const { pid } of rows) await assert.rejects(readFile(`/proc/${pid}/stat`), { code: "ENOENT" })
+    for (const { pid } of [...witnessed, ...finalRows]) await assert.rejects(readFile(`/proc/${pid}/stat`), { code: "ENOENT" })
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "unknown", requestID: request.requestID, executionRetried: false })
     assert.deepEqual((await readLocalCheck(directory)).journal, journal)
-    return { requestID: request.requestID, imageID, reconnected: "running", removedProcesses: rows.length, emptyCgroup: true, saved: offsets, retainedPerStream: 65536, replayed: true, outcome: "unknown" }
+    return { requestID: request.requestID, imageID, reconnected: "running", lateWritesObserved: true, truncation: "both", eof: false, removedProcesses: finalRows.length, emptyCgroup: true, saved: offsets, retainedPerStream: 65536, replayed: true, outcome: "unknown" }
   } finally {
     if (collector.exitCode === null && !collector.signalCode) collector.kill("SIGKILL")
     await collector.exited

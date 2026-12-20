@@ -199,6 +199,10 @@ test("a replacement consumes both retained prefixes once and needs owned removal
   await consumeWorkspaceCheckOutput(evidence, handle, async segment => {
     expect(Buffer.from(segment.stdout).toString()).toBe("cdef")
     expect(Buffer.from(segment.stderr).toString()).toBe("2345")
+    expect(segment.streams).toEqual({
+      stdout: { truncation: "unknown", eof: false },
+      stderr: { truncation: "unknown", eof: false },
+    })
     return segment.cursors
   })
   await consumeWorkspaceCheckOutput(evidence, handle, async segment => {

@@ -183,8 +183,17 @@ restarts; lost acknowledgements reuse the same attempt. Existing or uncertain
 attempts never automatically rerun. For an interrupted Docker check, keep the original private evidence
 directory. Use `readWorkspaceCheckHandle` and `consumeWorkspaceCheckOutput`
 locally to acknowledge independent stdout/stderr byte offsets. Only the first
-64 KiB per stream captured before loss can be replayed. An empty read proves
-neither EOF nor exit. A lost acknowledgement may repeat bytes.
+64 KiB per stream captured before loss can be replayed from the private
+`stdout.stream` and `stderr.stream` files. Docker still uses
+`--log-driver none`, with no bind mount or alternate logging path. If the
+collector loses the attached streams, later output is unavailable and the checker is
+never reattached or relaunched. The reader reports per-stream truncation as
+`proven` only when the original collector durably observed bytes beyond 64
+KiB. Without that evidence, even a full 64 KiB prefix is `unknown`.
+The reader always reports `eof: false`: neither the retained prefix nor an
+empty read proves stream EOF, command exit, or that no later bytes existed.
+Acknowledged stdout/stderr offsets advance independently. A lost acknowledgement
+may repeat bytes, but cannot cause another execution.
 
 Explicit `stopWorkspaceCheck` verifies the handle and labels before removing
 the immutable container ID. For running checks it requires an observed local
