@@ -39,6 +39,15 @@ docker exec --user 1001:1001 "$guest" env -u CONTROL_TOKEN bun --no-env-file --n
   }
   process.exit(1)
 '
+# Check the installed guest tree before creating a session.
+docker exec --user 1001:1001 "$guest" env -u CONTROL_TOKEN bun --no-env-file --no-install -e '
+  for (const name of ["client", "sdk", "server", "schema", "plugin", "util", "effect"]) {
+    const pkg = name === "effect" ? name : "@opencode/" + name
+    const manifest = await Bun.file("/app/runtime/opencode/node_modules/" + pkg + "/package.json").json()
+    if (manifest.name !== pkg || manifest.version !== (name === "effect" ? "4.1.0" : "2.6.4")) process.exit(1)
+    console.log("Native guest", pkg, manifest.version)
+  }
+'
 docker start "$broker" >/dev/null
 for ((i=0; i<100; i++)); do
   if docker exec "$broker" test -e /tmp/ready 2>/dev/null; then break; fi
@@ -85,4 +94,5 @@ docker exec --user 1001:1001 --workdir /workspace "$guest" env -u CONTROL_TOKEN 
 docker exec "$broker" touch /tmp/probed
 code="$(docker wait "$broker")"
 [[ "$code" == 0 ]]
+docker logs "$broker" | grep -Fx "Native replay msg_fixture463image: 4->11, one acceptance, identical cold suffix, execution.succeeded"
 docker logs "$broker" | grep -Fx "Controller v1, one native completion, three synthetic replies, redacted outage and account archive passed"

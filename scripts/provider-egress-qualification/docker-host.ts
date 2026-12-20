@@ -1,3 +1,5 @@
+import assert from "node:assert/strict"
+import { checkLog, drop, snapshot } from "../../bench/hybrid/standalone/event-transcript.mjs"
 /** Trusted sidecar in a network-none namespace. No provider transport. */
 import { gunzipSync } from "node:zlib"
 import { OpenCode } from "../../runtime/opencode/node_modules/@opencode/client/dist/promise/index.js"
@@ -14,6 +16,7 @@ const headers = { authorization: "Bearer " + process.env.CONTROL_TOKEN, "content
 const provider = { providerID: PROVIDER_PROXY_ID, id: channelModel }
 let stage = "boot"
 let calls = 0
+const release = Promise.withResolvers<void>()
 
 async function synthetic(request: Request) {
   if (request.url !== "https://api.openai.com/v1/chat/completions" || request.method !== "POST" ||
@@ -23,6 +26,7 @@ async function synthetic(request: Request) {
   const { stream, model } = JSON.parse(text)
   if (model !== channelModel || typeof stream !== "boolean") throw new Error()
   if (++calls > 3) throw new Error(secret) // fixed upstream outage after the positive controls
+  if (calls === 1) await release.promise
   return serializeProviderReply({
     id: "chatcmpl-boundary", kind: "chat", alias: model, status: "completed", background: false, store: false,
     created: 1, result: { content: marker, finishReason: "stop" },
@@ -40,13 +44,28 @@ async function control(path: string, payload?: object) {
 
 async function completion() {
   const client = OpenCode.make({ baseUrl: host + "/opencode", headers })
-  const session = await client.session.create({ location: { directory: "/workspace" }, title: "Boundary fixture" })
-  const sessionID = session.id
-  await client.session.switchModel({ sessionID, model: provider })
-  await client.session.prompt({ sessionID, text: "Return the qualification marker.", delivery: "queue" })
+  const id = "msg_fixture463image"
+  const { id: sessionID } = await client.session.create({ location: { directory: "/workspace" }, title: "Boundary fixture", model: provider })
+  assert.deepEqual(await client.session.context({ sessionID }), [])
+  const ack = await client.session.prompt({ sessionID, id, text: "Return the qualification marker.", delivery: "queue" })
+  assert.equal(ack.id, id)
+  const deadline = Date.now() + 20_000
+  while (!calls) {
+    if (Date.now() >= deadline) throw new Error()
+    await Bun.sleep(25)
+  }
+  const prefix = await drop(client, sessionID)
+  const cursor = prefix.at(-1).durable.seq
+  release.resolve()
   await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(25_000) })
+  const resumed = [...prefix, ...await snapshot(client, sessionID, cursor)]
+  const sequence = checkLog(resumed, { sessionID, id, scenario: "replay" })
+  assert.deepEqual(resumed, await snapshot(client, sessionID))
   const history = await client.session.context({ sessionID }) as MessageInfo[]
+  assert.equal(history[0].id, id)
+  assert.equal(history[1].id, sequence[cursor].assistantMessageID)
   if (!isSettled(history) || latestAssistantReply(history) !== marker || JSON.stringify(history).includes(secret) || calls !== 1) throw new Error()
+  console.log(`Native replay ${id}: ${cursor}->${sequence.at(-1).seq}, one acceptance, identical cold suffix, execution.succeeded`)
 }
 
 async function verifyArchive(token: string) {
@@ -69,8 +88,8 @@ async function proof() {
     })).json<{ broker?: string }>()
     if (config.broker !== "v1") throw new Error()
     stage = "start"
-    const proof = await (await control("/start", {})).json<{ ok?: boolean; accountingPolicy?: string; opencodeGeneration?: string }>()
-    if (!proof.ok || proof.accountingPolicy !== ACCOUNTING_POLICY_ID || !proof.opencodeGeneration) throw new Error()
+    const proof = await (await control("/start", {})).json<{ ok?: boolean; eventPersistence?: boolean; accountingPolicy?: string; opencodeGeneration?: string }>()
+    if (!proof.ok || !proof.eventPersistence || proof.accountingPolicy !== ACCOUNTING_POLICY_ID || !proof.opencodeGeneration) throw new Error()
     stage = "stream"
     await completion()
     stage = "probe"
@@ -84,6 +103,7 @@ async function proof() {
     await verifyArchive(token)
     console.log("Controller v1, one native completion, three synthetic replies, redacted outage and account archive passed")
   } finally {
+    release.resolve()
     await server.stop(true)
   }
 }
