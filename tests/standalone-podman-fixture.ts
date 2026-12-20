@@ -3,8 +3,8 @@ import { execFile as execFileCallback } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { promisify } from "node:util"
-import { requireRootlessPodman } from "../scripts/standalone-podman-discovery"
+import { isDeepStrictEqual, promisify } from "node:util"
+import { readPodmanCapabilities, readRootlessPodman, requireRootlessPodman } from "../scripts/standalone-podman-discovery"
 
 const execFile = promisify(execFileCallback)
 
@@ -23,11 +23,10 @@ async function podman(args: string[]) {
   return stdout.trim()
 }
 
-// Disposable CI only. Import a single inert file, then create stopped
-// containers. No registry, runnable payload, start or host setup.
+// Discovery remains stopped and inert. Only the separately gated limits probe is runnable.
 export async function withOfflineImage(check: (executionID: string, digest: string,
-  create: (generation: string) => Promise<string>) => Promise<void>) {
-  if (process.env.ABOITEAU_PODMAN_FIXTURE !== "1") throw new Error("Hosted fixture disabled")
+  create: (generation: string) => Promise<string>) => Promise<void>, probe = false) {
+  if ((probe ? process.env.ABOITEAU_PODMAN_LIMITS : process.env.ABOITEAU_PODMAN_FIXTURE) !== "1") throw new Error("Hosted fixture disabled")
   await requireRootlessPodman()
   const executionID = randomUUID()
   const reference = `localhost/aboiteau-${executionID}:test`
@@ -35,9 +34,16 @@ export async function withOfflineImage(check: (executionID: string, digest: stri
   const containers: string[] = []
   let imported = false
   try {
-    await writeFile(join(temp, "marker"), executionID)
+    await writeFile(join(temp, "marker"), executionID, { mode: 0o644 })
+    if (probe) {
+      await execFile("go", ["build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", join(temp, "probe"),
+        join(import.meta.dir, "fixtures/podman-limits.go")], {
+        timeout: 60_000, killSignal: "SIGKILL", env: { PATH: process.env.PATH, HOME: process.env.HOME,
+          CGO_ENABLED: "0", GO111MODULE: "off", GOPROXY: "off", GOTOOLCHAIN: "local" },
+      })
+    }
     const archive = join(temp, "offline.tar")
-    await execFile("/usr/bin/tar", ["-C", temp, "-cf", archive, "marker"])
+    await execFile("/usr/bin/tar", ["-C", temp, "-cf", archive, "marker", ...(probe ? ["probe"] : [])], { timeout: 5000 })
     await podman(["import", archive, reference])
     imported = true
     const digest = await podman(["image", "inspect", "--format", "{{.Digest}}", reference])
@@ -45,15 +51,51 @@ export async function withOfflineImage(check: (executionID: string, digest: stri
     await check(executionID, digest, async generation => {
       const id = await podman(["create", "--pull=never", "--network=none",
         "--label", `org.aboiteau.execution=${executionID}`,
-        "--label", `org.aboiteau.generation=${generation}`, reference, "/never-start"])
+        "--label", `org.aboiteau.generation=${generation}`,
+        ...(probe ? [...limits, "--user=1001:1001", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
+          "--cgroupns=private", "--pid=private", "--timeout=8", reference, "/probe"] : [reference, "/never-start"])])
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Missing fixture ID")
       containers.push(id)
       return id
     })
   } finally {
     try {
-      if (containers.length) await podman(["rm", ...containers])
+      if (containers.length) await podman(["rm", ...(probe ? ["--force"] : []), ...containers])
       if (imported) await podman(["rmi", reference])
     } finally { await rm(temp, { recursive: true, force: true }) }
   }
+}
+
+const limits = ["--cpu-period=100000", "--cpu-quota=100000", "--memory=536870912", "--pids-limit=64"]
+const expected = "cpu.max 100000 100000\nmemory.max 536870912\npids.max 64"
+
+export function verifyLimits(executionID: string, output: string) {
+  const [marker, ...lines] = output.split("\n")
+  if (marker !== executionID) throw new Error("Podman limits: wrong offline fixture")
+  const actual = lines.join("\n")
+  if (actual !== expected) throw new Error(`Podman limits unqualified: ${JSON.stringify(actual)}`)
+  return actual.replaceAll("\n", "; ")
+}
+
+// The probe lives in a separate image from the stopped discovery fixtures.
+export async function observeLimits() {
+  if (process.env.ABOITEAU_PODMAN_LIMITS !== "1") throw new Error("Hosted limits probe disabled")
+  const host = await readPodmanCapabilities()
+  if (host.status !== "available") return host
+  let readback: string | undefined
+  await withOfflineImage(async (executionID, imageDigest, create) => {
+    const id = await create("1")
+    const inventory = await readRootlessPodman(executionID)
+    if (!isDeepStrictEqual(inventory, [{ containerID: id, executionID, imageDigest, generation: "1" }])) {
+      throw new Error("Podman limit fixture identity changed")
+    }
+    const current = await readPodmanCapabilities(host.layout)
+    if (current.status !== "available") throw new Error(`Podman limit preflight changed: ${current.reason}`)
+    const output = await podman(["start", "--attach", id])
+    const state = await podman(["container", "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", id])
+    if (state !== "exited:0") throw new Error(`Podman limit probe did not exit cleanly: ${state}`)
+    readback = verifyLimits(executionID, output)
+  }, true)
+  if (!readback) throw new Error("Podman limits unqualified: no readback")
+  return { status: "observed" as const, readback }
 }
