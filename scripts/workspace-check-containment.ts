@@ -7,7 +7,7 @@ export function podmanContainmentLayout(path: string, containerID: string) {
   if (!/^[a-f0-9]{64}$/.test(containerID) || !path.startsWith("/") || path.split("/").includes("..")) return
   const scope = `libpod-${containerID}.scope`
   if (path.endsWith(`/${scope}/container`)) return "systemd-container"
-  if ([containerID, `libpod-${containerID}`, scope].includes(basename(path))) return "direct"
+  return [containerID, `libpod-${containerID}`, scope].includes(basename(path)) ? "direct" : undefined
 }
 
 async function containmentPath(containerID: string, pid: number, runtime: "docker" | "podman") {
