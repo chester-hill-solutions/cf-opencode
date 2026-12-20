@@ -53,7 +53,7 @@ type Observation = Selection & {
   head: string; recoveryWrites: number; status: "committed"; check: { pass: boolean; checker: string }
 }
 
-export async function readSelection(identity: RecoveryRequest, during?: (value: Observation) => Promise<void>) {
+export async function readSelection(identity: RecoveryRequest, during?: (value: Observation, patch: Uint8Array) => Promise<void>) {
   let head = ""
   const receipt = await readRepositoryContinuity(env, identity, async ({ selection, snapshot, binding, patch, identity: verified }) => {
     const observed = await exchange<Observation>({ recover: {
@@ -61,17 +61,18 @@ export async function readSelection(identity: RecoveryRequest, during?: (value: 
     } })
     expect(observed.recoveryWrites).toBe(0)
     head = observed.head
-    await during?.(observed)
+    await during?.(observed, patch)
     return observed
   })
   return { ...receipt, head }
 }
 
 export async function verifyJoined(identity: RecoveryRequest, result: RepositoryResult, later: string) {
-  const observations: Observation[] = []
-  const original = await readSelection(identity, async value => { observations.push(value) })
-  const [observed] = observations
-  if (!observed) throw new Error("Missing reconstruction")
+  const observations: { observed: Observation; patch: Uint8Array }[] = []
+  const original = await readSelection(identity, async (observed, patch) => { observations.push({ observed, patch }) })
+  const [recovered] = observations
+  if (!recovered) throw new Error("Missing reconstruction")
+  const { observed } = recovered
   for (const change of [
     { status: "unknown" as const }, { revisionID: later }, { parentRevision: later },
     { operationID: "other" }, { check: { ...observed.check, pass: !observed.check.pass } },
@@ -91,4 +92,5 @@ export async function verifyJoined(identity: RecoveryRequest, result: Repository
   } finally {
     await db.prepare('UPDATE "user" SET email_verified=1 WHERE id=?').bind(identity.userID).run()
   }
+  return recovered.patch
 }

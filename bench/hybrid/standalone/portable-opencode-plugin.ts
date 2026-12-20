@@ -6,6 +6,7 @@ import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
 import { MAX_WORKSPACE_REQUEST_BYTES, WORKSPACE_TOOL_LIMITS } from "../../../src/workspace-file-limits.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-workspace-ownership.ts"
 import { nativeWriterTools, openCodeToolIdentity, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
@@ -283,10 +284,15 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     await ctx.tool.transform(tools => register({ add: tool => tools.add(admissionPath ? tool : hostedTool(tool)) }))
   } } }
   const store = await localLedger()
+  const ownership = await openStandaloneWorkspaceOwnership(store).catch(async error => {
+    await store.close()
+    throw error
+  })
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
       editTurnID: admissionPath ? undefined : editTurnID,
-      workspace, ledger: store.ledger, readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
+      workspace: ownership.guardWorkspace(workspace), ledger: ownership.ledger,
+      readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
       async operationID(call) {
         if (!admissionPath) {
           if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
@@ -335,8 +341,11 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
       await nativePlugin.setup(scoped)
     }
   } catch (error) {
+    await ownership.dispose().catch(() => {})
     await store.close()
     throw error
   }
-  return () => store.close()
+  return async () => {
+    try { await ownership.dispose() } finally { await store.close() }
+  }
 } })

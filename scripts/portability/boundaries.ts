@@ -29,7 +29,7 @@ const guidance = {
 
 const workerOnly = /^(?:Worker global |cloudflare:|@cloudflare\/|agents(?:\/|$)|@chester-hill-solutions\/auth-d1(?:\/|$))/
 const controllerOnly = /(?:^|\/)(?:@electric-sql\/pglite[^/]*|pglite|nodefs|(?:bun|node):sqlite|standalone|private-services?|host-credentials?)(?:[-/.]|$)/i
-const trusted = /^(?:@chester-hill-solutions\/(?:auth|vault|credential-catalog)|src\/(?:vault|credentials?|settings|tenant|auth|private|env)|runtime\/opencode\/secret-request)(?:[-/.]|$)/
+const trusted = /^(?:@chester-hill-solutions\/(?:auth|vault|credential-catalog|credential-broker)|src\/(?:vault|credentials?|settings|tenant|auth|private|env)|runtime\/opencode\/secret-request)(?:[-/.]|$)/
 
 function forbidden(profile: Profile, target: string) {
   if (profile !== "worker" && workerOnly.test(target)) return true

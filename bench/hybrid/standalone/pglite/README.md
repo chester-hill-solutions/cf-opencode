@@ -47,9 +47,11 @@ Keep raw traces, private paths, credentials and real workloads out of reports.
 ## What this tests
 
 - **Process loss.** A parent observes a child's acknowledgement independently
-  of the database. Kill the child before commit, after acknowledgement or
-  during a second uncommitted transaction. On fresh reopen require the exact
-  acknowledged receipt and wake pairs, including an empty set before commit.
+  of the database. Kill the child before commit (nothing survives), between
+  COMMIT and acknowledgement (the receipt and wake must survive together,
+  but the caller knows neither succeeded), after acknowledgement, or during
+  a second uncommitted transaction (exactly the first pair survives).
+  An empty acknowledgement ledger alone cannot authorize a retry.
   This checks recovery with the host kernel and page cache still alive.
 - **Persistence boundary.** Use a fresh [NodeFS](https://pglite.dev/docs/filesystems)
   directory with `relaxedDurability: false`, once with defaults and once with

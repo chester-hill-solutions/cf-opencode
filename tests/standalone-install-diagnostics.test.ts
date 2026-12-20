@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { redactionFindings } from "../scripts/g1-qualification/receipt"
-import { inspectInstall } from "../scripts/standalone-install/diagnostics"
+import { inspectInstall, offlineCapabilities } from "../scripts/standalone-install/diagnostics"
 import { generateManifest } from "../scripts/standalone-install/manifest"
 import { activateRelease } from "../scripts/standalone-install/release"
 
@@ -27,7 +27,7 @@ async function install() {
     version: "v1", target: { os: "linux", arch: process.arch === "arm64" ? "arm64" : "x64" },
     data: { min: 1, max: 1 },
     files: [{ path: "bin/aboiteau", license: "MIT", version: "v1" }, { path: marker, license: "MIT", version: secret }],
-    dependencies: [], capabilities: { enabled: ["health"], disabled: ["browser", "email"] },
+    dependencies: [], capabilities: offlineCapabilities,
   })
   await writeFile(join(bundle, "manifest.json"), JSON.stringify(manifest))
   await activateRelease(root, bundle)
@@ -46,6 +46,8 @@ test("reports declarations without echoing state or artifact metadata", async ()
   await writeFile(payload, secret)
   const report = await inspect()
   expect(report).toMatchObject({ ok: true, database: "private", errors: [], capabilities: manifest.capabilities, dependencies: [] })
+  expect(report.capabilities.enabled).not.toContain("local-traces")
+  expect(report.capabilities.disabled).toContain("local-traces")
   await writeFile(payload, "changed customer content")
   // A private but unreadable SQLite payload must not be opened by inspection.
   await writeFile(join(root, "state", "workspace-tools.sqlite"), secret)
@@ -83,7 +85,11 @@ test("rejects unknown declarations and suppresses claims after integrity failure
   const release = join(root, "releases", "v1")
   const file = join(release, "manifest.json")
   for (const change of [{ dependencies: [secret] }, { capabilities: { enabled: [marker], disabled: [] } },
-    { capabilities: { enabled: ["browser"], disabled: [] } }]) {
+    { capabilities: { enabled: ["browser"], disabled: [] } },
+    { capabilities: { enabled: ["health", "local-traces", "maintenance", "synthetic-limit"],
+      disabled: offlineCapabilities.disabled.filter(name => name !== "local-traces") } },
+    { capabilities: { enabled: ["health"], disabled: offlineCapabilities.disabled } },
+    { capabilities: { enabled: offlineCapabilities.enabled, disabled: ["browser", "email"] } }]) {
     await writeFile(file, JSON.stringify({ ...manifest, ...change }))
     expect((await inspect()).ok).toBe(false)
   }
