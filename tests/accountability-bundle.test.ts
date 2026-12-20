@@ -690,8 +690,6 @@ test("verifier requires policy and declared permission-decision evidence, but ac
   const ranged = await rangedBundle()
   expect(ranged.records.some(record => record.kind === "decision.permission")).toBe(true)
   ranged.records = ranged.records.filter(record => record.kind !== "decision.permission")
-  const source = required(ranged.bundle.sources.find(entry => entry.source === "conversation"), "conversation")
-  source.watermark += ";selectedDecisions:0"
   expect((await verifyAccountabilityBundle(await resignBundle(ranged))).ok).toBe(false)
 
   // Empty is valid when the source actually declares no receipts.
@@ -710,6 +708,9 @@ test("verifier requires policy and declared permission-decision evidence, but ac
   expect(filteredDecisions.bundle.gaps.map((gap) => gap.reasonCode)).toContain("policy_snapshot_outside_range")
   expect(filteredDecisions.bundle.gaps.map(gap => gap.reasonCode)).toContain("permission_decisions_outside_range")
   expect((await verifyAccountabilityBundle(filteredDecisions)).ok).toBe(true)
+  const source = required(filteredDecisions.bundle.sources.find(entry => entry.source === "conversation"), "conversation")
+  source.watermark = source.watermark.replace(/decisionReceipts:\d+/, "decisionReceipts:0")
+  expect((await verifyAccountabilityBundle(await resignBundle(filteredDecisions))).ok).toBe(false)
 
   const unreadDecisionsFixture = accountabilityFixture()
   delete unreadDecisionsFixture.conversation.decisionReceipts
