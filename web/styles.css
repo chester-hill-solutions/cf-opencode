@@ -1538,6 +1538,15 @@
   justify-items: start;
   margin-block: .5rem .25rem;
 }
+.work-reply > pre {
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1rem;
+  background: var(--card);
+}
 .work-reply .chat-message {
   inline-size: min(100%, 74ch);
   overflow-wrap: anywhere;
