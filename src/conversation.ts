@@ -38,7 +38,8 @@ import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
 import { queueCapacity, queueRetryDelay } from "./queue"
-import { projectTurnObservation, type PersistedTurnTimeout } from "./turn-observation"
+import { projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
+import { settingsDispatchDeadline, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
 import { ConversationWorkspaceChecks } from "./conversation/workspace-checks"
@@ -79,6 +80,7 @@ import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./work
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readGitHubCredential, readGitHubReviewEvidenceCapability, writeCredential } from "./credential-read"
+import { captureCredentialConsentSession, handleAgentCredentialConsent } from "./agent-credential-consent-route"
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, publishFromReadyRuntime, workspacePublishRoute, type ReviewedConfirmationScope, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
@@ -90,7 +92,6 @@ export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 import { recoverConversationRepositoryResult, type RepositoryResult } from "./provider-channel/repository-result"
 import { captureRepositorySource, recoverRepositorySource, type CaptureRequest } from "./provider-channel/repository-source"
 import type { RecoveryRequest } from "./provider-channel/repository-admission"
-
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
 /** Delay before retrying a checkpoint that failed after a turn. */
@@ -294,10 +295,8 @@ export class Conversation extends DurableObject<Env> {
         openStream: embedded ? undefined : open => this.runtimeAccess.useReady(open),
         withClient: embedded ? this.host.use : (fn, recover, poll) => this.withClient(fn, recover, poll),
       },
-      guards: {
-        recovering: () => this.recoveryActions.active,
-        hasPendingUpgrade: () => this.runtimeUpgrades.hasPending(),
-      },
+      guards: { recovering: () => this.recoveryActions.active, hasPendingUpgrade: () => this.runtimeUpgrades.hasPending() },
+      withLock: (task) => this.admissions.withLock(task),
       delivery: {
         event: (event, options) => this.deliver(event, options),
         toSlack: (event) => this.slackAdapter.deliverToSlack(event),
@@ -393,7 +392,7 @@ export class Conversation extends DurableObject<Env> {
       },
       jobs: () => this.scheduler,
       prompt: this.host.submit,
-      settings: async () => ({ streaming: (await this.settings()).streaming }),
+      settings: () => this.settings(),
       delivery: {
         event: (event, options) => this.deliver(event, options),
         postChunked: (channel, text, threadTs, blocks) => this.slackAdapter.postChunked(channel, text, threadTs, blocks),
@@ -471,7 +470,7 @@ export class Conversation extends DurableObject<Env> {
       runtimeAvailable: this.host.available,
       admitting: () => this.admissions.active,
       queueLimit: queueCapacity(env.QUEUE_LIMIT),
-      steer: async (sessionID, text) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false }), false) },
+      steer: async (sessionID, text, messageID) => { await this.host.use(client => client.session.prompt({ sessionID, text, delivery: "steer", resume: false, ...(messageID ? { id: messageID } : {}) }), false) },
       interrupt: async sessionID => {
         await this.host.warm(client => client.session.interrupt({ sessionID, resume: false }, { signal: AbortSignal.timeout(15_000) }))
       },
@@ -691,7 +690,7 @@ export class Conversation extends DurableObject<Env> {
     return undefined
   }
   async onRequest(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request)
+    const identityError = this.acceptForwardedIdentity(request) ?? await captureCredentialConsentSession(this.env, this.key ?? this.ctx.id.name, request, this.ctx.storage)
     if (identityError) return identityError
     try {
       return await (this.workspaceAccess.route(request) ?? this.routeRequest(request))
@@ -881,7 +880,7 @@ export class Conversation extends DurableObject<Env> {
   }
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: (repository: string) => readGitHubCredential(this.settingsDO, repository), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
+      agent: { extension: { env: this.env, key: this.key ?? this.ctx.id.name, storage: this.ctx.storage, warm: this.host.warm, generation: () => this.runtime.generation }, controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: (repository: string) => readGitHubCredential(this.settingsDO, repository), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }), credentialConsent: (body: string) => handleAgentCredentialConsent({ env: this.env, conversationKey: this.key ?? this.ctx.id.name, storage: this.ctx.storage, body }) },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
@@ -904,7 +903,6 @@ export class Conversation extends DurableObject<Env> {
       useWarm: task => this.runtimeAccess.useWarm(task), feedback: () => feedbackPreflightCapability(this.env, this.key ?? this.ctx.id.name),
     })
   }
-
   // --------------------------------------------------------------- HTTP adapter
 
   /** Built on first use: the constructor only wires collaborators. */
@@ -943,7 +941,7 @@ export class Conversation extends DurableObject<Env> {
   }
 
   private async turnObservation() {
-    return projectTurnObservation(await this.store.get(), Date.now(), await this.ctx.storage.get<PersistedTurnTimeout>("turnTimeout"))
+    return projectStoredTurnObservation(this.store, this.ctx.storage, Date.now())
   }
   private get settingsDO() { return conversationSettings(this.env, this.key ?? this.ctx.id.name) }
   private settings(): Promise<HarnessSettings> { return workspaceSettings(this.settingsDO) }
@@ -1146,16 +1144,17 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.start()
     return await this.budgetReservations.acquire()
   }
-
   /** Persist dispatch ambiguity immediately before making a provider request. */
   async markBudgetReservationDispatched(
     reservation: BudgetReservation,
     turnBaseline: string | undefined,
-    options: import("./turns").DispatchTurnOptions = {},
+    options: import("./turns").DispatchTurnOptions = {}, deadlinePolicy?: DispatchDeadlinePolicy,
   ): Promise<boolean> {
     await this.scheduler.captureLegacyAlarmMigration(false)
     await this.lifecycle.start()
-    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options)
+    const deadline = await settingsDispatchDeadline(deadlinePolicy, () => this.settings())
+    if (!deadline.ok) return false
+    return await this.budgetReservations.markDispatched(reservation, turnBaseline, options, deadline.policy)
   }
 
   /** Release a known hold; keep local ownership unless Settings acknowledges it. */
@@ -1164,7 +1163,6 @@ export class Conversation extends DurableObject<Env> {
     await this.lifecycle.start()
     return await this.budgetReservations.release(reservation)
   }
-
   /** Platform alarms are dispatched only by the Lifecycle-owned SQLite queue. */
   async alarm(): Promise<void> {
     await this.scheduler.captureLegacyAlarmMigration(true)
@@ -1246,14 +1244,7 @@ export class Conversation extends DurableObject<Env> {
     if (!reservation?.dispatched || reservation.reservationID !== payload.reservationID ||
       reservation.date !== payload.reservationDate) return undefined
     if (this.recoveryActions.active || this.admissions.active || this.turnExecution.isPumping) return { rescheduleAt: Date.now() + POLL_MS }
-    // This wake only observes/reconciles the already dispatched prompt.
-    if (!(["running", "settling"].includes(state.phase ?? "idle"))) await this.admissions.resumeDispatched(false)
-    await this.scheduler.schedule("turn:observe", Date.now() + POLL_MS, {
-      reservationID: reservation.reservationID,
-      reservationDate: reservation.date,
-      sessionID: state.sessionID,
-      reason: "recovery-wake-observation",
-    })
+    await this.scheduler.restoreDispatchedObservation(payload)
     return undefined
   }
 

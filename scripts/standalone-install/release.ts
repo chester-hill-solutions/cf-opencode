@@ -3,6 +3,7 @@ import { copyFile, lstat, mkdir, open, readlink, realpath, rename, rm, symlink, 
 import { isDeepStrictEqual } from "node:util"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { provisionStandaloneConversationStorage } from "../standalone-conversation-storage"
+import { acquireStateLock } from "../standalone-state-lock"
 import { verifyBundle, type BundleManifest } from "./manifest"
 
 function hasCode(error: unknown, code: string) {
@@ -55,11 +56,23 @@ async function withWriter<T>(root: string, create: boolean, run: (lock: string) 
   }
   try {
     await syncDirectory(root)
-    return await run(lock)
+    return await withServiceQuiescence(root, () => run(lock))
   } finally {
     await rm(lock, { recursive: true })
     await syncDirectory(root)
   }
+}
+
+/** Share the service's instance lock so release switches cannot race startup or a live host. */
+async function withServiceQuiescence<T>(root: string, run: () => Promise<T>): Promise<T> {
+  const state = join(root, "state")
+  if (!await metadata(state)) return run()
+  await privateDirectory(state)
+  const lock = await acquireStateLock(state, "serve.lock", {
+    label: "Standalone service",
+    removedMessage: "Stop the standalone service before changing releases",
+  })
+  try { return await run() } finally { await lock.release() }
 }
 
 function versionName(version: string) {

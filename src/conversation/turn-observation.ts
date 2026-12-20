@@ -6,6 +6,7 @@ import type { PersistedTurnTimeout } from "../turn-observation"
 import type { ConversationJobPayload } from "./jobs"
 import { MISSING_SESSION_UNVERIFIED } from "./missing-session"
 import { claimRecheck, finishRecheck } from "./session-recheck"
+import { hasTurnDeadlineClock } from "./turn-deadline-clock"
 
 /** The phases in which a provider outcome is still expected. */
 const OBSERVED_PHASES = new Set(["running", "settling"])
@@ -132,7 +133,11 @@ export class ConversationTurnObservation {
   private async reconcileStale(state: ConversationState): Promise<boolean> {
     const action = staleAction(this.observationAge(state), Date.now(), false)
     if (action === "settlement") return this.closeStaleSettlement(state)
-    if (action === "timeout") return this.closeStaleTimeout(state)
+    if (action === "timeout") {
+      // A configured dispatch owns its own deadlines; legacy close must not pre-empt it.
+      if (await hasTurnDeadlineClock(this.options.storage, state)) return false
+      return this.closeStaleTimeout(state)
+    }
     return false
   }
 
@@ -195,13 +200,9 @@ export class ConversationTurnObservation {
   }
 
   private async nextPoll(): Promise<TurnObservationOutcome> {
-    // A pending resume has its own backoff; polling at the ordinary cadence
-    // would only re-read the same failed step.
     const state = await this.options.store.get().catch(() => undefined)
-    const retry = state && state.turnRetry && state.turnRetry.turnID === state.turnID ? state.turnRetry : undefined
-    if (retry && retry.promptedAt === undefined) {
-      return { rescheduleAt: Math.max(Date.now() + 1_000, retry.nextAttemptAt) }
-    }
+    const pending = pendingRetryDelay(state)
+    if (pending) return pending
     const settings = await this.options.settings().catch(() => undefined)
     return {
       rescheduleAt: Date.now() + (this.options.turnExecution.isStreaming
@@ -209,6 +210,14 @@ export class ConversationTurnObservation {
         : (settings?.pollSeconds ?? 2) * 1000),
     }
   }
+}
+
+/** A pending resume has its own backoff; ambiguous or superseded retries poll normally. */
+function pendingRetryDelay(state: ConversationState | undefined): { rescheduleAt: number } | undefined {
+  const retry = state?.turnRetry
+  if (!retry || retry.turnID !== state.turnID || retry.promptedAt !== undefined ||
+    retry.supersededAt !== undefined || retry.delivery !== undefined) return undefined
+  return { rescheduleAt: Math.max(Date.now() + 1_000, retry.nextAttemptAt) }
 }
 
 function activeObservationTurn(state: ConversationState) {

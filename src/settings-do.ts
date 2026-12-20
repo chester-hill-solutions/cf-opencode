@@ -18,7 +18,7 @@ import { agentAccessStore } from "./agent-access-store"
 import { agentPreferencesRoute } from "./agent-preferences-route"
 import { vaultKeysResponse, vaultOrErrorResponse } from "./vault-access"
 import { prepareVaultRecords } from "./vault-records"
-import { credentialUse, readNamedSecret } from "./settings-credentials"
+import { credentialUseForSettings, readNamedSecret } from "./settings-credentials"
 import {
   isStoredUsageDate as validStoredDate,
   legacyUsageReservationOwner as legacyReservationOwner,
@@ -97,7 +97,7 @@ export class Settings extends DurableObject<Env> {
       const pathname = new URL(request.url).pathname
       if (pathname === "/github/code" || pathname === "/github/code/credential") return agentGithubCodeRoute(request, this.ctx, this.env)
       const response = pathname === "/credentials/use" && request.method === "POST"
-        ? await credentialUse(request, this.vaultOrError(), settingsVaultWorkspace(this.ctx.id.name), this.ctx)
+        ? await credentialUseForSettings({ request, vault: () => this.vaultOrError(), workspaceId: settingsVaultWorkspace(this.ctx.id.name), state: this.ctx, env: this.env })
         : await (providerSettingsRoute(request, this.ctx, this.env) ?? this.handle(request))
       if (settingsMutatesUsage(pathname, request.method)) await this.syncQuotaUsage().catch(() => undefined)
       return response

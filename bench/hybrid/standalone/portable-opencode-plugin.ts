@@ -1,10 +1,12 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { runApprovedTool } from "../../../runtime/opencode/repository-inspection/files.ts"
 import { Model, Plugin, Provider } from "../../../runtime/opencode/node_modules/@opencode/plugin/dist/promise/index.js"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { forwardPrivateWorkspaceRequest } from "../../../src/workspace-peer.ts"
 import { readBoundedJsonResponse } from "../../../src/http-json.ts"
 import { MAX_WORKSPACE_REQUEST_BYTES, WORKSPACE_TOOL_LIMITS } from "../../../src/workspace-file-limits.ts"
 import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-workspace-ownership.ts"
 import { nativeWriterTools, openCodeToolIdentity, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
@@ -256,11 +258,23 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
       name: "approved_read", description: "Read a fixed synthetic value", options: { codemode: true },
       input: { type: "object", properties: {}, additionalProperties: false },
       async execute(_input, context) {
-        await ctx.permission.assert({ action: "fixture.approve", resources: ["synthetic"], save: [],
+        const ask = () => ctx.permission.assert({ action: "fixture.approve", resources: ["synthetic"], save: [],
           sessionID: context.sessionID, agent: context.agent,
           source: { type: "tool", messageID: context.messageID, id: context.id } })
-        appendFileSync(eventState + "/calls", "approved\n")
-        return { content: "approved value" }
+        const approve = () => {
+          appendFileSync(eventState + "/calls", "approved\n")
+          return { content: "approved value" }
+        }
+        if (!existsSync(eventState + "/guarded")) {
+          await ask()
+          return approve()
+        }
+        const signal = context.signal
+        try { return await runApprovedTool(signal, ask, approve) }
+        catch (error) {
+          if (signal.aborted && error === signal.reason) appendFileSync(eventState + "/calls", "guard-denied\n")
+          throw error
+        }
       },
     }))
     return
@@ -269,11 +283,35 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
   const scoped: Parameters<ScopedToolPlugin["setup"]>[0] = { tool: { async transform(register) {
     await ctx.tool.transform(tools => register({ add: tool => tools.add(admissionPath ? tool : hostedTool(tool)) }))
   } } }
-  const store = await localLedger()
+  // Reopening a terminal session for observation must not claim the edit ledger.
+  async function openTools() {
+    const store = await localLedger()
+    try {
+      const owner = await openStandaloneWorkspaceOwnership(store)
+      return { store, owner, workspace: owner.guardWorkspace(workspace) }
+    } catch (error) {
+      await store.close()
+      throw error
+    }
+  }
+  let opening: ReturnType<typeof openTools> | undefined
+  let closed = false
+  function tools() {
+    if (closed) throw new Error("Workspace tools closed")
+    return opening ??= openTools()
+  }
+  async function close() {
+    closed = true
+    const active = await opening
+    if (!active) return
+    try { await active.owner.dispose() } finally { await active.store.close() }
+  }
   try {
     const workspacePlugin = createWorkspaceToolsPlugin({
       editTurnID: admissionPath ? undefined : editTurnID,
-      workspace, ledger: store.ledger, readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
+      workspace: { async fetch(request) { return (await tools()).workspace.fetch(request) } },
+      ledger: { async transaction(run) { return (await tools()).owner.ledger.transaction(run) } },
+      readPaths: nativeWriterEnabled ? ["README.md", "native-result.txt"] : ["README.md"], writePaths: ["README.md"],
       async operationID(call) {
         if (!admissionPath) {
           if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted session peer required")
@@ -301,6 +339,14 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
     await workspacePlugin.setup(scoped)
     if (nativeWriterEnabled) {
       if (!ownerOrigin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(ownerOrigin) || !ownerPeer) throw new Error("trusted native writer peer required")
+      const readWriter = async (requestID: string, sessionID: string, call: NativeToolCall, inspect?: true) => {
+        const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
+          method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
+          body: JSON.stringify({ requestID, sessionID, call, inspect }), redirect: "error", signal: AbortSignal.timeout(90_000),
+        })
+        if (!response.ok) throw new Error("standalone admission refused the native writer result")
+        return response.json()
+      }
       const nativePlugin = nativeWriterTools(() => ({
         async start(revisionID, call) {
           const response = await fetch(new URL("/private/session/native-writer/start", ownerOrigin), {
@@ -310,20 +356,14 @@ export default Plugin.define({ id: "portable-opencode-workspace-fixture", async 
           if (!response.ok) throw new Error("standalone admission refused the native writer start")
           return response.json()
         },
-        async wait(requestID, sessionID, call) {
-          const response = await fetch(new URL("/private/session/native-writer/result", ownerOrigin), {
-            method: "POST", headers: { authorization: "Bearer " + ownerPeer, "content-type": "application/json" },
-            body: JSON.stringify({ requestID, sessionID, call }), redirect: "error", signal: AbortSignal.timeout(90_000),
-          })
-          if (!response.ok) throw new Error("standalone admission refused the native writer result")
-          return response.json()
-        },
+        wait: readWriter,
+        inspect: (requestID, sessionID, call) => readWriter(requestID, sessionID, call, true),
       }))
       await nativePlugin.setup(scoped)
     }
   } catch (error) {
-    await store.close()
+    await close()
     throw error
   }
-  return () => store.close()
+  return close
 } })

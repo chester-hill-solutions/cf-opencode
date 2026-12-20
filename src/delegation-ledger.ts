@@ -1,7 +1,10 @@
 import type { KeyValueStorage } from "./state"
-import type { TrustedCaller } from "./caller-context"
+import { canonicalJson } from "./accountability/canonical"
+import { isApiKeyCaller, type TrustedCaller } from "./caller-context"
 import { DELEGATION_POLICY_REVISION, type DelegationEnvelope } from "./delegation"
 import { hasList } from "./list-storage"
+import { parseConversationKey } from "./tenancy"
+import type { TurnRecord } from "./turns"
 
 /**
  * Append-only delegation record owned by the Conversation DO.
@@ -176,6 +179,36 @@ export function parseDelegationRecord(value: unknown, turnID?: string): Delegati
   return turnID === undefined || value.turnID === turnID ? value : undefined
 }
 
+/** Bind retained issuance to the actual turn and conversation executor before projecting it. */
+function matchesRetainedIssuance(record: DelegationRecord, turn: TurnRecord): boolean {
+  return record.turnID === turn.id && record.digest === turn.digest && record.issuedAt === turn.acceptedAt &&
+    record.delegationID === delegationIDForTurn(turn.id)
+}
+
+function matchesRetainedAuthority(record: DelegationRecord): boolean {
+  return record.policyRevision.schemaVersion === 1 && record.policyRevision.id === DELEGATION_POLICY_REVISION &&
+    record.authority.actorKind === "api_key" && record.authority.directorClaim === "not_claimed" &&
+    record.authority.delegationChain === "unsupported_pending_G1_805" && isApiKeyCaller(record.actor) &&
+    canonicalJson(record.actor) === canonicalJson(record.issuer)
+}
+
+function matchesRecipientScope(record: DelegationRecord): boolean {
+  const actorScope = record.actor.scope
+  return record.recipient.scopeKind === actorScope?.kind && record.recipient.tenantID === actorScope?.tenantID &&
+    (actorScope?.kind !== "agent" || record.recipient.agentID === actorScope.agentID)
+}
+
+function matchesExecutorConversation(record: DelegationRecord): boolean {
+  const recipientAgent = parseConversationKey(record.conversation)
+  return record.recipient.conversation === record.conversation &&
+    recipientAgent !== undefined && recipientAgent.tenantID === record.recipient.tenantID && recipientAgent.agentID === record.recipient.agentID
+}
+
+export function delegationRecordMatchesTurn(record: DelegationRecord, turn: TurnRecord): boolean {
+  return matchesRetainedIssuance(record, turn) && matchesRetainedAuthority(record) &&
+    matchesRecipientScope(record) && matchesExecutorConversation(record)
+}
+
 function validEventHeader(value: Record<string, unknown>): boolean {
   if (value.schemaVersion !== 1) return false
   if (typeof value.eventID !== "string") return false
@@ -203,6 +236,16 @@ export function parseDelegationEvent(value: unknown): DelegationEvent | undefine
 export async function readDelegationRecord(storage: KeyValueStorage | undefined, turnID: string): Promise<DelegationRecord | undefined> {
   if (!storage) return undefined
   return parseDelegationRecord(await storage.get(delegationRecordKey(turnID)), turnID)
+}
+
+/** A reader cannot replace the issuing principal by substituting both actor fields. */
+export async function readIssuedDelegation(storage: KeyValueStorage | undefined, turnID: string) {
+  if (!storage) return
+  const record = await readDelegationRecord(storage, turnID)
+  if (!record) return
+  const expected = issuedDelegationEvent(record)
+  const issued = await storage.get(eventKey(turnID, expected.at, expected.eventID))
+  return issued && canonicalJson(issued) === canonicalJson(expected) ? record : undefined
 }
 
 export async function deleteDelegationRecord(storage: KeyValueStorage, record: DelegationRecord): Promise<void> {

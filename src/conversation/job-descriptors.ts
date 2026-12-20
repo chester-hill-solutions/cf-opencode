@@ -17,6 +17,8 @@ export interface ConversationJobPayload {
   dueAt?: number
   /** Optional reason for telemetry and narrowly scoped recovery. */
   reason?: string
+  /** Bounded count of unresolved receipt observations for one dispatched hold. */
+  unknownRetries?: number
 }
 
 interface ConversationJobIntent {
@@ -50,7 +52,7 @@ const OWNER_FIELDS = [
   "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
 ] as const
 
-export function conversationJobDescriptor(kind: ConversationJobKind) {
+export function conversationJobDescriptor<K extends ConversationJobKind>(kind: K) {
   return JOBS[kind]
 }
 
@@ -67,6 +69,7 @@ export function parseConversationJobPayload(value: unknown): ConversationJobPayl
     ...parseAutomationPayload(raw),
     ...(validEpoch(raw.dueAt) ? { dueAt: raw.dueAt } : {}),
     ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
+    ...(validEpoch(raw.unknownRetries) ? { unknownRetries: raw.unknownRetries } : {}),
   }
 }
 

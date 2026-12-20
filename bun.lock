@@ -10,10 +10,11 @@
         "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
         "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
         "@chester-hill-solutions/auth-d1": "./tools/vendor/chester-hill-solutions-auth-d1-0.11.1.tgz",
-        "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.4.0.tgz",
+        "@chester-hill-solutions/credential-broker": "./tools/vendor/chester-hill-solutions-credential-broker-0.1.2.tgz",
+        "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.5.2.tgz",
         "@chester-hill-solutions/encoding": "./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",
         "@chester-hill-solutions/telemetry": "./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz",
-        "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.9.0.tgz",
+        "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.11.0.tgz",
         "@modelcontextprotocol/sdk": "1.32.2",
         "@modelcontextprotocol/server": "2.4.0",
         "@opencode/client": "2.6.4",
@@ -84,8 +85,10 @@
   "overrides": {
     "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
     "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
+    "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.5.2.tgz",
     "@chester-hill-solutions/encoding": "./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",
     "@chester-hill-solutions/telemetry": "./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz",
+    "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.11.0.tgz",
   },
   "packages": {
     "@aboiteau/ui": ["@aboiteau/ui@workspace:packages/ui"],
@@ -176,7 +179,9 @@
 
     "@chester-hill-solutions/auth-d1": ["@chester-hill-solutions/auth-d1@./tools/vendor/chester-hill-solutions-auth-d1-0.11.1.tgz", { "dependencies": { "@chester-hill-solutions/auth": "0.16.0", "@chester-hill-solutions/telemetry": "0.1.0" }, "peerDependencies": { "@better-auth/cimd": "^1.7.26", "@better-auth/drizzle-adapter": "^1.7.26", "@better-auth/mcp": "^1.7.26", "@better-auth/oauth-provider": "^1.7.26", "better-auth": "^1.7.26", "drizzle-orm": "^0.45.0" }, "optionalPeers": ["@better-auth/cimd", "@better-auth/mcp", "@better-auth/oauth-provider"] }, "sha512-Fu2YFTrVjuwQG5DaCNgAlt6N8ELMgeWl+9URzO3iSqxUtEOLGmhqwSkEil1KdgvvFg5qpF/1eBF/oB6I/gizVw=="],
 
-    "@chester-hill-solutions/credential-catalog": ["@chester-hill-solutions/credential-catalog@./tools/vendor/chester-hill-solutions-credential-catalog-0.4.0.tgz", { "dependencies": { "@opentelemetry/api": "1.9.0" } }, "sha512-un9BShUOgDhkF6+hc4cucT7TjqJKMU2mgjyub/cOdvcDZcT2rh6gLMfaBNGplPOfzWgzGBaSHKwHRUt281uomA=="],
+    "@chester-hill-solutions/credential-broker": ["@chester-hill-solutions/credential-broker@./tools/vendor/chester-hill-solutions-credential-broker-0.1.2.tgz", { "dependencies": { "@chester-hill-solutions/credential-catalog": "0.5.2", "@chester-hill-solutions/telemetry": "0.1.0", "@chester-hill-solutions/vault": "0.11.0" } }, "sha512-BXxTcU1bmBLk20i57PRgFi14tVoyOaFiiqqYQxpKoANewVUdZnSqNWBCcl3f8mw3Mo3hJMHfXgiWF1lg+3soYA=="],
+
+    "@chester-hill-solutions/credential-catalog": ["@chester-hill-solutions/credential-catalog@./tools/vendor/chester-hill-solutions-credential-catalog-0.5.2.tgz", { "dependencies": { "@chester-hill-solutions/telemetry": "0.1.0", "@opentelemetry/api": "1.9.0" } }, "sha512-nVNWNtmwpKBi2b1AYp6YVUnj0kknmSTaeFgYbqTJ4/3weYYGzL6sGZgN5LFFtaNcmPPu+DzYTUKwp+xCRDZ+Rw=="],
 
     "@chester-hill-solutions/encoding": ["@chester-hill-solutions/encoding@./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz", {}, "sha512-cRNthi3xt+GedIZuM25HZBeW6jGY9CBaEUbvX1zQoUhu3ol77N+pPT7TH1wI9S+G/0nXrjBOVQJFOWT6vWRAvw=="],
 
@@ -184,7 +189,7 @@
 
     "@chester-hill-solutions/telemetry": ["@chester-hill-solutions/telemetry@./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz", { "dependencies": { "@opentelemetry/api": "^1.9.0" } }, "sha512-izmx1hM7LgQ4NmjmfY4usOV7h4y0tcsieqKEfjjWbNrtOJO0YgTJdQe0bKU1jYhjjCdAIfPGLKGnDTI9PdY5Kw=="],
 
-    "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.9.0.tgz", { "dependencies": { "@chester-hill-solutions/encoding": "0.1.0", "@chester-hill-solutions/telemetry": "0.1.0", "@opentelemetry/api": "1.9.0" }, "peerDependencies": { "drizzle-orm": "^0.45.0" }, "optionalPeers": ["drizzle-orm"] }, "sha512-nv+fFoQvXsmi11kawBoRpwJSnX0ak65/WXgmd6rH8i/JOuH4BKJqYx9sjZB/7wKU/yUxTtybkLFgaJygFHnAIQ=="],
+    "@chester-hill-solutions/vault": ["@chester-hill-solutions/vault@./tools/vendor/chester-hill-solutions-vault-0.11.0.tgz", { "dependencies": { "@chester-hill-solutions/encoding": "0.1.0", "@chester-hill-solutions/telemetry": "0.1.0", "@opentelemetry/api": "1.9.0" } }, "sha512-IJftSEBl1JiYKFDcvLMQCBQtE1deY5BqO9tjTvCdKNyNtNFugJevmwUyQ7ULawmHb8r8DMtM4sI+JVkl8JSoBw=="],
 
     "@cloudflare/kv-asset-handler": ["@cloudflare/kv-asset-handler@0.5.1", "", {}, "sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww=="],
 

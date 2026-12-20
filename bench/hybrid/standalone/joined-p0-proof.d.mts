@@ -4,9 +4,23 @@ export interface JoinedP0Proof {
   binding: Record<string, unknown>
   selection: { operationID: string; parentRevision: string; revisionID: string }
   headAfterAdvance: string
+  publication: { operationID: string; generation: number; attempts: number }
+  promptDispatches: number
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
+  codingDecision: JoinedP0Proof["selection"] & {
+    approvalSHA256: string; turnID: string
+    verdict: string; reviewer: string; grantsAuthority: false; changedCriteriaRefused: true
+    changedBytesRefused: true; revokedVerifierRefused: true; historicalRevision: true; historicalVerdict: string
+  }
+  independentRead: {
+    authorized: true; selectedRevision: string; laterRevision: string; originalBytesMatch: true
+    foreignDenied: true; revokedDenied: true; wrongScopeDenied: true; deniedRawReads: 0
+    authorizedReadsBeforeVerdict: number; noDispatchOrWrite: true
+  }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
+    settlement: { operationID: string; costUSD: number; date: string; sourceID: string }
+    git: { base: string; tree: string; patch: string }
     identityRefusals: string[]; freshProcess: boolean
   }
   fencing: {

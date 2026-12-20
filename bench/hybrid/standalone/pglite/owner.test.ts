@@ -1,12 +1,50 @@
 import { expect, test } from "bun:test"
 import { mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
-import type { PGlite } from "@electric-sql/pglite"
+import { PGlite } from "@electric-sql/pglite"
 import { start } from "./journal/contender"
-import { admission, locked, migrate } from "./owner"
+import { admission, locked, migrate, withVerifiedFixture } from "./owner"
 import { other, scope, stateOf, type Snapshot } from "./pair-store"
 import { pair } from "./snapshot/store"
 
 const script = import.meta.dir + "/owner.ts"
+
+test("PGlite refuses aliased revisions and incomplete v2 schemas before callbacks or migration no-op", async () => {
+  async function rejected(schema: string) {
+    const db = new PGlite()
+    try {
+      await db.exec("CREATE TABLE fixture(marker text PRIMARY KEY); INSERT INTO fixture VALUES ('fixture')")
+      await db.exec("CREATE TABLE owners(scope text PRIMARY KEY, generation int NOT NULL)")
+      await db.exec("INSERT INTO owners VALUES ('conversation-one',1)")
+      await db.exec(schema)
+      let entered = false
+      await expect(withVerifiedFixture(db, "fixture", async () => { entered = true })).rejects.toThrow("Unsupported schema")
+      expect(entered).toBe(false)
+      await expect(migrate(db)).rejects.toThrow("Unsupported schema")
+    } finally { await db.close() }
+  }
+
+  await rejected("CREATE TABLE revisions(version int PRIMARY KEY); INSERT INTO revisions VALUES (1),(2)")
+  await rejected(
+    "CREATE TABLE revisions(version int PRIMARY KEY); INSERT INTO revisions VALUES (1),(2); CREATE TABLE migrated(wrong text NOT NULL)",
+  )
+  await rejected("CREATE TABLE revisions(version text PRIMARY KEY); INSERT INTO revisions VALUES ('1,2')")
+
+  const db = new PGlite()
+  try {
+    await db.exec(`
+      CREATE TABLE fixture(marker text PRIMARY KEY); INSERT INTO fixture VALUES ('fixture');
+      CREATE TABLE owners(scope text PRIMARY KEY, generation int NOT NULL);
+      INSERT INTO owners VALUES ('conversation-one',1);
+      CREATE TABLE revisions(version int PRIMARY KEY); INSERT INTO revisions VALUES (1)`)
+    expect(await migrate(db)).toBe(true)
+    expect(await withVerifiedFixture(db, "fixture", migrate)).toBe(false)
+    await db.exec("DELETE FROM migrated")
+    await expect(withVerifiedFixture(db, "fixture", migrate)).rejects.toThrow("Unsupported schema")
+    await db.exec("INSERT INTO migrated VALUES ('conversation-one'); ALTER TABLE migrated DROP CONSTRAINT migrated_scope_fkey")
+    await expect(withVerifiedFixture(db, "fixture", migrate)).rejects.toThrow("Unsupported schema")
+    await expect(migrate(db)).rejects.toThrow("Unsupported schema")
+  } finally { await db.close() }
+}, 30_000)
 
 async function race(root: string, marker: string) {
   const candidates = [start(root, "race", script), start(root, "race", script)]
@@ -132,4 +170,27 @@ test.skipIf(process.platform !== "linux")("PGlite: one writer, interrupted upgra
       throw new Error("Admitted an incompatible schema")
     })).rejects.toThrow("Unsupported schema")
   } finally { rmSync(root, { recursive: true, force: true }) }
+}, 90_000)
+
+test.skipIf(process.platform !== "linux")("PGlite: reconcile a committed but unacknowledged receipt and wake after owner loss", async () => {
+  const root = mkdtempSync("/tmp/port-journal-")
+  const marker = crypto.randomUUID()
+  writeFileSync(root + "/marker", marker, { flag: "wx", mode: 0o600 })
+  const child = start(root, "ambiguous", script)
+  try {
+    expect(await child.next()).toEqual({ ready: true })
+    writeFileSync(root + "/go", "", { flag: "wx", mode: 0o600 })
+    const committed = await child.next()
+    expect(committed).toEqual({ committed: true, pid: expect.any(Number) })
+    expect(await child.stop()).toBe("SIGKILL")
+
+    // The successor discovers the missed wake from storage alone. Reopening
+    // again must yield the same one pair, including the untouched peer scope.
+    const expected = pair(Number(committed.pid))
+    await locked(root, marker, false, db => verifyPair(db, 1, expected))
+    await locked(root, marker, false, db => verifyPair(db, 1, expected))
+  } finally {
+    await child.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
 }, 90_000)

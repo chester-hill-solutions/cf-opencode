@@ -34,7 +34,13 @@ function fixtureOptions(directory: string): StandaloneSessionAdmissionOptions {
   return {
     conversationID, stateDirectory: directory, workspaceDirectory: directory,
     openCode: {
-      async createSession() { return { id: "ses_fixture" } },
+      async createSession() {
+        if (mode === "offline") {
+          appendFileSync(join(directory, "starts"), "start\n")
+          throw new Error("offline runtime unavailable")
+        }
+        return { id: "ses_fixture" }
+      },
       async getSession(id) { return { id } },
       async context(sessionID) {
         if (mode !== "receipt") return []
@@ -192,7 +198,9 @@ async function activationRace(directory: string) {
   // Close while the accepted prompt is still waiting for its reply. Reopen
   // over the ambiguous hold and replace the wake before returning that reply.
   const closing = first.close()
-  const reopened = await openStandaloneSessionAdmission(options)
+  const [reopened, peer] = await Promise.all([
+    openStandaloneSessionAdmission(options), openStandaloneSessionAdmission(options),
+  ])
   await closing
   await reopened.startup
   const inspector = await openStandaloneConversationStorage(directory, conversationID)
@@ -206,13 +214,14 @@ async function activationRace(directory: string) {
   const staleProgress = await first.startup
   await first.close()
   const status = await reopened.status()
-  const preserved = replacement && replacement.token !== observation.token && (await jobs.next())?.token === replacement.token
+  const staleAck = await jobs.acknowledge(observation.kind, observation.token)
   const staleRequest = (await first.message(request)).status
   await inspector.close()
   await reopened.close()
   console.log(JSON.stringify({
     shared: first === second, fresh: first !== reopened, receipts, otherStatus, otherPrompts,
-    staleProgress, staleRequest, status, preserved, lateDeliveries: deliveries - beforeRelease,
+    staleProgress, staleRequest, status, staleAck, sharedReplacement: reopened === peer,
+    replaced: observation.token !== replacement?.token, replacement, lateDeliveries: deliveries - beforeRelease,
   }))
 }
 

@@ -1,5 +1,11 @@
+import { makeClient } from "../src/opencode"
+import type { ReleaseUsageInput } from "../src/settings-reservations"
+import { WORKSPACE_LIFECYCLE_OWNER_KEY } from "../scripts/standalone-workspace-lifecycle"
+import { input, sessionMessages } from "./fixtures/fetch-session"
+import { usageLogResponse } from "../test/helpers/usage-log"
+import { assertNoAccountingWrite, qualificationLedger } from "../test/helpers/qualification-ledger"
 import { expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
@@ -89,7 +95,7 @@ test("standalone Settings authority requires a current fence and refuses stale g
     for (const invalid of ["", "0:x", "1:", "01:x", "1:a b", "1:a:b"]) expect(parseLedgerFence(invalid)).toBeUndefined()
 
     const settings = standaloneSettingsHandle(ledger, {})
-    const firstActivation = createSettingsActivation(() => true)
+    const firstActivation = createSettingsActivation("provider-call-1", () => true)
     activations.push(firstActivation)
     const owner = { conversationID: "provider-call-1", reservationID: "call-1" }
     const retiredToken = formatLedgerFence(retired)
@@ -124,7 +130,7 @@ test("standalone Settings authority requires a current fence and refuses stale g
     expect(ledger.fence.ownerNonce).not.toBe(retired.ownerNonce)
     const current = standaloneSettingsHandle(ledger, {})
     const currentToken = formatLedgerFence(ledger.fence)
-    const currentActivation = createSettingsActivation(() => true)
+    const currentActivation = createSettingsActivation(owner.conversationID, () => true)
     activations.push(currentActivation)
     const usage = usageBody({ ...owner, date: grant.date })
 
@@ -136,7 +142,7 @@ test("standalone Settings authority requires a current fence and refuses stale g
     expect(await rows(ledger)).toEqual(heldRows)
 
     const staleCalls: CallOptions[] = [
-      { body: reserveBody("provider-other", "other-call"), fence: retiredToken },
+      { body: reserveBody(owner.conversationID, "other-call"), fence: retiredToken },
       { body: usage, fence: retiredToken },
       { body: { ...owner, date: grant.date }, fence: retiredToken },
       { fence: retiredToken },
@@ -187,7 +193,8 @@ test("standalone Settings authority requires a current fence and refuses stale g
 test("fenced broker holds contend on one budget and retain uncertainty without duplicate charge", async () => {
   const directory = await mkdtemp(join(tmpdir(), "standalone-settings-budget-"))
   let ledger: Ledger | undefined
-  const activation = createSettingsActivation(() => true)
+  const firstOwner = createSettingsActivation("provider-one", () => true)
+  const secondOwner = createSettingsActivation("provider-two", () => true)
   try {
     await provisionStandaloneConversationStorage(directory)
     ledger = await openStandaloneConversationStorage(directory, "tenant:acme:agent:budget")
@@ -197,14 +204,15 @@ test("fenced broker holds contend on one budget and retain uncertainty without d
     const one = { conversationID: "provider-one", reservationID: "call-one", date: "" }
     const two = { conversationID: "provider-two", reservationID: "call-two", date: "" }
     const [first, second] = await Promise.all([
-      call(settings, "/usage/reserve", { body: reserveBody(one.conversationID, one.reservationID), fence: token, activation: activation.token }),
-      call(settings, "/usage/reserve", { body: reserveBody(two.conversationID, two.reservationID), fence: token, activation: activation.token }),
+      call(settings, "/usage/reserve", { body: reserveBody(one.conversationID, one.reservationID), fence: token, activation: firstOwner.token }),
+      call(settings, "/usage/reserve", { body: reserveBody(two.conversationID, two.reservationID), fence: token, activation: secondOwner.token }),
     ])
     expect([first.status, second.status].sort()).toEqual([200, 429])
     const winner = first.status === 200
       ? { owner: one, response: first, loser: second }
       : { owner: two, response: second, loser: first }
     expect(await winner.loser.json()).toMatchObject({ code: "budget_exceeded", budgetUSD: holdCostUSD, reservedUSD: holdCostUSD, spentUSD: 0 })
+    const activation = first.status === 200 ? firstOwner : secondOwner
     const grant = await winner.response.json() as { date: string }
     winner.owner.date = grant.date
     const heldRows = await rows(ledger)
@@ -232,7 +240,8 @@ test("fenced broker holds contend on one budget and retain uncertainty without d
     })).status).toBe(200)
     expect(withoutUsageClock(await rows(ledger))).toEqual(withoutUsageClock(settled))
   } finally {
-    activation.retire()
+    firstOwner.retire()
+    secondOwner.retire()
     await ledger?.close().catch(() => {})
     await rm(directory, { recursive: true, force: true })
   }
@@ -242,7 +251,7 @@ test("fence request wrapper preserves string and Request headers and admission s
   const directory = await mkdtemp(join(tmpdir(), "standalone-settings-admission-"))
   let ledger: Ledger | undefined
   let session: StandaloneSessionAdmission | undefined
-  const activation = createSettingsActivation(() => true)
+  const activation = createSettingsActivation("test", () => true)
   try {
     await provisionStandaloneConversationStorage(directory)
     ledger = await openStandaloneConversationStorage(directory, "tenant:acme:agent:admission")
@@ -345,14 +354,14 @@ test("activation retirement during a Settings transaction rolls back reserve, us
       afterWrite = onWrite
       try { return await invoke() } finally { afterWrite = undefined }
     }
-    const retirable = () => {
+    const retirable = (conversationID = "provider-race-usage") => {
       let live = true
-      const activation = createSettingsActivation(() => live)
+      const activation = createSettingsActivation(conversationID, () => live)
       activations.push(activation)
       return { activation, retire: () => { live = false; activation.retire() } }
     }
 
-    const reserveRace = retirable()
+    const reserveRace = retirable("provider-race-reserve")
     const reserveOwner = { conversationID: "provider-race-reserve", reservationID: "race-reserve" }
     const reserveResponse = await duringWrite(reserveRace.retire, () => call(settings, "/usage/reserve", {
       body: reserveBody(reserveOwner.conversationID, reserveOwner.reservationID),
@@ -391,5 +400,146 @@ test("activation retirement during a Settings transaction rolls back reserve, us
     for (const activation of activations) activation.retire()
     await ledger?.close().catch(() => {})
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+function restoredObservation(workspace: string, prompts: string[], created: number) {
+  const entered = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  const client = makeClient(async url => {
+    const path = new URL(url instanceof Request ? url.url : url).pathname
+    if (path.endsWith("/permission")) return Response.json({ data: [] })
+    const messages = sessionMessages("acme", prompts[0] ?? "missing").map(row => ({ ...row, time: { created } }))
+    if (path.endsWith("/context")) return Response.json({ data: messages })
+    if (!path.endsWith("/log")) throw new Error("Unexpected session read")
+    entered.resolve()
+    await resume.promise
+    return usageLogResponse(url, "ses_fence", messages)
+  })
+  return { entered, resume, observation: {
+    client: () => client,
+    verifyWorkspace: async () => await readFile(join(workspace, "version"), "utf8") === "restored",
+  } }
+}
+
+function accountingTap(ledger: Ledger, loseUsage = false) {
+  const authority = standaloneSettingsHandle(ledger)
+  const posts: { url: string; headers: Headers; body: string }[] = []
+  const settings: SettingsHandle = {
+    async fetch(input, init) {
+      const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
+      if (request.method === "POST") posts.push({ url: request.url, headers: request.headers, body: await request.clone().text() })
+      const response = await authority.fetch(request)
+      if (loseUsage && response.ok && new URL(request.url).pathname === "/usage") {
+        throw new Error("lost usage acknowledgement")
+      }
+      return response
+    },
+  }
+  return { settings, authority, posts }
+}
+
+async function rejectedWrites(current: ReturnType<typeof accountingTap>, report: { body: string }, owner: ReleaseUsageInput,
+  { headers, code }: { headers: Headers; code: string }) {
+  for (const [path, body] of [["/usage/release", JSON.stringify(owner)], ["/usage", report.body]] as const) {
+    const response = await current.authority.fetch("https://settings" + path, { method: "POST", body, headers })
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ code })
+  }
+}
+
+function assertReconciliation(current: ReturnType<typeof accountingTap>, report: { body: string }, owner: ReleaseUsageInput) {
+  expect(current.posts.map(row => new URL(row.url).pathname)).toEqual(["/usage", "/usage/release"])
+  expect(current.posts[0]?.body).toEqual(report.body)
+  expect(JSON.parse(current.posts[1]?.body ?? "null")).toEqual(owner)
+}
+
+test("workspace replacement preserves an unacknowledged charge and fences settlement by restored owner", async () => {
+  const root = await mkdtemp(join(tmpdir(), "restore-accounting-"))
+  const workspace = join(root, "workspace")
+  const scope = "tenant:acme:agent:restore"
+  const conversationID = scope + ":chan:original"
+  const prompts: string[] = []
+  const created = Date.now()
+  const old = restoredObservation(workspace, prompts, created)
+  let ledger: Ledger | undefined
+  let session: StandaloneSessionAdmission | undefined
+  let peer: StandaloneSessionAdmission | undefined
+  let actor: Ledger | undefined
+  const recovered = restoredObservation(workspace, prompts, created)
+  const open = (tap: ReturnType<typeof accountingTap>, log: typeof old) => {
+    const options = sessionOptions(root, conversationID, tap.settings)
+    return openStandaloneSessionAdmission({ ...options, workspaceDirectory: workspace, observation: log.observation,
+      openCode: { ...options.openCode, async prompt(_id, _text, options) {
+        prompts.push(options.id)
+        return { accepted: true }
+      } } })
+  }
+  try {
+    await provisionStandaloneConversationStorage(root)
+    await mkdir(workspace)
+    await writeFile(join(workspace, "version"), "original")
+    ledger = await openStandaloneConversationStorage(root, scope)
+    await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+    const previous = accountingTap(ledger, true)
+    session = await open(previous, old)
+    await session.startup
+    expect((await session.message(input)).status).toBe(200)
+    const hold = await ledger.storage.get<ReleaseUsageInput>("reservation:" + conversationID)
+    if (!hold) throw new Error("missing original reservation")
+    const owner = { conversationID, reservationID: hold.reservationID, date: hold.date }
+    old.resume.resolve()
+    await session.observe()
+    const report = previous.posts.find(row => row.url.endsWith("/usage"))
+    if (!report) throw new Error("missing usage report")
+    const before = new Map(await rows(ledger))
+    qualificationLedger(before, owner, "reported", "ses_fence")
+    const retired = ledger.fence
+    await session.close()
+    await ledger.close()
+    await rename(workspace, join(root, "discarded"))
+    await mkdir(workspace)
+    await writeFile(join(workspace, "version"), "restored")
+    ledger = await openStandaloneConversationStorage(root, scope)
+    expect(ledger.fence.generation).toBe(retired.generation + 1)
+    expect(ledger.fence.ownerNonce).not.toBe(retired.ownerNonce)
+    const current = accountingTap(ledger)
+    session = await open(current, recovered)
+    await session.startup
+    const observing = session.observe()
+    await Promise.race([recovered.entered.promise, observing.then(() => { throw new Error("missing reconciliation") })])
+    actor = await openStandaloneConversationStorage(root, conversationID)
+    expect(await actor.storage.get(WORKSPACE_LIFECYCLE_OWNER_KEY)).toMatchObject({ ...ledger.fence, state: "active" })
+    assertNoAccountingWrite(before, new Map(await rows(ledger)))
+    await rejectedWrites(current, report, owner, { headers: report.headers, code: "activation_retired" })
+    assertNoAccountingWrite(before, new Map(await rows(ledger)))
+    const sibling = accountingTap(ledger)
+    peer = await openStandaloneSessionAdmission(sessionOptions(root, scope + ":chan:peer", sibling.settings))
+    await peer.startup
+    expect((await peer.message(input)).status).toBe(200)
+    const pending = await rows(ledger)
+    const headers = sibling.posts[0]?.headers
+    if (!headers) throw new Error("missing peer activation")
+    await rejectedWrites(current, report, owner, { headers, code: "activation_owner_mismatch" })
+    expect(await rows(ledger)).toEqual(pending)
+    recovered.resume.resolve()
+    await observing
+    expect(await (await session.replay(input)).json()).toMatchObject({ replayed: true,
+      turn: { state: "completed", accounting: { state: "settled" } } })
+    expect(prompts).toEqual(["msg_" + owner.reservationID])
+    assertReconciliation(current, report, owner)
+    const settled = new Map(await rows(ledger))
+    const peerKey = "reservation:" + scope + ":chan:peer"
+    expect(settled.get(peerKey)).toEqual(expect.objectContaining({ conversationID: scope + ":chan:peer" }))
+    expect(settled.get(peerKey)).toEqual(new Map(pending).get(peerKey))
+    settled.delete(peerKey)
+    qualificationLedger(settled, owner, "settled", "ses_fence")
+  } finally {
+    recovered.resume.resolve()
+    await peer?.close()
+    await session?.close()
+    await actor?.close()
+    await ledger?.close()
+    await rm(root, { recursive: true, force: true })
   }
 })

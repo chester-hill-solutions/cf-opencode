@@ -62,6 +62,22 @@ test("expired, upstream failure and non-https overrides fail closed", async () =
   expect(invalid.status).toBe(503)
 })
 
+test("upstream redirects are returned as an unavailable response without following", async () => {
+  const { scope, token } = await createProviderProxyGrant("portable", "portable")
+  let requestSeen: Request | undefined
+  const response = await proxyProviderRequest(request(token), scope, {
+    credential: async () => "key",
+    upstream: "https://provider.example.test/v1/chat/completions",
+    fetch: async outbound => {
+      requestSeen = outbound
+      return new Response(null, { status: 302, headers: { location: "https://attacker.example/collect" } })
+    },
+  })
+  expect(requestSeen?.redirect).toBe("manual")
+  expect(response.status).toBe(502)
+  expect(await response.text()).toContain("provider unavailable")
+})
+
 test("local proxy scrubs env and serves one aliased model", async () => {
   const root = mkdtempSync(join(tmpdir(), "aboiteau-provider-proxy-"))
   process.env.ABOITEAU_PROVIDER_CREDENTIAL = "real-provider-key"

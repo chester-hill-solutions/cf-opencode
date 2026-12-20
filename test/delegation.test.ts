@@ -1,99 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { mcpRoute } from "../src/mcp"
-import type { Env } from "../src/env"
-import { defaultConversationKey, defaultTenantKey, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { defaultTenantKey, issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { ConversationStore } from "../src/state"
 import { exportDelegationLedger, pruneExpiredDelegationRecords } from "../src/delegation-ledger"
 import { recordAnswerReceipt } from "../src/conversation/answer-receipts"
-import { answerStorage, deferred, installRuntime, patchState, storageSnapshot } from "./helpers/delegation-fixture"
-
-const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext
-const allCaps = ["conversations:read", "conversations:submit", "conversations:control"] as const
-
-function runtime(overrides: Partial<Env> = {}): Env {
-  return {
-    MCP_ENABLED: "1",
-    OPERATOR_TOKEN: "test-token",
-    CONVERSATION: env.CONVERSATION,
-    SETTINGS: env.SETTINGS,
-    TENANCY: env.TENANCY,
-    ...overrides,
-  } as unknown as Env
-}
-
-function rpc(body: unknown, token?: string, url = "https://harness.test/mcp") {
-  return new Request(url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
-  })
-}
-
-async function rpcResult(response: Response) {
-  const raw = await response.text()
-  expect(response.status, raw).toBe(200)
-  return JSON.parse(raw.split("\n").find(line => line.startsWith("data: "))?.slice(6) ?? raw).result as {
-    isError?: boolean
-    structuredContent?: Record<string, unknown>
-    content?: { text?: string }[]
-  }
-}
-
-type ToolReply =
-  | { kind: "error"; status: number; body: Record<string, unknown> }
-  | { kind: "result"; status: 200; result: { isError?: boolean; structuredContent?: Record<string, unknown>; content?: { text?: string }[] } }
-
-async function mcpTool(token: string, name: string, args: object, overrides: Partial<Env> = {}): Promise<ToolReply> {
-  const response = await mcpRoute(rpc({
-    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args },
-  }, token), runtime(overrides), ctx) as Response
-  if (response.status !== 200) return { kind: "error", status: response.status, body: await response.json() as Record<string, unknown> }
-  return { kind: "result", status: 200, result: await rpcResult(response) }
-}
-
-function toolText(reply: ToolReply): string {
-  if (reply.kind === "error") return JSON.stringify(reply.body)
-  return reply.result.content?.[0]?.text ?? JSON.stringify(reply.result)
-}
-
-function toolValue(reply: ToolReply): Record<string, unknown> {
-  if (reply.kind === "error" || reply.result.isError) throw new Error("tool failed: " + toolText(reply))
-  return reply.result.structuredContent ?? {}
-}
-
-function http(conv: string, token: string, path: string): Promise<Response> {
-  return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(conv)}${path}`, {
-    headers: { authorization: `Bearer ${token}` },
-  })
-}
-
-function post(conv: string, token: string, path: string, body: unknown): Promise<Response> {
-  return SELF.fetch(`https://harness.test/api/conversations/${encodeURIComponent(conv)}${path}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  })
-}
-
-function conversation(name: string): string {
-  return defaultConversationKey(`delegation:${name}:${crypto.randomUUID()}`)
-}
-
-const goal = "Prepare the fixture report"
-const delegation = {
-  version: 1,
-  goal,
-  context: [{ kind: "file", reference: "notes/fixture.md", content: "Synthetic notes" }],
-  constraints: ["No network"],
-  acceptanceCriteria: ["Report lists two items"],
-  workspace: { class: "disposable" },
-  policy: { actionGrants: ["read", "test"] },
-}
+import { answerStorage, bindRuntime, deferred, allCaps, conversation, ctx, delegation, goal, http, mcpTool, post, rpc, runtime, toolText, toolValue, installRuntime, patchState, storageSnapshot } from "./helpers/delegation-fixture"
 
 describe("structured delegation submit", () => {
   it("returns a durable queued turn and safe handle immediately without session or container work", async () => {
@@ -146,6 +58,54 @@ describe("structured delegation submit", () => {
     })])
   }, 15_000)
 
+  it("omits causal delegation projection when retained issuance disagrees with the recovered turn", async () => {
+    const conv = conversation("retained-identity")
+    const token = await defaultTenantKey(env)
+    const submitted = toolValue(await mcpTool(token, "submit", {
+      conversation: conv, text: goal, idempotencyKey: "retained-identity-1", delegation,
+    }))
+    const turnID = (submitted.turn as { id: string }).id
+    const original = (await storageSnapshot(conv, turnID)).record
+    if (!original) throw new Error("missing retained issuance")
+    const other = { ...(original.actor as object), id: "other-issuer" }
+    const substitutions = [
+      { ...original, actor: other, issuer: other },
+      { ...original, digest: "substituted-digest" },
+      { ...original, issuedAt: Number(original.issuedAt) + 1 },
+      { ...original, policyRevision: { schemaVersion: 1, id: "other-policy" } },
+      { ...original, actor: { ...(original.actor as object), id: "other-issuer" } },
+      { ...original, authority: { actorKind: "api_key", directorClaim: "claimed", delegationChain: "unsupported_pending_G1_805" } },
+      { ...original, recipient: { ...(original.recipient as object), agentID: "other-agent" } },
+      { ...original, conversation: "tenant:other:agent:other:work:substituted" },
+    ]
+    for (const substituted of substitutions) {
+      await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, { storage }) => {
+        await storage.put("delegationRecord:" + turnID, substituted)
+      })
+      const status = await http(conv, token, `/turns/${turnID}`)
+      expect(status.status).toBe(200)
+      const body = await status.json() as Record<string, unknown>
+      expect(body).not.toHaveProperty("delegation")
+      expect(body).not.toHaveProperty("handle")
+      await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, { storage }) => {
+        await storage.put("delegationRecord:" + turnID, original)
+      })
+    }
+  }, 15_000)
+
+  it("attributes a session only to the same active delegated turn", async () => {
+    const conv = conversation("session-attribution")
+    const token = await defaultTenantKey(env)
+    const input = { conversation: conv, text: goal, idempotencyKey: "same-session", delegation }
+    const submitted = toolValue(await mcpTool(token, "submit", input))
+    const turnID = (submitted.turn as { id: string }).id
+    await installRuntime(conv, turnID)
+    const read = async () => (await http(conv, token, "/turns/" + turnID)).json()
+    expect(await read()).toMatchObject({ handle: { turnID, delegation: { executor: "turn_session" } } })
+    await patchState(conv, state => { state.sessionID = "ses_unrelated" })
+    expect(await read()).toMatchObject({ handle: { turnID, delegation: { executor: "unobserved" } } })
+  }, 15_000)
+
   it("replays identical input, refuses changed digest and missing keys, and survives eviction", async () => {
     const conv = conversation("replay")
     const token = await defaultTenantKey(env)
@@ -186,7 +146,10 @@ describe("structured delegation submit", () => {
     const status = toolValue(await mcpTool(token, "status", { conversation: conv, turn: turnID }))
     expect(status).toMatchObject({
       turn: { id: turnID, state: "queued" },
-      handle: { conversation: conv, turnID, state: "queued" },
+      handle: { conversation: conv, turnID, state: "queued", delegation: {
+        direction: "issuer_to_recipient", authorization: "api_key", executor: "unobserved",
+        policyRevision: { id: "delegation-policy-v1" },
+      } },
       delegation: { authority: { directorClaim: "not_claimed" } },
     })
     const reader = await defaultTenantKey(env, ["conversations:read"], "delegation reader")
@@ -202,6 +165,31 @@ describe("structured delegation submit", () => {
     const after = await storageSnapshot(conv, turnID)
     expect(after.state?.queue).toHaveLength(1)
     expect(after.state?.turns).toHaveLength(1)
+  }, 15_000)
+
+  it("preserves the issuer on authorized replay and denies a revoked caller without redispatch", async () => {
+    const conv = conversation("replay-caller")
+    const original = await defaultTenantKey(env, [...allCaps], "original caller")
+    const other = await defaultTenantKey(env, [...allCaps], "other caller")
+    const input = { conversation: conv, text: goal, idempotencyKey: "caller-replay", delegation }
+    const accepted = toolValue(await mcpTool(original, "submit", input))
+    const turnID = (accepted.turn as { id: string }).id
+    expect(toolValue(await mcpTool(other, "submit", input))).toMatchObject({
+      replayed: true, duplicate: true, turn: { id: turnID },
+    })
+
+    await (env.TENANCY as D1Database).prepare(
+      "UPDATE api_keys SET revoked_at = ?1, revoked_by = ?2 WHERE id = ?3",
+    ).bind(Date.now(), "test", other.split("_")[2]).run()
+    const revoked = await mcpTool(other, "submit", input)
+    expect(revoked.kind).toBe("error")
+    expect(toolText(revoked)).toContain("revoked")
+    const snapshot = await storageSnapshot(conv, turnID)
+    expect(snapshot.state?.queue).toHaveLength(1)
+    expect(snapshot.state?.turns).toHaveLength(1)
+    expect(snapshot.events.filter(event => event.type === "issued")).toMatchObject([
+      { actor: { kind: "api_key", id: original.split("_")[2] } },
+    ])
   }, 15_000)
 
   it("rejects repository, budget and host-path fields and never creates repository or reservation work", async () => {
@@ -311,6 +299,11 @@ describe("cross-surface questions and answers", () => {
     const turnID = (submit.turn as { id: string }).id
     const replies = await installRuntime(conv, turnID)
 
+    await evictDurableObject(env.CONVERSATION.getByName(conv))
+    await bindRuntime(conv, { replyEffects: replies })
+    expect((await answerStorage(conv)).pending).toEqual({ "perm-1": "ses_q" })
+    const retained = await http(conv, tokenB, `/turns/${turnID}`)
+    expect(await retained.json()).toMatchObject({ turn: { id: turnID }, handle: { turnID, conversation: conv } })
     const questions = toolValue(await mcpTool(tokenB, "questions", { conversation: conv }))
     const list = questions.questions as Array<Record<string, unknown>>
     expect(list).toContainEqual(expect.objectContaining({ id: "perm-1", kind: "permission" }))
@@ -333,15 +326,23 @@ describe("cross-surface questions and answers", () => {
     })
     expect(first.headers.get("x-aboiteau-answer-ack")).toBe(firstBody.answer.digest)
     expect(replies).toHaveLength(1)
-
-    const retry = toolValue(await mcpTool(tokenB, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1",
-    }))
+    const acceptedStorage = await answerStorage(conv)
+    expect(acceptedStorage.receipts).toHaveLength(1)
+    await evictDurableObject(env.CONVERSATION.getByName(conv))
+    await bindRuntime(conv, { replyEffects: replies })
+    expect(await answerStorage(conv)).toEqual(acceptedStorage)
+    const otherWinner = await mcpTool(tokenA, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-other" })
+    expect(toolText(otherWinner)).toContain("409 not_pending")
+    const sameTokenOtherActor = await mcpTool(tokenA, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1" })
+    expect(toolText(sameTokenOtherActor)).toContain("409 idempotency_conflict")
+    expect(replies).toHaveLength(1)
+    const retry = toolValue(await mcpTool(tokenB, "answer", { conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1" }))
     expect(retry).toMatchObject({
       ok: true, accepted: true, replayed: true,
-      answer: { digest: firstBody.answer.digest, disposition: "replayed" },
+      answer: { digest: firstBody.answer.digest, receiptID: firstBody.answer.receiptID, disposition: "replayed" },
     })
     expect(replies).toHaveLength(1)
+    expect((await answerStorage(conv)).receiptRecords).toEqual(acceptedStorage.receiptRecords)
 
     const changedBody = await mcpTool(tokenB, "answer", {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "reject", message: "changed after acceptance", idempotencyKey: "answer-http-1",
@@ -349,14 +350,6 @@ describe("cross-surface questions and answers", () => {
     expect(toolText(changedBody)).toContain("409 idempotency_conflict")
     expect(replies).toHaveLength(1)
 
-    const otherWinner = await mcpTool(tokenA, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-other",
-    })
-    expect(toolText(otherWinner)).toContain("409 not_pending")
-    const sameTokenOtherActor = await mcpTool(tokenA, "answer", {
-      conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "answer-http-1",
-    })
-    expect(toolText(sameTokenOtherActor)).toContain("409 idempotency_conflict")
     const reader = await defaultTenantKey(env, ["conversations:read"], "answer reader")
     const deniedCapability = await mcpTool(reader, "answer", {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "once",
@@ -490,7 +483,7 @@ describe("cross-surface questions and answers", () => {
       conversation: conv, questionID: "perm-1", turn: turnID, decision: "once", idempotencyKey: "ambiguous-answer-1",
     })
     expect(toolText(retry)).toContain("503 permission_dispatch_unknown")
-    expect(await answerStorage(conv)).toEqual({ receipts: [], intents: [], pending: { "perm-1": "ses_q" } })
+    expect(await answerStorage(conv)).toEqual({ receipts: [], receiptRecords: [], intents: [], pending: { "perm-1": "ses_q" } })
     expect(replies).toHaveLength(0)
   }, 15_000)
 

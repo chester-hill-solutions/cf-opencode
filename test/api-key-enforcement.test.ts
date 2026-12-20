@@ -175,6 +175,27 @@ describe("hashed bearer authentication", () => {
 })
 
 describe("conversation scope guard and capabilities", () => {
+  it("applies message admission to the verified key before routing to the conversation", async () => {
+    const first = await issue(tenantScope(), ["conversations:submit"])
+    const second = await issue(tenantScope(), ["conversations:submit"])
+    const calls: string[] = []
+    const used = new Set<string>()
+    const overrides = {
+      CONVERSATION: fakeConversation(calls),
+      API_RATE_LIMIT: { async limit({ key }: { key: string }) {
+        const success = !used.has(key)
+        used.add(key)
+        return { success }
+      } },
+    }
+    const path = `/api/conversations/${encodeURIComponent(conv(tenantA, agentA1, "CA1:1"))}/messages`
+    const submit = (token: string) => callApi(path, bearer(token, "POST", { text: "hi" }), overrides)
+    expect((await submit(first.token)).status).toBe(200)
+    expect((await submit(first.token)).status).toBe(429)
+    expect((await submit(second.token)).status).toBe(200)
+    expect(calls).toHaveLength(2)
+  })
+
   it("classifies operations and denies legacy, cross-scope and under-privileged access before DO routing", async () => {
     expect(conversationCapability("GET", [])).toBe("conversations:read")
     expect(conversationCapability("POST", ["messages"], "queue")).toBe("conversations:submit")

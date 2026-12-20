@@ -1,4 +1,6 @@
 import { afterEach, expect, it } from "bun:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, renameSync, symlinkSync, readFileSync, truncateSync, existsSync, lstatSync, readlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,6 +11,7 @@ import { invokeWorkspaceSourceCapture } from "../workspace-source-checkpoint"
 import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { workspaceGitHubCIRunURL, type WorkspaceGitHubCIObservation } from "../src/workspace-github-ci"
 import { formatWorkspaceReviewSummary } from "../src/workspace-review-summary"
+import type { ConversationTurnList } from "../src/conversation/turn-list"
 
 const scratch: string[] = []
 const repository = "https://github.com/example/patch-fixture"
@@ -64,6 +67,10 @@ function savePatch(diff: Uint8Array, revision: { base: string; commit: string; t
   return patch
 }
 
+function applyPatch(patch: string, checkout: string) {
+  return Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+}
+
 it("rejects truncated and extended patches even at line boundaries, preserving v1 binary exports", () => {
   const revision = { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) }
   const diff = Uint8Array.of(0xff, 10, 0, 10)
@@ -92,7 +99,7 @@ it("exports committed bytes and reproduces the exact reviewed tree in an indepen
   const patch = savePatch(diff, revision)
   git(checkout, "apply", "--check", "--index", patch)
 
-  const result = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  const result = applyPatch(patch, checkout)
   expect(result.stderr.toString()).toBe("")
   expect(result.exitCode).toBe(0)
   expect(result.stdout.toString()).toContain(revision.tree)
@@ -137,7 +144,7 @@ it("reproduces a regression on the base and verifies the revised fix from its ex
 
   const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
   const patch = savePatch(diff, revision)
-  expect(Bun.spawnSync([process.execPath, applyScript, patch, checkout]).exitCode).toBe(0)
+  expect(applyPatch(patch, checkout).exitCode).toBe(0)
   expect(git(checkout, "rev-parse", "HEAD")).toBe(base)
   expect(git(checkout, "write-tree")).toBe(revision.tree)
   expect(check(checkout).exitCode).toBe(0)
@@ -185,14 +192,14 @@ it("refuses a dirty checkout or a different base before applying the patch", asy
   const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
   const patch = savePatch(diff, revision)
   writeFileSync(join(checkout, "untracked"), "keep this\n")
-  const dirty = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  const dirty = applyPatch(patch, checkout)
   expect(dirty.exitCode).toBe(1)
   expect(dirty.stderr.toString()).toContain("local changes")
   expect(git(checkout, "status", "--porcelain")).toBe("?? untracked")
 
   git(checkout, "add", "untracked")
   git(checkout, "commit", "-m", "different base")
-  const mismatched = Bun.spawnSync([process.execPath, applyScript, patch, checkout])
+  const mismatched = applyPatch(patch, checkout)
   expect(mismatched.exitCode).toBe(1)
   expect(mismatched.stderr.toString()).toContain(`The patch requires base ${base}`)
   expect(git(checkout, "status", "--porcelain")).toBe("")
@@ -203,7 +210,7 @@ it("exports an empty change and rejects a request after the reviewed head moves"
   const revision = { base, commit: base, tree: git(workspace, "rev-parse", "HEAD^{tree}") }
   const diff = await invokeWorkspacePatch({ workspace, workspaceRepository, revision }, command => command)
   expect(diff.byteLength).toBe(0)
-  const applied = Bun.spawnSync([process.execPath, applyScript, savePatch(diff, revision), checkout])
+  const applied = applyPatch(savePatch(diff, revision), checkout)
   expect(applied.exitCode).toBe(0)
   expect(git(checkout, "write-tree")).toBe(revision.tree)
 
@@ -269,7 +276,7 @@ it("recovers the exact dirty source tree without archiving generated data or cha
 
   const file = join(directory(), "source.patch")
   writeFileSync(file, bytes)
-  const applied = Bun.spawnSync([process.execPath, applyScript, file, checkout])
+  const applied = applyPatch(file, checkout)
   expect(applied.stderr.toString()).toBe("")
   expect(applied.exitCode).toBe(0)
   expect(git(checkout, "write-tree")).toBe(revision.tree)
@@ -283,3 +290,73 @@ it("recovers the exact dirty source tree without archiving generated data or cha
   expect(existsSync(join(checkout, "removed.txt"))).toBe(false)
   for (const excluded of ["generated.sqlite", ".stow", "local-only"]) expect(existsSync(join(checkout, excluded))).toBe(false)
 })
+
+function coldDownload(binding: WorkspaceRepositoryReceipt, first: Uint8Array, second: Uint8Array) {
+  const fixture = JSON.stringify({
+    binding, first: Buffer.from(first).toString("base64"), second: Buffer.from(second).toString("base64"),
+  })
+  const child = Bun.spawnSync([
+    process.execPath, "run", "test:workers", "test/checkpoint-manager.test.ts", "-t", "cold interrupted publication",
+    "--silent=false", "--reporter=verbose",
+  ], {
+    cwd: join(import.meta.dir, ".."), timeout: 75_000,
+    env: { ...Bun.env, COLD_PATCH_FIXTURE: fixture },
+  })
+  const output = Bun.stripANSI(child.stdout.toString())
+  const marker = "COLD_PATCH_RESULT="
+  const reports = output.split("\n").filter(line => line.startsWith(marker))
+  const [report] = reports
+  if (child.exitCode !== 0 || reports.length !== 1 || !report) {
+    throw new Error(`Cold publication failed: ${child.stderr}\n${output}`)
+  }
+  return JSON.parse(report.slice(marker.length)) as { status: ConversationTurnList["sourceRecovery"]; bytes: string }
+}
+
+it("recovers the first verified source after a cold interrupted publication and renders recovery status", async () => {
+  const { workspace, checkout, workspaceRepository, base } = fixture()
+  writeFileSync(join(workspace, "note.txt"), "verified first edit\n")
+  const original = await invokeWorkspaceSourceCapture({ workspace, workspaceRepository }, command => command)
+  const first = parseWorkspacePatch(original).revision
+  git(workspace, "add", "-A")
+  const independentlyComputedTree = git(workspace, "write-tree")
+  expect(first.tree).toBe(independentlyComputedTree)
+
+  writeFileSync(join(workspace, "note.txt"), "second edit\n")
+  writeFileSync(join(workspace, "migration.sql"), "CREATE TABLE later(id INT);\n")
+  writeFileSync(join(workspace, ".gitignore"), "*.sqlite\n")
+  writeFileSync(join(workspace, "generated.sqlite"), "")
+  truncateSync(join(workspace, "generated.sqlite"), 32 * 1024 * 1024)
+  const second = await invokeWorkspaceSourceCapture({ workspace, workspaceRepository }, command => command)
+  expect(Buffer.from(second)).not.toEqual(Buffer.from(original))
+  expect(Buffer.from(second).toString()).toContain("migration.sql")
+  expect(Buffer.from(second).toString()).not.toContain("generated.sqlite")
+
+  const { status, bytes } = coldDownload(workspaceRepository, original, second)
+  const downloaded = Buffer.from(bytes, "base64")
+  expect(downloaded).toEqual(Buffer.from(original))
+
+  const saved = join(directory(), "cold-source.patch")
+  writeFileSync(saved, downloaded)
+  const applied = applyPatch(saved, checkout)
+  expect(applied.stderr.toString()).toBe("")
+  expect(applied.exitCode).toBe(0)
+  expect(git(checkout, "rev-parse", "HEAD")).toBe(base)
+  expect(git(checkout, "write-tree")).toBe(first.tree)
+  expect(readFileSync(join(checkout, "note.txt"), "utf8")).toBe("verified first edit\n")
+  expect(existsSync(join(checkout, "migration.sql"))).toBe(false)
+  expect(existsSync(join(checkout, "generated.sqlite"))).toBe(false)
+
+  // As in ui-workspace.test.ts, tsconfig.ui.json checks the TSX component separately.
+  const { WorkSourceRecovery } = await import("../web/workspace/work-panel" as string) as {
+    WorkSourceRecovery: (props: { recovery: typeof status; token: string; conversation: string }) => React.ReactNode
+  }
+  const markup = renderToStaticMarkup(createElement(WorkSourceRecovery, {
+    recovery: status,
+    token: "synthetic-token",
+    conversation: "C1:cold-applied",
+  }))
+  expect(markup).toContain(base)
+  expect(markup).toContain("Download checkpoint source")
+  expect(markup).toContain("Turn activity was recorded after this checkpoint.")
+  expect(markup).toContain("Latest source capture")
+}, 90_000)

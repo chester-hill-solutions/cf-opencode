@@ -4,7 +4,7 @@ import { errorMessage } from "./error-message"
 import { WorkspaceRevisionBlocked } from "../workspace-revision"
 import { recoveryOwner } from "../recovery"
 import type { DispatchTurnOptions } from "../turns"
-import { bindTurnDeadlineClock, resolveDispatchDeadline, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
+import { bindTurnDeadlineClock, dispatchClockLimits, type DispatchDeadlinePolicy } from "./turn-deadline-clock"
 import { quotaRefusal, utcDayWindow, type QuotaRefusal } from "../tenancy-quota-contract"
 
 const POLL_MS = 2000
@@ -162,11 +162,21 @@ function ownsReservation(state: ConversationState | undefined, reservation: Budg
 export class ConversationBudgetReservations {
   constructor(private readonly options: ConversationBudgetReservationsOptions) {}
 
+  private async proposal(queueID?: string): Promise<BudgetReservation> {
+    const store = this.options.store
+    const hold = await store.ensureBudgetReservation(crypto.randomUUID(), queueID)
+    if (!hold.cancelled) return hold
+    if (hold.dispatched || !await this.release(hold)) throw new Error("cancelled reservation release pending")
+    const next = await store.ensureBudgetReservation(crypto.randomUUID(), queueID)
+    if (next.cancelled) throw new Error("reservation ownership changed")
+    return next
+  }
+
   /** Persist a proposed owner before contacting Settings, so ambiguous calls can be retried safely. */
-  async acquire(): Promise<BudgetReservationResult> {
+  async acquire(queueID?: string): Promise<BudgetReservationResult> {
     let proposed: BudgetReservation
     try {
-      proposed = await this.options.store.ensureBudgetReservation(crypto.randomUUID())
+      proposed = await this.proposal(queueID)
     } catch (error) {
       return { kind: "unavailable", message: errorMessage(error) }
     }
@@ -210,7 +220,7 @@ export class ConversationBudgetReservations {
       await releaseQuotaHold(this.options, proposed.reservationID)
       return { kind: "unavailable", message: "budget authority returned an invalid reservation reference" }
     }
-    const saved = await this.options.store.setBudgetReservationDate(proposed.reservationID, date).catch(() => false)
+    const saved = await this.options.store.setBudgetReservationDate(proposed.reservationID, date, queueID).catch(() => false)
     if (!saved) {
       await releaseQuotaHold(this.options, proposed.reservationID)
       return { kind: "unavailable", message: "local reservation ownership changed" }
@@ -228,7 +238,7 @@ export class ConversationBudgetReservations {
     if (!reservation.date) return false
     try {
       // Resolve trusted settings separately from the options forwarded by existing callers.
-      const policy = resolveDispatchDeadline(deadlinePolicy)
+      const { policy, maxActiveMs } = dispatchClockLimits(deadlinePolicy)
       await this.options.beforeDispatch()
       await options.verify?.()
       return await mutateConversation(this.options, async ({ storage, store, jobs }) => {
@@ -240,7 +250,10 @@ export class ConversationBudgetReservations {
         )
         if (!marked) return false
         const state = await store.get()
-        await bindTurnDeadlineClock(storage, state, policy)
+        await bindTurnDeadlineClock(storage, state, policy, maxActiveMs)
+        // The port omits the wake token: this caller cancels the queued admission
+        // inside the same serialized state+wake transaction that just marked the
+        // matching hold dispatched, so no other writer can replace that wake.
         await jobs.cancelQueuedAdmission()
         await jobs.observe(Date.now() + POLL_MS, {
           reservationID: reservation.reservationID,

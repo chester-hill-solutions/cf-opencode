@@ -28,29 +28,47 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      # GitHub Packages needs an explicit token even inside Actions: GITHUB_TOKEN
-      # cannot read these packages unless they are linked to the repository.
+      - name: Check anonymous installs and rebuild vendored packages from public source
+        run: |
+          python3 -B scripts/test-public-source.py
+          python3 -B scripts/public_source.py
       - run: bun install --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - run: bun install --cwd runtime/opencode --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
+      - name: Observe rootless UID mapping and cgroup controllers without launching
+        run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
+      - name: Read effective limits in one offline rootless job when supported
+        timeout-minutes: 4
+        run: ABOITEAU_PODMAN_LIMITS=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
+      - name: Confirm owned rootless disposable exit over a private channel
+        timeout-minutes: 4
+        run: ABOITEAU_PODMAN_SUPERVISOR=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
+      - name: Check rootless discovery with stopped offline fixtures when supported
+        run: |
+          probe=$(bun --no-env-file --no-install -e 'import { rootlessPreflight } from "./scripts/standalone-podman-discovery"; console.log(await rootlessPreflight())')
+          test -n "$probe"
+          if [ "$probe" != ready ]; then
+            echo "::notice::Rootless Podman unsupported: $probe; discovery unqualified"
+            exit 0
+          fi
+          /usr/bin/podman --version
+          ABOITEAU_PODMAN_READ_ONLY=1 ABOITEAU_PODMAN_FIXTURE=1 bun --no-env-file --no-install test tests/standalone-native-lifecycle.test.ts -t "rootless Podman:"
       - name: Compare scoped edit recovery in local workerd and Bun
         run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun --version
+          node --test bench/hybrid/storage/backup.test.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs
           bun --no-env-file --no-install bench/hybrid/storage/owner-recovery.mjs --pglite
           test -x /usr/bin/flock
@@ -62,6 +80,14 @@ jobs:
           bun --no-env-file --no-install test tests/standalone-workspace-ledger-owner.test.ts
           bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts
           python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
+      - name: Recover pinned OpenCode edits after native Stow restarts before SQLite
+        timeout-minutes: 5
+        run: |
+          stow="$(cd bench/hybrid/storage && bun --no-env-file --no-install -e 'import { resolveStowBinary } from "@chester-hill-solutions/stow-s3"; console.log(resolveStowBinary())')"
+          for cut in stage publish; do
+            bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
+              "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --sqlite-"$cut"
+          done
       - name: Verify joined Settings reservation hold on the Linux locked turn
         run: |
           test -x /usr/bin/flock
@@ -69,6 +95,16 @@ jobs:
           # SHA-256 of bin/stow-s3 from the frozen 0.4.4 Linux x64 package.
           bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
             "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --locked-turn-product
+      - name: Reconnect the interrupted checker and recheck the selected Stow edit after clean restore
+        timeout-minutes: 5
+        run: |
+          bun --no-env-file --no-install test bench/hybrid/standalone/selected-check.test.mjs
+          docker build --platform linux/amd64 -f runtime/check/Dockerfile -t selected-check .
+          image="$(docker image inspect selected-check --format '{{.Id}}')"
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          stow="$(cd bench/hybrid/storage && bun --no-env-file --no-install -e 'import { resolveStowBinary } from "@chester-hill-solutions/stow-s3"; console.log(resolveStowBinary())')"
+          bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
+            "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --product "$image"
       - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
         run: bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts
       - name: Run the local CI gate
@@ -107,6 +143,7 @@ jobs:
           bun --no-env-file --no-install scripts/smoke-work-submit.ts
           bun --no-env-file scripts/smoke-objective-contract.ts
           bun --no-env-file scripts/smoke-work-cli-recovery.ts
+          bun --no-env-file scripts/smoke-work-cli-recovery.ts --lost-ack
           bun --no-env-file scripts/smoke-provider-clients.ts
           bun scripts/smoke-openai-channel.ts
           bun --no-env-file scripts/smoke-mcp-app.ts
@@ -138,6 +175,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+      - name: Reopen interrupted PGlite commits and migrations without transferring authority
+        timeout-minutes: 8
+        working-directory: bench/hybrid/standalone/pglite
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun --no-env-file --no-install test ./probe.test.ts ./owner.test.ts
+          ABOITEAU_PODMAN_LIMITS=1 ABOITEAU_PODMAN_STORAGE=1 bun --no-env-file --no-install test ./isolation.test.ts
       - name: Build, audit and rehearse the packaged Linux installer
         run: |
           set -euo pipefail
@@ -356,6 +400,11 @@ jobs:
         run: |
           bun install --cwd runtime/opencode --frozen-lockfile --ignore-scripts
           bash scripts/smoke-provider-boundary.sh
+      - name: Provision a disposable native workspace after MCP caller exit
+        timeout-minutes: 5
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun --no-env-file --no-install scripts/smoke-work-cli-recovery.ts --delegation --native-guest
       - name: Restore sessions across an image upgrade and rollback
         if: github.event_name != 'workflow_dispatch' || inputs.transition_base
         env:

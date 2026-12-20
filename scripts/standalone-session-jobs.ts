@@ -4,37 +4,22 @@ import {
   coalescedConversationJobTime, conversationJobDescriptor, parseConversationJobPayload,
   type ConversationJobKind, type ConversationJobPayload,
 } from "../src/conversation/job-descriptors"
+import {
+  isScopedJob, type ScopedJob, isSupportedSessionJobKind, sessionJobPolicies, type SupportedSessionJobKind,
+} from "../src/conversation/job-policies"
+import {
+  validScopedPayload, validStandaloneWakeToken, WAKE_INDEX_TRANSACTION, type WakeIndexAware,
+} from "./standalone-session-wake-index"
 
-// #487 owns lifecycle handlers. A new descriptor must be classified before it builds.
-// Each refusal names the portable host or producer that is still missing; none is authority.
-export type SessionJobRefusalCode = "host-only" | "dependency-blocked" | "delivery-unported" | "provider-unported"
-export type SessionJobPolicy =
-  | { readonly supported: true }
-  | { readonly supported: false; readonly code: SessionJobRefusalCode; readonly requires: string }
+export {
+  sessionJobCapabilities, sessionJobPolicies, sessionJobPoliciesExhaustive,
+  type SessionJobPolicy, type SessionJobPolicyExhaustive, type SessionJobRefusalCode,
+} from "../src/conversation/job-policies"
 
-export const sessionJobPolicies = {
-  "turn:observe": { supported: true },
-  "admission:retry": { supported: true },
-  "recovery:wake": { supported: true },
-  "checkpoint:retry": { supported: false, code: "dependency-blocked", requires: "trusted checkpoint retry producer, durable checkpoint store and #456/#458 integration" },
-  "legacy:bootstrap": { supported: false, code: "host-only", requires: "Worker legacy alarm migration; standalone has no legacy alarm to migrate" },
-  "lease:renew": { supported: false, code: "host-only", requires: "container lease authority and quota renewal host binding" },
-  "container:idle": { supported: false, code: "host-only", requires: "managed container idle-close, quiescence proof and shutdown host" },
-  "check:notify": { supported: false, code: "delivery-unported", requires: "workspace check delivery outbox and Slack notify host" },
-  "reply:deliver": { supported: false, code: "delivery-unported", requires: "Slack final-reply outbox and Slack delivery host" },
-  "workspace:sync": { supported: false, code: "delivery-unported", requires: "bound repository sync control and GitHub credential host" },
-  "automation:run": { supported: false, code: "delivery-unported", requires: "automation rule store, wake restoration, delivery host and #160 terminal receipts" },
-  "github-review:run": { supported: false, code: "provider-unported", requires: "GitHub review journal, provider credential and accounting host" },
-  "harness-feedback:verify": { supported: false, code: "provider-unported", requires: "GitHub feedback approval lookup and assistant tool host" },
-} as const satisfies Record<ConversationJobKind, SessionJobPolicy>
-
-export const sessionJobCapabilities = Object.fromEntries(
-  Object.entries(sessionJobPolicies).map(([kind, policy]) => [kind, policy.supported]),
-) as { readonly [K in ConversationJobKind]: typeof sessionJobPolicies[K]["supported"] }
-
-type SessionJobKind = { [K in ConversationJobKind]: typeof sessionJobPolicies[K] extends { readonly supported: true } ? K : never }[ConversationJobKind]
+export type ScopedJobs = readonly ScopedJob[]
+type SessionJobKind = SupportedSessionJobKind | ScopedJob
 const kinds = (Object.keys(sessionJobPolicies) as ConversationJobKind[])
-  .filter((kind): kind is SessionJobKind => sessionJobPolicies[kind].supported)
+  .filter((kind): kind is SessionJobKind => isSupportedSessionJobKind(kind))
 type JobStorage = KeyValueStorage & Partial<Pick<ConversationTransactionStorage, "transaction">>
 
 export interface StandaloneSessionWake {
@@ -46,7 +31,8 @@ export interface StandaloneSessionWake {
   payload: ConversationJobPayload
 }
 
-function jobKey(kind: ConversationJobKind): string {
+function jobKey(kind: ConversationJobKind, enabled: ScopedJobs): string {
+  if (isScopedJob(kind) && enabled.includes(kind)) return "sessionJob:" + kind
   const policy = sessionJobPolicies[kind]
   if (!policy.supported) throw new Error(`Unsupported standalone session job: ${kind} (${policy.code}: ${policy.requires})`)
   return "sessionJob:" + kind
@@ -58,13 +44,19 @@ function validTime(time: unknown): time is number {
 
 function validWake(wake: StandaloneSessionWake, kind: ConversationJobKind): boolean {
   return wake.version === 1 && wake.kind === kind && wake.fn === conversationJobDescriptor(kind).fn &&
-    typeof wake.token === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(wake.token) && validTime(wake.time)
+    validStandaloneWakeToken(wake.token) && validTime(wake.time)
 }
 
-async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Promise<StandaloneSessionWake | undefined> {
-  const row = await storage.get<StandaloneSessionWake>(jobKey(kind))
+function scopedPayload(payload: unknown, time: number): ConversationJobPayload {
+  if (!validScopedPayload(payload, time)) throw new Error("Invalid standalone session job payload")
+  return payload
+}
+
+async function getWake(storage: KeyValueStorage, kind: ConversationJobKind, enabled: ScopedJobs): Promise<StandaloneSessionWake | undefined> {
+  const row = await storage.get<StandaloneSessionWake>(jobKey(kind, enabled))
   if (row === undefined) return undefined
   if (!row || !validWake(row, kind)) throw new Error("Invalid standalone session job")
+  if (isScopedJob(kind)) return { ...row, payload: scopedPayload(row.payload, row.time) }
   const payload = parseConversationJobPayload(row.payload)
   if (payload.dueAt !== row.time || Object.keys(payload).length !== Object.keys(row.payload).length) {
     throw new Error("Invalid standalone session job payload")
@@ -72,38 +64,57 @@ async function getWake(storage: KeyValueStorage, kind: ConversationJobKind): Pro
   return { ...row, payload }
 }
 
+function wakeIndex(storage: KeyValueStorage) {
+  return (storage as KeyValueStorage & WakeIndexAware)[WAKE_INDEX_TRANSACTION]
+}
+
 /** Bind to the admission transaction, or open a fresh transaction for an independent wake. */
-export function standaloneSessionJobs(storage: JobStorage) {
+export function standaloneSessionJobs(storage: JobStorage, enabled: ScopedJobs = []) {
   const write = <T>(run: (tx: KeyValueStorage) => Promise<T>) =>
     storage.transaction ? storage.transaction(run) : run(storage)
 
-  const schedule = (kind: ConversationJobKind, at: number, payload: ConversationJobPayload = {}) => write(async tx => {
-    const key = jobKey(kind)
+  const enqueue = (kind: ConversationJobKind, at: number, payload: ConversationJobPayload = {}) => write(async tx => {
+    const key = jobKey(kind, enabled)
     if (!validTime(at)) throw new Error("Invalid standalone session job deadline")
-    const prior = await getWake(tx, kind)
+    if (isScopedJob(kind)) scopedPayload(payload, at)
+    const prior = isScopedJob(kind) ? undefined : await getWake(tx, kind, enabled)
     const { fn } = conversationJobDescriptor(kind)
-    const time = coalescedConversationJobTime(prior, { fn, time: at, payload }, Date.now())
-    await tx.put(key, { version: 1, kind, fn, token: crypto.randomUUID(), time, payload: { ...payload, dueAt: time } })
+    const time = isScopedJob(kind) ? at : coalescedConversationJobTime(prior, { fn, time: at, payload }, Date.now())
+    const token = crypto.randomUUID()
+    await tx.put(key, { version: 1, kind, fn, token, time, payload: { ...payload, dueAt: time } })
+    await wakeIndex(tx)?.write({ kind, token, time })
+    return token
   })
 
+  const schedule = async (...args: Parameters<typeof enqueue>) => { await enqueue(...args) }
   const pending = () => write(async tx => {
-    const rows = await Promise.all(kinds.map(kind => getWake(tx, kind)))
+    const rows = await Promise.all([...kinds, ...enabled].map(kind => getWake(tx, kind, enabled)))
     return rows.filter(row => row !== undefined).sort((a, b) => a.time - b.time)
   })
 
   return {
     schedule,
+    scheduleScoped: (kind: ScopedJob, at: number, payload: ConversationJobPayload) => enqueue(kind, at, payload),
     pending,
-    current: (wake: StandaloneSessionWake) => write(async tx => (await getWake(tx, wake.kind))?.token === wake.token),
+    current: (wake: StandaloneSessionWake) => write(async tx => (await getWake(tx, wake.kind, enabled))?.token === wake.token),
     observe: (at: number, payload: ConversationJobPayload) => schedule("turn:observe", at, payload),
-    async cancelQueuedAdmission() { await storage.delete(jobKey("admission:retry")) },
+    async cancelQueuedAdmission(token?: string): Promise<void> {
+      await write(async tx => {
+        const wake = await getWake(tx, "admission:retry", enabled)
+        if (!wake || (token !== undefined && wake.token !== token)) return
+        if (await tx.delete(jobKey("admission:retry", enabled))) await wakeIndex(tx)?.remove("admission:retry", wake.token)
+      })
+    },
     /** Reading a wake never consumes it. A replacement or restart can discover the same owner. */
     async next(): Promise<StandaloneSessionWake | undefined> { return (await pending())[0] },
     /** A completed handler cannot remove a wake that another transaction scheduled in the meantime. */
     acknowledge(kind: SessionJobKind, token: string): Promise<boolean> {
       return write(async tx => {
-        if ((await getWake(tx, kind))?.token !== token) return false
-        return tx.delete(jobKey(kind))
+        if (isScopedJob(kind) && !validStandaloneWakeToken(token)) return false
+        if ((await getWake(tx, kind, enabled))?.token !== token) return false
+        const deleted = await tx.delete(jobKey(kind, enabled))
+        if (deleted) await wakeIndex(tx)?.remove(kind, token)
+        return deleted
       })
     },
   }

@@ -3,7 +3,12 @@ import { afterEach, beforeAll, expect, it, vi } from "vitest"
 // @ts-expect-error SQL text fixture loaded by Vite
 import migration from "../migrations/0002_auth_identity.sql?raw"
 import { sha256Hex } from "../src/control-auth"
+import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
+import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepository } from "../src/provider-channel/repository-admission"
+import { stopRepositoryBroker, readSession, recoverRepositoryCall, settleCall } from "../src/provider-channel/repository-broker-calls"
+import { repositorySpend } from "../src/provider-channel/repository-spend"
+import { confirmedRepositoryCosts } from "../src/provider-channel/repository-result-ledger"
 import { ConversationStore } from "../src/state"
 import { agentSettingsName } from "../src/vault"
 import { repositoryFixture } from "./helpers/repository-fixture"
@@ -49,6 +54,19 @@ function coldHost(afterState?: () => Promise<unknown>) {
     },
   }))
   return { env: { ...env, TENANCY: db, BRANCH_MCP_GRANTS: undefined }, storageFor }
+}
+
+function coldBroker(host: ReturnType<typeof coldHost>): RepositoryHost {
+  const key = host.storageFor.mock.calls[0]?.[0]
+  if (!key) throw new Error("Missing approved Work key")
+  return {
+    env: host.env, current: async () => undefined,
+    container: { running: false, inspect: vi.fn(), interceptOutboundHttp: vi.fn() },
+    storage: {
+      ...host.storageFor(key),
+      transaction: fn => runInDurableObject(env.CONVERSATION.getByName(key), (_, ctx) => ctx.storage.transaction(fn)),
+    },
+  }
 }
 
 async function snapshot(key: string) {
@@ -103,3 +121,82 @@ it("withholds a running turn when access is revoked during the read", async () =
   expect(await snapshot(key)).toEqual(before)
   expect(fetch).not.toHaveBeenCalled()
 })
+
+it.each([false, true])("preserves settlement through cancellation and cold restart (lost second reply: %s)", async lost => {
+  await runInDurableObject(settings(), (_, ctx) => ctx.storage.deleteAll())
+  const fixture = await repositoryFixture(agent)
+  const { confirm, call } = await fixture.start()
+  await confirm()
+  expect((await call("settled-attempt")).status).toBe(200)
+  if (lost) {
+    vi.mocked(fetch).mockRejectedValueOnce(new Error("reply lost after provider acceptance"))
+    expect((await call("uncertain-attempt")).status).toBe(502)
+  }
+
+  const before = await confirmedRepositoryCosts(env, agent, await readSession(fixture.host))
+  expect(before.settledCalls).toBe(1)
+  expect(before.knownUSD).toBeGreaterThan(0)
+  expect(before.costUSD).toBe(lost ? null : before.knownUSD)
+  if (lost) expect(before.heldUSD).toBeGreaterThan(0)
+  else expect(before.heldUSD).toBe(0)
+  await runInDurableObject(fixture.stub(), async (_, ctx) => {
+    const store = new ConversationStore(ctx.storage)
+    expect(await store.markTurnStopRequested(fixture.current.turnID)).toBe(true)
+    await store.settleTurnRecord(fixture.current.turnID, true)
+  })
+  await stopRepositoryBroker(fixture.host, "requested")
+  const turnState = await snapshot(fixture.current.key)
+  await expect(runInDurableObject(fixture.stub(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+  await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+
+  const request = {
+    agent, userID: fixture.owner.userID, objectiveID: fixture.goal.record.objectiveID,
+  }
+  const host = coldHost()
+  expect(await recoverRepository(host, request)).toMatchObject({ turnID: fixture.current.turnID, state: "closed" })
+  const broker = coldBroker(host)
+  const recovered = await recoverRepositoryCall(broker)
+  expect(recovered?.phase).toBe(lost ? "uncertain" : "settled")
+  expect(await confirmedRepositoryCosts(env, agent, await readSession(broker))).toEqual(before)
+  expect(await repositorySpend(broker)).toMatchObject({
+    costUSD: before.costUSD, knownUSD: before.knownUSD, unconfirmedReservationUSD: before.heldUSD,
+    attempts: lost ? [{ phase: "settled" }, { phase: "uncertain", costUSD: null }] : [{ phase: "settled" }],
+  })
+  let settledSnapshot = turnState
+  if (lost) {
+    const { hold, lateCharge } = await settleDelayed(broker, fixture.current.key)
+    const afterReceipt = await snapshot(fixture.current.key)
+    settledSnapshot = afterReceipt
+    expect(await confirmedRepositoryCosts(env, agent, await readSession(broker))).toMatchObject({
+      settledCalls: 2, heldUSD: 0, knownUSD: before.knownUSD + lateCharge.costUSD,
+      costUSD: before.knownUSD + lateCharge.costUSD,
+    })
+    await expect(settleCall(broker, agent, hold, lateCharge)).rejects.toThrow(denied)
+    await expect(runInDurableObject(fixture.stub(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    const reopened = coldHost()
+    expect(await recoverRepository(reopened, request)).toMatchObject({ turnID: fixture.current.turnID, state: "closed" })
+    expect(await recoverRepositoryCall(coldBroker(reopened))).toMatchObject({ phase: "settled" })
+    expect(await snapshot(fixture.current.key)).toEqual(afterReceipt)
+  }
+  // Replay through the cold storage adapter with the original otherwise valid grant.
+  const restarted = { ...fixture.host, storage: broker.storage }
+  expect((await readSession(restarted)).stop).toBe(lost ? "unknown" : "requested")
+  fixture.intercept.fetch = request => repositoryBrokerRequest(restarted, new Request(request))
+  expect((await call("settled-attempt")).status).toBe(403)
+  expect(fetch).toHaveBeenCalledTimes(lost ? 2 : 1)
+  expect(await snapshot(fixture.current.key)).toEqual(settledSnapshot)
+})
+
+async function settleDelayed(broker: RepositoryHost, key: string) {
+  const uncertain = (await readSession(broker)).calls[1]
+  if (!uncertain?.hold) throw new Error("Missing original uncertain reservation")
+  const lateCharge = { input: 12, output: 5, costUSD: 0.01 }
+  const pending = await snapshot(key)
+  const wrongDate = { ...uncertain.hold, date: "2000-01-01" }
+  await expect(settleCall(broker, agent, wrongDate, lateCharge)).rejects.toThrow(denied)
+  await expect(settleCall(broker, { ...agent, agentID: "other" }, uncertain.hold, lateCharge)).rejects.toThrow(denied)
+  expect(await snapshot(key)).toEqual(pending)
+  await settleCall(broker, agent, uncertain.hold, lateCharge)
+  return { hold: uncertain.hold, lateCharge }
+}

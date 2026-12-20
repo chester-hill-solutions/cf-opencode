@@ -24,12 +24,14 @@ export type Session = {
   actor: AgentRef
   revision: number
   generation?: string
+  effectFence?: { generation: string; callID: string }
   calls: Call[]
 }
 
 export const brokerState = "repository-broker:v1"
 type Reader = { get<T>(key: string): Promise<T | undefined> }
 type Writer = Reader & { put(key: string, value: unknown): Promise<void> }
+type TransactionalWriter = { transaction<T>(task: (txn: Writer) => Promise<T>): Promise<T> }
 type Target = { turnID?: string; sessionID: string }
 
 /** A host grant alone cannot revive an ended or replaced Work turn. */
@@ -61,6 +63,32 @@ export async function repositoryTurn(storage: Reader, target: Target) {
 export async function sealRepositoryTurn(storage: Writer, target: Target) {
   const session = await repositoryTurn(storage, target)
   if (session && !session.stop) await storage.put(brokerState, { ...session, stop: "requested" } satisfies Session)
+}
+
+function unclaimed(session: Session, callID: string) {
+  const last = session.calls.at(-1)
+  return last?.id === callID && last.phase === "uncertain" && last.hold?.reservationID === callID &&
+    session.effectFence?.callID !== callID
+}
+
+/** Linearize the provider effect boundary with the durable turn stop. A claim
+ * committed first is already dispatched; a stop committed first denies it.
+ * The claim also binds the exact runtime generation and one uncertain call. */
+export async function claimRepositoryEffect(
+  storage: TransactionalWriter,
+  target: { turnID: string; sessionID: string; generation: string; callID: string },
+): Promise<boolean> {
+  return storage.transaction(async txn => {
+    const [state, session] = await Promise.all([
+      txn.get<ConversationState>("state"), repositoryTurn(txn, target),
+    ])
+    if (state?.turnID !== target.turnID || state.phase !== "running" ||
+      runningSession(state, target.turnID) !== target.sessionID) return false
+    if (!session || session.stop || session.generation !== target.generation || session.scope.expiresAt <= Date.now()) return false
+    if (!unclaimed(session, target.callID)) return false
+    await txn.put(brokerState, { ...session, effectFence: { generation: target.generation, callID: target.callID } } satisfies Session)
+    return true
+  })
 }
 
 export function repositoryCallConfirmed(call: Call) {

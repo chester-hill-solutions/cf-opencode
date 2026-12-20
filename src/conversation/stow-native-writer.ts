@@ -1,11 +1,13 @@
+import { Buffer } from "node:buffer"
+import { buildWorkspaceRevisionSnapshot } from "../workspace-revision-snapshot"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { nativeWriterIntentSHA256 } from "../native-writer-intent"
 import { verifyWorkspaceCheckSnapshot, type WorkspaceCheckSnapshot } from "../workspace-check-snapshot"
-import { inspectNativeWriterSettlement, nativeWriterUsageSample, settleNativeWriterProof, validateNativeWriterProof } from "./native-writer-settlement"
+import { inspectNativeWriterSettlement, nativeWriterUsageSample, reviewNativeWriterEdits, settleNativeWriterProof, validateNativeWriterProof } from "./native-writer-settlement"
 import { nativeWriterTools } from "./native-check-tools"
 import { readNativeWriterProof, saveNativeWriterProof, type NativeWriterProofRef } from "./native-writer-proof-store"
 import type { KeyValueStorage } from "../state"
-import type { EmbeddedNativeWriter, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
+import type { EmbeddedNativeWriter, NativeWriterCandidateInspection, NativeWriterHandoffIdentity, NativeWriterJob, NativeWriterObservation, TurnNativeWriter } from "./turn-native-writer"
 import type { ConversationTransactionStorage } from "./mutation"
 
 export interface StowNativeWriterStorage extends ConversationTransactionStorage {
@@ -84,7 +86,23 @@ function parseOwner(slot: unknown, expected: Reservation): Owner {
   return { ...expected, kind: "native", fence: r.fence }
 }
 
-/** The public tools receive only start/result. These collector and Stow methods belong to the trusted host. */
+function selectedCandidate(row: JobRow, job: NativeWriterJob) {
+  const result = row.result
+  if (!sameJob(row.job, job) || !result || (result.status !== "published" && result.status !== "conflict")) {
+    throw new Error("Native candidate unresolved")
+  }
+  const selected = result.status === "published" ? result.revisionID : result.candidateRevision
+  if (selected !== job.candidateRevision) throw new Error("Native candidate changed")
+  return { selected, status: result.status }
+}
+
+function assertInputSnapshot(job: NativeWriterJob, verified: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>) {
+  if (verified.snapshotSHA256 !== job.snapshotSHA256 || verified.tree !== job.treeOID || verified.commit !== job.request.commitOID) {
+    throw new Error("Native writer snapshot changed")
+  }
+}
+
+/** Tools receive start, result and bounded inspection only. These collector and Stow methods belong to the trusted host. */
 export class StowNativeWriterHost implements EmbeddedNativeWriter {
   private port?: TurnNativeWriter
   constructor(private readonly options: StowNativeWriterOptions) {
@@ -114,9 +132,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     const { job } = await this.row(id)
     const snapshot = await this.options.snapshot(job.inputRevision, job.binding)
     const verified = await verifyWorkspaceCheckSnapshot(snapshot)
-    if (verified.snapshotSHA256 !== job.snapshotSHA256 || verified.tree !== job.treeOID || verified.commit !== job.request.commitOID) {
-      throw new Error("Native writer snapshot changed")
-    }
+    assertInputSnapshot(job, verified)
     return { job, snapshot }
   }
 
@@ -299,7 +315,12 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     if (!row.decision) return { status: "stopped", outcome: row.outcome }
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
     const seen = await inspectNativeWriterSettlement({ job, proof, decision: row.decision, post: this.options.post })
-    return complete(seen) ? this.finish(row, seen) : seen
+    if (complete(seen)) return this.finish(row, seen)
+    // Once the decision is durable, a stopped receipt is not evidence that its
+    // publication/abort did not happen. Preserve uncertainty so reconciliation
+    // cannot choose and dispatch a second disposition; exact late receipts above
+    // still settle the row.
+    return seen.status === "stopped" ? { status: "unknown" } : seen
   }
 
   async settle(job: NativeWriterJob, decision: Decision): Promise<NativeWriterObservation> {
@@ -309,21 +330,85 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     await this.recordProofUsage(job, row)
     if (row.result) return row.result
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
-    if (row.decision) {
-      const previously = await inspectNativeWriterSettlement({ job, proof, decision: row.decision, post: this.options.post })
-      if (complete(previously)) return this.finish(row, previously)
-      if (!this.canSettle(previously, decision)) return { status: "unknown" }
+    if (validateNativeWriterProof(job, proof) !== row.outcome) throw new Error("Native outcome changed")
+    // The durable decision is a dispatch claim. A stale stopped observation
+    // cannot distinguish a lost reply from an outstanding publication.
+    const claimed = await this.options.storage.transaction(async tx => {
+      const current = await tx.get<JobRow>(key(job.requestID))
+      if (!current || current.cancelled || current.decision || current.result ||
+          current.proof?.sha256 !== row.proof?.sha256 || !sameJob(current.job, job)) return false
+      await tx.put(key(job.requestID), { ...current, decision })
+      return true
+    })
+    if (!claimed) {
+      const observed = await this.observe(job)
+      return complete(observed) ? observed : { status: "unknown" }
     }
-    if (decision !== row.decision) {
-      row.decision = decision
-      await this.options.storage.put(key(job.requestID), row)
-    }
+    row.decision = decision
     const seen = await settleNativeWriterProof({ job, proof, decision, post: this.options.post })
     return complete(seen) ? this.finish(row, seen) : seen
   }
 
-  private canSettle(observation: NativeWriterObservation, decision: Decision) {
-    return observation.status === "stopped" || observation.status === "settling" && observation.decision === decision
+  /** Private read-only handoff. Rebuild the selected tree from the pinned
+   * parent and certified edits; never substitute the current workspace head. */
+  async review(job: NativeWriterJob) {
+    const row = await this.row(job.requestID)
+    const { selected, status } = selectedCandidate(row, job)
+    const { base, actual, edits } = await this.reconstruct(job, row)
+    return { status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
+      commit: actual.commit, tree: actual.tree, allowedPaths: [...job.paths], edits }
+  }
+
+  private async inspectionRow(job: NativeWriterJob) {
+    const row = await this.row(job.requestID)
+    if (!sameJob(row.job, job) || row.result || row.cancelled || row.decision !== "publish" || row.outcome !== "passed" || !row.proof) {
+      throw new Error("Native candidate inspection unavailable")
+    }
+    return row
+  }
+
+  /** Return metadata only when the exact unresolved candidate reconstructs from its pinned proof. */
+  async inspect(job: NativeWriterJob): Promise<NativeWriterCandidateInspection> {
+    const row = await this.inspectionRow(job)
+    const { base, edits } = await this.reconstruct(job, row)
+    const changes: NativeWriterCandidateInspection["changes"] = edits.slice(0, 16).map(edit => {
+      if ("delete" in edit) return { path: edit.path, change: "deleted" as const }
+      const before = base.files.find(file => file.path === edit.path)
+      const change = !before ? "added" : Number.parseInt(before.mode, 8) !== (edit.executable ? 0o755 : 0o644)
+        ? "mode_changed" : "modified"
+      return { path: edit.path, change, bytes: edit.data.byteLength }
+    })
+    return {
+      status: "unverified", candidateRevision: job.candidateRevision, parentRevision: job.inputRevision,
+      changes, omitted: edits.length - changes.length,
+    }
+  }
+
+  private async reconstruct(job: NativeWriterJob, row: JobRow) {
+    const selected = job.candidateRevision
+    const [proof, base, actual] = await Promise.all([
+      readNativeWriterProof(this.options.storage, job.requestID, row.proof),
+      this.options.snapshot(job.inputRevision, job.binding).then(verifyWorkspaceCheckSnapshot),
+      this.options.snapshot(selected, job.binding).then(verifyWorkspaceCheckSnapshot),
+    ])
+    assertInputSnapshot(job, base)
+    const edits = reviewNativeWriterEdits(job, proof)
+    const files = new Map(base.files.map(file => [file.path, {
+      path: file.path, mode: Number.parseInt(file.mode, 8) & 0o777, data: Buffer.from(file.contentBase64, "base64"),
+    }]))
+    for (const edit of edits) {
+      if ("delete" in edit) files.delete(edit.path)
+      else files.set(edit.path, { path: edit.path, mode: edit.executable ? 0o755 : 0o644, data: Buffer.from(edit.data) })
+    }
+    const expected = await buildWorkspaceRevisionSnapshot(job.binding, base.commit, selected, [...files.values()])
+    if (actual.commit !== expected.commit || actual.tree !== expected.tree) throw new Error("Native candidate changed")
+    // The read may span many proof chunks. A settled or replaced candidate
+    // must not be returned as an unresolved inspection after reconstruction.
+    if (!row.result) {
+      const current = await this.inspectionRow(job)
+      if (current.proof?.sha256 !== row.proof?.sha256) throw new Error("Native candidate inspection changed")
+    }
+    return { base, actual, edits }
   }
 
   private async finish(row: JobRow, result: NativeWriterObservation) {

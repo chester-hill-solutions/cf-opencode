@@ -94,6 +94,29 @@ usage, without prompts, tool arguments, paths to temporary state or secrets.
   `--product`). Both remain unverified here. No task VM, live inference,
   real settlement or production integration was tested.
 
+## Live permission pair versus durable replay (#463 → #439, 2026-12-20)
+
+On `d3b07a6c` plus this probe, the direct macOS arm64 server (Bun 1.4.4)
+and local workerd harness resolved OpenCode 2.6.4 and Effect 4.1.0.
+The two replay probes above reproduced cursor 4, native terminal 11 with one
+provider acceptance, and light terminal 19 with one tool read. Neither launch
+used a container image; there is no measured image digest for these runs.
+
+For `msg_fixture463approve`, subscribe before submission and wait for
+`server.connected`. The live `permission.asked` and `permission.replied`
+(`once`) matched the same session and pending request. Neither carried a
+durable envelope. With the request open, the durable log synced at 10
+(`session.step.streamed`). After the reply it continued with `session.tool.success`
+at 11 and ended at 19. Neither permission event occurred in full history or
+the restarted suffix. The callback recorded one approved effect. This is a
+live permission observation, not an ordered wait cursor or a question probe.
+
+A session-bound deadline clock now refuses even the first count-only sample:
+a locally incremented sample version cannot prove the stream missed no wait.
+Only ordered receipts may advance it. There is no production producer wired
+to that ingress. Do not infer a pause from tool duration, permission lists or
+live events. Sessionless sample clocks remain supported; enforcement stays off.
+
 ## Minimal upstream case: a late permission reply resumes a cancelled callback
 
 1. Register a synthetic CodeMode tool that awaits `ctx.permission.assert`
@@ -151,7 +174,18 @@ client, server, local provider and append counter are the same as above.
 
 The blocked request remains listed upstream before restart. The contract
 checks the append log again after restart and suffix reads. The raw controls
-still require **1/1/0**; only `native.controlled` requires **1/0/0**.
+still require **1/1/0**. Both `native.controlled` and `native.guarded`
+require **1/0/0** for valid approval, late approval and rejection.
+
+The guarded probe sends `once` directly to the runtime after interruption.
+It uses the same [permission boundary](../../../runtime/opencode/repository-inspection/files.ts)
+as `repository_inspect`: read the tool signal before requesting permission,
+then check it synchronously before starting the effect. The cancelled callback
+must record `guard-denied` without appending `approved` or continuing the model.
+A second `once` for the successful request must return `PermissionNotFoundError`
+for that request. The action log must stay unchanged through restart and replay.
+This protects the instrumented callback before entry. It cannot undo an effect
+already started or invalidate a pending request inside the pinned runtime.
 
 Stop records the currently pending session/request pairs in its transaction.
 Permission synchronization also fences requests observed on the stopped turn

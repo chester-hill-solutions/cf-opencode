@@ -1,4 +1,5 @@
-import { inspectCoding, witness } from "../bench/hybrid/authority/reader"
+import { codingReview } from "../bench/hybrid/authority/coding-decision"
+import { inspectCoding, witness, type TrustedVerifierIdentity } from "../bench/hybrid/authority/reader"
 import { env, runInDurableObject } from "cloudflare:test"
 import { beforeAll, expect, it, vi } from "vitest"
 // @ts-expect-error SQL fixture loaded as raw text
@@ -117,7 +118,8 @@ async function execute(mode: Mode, ready: Boot) {
   const sent = syntheticProvider(cancel, mode)
   const plan = await reviewPlan(ready.host, ready.store, ready.record)
   if (!plan || plan.turnID !== current.turnID) throw new Error("Missing authorized turn")
-  const { checker, publicKey } = await exchange<{ checker: string; publicKey: string }>({ pin: true })
+  const verifier = await exchange<TrustedVerifierIdentity>({ pin: true })
+  const { checker, publicKey } = verifier
   const pinned = await pinRepositoryCheck(ready.host, checker, publicKey)
   expect(pinned).toMatchObject({ assignment: plan.assignment, criteria: plan.criteria, checker })
   const verified = await verifiedRepositoryIdentity(env, {
@@ -154,7 +156,7 @@ async function execute(mode: Mode, ready: Boot) {
       const preRecovery = await repositorySpend(ready.host)
       const preBudget = await budget()
       await recoverRepositoryCall(ready.host)
-      return { token, body: wire.body, plan: sourcePlan, approval: ready.approval, checker, publicKey, ...captured, preRecovery, preBudget }
+      return { token, body: wire.body, plan: sourcePlan, approval: ready.approval, checker, publicKey, verifier, ...captured, preRecovery, preBudget }
     } else wire = await exchange<Wire>({ reply: text })
   }
   throw new Error("Missing result")
@@ -304,6 +306,11 @@ async function perform(mode: Mode) {
   const source = await readApprovedRepositorySource(env, identity)
   expect(source).toMatchObject({ snapshot, historical: false })
   expect(source.patch).toEqual(patch)
+  // Pin the independent assignment before the runtime returns a signed outcome.
+  const review = {
+    witness: witness(snapshot, stage.checker, stage.publicKey), revision: stage.plan.objectiveRevision,
+    criteria: stage.plan.criteria, reviewer: "fixture-independent-verifier", executor: agent.agentID,
+  }
   const proof = await exchange<Proof & { selection?: Selection }>({ sign: {
     snapshot: source.snapshot, patch: encodePatch(source.patch), historical: source.historical,
   } })
@@ -339,7 +346,7 @@ async function perform(mode: Mode) {
     expect(fetch).toHaveBeenCalledTimes(scenarios[mode].sends)
     return { resultDigest: saved, hold: (await readSession(host)).calls.at(-1)?.hold }
   })
-  const selection = { expected: witness(snapshot, stage.checker, stage.publicKey), approval: stage.plan.approvalSHA256 }
+  const selection = { review, verifier: stage.verifier, expected: review.witness, approval: stage.plan.approvalSHA256 }
   return { key, turnID, identity, resultDigest, hold, selection, goal: granted.goal }
 }
 
@@ -356,20 +363,25 @@ async function removeOnlyEncryptedPatch({ key, identity, selection }: Awaited<Re
   expect(await digest(await read())).toBe(await digest(original))
 }
 
-async function inspectAfterRestart(run: Awaited<ReturnType<typeof perform>>, mode: Mode) {
+function assertRetained<T>(value: T | undefined): asserts value is T {
+  if (!value) throw new Error("Missing retained evidence")
+}
+
+async function inspectAfterRestart(run: Awaited<ReturnType<typeof perform>>, mode: Mode, captured?: Uint8Array) {
   const { key, identity, selection } = run
   const subject = await digest(["objective-owner-v1", agent.tenantID, agent.agentID, identity.userID])
   const scope = await digest([agent.tenantID, agent.agentID, subject, key])
   const head = await runInDurableObject(settings(), (_, { storage }) =>
-    storage.get<Record<string, unknown>>("objective-record:v1:" + subject + ":" + identity.objectiveID + ":"))
+    storage.get<{ agentID: string }>("objective-record:v1:" + subject + ":" + identity.objectiveID + ":"))
   await runInDurableObject(conversation(key), async (_, { storage }) => {
     const [pin, check, seal, source, admission] = await Promise.all([
-      storage.get("repository-check-pin:v1"), storage.get<Record<string, unknown>>("repository-check-proof:v1"),
+      storage.get<{ criteria: string }>("repository-check-pin:v1"), storage.get<{ patch: string }>("repository-check-proof:v1"),
       storage.get<Record<string, unknown>>("repository-result:v1"), storage.get<{ snapshot: unknown }>("repository-source:v1:" + selection.approval),
       storage.get("repository-admission:v1"),
     ])
     const rows = { pin, check, seal, source, head, admission }
-    const report = await inspectCoding(rows, selection.expected, scope)
+    const { verifier } = selection
+    const report = await inspectCoding(rows, selection.expected, scope, verifier)
     expect(report).toMatchObject({
       revision: 1, historicalRevision: false, approval: "claimed creator-owner binding",
       effect: "historical signed patch observation", currentByteAvailability: "unknown",
@@ -378,16 +390,27 @@ async function inspectAfterRestart(run: Awaited<ReturnType<typeof perform>>, mod
       director: "unknown", authorizer: "unknown", executor: "unknown", acceptor: "unknown",
     })
     expect(JSON.stringify(report)).not.toMatch(/[\da-f]{40}|signature|credential|fixture-only-|contract\.json/)
+    if (captured) {
+      assertRetained(pin)
+      assertRetained(check)
+      assertRetained(head)
+      const decide = codingReview({ ...selection.review, scope, verifier }, () => "fixture-independent-verifier")
+      const decision = await decide({ rows: { ...rows, pin, check, head }, captured })
+      expect(decision).toMatchObject({
+        verdict: mode === "complete" ? "accept" : "refuse", patch: check.patch,
+        reportedUsage: mode === "unknown" ? "unknown" : "priced", grantsAuthority: false,
+      })
+    }
     if (mode !== "complete") return
     const metadata = { source: { snapshot: source?.snapshot } }
-    expect(await inspectCoding({ ...rows, ...metadata }, selection.expected, scope)).toEqual(report)
-    await expect(inspectCoding(rows, selection.expected, "foreign")).rejects.toThrow("scope")
+    expect(await inspectCoding({ ...rows, ...metadata }, selection.expected, scope, verifier)).toEqual(report)
+    await expect(inspectCoding(rows, selection.expected, "foreign", verifier)).rejects.toThrow("scope")
     const altered = { ...check, signature: "0".repeat(128) }
     const forged = { ...seal, checkSHA256: await digest(altered) }
     for (const change of [{ source: undefined }, { seal: { ...seal, objectiveRevision: 2 } }, { check: altered, seal: forged }]) {
-      await expect(inspectCoding({ ...rows, ...change }, selection.expected, scope)).rejects.toThrow()
+      await expect(inspectCoding({ ...rows, ...change }, selection.expected, scope, verifier)).rejects.toThrow()
     }
-    await expect(inspectCoding(rows, "unrelated", scope)).rejects.toThrow()
+    await expect(inspectCoding(rows, "unrelated", scope, verifier)).rejects.toThrow()
   })
 }
 
@@ -410,12 +433,12 @@ for (const mode of Object.keys(scenarios) as Mode[]) it("joins OpenCode to broke
     expect(await readApprovedRepositoryResult(env, identity)).toEqual(cold)
     if (completedTurn(mode)) expect(await recoverRepository(reader(), identity)).toMatchObject({ turnID, state: "closed" })
     assertResult(mode, cold)
-    if (later !== undefined) await verifyJoined(identity, cold, later)
+    const captured = later === undefined ? undefined : await verifyJoined(identity, cold, later)
     if (completedTurn(mode)) {
       await removeOnlyEncryptedPatch(run)
       await expect(readSelection(identity)).rejects.toThrow(denied)
     }
-    await inspectAfterRestart(run, mode)
+    await inspectAfterRestart(run, mode, captured)
     expect(await snapshot(key)).toEqual(before)
     if (mode === "unknown") {
       if (!hold) throw new Error("Missing uncertain hold")

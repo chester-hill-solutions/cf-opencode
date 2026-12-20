@@ -6,13 +6,11 @@ import { decideObjectiveAuthority, exceedsObjectiveBudget, type ObjectiveIntent 
 import { repositoryCallLimit, repositoryEnvelopeUSD } from "../objective-repository"
 import { verifyRepositoryWork } from "./repository-approval"
 import type { ObjectiveSnapshot } from "../objective-authority-check"
-import type { HarnessSettings } from "../settings"
 import { parseConversationKey, type AgentRef } from "../tenancy"
-import { agentSettingsName } from "../vault"
 import { ownerIdentity } from "../workspace-owner-identity"
 import { parseWorkspaceRepositoryReceipt, sameWorkspaceRepositorySelection, type WorkspaceRepositoryReceipt } from "../workspace-repository"
 import { brokerEnabled, openAIKey } from "./keys"
-import { modelReservationUSD } from "./model"
+import { budgetCheckedSettings, modelReservationUSD } from "./model"
 import { channelModelRef } from "./pricing"
 import { builtInSpendCatalog, reservationUSDForBound, resolveSpendEntry, worstCaseBound } from "../spend-catalog"
 import { channelModel } from "./types"
@@ -65,19 +63,9 @@ async function checkBinding(env: Env, turn: RepositoryTurn) {
   return { scope, receipt }
 }
 
-function validUsage(usage: { date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }, ceiling: number) {
-  return usage.historicalUsageUnreconciled === false && usage.date === new Date().toISOString().slice(0, 10) &&
-    Number.isFinite(ceiling) && ceiling > 0 && usage.admittedUSD >= 0 && !exceedsObjectiveBudget(usage.admittedUSD, ceiling)
-}
-
 async function settingsFor(env: Env, actor: AgentRef) {
-  const service = env.SETTINGS.getByName(agentSettingsName(actor))
-  const [config, today] = await Promise.all([service.fetch("https://settings/get"), service.fetch("https://settings/usage/today")])
-  if (!config.ok || !today.ok) throw denied()
-  const [settings, usage] = await Promise.all([
-    config.json<HarnessSettings>(), today.json<{ date: string; admittedUSD: number; historicalUsageUnreconciled: boolean }>(),
-  ])
-  if (!validUsage(usage, settings.dailyBudgetUSD)) throw denied()
+  const settings = await budgetCheckedSettings(env, actor)
+  if (!settings || settings.dailyBudgetUSD === 0) throw denied()
   if (settings.model !== "openai/" + channelModel || internetPolicy(settings).length) throw denied()
   return settings
 }

@@ -1,9 +1,11 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test"
-import { beforeAll, expect, it } from "vitest"
+import { beforeAll, expect, it, vi } from "vitest"
 import type { Conversation } from "../src/conversation"
+import type { ConversationTurnExecution, ConversationTurnExecutionOptions } from "../src/conversation/turn-execution"
 import type { makeClient } from "../src/opencode"
 import { ConversationStore } from "../src/state"
 import { newTurn } from "../src/turns"
+import { fencePendingApprovals } from "../src/conversation/permission-dispatch"
 import { REPOSITORY_INSPECTION, type RepositoryPermissionSummary } from "../src/repository-inspection"
 import { defaultConversationKey, defaultTenantAuth } from "./helpers/tenant-api-key"
 
@@ -78,6 +80,81 @@ it("uses one turn grant for structured requests across restart and never approve
   expect(replies).toHaveLength(2)
   expect((await answer(shell.id, turn.id, "use_repository_tools")).status).toBe(204)
   expect(replies.at(-1)).toMatchObject({ requestID: shell.id, decision: "reject", message: expect.stringContaining("read, grep, or glob") })
+})
+
+it("requires a new decision at the original inspection deadline even across restarts", async () => {
+  const expiryStub = () => env.CONVERSATION.getByName(`${key}-expiry`)
+  const restart = () => expect(runInDurableObject(expiryStub(), (_instance, runtime) => runtime.abort())).rejects.toThrow(/called abort/)
+  const first = inspect("per_grant", "README.md")
+  const read = inspect("per_read", "src/index.ts")
+  const search = inspect("per_search", "docs", "search")
+  const expired = inspect("per_expired", "src/app.ts")
+  const replies: Record<string, unknown>[] = []
+  const { turn, answerFor } = await setupPendingRace("expiry", [first], replies)
+  const snapshot = () => runInDurableObject(expiryStub(), async (_instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    const grant = (await store.getTurn(turn.id))?.repositoryInspection
+    if (!grant) throw new Error("Missing inspection grant")
+    return { grant, pending: (await store.get()).pending }
+  })
+  const poll = (...requests: RepositoryPermissionSummary[]) => runInDurableObject(expiryStub(), async instance => {
+    inject(instance, requests, replies)
+    const execution = Reflect.get(instance, "turnExecution") as ConversationTurnExecution
+    const options = Reflect.get(execution, "options") as ConversationTurnExecutionOptions
+    const list = vi.fn(async () => requests)
+    const client = { session: { context: async () => [{ id: "u1", type: "user" }] }, permission: { list } }
+    options.runtime.withClient = async task => task(client as unknown as ReturnType<typeof makeClient>)
+    expect(await execution.pumpOnce()).toBe(false)
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  expect((await answerFor(first.id, "allow_repository_inspection")).status).toBe(204)
+  const { grant } = await snapshot()
+  expect(grant.expiresAt - grant.grantedAt).toBe(30 * 60_000)
+  await restart()
+  const clock = vi.spyOn(Date, "now").mockReturnValue(grant.expiresAt - 1)
+  try {
+    await poll(read)
+    await poll(search)
+    const audited = await snapshot()
+    expect(audited.pending).toEqual({})
+    expect(audited.grant).toEqual({ ...grant, uses: [
+      ...grant.uses,
+      ...[read, search].map(request => ({
+        requestID: request.id, operation: request.metadata?.operation, path: request.resources[0],
+        authorizedAt: grant.expiresAt - 1, acknowledgedAt: grant.expiresAt - 1,
+      })),
+    ] })
+    const once = (request: RepositoryPermissionSummary) => ({ sessionID, requestID: request.id, decision: "once" })
+    const approved = [first, read, search].map(once)
+    expect(replies).toEqual(approved)
+
+    clock.mockReturnValue(grant.expiresAt)
+    await poll(expired)
+    const awaitingDecision = { grant: audited.grant, pending: { [expired.id]: sessionID } }
+    expect(await snapshot()).toEqual(awaitingDecision)
+    expect(replies).toEqual(approved)
+    await restart()
+    clock.mockReturnValue(grant.expiresAt + 1)
+    await poll(expired)
+    expect(await snapshot()).toEqual(awaitingDecision)
+    expect(replies).toEqual(approved)
+
+    expect((await answerFor(expired.id, "once")).status).toBe(204)
+    expect(await snapshot()).toEqual(audited)
+    const sameRead = { ...expired, id: "per_repeat_read" }
+    const next = inspect("per_after_once", "docs", "search")
+    const stillPending = { grant: audited.grant, pending: { [sameRead.id]: sessionID, [next.id]: sessionID } }
+    await poll(sameRead, next)
+    expect(await snapshot()).toEqual(stillPending)
+    expect(replies).toEqual([...approved, once(expired)])
+    await restart()
+    await poll(sameRead, next)
+    expect(await snapshot()).toEqual(stillPending)
+    expect(replies).toEqual([...approved, once(expired)])
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 it("does not carry a current approval into another turn in the same session", async () => {
@@ -184,6 +261,71 @@ it("refuses a persistent always decision, records grant bounds, and stops at the
     await store.transitionTurn(turn.id, { repositoryInspection: { ...receipt, uses: seeded } })
     expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, second)).toBe(false)
     expect(await control.applyRepositoryInspectionGrant(sessionID, turn.id, third)).toBe(false)
+  })
+  expect(replies).toHaveLength(1)
+})
+
+it("fences the shell redirect after a lost acknowledgement", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-lost", delivery: "queue" })
+  const redirectStub = env.CONVERSATION.getByName(`${key}-redirect-lost`)
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(redirectStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({ phase: "running", sessionID, turnID: turn.id, turns: [turn], pending: { [shell.id]: sessionID } })
+    const control = Reflect.get(instance, "controlPlane") as {
+      options: { withClient: (task: (client: ReturnType<typeof makeClient>) => Promise<unknown>) => Promise<unknown> }
+    }
+    control.options.withClient = async task => task({
+      permission: {
+        get: async ({ requestID }: { requestID: string }) => requestID === shell.id ? shell : undefined,
+        reply: async (input: Record<string, unknown>) => {
+          replies.push(input)
+          throw new Error("lost acknowledgement")
+        },
+      },
+    } as unknown as ReturnType<typeof makeClient>)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const first = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(first.status).toBe(503)
+    expect(await first.json()).toEqual({ error: "permission_dispatch_unknown" })
+    const second = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(second.status).toBe(503)
+    expect(await second.json()).toEqual({ error: "permission_dispatch_unknown" })
+  })
+  expect(replies).toHaveLength(1)
+})
+
+it("allows the non-effectful shell redirect to clear pending after a stop fence", async () => {
+  const turn = newTurn({ state: "running", digest: "redirect-stopped", delivery: "queue" })
+  const stoppedStub = env.CONVERSATION.getByName(`${key}-redirect-stopped`)
+  const grant = inspect("per_stopped_grant", "README.md")
+  const replies: Record<string, unknown>[] = []
+  await runInDurableObject(stoppedStub, async (instance, runtime) => {
+    const store = new ConversationStore(runtime.storage)
+    await bind(store)
+    await store.patch({
+      phase: "running", sessionID, turnID: turn.id, turns: [turn],
+      pending: { [shell.id]: sessionID, [grant.id]: sessionID },
+    })
+    expect(await store.markTurnStopRequested(turn.id)).toBe(true)
+    await fencePendingApprovals(runtime.storage, await store.get())
+    inject(instance, [shell, grant], replies)
+    const internal = (body: unknown) => instance.fetch(new Request("https://conversation/permission", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    }))
+    const redirected = await internal({ requestID: shell.id, decision: "use_repository_tools" })
+    expect(redirected.status).toBe(200)
+    expect(await redirected.json()).toEqual({ ok: true })
+    expect(replies).toEqual([expect.objectContaining({ requestID: shell.id, decision: "reject" })])
+    expect((await store.get()).pending).toEqual({ [grant.id]: sessionID })
+    // Stopped approval grants remain blocked; only the non-effectful rejection clears pending.
+    const grantResponse = await internal({ requestID: grant.id, decision: "allow_repository_inspection" })
+    expect(grantResponse.status).toBe(409)
+    expect(await grantResponse.json()).toEqual({ error: "not_pending" })
+    expect(replies).toHaveLength(1)
   })
   expect(replies).toHaveLength(1)
 })

@@ -279,6 +279,25 @@ it("refuses a stale grant after a different Work session replaces the same turn"
     expect(fetch).not.toHaveBeenCalled()
   }))
 
+it("rechecks cancellation at the provider effect boundary and sends nothing", () =>
+  exercise(async ({ host, stub, current, start }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    const original = host.current
+    let stopped = false
+    host.current = async () => {
+      if (!stopped && (await readSession(host)).calls.length === 1) {
+        stopped = await runInDurableObject(stub(), (_instance, ctx) =>
+          new ConversationStore(ctx.storage).markTurnStopRequested(current.turnID))
+      }
+      return original()
+    }
+    expect((await call()).status).toBe(502)
+    expect(stopped).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
+  }))
+
 it.each([true, false])("rolls back a failed deferred stop but retains an ambiguous sent stop (warm=%s)", warm =>
   exercise(async ({ stub, current, start, host }) => {
     const { confirm, call } = await start()
@@ -351,4 +370,23 @@ it("refuses a running Work turn with no persisted coding admission", () =>
     const prepared = prepareRepositoryBroker(host, "fixture@sha256:" + "a".repeat(64), intercept)
     await expect(prepared.then(() => true)).rejects.toThrow()
     expect(fetch).not.toHaveBeenCalled()
+  }))
+
+it("does not send when the durable stop wins after verification but before the dispatch claim", () =>
+  exercise(async ({ host, start, current, stub }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    const transaction = host.storage.transaction
+    let stopped = false
+    host.storage.transaction = async task => {
+      if (!stopped && (await readSession(host)).calls.at(-1)?.phase === "uncertain") {
+        stopped = await runInDurableObject(stub(), (_, ctx) =>
+          new ConversationStore(ctx.storage).markTurnStopRequested(current.turnID))
+      }
+      return transaction(task)
+    }
+    expect((await call()).status).toBe(502)
+    expect(stopped).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
   }))

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { lstatSync, mkdirSync, realpathSync } from "node:fs"
 import { join } from "node:path"
+import { acquireWorkspacePublisher, type WorkspaceObjectAPI } from "../runtime/stow/workspace.mjs"
 import { ownedDirectory, parseImportScope, parseManagedImportScope, parseManagedStowConfig, privateJSON, privateText, stowReadiness } from "./importer-scope"
 import { provisionImportScope, provisionManagedImportScope } from "./provision-import-scope"
 import { startManagedStow } from "./managed-stow"
@@ -52,7 +53,7 @@ function ownScope({ root, scope, managed }: Settings) {
 }
 
 
-function listen(input: Settings, ready: () => WorkspaceReadiness) {
+function listen(input: Settings, ready: () => WorkspaceReadiness, publisher?: WorkspaceObjectAPI) {
   const { root, scope, peerToken, port } = input
   const workspace = join(root, "checkout"), stateRoot = join(root, "state"), runDir = join(root, "run")
   for (const directory of [workspace, stateRoot, runDir]) {
@@ -65,7 +66,7 @@ function listen(input: Settings, ready: () => WorkspaceReadiness) {
     if (identity.tenantID !== scope.tenantID || identity.conversationID !== scope.conversationID) return undefined
     const grant = await createGitProxyGrant(`${identity.tenantID}:${identity.conversationID}`, "fetch")
     proxy.use(grant.scope)
-    return { workspace, stateRoot, runDir, binding: scope.binding, readiness: ready(), authorization: () => grant.token }
+    return { workspace, stateRoot, runDir, publisher, binding: scope.binding, readiness: ready(), authorization: () => grant.token }
   } } })
   const server = Bun.serve({ hostname: "127.0.0.1", port,
     maxRequestBodySize: input.managed ? MAX_WORKSPACE_REQUEST_BYTES : 8192, idleTimeout: 180,
@@ -73,7 +74,7 @@ function listen(input: Settings, ready: () => WorkspaceReadiness) {
       const url = new URL(request.url)
       if (url.search) return new Response(null, { status: 404 })
       if (url.pathname === "/workspace/repository/import") return handle(request)
-      return input.managed ? managedWorkspaceRoute(request, url.pathname, peerToken, () => stowWorkspaceObjectAPI(ready())) : new Response(null, { status: 404 })
+      return publisher ? managedWorkspaceRoute(request, url.pathname, peerToken, () => { ready(); return publisher }) : new Response(null, { status: 404 })
     } })
   return Object.assign(server, { gitProxyClose: proxy.close })
 }
@@ -105,9 +106,11 @@ async function managedHost(input: Settings, config: NonNullable<Settings["manage
       if (!live) throw new Error("Managed Stow stopped")
       return child.readiness
     }
-    await verifyManagedStowAuthority(input.root, input.peerToken, stowWorkspaceObjectAPI(ready()))
+    const objects = stowWorkspaceObjectAPI(ready())
+    await verifyManagedStowAuthority(input.root, input.peerToken, objects)
+    const publisher = await acquireWorkspacePublisher(objects)
     ready()
-    const server = listen(input, ready)
+    const server = listen(input, ready, publisher)
     let stopping: Promise<void> | undefined
     async function drain() {
       try { await server.stop() }

@@ -243,6 +243,15 @@ async function prepareObjectSet(snapshot, checkpoint) {
   if (checkpoint) {
     const { workspaceID, revisionID, sha256 } = checkpoint
     if (await workspaceDigest(workspaceID, revisionID, encoded) !== sha256) invalid("workspace digest differs from expected checkpoint")
+    // Traverse the decoded archive before touching a destination, even on resume.
+    const parts = new Map(objects.map(object => [object.key, object]))
+    await verifyWorkspaceAncestry({
+      async get(key) {
+        const part = parts.get(key)
+        if (!part) invalid("missing workspace snapshot part")
+        return part
+      },
+    }, objects, checkpoint)
   }
   if (headKey !== WORKSPACE_HEAD_KEY && objects.some(value => value.key === WORKSPACE_HEAD_KEY)) {
     invalid("workspace head requires checkpoint-verified restore")
@@ -326,10 +335,7 @@ function validateWorkspaceRestore(snapshot, checkpoint) {
   return { workspaceID, revisionID, sha256 }
 }
 
-/** Verify snapshot, checkpoint digest, workspace head and format without creating or writing a destination.
- * This does not verify destination object ancestry: ancestry is checked during staging after content
- * verification and before publishing workspace/head, so a caller with a forged checkpoint digest still
- * needs the restore path (or independent ancestry verification) before treating the cut as complete. */
+/** Verify the checkpoint and its full workspace ancestry without destination access. */
 export async function verifyWorkspaceSnapshot(snapshot, checkpoint) {
   const checked = validateWorkspaceRestore(snapshot, checkpoint)
   const prepared = await prepareObjectSet(snapshot, checked)

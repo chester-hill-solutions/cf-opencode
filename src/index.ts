@@ -6,6 +6,7 @@ import type { PermissionRequest } from "./conversation"
 import { providerChannel, providerIngressError, providerPath } from "./provider-channel/routes"
 import { messageRoute, slackIntakeRoute } from "./index-messages"
 import { callerContextHeaders } from "./caller-context"
+import { credentialConsentSessionHeaders } from "./credential-consent-session"
 import { removeConversationIndexes } from "./recent-request-route"
 import { PERMISSION_FEEDBACK_MAX, type BrowserQuestionAccess } from "./questions"
 import { API_APPROVAL_HEADERS } from "./conversation/approval-context"
@@ -243,9 +244,28 @@ async function permissionRoute(
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
-async function limitManualAdmission(env: Env, request: Request, parts: string[]): Promise<Response | undefined> {
+async function limitManualAdmission(env: Env, request: Request, parts: string[], actor: ApiAccess["actor"]): Promise<Response | undefined> {
   if (request.method !== "POST" || !isManualAdmission(parts)) return undefined
-  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages")
+  return enforceRateLimit(env.API_RATE_LIMIT, request, "messages", actor)
+}
+
+async function browserMessageRoute(input: {
+  request: Request
+  env: Env
+  actor: Parameters<typeof credentialConsentSessionHeaders>[2]
+  key: string
+  conversation: Parameters<typeof messageRoute>[1]
+  recordConversation: Parameters<typeof messageRoute>[2]
+  browser: boolean
+  creator: () => string | undefined
+}): Promise<Response> {
+  const consentHeaders = await credentialConsentSessionHeaders(input.env, input.request, input.actor, input.key)
+  return messageRoute(input.request, input.conversation, input.recordConversation, {
+    browser: input.browser,
+    creator: input.creator,
+    callerHeaders: callerContextHeaders(input.actor, "http"),
+    ...(consentHeaders ? { consentHeaders } : {}),
+  })
 }
 
 async function handleApi(
@@ -257,8 +277,8 @@ async function handleApi(
   const parts = url.pathname.split("/").filter(Boolean) // api, ...
 
   // Message creation is the cost-driving endpoint; keep it behind the
-  // per-client rate limit before any container work is scheduled.
-  const limited = await limitManualAdmission(env, request, parts)
+  // per-principal rate limit before any container work is scheduled.
+  const limited = await limitManualAdmission(env, request, parts, actor)
   if (limited) return limited
 
   if (parts[1] === "health" && request.method === "GET") {
@@ -445,7 +465,7 @@ async function handleApi(
   }
 
   const operation = routeConversation(request, suffix, {
-    submit: () => messageRoute(request, conversation, recordConversation, { browser, creator: () => creatorFor?.(key), callerHeaders: callerContextHeaders(actor, "http") }),
+    submit: () => browserMessageRoute({ request, env, actor, key, conversation, recordConversation, browser, creator: () => creatorFor?.(key) }),
     replay: () => messageRoute(request, conversation, undefined, { replayOnly: true, browser, callerHeaders: callerContextHeaders(actor, "http") }),
     events(headers) {
       recordConversation()

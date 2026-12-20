@@ -1,7 +1,9 @@
+import { prepareLifecycleJob } from "./lifecycle-handlers"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
-import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
+import type { MemoryLimitContext, LifecycleJob, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
+import { decideJobClaim } from "./dispatcher"
 import { CONTROL_PREFIXES } from "./control-receipts"
 import { TURN_DEADLINE_CLOCK_KEY } from "./turn-deadline-clock"
 import { QUOTA_STOP_PENDING } from "./quota-stop"
@@ -62,7 +64,7 @@ export class ConversationScheduler {
       admissionRetry: (payload) => this.handoff("admission:retry", payload, () => options.work.admissionRetry(payload)),
       checkpointRetry: (payload) => this.handoff("checkpoint:retry", payload, () => options.work.checkpointRetry(payload)),
       recoveryWake: (payload) => this.handoff("recovery:wake", payload, () => options.work.recoveryWake(payload)),
-      legacyBootstrap: (payload) => this.runLegacyAlarmBootstrap(payload),
+      legacyBootstrap: (job) => this.runLegacyAlarmBootstrap(job),
       leaseRenew: (payload) => this.handoff("lease:renew", payload, () => this.renewLease(payload)),
       idleClose: (payload) => this.handoff("container:idle", payload, () => options.work.idleClose?.(payload) ?? Promise.resolve(undefined)),
       checkNotify: (payload) => this.handoff("check:notify", payload, () => options.work.checkNotify?.(payload) ?? Promise.resolve(undefined)),
@@ -103,6 +105,26 @@ export class ConversationScheduler {
       throw new Error("conversation recovery jobs are sealed after an alarm memory limit")
     }
     await this.capability.schedule(kind, at, { ...payload, epoch, dueAt: at })
+  }
+
+  /** An automatic recovery is a fallback, not permission to shorten a
+   * backoff or replace a live observation claim. The observer resumes the
+   * dispatched phase itself once the original deadline arrives. */
+  async restoreDispatchedObservation(payload: ConversationJobPayload): Promise<void> {
+    await this.options.storage.transaction(async tx => {
+      if (await tx.get<number>("conversationJobEpoch") !== payload.epoch) return
+      const state = await tx.get<ConversationState>("state")
+      if (!state) return
+      const hold = state.budgetReservation
+      if (!hold?.dispatched || hold.reservationID !== payload.reservationID ||
+        hold.date !== payload.reservationDate || state.sessionID !== payload.sessionID) return
+      const pending = this.capability.getPayload("turn:observe")
+      if (payload.reason !== "operator-recovery-retry" && sameDispatchWake(pending, payload)) return
+      await this.schedule("turn:observe", Date.now() + POLL_MS, {
+        sessionID: payload.sessionID, reservationID: hold.reservationID, reservationDate: hold.date,
+        reason: "recovery-wake-observation",
+      })
+    })
   }
 
   cancel(kind: ConversationJobKind): Promise<void> {
@@ -150,31 +172,40 @@ export class ConversationScheduler {
       if (!migration || migration.version !== 1 || migration.dueAt === null ||
         migration.scheduled || migration.consumed || await txn.get<boolean>("lifecycleJobsSealed")) return
       const dueAt = Math.max(Date.now(), migration.dueAt)
-      await this.schedule("legacy:bootstrap", dueAt, { reason: "legacy-alarm-bootstrap" })
+      await this.schedule("legacy:bootstrap", dueAt, { reason: "legacy-alarm-bootstrap", claimID: crypto.randomUUID() })
       await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, { ...migration, dueAt, scheduled: true })
     })
     await this.options.adoptLeaseIfNeeded()
   }
 
-  private async runLegacyAlarmBootstrap(payload: ConversationJobPayload): Promise<LifecycleJobOutcome> {
-    if (!(await this.isCurrent(payload))) return undefined
-    await this.options.storage.transaction(async (txn) => {
+  private async runLegacyAlarmBootstrap(job: LifecycleJob): Promise<LifecycleJobOutcome> {
+    return this.options.storage.transaction(async txn => {
+      const current = this.capability.currentBootstrap(job)
+      if (!current) return undefined
+      const epoch = await txn.get<number>("conversationJobEpoch")
+      if (!epoch || epoch !== current.epoch) return undefined
       const migration = await txn.get<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY)
-      if (!migration || migration.version !== 1 || !migration.scheduled || migration.consumed) return
-      if (await txn.get<boolean>("lifecycleJobsSealed")) {
-        await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, {
-          ...migration,
-          scheduled: false,
-          consumed: true,
-        })
-        return
-      }
-      await this.rehydrateConversationJobs()
-      await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, {
-        ...migration,
-        scheduled: false,
-        consumed: true,
+      const decision = prepareLifecycleJob({
+        kind: "legacy:bootstrap", token: job.id, time: current.dueAt ?? -1, payload: job.payload,
+      }, {
+        epoch, currentToken: job.id, now: Date.now(), migration,
+        sealed: await txn.get<boolean>("lifecycleJobsSealed") === true, receipt: "new",
       })
+      if (decision.action === "defer") return { rescheduleAt: decision.rescheduleAt }
+      if (!("consumed" in decision)) {
+        // Retrying malformed durable input cannot repair it. Keep the source
+        // marker unconsumed and report the refusal instead of looping.
+        await this.options.store.patch({ lifecycleJobError: {
+          kind: job.id, message: "Invalid legacy bootstrap delivery or marker", at: Date.now(),
+        } })
+        return undefined
+      }
+      if (decision.action === "bootstrap") await this.rehydrateConversationJobs()
+      await txn.put(LEGACY_ALARM_MIGRATION_KEY, decision.consumed)
+      // Remove the exact SDK row alongside its receipt. A lost handler reply
+      // must not leave a live retry after the local transaction commits.
+      await this.capability.cancel("legacy:bootstrap")
+      return undefined
     })
   }
 
@@ -417,18 +448,19 @@ export class ConversationScheduler {
     if (this.active.has(kind)) return { rescheduleAt: Date.now() + POLL_MS }
     const now = Date.now()
     const claimID = crypto.randomUUID()
-    const claimUntil = now + 120_000
     const epoch = payload.epoch!
     const decision = await this.options.storage.transaction(async (txn) => {
-      const currentEpoch = await txn.get<number>("conversationJobEpoch")
-      if (currentEpoch !== epoch || await txn.get<boolean>("lifecycleJobsSealed")) return { kind: "stale" as const }
       const claims = await txn.get<Record<string, { epoch: number; claimID: string; until: number }>>("conversationJobClaims") ?? {}
-      const current = claims[kind]
-      if (current?.epoch === epoch && current.until > now) return { kind: "active" as const, until: current.until }
-      claims[kind] = { epoch, claimID, until: claimUntil }
+      const current = decideJobClaim({
+        currentEpoch: await txn.get<number>("conversationJobEpoch"), epoch,
+        sealed: await txn.get<boolean>("lifecycleJobsSealed") === true,
+        claim: claims[kind], now, claimID, leaseMs: 120_000,
+      })
+      if (current.kind !== "claimed") return current
+      claims[kind] = current.claim
       await txn.put("conversationJobClaims", claims)
-      await this.capability.schedule(kind, claimUntil, { ...payload, epoch, claimID, dueAt: claimUntil })
-      return { kind: "claimed" as const }
+      await this.capability.schedule(kind, current.claim.until, { ...payload, epoch, claimID, dueAt: current.claim.until })
+      return current
     })
     if (decision.kind === "stale") return undefined
     if (decision.kind === "active") return { rescheduleAt: decision.until }
@@ -568,4 +600,9 @@ export function jobFailureReason(error: unknown): string {
 function displayError(error: unknown): string {
   if (error instanceof Error) return error.message
   try { return JSON.stringify(error) } catch { return String(error) }
+}
+
+function sameDispatchWake(pending: ConversationJobPayload | undefined, payload: ConversationJobPayload) {
+  return pending && pending.epoch === payload.epoch && pending.sessionID === payload.sessionID &&
+    pending.reservationID === payload.reservationID && pending.reservationDate === payload.reservationDate
 }

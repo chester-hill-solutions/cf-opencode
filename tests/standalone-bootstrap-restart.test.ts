@@ -14,7 +14,7 @@ import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY, verifySessionOwner }
 // synthetic acknowledgement outside the sessionJob namespace.
 const pending = "fixture:bootstrap-token"
 const marker = { version: 1, scheduled: true, consumed: false, dueAt: 100 } as const
-const wake = { kind: "legacy:bootstrap", time: 100, token: "original", payload: { epoch: 1, dueAt: 100 } } as const
+const wake = { kind: "legacy:bootstrap", time: 100, token: "original", payload: { epoch: 1, dueAt: 100, claimID: "original", reason: "legacy-alarm-bootstrap" } } as const
 
 async function reopen<T>(directory: string, run: (db: StandaloneConversationStorage) => Promise<T>) {
   const db = await openStandaloneConversationStorage(directory, "sealed")
@@ -63,6 +63,10 @@ test("sealed bootstrap: marker and synthetic acknowledgement survive restart tog
       expect(before.get(LEGACY_ALARM_MIGRATION_KEY)).toEqual(marker)
       expect(before.has("sessionJob:legacy:bootstrap")).toBe(false)
       expect(await db.transaction(tx => standaloneSessionJobs(tx).pending())).toEqual([])
+      // A caller crossing the untyped boundary cannot acknowledge the marker.
+      const jobs = standaloneSessionJobs({ ...db.storage, transaction: db.transaction })
+      // @ts-expect-error Bootstrap is not a supported standalone acknowledgement.
+      await expect(jobs.acknowledge(wake.kind, wake.token)).rejects.toThrow("Unsupported standalone session job: legacy:bootstrap")
       expect(await attempt(db)).toBe(false)
       expect(await db.transaction(tx => tx.list())).toEqual(before)
       await db.storage.put(pending, wake.token)

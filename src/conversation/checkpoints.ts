@@ -1,3 +1,4 @@
+import { CHECKPOINT_RETRY_LIMIT, CHECKPOINT_RETRY_MS } from "./lifecycle-handlers"
 import { archiveKeyRing, configuredMasters, selectArchiveKey } from "./archive-keys"
 import { archiveMetadata } from "../archive-metadata"
 import { archiveKeyId } from "../vault"
@@ -17,6 +18,7 @@ import { checkpointFailure, ConversationSourceCheckpoint, type SourceCaptureResu
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
 import type { QuotaRefusal } from "../tenancy-quota-contract"
 import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
+import { nextArchiveCursor, type ArchiveObject, type ArchiveObjectInfo, type ArchiveRepository } from "./archive-repository"
 export { isSourceCheckpointPath } from "./source-checkpoint"
 
 /** Named storage-quota refusal; thrown before any R2 put commits. */
@@ -27,8 +29,6 @@ export class StorageQuotaRefusedError extends Error {
   }
 }
 
-const CHECKPOINT_RETRY_MS = 30_000
-const CHECKPOINT_RETRY_LIMIT = 3
 const CHECKPOINT_KEEP = 5
 /** Archiving a large bound workspace legitimately takes minutes. */
 const CHECKPOINT_ARCHIVE_TIMEOUT_MS = 600_000
@@ -43,7 +43,7 @@ export interface ConversationCheckpointsOptions {
   workspaceID: string
   store: ConversationStore
   storage: DurableObjectStorage
-  bucket: R2Bucket
+  bucket: ArchiveRepository
   archiveEnv: ArchivePolicyEnv
   quota?: QuotaStoragePort
   getControl(): Promise<ContainerPort>
@@ -54,8 +54,8 @@ export interface ConversationCheckpointsOptions {
 }
 
 export interface RestorableCheckpoint {
-  workspace: R2ObjectBody
-  state: R2ObjectBody | null
+  workspace: ArchiveObject
+  state: ArchiveObject | null
   split: boolean
 }
 
@@ -101,19 +101,7 @@ export class ConversationCheckpoints {
     const state = await this.options.store.get()
     const manifest = state.checkpointManifest
     if (manifest?.workspace) {
-      this.assertOwnedKey(manifest.workspace.key)
-      if (manifest.state) this.assertOwnedKey(manifest.state.key)
-      const workspace = await this.options.bucket.get(manifest.workspace.key)
-      if (!workspace) {
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "workspace_archive_missing" })
-        throw new Error(`checkpoint manifest workspace is missing: ${manifest.workspace.key}`)
-      }
-      const stateObject = manifest.state ? await this.options.bucket.get(manifest.state.key) : null
-      if (manifest.state && !stateObject) {
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "state_archive_missing" })
-        throw new Error(`checkpoint manifest state is missing: ${manifest.state.key}`)
-      }
-      return { workspace, state: stateObject, split: true }
+      return this.readManifest(manifest)
     }
     if (state.checkpointKey) {
       this.assertOwnedKey(state.checkpointKey)
@@ -124,59 +112,61 @@ export class ConversationCheckpoints {
     return null
   }
 
+  private async readManifest(manifest: CheckpointManifest): Promise<RestorableCheckpoint> {
+    this.assertOwnedKey(manifest.workspace.key)
+    if (manifest.state) this.assertOwnedKey(manifest.state.key)
+    const workspace = await this.options.bucket.get(manifest.workspace.key)
+    if (!workspace) {
+      this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "workspace_archive_missing" })
+      throw new Error(`checkpoint manifest workspace is missing: ${manifest.workspace.key}`)
+    }
+    const stateObject = manifest.state ? await this.options.bucket.get(manifest.state.key) : null
+    if (manifest.state && !stateObject) {
+      this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "state_archive_missing" })
+      throw new Error(`checkpoint manifest state is missing: ${manifest.state.key}`)
+    }
+    if (!manifest.state || !stateObject) return { workspace, state: null, split: true }
+    if (manifest.workspace.key === manifest.state.key) throw new Error("split checkpoint is incomplete")
+    const [verifiedWorkspace, verifiedState] = await Promise.all([
+      this.reopenVerified(manifest.workspace, workspace),
+      this.reopenVerified(manifest.state, stateObject),
+    ])
+    return { workspace: verifiedWorkspace, state: verifiedState, split: true }
+  }
+
   /** Validate both portable archives without buffering their plaintext in memory. */
   async verifySplitArchive(manifest: CheckpointManifest, requireEncrypted = false): Promise<void> {
     if (!manifest.state || manifest.workspace.key === manifest.state.key) throw new Error("split checkpoint is incomplete")
     for (const part of [manifest.workspace, manifest.state]) {
-      if (!part.key.startsWith(this.prefix()) || !Number.isSafeInteger(part.size) || part.size <= 0 ||
-        typeof part.encrypted !== "boolean") throw new Error("split checkpoint metadata is invalid")
+      this.validatePart(part)
       if (!part.encrypted && (requireEncrypted || !plaintextArchivesAllowed(this.options.archiveEnv))) {
         throw new Error("plaintext checkpoint archives are disabled")
       }
       const object = await this.options.bucket.get(part.key)
-      if (!object || object.size !== part.size || object.customMetadata?.encrypted !== (part.encrypted ? "1" : "0")) {
-        throw new Error("split checkpoint object does not match its manifest")
-      }
-      const clear = await this.decryptBody(object.body, part.encrypted, object.customMetadata)
-      const reader = clear.getReader()
-      let bytes = 0
-      try {
-        for (;;) {
-          const chunk = await reader.read()
-          if (chunk.done) break
-          bytes += chunk.value.byteLength
-          if (!Number.isSafeInteger(bytes)) throw new Error("split checkpoint archive is too large")
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      if (bytes === 0) throw new Error("split checkpoint archive is empty")
+      if (!object) throw new Error("split checkpoint object does not match its manifest")
+      await this.verifyPart(part, object)
     }
   }
 
-  async objects(): Promise<R2Object[]> {
-    const objects: R2Object[] = []
+  async objects(): Promise<ArchiveObjectInfo[]> {
+    const objects: ArchiveObjectInfo[] = []
     let cursor: string | undefined
+    const seenCursors = new Set<string>()
     do {
       const page = await this.options.bucket.list({ prefix: this.prefix(), cursor })
       objects.push(...page.objects)
-      cursor = page.truncated ? page.cursor : undefined
+      cursor = nextArchiveCursor(page, seenCursors)
     } while (cursor)
     return objects
   }
   async deleteAll(): Promise<void> {
-    const prefix = this.prefix()
-    let cursor: string | undefined
-    do {
-      const page = await this.options.bucket.list({ prefix, cursor })
-      for (const object of page.objects) {
-        await Promise.all([
-          this.options.bucket.delete(object.key),
-          this.options.quota?.release(object.key),
-        ])
-      }
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
+    // Validate the complete inventory before deleting objects or releasing quota.
+    for (const object of await this.objects()) {
+      await Promise.all([
+        this.options.bucket.delete(object.key),
+        this.options.quota?.release(object.key),
+      ])
+    }
     const legacyKey = `workspaces/${this.options.conversationID}.tar.gz`
     await this.options.bucket.delete(legacyKey)
     await this.options.quota?.release(legacyKey)
@@ -203,6 +193,42 @@ export class ConversationCheckpoints {
     if (!encrypted) return body
     const ring = await archiveKeyRing(this.options.archiveEnv, this.options.workspaceID)
     return body.pipeThrough(decryptTransform(selectArchiveKey(ring, metadata?.keyId).key))
+  }
+
+  // Drain and authenticate before replacing either part. Reopen the same
+  // immutable version instead of teeing an unbounded archive in memory.
+  private async reopenVerified(part: CheckpointManifest["workspace"], object: ArchiveObject) {
+    this.validatePart(part)
+    if (!part.encrypted && !plaintextArchivesAllowed(this.options.archiveEnv)) {
+      throw new Error("plaintext checkpoint archives are disabled")
+    }
+    await this.verifyPart(part, object)
+    const reopened = await this.options.bucket.get(part.key)
+    if (!object.version || reopened?.version !== object.version || reopened.key !== part.key) {
+      throw new Error("checkpoint archive changed after verification")
+    }
+    return reopened
+  }
+
+  private async verifyPart(part: CheckpointManifest["workspace"], object: ArchiveObject): Promise<void> {
+    if (object.key !== part.key || object.size !== part.size || object.customMetadata?.encrypted !== (part.encrypted ? "1" : "0")) {
+      throw new Error("split checkpoint object does not match its manifest")
+    }
+    const clear = await this.decryptBody(object.body, part.encrypted, object.customMetadata)
+    let bytes = 0
+    await clear.pipeTo(new WritableStream<Uint8Array>({
+      write(chunk) {
+        bytes += chunk.byteLength
+        if (!Number.isSafeInteger(bytes)) throw new Error("split checkpoint archive is too large")
+      },
+    }))
+    if (bytes === 0) throw new Error("split checkpoint archive is empty")
+    if (!part.encrypted && bytes !== part.size) throw new Error("split checkpoint archive is truncated")
+  }
+
+  private validatePart(part: CheckpointManifest["workspace"]): void {
+    if (!part.key.startsWith(this.prefix()) || !Number.isSafeInteger(part.size) || part.size <= 0 ||
+      typeof part.encrypted !== "boolean") throw new Error("split checkpoint metadata is invalid")
   }
 
   async retry(): Promise<boolean> {

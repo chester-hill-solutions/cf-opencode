@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
-import { decryptBytes } from "../src/archive-crypto"
+import { decryptBytes, encryptBytes } from "../src/archive-crypto"
 import type { Conversation } from "../src/conversation"
 import type { ConversationCheckpoints } from "../src/conversation/checkpoints"
 import type { ConversationState } from "../src/state"
@@ -215,7 +215,7 @@ describe("split checkpoints", () => {
       prunePageCount++
       return list({ ...options, limit: Math.min(options?.limit ?? 1000, 5) })
     })
-    let keys: { prefix: string; workspaces: string[]; states: string[]; unknown: string }
+    let keys: { prefix: string; workspaces: string[]; states: string[]; unknown: string; enumerated: string[] }
     try {
       keys = await runInDurableObject(stub, async (instance, state) => {
         const prefix = `workspaces/${state.id.toString()}/`
@@ -235,14 +235,19 @@ describe("split checkpoints", () => {
             createdAt: 100,
           },
         })
-        const checkpoints = (instance as unknown as { checkpoints: { prune(): Promise<void> } }).checkpoints
+        const checkpoints = (instance as unknown as { checkpoints: { prune(): Promise<void>; objects(): Promise<{ key: string }[]> } }).checkpoints
+        const enumerated = await checkpoints.objects()
+        expect(prunePageCount).toBeGreaterThan(1)
+        prunePageCount = 0
         await checkpoints.prune()
-        return { prefix, workspaces, states, unknown }
+        return { prefix, workspaces, states, unknown, enumerated: enumerated.map(({ key }) => key) }
       })
     } finally {
       listSpy.mockRestore()
     }
     expect(prunePageCount).toBeGreaterThan(1)
+    expect(keys.enumerated).toHaveLength(26)
+    expect(new Set(keys.enumerated).size).toBe(26)
 
     const all = await runInDurableObject(stub, async (_instance, state) => {
       const prefix = `workspaces/${state.id.toString()}/`
@@ -279,11 +284,16 @@ describe("split checkpoints", () => {
         ...Array.from({ length: 5 }, (_, i) => `${prefix}state-${1000 + i}.tar.gz`),
         stateKey,
       ]
-      for (const key of [...workspaces, ...states]) await env.CHECKPOINTS.put(key, "part")
+      if (!env.VAULT_MASTER_KEY) throw new Error("Missing fixture key")
+      const material = await deriveWorkspaceKey(env.VAULT_MASTER_KEY, "default")
+      const part = await encryptBytes(WORKSPACE, material)
+      for (const key of [...workspaces, ...states]) {
+        await env.CHECKPOINTS.put(key, part, { customMetadata: { encrypted: "1" } })
+      }
       await state.storage.put("state", {
         checkpointManifest: {
-          workspace: { key: workspaceKey, size: 1, encrypted: false },
-          state: { key: stateKey, size: 1, encrypted: false },
+          workspace: { key: workspaceKey, size: part.byteLength, encrypted: true },
+          state: { key: stateKey, size: part.byteLength, encrypted: true },
           createdAt: 1005,
         },
       })
@@ -437,6 +447,40 @@ describe("split checkpoints", () => {
       })
       expect(result.some((call) => /\/(restore|configure|start)(\?|$)/.test(call))).toBe(false)
     }
+  })
+
+  it("authenticates split archives before the workspace restore can replace files", async () => {
+    const stub = env.CONVERSATION.getByName("C1:corrupt-state-before-restore")
+    const fake = fakeContainer()
+    await runInDurableObject(stub, async (instance, state) => {
+      instance.transport = fake.transport
+      await completeTurn(instance, state.storage, "hello")
+      const manifest = (await state.storage.get<ConversationState>("state"))?.checkpointManifest
+      if (!manifest?.state) throw new Error("Missing split checkpoint")
+      const stored = await env.CHECKPOINTS.get(manifest.state.key)
+      if (!stored) throw new Error("Missing state archive")
+      const corrupted = new Uint8Array(await stored.arrayBuffer())
+      const last = corrupted.at(-1)
+      if (last === undefined) throw new Error("Empty fixture")
+      corrupted[corrupted.length - 1] = last ^ 1
+      await env.CHECKPOINTS.put(manifest.state.key, corrupted, {
+        customMetadata: stored.customMetadata,
+      })
+
+      fake.stop()
+      fake.controls.length = 0
+      fake.restores.length = 0
+      runtimeCache(instance).pauseServer()
+      const { checkpoints } = instance as unknown as { checkpoints: ConversationCheckpoints }
+      const latest = vi.spyOn(checkpoints, "latest")
+      try {
+        await send(instance, "again", 202)
+        await expect(latest.mock.results[0]?.value).rejects.toThrow()
+      } finally {
+        latest.mockRestore()
+      }
+      expect(fake.controls.some((call) => /\/(restore|configure|start)(\?|$)/.test(call))).toBe(false)
+    })
   })
 
   it("restores an intentionally stateless manifest and a recorded legacy archive", async () => {

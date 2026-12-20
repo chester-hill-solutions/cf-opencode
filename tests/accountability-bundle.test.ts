@@ -620,6 +620,24 @@ test("verifier enforces status invariants and exporter refuses silent gap clippi
   await expectsCode(exportAccountabilityBundle(totalOverflow), "bounds_exceeded")
 })
 
+test("offline verifier rejects settlement states that contradict retained source evidence", async () => {
+  const bundle = await decisionsBundle()
+  const settlement = recordOfKind(bundle, "usage.settlement")
+  expect(settlement.payload.state).toBe("paused")
+  expect(settlement.payload.holdActive).toBe(true)
+
+  // Refresh record and source digests so those checks alone cannot reject the change.
+  settlement.payload.state = "reconciled"
+  await resignBundle(bundle)
+  const result = await verifyAccountabilityBundle(bundle)
+  expect(result.ok).toBe(false)
+  expect(result.ok === false && result.errors.map((error) => error.code)).toContain("settlement_state_mismatch")
+  settlement.payload.state = "paused"
+  settlement.payload.holdDispatched = null
+  const missing = await verifyAccountabilityBundle(await resignBundle(bundle))
+  expect(missing.ok === false && missing.errors.map(error => error.code)).toContain("settlement_hold_mismatch")
+})
+
 test("source gaps and invalid records are explicit and make completeness false", async () => {
   const fixture = accountabilityFixture()
   fixture.conversation.unavailable = [{ source: "conversation", reasonCode: "checks_unavailable" }]
@@ -630,6 +648,87 @@ test("source gaps and invalid records are explicit and make completeness false",
   expect(bundle.bundle.gaps.map((gap) => gap.reasonCode)).toContain("conversation_source_record_invalid")
   expect(bundle.bundle.sources.find((source) => source.source === "conversation")?.status).toBe("partial")
   expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
+test("missing settings accounting evidence is reported as unknown, not an empty source", async () => {
+  const fixture = accountabilityFixture()
+  delete fixture.settings.usageSources
+  const bundle = await exportAccountabilityBundle(fixture)
+
+  expect(bundle.bundle.complete).toBe(false)
+  expect(bundle.bundle.gaps).toContainEqual({
+    source: "settings",
+    kind: "not_recorded",
+    reasonCode: "settings_usageSources_not_read",
+    from: null,
+    to: null,
+  })
+  expect(bundle.bundle.sources.find((source) => source.source === "settings")?.status).toBe("partial")
+  expect((await verifyAccountabilityBundle(bundle)).ok).toBe(true)
+})
+
+test("verifier requires policy and declared permission-decision evidence, but accepts honest gaps and empty decisions", async () => {
+  const base = await decisionsBundle()
+
+  // Recomputing hashes makes this a semantic completeness attack, not a digest failure.
+  const missingPolicy = structuredClone(base)
+  missingPolicy.records = missingPolicy.records.filter((record) => record.kind !== "policy.snapshot")
+  await resignBundle(missingPolicy)
+  const policyResult = await verifyAccountabilityBundle(missingPolicy)
+  expect(policyResult.ok).toBe(false)
+  expect(policyResult.ok === false && policyResult.errors.map((error) => error.code)).toContain("required_evidence_missing")
+
+  // A source-declared receipt count cannot outnumber the retained decision records,
+  // even when every digest and the rest of the manifest have been recomputed.
+  const missingDecision = structuredClone(base)
+  missingDecision.records = missingDecision.records.filter((record) => record.kind !== "decision.permission")
+  await resignBundle(missingDecision)
+  const decisionResult = await verifyAccountabilityBundle(missingDecision)
+  expect(decisionResult.ok).toBe(false)
+  expect(decisionResult.ok === false && decisionResult.errors.map((error) => error.code)).toContain("source_evidence_mismatch")
+
+  const ranged = await rangedBundle()
+  expect(ranged.records.some(record => record.kind === "decision.permission")).toBe(true)
+  ranged.records = ranged.records.filter(record => record.kind !== "decision.permission")
+  expect((await verifyAccountabilityBundle(await resignBundle(ranged))).ok).toBe(false)
+
+  // Empty is valid when the source actually declares no receipts.
+  const emptyDecisionsFixture = accountabilityFixture()
+  emptyDecisionsFixture.conversation.decisionReceipts = []
+  const emptyDecisions = await exportAccountabilityBundle(emptyDecisionsFixture)
+  expect(emptyDecisions.records.some((record) => record.kind === "decision.permission")).toBe(false)
+  expect((await verifyAccountabilityBundle(emptyDecisions)).ok).toBe(true)
+
+  const filteredFixture = accountabilityFixture()
+  filteredFixture.scope.from = "2026-12-19T00:00:00.000Z"
+  filteredFixture.scope.to = "2026-12-19T23:59:59.000Z"
+  const filteredDecisions = await exportAccountabilityBundle(filteredFixture)
+  expect(filteredDecisions.records.some((record) => record.kind === "decision.permission")).toBe(false)
+  expect(filteredDecisions.bundle.complete).toBe(false)
+  expect(filteredDecisions.bundle.gaps.map((gap) => gap.reasonCode)).toContain("policy_snapshot_outside_range")
+  expect(filteredDecisions.bundle.gaps.map(gap => gap.reasonCode)).toContain("permission_decisions_outside_range")
+  expect((await verifyAccountabilityBundle(filteredDecisions)).ok).toBe(true)
+  const source = required(filteredDecisions.bundle.sources.find(entry => entry.source === "conversation"), "conversation")
+  source.watermark = source.watermark.replace(/decisionReceipts:\d+/, "decisionReceipts:0")
+  expect((await verifyAccountabilityBundle(await resignBundle(filteredDecisions))).ok).toBe(false)
+
+  const unreadDecisionsFixture = accountabilityFixture()
+  delete unreadDecisionsFixture.conversation.decisionReceipts
+  const unreadDecisions = await exportAccountabilityBundle(unreadDecisionsFixture)
+  expect(unreadDecisions.bundle.complete).toBe(false)
+  expect(unreadDecisions.bundle.gaps.map((gap) => gap.reasonCode)).toContain("permission_decisions_not_read")
+  expect((await verifyAccountabilityBundle(unreadDecisions)).ok).toBe(true)
+
+  // Missing policy evidence is acceptable only when the manifest makes that gap explicit.
+  const gappedPolicy = structuredClone(missingPolicy)
+  gappedPolicy.bundle.gaps.push({
+    source: "settings", kind: "not_recorded", reasonCode: "policy_snapshot_not_recorded", from: null, to: null,
+  })
+  const gappedSettings = required(gappedPolicy.bundle.sources.find((source) => source.source === "settings"), "settings source")
+  gappedSettings.gapCodes.push("policy_snapshot_not_recorded")
+  gappedSettings.status = "partial"
+  gappedPolicy.bundle.complete = false
+  expect((await verifyAccountabilityBundle(gappedPolicy)).ok).toBe(true)
 })
 
 let directory: string | undefined

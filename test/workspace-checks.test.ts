@@ -144,15 +144,56 @@ describe("immutable workspace check exports", () => {
       expect((await create(instance, f.request)).status).toBe(409)
       const current = await checks.freshness(intent)
       expect(await current.json()).toMatchObject({ status: "current", observedCommitOID: f.snapshot.commit })
+      const url = "https://conversation/workspace/review"
+      const { bindingID, baseCommit: base } = f.binding
+      const { commit, tree } = f.snapshot
+      const summary = () => instance.fetch(new Request(url + "/summary?" + new URLSearchParams({ bindingID, base, commit, tree })))
+      const review = await instance.fetch(new Request(url))
+      const initial = await review.json()
+      expect(initial).toMatchObject({ head: { commit, tree }, checks: [{ comparison: "matches", status: "exported", result: null }] })
+      expect(JSON.stringify(initial)).not.toContain(owner.revisionID)
+      const download = await summary()
+      expect(download.status).toBe(200)
+      expect(await download.text()).toContain("This revision is unverified")
       const embeddedSource = checks.options.embeddedSource
+      let samples = 0
+      checks.options.embeddedSource = { ...embeddedSource, async head() {
+        return ++samples === 1 ? { revisionID, commit, tree } : { revisionID: crypto.randomUUID(), commit: "b".repeat(40), tree }
+      } }
+      const moved = await summary()
+      expect(moved.status).toBe(409)
+      await moved.body?.cancel()
+      samples = 0
+      checks.options.embeddedSource = { ...embeddedSource, async head() {
+        return { revisionID: ++samples === 1 ? revisionID : crypto.randomUUID(), commit, tree }
+      } }
+      const substituted = await summary()
+      expect(substituted.status).toBe(409)
+      await substituted.body?.cancel()
+      samples = 0
+      const raced = await instance.fetch(new Request(url))
+      expect(raced.status).toBe(503)
+      await raced.body?.cancel()
+      checks.options.embeddedSource = { ...embeddedSource, async head() { throw new Error("Stow unavailable") } }
+      checks.options.isWarm = () => true
+      expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({ head: null, checks: [{ comparison: "unknown" }] })
+      checks.options.isWarm = () => false
       checks.options.embeddedSource = undefined
       const unavailable = await checks.freshness(intent)
       expect(await unavailable.json()).toMatchObject({ status: "unknown", observedCommitOID: null, observedTreeOID: null })
       checks.options.embeddedSource = embeddedSource
       expect(warmRuntimeCalls).toBe(0)
       revisionID = crypto.randomUUID()
+      const changed = await (await instance.fetch(new Request(url))).json()
+      expect(changed).toMatchObject({ head: { commit, tree }, checks: [{ comparison: "different", status: "exported" }] })
+      expect(JSON.stringify(changed)).not.toContain(revisionID)
       const stale = await checks.freshness(intent)
       expect(await stale.json()).toMatchObject({ status: "stale", observedCommitOID: f.snapshot.commit, observedTreeOID: f.snapshot.tree })
+      revisionID = owner.revisionID
+      const ownerKey = "workspaceCheckOwner:" + f.request.requestID
+      await state.storage.delete(ownerKey)
+      expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({ checks: [{ comparison: "unknown" }] })
+      await state.storage.put(ownerKey, owner)
       await checks.assertTurnOwner(owner)
       await expect(checks.assertTurnOwner(owner, { ...f.binding, bindingID: crypto.randomUUID() })).rejects.toThrow()
       await f.store.patch({ turns: [{ id: turnID, state: "running", acceptedAt: Date.now(), startedAt: Date.now(), sessionID, reservationID: operationID,

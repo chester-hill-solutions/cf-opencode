@@ -270,6 +270,69 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).not.toContain("runtime stopped")
   })
 
+  test("status shows a read-only deadline preview with effective limits, pauses and stop reason", async () => {
+    const observation = {
+      policy: "observe_and_alert" as const, thresholdMs: 30 * 60_000, executionDeadlineEnforced: false as const,
+      runStartedAt: 100, elapsedMs: 50 * 60_000, overdue: true,
+      timeoutObserved: false, timeoutObservedAt: null, settlement: "active" as const,
+    }
+    const stop = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 41 * 60_000, wallElapsedMs: 50 * 60_000,
+          remainingActiveMs: 0, remainingWallMs: 40 * 60_000, remainingMs: 0, due: "stop", stopReason: "active",
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", stop.service)
+    const reply = stop.replies[0] ?? ""
+    expect(reply).toContain("Deadline preview (read-only; execution is not automatically stopped)")
+    expect(reply).toContain("stop deadline due (active time limit)")
+    expect(reply).toContain("active deadline reached (41m elapsed, 0s remaining)")
+    expect(reply).not.toContain("effective active 41m")
+    expect(reply).toContain("effective wall 1h 30m")
+    expect(reply).not.toContain("paused")
+    for (const hidden of [
+      "turnDeadlineClock", "warnAfterMs", "steerAfterMs", "stopAfterMs", "wallAfterMs",
+      "completedWaitMs", "previousNowMs", "openQuestions", "openApprovals", "reservationID",
+    ]) {
+      expect(reply).not.toContain(hidden)
+    }
+    const paused = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 25 * 60_000, wallElapsedMs: 50 * 60_000,
+          remainingActiveMs: 15 * 60_000, remainingWallMs: 40 * 60_000, remainingMs: 15 * 60_000,
+          due: null, stopReason: null,
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", paused.service)
+    expect(paused.replies[0]).toContain("within configured deadlines")
+    expect(paused.replies[0]).toContain("effective active 40m")
+    expect(paused.replies[0]).toContain("15m remaining")
+    expect(paused.replies[0]).toContain("25m paused")
+    const wall = fake({ getState: async () => ({
+      sessionID: "ses_current", phase: "running",
+      turnObservation: {
+        ...observation,
+        deadlinePreview: {
+          enforced: false, asOfMs: 100, activeElapsedMs: 20 * 60_000, wallElapsedMs: 90 * 60_000,
+          remainingActiveMs: 20 * 60_000, remainingWallMs: 0, remainingMs: 0, due: "stop", stopReason: "wall",
+        },
+      },
+    }) })
+    await handleSlackCommand("!status", wall.service)
+    expect(wall.replies[0]).toContain("stop deadline due (wall clock limit)")
+    expect(wall.replies[0]).toContain("effective active 40m")
+    expect(wall.replies[0]).toContain("wall deadline reached (1h 30m elapsed, 0s remaining)")
+    expect(wall.replies[0]).not.toContain("paused")
+  })
+
   test("new, stop, leave, usage, and callback errors are consumed", async () => {
     const { service, replies, calls } = fake()
     for (const command of ["!new", "!stop", "!leave", "!usage"]) expect(await handleSlackCommand(command, service)).toBe(true)
@@ -408,6 +471,24 @@ describe("harness-first commands with no execution", () => {
     expect(text).toContain("Transient failure; retrying automatically")
     expect(text).toContain("Automatic retry 1/3")
     expect(text).toContain("Service unavailable")
+  })
+
+  test("!status reports an ambiguous continuation without implying a resend", async () => {
+    const f = cold({
+      getState: async () => ({
+        sessionID: "ses_current",
+        phase: "running",
+        lastProgress: { turnID: "turn_active", kind: "running", observedAt: 1_760_000_060_000 },
+        retry: {
+          attempts: 1, limit: 3, nextAttemptAt: 1_760_000_060_000,
+          reason: "Service unavailable", prompted: false, delivery: "unknown",
+        },
+      }),
+    })
+    expect(await handleSlackCommand("!status", f.service)).toBe(true)
+    const text = f.replies[0] ?? ""
+    expect(text).toContain("Automatic retry 1/3 (continuation outcome unknown; not resending)")
+    expect(text).not.toContain("next attempt")
   })
 
   test("harness-only commands answer in one reply each", async () => {

@@ -7,19 +7,21 @@ import { fileURLToPath } from "node:url"
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { build } from "esbuild"
 import { createTestHarness } from "wrangler"
 
 const repo = resolve(process.env.ABOITEAU_REPO_ROOT ?? resolve(import.meta.dirname, "../../.."))
 const digest = value => createHash("sha256").update(value).digest("hex")
 const selection = { repository: "https://github.com/fixture/private", baseBranch: "main", workingBranch: "aboiteau/managed-import" }
-const apiToken = "managed-stow-public-api-token"
-const conversationKey = "managed-stow-public-conversation"
+let apiToken, conversationKey
 const bunBinary = process.env.BUN_BINARY ?? "bun"
-const token = "managedimportfixturetoken2026"
+const token = "gpx_" + digest("managed-import-loopback-fixture")
 const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), LANG: "C", GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_COUNT: "0", GIT_TERMINAL_PROMPT: "0",
   GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_ALLOW_PROTOCOL: "file:https" }
+const runtimeInputs = ["runtime/opencode/package.json", "runtime/opencode/provider-catalog.ts"]
 const sourceFiles = [
+  ...runtimeInputs,
   "bench/hybrid/standalone/prepare-managed-checkout.ts",
   "scripts/serve-workspace-import.ts", "scripts/managed-stow.ts", "scripts/managed-workspace-routes.ts",
   "scripts/managed-stow-authority.ts",
@@ -134,12 +136,42 @@ async function stagePublicHarness(publicRoot, cacheRoot) {
       recursive: true,
       filter: source => !source.endsWith("/.wrangler") && !source.includes("/.wrangler/") && !source.endsWith("/node_modules"),
     }),
-    ...["workspace-repository.ts", "workspace-repository-import.ts", "workspace-repository-import-service.ts",
+    ...[...runtimeInputs, "workspace-repository.ts", "workspace-repository-import.ts", "workspace-repository-import-service.ts",
       "workspace-repository-import-stow.ts", "workspace-check-snapshot.ts", "workspace-sync.ts", "stow-workspace.ts"]
       .map(file => cp(join(repo, file), join(publicRoot, file))),
   ])
-  await symlink(join(cacheRoot, "node_modules"), join(publicRoot, "node_modules"), "dir")
-  return join(publicRoot, "bench/hybrid/harness")
+  // The staged Worker imports both product and harness dependencies.
+  const dependencies = new Map()
+  for (const [manifest, root] of [["package.json", repo], ["bench/hybrid/harness/package.json", cacheRoot]]) {
+    const pkg = JSON.parse(await readFile(join(repo, manifest), "utf8"))
+    for (const name of Object.keys(pkg.dependencies)) dependencies.set(name, root)
+  }
+  for (const [name, root] of dependencies) {
+    const target = join(publicRoot, "node_modules", name)
+    await mkdir(dirname(target), { recursive: true })
+    await symlink(join(root, "node_modules", name), target, "dir")
+  }
+  const harnessDir = join(publicRoot, "bench/hybrid/harness")
+  const configPath = join(harnessDir, "wrangler.repository-import.json")
+  const config = JSON.parse(await readFile(configPath, "utf8"))
+  config.d1_databases = [{ binding: "TENANCY", database_name: "managed-fixture", database_id: crypto.randomUUID() }]
+  await writeFile(configPath, JSON.stringify(config))
+  return harnessDir
+}
+
+async function configureTenant(root, env) {
+  const outfile = join(root, "tenant-fixture.mjs")
+  await build({
+    stdin: { contents: 'export * from "./test/helpers/tenant-api-key"; export * from "./test/helpers/tenancy-schema"', resolveDir: repo },
+    bundle: true, platform: "node", format: "esm", loader: { ".sql": "text" }, outfile,
+  })
+  const helpers = await import("file://" + outfile)
+  await helpers.applyTenancySchema(env.TENANCY)
+  for (const file of ["0005_tenancy_quota.sql", "0006_quota_integration.sql"]) {
+    await helpers.applyMigration(env.TENANCY, await readFile(join(repo, "migrations", file), "utf8"))
+  }
+  apiToken = await helpers.defaultTenantKey(env)
+  conversationKey = helpers.defaultConversationKey("managed-stow-public-conversation")
 }
 
 async function readLine(stream) {
@@ -167,9 +199,14 @@ async function collect(stream, maxBytes = 64 * 1024) {
   return Buffer.concat(chunks).toString("utf8")
 }
 
+function hostEnv(packageDir) {
+  return { PATH: env.PATH, HOME: packageDir, LANG: "C", ABOITEAU_GIT_CREDENTIAL: "unused-loopback-fixture",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" }
+}
+
 async function launchHost(bundle, packageDir, scope) {
   const child = spawn(bunBinary, ["--no-install", bundle, scope, "0"], {
-    cwd: packageDir, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: packageDir, LANG: "C" },
+    cwd: packageDir, env: hostEnv(packageDir),
     stdio: ["ignore", "pipe", "pipe"],
   })
   try {
@@ -270,7 +307,7 @@ try {
   process.stderr.write("phase: public Worker source staged\n")
   publicHarness = createTestHarness({ root: publicRoot, workers: [
     { configPath: join(harnessDir, "wrangler.repository-import.json"),
-      vars: { API_TOKEN: apiToken, WORKSPACE_ID: "private-import-local", WORKSPACE_IMPORTER_PEER_TOKEN: bridgePeer } },
+      vars: { WORKSPACE_ID: "private-import-local", WORKSPACE_IMPORTER_PEER_TOKEN: bridgePeer } },
     { configPath: join(harnessDir, "wrangler.repository-import-proxy.json"),
       vars: { PRIVATE_HOST_URL: bridgeURL, PRIVATE_PEER_TOKEN: bridgePeer } },
   ] })
@@ -278,6 +315,7 @@ try {
   await publicHarness.listen()
   process.stderr.write("phase: local Conversation harness ready\n")
   const workerEnv = await publicHarness.getWorker().getEnv()
+  await configureTenant(temporary, workerEnv)
   const conversation = workerEnv.CONVERSATION.getByName(conversationKey)
   const configuredResponse = await conversation.fetch("https://conversation/fixture/configure", { method: "POST" })
   assert.equal(configuredResponse.status, 200)
@@ -286,7 +324,7 @@ try {
   const conversationIdentity = await identityResult.json()
   const publicSelection = await publicRequest(publicHarness, "PUT",
     "/api/conversations/" + conversationKey + "/workspace/repository", selection)
-  assert.equal(publicSelection.status, 201)
+  assert.equal(publicSelection.status, 201, JSON.stringify(publicSelection.body))
   assert.equal(publicSelection.body.workspaceRepository.status, "pending")
   const selectedBinding = publicSelection.body.workspaceRepository
   const prepared = await prepareBoundCheckout(temporary, fixture, selectedBinding)
@@ -302,7 +340,7 @@ try {
   const bundlePath = join(packageDir, "serve-workspace-import.js"), bundleSHA256 = digest(await readFile(bundlePath))
   const init = spawnSync(bunBinary, ["--no-install", bundlePath, "init-managed", scopeRoot,
     identity.tenantID, identity.conversationID, identity.workspaceID, identity.bucket, selectionFile, stowBinary, stowSHA256], {
-    cwd: packageDir, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: packageDir, LANG: "C" }, encoding: "utf8",
+    cwd: packageDir, env: hostEnv(packageDir), encoding: "utf8",
   })
   assert.equal(init.status, 0, "managed scope initialization failed: " + String(init.stderr).slice(0, 1200))
   assert.deepEqual(JSON.parse(init.stdout), { status: "installed" })
@@ -317,7 +355,7 @@ try {
   host = first
   bridgeTarget = { origin: first.origin, peer }
   const competitor = spawn(bunBinary, ["--no-install", bundlePath, scopeRoot, "0"], {
-    cwd: packageDir, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: packageDir, LANG: "C" },
+    cwd: packageDir, env: hostEnv(packageDir),
     stdio: ["ignore", "pipe", "pipe"],
   })
   const [competitorCode, competitorOut, competitorErr] = await Promise.all([
@@ -330,7 +368,7 @@ try {
   const message = { text: "Use CodeMode to read the selected repository README, append the verification line, and verify the committed revision.",
     delivery: "queue", idempotencyKey: "managed-stow-public-turn-v1" }
   const admitted = await publicRequest(publicHarness, "POST", "/api/conversations/" + conversationKey + "/messages", message)
-  assert.ok(admitted.status === 200 || admitted.status === 202)
+  assert.ok(admitted.status === 200 || admitted.status === 202, JSON.stringify(admitted.body))
   const completed = await waitForTurn(publicHarness, admitted.body.turn.id)
   assert.equal(completed.turn.state, "completed", JSON.stringify(completed))
   assert.equal(completed.turn.accounting.state, "settled")
@@ -428,7 +466,7 @@ try {
   await cp(scopeRoot, damagedScope, { recursive: true })
   await rm(join(damagedScope, "stow-data"), { recursive: true, force: true })
   const damaged = spawn(bunBinary, ["--no-install", bundlePath, damagedScope, "0"], {
-    cwd: packageDir, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: packageDir, LANG: "C" },
+    cwd: packageDir, env: hostEnv(packageDir),
     stdio: ["ignore", "pipe", "pipe"],
   })
   const [damagedCode, damagedOut, damagedErr] = await Promise.all([

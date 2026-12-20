@@ -18,4 +18,14 @@ describe("retryAfterSeconds", () => {
     expect(retryAfterSeconds("3600")).toBe(30)
     expect(retryAfterSeconds("3600", 5)).toBe(5)
   })
+
+  test("parses HTTP dates and applies the existing cap", () => {
+    const retryAt = new Date(Date.now() + 10_000).toUTCString()
+    expect(retryAfterSeconds(retryAt)).toBeGreaterThan(8)
+    expect(retryAfterSeconds(retryAt, 2)).toBe(2)
+  })
+
+  test("uses the fallback for expired HTTP dates", () => {
+    expect(retryAfterSeconds(new Date(Date.now() - 10_000).toUTCString())).toBe(1)
+  })
 })

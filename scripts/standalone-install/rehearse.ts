@@ -4,11 +4,13 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { acquireStateLock } from "../standalone-state-lock"
+import { openStandaloneConversationStorage } from "../standalone-conversation-storage"
 import { fingerprint } from "../portability/offline"
 import { fixtureConversationKey, fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { buildGuard, executable, runGuarded } from "./invoke"
 import { verifyBundle } from "./manifest"
-import { health, loopbackAddress, loopbackOrigin, portClosed, refusals, retained, stream, submit } from "./probes"
+import { health, inspectEvidence, loopbackAddress, loopbackOrigin, portClosed, refusals, retained, stream, submit } from "./probes"
 import { currentIdentity, renderUnit, supervised, unitFindings } from "./service"
 
 interface Guards { offline: string; loopback: string }
@@ -171,6 +173,38 @@ async function duplicateRefused(second: ReturnType<typeof launch>) {
   assert.notEqual(result, 0)
 }
 
+const day = 86_400_000
+const utcDate = (time: number) => new Date(time).toISOString().slice(0, 10)
+
+// Only open the ledger between service processes. Model four days of downtime
+// without changing the system clock or teaching the installed service a test mode.
+async function maintenanceState(state: string, seed?: number) {
+  const db = await openStandaloneConversationStorage(state, "install-health")
+  try {
+    return await db.transaction(async tx => {
+      if (seed !== undefined) {
+        await tx.put("cursor", utcDate(seed))
+        await tx.put("sample", seed)
+      }
+      const cursor = await tx.get<string>("cursor")
+      const sample = await tx.get<number>("sample")
+      assert.ok(typeof sample === "number")
+      assert.equal(cursor, utcDate(sample))
+      return { cursor, sample }
+    })
+  } finally { await db.close() }
+}
+
+async function verifyMaintenance(state: string, startedAt: number, disposition: unknown, previous: string | undefined) {
+  const { cursor, sample } = await maintenanceState(state)
+  assert.ok(sample >= startedAt && sample <= Date.now())
+  // A restart may cross midnight; a new UTC day within the scheduler's
+  // five-minute grace window is due, not a replay of the previous day.
+  const expected = cursor === previous ? "current" : sample % day <= 300_000 ? "due" : "catch-up"
+  assert.equal(disposition, expected)
+  return cursor
+}
+
 async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) {
   const { root, state, stage, guards } = trial
   const identity = currentIdentity()
@@ -184,15 +218,18 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
   if (verify.available) assert.equal(verify.exitCode, 0, "systemd-analyze verify: " + verify.diagnostics)
   const database = join(state, "workspace-tools.sqlite")
   const inode = lstatSync(database).ino
+  const seeded = await maintenanceState(state, Date.now() - 4 * day)
   const path = "/api/conversations/" + encodeURIComponent(fixtureConversationKey())
   const reader = { authorization: "Bearer " + profile.readerToken }
   const home = mkdtempSync(join(stage, "local-"))
   const options = { binary: plan.executable, cwd: plan.workingDirectory, state, guard: guards.loopback, home, umask: plan.umask }
+  const firstStart = Date.now()
   const running = launch(options)
   try {
     const startup = await running.started()
     assert.equal(startup.listening, loopbackAddress)
     assert.equal(startup.fixture, true)
+    assert.equal(startup.recovered, true)
     assert.deepEqual(await health({ origin: loopbackOrigin }), { status: 200, body: "ok" })
     await retained(path, reader, turnID)
     await stream(path, reader)
@@ -203,9 +240,13 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
     await retained(path, reader, turnID)
     await terminate(running.child, 0)
     await portClosed()
+    const caughtUpCursor = await verifyMaintenance(state, firstStart, startup.maintenance, seeded.cursor)
+    const secondStart = Date.now()
     const restarted = launch(options)
+    let secondMaintenance: unknown
     try {
       const again = await restarted.started()
+      secondMaintenance = again.maintenance
       assert.equal(again.recovered, true)
       assert.equal(lstatSync(database).ino, inode)
       await retained(path, reader, turnID)
@@ -213,14 +254,24 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
       await terminate(restarted.child, 0)
       await portClosed()
     } finally { restarted.child.kill("SIGKILL") }
+    await verifyMaintenance(state, secondStart, secondMaintenance, caughtUpCursor)
     console.log(JSON.stringify({ service: {
       unit: "static-ok", systemd, verify, activation: "not-attempted",
       supervised: "start-stop-restart-state-preserved", duplicate: "refused",
+      missedMaintenance: { first: startup.maintenance, second: secondMaintenance, cursor: caughtUpCursor },
     } }))
   } finally {
     running.child.kill("SIGKILL")
     await running.child.exited
   }
+}
+
+function parseOutput(output: string) {
+  try {
+    const result = JSON.parse(output)
+    if (JSON.stringify(result) === output) return result
+  } catch { /* Never echo command output on a parse failure. */ }
+  throw new Error("Expected a single canonical JSON response")
 }
 
 async function rehearse(first: string, next: string, sockets: boolean) {
@@ -242,7 +293,7 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       mkdirSync(root, { mode: 0o700 })
       const current = join(root, "current")
       const state = join(root, "state")
-      function invoke(base: string, digest: string, command: string, options: { bundle?: string; expectedExit?: 1 } = {}) {
+      function invoke(base: string, digest: string, command: string, options: { bundle?: string; expectedExit?: 1 | undefined } = {}) {
         const { bundle, expectedExit = 0 } = options
         const cwd = mkdtempSync(join(stage, "empty-"))
         const binary = realpathSync(executable(base))
@@ -252,8 +303,8 @@ async function rehearse(first: string, next: string, sockets: boolean) {
           label: command, guard: guards.offline, guardDigest, binary, binaryDigest: digest, args, cwd, expectedExit,
         })
         if (expectedExit === 1 && command !== "inspect") return
-        const result = JSON.parse(output)
-        assert.equal(result.ok, expectedExit === 0)
+        const result = parseOutput(output)
+        assert.ok(result?.ok === (expectedExit === 0), "Unexpected command status")
         return result
       }
       assert.equal(invoke(first, before, "install", { bundle: first }).changed, true)
@@ -281,8 +332,21 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       await check(old.version, before, true)
       assert.equal(invoke(next, after, "install", { bundle: next }).changed, true)
       await check(update.version, after, true)
+      // Exercise the compiled commands against a separate live lock holder.
+      const held = await acquireStateLock(state, "serve.lock")
+      try {
+        const selected = realpathSync(current)
+        const previous = realpathSync(join(root, "previous"))
+        const snapshot = stateSnapshot(state)
+        invoke(first, before, "install", { bundle: first, expectedExit: 1 })
+        invoke(current, after, "rollback", { expectedExit: 1 })
+        assert.equal(realpathSync(current), selected)
+        assert.equal(realpathSync(join(root, "previous")), previous)
+        assert.deepEqual(stateSnapshot(state), snapshot)
+      } finally { await held.release() }
       invoke(current, after, "rollback")
       await check(old.version, before, true)
+      inspectEvidence(root, expectedExit => invoke(current, before, "inspect", { expectedExit }))
       const marker = join(state, "data-version")
       const incompatible = String(Math.max(old.data.max, update.data.max) + 1) + "\n"
       writeFileSync(marker, incompatible)

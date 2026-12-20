@@ -6,7 +6,7 @@ import {
   compareAccountabilityRecords, isTimelessRecord, payloadDate, recordInRange, type TimeRange,
 } from "./export"
 import {
-  accountabilityEnvelopeSchema, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
+  accountabilityEnvelopeSchema, settlementStateValue, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
   ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, type AccountabilityEnvelope,
   type AccountabilityGap, type AccountabilityRecord, type AccountabilityUnknowns,
 } from "./schema"
@@ -181,10 +181,21 @@ function checkRecordTimes(envelope: AccountabilityEnvelope, errors: Verification
   }
 }
 
+function checkSettlement(record: Extract<AccountabilityRecord, { kind: "usage.settlement" }>, errors: VerificationError[]) {
+  const { state, closedTurn, holdActive, reservationID, holdDispatched } = record.payload
+  if (state !== settlementStateValue(hasRedaction(record, "settlement.reason"), closedTurn !== null, holdActive)) {
+    errors.push(error("settlement_state_mismatch", "Settlement state contradicts retained evidence"))
+  }
+  if (holdActive !== (reservationID !== null) || holdActive !== (holdDispatched !== null)) {
+    errors.push(error("settlement_hold_mismatch", "Settlement hold fields disagree"))
+  }
+}
+
 function checkRecords(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const records = envelope.records
   const ids = new Set<string>()
   for (const record of records) {
+    if (record.kind === "usage.settlement") checkSettlement(record, errors)
     if (ids.has(record.recordID)) errors.push(error("duplicate_record_id", "Record identifiers must be unique"))
     ids.add(record.recordID)
   }
@@ -282,6 +293,60 @@ function checkUnknowns(envelope: AccountabilityEnvelope, errors: VerificationErr
     actual.unreconciledFlag !== expected.unreconciledFlag) {
     errors.push(error("unknowns_mismatch", "Unknown counters do not match the records"))
   }
+}
+
+function hasEvidenceGap(
+  envelope: AccountabilityEnvelope,
+  source: AccountabilityGap["source"],
+  reasonCodes: readonly string[],
+): boolean {
+  return envelope.bundle.gaps.some((gap) => gap.source === source && reasonCodes.includes(gap.reasonCode))
+}
+
+function checkPolicyEvidence(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const policy = envelope.records.find((record) => record.kind === "policy.snapshot")
+  const rangeFiltered = envelope.bundle.filters.from !== null && envelope.bundle.filters.to !== null
+  const explicitGap = hasEvidenceGap(envelope, "settings", ["policy_snapshot_not_recorded", "settings_source_record_invalid"])
+  const filteredGap = rangeFiltered && hasEvidenceGap(envelope, "settings", ["policy_snapshot_outside_range"])
+  if (!policy && !explicitGap && !filteredGap) {
+    errors.push(error("required_evidence_missing", "Policy snapshot is missing without an explicit source gap"))
+  }
+}
+
+function checkDecisionEvidence(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  const conversationSource = envelope.bundle.sources.find((source) => source.source === "conversation")
+  if (!conversationSource) {
+    errors.push(error("missing_source", "Decision coverage requires a conversation source"))
+    return
+  }
+  const declared = /(?:^|;)decisionReceipts:(\d+|unknown)(?:;|$)/.exec(conversationSource.watermark)
+  if (!declared) {
+    errors.push(error("source_evidence_unverifiable", "Conversation source does not declare decision-receipt coverage"))
+    return
+  }
+  if (declared[1] === "unknown") {
+    if (!hasEvidenceGap(envelope, "conversation", ["permission_decisions_not_read", "permission_receipts_unavailable"])) {
+      errors.push(error("source_evidence_unverifiable", "Unknown decision-receipt coverage lacks an explicit source gap"))
+    }
+    return
+  }
+  const declaredCount = Number(declared[1])
+  const actualCount = envelope.records.filter((record) => record.kind === "decision.permission").length
+  if (!decisionCountsConsistent(envelope, actualCount, declaredCount)) {
+    errors.push(error("source_evidence_mismatch", "Decision-receipt count does not match retained records"))
+  }
+}
+
+function decisionCountsConsistent(envelope: AccountabilityEnvelope, actual: number, declared: number) {
+  const filtered = hasEvidenceGap(envelope, "conversation", ["permission_decisions_outside_range"])
+  if (filtered) return envelope.bundle.filters.from !== null && actual < declared
+  if (actual === declared) return true
+  return actual < declared && hasEvidenceGap(envelope, "conversation", ["conversation_source_record_invalid"])
+}
+
+function checkRequiredEvidence(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
+  checkPolicyEvidence(envelope, errors)
+  checkDecisionEvidence(envelope, errors)
 }
 
 function resolveField(record: AccountabilityRecord, field: string): unknown {
@@ -391,6 +456,7 @@ export async function verifyAccountabilityBundle(value: unknown, options: Verify
   checkRecords(envelope, errors)
   await checkDigests(envelope, errors)
   checkCompleteness(envelope, errors)
+  checkRequiredEvidence(envelope, errors)
   checkUnknowns(envelope, errors)
   checkRedactions(envelope, errors)
   checkRequiredRedactions(envelope, errors)

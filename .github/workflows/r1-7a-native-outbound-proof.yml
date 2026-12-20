@@ -55,8 +55,6 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun install --cwd runtime/opencode --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - name: Generate the qualification probe bundle
         run: bun scripts/provider-egress-qualification/build-probe.ts
       - name: Dry-run the disposable qualification fixture
@@ -92,8 +90,6 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun install --cwd runtime/opencode --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
       - name: Generate the qualification probe bundle
         run: bun scripts/provider-egress-qualification/build-probe.ts
 

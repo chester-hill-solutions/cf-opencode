@@ -76,7 +76,7 @@ export interface ConversationMessagePipelineOptions {
   quota?: {
     preflight(): Promise<QuotaAdmissionCheck | { kind: "skipped" }>
   }
-  prompt(sessionID: string, text: string, operationID: string): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string, source: "http", reservationDate?: string): Promise<void>
   deliver(event: ConversationEvent, options: { slackOwner: (state: ConversationState) => boolean }): Promise<void>
   count(name: string): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming">>
@@ -419,7 +419,7 @@ export class ConversationMessagePipeline {
    */
   private async promptTurn(prompt: string, owner: HttpDispatch): Promise<Response> {
     try {
-      await this.options.prompt(owner.sessionID, prompt, owner.reservationID)
+      await this.options.prompt(owner.sessionID, prompt, owner.reservationID, "http", owner.reservationDate)
     } catch (error) {
       return this.unknownDispatch(owner, error)
     }

@@ -9,6 +9,8 @@ test("reconstructs a retained direction, authority, execution, steer, and indepe
     historicalVerdict: "accept",
     effect: "observed",
     usage: "settled",
+    turnID: rows[0].pin.turn,
+    policyRevision: history.trusted.facts.policyRevision,
     grantsAuthority: false,
     attribution: {
       director: "fixture-director",
@@ -20,6 +22,16 @@ test("reconstructs a retained direction, authority, execution, steer, and indepe
       acceptor: "fixture-reviewer",
     },
   })
+})
+
+test("rechecks current access for each read of the same retained receipt", async () => {
+  const { rows, history, access } = await fixture()
+
+  expect(await inspect(rows, history, access, "inspect")).toMatchObject({ historicalVerdict: "accept" })
+  await expect(inspect(rows, history, { ...access, inspect: false }, "inspect")).rejects.toThrow("Access denied")
+  await expect(inspect(rows, history, access, "export")).rejects.toThrow("Access denied")
+  expect(await inspect(rows, history, { ...access, export: true }, "export")).toMatchObject({ historicalVerdict: "accept" })
+  await expect(inspect(rows, history, { ...access, tenant: "other" }, "inspect")).rejects.toThrow("Access denied")
 })
 
 test("rejects a changed or missing retained steer even when the review remains intact", async () => {

@@ -146,7 +146,8 @@ test("public admission types cannot re-export a Worker binding through a private
   const root = fixture({
     "scripts/standalone-session-admission.ts": "export type { Binding } from '../src/conversation/workspace-checks'",
     "src/conversation/workspace-checks.ts": "export type { Binding } from './checkpoints'",
-    "src/conversation/checkpoints.ts": "export type Binding = DurableObjectStorage",
+    "src/conversation/checkpoints.ts": "export type { Binding } from './contract.mjs'",
+    "src/conversation/contract.d.mts": "export type Binding = DurableObjectStorage",
   })
   expect(scan(root, "admission").errors[0]).toContain("DurableObjectStorage")
   const errors = admissionDeclarations(root).errors.join("\n")

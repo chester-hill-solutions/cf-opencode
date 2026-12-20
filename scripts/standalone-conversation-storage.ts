@@ -1,5 +1,8 @@
-import { createHash } from "node:crypto"
 import type { KeyValueStorage } from "../src/state"
+import {
+  conversationKeyPrefix, conversationScopeHash, createWakeIndexWriter, WAKE_INDEX_TRANSACTION,
+  type WakeIndexAware,
+} from "./standalone-session-wake-index"
 import {
   openStandaloneWorkspaceLedger,
   provisionStandaloneWorkspaceLedger,
@@ -16,6 +19,7 @@ export interface StandaloneConversationTransaction extends KeyValueStorage {
 }
 
 export interface StandaloneConversationStorage {
+  readonly scopeID: string
   /** Durable generation owned by this ledger lease. A stale token must be refused before writes. */
   readonly fence: StandaloneLedgerFence
   /** Direct operations are individually atomic. Multi-key admission uses transaction(). */
@@ -32,7 +36,7 @@ function checkedScope(scopeID: string): string {
   if (typeof scopeID !== "string" || scopeID.length < 1 || scopeID.length > 256 || scopeID.includes("\0")) {
     throw new TypeError("Standalone conversation scope must be a non-empty ID of at most 256 characters")
   }
-  return `conversation:${createHash("sha256").update(scopeID).digest("hex")}:`
+  return conversationKeyPrefix(conversationScopeHash(scopeID))
 }
 
 function checkedKey(key: string): string {
@@ -42,9 +46,9 @@ function checkedKey(key: string): string {
   return key
 }
 
-function scopedTransaction(transaction: StandaloneLedgerTransaction, keyPrefix: string): StandaloneConversationTransaction {
+function scopedTransaction(transaction: StandaloneLedgerTransaction, keyPrefix: string, hash: string, fence: StandaloneLedgerFence): StandaloneConversationTransaction {
   const databaseKey = (key: string) => keyPrefix + checkedKey(key)
-  return {
+  const scoped: StandaloneConversationTransaction & WakeIndexAware = {
     get<T>(key: string): Promise<T | undefined> {
       return transaction.get<T>(databaseKey(key))
     },
@@ -64,15 +68,17 @@ function scopedTransaction(transaction: StandaloneLedgerTransaction, keyPrefix: 
         throw new RangeError(`Standalone conversation list limit must be between 1 and ${MAX_LIST_LIMIT}`)
       }
       return transaction.list<T>({ prefix: keyPrefix + prefix, limit }).then(rows => {
-        const scoped = new Map<string, T>()
+        const scopedRows = new Map<string, T>()
         for (const [key, value] of rows) {
           if (!key.startsWith(keyPrefix)) throw new Error("Standalone conversation scope check failed")
-          scoped.set(key.slice(keyPrefix.length), value)
+          scopedRows.set(key.slice(keyPrefix.length), value)
         }
-        return scoped
+        return scopedRows
       })
     },
   }
+  scoped[WAKE_INDEX_TRANSACTION] = createWakeIndexWriter(transaction, hash, fence)
+  return scoped
 }
 
 /** Create the separate, private SQLite state directory before starting the standalone host. */
@@ -86,9 +92,10 @@ export async function openStandaloneConversationStorage(
   scopeID: string,
 ): Promise<StandaloneConversationStorage> {
   const keyPrefix = checkedScope(scopeID)
+  const hash = conversationScopeHash(scopeID)
   const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
   const transaction: StandaloneConversationStorage["transaction"] = (callback, current, expectedFence) =>
-    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix)), current, expectedFence)
+    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix, hash, ledger.fence)), current, expectedFence)
   const storage: KeyValueStorage = {
     get<T>(key: string): Promise<T | undefined> {
       return transaction(tx => tx.get<T>(key))
@@ -100,5 +107,5 @@ export async function openStandaloneConversationStorage(
       return transaction(tx => tx.delete(key))
     },
   }
-  return { fence: ledger.fence, storage, transaction, close: () => ledger.close() }
+  return { get scopeID() { return scopeID }, fence: ledger.fence, storage, transaction, close: () => ledger.close() }
 }

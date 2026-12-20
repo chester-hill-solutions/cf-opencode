@@ -5,7 +5,7 @@ import { decodeEmbeddedResponse } from "@chester-hill-solutions/stow-s3/embedded
 import "./assets/wasm_exec.js"
 import compiled from "./assets/stow-runtime.wasm"
 import { ObjectContentAdapter } from "./content-adapter"
-import { phase } from "./contract.mjs"
+import { embeddedAPI, phase } from "./contract.mjs"
 import { exportObjects, restoreObjects } from "./backup.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
 
@@ -26,19 +26,7 @@ export class Workspace extends DurableObject {
       const receipt = await bridge.openHost(JSON.stringify({version: 2, op: "open", options: {maxBytes: 1000000, maxObjects: 16}}), host)
       const opened = decodeEmbeddedResponse(JSON.parse(receipt.metadata), 2)
       runtime = AsyncEmbeddedStow.attach({ callBinary: (request, data = new Uint8Array()) => bridge.callBinaryAsync(request, data) }, opened.handle, opened.capabilities)
-      let writes = 0
-      const api = {
-        create: () => runtime.createBucket("repo"),
-        get: key => runtime.getObject("repo", key),
-        put: (key, data, options) => { writes++; return runtime.putObject("repo", key, data, { contentType: "application/octet-stream", ...options }) },
-        list: async cursor => {
-          const page = await runtime.listObjects("repo", { limit: 3, cursor })
-          if (page.truncated && !page.nextCursor) throw new Error("incomplete embedded listing")
-          return { keys: page.objects.map(item => item.key), next: page.nextCursor }
-        },
-        writeCount: () => writes,
-        precondition: error => error?.code === "precondition_failed",
-      }
+      const api = embeddedAPI(runtime)
       let observed
       if (name === "export") observed = await exportObjects(api)
       else if (name === "restore") observed = await restoreObjects(api, await request.json())

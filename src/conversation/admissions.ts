@@ -4,6 +4,7 @@ import type { ConversationJobKind, ConversationJobPayload } from "./job-descript
 import { mutateConversation, type ConversationMutation, type ConversationTransactionStorage } from "./mutation"
 import { errorMessage } from "./error-message"
 import type { HarnessSettings } from "../settings"
+import { dispatchDeadlinePolicy } from "./turn-deadline-clock"
 import type { ConversationEvent } from "../events"
 import { nextBudgetReset } from "../budget"
 import { CAPACITY_ERROR, CAPACITY_RETRY_MS, isCapacityRejection, queueCapacity } from "../queue"
@@ -106,8 +107,8 @@ export interface ConversationAdmissionsOptions {
   }
   recovery: AdmissionRecovery
   jobs(storage: KeyValueStorage): AdmissionJobs
-  prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
-  settings(): Promise<Pick<HarnessSettings, "streaming">>
+  prompt(sessionID: string, text: string, operationID: string, source: StartupSource, reservationDate?: string): Promise<void>
+  settings(): Promise<Pick<HarnessSettings, "streaming"> & Partial<Pick<HarnessSettings, "turnDeadline" | "turnDeadlineAgent">>>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
     postChunked(channel: string, text: string, threadTs?: string, blocks?: SlackNoticeBlocks): Promise<void>
@@ -384,7 +385,18 @@ export class ConversationAdmissions {
   private async drainClaimedQueueHead(queued: QueuedMessage): Promise<boolean> {
     const blocked = queued.automation && await this.verifyAutomationOwner(queued.automation)
     if (blocked) return this.blockQueuedAutomation(queued, blocked)
+    if (!await this.preflightQueued(queued)) return false
+    let session: QueuedSession
+    try { session = await this.prepareQueuedSession(queued) }
+    catch (error) { return this.queuedSessionFailed(queued, error) }
+    const reservation = await this.reserveQueued(queued)
+    if (!reservation || await this.releaseWithdrawn(queued.id, reservation)) return false
+    return this.dispatchQueued(queued, session, reservation)
+  }
+
+  private async preflightQueued(queued: QueuedMessage): Promise<boolean> {
     const quota = await this.options.quota?.preflight()
+    if ((await this.options.store.get()).queue?.[0]?.id !== queued.id) return false
     if (quota?.kind === "refused") {
       await blockQueuedQuota(this.options, queued, quota.refusal, this.quotaHost)
       return false
@@ -393,12 +405,7 @@ export class ConversationAdmissions {
       await retryQueuedQuotaUnavailable(this.options, queued, quota.reason, this.quotaHost)
       return false
     }
-    let session: QueuedSession
-    try { session = await this.prepareQueuedSession(queued) }
-    catch (error) { return this.queuedSessionFailed(queued, error) }
-    const reservation = await this.reserveQueued(queued)
-    if (!reservation) return false
-    return this.dispatchQueued(queued, session, reservation)
+    return true
   }
 
   private async verifyAutomationOwner(owner: AutomationQueueOwner): Promise<AutomationBlock | null> {
@@ -585,7 +592,7 @@ export class ConversationAdmissions {
   }
 
   private async reserveQueued(queued: QueuedMessage): Promise<BudgetReservation | undefined> {
-    const reservation = await this.options.budgetReservations.acquire()
+    const reservation = await this.options.budgetReservations.acquire(queued.id)
     if (reservation.kind === "quota_refused") {
       await blockQueuedQuota(this.options, queued, reservation.refusal, this.quotaHost)
       return undefined
@@ -643,18 +650,28 @@ export class ConversationAdmissions {
     await this.scheduleQueuedRetry(queued, retryAt, { lastError: notice }, "queue-budget-reset")
   }
 
+  private async releaseWithdrawn(queueID: string, reservation: BudgetReservation): Promise<boolean> {
+    const hold = await this.reservation()
+    if (!hold?.cancelled || hold.dispatched || hold.reservationID !== reservation.reservationID ||
+      hold.date !== reservation.date || hold.queueID !== queueID) return false
+    await this.options.budgetReservations.release(hold)
+    return true
+  }
+
   private async dispatchQueued(queued: QueuedMessage, { sessionID, baseline, revision, model }: QueuedSession, reservation: BudgetReservation): Promise<boolean> {
     const dispatch = { sessionID, reservationID: reservation.reservationID, reservationDate: reservation.date,
       turnID: queued.turnID, generation: this.generation }
     let marked: boolean | "scope_changed"
     try {
       const verify = revision ? () => this.options.verifyRevision(revision) : undefined
-      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model })
+      const deadline = dispatchDeadlinePolicy(await this.options.settings())
+      const mark = () => this.options.budgetReservations.markDispatched(reservation, baseline, { queueID: queued.id, verify, appliedModel: model }, deadline)
       const owner = queued.automation
       marked = owner ? await this.markAutomationDispatch(owner, mark) : await mark()
     } catch (error) { return this.queuedSessionFailed(queued, error) }
     if (marked === "scope_changed") return this.blockQueuedAutomation(queued, marked)
     if (!marked) {
+      if (await this.releaseWithdrawn(queued.id, reservation)) return false
       this.admitting = false
       const retryAt = Date.now() + 30_000
       await this.scheduleQueuedRetry(queued, retryAt, { lastError: "could not persist dispatch state" }, "queue-dispatch-marker-retry")
@@ -673,7 +690,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text, reservationID, queuedSource(queued))
+      await this.options.prompt(sessionID, queued.text, reservationID, queuedSource(queued), dispatch.reservationDate)
     } catch (error) {
       if (!await this.recordAccepted(baseline, "ambiguous", dispatch)) return false
       void this.options.delivery.count("queue.dispatch_ambiguous")

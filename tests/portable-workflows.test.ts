@@ -14,6 +14,9 @@ function change(file: string, token: string, replacement: string): Read {
 }
 
 const mutations = [
+  ["src/conversation/native-check-tools.ts", '"native_writer_inspect"', '"native_writer_other"', "tool:native_writer_other"],
+  ["runtime/opencode/agent-capabilities/credential-consent-spec.ts", 'name: "github_repository_inspection"', 'name: "other_inspection"', "tool:other_inspection"],
+  ["src/agent-credential-consent.ts", '"/api/agent/credential-consent"', '"/api/agent/new-consent"', "agent:/api/agent/new-consent"],
   ["src/conversation/workspace-file-tools.ts", 'discard: "workspace_discard_edit"', 'discard: "workspace_erase_edit"', "tool:workspace_erase_edit"],
   ["src/branch-status-app.ts", 'server.registerResource("branch-status"', 'server.registerResource("unreviewed"', "resource:unreviewed"],
   ["src/workspace-team-route.ts", '"GET members":', '"GET guests": "guests", "GET members":', "GET:/api/workspace/guests"],
@@ -138,6 +141,9 @@ test("provider keys scope models, retrieval and cancellation independently", () 
 })
 
 const delegatedMutations = [
+  ["src/agent-github.ts", 'CONSENT_DISCOVER: "github.inspect"', 'CONSENT_DISCOVER: "work.use"'],
+  ["src/agent-credential-consent-route.ts", 'case "discover":', 'case "enumerate":'],
+  ["src/agent-credential-consent.ts", 'case "discover":', 'case "enumerate":'],
   ["src/provider-channel/modes.ts", 'value === "brokered-both"', 'value === "off"'],
   ["src/provider-channel/modes.ts", 'env.PROVIDER_CHANNEL_MODES === "brokered-agent"', 'env.PROVIDER_CHANNEL_MODES !== "brokered-agent"'],
   ["src/provider-channel/keys.ts", "enabledModes(env)[key.mode]", "true"],

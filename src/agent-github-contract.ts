@@ -8,6 +8,9 @@ export type GithubConnection = {
   revision: string
   connection: { login: string; resource: string; expiresAt?: number } | null
   app?: { installURL: string }
+  inspectionApprovals?: true
+  /** Owner history and revoke stay visible while the operator has paused new inspection activity. */
+  inspectionPaused?: true
 }
 export type GithubCodeConnection = {
   revision: string

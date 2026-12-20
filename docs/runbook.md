@@ -14,10 +14,21 @@ layouts, Caddy/offline certificate trust, start/enable/check, TLS
 trust/refusal/rate-limit/SSE-heartbeat/disconnect/retention checks,
 restart/SIGKILL/graceful stop, upgrade/rollback state and inode preservation,
 backup/restore with unresolved-hold handling, deletion/teardown, evidence
-collection and the pass/fail/not-run acceptance checklist. That procedure is
-defined now and is **Not run** on a real host until a dedicated host is
-designated and executed. The distinct container/PaaS (Railway) profile for the
-synthetic fixture is described in
+collection and the pass/fail/not-run acceptance checklist. The 2026-12-19 designated Ubuntu 24.04 systemd host rerun
+[host evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md) records **25
+Pass including CH-01 Pass under operator-authorized scope variance dated
+2026-12-19** (standard fresh, dedicated, internet-isolated host prerequisites
+are not claimed: reused non-air-gapped workstation, reversible quarantine of
+Cloudflare artifacts, observed unit-level systemd BPF isolation), **CH-05/CH-25
+Not run** (not chosen), and **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**, after reversible quarantine of the host's
+Cloudflare artifacts into
+`/var/tmp/aboiteau-cloudflare-quarantine-2026-12-19/` and owner-authorized
+unit-level BPF isolation attestation (no host-level air-gap/firewall claimed);
+CH-23 restored-inode evidence now recorded; measured clean teardown. Earlier
+first run failed CH-01/CH-23 before those fixes and quarantine. No roadmap gate
+change; #475 gate is not moved and owning-team review remains separate. The
+distinct container/PaaS (Railway) profile for the synthetic fixture is described in
 [container-profile-acceptance.md](container-profile-acceptance.md); it does
 not qualify the systemd host checklist or claim #456 durability / #455
 custody.
@@ -321,13 +332,20 @@ checked locally when Caddy is on `PATH`, and a local source-fixture probe
 against Caddy 2.8.4 reproduced the idle-stream cutoff and then received a
 `: heartbeat` at 15 seconds after the listener `idleTimeout` fix. The
 packaged-Linux loopback, supervised lifecycle, systemd activation, dedicated
-`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI
-and have not been verified on a real host or in hosted CI from this worktree.
-The ordinary test pass still lacks Caddy on `PATH`, so its adapter test skips
-unless the pinned TLS step supplies it. Still open: a hosted-Linux run of the
-activation and Caddy TLS rehearsals, the [real-host clean-host acceptance](clean-host-acceptance.md)
-(persistent account/state, upgrades, backup/restore and teardown), plus #452
-restart/charge, #462, #465, #467, #456 authority and #194 handover.
+`aboiteau:aboiteau` account and Caddy TLS rehearsals are wired into Ubuntu CI;
+a hosted CI run of those rehearsal scripts remains pending. The
+[real-host clean-host acceptance](clean-host-acceptance.md) procedure is
+recorded separately in the 2026-12-19 Ubuntu systemd host rerun
+[evidence](evidence/475-ubuntu-systemd-host-2026-12-19.md): **25 Pass including
+CH-01 Pass under operator-authorized scope variance dated 2026-12-19**
+(standard fresh, dedicated, internet-isolated host prerequisites not claimed);
+**CH-05/CH-25 Not run**; **CH-24 Not run (blocked until a hold-bearing
+standalone release exists)**. The ordinary test pass still lacks Caddy on
+`PATH`, so its adapter test skips unless the pinned TLS step supplies it. Still
+open: a hosted-Linux run of the activation and Caddy TLS rehearsals, plus #452
+restart/charge, #462, #465, #467, #456 authority and #194 handover. Host-level
+clean-host evidence does not move the #475 gate; owning-team review remains
+separate.
 
 Outbound services: none during service rehearsal. The bounded CI setup step
 downloads only the pinned Caddy 2.8.4 release tarball from GitHub Releases and
@@ -433,10 +451,7 @@ dependency installed by `bun install --frozen-lockfile`, not a laptop habit, and
 call left in this repo's pipeline. When it can, run `cf migrate` and switch the command to
 `bunx cf@1.1.0 deploy`; `parliament-facts` already deploys that way.
 
-The build configuration carries one environment variable that is not in the repository:
-`NODE_AUTH_TOKEN`, a classic GitHub token with `read:packages`, because
-`@chester-hill-solutions/*` comes from GitHub Packages. Without it the install step fails
-`401 Unauthorized` and the build stops before the deploy.
+Dependency installation uses public npm and the [vendored CHS archives](../tools/vendor/PROVENANCE.md). No GitHub Packages token is required.
 
 The Conversation class declares **two** image references, `base` and `evented`, in different
 repositories of the managed registry. Both need the same digest; building one and repinning both
@@ -798,7 +813,7 @@ defaults. Use `/settings/#permissions` to change admission limits and shell rule
 The [browser boundary](../src/browser-work-scope.ts) rechecks the verified
 owner and agent in D1. `GET /api/agent/preferences` returns the editable
 defaults, effective policy, immutable operator bounds and a version. Send a same-origin, CSRF-protected
-`PUT` to the same route with exactly these fields.
+`PUT` to the same route with these fields plus the optional `policy` and `turnDeadlineAgent` fields.
 
 | Field | Value |
 |---|---|
@@ -809,8 +824,20 @@ defaults, effective policy, immutable operator bounds and a version. Send a same
 | `pollSeconds` | Whole number from 2 through 60 |
 | `streaming` | Boolean |
 | `policy` | Optional complete object with `dailyBudgetUSD`, `maxContainers` and `permissions` |
+| `turnDeadlineAgent` | Optional bounded override with `warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs`; `null` clears it and `null` thresholds disable warn or steer |
 
-Omitting `policy` preserves the current limits and rules. Daily admission
+Omitting `policy` preserves the current limits and rules. Omitting
+`turnDeadlineAgent` preserves the current deadline override; setting it to
+`null` clears the override. An override is accepted only while the operator's
+`turnDeadline` policy is enabled and within its caps and ordering; invalid,
+unknown, spending, extension or control fields return `400` with `field:
+"turnDeadlineAgent"`. The operator-only `turnDeadline` setting on the agent's
+Settings record accepts `enabled`, `maxActiveMs`, `maxWallMs` and optional
+`warnAfterMs`, `steerAfterMs`, `stopAfterMs` and `wallAfterMs` values.
+Defaults are 20, 30 and 40 minutes with the wall limit matching `maxWallMs`.
+Absent or `enabled: false` is observation-only; caps or resolved deadlines
+beyond the usable clock range and unknown/spending/control fields are rejected.
+Daily admission
 checks UTC spend plus outstanding holds and the next estimate. Zero disables
 the owner limit only when there is no operator budget. A lower limit leaves
 accepted work intact. Concurrency ceilings are enforced by the tenant/account

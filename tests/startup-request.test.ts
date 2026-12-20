@@ -17,7 +17,7 @@ const scoped = { ABOITEAU_ORIGIN: "https://example.invalid", ABOITEAU_CONVERSATI
   HARNESS_FEEDBACK_ORIGIN: "https://example.invalid", HARNESS_FEEDBACK_REPORT_TOKEN: "f".repeat(32) }
 const tools = ["edit", "execute", "glob", "grep", "question", "read", "shell", "skill", "webfetch", "websearch", "write"]
 const extra = ["aboiteau_capabilities", "commit_workspace", "post_code_chat", "publish_issue_triage",
-  "report_harness_feedback", "request_credential", "use_credential"]
+  "report_harness_feedback", "request_credential", "request_turn_extension", "use_credential"]
 
 async function loopbackPort() {
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })

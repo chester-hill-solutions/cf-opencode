@@ -20,7 +20,7 @@ Object.assign(process.env, {
   PORTABLE_ENV_REPORT: join(root, "environment.json"), PORTABLE_LEDGER_STATE: directory,
   PORTABLE_WORKSPACE_ORIGIN: "http://127.0.0.1:1", PORTABLE_WORKSPACE_PEER: "fixture",
   PORTABLE_OWNER_ORIGIN: "http://127.0.0.1:2", PORTABLE_OWNER_PEER: "fixture-peer",
-  PORTABLE_ALLOWED_ENV_KEYS: "",
+  PORTABLE_NATIVE_WRITER: "1", PORTABLE_ALLOWED_ENV_KEYS: "",
 })
 process.env.PORTABLE_ALLOWED_ENV_KEYS = JSON.stringify(Object.keys(process.env).sort())
 const api = memoryApi()
@@ -62,6 +62,74 @@ const options = {
     providerRepairPending: pending, workspacePending: pending, upgradePending: pending },
   settings: { fetch() { throw new Error("No reservation expected") } },
 }
+const { default: composer } = await import("../../bench/hybrid/standalone/portable-opencode-plugin.ts")
+const tools = new Map()
+function setup() {
+  tools.clear()
+  return composer.setup({
+    provider: { transform: register => register({ add() {} }) },
+    aisdk: { hook() {} },
+    tool: { transform: register => register({ list: () => [], add: tool => tools.set(tool.name, tool) }) },
+  })
+}
+async function invoke(name, input, id) {
+  const result = await tools.get(name).execute(input, { sessionID, messageID: "assistant", id })
+  return JSON.parse(result.content)
+}
+// Exercise the actual private result route and admission wait against an
+// existing failed receipt. A cancelled caller cannot receive even cached data.
+const requestID = crypto.randomUUID()
+const result = { status: "finished", nativeOutcome: "failed", requestID, inputRevision: base.revisionID }
+const key = "nativeWriterJob:v1:" + requestID
+const row = { job: { requestID, owner: { sessionID, turnID, operationID } }, result }
+await conversation.storage.put(key, row)
+let cancel = false, inspections = 0, waits = 0
+const reader = await openStandaloneSessionAdmission({ ...options, nativeWriter: {
+  createHost: () => ({ connect(writer) {
+    // The Worker fixture covers actual proof reconstruction. Here isolate
+    // admission routing, owner checks and the absence of wait side effects.
+    writer.inspect = async (id, session) => {
+      assert.equal(id, requestID)
+      assert.equal(session, sessionID)
+      inspections++
+      return { status: "unverified" }
+    }
+  } }),
+  async afterWait() {
+    waits++
+    if (cancel) await conversation.storage.put("state", { ...state, turns: [{ ...turn, cancellation: { requested: true } }] })
+  },
+} })
+await reader.startup
+const readResult = standaloneSessionRoutes({
+  conversationID: "conversation", apiToken: "developer", toolPeer: "fixture-peer",
+  waitNativeWriter: input => reader.waitNativeWriter(input),
+})
+const lookup = (inspect, token = "fixture-peer") => readResult(new Request("http://localhost/private/session/native-writer/result", {
+  method: "POST", headers: { authorization: "Bearer " + token },
+  body: JSON.stringify({ inspect, requestID, sessionID, call: { sessionID, messageID: "assistant", callID: "result" } }),
+}))
+assert.equal((await lookup(true, "developer")).status, 401)
+assert.equal((await lookup(false)).status, 404)
+assert.equal((await lookup(true)).status, 409) // Inspection cannot acquire a binding.
+assert.equal(inspections, 0)
+assert.deepEqual(await (await lookup()).json(), result)
+globalThis.fetch = (input, init) => readResult(new Request(input, init))
+const closeReaderTools = await setup()
+const inspectNative = () => invoke("native_writer_inspect", { requestID }, "inspect-native")
+assert.deepEqual(await inspectNative(), { status: "unverified" })
+assert.equal(waits, 1)
+cancel = true
+const refused = await lookup()
+assert.equal(refused.status, 409)
+assert.deepEqual(await refused.json(), { ok: false, error: "native writer request was refused" })
+await assert.rejects(inspectNative(), /refused/)
+await closeReaderTools()
+assert.equal(inspections, 1)
+assert.equal(waits, 2)
+assert.deepEqual(await conversation.storage.get(key), row)
+await reader.close()
+await conversation.storage.put("state", state)
 let active = await openStandaloneSessionAdmission(options)
 await active.startup
 const activeToolOwner = call => active.activeToolOwner(call)
@@ -105,20 +173,6 @@ globalThis.fetch = async (input, init) => {
   return Response.json(await workspacePhase(api, path.slice(1), await request.json()))
 }
 
-const { default: composer } = await import("../../bench/hybrid/standalone/portable-opencode-plugin.ts")
-const tools = new Map()
-function setup() {
-  tools.clear()
-  return composer.setup({
-    provider: { transform: register => register({ add() {} }) },
-    aisdk: { hook() {} },
-    tool: { transform: register => register({ list: () => [], add: tool => tools.set(tool.name, tool) }) },
-  })
-}
-async function invoke(name, input, id) {
-  const result = await tools.get(name).execute(input, { sessionID, messageID: "assistant", id })
-  return JSON.parse(result.content)
-}
 const edit = text => ({ expectedRevision: base.revisionID, edits: [{ path: "README.md", text, executable: true }] })
 let close = await setup()
 try {
@@ -192,8 +246,12 @@ try {
   await assert.rejects(discard(), /not confirmed/)
   rollback = false
   assert.equal(active.isLive(), false)
-  active = await openStandaloneSessionAdmission(options)
+  const authorized = { ...options, authorizePodman: () => undefined }
+  active = await openStandaloneSessionAdmission(authorized)
   await active.startup
+  assert.equal(await openStandaloneSessionAdmission(authorized), active)
+  await assert.rejects(openStandaloneSessionAdmission(options), /different host bindings/)
+  await assert.rejects(openStandaloneSessionAdmission({ ...options, authorizePodman: () => undefined }), /different host bindings/)
   assert.equal(attempts, 1)
   assert.equal((await decisions()).size, 0)
   assert.deepEqual(await inspect(), conflict)

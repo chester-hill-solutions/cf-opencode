@@ -255,7 +255,7 @@ function workspaceSubcommands(node: ts.FunctionDeclaration, add: Emit) {
 }
 
 const plugins = [
-  "agent-capabilities/server", "agent-capabilities/credential-use-spec", "agent-capabilities/workspace-status",
+  "agent-capabilities/server", "agent-capabilities/credential-use-spec", "agent-capabilities/credential-consent-spec", "agent-capabilities/workspace-status",
   "repository-inspection/server", "secret-request/server", "harness-feedback/server",
 ]
 
@@ -269,7 +269,7 @@ export function discover(load: Read = read) {
     each(ast, node => visit(node, add))
   }
   const paths = new Map<string, string>()
-  for (const file of ["workspace-access", "automation-webhook-route", "harness-feedback-contract", "ticket-intake", "workspace-github-ci", "workspace-project-setup-report"]) {
+  for (const file of ["agent-credential-consent", "workspace-access", "automation-webhook-route", "harness-feedback-contract", "ticket-intake", "workspace-github-ci", "workspace-project-setup-report"]) {
     scan("src/" + file + ".ts", node => {
       if (ts.isVariableDeclaration(node) && node.initializer && ts.isStringLiteral(node.initializer)) {
         paths.set(node.name.getText(), node.initializer.text)
@@ -345,6 +345,7 @@ export function discover(load: Read = read) {
   scan("src/conversation/native-check-tools.ts", (node, add) => {
     if (ts.isCallExpression(node) && node.expression.getText() === "tool") {
       const argument = node.arguments[0]
+      if (argument && ts.isStringLiteral(argument)) return add("tool:" + argument.text, node)
       if (!argument || !ts.isBinaryExpression(argument) || argument.left.getText() !== "prefix") throw new Error("Unmapped native tool")
       for (const prefix of nativePrefixes) add("tool:" + prefix + literal(argument.right), node)
     }

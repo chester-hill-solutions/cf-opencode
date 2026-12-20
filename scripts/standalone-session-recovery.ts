@@ -1,14 +1,19 @@
+import { parseConversationKey } from "../src/tenancy"
+import type { ScopedProviderCall } from "../src/provider-channel/scoped-provider-call"
 import type { ConversationUsage, UsageCutoverLedger } from "../src/conversation/usage"
 import { sha256Hex } from "../src/settings-usage-ledger"
 import { sameConversationJobOwner } from "../src/conversation/job-descriptors"
+import {
+  decideDueWake, decideUnknownObservation, DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS,
+} from "../src/conversation/dispatcher"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
 import { turnByID } from "../src/turns"
-import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
+import { standaloneSessionJobs, type ScopedJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 
-export const OBSERVE_RETRY_MS = 2_000
+export const OBSERVE_RETRY_MS = DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS
 
 export function unresolvedDispatch(state: ConversationState) {
   const operationID = state.budgetReservation?.reservationID
@@ -34,7 +39,7 @@ function supportedHead(head: NonNullable<ConversationState["queue"]>[number]) {
 
 async function reservedOwner(tx: KeyValueStorage, state: ConversationState, retry: StandaloneSessionWake) {
   const head = state.queue?.[0]
-  if (!head?.turnID || !supportedHead(head) || !waitingRetryOwner(state, retry)) return
+  if (!head?.turnID || !supportedHead(head) || !waitingRetryOwner(state, retry.payload.queueID)) return
   const turn = turnByID(state, head.turnID)
   if (!turn || turn.revision || turn.requestedModel) return
   const epoch = await tx.get("conversationJobEpoch")
@@ -147,9 +152,9 @@ function queueClaim(state: ConversationState): boolean {
   return state.admissionID === undefined && state.admissionStartedAt === undefined && state.turnID === undefined
 }
 
-function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWake): boolean {
+function waitingRetryOwner(state: ConversationState, queueID: string | undefined): boolean {
   const head = state.queue?.[0]
-  if (!head?.turnID || head.id !== retry.payload.queueID) return false
+  if (!head?.turnID || head.id !== queueID) return false
   const turn = turnByID(state, head.turnID)
   return turn?.state === "queued" && turn.queueID === head.id && !turn.cancellation?.requested
 }
@@ -157,20 +162,20 @@ function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWak
 // Only the opening sweep knows the previous local admission lock has retired.
 // Restore the phase atomically with reading the retry; its token and deadline
 // still govern dispatch. A dispatched prompt belongs to receipt recovery.
-export function startupWakes(storage: ConversationTransactionStorage) {
+export function startupWakes(storage: ConversationTransactionStorage, enabled: ScopedJobs = []) {
   return storage.transaction(async tx => {
-    const pending = await standaloneSessionJobs(tx).pending()
+    const pending = await standaloneSessionJobs(tx, enabled).pending()
     const retry = pending.find(wake => wake.kind === "admission:retry")
     if (!retry || !await embeddedOwner(tx)) return pending
     const store = new ConversationStore(tx)
     const state = await store.recoveryState()
-    if (!state.budgetReservation && queueClaim(state) && waitingRetryOwner(state, retry)) await store.advance("queued")
+    if (!state.budgetReservation && queueClaim(state) && waitingRetryOwner(state, retry.payload.queueID)) await store.advance("queued")
     return pending
   })
 }
 
-export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake) {
-  return await embeddedOwner(tx) && standaloneSessionJobs(tx).current(due)
+export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake, enabled: ScopedJobs = []) {
+  return await embeddedOwner(tx) && standaloneSessionJobs(tx, enabled).current(due)
 }
 
 export type ReservedDispatch = ReturnType<typeof guardedDispatch>
@@ -196,10 +201,17 @@ export async function retryAdmission(
 ) {
   if (due.kind !== "admission:retry" || due.time > Date.now()) return false
   const claim = await storage.transaction(async tx => {
-    const state = await currentWakeState(tx, due)
-    if (!state) return false
+    const tokenCurrent = await currentWake(tx, due)
+    const state = tokenCurrent ? await new ConversationStore(tx).recoveryState() : undefined
+    if (!state || state.lifecycleJobsSealed) return false
     const head = state.queue?.[0]
-    if (!head || head.id !== due.payload.queueID) return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    if (!head) return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    const ownerCurrent = head.id === due.payload.queueID
+    const decision = decideDueWake({
+      supported: true, now: Date.now(), dueAt: due.time, tokenCurrent, ownerCurrent,
+    })
+    if (decision === "superseded") return standaloneSessionJobs(tx).acknowledge(due.kind, due.token)
+    if (decision !== "run") return false
     return { turnID: head.turnID, epoch: await tx.get("conversationJobEpoch") }
   })
   if (typeof claim === "boolean") return claim
@@ -218,15 +230,61 @@ export async function retryAdmission(
   })
 }
 
-async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
-  const state = await currentWakeState(tx, due)
-  if (!state) return
-  const owner = {
+/** Repair only standalone-owned domain work. Never revive an exhausted unknown receipt. */
+export async function repairLeaseWakes(tx: KeyValueStorage, state: ConversationState) {
+  const jobs = standaloneSessionJobs(tx)
+  const pending = await jobs.pending()
+  const queued = state.queue?.[0]
+  if (queued && supportedHead(queued) && waitingRetryOwner(state, queued.id) && !pending.some(wake => wake.kind === "admission:retry")) {
+    await jobs.schedule("admission:retry", queued.nextAttemptAt ?? Date.now(), { queueID: queued.id })
+  }
+  const owner = repairableObservation(state)
+  if (owner && !pending.some(wake => wake.kind === "turn:observe")) await jobs.observe(Date.now(), owner)
+}
+
+function repairableObservation(state: ConversationState) {
+  if (state.phase !== "running" && state.phase !== "settling") return
+  if (!state.budgetReservation?.dispatched || state.closedTurn || state.settlementError) return
+  const owner = observationOwner(state)
+  return owner.sessionID && owner.reservationID && owner.reservationDate ? owner : undefined
+}
+
+function observationOwner(state: ConversationState) {
+  return {
     sessionID: state.sessionID,
     reservationID: state.budgetReservation?.reservationID,
     reservationDate: state.budgetReservation?.date,
   }
-  if (!sameConversationJobOwner(due.payload, owner)) return "superseded"
+}
+
+/** Restore the observation intent, never pump a different turn or bypass a pending retry. */
+export async function recoverObservation(storage: ConversationTransactionStorage, due: StandaloneSessionWake) {
+  if (due.kind !== "recovery:wake" || due.time > Date.now()) return false
+  return storage.transaction(async tx => {
+    const state = await currentWakeState(tx, due)
+    // Undispatched admissions belong to the admission dispatcher.
+    if (!state?.budgetReservation?.dispatched) return false
+    const jobs = standaloneSessionJobs(tx)
+    const owner = observationOwner(state)
+    await jobs.acknowledge(due.kind, due.token)
+    if (!owner.sessionID || !owner.reservationID || !owner.reservationDate || !sameConversationJobOwner(due.payload, owner)) return false
+    const pending = (await jobs.pending()).find(wake => wake.kind === "turn:observe")
+    if (pending && sameConversationJobOwner(pending.payload, owner)) return false
+    await jobs.observe(Date.now(), { ...owner, reason: "dispatched-turn-recovery" })
+    return true
+  })
+}
+
+async function currentObservation(tx: KeyValueStorage, due: StandaloneSessionWake) {
+  const tokenCurrent = await currentWake(tx, due)
+  const state = tokenCurrent ? await new ConversationStore(tx).recoveryState() : undefined
+  if (!state || state.lifecycleJobsSealed) return
+  const ownerCurrent = sameConversationJobOwner(due.payload, observationOwner(state))
+  const decision = decideDueWake({
+    supported: due.kind === "turn:observe", now: Date.now(), dueAt: due.time, tokenCurrent, ownerCurrent,
+  })
+  if (decision === "superseded") return "superseded"
+  if (decision !== "run") return
   return state
 }
 
@@ -284,6 +342,14 @@ async function lookup(read: ReadContext, sessionID: string, signal: AbortSignal)
   }
 }
 
+// Do not let a delayed fallback restart an exhausted receipt loop on reopen.
+async function retireRecoveryFallback(jobs: ReturnType<typeof standaloneSessionJobs>, due: StandaloneSessionWake) {
+  const recovery = (await jobs.pending()).find(wake => wake.kind === "recovery:wake")
+  if (recovery && sameConversationJobOwner(recovery.payload, due.payload)) {
+    await jobs.acknowledge(recovery.kind, recovery.token)
+  }
+}
+
 /** No transaction spans the external read. The second snapshot owns both
  * the durable receipt transition and the next observation, or neither. */
 export async function prepareObservation(
@@ -305,9 +371,74 @@ export async function prepareObservation(
         closedTurn: undefined, turnCompletion: undefined, turnRetry: undefined, blocked: undefined })
       await store.transitionTurn(state.turnID, { state: "running" })
     }
-    await standaloneSessionJobs(tx).observe(Date.now() + OBSERVE_RETRY_MS, {
-      ...due.payload, reason: confirmed ? "dispatch-reconciled" : "dispatch-outcome-unknown",
+    const jobs = standaloneSessionJobs(tx)
+    if (!confirmed) {
+      const decision = decideUnknownObservation({
+        attempts: due.payload.unknownRetries ?? 0, now: Date.now(), retryMs: OBSERVE_RETRY_MS,
+      })
+      if (decision.action === "stop") {
+        await jobs.acknowledge(due.kind, due.token)
+        await retireRecoveryFallback(jobs, due)
+        return "unknown-stop"
+      }
+      await jobs.observe(decision.at, {
+        ...due.payload, reason: "dispatch-outcome-unknown", unknownRetries: decision.attempts,
+      })
+      return "unknown"
+    }
+    await jobs.observe(Date.now() + OBSERVE_RETRY_MS, {
+      ...due.payload, reason: "dispatch-reconciled", unknownRetries: 0,
     })
-    return confirmed ? "reconciled" : "unknown"
+    return "reconciled"
   })
 }
+
+function activeProviderTurn(state: ConversationState) {
+  const turn = state.turnID && turnByID(state, state.turnID)
+  return turn && !turn.cancellation?.requested && consistentOwner(state)
+}
+
+// Mint only at the original prompt handoff. Reopening a dispatched turn
+// permits observation, never another grant for the same operation.
+export function providerDispatch(
+  conversationID: string, generation: number, live: () => boolean,
+  readCurrent: (read: (tx: KeyValueStorage) => Promise<boolean>, active: () => boolean) => Promise<boolean>,
+) {
+  const principal = parseConversationKey(conversationID)
+  let current: ReturnType<typeof bind> | undefined
+  function bind(sessionID: string, operationID: string, reservationDate: string, prompt?: string) {
+    let consumed = false
+    const active = () => live() && current === grant
+    const grant = {
+      conversationID, sessionID, operationID, reservationDate, generation, active,
+      beginPrompt(text: string) {
+        if (!active() || consumed || prompt === undefined || text !== prompt) return false
+        prompt = undefined
+        return true
+      },
+      async claim(scope: ScopedProviderCall) {
+        if (scope.audience !== "provider" || !principal || !active() || consumed || scope.conversationID !== conversationID ||
+            scope.operationID !== operationID || scope.revision !== generation ||
+            scope.principal.tenantID !== principal.tenantID || scope.principal.agentID !== principal.agentID) return false
+        consumed = true
+        return readCurrent(async tx => {
+          const state = await new ConversationStore(tx).get()
+          return Boolean(activeProviderTurn(state) &&
+            (state.phase === "running" || state.phase === "admitting") && state.sessionID === sessionID &&
+            state.budgetReservation?.dispatched && state.budgetReservation.date === reservationDate &&
+            state.budgetReservation.reservationID === operationID &&
+            await embeddedOwner(tx))
+        }, active)
+      },
+    }
+    return Object.freeze(grant)
+  }
+  return {
+    issued(sessionID: string, operationID: string, date?: string, text?: string) {
+      current = date ? bind(sessionID, operationID, date, text) : undefined
+    },
+    current: () => live() ? current : undefined,
+  }
+}
+
+export type StandaloneProviderDispatch = NonNullable<ReturnType<ReturnType<typeof providerDispatch>["current"]>>

@@ -2,9 +2,10 @@ import assert from "node:assert/strict"
 import { mkdtemp, rm } from "node:fs/promises"
 import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
-import { HEAD_KEY, readWorkspaceFile } from "../../../runtime/stow/workspace.mjs"
+import { HEAD_KEY, readWorkspaceFile, readWorkspaceRevision, applyWorkspaceEdits } from "../../../runtime/stow/workspace.mjs"
 import { workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
-import { requireBusy } from "../storage/locked-owner.mjs"
+import { openStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { stowWorkspaceObjectAPI } from "../../../workspace-repository-import-stow.ts"
 
 import { bounded, competingLookup } from "./portable-owner-interruption.mjs"
 
@@ -64,11 +65,16 @@ async function refusals(config, ticket) {
 }
 
 export async function lockedTurn(api, readiness, admissionPath, env, options = {}) {
-  assert.equal(process.platform, "linux", "locked turn requires Linux flock")
+  const { sqliteCut, restart } = options
+  const published = sqliteCut === "publish"
+  const busy = sqliteCut ? async root => {
+    await assert.rejects(openStandaloneWorkspaceLedger(root), { code: "STANDALONE_LEDGER_OWNED" })
+    return "busy"
+  } : (await import("../storage/locked-owner.mjs")).requireBusy
   const root = await mkdtemp("/tmp/port-journal-")
   options.onRoot?.(root)
   const marker = crypto.randomUUID()
-  const input = { root, marker, readiness, admissionPath }
+  const input = { root, marker, readiness, admissionPath, sqliteCut }
   let controller
   async function start(held) {
     controller = launch({ ...input, held })
@@ -92,36 +98,55 @@ export async function lockedTurn(api, readiness, admissionPath, env, options = {
     assert.equal(pending.operationID, submitted.operationID)
     assert.equal(pending.expectedRevision, parent)
     assert.equal(JSON.parse(Buffer.from(bytes).toString()).revisionID, candidate)
-    assert.equal(paused.writes, 2)
+    assert.equal(paused.writes, published ? 3 : 2)
     const before = await api.get(HEAD_KEY)
-    assert.equal(options.ifMatch, before.etag)
+    if (published) assert.deepEqual(Array.from(before.data), bytes)
+    else assert.equal(options.ifMatch, before.etag)
     const staged = await readWorkspaceFile(api, candidate, "README.md")
-    assert.equal(new TextDecoder().decode(staged.data), "standalone seeded base\nedited by standalone OpenCode\n")
+    assert.deepEqual(staged.data, new TextEncoder().encode("standalone seeded base\nedited by standalone OpenCode\n"))
+    assert.equal(staged.mode, 0o644)
     server.kill("SIGKILL")
     await server.exited
     assert.equal(server.signalCode, "SIGKILL")
     // The controller still owns the directory after losing its caller.
-    const originalBusy = requireBusy(root, marker)
+    const originalBusy = await busy(root, marker)
     await controller.stop("SIGKILL")
+    if (sqliteCut) {
+      input.readiness = await restart()
+      api = stowWorkspaceObjectAPI(input.readiness)
+      assert.deepEqual(await api.get(HEAD_KEY), before)
+    }
     const second = await start(paused)
-    const successorBusy = requireBusy(root, marker)
+    const successorBusy = await busy(root, marker)
     await refusals(second, submitted)
     assert.deepEqual(await api.get(HEAD_KEY), before)
     const headUnchangedAfterRefusals = true
 
-    const conflict = await competingLookup(api, parent, candidate, lookup)
+    let receipt
+    if (published) {
+      const later = await applyWorkspaceEdits(api, candidate, [{ path: "README.md", data: "later\n" }])
+      assert.equal(later.status, "committed")
+      const head = await api.get(HEAD_KEY)
+      receipt = await bounded(lookup(candidate), "published receipt")
+      assert.deepEqual(receipt, { status: "committed", parentRevision: parent, revisionID: candidate })
+      assert.deepEqual(await api.get(HEAD_KEY), head)
+    } else receipt = await competingLookup(api, parent, candidate, lookup)
+    const recovered = await readWorkspaceRevision(api, candidate)
+    assert.equal(recovered.parentRevision, parent)
+    assert.deepEqual(recovered.files, [staged])
     const result = await controller.next("receipt")
     assert.equal(result.call.sessionID, submitted.sessionID)
     assert.notEqual(result.call.messageID, pending.messageID)
-    assert.deepEqual(result.receipt, { ...pending, result: conflict })
+    assert.deepEqual(result.receipt, { ...pending, result: receipt })
     assert.ok(result.reads > 0)
     assert.equal(result.attempts, 0)
     assert.equal(result.writes, 0)
     await controller.stop("SIGTERM")
-    return { scope: "Linux locked PGlite, explicit OpenCode lookup, managed Stow", originalBusy, successorBusy,
+    if (sqliteCut) console.error("OpenCode SQLite Stow-first recovery:", sqliteCut, receipt.status, "exact candidate, zero recovery PUTs")
+    return { scope: sqliteCut ? "SQLite, explicit OpenCode lookup, restarted managed Stow" : "Linux locked PGlite, explicit OpenCode lookup, managed Stow", originalBusy, successorBusy,
       generation: first.generation, successor: second.generation, controllerSignal: "SIGKILL", openCodeSignal: server.signalCode,
       staleDispatchRejected: true, headUnchangedAfterRefusals, stagedWrites: paused.writes,
-      recoveryReads: result.reads, recoveryPUTs: result.writes, receipt: conflict }
+      recoveryReads: result.reads, recoveryPUTs: result.writes, receipt }
   }
   return { close, recover, beforePrompt: ticket => refusals(first, ticket) }
 }

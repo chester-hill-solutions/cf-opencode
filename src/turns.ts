@@ -549,6 +549,27 @@ export function blockedQueuedRevision(state: ConversationState, queueID: string,
   })?.next
 }
 
+/** A claimed delegation can be withdrawn only before its dispatch marker. */
+function withdrawClaim(state: ConversationState, queueID: string): ConversationState | undefined {
+  const hold = state.budgetReservation
+  if (state.admissionID || state.turnID) return undefined
+  if (hold && (hold.dispatched !== false || hold.cancelled || hold.queueID !== queueID)) return undefined
+  const next = withoutQueueEntry(state, 0)
+  const phase = next.queue?.length ? "queued" : "idle"
+  // Fence both the delayed dispatch and reuse of its hold by another turn.
+  return hold ? { ...next, phase, budgetReservation: { ...hold, cancelled: true } } : { ...next, phase }
+}
+
+export function waitingTarget(state: ConversationState, id: string) {
+  const turn = turnByID(state, id)
+  if (turn?.state !== "queued" || !turn.queueID) return
+  const index = (state.queue ?? []).findIndex(entry => entry.id === turn.queueID && entry.turnID === id)
+  if (index < 0) return
+  const claimed = index === 0 && state.phase === "admitting"
+  const without = claimed ? withdrawClaim(state, turn.queueID) : withoutQueueEntry(state, index)
+  return { turn, index, claimed, without }
+}
+
 export function cancelWaitingTurns(state: Pick<ConversationState, "queue" | "turns">): Pick<ConversationState, "turns"> {
   if (!state.turns) return {}
   const entries = new Set(state.queue?.map((entry) => entry.turnID))

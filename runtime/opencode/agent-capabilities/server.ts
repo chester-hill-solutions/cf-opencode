@@ -8,6 +8,17 @@ import { PUBLICATION_COMMIT } from "../../../src/workspace-publication-contract.
 import { workspaceStatusTool } from "./workspace-status.ts"
 import { buildCredentialForm, type CredentialNamespace } from "./credential-request.ts"
 import { credentialUseRequest, credentialUseSpec, type CredentialUseInput } from "./credential-use-spec.ts"
+import {
+  CREDENTIAL_CONSENT_DISCOVER_STATES,
+  GITHUB_REPOSITORY_INSPECTION_OPERATION,
+  GITHUB_REPOSITORY_INSPECTION_REFERENCE,
+  GITHUB_REPOSITORY_PATTERN,
+  GITHUB_SETUP_PATH,
+  credentialConsentRequest,
+  credentialConsentSpec,
+  type CredentialConsentDiscoverState,
+  type CredentialConsentInput,
+} from "./credential-consent-spec.ts"
 
 const TRIAGE_FILE = ".issue-triage/triage.json"
 const ISSUE_FILE = ".issue-triage/issue.json"
@@ -80,7 +91,7 @@ async function codeChatAction(target: Target, text: string): Promise<string> {
   return `Code-chat delivery failed (${reply.status}). ${String((reply.body as { error?: unknown } | undefined)?.error ?? "")}`.trim()
 }
 
-async function commitAction(target: Target, input: { message: string; paths: string[] }): Promise<string> {
+async function commitAction(target: Target, input: { message: string; paths: readonly string[] }): Promise<string> {
   if (input.paths.length === 0 || input.paths.length > 50) return "List between 1 and 50 changed files."
   const reply = await post(target, "commit", { message: input.message, paths: input.paths }, { timeout: 45_000 })
     .catch(() => ({ status: 0, body: undefined }))
@@ -192,6 +203,156 @@ function credentialUseTool(target: Target) {
   return credentialUseSpec((input) => useCredentialAction(target, input))
 }
 
+const CONSENT_TIMEOUT = 45_000
+const SAFE_ID = /^[A-Za-z0-9_.:-]{1,128}$/
+const SAFE_RESOURCE = /^[A-Za-z0-9._/-]{1,140}$/
+
+function safeField(value: unknown, pattern: RegExp): string | undefined {
+  if (typeof value !== "string") return undefined
+  return pattern.test(value) ? value : undefined
+}
+
+function field(value: unknown, pattern: RegExp, fallback: string): string {
+  return safeField(value, pattern) ?? fallback
+}
+
+function leaseText(value: unknown): string {
+  if (value === null || value === undefined) return "none"
+  return safeField(value, SAFE_ID) ?? "unknown"
+}
+
+function expiryText(value: unknown): string | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined
+  return Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : undefined
+}
+
+function nextStep(state: string, outcome: string): string {
+  if (outcome === "approved") return " The owner approved one inspection; call this tool with action use and this requestId."
+  if (outcome === "succeeded") return " The single-use inspection already completed."
+  if (outcome === "uncertain") return " The admitted inspection outcome is uncertain; do not retry it."
+  if (state === "pending") return " The workspace owner must Allow once in Settings > GitHub; do not ask for approval in chat."
+  return ""
+}
+
+function consentStatusMessage(body: Record<string, unknown>): string {
+  const requestId = field(body.requestId, SAFE_ID, "unknown")
+  const state = field(body.state, SAFE_ID, "unknown")
+  const outcome = field(body.outcome, SAFE_ID, state)
+  const lease = leaseText(body.leaseState)
+  const resource = safeField(body.resource, SAFE_RESOURCE)
+  const receipt = safeField(body.receiptId, SAFE_ID)
+  const reason = safeField(body.reason, SAFE_ID)
+  const expires = expiryText(body.expiresAt)
+  let message = `GitHub repository inspection request ${requestId}${resource ? " for " + resource : ""}: state ${state}, outcome ${outcome}, lease ${lease}${expires ? ", expires " + expires : ""}.`
+  if (receipt) message += ` Receipt ${receipt}.`
+  if (reason) message += ` Reason ${reason}.`
+  return message + nextStep(state, outcome)
+}
+
+function consentResultMessage(body: Record<string, unknown>): string {
+  const receipt = safeField(body.receiptId, SAFE_ID)
+  if (body.accessible === true) {
+    return `GitHub repository inspection succeeded${receipt ? " (receipt " + receipt + ")" : ""}. The connected credential stayed in the host.`
+  }
+  const reason = field(body.reason, SAFE_ID, "reported")
+  return `GitHub repository inspection was refused by the provider (reason ${reason}${receipt ? ", receipt " + receipt : ""}).`
+}
+
+function setupGuidance(code: string | undefined): string | undefined {
+  if (code === "github_setup_required") {
+    return `GitHub setup is required. Ask the workspace owner to connect GitHub in Settings > GitHub (${GITHUB_SETUP_PATH}); never ask for tokens or secrets in chat. Then call action discover again.`
+  }
+  if (code === "stale") return "The GitHub connection or approval changed. Call action discover again before requesting or using an inspection."
+  if (code === "resource_mismatch") {
+    return `The requested repository does not match the saved GitHub connection. Call action discover to read the connected repository, or ask the workspace owner to check Settings > GitHub (${GITHUB_SETUP_PATH}).`
+  }
+  return undefined
+}
+
+function consentError(reply: Reply, body: Record<string, unknown> | undefined): string {
+  if (reply.status === 401) return "The host refused the container capability. Tell the operator."
+  const code = safeField(body?.code, SAFE_ID)
+  const guidance = setupGuidance(code)
+  const label = `GitHub repository inspection failed (${reply.status})${code ? " [" + code + "]" : ""}.`
+  return guidance ? `${label} ${guidance}` : label
+}
+
+function replyBody(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  return raw as Record<string, unknown>
+}
+
+function consentSuccessReply(reply: Reply, body: Record<string, unknown> | undefined): string | undefined {
+  if (reply.status !== 200 || !body) return undefined
+  if (typeof body.accessible === "boolean") return consentResultMessage(body)
+  if (typeof body.requestId === "string") return consentStatusMessage(body)
+  return undefined
+}
+
+function consentUncertainReply(reply: Reply, body: Record<string, unknown> | undefined): string | undefined {
+  if (reply.status !== 202) return undefined
+  const receipt = safeField(body?.receiptId, SAFE_ID)
+  return `GitHub repository inspection outcome is uncertain${receipt ? " (receipt " + receipt + ")" : ""}. Do not retry the inspection; check status or reconcile with the owner.`
+}
+
+function consentReply(reply: Reply): string {
+  const body = replyBody(reply.body)
+  return consentSuccessReply(reply, body) ?? consentUncertainReply(reply, body) ?? consentError(reply, body)
+}
+
+function discoverState(value: unknown): CredentialConsentDiscoverState | undefined {
+  for (const state of CREDENTIAL_CONSENT_DISCOVER_STATES) if (value === state) return state
+  return undefined
+}
+
+function discoverResource(value: unknown): string | null | undefined {
+  if (value === null) return null
+  const resource = safeField(value, GITHUB_REPOSITORY_PATTERN)
+  if (!resource) return undefined
+  const name = resource.split("/")[1]
+  return name === "." || name === ".." ? undefined : resource
+}
+
+function discoverStatus(body: Record<string, unknown> | undefined): { state: CredentialConsentDiscoverState; resource: string | null } | undefined {
+  if (!body) return undefined
+  if (body.ref !== GITHUB_REPOSITORY_INSPECTION_REFERENCE) return undefined
+  if (body.provider !== "github") return undefined
+  if (body.operation !== GITHUB_REPOSITORY_INSPECTION_OPERATION) return undefined
+  if (body.setupPath !== GITHUB_SETUP_PATH) return undefined
+  const state = discoverState(body.state)
+  const resource = discoverResource(body.resource)
+  if (!state || resource === undefined || (state === "missing") !== (resource === null)) return undefined
+  return { state, resource }
+}
+
+function discoverStatusMessage(status: { state: CredentialConsentDiscoverState; resource: string | null }): string {
+  const suffix = status.resource ? ` for ${status.resource}` : ""
+  if (status.state === "missing") {
+    return `GitHub repository inspection status: missing. No connected GitHub repository is saved for this workspace. The workspace owner must open Settings > GitHub (${GITHUB_SETUP_PATH}) and connect the repository. Never ask for tokens or secrets in chat. After setup, call action discover again.`
+  }
+  if (status.state === "expired") {
+    return `GitHub repository inspection status: expired${suffix}. Ask the workspace owner to reconnect GitHub in Settings > GitHub (${GITHUB_SETUP_PATH}); never ask for tokens or secrets in chat. Then call action discover again.`
+  }
+  return `GitHub repository inspection status: approval_required${suffix}. Only if this matches the requested repository, call action request with repository ${status.resource}. Direct the owner to Settings > GitHub (${GITHUB_SETUP_PATH}) to review and Allow once. Never ask for approval or secrets in chat. Check status before use.`
+}
+
+function discoverReply(reply: Reply): string {
+  if (!reply.status) return "GitHub repository inspection discovery failed: the host did not answer. Try again before requesting approval."
+  if (reply.status !== 200) return consentError(reply, replyBody(reply.body))
+  const status = discoverStatus(replyBody(reply.body))
+  return status ? discoverStatusMessage(status) : "GitHub repository inspection discovery failed: the host returned an unrecognized status."
+}
+
+async function credentialConsentAction(target: Target, input: CredentialConsentInput): Promise<string> {
+  const reply = await post(target, "credential-consent", credentialConsentRequest(input), {
+    timeout: CONSENT_TIMEOUT,
+    limit: SHORT,
+  }).catch(() => ({ status: 0, body: undefined }))
+  if (!reply.status && input.action === "use") return "Inspection outcome unknown. Check status before taking any further action. Do not retry."
+  if (input.action === "discover") return discoverReply(reply)
+  return consentReply(reply)
+}
+
 export default Plugin.define({
   id: "aboiteau-agent-capabilities",
   async setup(ctx) {
@@ -205,6 +366,7 @@ export default Plugin.define({
     if (!origin || !conversation || !token) return
     const root = ctx.location.directory
     const target: Target = { origin, token, conversation }
+    const consentPilot = process.env.ABOITEAU_GITHUB_CONSENT === "1"
 
     await ctx.tool.transform(tools => {
       tools.add({
@@ -259,10 +421,25 @@ export default Plugin.define({
       })
 
 
+      tools.add({
+        name: "request_turn_extension",
+        description: "As your first tool, ask the owner for 15 or 30 extra minutes. Pending does not extend the deadline or budget.",
+        options: { codemode: false },
+        input: Schema.Struct({ minutes: Schema.Literals([15, 30]) }),
+        output: Schema.Struct({ message: Schema.String }),
+        execute: async ({ minutes }, { sessionID, messageID, id }) => {
+          const result = await post(target, "turn-extension", { minutes, sessionID, messageID, callID: id },
+            { timeout: 10_000 }).catch(() => undefined)
+          const message = result?.status === 202 ? "Pending owner approval; deadline unchanged." : "Extension unavailable."
+          return { output: { message }, content: message }
+        },
+      })
+
       tools.add(credentialRequestTool())
 
 
       tools.add(credentialUseTool(target))
+      if (consentPilot) tools.add(credentialConsentSpec((input) => credentialConsentAction(target, input)))
     })
   },
 })

@@ -611,8 +611,8 @@ it("preserves A's closure when B's dispatch transaction rolls back", async () =>
   })
 })
 
-it("queues a structured delegation before dispatch and keeps an ambiguous prompt outcome honest", async () => {
-  await runInDurableObject(stub("delegation-ambiguous"), async (instance, runtime) => {
+it.each(["ambiguous", "cancel", "lost-release"])("keeps the original delegation through %s at dispatch", async outcome => {
+  await runInDurableObject(stub("delegation-" + outcome), async (instance, runtime) => {
     const run = bind(instance, runtime, "ambiguous")
     await run.owner.leases.ensureHeld()
     const goal = "Prepare the delegation fixture"
@@ -646,6 +646,56 @@ it("queues a structured delegation before dispatch and keeps an ambiguous prompt
     expect(head).toBeDefined()
     if (!head) throw new Error("missing queued head")
     await run.store.updateQueueHead(head.id, { nextAttemptAt: 0 })
+    if (outcome !== "ambiguous") {
+      const gate = barrier()
+      const budget = Reflect.get(instance, "budgetReservations") as {
+        options: { beforeDispatch(): Promise<void> }
+        release(hold: BudgetReservation): Promise<boolean>
+        acquire(): Promise<{ kind: string }>
+      }
+      const prepare = budget.options.beforeDispatch.bind(budget.options)
+      const delayed = vi.spyOn(budget.options, "beforeDispatch").mockImplementation(async () => {
+        await prepare()
+        gate.reached.release()
+        await gate.proceed.entered
+      })
+      const release = vi.spyOn(budget, "release")
+      if (outcome === "lost-release") release.mockResolvedValue(false)
+      const drain = run.owner.admissions.drainQueue()
+      try {
+        await Promise.race([gate.reached.entered, drain.then(() => { throw new Error("dispatch gate missed") })])
+        const hold = (await run.store.get()).budgetReservation
+        expect(hold).toMatchObject({ date: expect.any(String), dispatched: false })
+        const url = "https://conversation/turns/" + queued.turn.id
+        const cancel = await instance.fetch(new Request(url + "/cancel", {
+          method: "POST", headers: { [CALLER_CONTEXT_HEADER]: encodeCallerContext(caller) },
+        }))
+        expect(cancel.status).toBe(202)
+        expect(await cancel.json()).toMatchObject({ cancellation: { queuedCleared: true, observedStop: false } })
+        expect(await (await instance.fetch(new Request(url))).json()).toMatchObject({
+          turn: { state: "cancelled", accounting: { state: "held" } },
+        })
+        gate.proceed.release()
+        expect(await drain).toBe(false)
+        if (outcome === "lost-release") {
+          expect(await budget.acquire()).toMatchObject({ kind: "unavailable" })
+          expect((await run.store.get()).budgetReservation).toMatchObject({ ...hold, cancelled: true })
+        } else expect((await run.store.get()).budgetReservation).toBeUndefined()
+        expect(await (await instance.fetch(request())).json()).toMatchObject({
+          replayed: true, handle: { turnID: queued.turn.id },
+          turn: { id: queued.turn.id, state: "cancelled", accounting: { state: outcome === "cancel" ? "settled" : "held" } },
+        })
+        expect(await run.owner.admissions.drainQueue()).toBe(false)
+        expect(run.calls).not.toContain(promptPath)
+        expect(run.wake()).toBeUndefined()
+      } finally {
+        gate.proceed.release()
+        await drain
+        delayed.mockRestore()
+        release.mockRestore()
+      }
+      return
+    }
     await run.owner.admissions.drainQueue()
     expect(run.calls.filter(path => path === promptPath)).toHaveLength(1)
     const after = await run.store.get()

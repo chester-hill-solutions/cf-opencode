@@ -79,14 +79,42 @@ export function listen(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>
   const hostname = address.slice(0, separator)
   const port = Number(address.slice(separator + 1))
   if (!hostname || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid listener address")
+  return serveListener(host, hostname, port, address)
+}
+
+function serveListener(host: Pick<Awaited<ReturnType<typeof openStandaloneFetch>>, "fetch">, hostname: string, port: number, address?: string) {
   return Bun.serve({
     hostname, port, development: false, maxRequestBodySize: 4096, idleTimeout: listenerIdleTimeoutSeconds,
-    fetch(request) {
-      if (request.headers.get("host") !== address) return new Response(null, { status: 403 })
+    fetch(request, server) {
+      if (request.headers.get("host") !== (address ?? `${hostname}:${server.port}`)) return new Response(null, { status: 403 })
       return host.fetch(request)
     },
     error: () => new Response(null, { status: 503 }),
   })
+}
+
+/** A separate disposable instance of the unconfigured install health host. */
+export async function disposableHealthListener(activity: () => void) {
+  let host: Awaited<ReturnType<typeof openStandaloneFetch>> | undefined
+  const server = serveListener({ async fetch(request) {
+    activity()
+    return host ? host.fetch(request) : new Response(null, { status: 503 })
+  } }, "127.0.0.1", 0)
+  try {
+    host = await openStandaloneFetch({ origin: server.url.origin, bindings: [], settings: new Map() })
+    const owned = host
+    return {
+      origin: server.url.origin,
+      busy: () => server.pendingRequests !== 0,
+      async stop() {
+        await server.stop(false)
+        await owned.close()
+      },
+    }
+  } catch (error) {
+    await server.stop(false)
+    throw error
+  }
 }
 
 /** Deterministic idle observation for the synthetic binding: keeps an accepted turn unresolved. */

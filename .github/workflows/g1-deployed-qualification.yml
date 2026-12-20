@@ -17,8 +17,7 @@ name: G1 Deployed Qualification
 #         intentionally sharing the account), G1_MAX_CONTAINERS,
 #         G1_MAX_CONTAINER_MINUTES, optionally G1_WORKER_VARS_JSON
 #   secrets: G1_STAGING_API_TOKEN (staging-scoped Workers/Containers/D1/R2),
-#            G1_OPERATOR_TOKEN, G1_VAULT_MASTER_KEY, G1_BETTER_AUTH_SECRET,
-#            NODE_AUTH_TOKEN
+#            G1_OPERATOR_TOKEN, G1_VAULT_MASTER_KEY, G1_BETTER_AUTH_SECRET
 # No D1 ID is supplied: the staging deploy creates the D1 and exports its ID.
 
 on:
@@ -99,8 +98,6 @@ jobs:
 
       - name: Install harness dependencies
         run: bun install --frozen-lockfile
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
 
       - name: Install local cf config runtime
         run: bun add --no-save cf@1.1.0

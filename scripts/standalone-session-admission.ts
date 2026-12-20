@@ -9,14 +9,20 @@ import { ConversationMessagePipeline } from "../src/conversation/message-pipelin
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
-  AdmissionStore, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
-  retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
+  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
+  recoverObservation, retryAdmission, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
-import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
-import {
-  openStandaloneConversationStorage,
-} from "./standalone-conversation-storage"
+import type { CheckpointRetryBinding, CheckpointRetryControl } from "./standalone-checkpoint-binding"
+import type { IdleProbe, IdleProbeBinding } from "./standalone-idle-binding"
+import { idleProbeHost } from "./standalone-idle-probe"
+import type { LeaseWakeBinding, LeaseWakeControl } from "./standalone-lease-binding"
+import { standaloneLeaseRenewal } from "./standalone-lease-renewal"
+import { checkpointRetryHost } from "./standalone-checkpoint-retry"
+import { sessionWakeLoop } from "./standalone-session-wake-scheduler"
+import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
+import { openAdmissionStorage } from "./standalone-disposable-fence"
+import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata, verifySessionOwner } from "../src/conversation/session-owner"
 import { dispatchedWorkspaceOperation } from "../src/conversation/workspace-file-tools"
@@ -28,12 +34,13 @@ import {
   createSettingsActivation, fenceSettingsRequest, type StandaloneSettingsActivation,
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
-import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
+import { createStandaloneNativeLifecycle, type PodmanAuthorization } from "./standalone-native-lifecycle"
+import { boundWorkspaceTransaction, createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
 import type { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
-import { NativeExecutionUsage, type NativeExecutionUsageStorage } from "../src/conversation/native-execution-usage"
+import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import type { StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
 import type { SettingsHandle } from "../src/vault"
 import type { AdmissionRecovery } from "../src/recovery"
@@ -42,9 +49,6 @@ import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { parseNativeCheckGrant } from "../src/conversation/requests"
 import { CHECK_UUID } from "../src/workspace-check-dispatch"
-
-/** Look at the durable wake table at the product poll cadence. */
-const WAKE_INTERVAL_MS = 1_000
 
 export interface StandaloneOpenCodeAdmissionPort {
   createSession(input: { directory: string; title: string }): Promise<{ id: string }>
@@ -79,6 +83,11 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  idleProbe?: IdleProbeBinding
+  leaseRenewal?: LeaseWakeBinding
+  checkpointRetry?: CheckpointRetryBinding
+  /** Trusted host only: current verified Stow identity and immutable authorized plan. */
+  authorizePodman?: PodmanAuthorization
   /** Opt-in local native writer; no native authority exists unless the trusted host supplies both components. */
   nativeWriter?: {
     source: EmbeddedWorkspaceCheckSource
@@ -100,15 +109,21 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  scheduleIdleProbe(at: number): IdleProbe
+  leaseRenewal(): LeaseWakeControl
+  checkpointRetry(): CheckpointRetryControl
+  providerDispatch(): StandaloneProviderDispatch | undefined
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
   /** Never claims an unowned store or admits a missing request. */
   replay(input: unknown): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
+  recordNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["recordNativeCreate"]
+  discoverNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["discoverNativeCreate"]
   /** Serialize an authorized native start against terminal settlement. */
   startNativeWriter(input: { revisionID: string; call: unknown }): Promise<unknown>
-  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown }): Promise<unknown>
+  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown; inspect?: true }): Promise<unknown>
   /** Reconcile and settle the currently persisted dispatched turn. */
   observe(): Promise<boolean>
   /** Run the earliest due durable wake, if any. The host calls this on a timer. */
@@ -123,25 +138,6 @@ export interface StandaloneSessionAdmission {
 
 type NativeWriterConfig = NonNullable<StandaloneSessionAdmissionOptions["nativeWriter"]>
 type NativeJobs = { grants: OperatorNativeCheckGrants; writer: TurnNativeWriter; host: StowNativeWriterHost }
-
-function createNativeStoragePorts(handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>) {
-  const storage: ConversationTransactionStorage = {
-    ...handle.storage,
-    transaction: callback => handle.transaction(transaction => callback(transaction)),
-  }
-  const nativeStorage = Object.assign(storage, {
-    list: <T = unknown>(options?: { prefix?: string; limit?: number }) => handle.transaction(transaction => transaction.list<T>(options)),
-  }) as ConversationTransactionStorage & StowNativeWriterStorage
-  const getNativeValue = async <T>(key: string | string[]) => {
-    if (Array.isArray(key)) {
-      const rows = await Promise.all(key.map(async item => [item, await nativeStorage.get<T>(item)] as const))
-      return new Map(rows.filter((row): row is readonly [string, Awaited<T>] => row[1] !== undefined))
-    }
-    return nativeStorage.get<T>(key)
-  }
-  const usageStorage = Object.assign({}, nativeStorage, { get: getNativeValue }) as NativeExecutionUsageStorage
-  return { storage, nativeStorage, nativeExecutionUsage: new NativeExecutionUsage(usageStorage) }
-}
 
 async function hasNativeRecoveryBlocker(options: StandaloneSessionAdmissionOptions): Promise<boolean> {
   if (options.recovery.active() || options.recovery.pumping()) return true
@@ -246,33 +242,20 @@ function activeAssistantMessage(messages: unknown[], baselineID: string | undefi
   return messages.slice(userIndex + 1, end).some(message => record(message) && message.type === "assistant" && message.id === assistantID)
 }
 
-function toolIdentity(value: unknown): { sessionID: string; messageID: string; callID: string } | undefined {
-  if (!record(value) || Object.keys(value).sort().join(",") !== "callID,messageID,sessionID") return undefined
-  const { sessionID, messageID, callID } = value
-  const valid = (part: unknown): part is string => typeof part === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(part)
-  return valid(sessionID) && valid(messageID) && valid(callID) ? { sessionID, messageID, callID } : undefined
+function nativeResultRequest(value: unknown) {
+  const input = nativeResultInput(value)
+  if (!input || !CHECK_UUID.test(input.requestID)) throw new StandaloneCapabilityUnsupportedError("native-writer")
+  return input
 }
 
-function nativeStartInput(value: unknown): { revisionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
+function nativeStartInput(value: unknown): { revisionID: string; call: StandaloneToolCall } | undefined {
   if (!record(value) || Object.keys(value).sort().join(",") !== "call,revisionID" ||
     typeof value.revisionID !== "string" || !CHECK_UUID.test(value.revisionID)) return undefined
-  const call = toolIdentity(value.call)
-  return call ? { revisionID: value.revisionID, call } : undefined
+  return validToolCall(value.call) ? { revisionID: value.revisionID, call: value.call } : undefined
 }
 
-function nativeWaitInput(value: unknown): { requestID: string; sessionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
-  if (!record(value) || Object.keys(value).sort().join(",") !== "call,requestID,sessionID" ||
-    typeof value.requestID !== "string" || !CHECK_UUID.test(value.requestID) || typeof value.sessionID !== "string") return undefined
-  const call = toolIdentity(value.call)
-  return call ? { requestID: value.requestID, sessionID: value.sessionID, call } : undefined
-}
-
-function activeDispatchedOwner(
-  state: ConversationState,
-  sessionID: string,
-  reservationID: string | undefined,
-  turn: TurnRecord | undefined,
-): boolean {
+function activeDispatchedOwner(state: ConversationState, sessionID: string,
+  reservationID: string | undefined, turn: TurnRecord | undefined): boolean {
   if (!state.turnID || state.sessionID !== sessionID) return false
   return activePhase(state.phase) && matchesReservation(state.budgetReservation, reservationID) &&
     matchesActiveTurn(turn, state.turnID, sessionID, reservationID)
@@ -306,7 +289,7 @@ async function activeOwnerSnapshot(
   const state = await store.get()
   const reservationID = state.budgetReservation?.reservationID
   const turn = state.turns?.find(candidate => candidate.id === state.turnID)
-  if (!activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
+  if (turn?.cancellation?.requested || !activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
   return { state, operationID: dispatchedWorkspaceOperation(state, identity), reservationID }
 }
 
@@ -319,10 +302,9 @@ async function lookupActiveToolOwner(
   storage: ConversationTransactionStorage,
   store: ConversationStore,
   openCode: StandaloneOpenCodeAdmissionPort,
-  call: unknown,
+  identity: unknown,
 ): Promise<StandaloneToolOwner | undefined> {
-  const identity = toolIdentity(call)
-  if (!identity) return undefined
+  if (!validToolCall(identity)) return undefined
   try {
     const before = await activeOwnerSnapshot(storage, store, identity)
     if (!before) return undefined
@@ -363,9 +345,8 @@ type Activation = {
 const activations = new Map<string, Activation>()
 
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
-  return a.workspaceDirectory === b.workspaceDirectory && a.openCode === b.openCode && a.settings === b.settings &&
-    a.observation === b.observation && a.beforeDispatch === b.beforeDispatch && a.recovery === b.recovery &&
-    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter
+  return (["idleProbe", "leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
+    "recovery", "delivery", "queueLimit", "nativeWriter", "authorizePodman"] as const).every(key => a[key] === b[key])
 }
 
 export async function openStandaloneSessionAdmission(
@@ -404,9 +385,9 @@ export async function openStandaloneSessionAdmission(
 interface SessionActivationState { closed: boolean }
 
 async function activate(options: StandaloneSessionAdmissionOptions) {
-  const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
+  const handle = await openAdmissionStorage(options.stateDirectory, options.conversationID)
   const state: SessionActivationState = { closed: false }
-  const activation = createSettingsActivation(() => !state.closed)
+  const activation = createSettingsActivation(options.conversationID, () => !state.closed)
   try {
     return await createSessionHost(options, handle, state, activation)
   } catch (error) {
@@ -418,7 +399,7 @@ async function activate(options: StandaloneSessionAdmissionOptions) {
 
 async function createSessionHost(
   options: StandaloneSessionAdmissionOptions,
-  handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
+  handle: Awaited<ReturnType<typeof openAdmissionStorage>>,
   state: SessionActivationState,
   activation: StandaloneSettingsActivation,
 ): Promise<StandaloneSessionAdmission> {
@@ -429,6 +410,10 @@ async function createSessionHost(
   // A sent request may commit after retirement. Only the current owner can
   // reconcile that effect; don't advance a retired reader on its late reply.
   const fence = handle.fence
+  const ownership = createStandaloneWorkspaceOwnershipGate({
+    get fence() { return handle.fence },
+    transaction: (run, current, expectedFence) => handle.transaction(tx => run(tx), current, expectedFence),
+  }, { closed: () => state.closed, disconnect: () => { state.closed = true } })
   const settings: SettingsHandle = {
     async fetch(input, init) {
       if (state.closed) throw new Error("Standalone conversation is closed")
@@ -440,13 +425,17 @@ async function createSessionHost(
   }
   const deliver = async (event: ConversationEvent) => { if (!state.closed) await options.delivery.event(event) }
   const count = async (name: string) => { if (!state.closed) await options.delivery.count(name) }
-  const prompt = async (sessionID: string, text: string, operationID: string) => {
+  const provider = providerDispatch(options.conversationID, fence.generation, () => !state.closed,
+    (read, active) => handle.transaction(read, active, fence))
+  const prompt: ConversationAdmissionsOptions["prompt"] = async (...[sessionID, text, operationID, , date]) => {
     if (state.closed) throw new Error("Standalone conversation is closed")
+    provider.issued(sessionID, operationID, date, text)
     await options.openCode.prompt(sessionID, text, { delivery: "queue", id: `msg_${operationID}` })
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
   let nativeJobs: NativeJobs | undefined
-  const nativeLifecycle = createStandaloneNativeLifecycle({ store, pendingNativeJob: async owner => {
+  const nativeLifecycle = createStandaloneNativeLifecycle({ store, storage, bound: boundWorkspaceTransaction(handle), authorizePodman: options.authorizePodman,
+    current: () => !state.closed, pendingNativeJob: async owner => {
     const jobs = nativeJobs
     if (!jobs) return false
     const requestID = await jobs.grants.pinnedRequestID(owner.turnID)
@@ -579,6 +568,8 @@ async function createSessionHost(
     if (!observer) throw new StandaloneCapabilityUnsupportedError("turn-observation")
     if (admissions.active || options.recovery.pumping()) return false
     if (!await hasPersistedObservationOwner(storage, store)) return false
+    // Startup observation can precede the first message after workspace replacement.
+    if (await (await ownership.acquire()).status() !== "active" || state.closed) return false
     return observer.pumpOnce()
   }
   // A due wake is durable; the timer only decides when to look. A pump that
@@ -586,17 +577,14 @@ async function createSessionHost(
   // spinning, and a pump that settles consumes it.
   const observationWake = async (due: StandaloneSessionWake): Promise<boolean> => {
     if (!observer) return false
-    if (due.kind === "turn:observe") {
-      if (admissions.active) return false
-      const decision = await prepareObservation(storage, due, (id, signal) => options.openCode.context(id, { signal }), shutdown.signal)
-      if (decision !== "observe") return decision !== "stale"
-      if (!await hasPersistedObservationOwner(storage, store)) {
-        await sessionJobs.acknowledge(due.kind, due.token)
-        return false
-      }
+    if (admissions.active) return false
+    if (due.kind === "recovery:wake") return recoverObservation(storage, due)
+    const decision = await prepareObservation(storage, due, (id, signal) => options.openCode.context(id, { signal }), shutdown.signal)
+    if (decision !== "observe") return decision !== "stale"
+    if (!await hasPersistedObservationOwner(storage, store)) {
+      await sessionJobs.acknowledge(due.kind, due.token)
+      return false
     }
-    // Stale-admission recovery belongs to a dispatcher, not to observation.
-    if (due.kind === "recovery:wake" && !(await store.get()).budgetReservation?.dispatched) return false
     const progressed = await observe()
     if (progressed) await sessionJobs.acknowledge(due.kind, due.token)
     else await storage.transaction(async tx => {
@@ -631,7 +619,7 @@ async function createSessionHost(
       if ((await options.openCode.getSession(sessionID)).id !== sessionID) return false
       const baseline = await sessions.baseline(sessionID)
       if (!await budget.markDispatched(claim.hold, baseline, { queueID: claim.head.id })) return false
-      await prompt(sessionID, claim.head.text, claim.hold.reservationID)
+      await prompt(sessionID, claim.head.text, claim.hold.reservationID, "http", claim.hold.date)
     } catch {
       // Before the marker, keep the retry. After it, only observation may reconcile.
       return false
@@ -646,7 +634,20 @@ async function createSessionHost(
     nextLookup = Date.now() + 5_000
     return resumeReserved(dispatch)
   }
+  if (options.leaseRenewal && options.leaseRenewal.conversationID !== options.conversationID) throw new Error("Lease binding scope mismatch")
+  const lease = options.leaseRenewal && standaloneLeaseRenewal(handle, { ...options.leaseRenewal, activation })
+  const enabled = [
+    ...(lease ? ["lease:renew" as const] : []),
+    ...(options.checkpointRetry ? ["checkpoint:retry" as const] : []),
+  ]
+  const checkpoint = options.checkpointRetry && checkpointRetryHost({
+    handle, ownership, conversationID: options.conversationID, current: () => !state.closed,
+    blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
+    arm: () => { void scanWakes("sweep").catch(() => {}) },
+  }, options.checkpointRetry)
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
+    if (due.kind === "lease:renew") return lease ? admissions.withLock(() => lease.dispatch(due)) : false
+    if (due.kind === "checkpoint:retry") return checkpoint ? checkpoint.dispatch(due) : false
     if (due.kind === "admission:retry") return admissionWake(due)
     // A dispatched turn's recovery wake asks for the same reconciliation as
     // observation; standalone has no separate stale-admission recovery yet.
@@ -654,54 +655,37 @@ async function createSessionHost(
     return observationWake(due)
   }
   const shutdown = new AbortController()
-  const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due))
-  const actionable = (due: StandaloneSessionWake) => Boolean(observer) || due.kind === "admission:retry"
-  async function processWake(due: StandaloneSessionWake): Promise<boolean> {
-    if (!await canDispatch(due) || shutdown.signal.aborted) return false
-    return dispatchWake(due)
-  }
-  async function drainDueWakes(pending: StandaloneSessionWake[], scan: WakeScan): Promise<boolean> {
-    let progressed = false
-    for (const due of pending) {
-      if (!actionable(due)) continue
-      if (due.time > Date.now() || shutdown.signal.aborted) break
-      if (await processWake(due)) progressed = true
-      if (scan === "once") break
-    }
-    return progressed
-  }
-  let scheduler: WakeScheduler
-  async function armNextWake(): Promise<void> {
-    if (observer) { scheduler.armWake(WAKE_INTERVAL_MS); return }
-    const remaining = await sessionJobs.pending()
-    const next = remaining.find(due => actionable(due))
-    scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
-  }
-  async function runWakes(scan: WakeScan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
-    const progressed = await drainDueWakes(pending, scan)
-    await armNextWake()
-    return !state.closed && progressed
-  }
-  scheduler = createWakeScheduler(runWakes, {
-    intervalMs: WAKE_INTERVAL_MS,
-    aborted: () => shutdown.signal.aborted,
-    closed: () => state.closed,
-    onStartupError: () => { state.closed = true },
-  })
-  const scanWakes = scheduler.scanWakes
-  const wakeOnce = () => scanWakes("once")
-  const startup = scanWakes("startup")
-  function stopWakes() {
-    shutdown.abort()
-    scheduler.stop()
-  }
-  async function suspendWakes(): Promise<void> {
-    stopWakes()
-    await scheduler.suspend()
-  }
+  const idle = idleProbeHost({
+    handle, signal: shutdown.signal, usage, blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
+  }, options.idleProbe)
+  const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes } = sessionWakeLoop(
+    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), enabled },
+  )
   return {
     isLive: () => !state.closed,
+    scheduleIdleProbe(at) {
+      if (!idle.schedule) throw new StandaloneCapabilityUnsupportedError("idle observation")
+      return idle.schedule(at)
+    },
+    leaseRenewal() {
+      if (!lease) throw new StandaloneCapabilityUnsupportedError("lease:renew")
+      return {
+        ...lease.control,
+        async schedule(at) {
+          const result = await admissions.withLock(() => lease.control.schedule(at))
+          void scanWakes("sweep").catch(() => {})
+          return result
+        },
+        cancel: () => admissions.withLock(lease.control.cancel),
+      }
+    },
+    checkpointRetry() {
+      if (!checkpoint) throw new StandaloneCapabilityUnsupportedError("checkpoint:retry")
+      return checkpoint.control
+    },
+    providerDispatch: provider.current,
+    recordNativeCreate: nativeLifecycle.recordNativeCreate,
+    discoverNativeCreate: nativeLifecycle.discoverNativeCreate,
     async replay(input) {
       if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
         return badRequest("conversation unavailable", 404)
@@ -713,6 +697,7 @@ async function createSessionHost(
       return response
     },
     async message(input) {
+      idle.invalidate()
       if (state.closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
       if (parsed instanceof Response) return parsed
@@ -726,12 +711,17 @@ async function createSessionHost(
         return badRequest("standalone conversation ownership is unavailable", 409)
       }
       try {
+        await ownership.acquire()
         const response = await pipeline.handle(parsed)
         if (!observer) void scanWakes("once").catch(() => {})
         return state.closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },
-    activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
+    async activeToolOwner(call) {
+      const owner = await lookupActiveToolOwner(storage, store, options.openCode, call)
+      if (owner) await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
+      return owner
+    },
     async startNativeWriter(input) {
       const jobs = nativeJobs
       const config = options.nativeWriter
@@ -745,6 +735,7 @@ async function createSessionHost(
           current.budgetReservation?.reservationID !== owner.operationID || !current.budgetReservation.dispatched) {
           throw new Error("native writer owner changed before admission")
         }
+        await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
         const result = await jobs.writer.start(parsed.revisionID, parsed.call)
         if (result.status === "queued") config.collect(jobs.host, result.requestID)
         return result
@@ -753,12 +744,22 @@ async function createSessionHost(
     async waitNativeWriter(input) {
       const jobs = nativeJobs
       const config = options.nativeWriter
-      const parsed = nativeWaitInput(input)
-      if (!jobs || !config || !parsed) throw new StandaloneCapabilityUnsupportedError("native-writer")
+      const parsed = nativeResultRequest(input)
+      if (!jobs || !config) throw new StandaloneCapabilityUnsupportedError("native-writer")
       const owner = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
       if (!owner || owner.sessionID !== parsed.sessionID) throw new Error("native writer result has no verified active tool owner")
-      const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
-      await config.afterWait?.(parsed.requestID, result)
+      let result: unknown
+      if (parsed.inspect) {
+        await ownership.assertBound(owner)
+        result = await jobs.writer.inspect(parsed.requestID, parsed.sessionID)
+        await ownership.assertBound(owner)
+      } else {
+        await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
+        result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
+        await config.afterWait?.(parsed.requestID, result)
+      }
+      const current = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
+      if (state.closed || !current || !ownership.sameTurn(current, owner)) throw new Error("Native writer result owner changed")
       return result
     },
     observe,
@@ -786,9 +787,13 @@ async function createSessionHost(
       state.closed = true
       activation.retire()
       stopWakes()
-      // Drain queued transactions, not external calls. Late callbacks retain
-      // only this retired ledger and cannot write to a reopened activation.
-      await handle.close()
+      try {
+        // Drain pending workspace lifetime first, then drain queued transactions, not external calls.
+        await ownership.dispose()
+      } finally {
+        // Late callbacks retain only this retired ledger and cannot write to a reopened activation.
+        await handle.close()
+      }
     },
   }
 }

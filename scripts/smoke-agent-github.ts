@@ -6,8 +6,36 @@ import { githubCodePath, githubConnectionPath, githubStartPath, type GithubConne
 const repository = "https://github.com/test/project"
 const token = "github_pat_" + "notasecret".repeat(7)
 
+type Approval = {
+  requestId: string
+  leaseId: string | null
+  attemptId: string | null
+  receiptId: string | null
+  agentId: string
+  actorId: string
+  decidedBy: string | null
+  operation: string
+  resource: string
+  revision: string
+  state: "pending" | "approved" | "denied"
+  leaseState: "active" | "revoked" | null
+  attemptState: null
+  reason: null
+  createdAt: number
+  decidedAt: number | null
+  expiresAt: number
+  unresolved: boolean
+}
+
 export function githubFixture() {
   let current = { revision: "initial", connection: null as { login: string; resource: string } | null }
+  const approvals: Approval[] = []
+  const approval = (requestId: string, revision: string): Approval => ({
+    requestId, leaseId: null, attemptId: null, receiptId: null, agentId: "default", actorId: "fixture-owner",
+    decidedBy: null, operation: "github.repository.inspect", resource: "test/project", revision,
+    state: "pending", leaseState: null, attemptState: null, reason: null,
+    createdAt: Date.now(), decidedAt: null, expiresAt: Date.now() + 300_000, unresolved: false,
+  })
   let fail = true
   const save = async (route: Route) => {
     const body = route.request().postDataJSON()
@@ -16,12 +44,35 @@ export function githubFixture() {
       fail = false
       return route.fulfill({ status: 422, json: { error: token } })
     }
-    current = { revision: crypto.randomUUID(), connection: { login: current.connection ? "second" : "first", resource: "test/project" } }
-    return route.fulfill({ json: current })
+    const connected = Boolean(current.connection)
+    current = { revision: crypto.randomUUID(), connection: { login: connected ? "second" : "first", resource: "test/project" } }
+    if (!connected) {
+      approvals.push(approval("req_fixture_allow", current.revision), approval("req_fixture_deny", current.revision))
+    }
+    return route.fulfill({ json: { ...current, inspectionApprovals: true } })
   }
   const code = { revision: "initial", connection: null as { login: string; resource: string; verifiedAt: number } | null }
   return {
-    ["GET " + githubConnectionPath]: (route: Route) => route.fulfill({ json: current }),
+    ["GET " + githubConnectionPath]: (route: Route) => route.fulfill({ json: { ...current, inspectionApprovals: true } }),
+    ["GET /api/agent/credential-consents"]: (route: Route) => route.fulfill({ json: { items: approvals } }),
+    ["POST /api/agent/credential-consents/decision"]: (route: Route) => {
+      const body = route.request().postDataJSON() as { requestId?: string; decision?: string }
+      const item = approvals.find(candidate => candidate.requestId === body.requestId)
+      assert(item, "Unknown approval request")
+      assert(["allow", "deny", "revoke"].includes(String(body.decision)))
+      item.decidedBy = "fixture-owner"
+      item.decidedAt = Date.now()
+      if (body.decision === "allow") {
+        item.state = "approved"
+        item.leaseState = "active"
+      } else if (body.decision === "deny") {
+        item.state = "denied"
+        item.leaseState = null
+      } else {
+        item.leaseState = "revoked"
+      }
+      return route.fulfill({ json: item })
+    },
     ["GET " + githubCodePath]: (route: Route) => route.fulfill({ json: code }),
     ["PUT " + githubConnectionPath]: save,
     ["POST " + githubConnectionPath]: (route: Route) => {
@@ -57,6 +108,23 @@ export async function githubJourney(page: Page, snapshot: (page: Page, name: str
   await secret.fill(token)
   await press("Verify and connect")
   await panel.getByText("@first").waitFor()
+  await panel.getByRole("heading", { name: "Repository inspection approvals" }).waitFor()
+  const allowRow = panel.locator(".github-consent-list li", { hasText: "req_fixture_allow" })
+  const denyRow = panel.locator(".github-consent-list li", { hasText: "req_fixture_deny" })
+  await allowRow.getByText("Waiting for owner").waitFor()
+  await allowRow.getByRole("button", { name: "Allow once for test/project", exact: true }).press("Enter")
+  await panel.getByText(/Approved once\./).waitFor()
+  await allowRow.getByText("Approved — one use available").waitFor()
+  await allowRow.getByRole("button", { name: "Revoke for test/project", exact: true }).press("Enter")
+  await panel.getByRole("alertdialog", { name: "Revoke approval for test/project" }).waitFor()
+  await panel.getByRole("button", { name: "Confirm revoke", exact: true }).press("Enter")
+  await panel.getByText(/Access revoked\./).waitFor()
+  await allowRow.getByText("Revoked").waitFor()
+  await denyRow.getByRole("button", { name: "Deny for test/project", exact: true }).press("Enter")
+  await panel.getByText(/Denied\./).waitFor()
+  await denyRow.getByText("Denied", { exact: true }).waitFor()
+  await snapshot(page, "github-consent")
+  assert(!await panel.innerText().then(value => value.includes(token)))
   await press("Check repository access")
   await panel.getByText(/GitHub returned/).waitFor()
   await snapshot(page, "github-check")

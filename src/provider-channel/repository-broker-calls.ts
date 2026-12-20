@@ -30,10 +30,11 @@ export function stopRepositoryBroker(host: RepositoryHost, reason: Stop = "reque
   return update(host, session => { session.stop ??= reason })
 }
 
-function transition(host: RepositoryHost, id: string, from: Call["phase"], patch: Partial<Call>) {
+function transition(host: RepositoryHost, id: string, from: Call["phase"], next: Partial<Call> | ((session: Session, call: Call) => Partial<Call>)) {
   return update(host, session => {
     const last = session.calls.at(-1)
     if (last?.id !== id || last.phase !== from) throw denied()
+    const patch = typeof next === "function" ? next(session, last) : next
     Object.assign(last, patch)
     if (patch.phase === "declined") session.stop ??= "budget"
   })
@@ -66,8 +67,16 @@ async function finish(host: RepositoryHost, actor: AgentRef, hold: ModelHold, ch
 }
 
 export async function settleCall(host: RepositoryHost, actor: AgentRef, hold: ModelHold, charge?: Charge) {
-  await transition(host, hold.reservationID, "uncertain", { phase: "settling", charge })
-  await finish(host, actor, hold, charge)
+  // A delayed response cannot move another reservation into settling. Bind the
+  // whole receipt before persisting it, including when the turn has stopped.
+  const receipt = structuredClone({ actor, hold, charge })
+  await transition(host, receipt.hold.reservationID, "uncertain", (session, last) => {
+    if (last.hold?.reservationID !== last.id || last.hold.date !== receipt.hold.date ||
+      last.hold.conversationID !== receipt.hold.conversationID ||
+      session.actor.tenantID !== receipt.actor.tenantID || session.actor.agentID !== receipt.actor.agentID) throw denied()
+    return { phase: "settling", charge: receipt.charge }
+  })
+  await finish(host, receipt.actor, receipt.hold, receipt.charge)
 }
 
 async function reservation(host: RepositoryHost, actor: AgentRef, hold: ModelHold) {

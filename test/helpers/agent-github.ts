@@ -1,51 +1,15 @@
 import { registerAppConnectionTests } from "./agent-github-app"
 import { registerGithubCodeTests } from "./agent-github-code"
+import { registerGithubConsentTests } from "./agent-github-consent"
+import { registerGithubConsentPauseTests } from "./agent-github-consent-pause"
+import { client, fakeGithub, initial, path, repository, second, target, token, type Owner } from "./agent-github-fixture"
 import { runInDurableObject } from "cloudflare:test"
 import { describe, expect, it, vi } from "vitest"
-import { githubBrokerPrefix, githubCodePath, githubConnectionPath, type GithubConnection } from "../../src/agent-github"
+import { githubBrokerPrefix, githubCodePath, type GithubConnection } from "../../src/agent-github"
 import { revokeAuthBinding } from "../../src/auth-session"
 import type { Env } from "../../src/env"
-import type { AgentRef } from "../../src/tenancy"
 import { agentSettingsName } from "../../src/vault"
 import { browser } from "./agent-switch"
-
-type Owner = Parameters<typeof browser>[1] & AgentRef
-const repository = "https://github.com/Example/Project.git"
-const path = githubConnectionPath
-const initial = { expectedRevision: "initial" }
-const token = "github_pat_" + "test".repeat(17)
-const second = "github_pat_" + "next".repeat(17)
-const target = "example/project"
-
-function fakeGithub() {
-  const state = { calls: [] as string[], login: "fixture", resource: target, failure: 0, beforeReply: async () => {} }
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    const request = new Request(url, init)
-    const credential = request.headers.get("authorization")
-    if (request.redirect !== "manual" && request.redirect !== "error") return new Response(null, { status: 400 })
-    const key = credential === "Bearer " + token ? "first" : credential === "Bearer " + second ? "second" : "unknown"
-    state.calls.push(key + " " + request.method + " " + request.url)
-    await state.beforeReply()
-    if (state.failure) return Response.json({ error: token }, { status: state.failure })
-    const body = request.url === "https://api.github.com/user" ? { login: state.login }
-      : { full_name: state.resource, permissions: { push: true }, private_url: token }
-    return Response.json(body)
-  })
-  return state
-}
-
-async function client(env: Env, owner: Owner) {
-  const { read, call } = browser(env, owner)
-  const view = await read()
-  const saved = async () => {
-    const response = await call(view, path)
-    expect(response.headers.get("cache-control")).toContain("no-store")
-    return response.json<GithubConnection>()
-  }
-  const connect = (expectedRevision = "initial", key = token) => call(view, path, { expectedRevision, token: key, repository }, "PUT")
-  return { owner, call, view, saved, connect, check: (revision: string) => call(view, path, { expectedRevision: revision }),
-    remove: (revision: string) => call(view, path, { expectedRevision: revision }, "DELETE") }
-}
 
 type Client = Awaited<ReturnType<typeof client>>
 
@@ -102,6 +66,8 @@ export function registerGithubTests(environment: () => Env, login: () => Promise
   const env = environment()
   registerAppConnectionTests(env, login, signIn)
   registerGithubCodeTests(environment, login)
+  registerGithubConsentTests(environment, login)
+  registerGithubConsentPauseTests(environment, login)
   describe("agent GitHub broker", () => {
     it("checks only the selected repository, replaces atomically and revokes without revealing a secret", async () => {
       const app = await client(env, await login())

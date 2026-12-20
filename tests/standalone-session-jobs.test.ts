@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
 import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
+import { conversationKey } from "../src/tenancy"
+import { OBSERVE_RETRY_MS, prepareObservation, providerDispatch, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
 import { newTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
@@ -96,7 +97,7 @@ test("standalone session jobs refuse every unclassified descriptor and ignore fo
 const conversationID = "restart-fixture"
 const start = Date.parse("2026-12-16T12:00:00Z")
 
-type FixtureMode = "commit" | "accept" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup" | "no-observer"
+type FixtureMode = "commit" | "accept" | "offline" | "tick" | "receipt" | "maintenance" | "activation" | "cleanup" | "no-observer"
   | "prepare-create" | "prepare-context" | "reserve" | "reserve-immediate"
   | `reserved-${"restart" | "unknown" | "retired" | "cancel" | "generation" | "epoch" | "replace" | "late" | "lost"}`
 
@@ -307,6 +308,23 @@ async function withDispatch(check: (dispatch: Dispatch, directory: string) => Pr
     await rm(directory, { recursive: true, force: true })
   }
 }
+
+test("the one-shot provider grant refuses a redated hold even when the operation is unchanged", () =>
+  withDispatch(async ({ opened, store, hold, receipt }) => {
+    const principal = { tenantID: "first", agentID: "default" }
+    const conversationID = conversationKey(principal, "first")
+    const provider = providerDispatch(conversationID, 1, () => true,
+      (read, active) => opened.transaction(read, active))
+    provider.issued(receipt.sessionID, hold.reservationID, hold.date)
+    const grant = provider.current()
+    if (!grant) throw new Error("Missing grant")
+    const scope = { principal, conversationID, operationID: hold.reservationID, revision: 1,
+      audience: "provider" as const, model: "portable" }
+    await store.patch({ budgetReservation: { ...hold, date: "2026-12-18" } })
+    expect(await grant.claim(scope)).toBe(false)
+    await store.patch({ budgetReservation: hold })
+    expect(await grant.claim(scope)).toBe(false)
+  }))
 
 const races: Record<string, (dispatch: Dispatch) => Promise<unknown>> = {
   generation: ({ store, turn }) => store.transitionTurn(turn.id, { runtimeGeneration: "next" }),
@@ -520,12 +538,18 @@ test("two first callers share the overdue wake while a different key stays respo
     expect(result).toMatchObject({
       shared: true, fresh: true, otherStatus: 200, otherPrompts: 1,
       receipts: [0, 1].map(() => ({ replayed: true, turn: { id: turnID } })),
-      staleProgress: false, staleRequest: 503, preserved: true, lateDeliveries: 0,
+      staleProgress: false, staleRequest: 503, staleAck: false, sharedReplacement: true, lateDeliveries: 0,
       status: { turnID, queuedCount: 0, dispatch: { outcome: "unknown" } },
     })
     const accepted = await readFile(join(directory, "accepted"), "utf8")
     expect(accepted).toMatch(/^msg_[\w-]+\n$/)
     expect(result).toMatchObject({ status: { dispatch: { operationID: accepted.trim().slice(4) } } })
+    const view = await openJobView(directory)
+    try {
+      const { observation } = await expectPendingObservation(view.store, view.jobs, turnID, join(directory, "accepted"))
+      expect(observation.time).toBe(start + 1_001)
+      expect(result).toMatchObject({ replaced: true, replacement: observation })
+    } finally { await view.opened.close() }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -741,3 +765,33 @@ test("unknown observation receipt renewal stays at the bounded retry cadence", (
   expect(next.time).toBeLessThanOrEqual(Date.now() + OBSERVE_RETRY_MS)
   expect((await store.get()).budgetReservation).toEqual(dispatch.hold)
 }))
+
+test("five cold session failures exhaust only the original admission and never dispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "queue-cap-"))
+  try {
+    await runFixture(directory, "commit")
+    const { original, turnID } = await readCommittedRetry(directory)
+    let now = original.time
+    async function runAttempt(attempt: number) {
+      await runFixture(directory, "offline", now)
+      const { opened, store, jobs } = await openJobView(directory)
+      try {
+        const head = (await store.get()).queue?.[0]
+        expect((await store.get()).budgetReservation).toBeUndefined()
+        if (attempt < 5) {
+          now += 5_000 * attempt
+          expect(head).toMatchObject({ turnID, id: original.payload.queueID, attempts: attempt, nextAttemptAt: now })
+          expect(await jobs.next()).toMatchObject({ kind: "admission:retry", time: now, payload: { queueID: head?.id } })
+        } else {
+          expect(head).toBeUndefined()
+          expect(await store.getTurn(turnID)).toMatchObject({ state: "failed", admissionFailure: "session_start_retry_limit" })
+          expect((await jobs.pending()).some(wake => wake.kind === "admission:retry")).toBe(false)
+          now += 60_000
+        }
+      } finally { await opened.close() }
+    }
+    for (let attempt = 1; attempt <= 6; attempt++) await runAttempt(attempt)
+    expect(await readFile(join(directory, "starts"), "utf8")).toBe("start\n".repeat(5))
+    expect(await Bun.file(join(directory, "accepted")).exists()).toBe(false)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+}, 30000)

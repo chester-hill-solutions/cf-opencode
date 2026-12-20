@@ -140,7 +140,7 @@ export async function branchMcpRoute(request: Request, env: Env, ctx: ExecutionC
   if (env.WORKSPACE_PINNED_STARTS !== "true") return new Response("not found", { status: 404 })
   const scope = await resolveBranchScope(request, env)
   if (scope instanceof Response) return scope
-  const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "branch-mcp")
+  const limited = await enforceRateLimit(env.API_RATE_LIMIT, request, "branch-mcp", { kind: "branch", runID: scope.runID })
   if (limited) return limited
   // Never cache the factory or its grant across concurrent clients.
   const { createMcpHandler } = await import("agents/mcp")

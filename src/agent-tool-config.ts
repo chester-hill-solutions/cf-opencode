@@ -4,10 +4,13 @@
  * this module only decides exposure; it holds no secret.
  */
 
+import { parseConversationKey } from "./tenancy"
 import { isBranchConversation } from "./conversation-key"
 import { agentToolToken, workspaceStatusToken } from "./agent-tool-token"
+import { githubConsentActive } from "./github-consent-mode"
 
 export interface AgentToolEnv {
+  VAULT_GITHUB_CONSENT?: string
   AGENT_TOOLS_ORIGIN?: string
   AGENT_TOOLS_CONVERSATIONS?: string
   WORKSPACE_STATUS_ORIGIN?: string
@@ -25,5 +28,10 @@ export function agentToolEnvironment(env: AgentToolEnv, key: string | undefined,
   if (!key || !controlToken || !env.AGENT_TOOLS_ORIGIN || !/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(env.AGENT_TOOLS_ORIGIN)) return {}
   const allowed = (env.AGENT_TOOLS_CONVERSATIONS ?? "").split(",").map(value => value.trim()).filter(Boolean)
   if (isBranchConversation(key) || !allowed.includes(key)) return {}
-  return { ABOITEAU_ORIGIN: env.AGENT_TOOLS_ORIGIN, ABOITEAU_CONVERSATION: key, ABOITEAU_TOOL_TOKEN: agentToolToken(controlToken) }
+  return {
+    ABOITEAU_ORIGIN: env.AGENT_TOOLS_ORIGIN,
+    ABOITEAU_CONVERSATION: key,
+    ABOITEAU_TOOL_TOKEN: agentToolToken(controlToken),
+    ...(githubConsentActive(env) && parseConversationKey(key) ? { ABOITEAU_GITHUB_CONSENT: "1" } : {}),
+  }
 }

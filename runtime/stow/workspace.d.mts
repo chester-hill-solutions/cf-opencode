@@ -41,6 +41,9 @@ export function createWorkspace(
   candidateRevisionID?: string,
 ): Promise<WorkspaceCreateResult>
 
+/** Exclusive managed-host startup only. Never grant the raw client to a worker. */
+export function acquireWorkspacePublisher(api: WorkspaceObjectAPI): Promise<WorkspaceObjectAPI>
+
 export function readWorkspaceHead(api: WorkspaceObjectAPI): Promise<{ revisionID: string }>
 
 export function readWorkspaceRevision(api: WorkspaceObjectAPI, revisionID: string): Promise<WorkspaceRevision>

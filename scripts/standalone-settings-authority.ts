@@ -15,7 +15,7 @@ const HEADER = STANDALONE_SETTINGS_FENCE_HEADER
 const ACTIVATION_HEADER = STANDALONE_SETTINGS_ACTIVATION_HEADER
 const MAX_NONCE_LENGTH = 128
 
-const settingsActivations = new Map<string, { current: () => boolean }>()
+const settingsActivations = new Map<string, { conversationID: string; current: () => boolean }>()
 
 export interface StandaloneSettingsActivation {
   readonly token: string
@@ -23,10 +23,10 @@ export interface StandaloneSettingsActivation {
 }
 
 /** Register one live activation for its Settings accounting calls. */
-export function createSettingsActivation(current: () => boolean): StandaloneSettingsActivation {
-  if (typeof current !== "function") throw new TypeError("Standalone settings activation predicate is invalid")
+export function createSettingsActivation(conversationID: string, current: () => boolean): StandaloneSettingsActivation {
+  if (!conversationID || typeof current !== "function") throw new TypeError("Standalone settings activation predicate is invalid")
   const token = "act_" + crypto.randomUUID().replaceAll("-", "")
-  const record = { current }
+  const record = { conversationID, current }
   settingsActivations.set(token, record)
   let retired = false
   return {
@@ -37,6 +37,17 @@ export function createSettingsActivation(current: () => boolean): StandaloneSett
       settingsActivations.delete(token)
     },
   }
+}
+
+export function settingsActivationCurrent(activation: StandaloneSettingsActivation, scope: string) {
+  const token = activation.token
+  const record = settingsActivations.get(token)
+  if (!record || record.conversationID !== scope) throw new Error("Settings activation owner mismatch")
+  return activationPredicate(token, record)
+}
+
+function activationPredicate(token: string, record: { current: () => boolean }) {
+  return () => settingsActivations.get(token) === record && record.current()
 }
 
 function refusal(status: number, code: string, error: string): Response {
@@ -107,6 +118,17 @@ function toRequest(input: Request | string | URL, init: RequestInit | undefined)
   return new Request(input instanceof URL ? input.href : input, init)
 }
 
+// The ledger lease is shared by sibling conversations. Its fence cannot
+// establish which one owns an individual accounting request.
+async function matchesActivation(request: Request, conversationID: string) {
+  if (request.method === "POST") {
+    const body: unknown = await request.clone().json().catch(() => undefined)
+    return !!body && typeof body === "object" && "conversationID" in body && body.conversationID === conversationID
+  }
+  const url = new URL(request.url)
+  return url.pathname !== "/usage/cutover" || url.searchParams.get("conversationID") === conversationID
+}
+
 /**
  * Portable Settings accounting authority over one checked ledger handle.
  * Every accounting transaction carries the caller's durable generation and
@@ -128,7 +150,10 @@ export function standaloneSettingsHandle(
       }
       const record = settingsActivations.get(activationToken)
       if (!record) return refusal(409, "activation_retired", "Standalone Settings activation has retired")
-      const current = () => settingsActivations.get(activationToken) === record && record.current()
+      if (!await matchesActivation(request, record.conversationID)) {
+        return refusal(409, "activation_owner_mismatch", "Accounting conversation does not own this activation")
+      }
+      const current = activationPredicate(activationToken, record)
       if (!current()) return refusal(409, "activation_retired", "Standalone Settings activation has retired")
       try {
         const response = await handleSettingsAccountingRequest(request, {

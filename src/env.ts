@@ -148,6 +148,8 @@ export interface Env extends BrowserContainerSource, WorkspaceFeatureEnv, Github
   ALERT_CHANNEL?: string
   /** Human-needed alerts go here only; the routine channel is ALERT_CHANNEL. */
   ESCALATION_CHANNEL?: string
+  /** Pilot mode: "1" active, "paused" explicit operator containment, absent/other default off. */
+  VAULT_GITHUB_CONSENT?: string
   /** 64 hex characters; encrypts provider and GitHub credentials at rest. */
   VAULT_MASTER_KEY?: string
   /** Comma separated retained secrets; read-only, used to decrypt older archives. */

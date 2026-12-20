@@ -153,7 +153,7 @@ function parseGitPath(url: URL): GitTarget | undefined {
   if (!infoRefs && !upload && !receive) return undefined
   if (search && !(infoRefs && SERVICE_QUERY.test(search))) return undefined
   const repository = targetRepository(pathname)
-  return repository ? { pathname, search, push: receive, infoRefs, repository } : undefined
+  return repository ? { pathname, search, push: receive || search === "?service=git-receive-pack", infoRefs, repository } : undefined
 }
 
 /** Parse the exact HTTP git path on the fixed proxy host. */

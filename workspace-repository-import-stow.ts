@@ -23,7 +23,7 @@ function precondition(error: unknown): boolean {
   return error instanceof StowRequestError && (error.status === 409 || error.status === 412)
 }
 
-async function readBody(response: Response): Promise<{ data: Uint8Array; etag: string }> {
+async function readBody(response: Response) {
   const reader = response.body?.getReader()
   if (!reader) throw new Error("Stow response body is missing")
   const chunks: Uint8Array[] = []
@@ -42,7 +42,8 @@ async function readBody(response: Response): Promise<{ data: Uint8Array; etag: s
   for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.byteLength }
   const etag = response.headers.get("etag")
   if (!etag) throw new Error("Stow response lacks an ETag")
-  return { data, etag }
+  // Logical backups compare the stored media type as well as the object bytes.
+  return { data, etag, contentType: response.headers.get("content-type") ?? undefined }
 }
 
 async function signedFetch(readiness: WorkspaceReadiness, method: "GET" | "PUT", key: string, options: {
@@ -109,8 +110,7 @@ export function stowWorkspaceObjectAPI(readiness: WorkspaceReadiness): Workspace
 }
 
 /** Adapt the validated local Stow credentials to the immutable workspace API. */
-export function stowWorkspaceRepositoryImportStore(readiness: WorkspaceReadiness): WorkspaceRepositoryImportStore {
-  const api = stowWorkspaceObjectAPI(readiness)
+export function stowWorkspaceRepositoryImportStore(readiness: WorkspaceReadiness, api = stowWorkspaceObjectAPI(readiness)): WorkspaceRepositoryImportStore {
   return {
     async create(files, candidateRevisionID) {
       const result = await createWorkspace(api, files, candidateRevisionID)

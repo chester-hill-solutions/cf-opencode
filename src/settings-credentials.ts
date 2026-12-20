@@ -5,6 +5,7 @@ import { recordCredentialAudit, type CredentialAuditStorage } from "./settings-c
 import { credentialOperations } from "./credential-operations"
 import { decideSecretRead } from "./secret-read-policy"
 import { vaultSecretResponse } from "./vault-access"
+import { githubConsentMode, githubConsentPausedResponse, requestUsesGithubCredential, type GithubConsentEnv } from "./github-consent-mode"
 
 interface AuditSink {
   storage: CredentialAuditStorage
@@ -39,6 +40,25 @@ export async function credentialUse(
     fetch: (input, init) => fetch(input, init),
     ...(audit ? { audit } : {}),
   })
+}
+
+/** Optional pilot/containment gate before the legacy provider credential broker. */
+export async function credentialUseForSettings(input: {
+  request: Request
+  vault: () => Vault | Response
+  workspaceId: string
+  state?: AuditSink
+  env: GithubConsentEnv
+}): Promise<Response> {
+  const mode = githubConsentMode(input.env)
+  if (mode !== "off" && await requestUsesGithubCredential(input.request)) {
+    if (mode === "paused") return githubConsentPausedResponse("Generic GitHub credential use is paused by the operator.")
+    return Response.json({
+      error: "Use the approved GitHub repository inspection flow instead of generic credential use.",
+      code: "pilot_consent_required",
+    }, { status: 403, headers: { "cache-control": "private, no-store" } })
+  }
+  return credentialUse(input.request, input.vault(), input.workspaceId, input.state)
 }
 
 /** Decide before obtaining the vault so refused names cannot trigger decryption. */

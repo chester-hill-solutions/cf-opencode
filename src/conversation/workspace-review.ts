@@ -141,6 +141,11 @@ async function selectedSummaryOrder(store: ConversationStore, turnID?: string): 
   return { turnID: turn.id, acceptedAt: turn.acceptedAt, order: criteria }
 }
 
+function sameReviewSource(head: Awaited<ReturnType<ConversationWorkspaceChecks["reviewSourceHead"]>>,
+  revision: ReturnType<typeof workspaceReviewSelection>["revision"], revisionID?: string): head is WorkspaceReviewHead {
+  return matchesReviewHead(head, revision) && head.revisionID === revisionID
+}
+
 function summaryStale(): Response { return patchError(409, "Review changed. Refresh Review and download again.") }
 function summaryTurnUnavailable(): Response {
   return patchError(404, "The selected Work turn is no longer available. Clear the selection or choose another turn.")
@@ -155,13 +160,13 @@ async function reviewSummaryRequest(request: Request, store: ConversationStore, 
     const { revision, turnID } = selection
     const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
     if (!binding) return summaryStale()
-    const review = await readReview(binding, checks, dispatcher)
+    const { review, revisionID } = await readSourceReview(binding, checks, dispatcher)
     if (!matchesReviewHead(review.head, revision)) return summaryStale()
     const [order, githubCI] = await Promise.all([selectedSummaryOrder(store, turnID), readGitHubCI(request, checks, binding, review.head)])
     if (order === undefined) return summaryTurnUnavailable()
 
-    const head = await checks.reviewHead(binding)
-    if (!matchesReviewHead(head, revision)) return summaryStale()
+    const head = await checks.reviewSourceHead(binding)
+    if (!sameReviewSource(head, revision, revisionID)) return summaryStale()
     const current = await store.get()
     if (JSON.stringify(current.workspaceRepository) !== JSON.stringify(binding)) return summaryStale()
     if (order && !turnByID(current, order.turnID)) return summaryTurnUnavailable()
@@ -203,7 +208,7 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
 }
 
-type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewSourceHead" | "turnOwner" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
 type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin" | "projectSetupApprovalSHA256">
 type SetupReviewContext = { review: WorkspaceReview; identity: string; checks: PublicReviewChecks; dispatcher: PublicReviewDispatcher }
 
@@ -235,14 +240,46 @@ function readGitHubCI(request: Request, checks: PublicReviewChecks, binding: Wor
   return undefined
 }
 
+async function readSourceReview(binding: WorkspaceRepositoryBinding | null, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
+  // Keep the Stow identity inside the projection. Neither Review nor the
+  // downloadable summary exposes an owner record or a private revision ID.
+  let revisionID: string | undefined
+  const review = await readReview(binding, {
+    async reviewHead(bound) {
+      const selected = await checks.reviewSourceHead(bound)
+      if (!selected) return null
+      revisionID = selected.revisionID
+      const { commit, tree, observedAt } = selected
+      return { commit, tree, observedAt }
+    },
+    list: () => checks.list(),
+    async compareOwner(requestID) {
+      const owner = await checks.turnOwner(requestID)
+      if (!owner && !revisionID) return "matches"
+      if (!owner || !revisionID) return "unknown"
+      return owner.revisionID === revisionID ? "matches" : "different"
+    },
+  }, dispatcher)
+  return { review, revisionID }
+}
+
+async function recheckEmbeddedSource(checks: PublicReviewChecks, binding: WorkspaceRepositoryReceipt,
+  head: WorkspaceReviewHead | null, revisionID?: string) {
+  if (!revisionID || !head) return
+  const current = await checks.reviewSourceHead(binding)
+  if (!sameReviewSource(current, { base: binding.baseCommit, ...head }, revisionID)) throw new Error("Review source changed")
+}
+
 async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher, request: Request) {
   const binding = reviewBinding(state)
-  const review = await readReview(binding, checks, dispatcher)
+  const { review, revisionID } = await readSourceReview(binding, checks, dispatcher)
   if (binding?.status === "bound") {
     const context = { review, identity: JSON.stringify(binding), checks, dispatcher }
-    const [githubCI] = await Promise.all([readGitHubCI(request, checks, parseWorkspaceRepositoryReceipt(binding), review.head),
+    const receipt = parseWorkspaceRepositoryReceipt(binding)
+    const [githubCI] = await Promise.all([readGitHubCI(request, checks, receipt, review.head),
       attachSetupReports(context), attachProjectSetupReports(context)])
     if (githubCI) review.githubCI = githubCI
+    await recheckEmbeddedSource(checks, receipt, review.head, revisionID)
   }
   if (!review.head && review.repository?.status === "bound" && !checks.warm) {
     review.restore = hasReviewCheckpoint(state) ? "available" : "no_checkpoint"
@@ -313,7 +350,9 @@ export async function restoreWorkspaceReview(request: Request, ports: ReviewRest
 
 export async function readReview(
   binding: WorkspaceRepositoryBinding | null,
-  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list">,
+  checks: Pick<ConversationWorkspaceChecks, "reviewHead" | "list"> & {
+    compareOwner?(requestID: string): Promise<WorkspaceReviewCheck["comparison"]>
+  },
   dispatcher: Pick<ConversationWorkspaceCheckDispatcher, "get">,
 ): Promise<WorkspaceReview> {
   const review: WorkspaceReview = {
@@ -333,7 +372,9 @@ export async function readReview(
     .sort((a, b) => b.createdAt - a.createdAt)
   const rows = await Promise.all(matching.map(async (intent): Promise<RetainedReviewCheck> => {
     const execution = await dispatcher.get(intent.requestID)
-    return { check: reviewCheck(intent, head, execution), profile: comparisonProfile(execution) }
+    const check = reviewCheck(intent, head, execution)
+    if (check.comparison === "matches" && checks.compareOwner) check.comparison = await checks.compareOwner(intent.requestID)
+    return { check, profile: comparisonProfile(execution) }
   }))
   const { baselineChecks, baselineComparisons } = compareRetainedChecks(rows, binding.baseCommit, head)
   return { ...review, head, checks: rows.map(({ check }) => check), baselineComparisons,
