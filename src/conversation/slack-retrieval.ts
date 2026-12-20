@@ -26,15 +26,15 @@ const unavailable = "Slack history unavailable. Ask for clarification before mak
 
 function deny(): never { throw new Error("Unavailable") }
 
-function sourceFor(turn: TurnRecord, key: string, target: SlackTarget) {
+export function savedSlackSource(turn: TurnRecord, key: string, target: SlackTarget) {
   const original = turn.slackHistorySource
-  if (original?.key !== key || turn.cancellation?.requested) return deny()
+  if (original?.key !== key) return undefined
   const { teamID, eventID, channel, user, ts, threadTs, isDm } = original
   const source = slackHistorySource(key, {
     teamID, eventID, replyTs: target.replyTs,
     event: { type: isDm ? "message" : "app_mention", channel_type: isDm ? "im" : "channel", channel, user, ts, thread_ts: threadTs },
   })
-  if (!source || target.channel !== source.channel) return deny()
+  if (!source || target.channel !== source.channel) return undefined
   return source
 }
 
@@ -51,8 +51,10 @@ export function activeSlackDispatch(state: ConversationState, session: string, k
   const hold = state.budgetReservation
   if (!hold?.dispatched || !hold.reservationID || hold.reservationID !== turn.reservationID || turn.delivery !== "queue" ||
       (turn.state !== "dispatched" && turn.state !== "running") || turn.executionBaseline === undefined || !state.slack) return deny()
+  const source = savedSlackSource(turn, key, state.slack)
+  if (!source || turn.cancellation?.requested) return deny()
   return { turnID: turn.id, promptID: dispatchPromptID(hold.reservationID), baseline: turn.executionBaseline,
-    digest: turn.digest, source: sourceFor(turn, key, state.slack) }
+    digest: turn.digest, source }
 }
 
 async function retrieve(host: HistoryHost, adapter: Adapter, slack: SlackRead, call: NativeToolCall) {

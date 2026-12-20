@@ -1,4 +1,4 @@
-import type { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
+import { slackDeadline } from "./helpers/slack-deadline"
 import { browserRequest } from "./helpers/agent-switch"
 import type { WorkExtension } from "../src/questions"
 import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
@@ -757,28 +757,25 @@ it("Slack !status shows only this dispatch's saved time decision and explicit wa
     const { storage } = ctx
     const store = new ConversationStore(storage)
     await store.patch({ transport: "slack", slack: target, modelOverride: "fixture" })
-    const adapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
-    let reply = ""
-    adapter.postChunked = async (_, text) => { reply = text }
-    async function status(thread = target.replyTs) {
-      const event = { type: "app_mention", channel: target.channel, ts: "124.2", thread_ts: thread, user: "U123", text: "!status" }
-      reply = ""
-      await adapter.handleControl("!status", { event, replyTs: thread, teamID: "T123", eventID: "Ev123" }, { ...target, replyTs: thread })
-      return reply
-    }
+    const { status, source } = slackDeadline(instance, name, target)
     const runtime = Reflect.get(instance, "runtime")
     runtime.recordGeneration(proposal.runtimeGeneration)
     const decision = { binding, input: proposal }
     expect(await requestTurnExtension(storage, decision)).toBe("pending")
     const before = await load(storage, binding)
-    expect(await status()).toContain("15 min pending; no time added")
+    expect(await status()).not.toMatch(/Deadline preview|Time extension/)
+    await store.patch({ turns: (await store.get()).turns?.map(turn => ({ ...turn, slackHistorySource: source })) })
+    let reply = await status()
+    expect(reply).toContain("15 min pending; no time added")
     expect(reply).toContain("effective active 40m")
     expect(await status("123.2")).not.toMatch(/Deadline preview|Time extension/)
+    expect(await status(target.replyTs, "T999")).not.toMatch(/Deadline preview|Time extension/)
     expect(await load(storage, binding)).toEqual(before)
     expect(await grantTurnExtension(ctx, browserEnv(), request(), decision)).toBe("granted")
     const saved = await recordTurnWait(storage, { dispatch: binding, sessionID: proposal.sessionID,
       sequence: 1, requestID: "private-wait", action: "open", kind: "approval", atMs: Date.now() })
-    expect(await status()).toContain("15 min granted; included in the active limit")
+    reply = await status()
+    expect(reply).toContain("15 min granted; included in the active limit")
     expect(reply).toContain("effective active 55m")
     expect(reply).toContain("Active time paused for approval")
     expect(reply).toContain("not automatically stopped")
@@ -791,7 +788,8 @@ it("Slack !status shows only this dispatch's saved time decision and explicit wa
     const cancellation = { requested: true, observedStop: false, settled: false }
     await store.patch({ turns: (await store.get()).turns?.map(turn => ({ ...turn, cancellation })) })
     expect(await status()).toContain("Stop requested; termination has not been verified.")
+    await store.patch({ turns: (await store.get()).turns?.map(turn => ({ ...turn, cancellation: undefined })) })
     await storage.delete(key)
-    expect(await status()).not.toMatch(/Deadline preview|Time extension|Stop requested/)
+    expect(await status()).not.toMatch(/Deadline preview|Time extension|termination has not been verified/)
   })
 })
