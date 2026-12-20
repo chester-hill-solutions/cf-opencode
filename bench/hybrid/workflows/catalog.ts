@@ -336,6 +336,6 @@ export const flows: Flow[] = [
     "agent:/api/agent/triage agent:/api/agent/code-chat agent:/api/agent/commit tool:publish_issue_triage tool:post_code_chat tool:commit_workspace",
     "triage, chat or commit", "Verify the original action", "Reject unauthorized scope or changed intent", approval),
   flow("credentials", "Grant scoped credential use", "tool", "mixed",
-    "agent:/api/agent/credential-use tool:request_secret tool:secret_request_status tool:run_with_secret tool:request_credential tool:use_credential",
+    "agent:/api/agent/credential-use agent:/api/agent/credential-consent tool:github_repository_inspection tool:request_secret tool:secret_request_status tool:run_with_secret tool:request_credential tool:use_credential",
     "request or consume a credential grant", "Inspect grant and revoke if needed", "Do not reveal secret values to models or logs", approval),
 ]

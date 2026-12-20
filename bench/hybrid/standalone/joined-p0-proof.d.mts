@@ -4,6 +4,8 @@ export interface JoinedP0Proof {
   binding: Record<string, unknown>
   selection: { operationID: string; parentRevision: string; revisionID: string }
   headAfterAdvance: string
+  publication: { operationID: string; generation: number; attempts: number }
+  promptDispatches: number
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
   codingDecision: {
     verdict: string; reviewer: string; grantsAuthority: false; changedCriteriaRefused: true

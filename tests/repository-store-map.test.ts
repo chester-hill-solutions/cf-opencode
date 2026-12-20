@@ -61,7 +61,7 @@ const repository = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 const planFor = (who: ReturnType<typeof identity>, receipt: ReturnType<typeof repository>) => ({
-  tenantID: who.tenantID, agentID: who.agentID, key: who.key, ownerHash: who.ownerHash,
+  sessionID: "ses_store", tenantID: who.tenantID, agentID: who.agentID, key: who.key, ownerHash: who.ownerHash,
   runID: who.objectiveID, turnID: who.turnID, approvalSHA256: who.approvalSHA256,
   objectiveRevision: 1, branch: receipt.workingBranch, goal: digest("goal"),
   assignment: digest("assignment"), criteria: digest("criteria"), repository: receipt,

@@ -104,7 +104,7 @@ function pause(event: unknown): never {
 async function child() {
   const stage = process.argv[2]
   const marker = process.env.JOURNAL_MARKER ?? ""
-  if (stage === "race") {
+  if (stage === "race" || stage === "ambiguous") {
     emit({ ready: true })
     const deadline = performance.now() + 10_000
     while (!existsSync("go")) {
@@ -113,7 +113,7 @@ async function child() {
     }
   } else if (stage !== "migrate") process.exit(2)
 
-  await locked(process.cwd(), marker, stage === "race", async db => {
+  await locked(process.cwd(), marker, stage === "race" || stage === "ambiguous", async db => {
     if (stage === "migrate") {
       await migrate(db, () => pause({ staged: true }))
       throw new Error("Expected a pending migration")
@@ -125,6 +125,8 @@ async function child() {
     const result = await admission(db)({
       expected: generation, value: pair(process.pid), rejectCommit: false, async beforeCommit() {},
     })
+    // Expose only the commit boundary; the pair itself is not acknowledged before SIGKILL.
+    if (stage === "ambiguous") pause({ committed: true, pid: process.pid })
     pause({ pid: process.pid, generation, ...result })
   })
 }

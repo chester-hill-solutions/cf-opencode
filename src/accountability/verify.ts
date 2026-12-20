@@ -6,7 +6,7 @@ import {
   compareAccountabilityRecords, isTimelessRecord, payloadDate, recordInRange, type TimeRange,
 } from "./export"
 import {
-  accountabilityEnvelopeSchema, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
+  accountabilityEnvelopeSchema, settlementStateValue, ACCOUNTABILITY_MAX_BUNDLE_BYTES, ACCOUNTABILITY_MAX_RECORD_BYTES,
   ACCOUNTABILITY_MAX_RECORDS, ACCOUNTABILITY_MAX_RANGE_MS, type AccountabilityEnvelope,
   type AccountabilityGap, type AccountabilityRecord, type AccountabilityUnknowns,
 } from "./schema"
@@ -181,10 +181,21 @@ function checkRecordTimes(envelope: AccountabilityEnvelope, errors: Verification
   }
 }
 
+function checkSettlement(record: Extract<AccountabilityRecord, { kind: "usage.settlement" }>, errors: VerificationError[]) {
+  const { state, closedTurn, holdActive, reservationID, holdDispatched } = record.payload
+  if (state !== settlementStateValue(hasRedaction(record, "settlement.reason"), closedTurn !== null, holdActive)) {
+    errors.push(error("settlement_state_mismatch", "Settlement state contradicts retained evidence"))
+  }
+  if (holdActive !== (reservationID !== null) || holdActive !== (holdDispatched !== null)) {
+    errors.push(error("settlement_hold_mismatch", "Settlement hold fields disagree"))
+  }
+}
+
 function checkRecords(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
   const records = envelope.records
   const ids = new Set<string>()
   for (const record of records) {
+    if (record.kind === "usage.settlement") checkSettlement(record, errors)
     if (ids.has(record.recordID)) errors.push(error("duplicate_record_id", "Record identifiers must be unique"))
     ids.add(record.recordID)
   }

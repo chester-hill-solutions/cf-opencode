@@ -57,7 +57,7 @@ async function start(input: Launch, checker: Awaited<ReturnType<typeof independe
   continuity = undefined
   run = await mkdtemp(join(scratch, "case-"))
   active = await launch(run, input, checker)
-  const { mode, sessionID: _session, token: _token, ...plan } = input
+  const { mode, token: _token, ...plan } = input
   if (mode === "complete" || mode === "failed" || mode === "unknown") {
     continuity = await openContinuity(controllerResolver, run, plan, mode !== "unknown")
   }
@@ -111,7 +111,7 @@ async function exchange(request: Request) {
   if (command.recover) return recoverStored(command.recover)
   if (command.pin && !reviewer) {
     reviewer = await independentChecker()
-    return reviewer.pin
+    return reviewer.identity
   }
   if (command.start && reviewer) return start(command.start, reviewer)
   throw new Error("Unexpected loopback command")

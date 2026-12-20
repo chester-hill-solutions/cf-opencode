@@ -38,9 +38,10 @@ import {
   StaleFenceError, beginOperation, digestValue, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
 } from "./fencing-reference.mjs"
 
-import { createUsageAdapter } from "./fencing-reference-adapters.mjs"
+import { recordJoinedOperation } from "./joined-p0-operation.mjs"
+import { createPromptAdapter, createUsageAdapter } from "./fencing-reference-adapters.mjs"
 import { reviewCodingEvidence } from "../authority/coding-decision.ts"
-import { witness } from "../authority/reader.ts"
+import { requireVerifier, witness } from "../authority/reader.ts"
 import { verifyCheck } from "../../../src/provider-channel/repository-result-proof.ts"
 
 const now = Date.parse("2026-12-18T12:00:00.000Z")
@@ -104,6 +105,7 @@ async function readJoinedReceipt(authority, identity, binding, pin, access) {
   const authorizeRead = () => {
     if (!access.reviewer || access.reviewer === identity.agentID || access.principal !== access.reviewer || access.currentReviewer() !== access.reviewer ||
         access.scope !== identity.key) throw new Error("Evidence read denied")
+    requireVerifier(pin, access.verifier())
   }
   authorizeRead()
   const operationID = identity.turnID + ":patch_contract"
@@ -120,7 +122,8 @@ async function readJoinedReceipt(authority, identity, binding, pin, access) {
     assert.equal(effect.resultDigest, digestValue(effect.result))
   }
   const [prompt, usage, edit] = effects
-  assert.deepEqual(prompt.result, { messageID: "msg_" + identity.turnID, dispatches: 1, identity, pin })
+  requireVerifier(prompt.result.pin, access.verifier())
+  assert.deepEqual(prompt.result, { messageID: "msg_" + operationID, dispatches: 1, identity, pin })
   const { selection, snapshot, patch, signed } = edit.result
   assert.equal(selection.operationID, operationID)
   assert.equal(snapshot.base, binding.baseCommit)
@@ -206,46 +209,6 @@ async function admitJoinedStore(controller, identity, receipt) {
     await service.close()
     throw error
   }
-}
-
-async function recordJoinedOperation({ authority, fence, plan, owner, operationID, continuity, source, reviewer, scratch, pin }) {
-  const conversationID = owner.key
-  const request = {
-    conversationID, sessionID: "ses_joined", sourceID: operationID, date: new Date(now).toISOString().slice(0, 10),
-    input: 30, output: 3, costUSD: 0.00006,
-  }
-  const effects = [
-    { kind: "prompt", request: { text: orders.contract.goal, messageID: "msg_" + plan.turnID } },
-    { kind: "workspace-edit", request: { parent: "seeded-base", operationID } },
-    { kind: "usage", request, lookup: request },
-  ]
-  const started = await beginOperation(authority, fence, {
-    conversationID, reservationID: operationID, costUSD: plan.limit.costUSD, budgetUSD: plan.limit.budgetUSD,
-    sessionID: "ses_joined", effects, now,
-  })
-  assert.equal(started.granted.kind, "granted")
-  const identity = kind => ({ kind, operationID })
-  await authority.markDispatched(fence, identity("prompt"), { now })
-  await authority.completeEffect(fence, identity("prompt"), { result: {
-    messageID: "msg_" + plan.turnID, dispatches: 1, identity: owner, pin,
-  } }, { now })
-  await authority.markDispatched(fence, identity("workspace-edit"), { now })
-  const selection = await continuity.commit(source.snapshot)
-  const evidence = { snapshot: source.snapshot, patch: source.captured, historical: false }
-  const proof = await reviewer.inspect({
-    scratch, plan, initial: source.initial, completed: true, captured: source.captured, evidence,
-  })
-  await authority.completeEffect(fence, identity("workspace-edit"), { result: {
-    selection, snapshot: source.snapshot, patch: Buffer.from(source.captured).toString("base64"), signed: proof.check,
-  } }, { now })
-  await authority.markDispatched(fence, identity("usage"), { now })
-  const usage = createUsageAdapter(authority)
-  await usage.dispatch(fence, await authority.getEffect("usage", operationID), request)
-  // A missing usage acknowledgement is reconciled by source, never by resending.
-  const reconciled = await reconcileOperation(authority, fence, { usage }, { operationID, conversationID, now })
-  assert.equal(reconciled.receipt?.settled, true)
-  assert.deepEqual(usage.counters(), { dispatches: 1, readbacks: 1 })
-  throw new Error("Lost joined result acknowledgement")
 }
 
 async function retainUnknownOperation(authority, fence, conversationID, operationID) {
@@ -393,7 +356,7 @@ export async function runJoinedP0Proof() {
       objectiveID: pilot.runID, turnID: plan.turnID, approvalSHA256: plan.approvalSHA256,
     }
     const receipt = launch.receipt
-    const fullPlan = { ...plan, runID: pilot.runID, tenantID: pilot.tenantID, agentID: pilot.agentID, repository: receipt }
+    const fullPlan = { ...plan, sessionID: "ses_joined", runID: pilot.runID, tenantID: pilot.tenantID, agentID: pilot.agentID, repository: receipt }
     const admitted = await admitJoinedStore(controller, identity, receipt)
     service = admitted.service
     const resolver = authenticatedObjectiveStoreResolver(controller, admitted.client)
@@ -404,14 +367,15 @@ export async function runJoinedP0Proof() {
     const owner = await authority.claimOwner({ expectedGeneration: 0, ownerNonce: "original-owner", now })
     const fence = { scope: owner.scope, generation: owner.generation, ownerNonce: owner.ownerNonce }
     const operationID = fullPlan.turnID + ":patch_contract"
-    const pin = await (async () => {
+    const prompt = createPromptAdapter(authority, { directory: scratch })
+    const { pin, verifier } = await (async () => {
       const reviewer = await independentChecker()
       continuity = await openContinuity(resolver, run, fullPlan, true)
       const trusted = { ...reviewer.pin, assignment: plan.assignment, criteria: plan.criteria }
       await assert.rejects(recordJoinedOperation({
-        authority, fence, plan: fullPlan, owner: identity, operationID, continuity, source: launch, reviewer, scratch, pin: trusted,
+        authority, fence, plan: fullPlan, owner: identity, operationID, continuity, source: launch, reviewer, scratch, pin: trusted, now, prompt,
       }), /Lost joined result acknowledgement/)
-      return trusted
+      return { pin: trusted, verifier: reviewer.identity }
     })()
     const reviewSelection = {
       witness: witness(launch.snapshot, pin.checker, pin.publicKey), scope: identity.key,
@@ -420,6 +384,10 @@ export async function runJoinedP0Proof() {
     launch = undefined
     const backup = await continuity.backup(randomUUID())
     const later = await continuity.advance()
+    const publication = continuity.publication()
+    assert.equal(publication.operationID, operationID)
+    assert.equal(publication.attempts, 1)
+    assert(publication.generation > 0)
     await continuity.close()
     continuity = undefined
     for (const dir of [run, join(scratch, "source"), join(scratch, "checkout")]) await rm(dir, { recursive: true, force: true })
@@ -431,6 +399,7 @@ export async function runJoinedP0Proof() {
     authority = await openFencedAuthority(fenceDir, { scope: fence.scope, expectedMinimumGeneration: fenceEvidence.successorGeneration })
     const before = await authority.readSettingsRows()
     assert.equal([...before.keys()].filter(key => key.startsWith("usage-source:")).length, 1)
+    let currentVerifier = verifier
     let currentEvidenceReader = reviewSelection.reviewer
     let rawReceiptReads = 0
     const read = (principal = reviewSelection.reviewer, scope = identity.key, store = authority) => {
@@ -445,7 +414,7 @@ export async function runJoinedP0Proof() {
       }
       return readJoinedReceipt(counted, identity, receipt, pin, {
         principal, scope, reviewer: reviewSelection.reviewer,
-        currentReviewer: () => currentEvidenceReader,
+        currentReviewer: () => currentEvidenceReader, verifier: () => currentVerifier,
       })
     }
     await assert.rejects(read(identity.agentID, identity.key), /Evidence read denied/)
@@ -467,6 +436,15 @@ export async function runJoinedP0Proof() {
       },
     }), /Evidence read denied/)
     currentEvidenceReader = reviewSelection.reviewer
+    await assert.rejects(read(reviewSelection.reviewer, identity.key, {
+      ...authority,
+      async getEffect(...args) {
+        const effect = await authority.getEffect(...args)
+        currentVerifier = { ...verifier, status: "revoked" }
+        return effect
+      },
+    }), /Verifier revoked/)
+    currentVerifier = verifier
     const { operation, selection, source, check, costUSD } = retained
     assert.equal(backup.checkpoint.revisionID, selection.revisionID)
     assert.notEqual(later, selection.revisionID)
@@ -482,6 +460,12 @@ export async function runJoinedP0Proof() {
     const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, check)
     const decision = await reviewRecoveredPatch(read, reviewSelection, source.captured)
     assert.equal(decision.patch, check.patch)
+    currentVerifier = { ...verifier, status: "revoked" }
+    await assert.rejects(read(), /Verifier revoked/)
+    currentVerifier = { ...verifier, publicKey: digest("replacement") }
+    await assert.rejects(read(), /Verifier substitution/)
+    currentVerifier = verifier
+    assert.equal(prompt.counters().dispatches, 1)
     const verdictPath = join(scratch, "review-decision.json")
     const record = { ...decision, operationID, revisionID: selection.revisionID }
     await writeFile(verdictPath, JSON.stringify(record), { flag: "wx", mode: 0o600 })
@@ -746,7 +730,7 @@ export async function runJoinedP0Proof() {
         repository: pilot.repository, branch: plan.branch, baseCommit: receipt.baseCommit,
         bindingSHA256: digest(JSON.stringify(receipt)), target: "contract", permission: plan.approval.permission, limit: plan.limit,
       },
-      selection, headAfterAdvance: later,
+      selection, headAfterAdvance: later, publication, promptDispatches: prompt.counters().dispatches,
       codingDecision: {
         ...decision, changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
         historicalRevision: history.revisionID !== pendingCandidate, historicalVerdict: history.verdict,

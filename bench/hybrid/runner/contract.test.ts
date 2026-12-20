@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { checkReceipt, request, stopGraceMs, validateBatch, type Receipt } from "./contract"
+import { checkReceipt, request, sha, stopGraceMs, validateBatch, type Receipt } from "./contract"
 import { env, gone } from "./controller"
 
 test("wire refuses commands, stale versions, unsafe counters and changed resource policy", () => {
@@ -32,7 +32,7 @@ test("reject forged binary capture, receipt substitution and unsafe elapsed repr
   }
 })
 
-test("a restarted controller never treats a changed claim or torn receipt as permission to launch", () => {
+test("a restarted controller recovers a validated terminal observation and never relaunches", () => {
   const dir = mkdtempSync(join(tmpdir(), "runner-replay-"))
   const put = (file: string, value: unknown) => writeFileSync(join(dir, file), JSON.stringify(value))
   const open = () => Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", join(import.meta.dir, "controller.ts"), "go"],
@@ -42,6 +42,12 @@ test("a restarted controller never treats a changed claim or torn receipt as per
     put("batch.json", batch)
     put("claim", { arm: "go", batch })
     expect(JSON.parse(open().stdout.toString())).toEqual({ status: "unknown" })
+    const terminal: Receipt = { request: batch[0], outcome: "cancel", exitCode: null,
+      stdout: { bytes: 0, data: "" }, stderr: { bytes: 0, data: "" }, elapsedNs: "1" }
+    put(`terminal-${batch[0].operationID}.json`, terminal)
+    expect(JSON.parse(open().stdout.toString())).toEqual({ status: "recovered", digest: sha(JSON.stringify([terminal])), receipts: [terminal] })
+    put(`terminal-${batch[0].operationID}.json`, { ...terminal, request: { ...batch[0], generation: "1" } })
+    expect(open().stderr.toString()).toContain("AssertionError")
     put("claim", { arm: "bun", batch })
     expect(open().stderr.toString()).toContain("AssertionError")
     put("claim", { arm: "go", batch })

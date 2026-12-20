@@ -111,6 +111,7 @@ describe("ConversationCheckpoints publication fence", () => {
         captureStatus = 413
         const refused = await instance.fetch(new Request(`https://conversation${WORKSPACE_SOURCE_CHECKPOINT}`, { method: "POST" }))
         expect(refused.status).toBe(409)
+        expect(await refused.json()).toMatchObject({ source: { ...revision, sha256 }, sourceFailure: { reason: "size_limit" } })
         runtimeCache(instance).invalidate()
         instance.transport = () => { throw new Error("Cold inspection must not call the runtime") }
       } finally { releaseArchive.resolve() }
@@ -174,6 +175,67 @@ describe("ConversationCheckpoints publication fence", () => {
     expect(puts).toBe(0)
     expect(state.sourceCheckpoint).toBeUndefined()
     expect(state.sourceCheckpointFailure).toMatchObject({ phase: "source", reason: "quota" })
+  })
+
+  it.each(["binding", "source"])("preserves the verified winner when the %s changes during publication", async change => {
+    const stub = env.CONVERSATION.getByName("checkpoint-publication-" + change)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const base = "a".repeat(40)
+      const repository = "https://github.com/example/checkpoint-fixture"
+      const binding = {
+        repository, baseBranch: "main", workingBranch: "task/source-recovery",
+        schemaVersion: 1 as const, bindingID: crypto.randomUUID(), status: "bound" as const, baseCommit: base,
+      }
+      const oldBytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(repository, {
+        base, commit: "b".repeat(40), tree: "c".repeat(40),
+      })))
+      const oldSource = {
+        base, commit: "b".repeat(40), tree: "c".repeat(40), bindingID: binding.bindingID,
+        capturedAt: 1, sha256: await sourceCheckpointSHA256(oldBytes), bytes: oldBytes.byteLength,
+        key: "workspaces/source-race/source-old.patch", encrypted: false,
+      }
+      const newBytes = new Uint8Array(new TextEncoder().encode(workspacePatchHeader(repository, {
+        base, commit: "d".repeat(40), tree: "e".repeat(40),
+      })))
+      const store = new ConversationStore(runtime.storage)
+      const initial = { seen: [], pending: {}, workspaceRepository: binding, sourceCheckpoint: oldSource }
+      await runtime.storage.put("state", initial)
+      const winner = change === "binding" ? oldSource : { ...oldSource, key: "workspaces/source-race/winner.patch" }
+      const objects = new Map([[oldSource.key, oldBytes]])
+      objects.set(winner.key, oldBytes)
+      const deleted: string[] = []
+      let newKey: string | undefined
+      const source = new ConversationSourceCheckpoint({
+        store,
+        bucket: {
+          put: async (key, bytes) => {
+            newKey = key
+            objects.set(key, new Uint8Array(bytes))
+          },
+          get: async key => {
+            const bytes = objects.get(key)
+            if (change === "binding") await runtime.storage.put("state", { ...initial, workspaceRepository: { ...binding, workingBranch: "task/moved" } })
+            else await store.patch({ sourceCheckpoint: winner })
+            return bytes ? { body: new Blob([bytes]).stream(), customMetadata: { encrypted: "0" } } : null
+          },
+          delete: async key => { deleted.push(key); objects.delete(key) },
+        },
+        prefix: () => "workspaces/source-race/",
+        control: async () => ({ fetch: async () => new Response(newBytes) }),
+        archiveKey: async () => undefined,
+        keyId: async () => undefined,
+        decrypt: async body => body,
+        allowsPlaintext: () => true,
+      })
+
+      await expect(source.captureResult()).resolves.toMatchObject({ saved: false })
+      const state = await store.get()
+      expect(state.sourceCheckpoint).toEqual(winner)
+      expect(state.sourceCheckpointFailure).toMatchObject({ phase: "source", reason: "unavailable" })
+      expect(newKey).toBeDefined()
+      expect(deleted).toEqual([newKey])
+      expect(new Set(objects.keys())).toEqual(new Set([oldSource.key, winner.key]))
+    })
   })
 
   it("authenticates both split archives and rejects corrupted bytes or plaintext idle close", async () => {

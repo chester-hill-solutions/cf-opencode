@@ -107,7 +107,7 @@ export interface ConversationAdmissionsOptions {
   }
   recovery: AdmissionRecovery
   jobs(storage: KeyValueStorage): AdmissionJobs
-  prompt(sessionID: string, text: string, operationID: string, source: StartupSource): Promise<void>
+  prompt(sessionID: string, text: string, operationID: string, source: StartupSource, reservationDate?: string): Promise<void>
   settings(): Promise<Pick<HarnessSettings, "streaming"> & Partial<Pick<HarnessSettings, "turnDeadline" | "turnDeadlineAgent">>>
   delivery: {
     event(event: ConversationEvent, options?: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean }): Promise<void>
@@ -675,7 +675,7 @@ export class ConversationAdmissions {
     try {
       // Once marked, request failure is ambiguous and this queue item must not
       // be replayed or released as if dispatch definitely never happened.
-      await this.options.prompt(sessionID, queued.text, reservationID, queuedSource(queued))
+      await this.options.prompt(sessionID, queued.text, reservationID, queuedSource(queued), dispatch.reservationDate)
     } catch (error) {
       if (!await this.recordAccepted(baseline, "ambiguous", dispatch)) return false
       void this.options.delivery.count("queue.dispatch_ambiguous")

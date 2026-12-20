@@ -19,6 +19,9 @@ test("arms one bounded one-shot timer for the next due wake", async () => {
     intervalMs: 15, aborted: () => false, closed: () => false, onStartupError: () => {},
   })
   try {
+    scheduler.armWake(2 ** 31)
+    await Bun.sleep(40)
+    expect(calls).toEqual([])
     scheduler.armWake(10)
     await waitUntil(() => calls.length === 1)
     await Bun.sleep(60)

@@ -62,6 +62,7 @@ test("T1 legacy scoped archive and Vault ciphertext read only under intended sco
   const legacyVault = await buildLegacyVaultFixture({
     authority: stack.authority, secret: "synthetic_legacy_secret_T1_value",
   })
+  expect(legacyVault.ciphertext.startsWith("v2:")).toBe(true)
   const storageBefore = JSON.stringify([...legacyVault.storage.entries])
   const read = await readLegacyVaultSecret({
     storage: legacyVault.storage, mapping: legacyVault.mapping, lineage: legacyVault.lineageLog,
@@ -83,6 +84,25 @@ test("T1 legacy scoped archive and Vault ciphertext read only under intended sco
   })
   expect(verifiedMapping.status).toBe("verified")
   expect(verifiedMapping.kind).toBe("vault-secret")
+})
+
+test("reader-first synthetic Vault updates preserve an existing v2 ciphertext", async () => {
+  const stack = await createEnvelopeStack(roots, { prefix: "ke-legacy-reader-first-" })
+  const legacyVault = await buildLegacyVaultFixture({
+    authority: stack.authority, secret: "synthetic_reader_first_original",
+  })
+  const vault = new Vault(
+    createKeyValueVaultStore(legacyVault.storage, undefined, "serialized"),
+    legacyVault.legacyMaster,
+    "reader-first",
+  )
+  expect(legacyVault.ciphertext.startsWith("v2:")).toBe(true)
+  await vault.setSecret(legacyVault.workspaceID, legacyVault.secretKey, "synthetic_reader_first_updated")
+  const tupleKey = JSON.stringify(["vault:", legacyVault.workspaceID, legacyVault.secretKey])
+  const updated = legacyVault.storage.entries.get(tupleKey).encryptedValue
+  expect(parseCiphertext(updated).version).toBe("v2")
+  expect(await vault.getSecret(legacyVault.workspaceID, legacyVault.secretKey))
+    .toBe("synthetic_reader_first_updated")
 })
 
 test("T2/T3 legacy wrong scope, wrong/missing key, revoked lineage and tamper refuse with zero writes", async () => {

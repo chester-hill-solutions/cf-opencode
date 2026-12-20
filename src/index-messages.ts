@@ -26,7 +26,10 @@ export async function messageRoute(
   request: Request,
   conversation: { fetch(input: string, init?: RequestInit): Promise<Response> },
   recordConversation: (() => void) | undefined,
-  { replayOnly = false, browser = false, creator, callerHeaders }: { replayOnly?: boolean; browser?: boolean; creator?: () => string | undefined; callerHeaders?: Record<string, string> } = {},
+  { replayOnly = false, browser = false, creator, callerHeaders, consentHeaders }: {
+    replayOnly?: boolean; browser?: boolean; creator?: () => string | undefined
+    callerHeaders?: Record<string, string>; consentHeaders?: Record<string, string>
+  } = {},
 ): Promise<Response> {
   const parsed = await parseObjectJson(request)
   if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 })
@@ -38,12 +41,21 @@ export async function messageRoute(
   if (!replayOnly) recordConversation?.()
   const message = messageFromBody(body, nativeCheckGrant)
   bindCreator(message, { browser, replayOnly, creator })
-  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, messageInit(message, callerHeaders))
+  const res = await conversation.fetch(`https://conversation/message${replayOnly ? "/replay" : ""}`, messageInit(message, callerHeaders, consentHeaders))
   return new Response(res.body, { status: res.status, headers: res.headers })
 }
 
-function messageInit(message: MessageRequest, callerHeaders?: Record<string, string>): RequestInit {
-  return { method: "POST", body: JSON.stringify(message), ...(callerHeaders ? { headers: callerHeaders } : {}) }
+function messageInit(
+  message: MessageRequest,
+  callerHeaders?: Record<string, string>,
+  consentHeaders?: Record<string, string>,
+): RequestInit {
+  const headers = { ...callerHeaders, ...consentHeaders }
+  return {
+    method: "POST",
+    body: JSON.stringify(message),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+  }
 }
 
 function bindCreator(message: MessageRequest, { browser, replayOnly, creator }: { browser: boolean; replayOnly: boolean; creator?: () => string | undefined }) {

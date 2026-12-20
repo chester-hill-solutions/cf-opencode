@@ -135,12 +135,23 @@ function pushGapList(input: {
   }
 }
 
+function missingSettings(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
+  const gaps: AccountabilityGap[] = []
+  for (const name of ["usageRows", "usageSources", "retirements", "reconciliations"] as const) {
+    if (input.settings[name] === undefined) {
+      gaps.push({ source: "settings", kind: "not_recorded", reasonCode: `settings_${name}_not_read`,
+        from: range.from, to: range.to })
+    }
+  }
+  return gaps
+}
+
 function buildGaps(
   input: AccountabilityExportInput,
   range: TimeRange,
   counts: InvalidCounts,
 ): AccountabilityGap[] {
-  const gaps: AccountabilityGap[] = []
+  const gaps = missingSettings(input, range)
   const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
   const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
   const conversationTruncated = Array.isArray(input.conversation.truncated) ? input.conversation.truncated : []

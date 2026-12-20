@@ -79,11 +79,12 @@ async function moveHead(store: Store, operationID: string) {
 
 // Lose the terminal SQLite transaction, then use only the pre-dispatch
 // operation identity to find the candidate. Never call edit a second time.
-async function interruptedEdit(store: Store, operationID: string, parent: string, input: Awaited<ReturnType<typeof files>>) {
-  await assert.rejects(store.edit(operationID, parent, input, () => false), /Standalone transaction owner retired/)
+async function interruptedEdit(store: Store, writer: Awaited<ReturnType<Store["bindEdit"]>>,
+  parent: string, input: Awaited<ReturnType<typeof files>>) {
+  await assert.rejects(writer.edit(parent, input, () => false), /Standalone transaction owner retired/)
   const writes = await store.writes()
   await store.restart()
-  const outcome = await store.lookup(operationID)
+  const outcome = await store.lookup(writer.operationID)
   assert.equal(outcome.status, "committed")
   assert.equal(outcome.parentRevision, parent)
   const selected = await store.read(outcome.revisionID)
@@ -125,7 +126,7 @@ async function seedOrResume(store: Store, source: Awaited<ReturnType<typeof file
 }
 
 export async function openContinuity(
-  target: string | ObjectiveStoreResolver, run: string, plan: SourceReviewPlan, completed: boolean,
+  target: string | ObjectiveStoreResolver, run: string, plan: SourceReviewPlan & { sessionID: string }, completed: boolean,
 ) {
   // Read the source before touching the store. An existing association may be
   // resumed only for the exact verified identity and binding; continuity never
@@ -134,19 +135,24 @@ export async function openContinuity(
   const resolved = await resolveStore(target).resolve(planIdentity(plan), storeBinding(plan.repository))
   const store = await openObjectiveStow(resolved.directory, resolved.storeID)
   const operationID = plan.turnID + ":patch_contract"
+  const writer = await store.bindEdit({ operationID, sessionID: plan.sessionID, turnID: plan.turnID }).catch(async error => {
+    await store.close()
+    throw error
+  })
   const parent = await seedOrResume(store, sourceFiles).catch(async error => {
     await store.close()
     throw error
   })
   return {
     close: () => store.close(),
+    publication: () => ({ operationID, generation: writer.generation, attempts: writer.publications() }),
     async commit(snapshot: RepositorySourceSnapshot) {
       assert.equal(snapshot.turnID, plan.turnID)
       assert.equal(snapshot.approvalSHA256, plan.approvalSHA256)
       const input = await files(join(run, "checkout"))
       const selected = completed
-        ? await interruptedEdit(store, operationID, parent.revisionID, input)
-        : await store.edit(operationID, parent.revisionID, input)
+        ? await interruptedEdit(store, writer, parent.revisionID, input)
+        : await writer.edit(parent.revisionID, input)
       assert.equal(selected.parentRevision, parent.revisionID)
       assert.equal(await store.head(), selected.revisionID)
       await verifyStowSource(plan.repository, snapshot, parent, selected)
