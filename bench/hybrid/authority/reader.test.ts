@@ -154,3 +154,14 @@ test("the 1000-mill pass belongs only to the approved revision, even if later in
   const snapshot = { ...rows.source.snapshot, patch: digest("other patch") }
   await expect(inspectCoding({ ...rows, source: { snapshot } }, expected, scope)).rejects.toThrow("Inconsistent")
 })
+
+test("replay refuses a substituted verifier even when the evidence commitment is refreshed", async () => {
+  const { rows, expected, scope } = await retained(1000)
+  expect(await inspectCoding(rows, expected, scope)).toMatchObject({ check: "passed", accepted: false })
+
+  const substituted = structuredClone(rows)
+  substituted.check.checker = digest("replacement verifier")
+  substituted.seal.checkSHA256 = hash(substituted.check)
+
+  await expect(inspectCoding(substituted, expected, scope)).rejects.toThrow("Inconsistent coding evidence")
+})

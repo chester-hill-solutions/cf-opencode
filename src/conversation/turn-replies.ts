@@ -11,7 +11,7 @@ import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { WorkOrder } from "../work-order"
 import { sha256Hex } from "../control-auth"
 import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTransferSnapshot } from "../work-run-transfer"
-import { appendDelegationEvent, readDelegationRecord, type DelegationRecord } from "../delegation-ledger"
+import { appendDelegationEvent, readIssuedDelegation, readDelegationRecord, type DelegationRecord } from "../delegation-ledger"
 import { projectDelegationHandle, publicDelegationSummary } from "../delegation-handle"
 import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
 
@@ -59,6 +59,12 @@ function replaySessionFallback(state: ConversationState, current?: TurnRecord) {
   return current && !current.revision ? state.sessionID : undefined
 }
 
+function retainedDelegationFields(record: DelegationRecord | undefined, turn: TurnRecord, state?: ConversationState) {
+  if (!record) return {}
+  const handle = projectDelegationHandle({ record, turn, state })
+  return handle ? { delegation: publicDelegationSummary(record), handle } : {}
+}
+
 /** A repeated key answers with the turn it already started. */
 export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader, storage?: KeyValueStorage): Promise<Response> {
   const state = await store.get()
@@ -70,7 +76,7 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
   const observed = reconcileLostQueueTurn(state, current ?? turn)
   const entry = queuedEntry(queue, (candidate) => candidate.id === observed.queueID)
   const [nativeExecution, workOrder, delegation] = await Promise.all([
-    usage?.get(observed.id), store.turnWorkOrder(observed), readDelegationRecord(storage, observed.id),
+    usage?.get(observed.id), store.turnWorkOrder(observed), readIssuedDelegation(storage, observed.id),
   ])
   return Response.json({
     ok: true,
@@ -79,10 +85,7 @@ export async function turnReplayReceipt(store: ConversationStore, turn: TurnReco
     sessionID: observed.sessionID ?? replaySessionFallback(state, current),
     ...queuedEntryReceipt(entry),
     turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
-    ...(delegation ? {
-      delegation: publicDelegationSummary(delegation),
-      handle: projectDelegationHandle({ record: delegation, turn: observed, state }),
-    } : {}),
+    ...retainedDelegationFields(delegation, observed, state),
   })
 }
 
@@ -117,6 +120,7 @@ export function queueAcceptedReceipt(
   delegation?: { record: DelegationRecord; state?: ConversationState },
 ): Response {
   const turn = result.turn ?? fallback
+  const retained = delegation ? retainedDelegationFields(delegation.record, turn, delegation.state) : {}
   return Response.json({
     ok: true,
     replayed: false,
@@ -134,10 +138,7 @@ export function queueAcceptedReceipt(
       workOrder,
       ...(result.duplicate ? {} : { queuePosition: result.position }),
     },
-    ...(delegation ? {
-      delegation: publicDelegationSummary(delegation.record),
-      handle: projectDelegationHandle({ record: delegation.record, turn, state: delegation.state }),
-    } : {}),
+    ...retained,
   }, { status: 202 })
 }
 
@@ -268,12 +269,8 @@ async function delegationFields(
   state: ConversationState,
   storage?: KeyValueStorage,
 ): Promise<Record<string, unknown>> {
-  const delegation = await readDelegationRecord(storage, id).catch(() => undefined)
-  if (!delegation) return {}
-  return {
-    delegation: publicDelegationSummary(delegation),
-    handle: projectDelegationHandle({ record: delegation, turn, state }),
-  }
+  const delegation = await readIssuedDelegation(storage, id).catch(() => undefined)
+  return retainedDelegationFields(delegation, turn, state)
 }
 
 export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader, storage?: KeyValueStorage): Promise<Response> {
