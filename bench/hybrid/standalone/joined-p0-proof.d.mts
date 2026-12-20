@@ -7,6 +7,8 @@ export interface JoinedP0Proof {
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
+    settlement: { operationID: string; costUSD: number; date: string; sourceID: string }
+    git: { base: string; tree: string; patch: string }
     identityRefusals: string[]; freshProcess: boolean
   }
   fencing: {

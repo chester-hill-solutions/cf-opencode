@@ -21,6 +21,13 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   expect(proof.recovery).toMatchObject({
     status: "committed", recoveryWrites: 0, repeatedStable: true, freshProcess: true,
   })
+  expect(proof.recovery.git).toEqual({
+    base: proof.baseRevision, tree: proof.check.tree, patch: proof.check.patch,
+  })
+  expect(proof.recovery.settlement).toEqual({
+    operationID: proof.selection.operationID, sourceID: proof.selection.operationID,
+    costUSD: 0.00006, date: "2026-12-18",
+  })
   expect(proof.recovery.refused).toEqual(expect.arrayContaining([
     "same-bytes-substitution", "wrong-operation", "wrong-parent",
     "changed-turn", "changed-objective", "changed-approval", "changed-tree", "changed-patch",

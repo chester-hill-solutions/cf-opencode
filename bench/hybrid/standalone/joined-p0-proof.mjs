@@ -3,7 +3,7 @@
 // workspace, workspace tools, retention/Git check and backup primitives. It is
 // fixture-level evidence only: no deployed host, authority transfer or gate.
 import assert from "node:assert/strict"
-import { createPublicKey, randomBytes, randomUUID, verify as verifySignature } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -23,7 +23,7 @@ import { startObjectiveControllerService } from "../../../scripts/repository-run
 import { openContinuity, openRecovery } from "../../../scripts/repository-runtime/continuity.ts"
 import { startObjectiveReaderProcess } from "../../../scripts/repository-runtime/reader-process.ts"
 import { authenticatedObjectiveStoreResolver, storeBinding } from "../../../scripts/repository-runtime/store-map.ts"
-import { capture, freezeChecker, independentChecker } from "../../../scripts/repository-runtime/check.ts"
+import { capture, independentChecker } from "../../../scripts/repository-runtime/check.ts"
 import {
   openStandaloneWorkspaceLedger, StandaloneLedgerStaleGenerationError,
 } from "../../../scripts/standalone-workspace-ledger.ts"
@@ -35,8 +35,11 @@ import { workspacePhase } from "../storage/workspace-api.mjs"
 import { acquireWorkspaceLifecycle, bindWorkspaceLifecycle } from "../../../scripts/standalone-workspace-lifecycle.ts"
 import { registeredTools } from "../harness/scoped-tool-fixture.ts"
 import {
-  StaleFenceError, beginOperation, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
+  StaleFenceError, beginOperation, digestValue, openFencedAuthority, provisionFencedAuthority, reconcileOperation,
 } from "./fencing-reference.mjs"
+
+import { createUsageAdapter } from "./fencing-reference-adapters.mjs"
+import { verifyCheck } from "../../../src/provider-channel/repository-result-proof.ts"
 
 const now = Date.parse("2026-12-18T12:00:00.000Z")
 const criteria = digest(JSON.stringify(["objective-criteria-v1", orders.contract.acceptanceCriteria]))
@@ -93,22 +96,45 @@ async function makeSource(scratch, plan) {
   return { receipt, snapshot, captured, initial }
 }
 
-async function issueCheck(scratch, plan, source, reviewer) {
-  const checker = await freezeChecker()
-  const evidence = { snapshot: source.snapshot, patch: source.captured, historical: false }
-  const proof = await reviewer.inspect({
-    scratch, plan, initial: source.initial, completed: true, captured: source.captured, evidence,
-  })
-  const { pass, completed, tree, workspace, patch, signature } = proof.check
-  const x = Buffer.from(reviewer.pin.publicKey, "hex").toString("base64url")
-  const key = createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "Ed25519", x } })
-  const message = JSON.stringify(["repository-check-v1", plan.assignment, criteria, checker, tree, workspace, patch, pass, completed])
-  assert.equal(verifySignature(null, Buffer.from(message), key, Buffer.from(signature, "hex")), true)
-  assert.deepEqual(
-    { tree: proof.tree, workspace: proof.workspace, patch: proof.patch, pass: proof.check.pass, signed: true },
-    { tree: source.snapshot.tree, workspace: source.snapshot.workspace, patch: source.snapshot.patch, pass: true, signed: true },
-  )
-  return { checker, completed, pass, tree, workspace, patch, signatureValid: true }
+// Read only the original operation, never the latest effect or workspace HEAD.
+async function readJoinedReceipt(authority, identity, binding, pin) {
+  const operationID = identity.turnID + ":patch_contract"
+  const operation = await authority.readOperationReceipt(operationID, identity.key)
+  assert.equal(operation.settled, true)
+  const { retirement, effects } = operation
+  assert.equal(retirement?.released, true)
+  assert.equal(retirement.conversationID, identity.key)
+  assert.equal(retirement.reservationID, operationID)
+  assert.deepEqual(effects.map(effect => effect.kind), ["prompt", "usage", "workspace-edit"])
+  for (const effect of effects) {
+    assert.equal(effect.operationID, operationID)
+    assert.equal(effect.resultDigest, digestValue(effect.result))
+  }
+  const [prompt, usage, edit] = effects
+  assert.deepEqual(prompt.result, { messageID: "msg_" + identity.turnID, dispatches: 1, identity, pin })
+  const { selection, snapshot, patch, signed } = edit.result
+  assert.equal(selection.operationID, operationID)
+  assert.equal(snapshot.base, binding.baseCommit)
+  assert.equal(snapshot.bindingSHA256, digest(JSON.stringify(binding)))
+  assert.equal(snapshot.approvalSHA256, identity.approvalSHA256)
+  const check = await verifyCheck(pin, signed)
+  assert.equal(check.completed && check.pass, true)
+  for (const field of ["assignment", "criteria", "tree", "workspace", "patch"]) {
+    assert.equal(check[field], snapshot[field])
+  }
+  const effect = await authority.getEffect("usage", operationID)
+  const adapter = createUsageAdapter(authority)
+  const observed = await adapter.readback(effect)
+  assert.equal(observed.status, "committed", "Missing or inconsistent usage source")
+  assert.equal(effect.lookup.conversationID, identity.key)
+  assert.equal(effect.lookup.sourceID, operationID)
+  assert.equal(effect.lookup.sessionID, "ses_joined")
+  assert.equal(effect.lookup.date, retirement.date)
+  assert.equal(observed.requestDigest, effect.requestDigest)
+  assert.deepEqual(observed.result, usage.result)
+  for (const field of ["input", "output", "costUSD"]) assert.equal(observed.result[field], effect.lookup[field])
+  assert.equal(adapter.counters().dispatches, 0)
+  return { operation, selection, check, source: { snapshot, captured: Buffer.from(patch, "base64") }, costUSD: observed.result.costUSD }
 }
 
 async function admitJoinedStore(controller, identity, receipt) {
@@ -147,11 +173,16 @@ async function admitJoinedStore(controller, identity, receipt) {
   }
 }
 
-async function recordJoinedOperation(authority, fence, plan, conversationID, operationID, continuity, snapshot) {
+async function recordJoinedOperation({ authority, fence, plan, owner, operationID, continuity, source, reviewer, scratch, pin }) {
+  const conversationID = owner.key
+  const request = {
+    conversationID, sessionID: "ses_joined", sourceID: operationID, date: new Date(now).toISOString().slice(0, 10),
+    input: 30, output: 3, costUSD: 0.00006,
+  }
   const effects = [
     { kind: "prompt", request: { text: orders.contract.goal, messageID: "msg_" + plan.turnID } },
     { kind: "workspace-edit", request: { parent: "seeded-base", operationID } },
-    { kind: "usage", request: { attempt: operationID } },
+    { kind: "usage", request, lookup: request },
   ]
   const started = await beginOperation(authority, fence, {
     conversationID, reservationID: operationID, costUSD: plan.limit.costUSD, budgetUSD: plan.limit.budgetUSD,
@@ -160,16 +191,26 @@ async function recordJoinedOperation(authority, fence, plan, conversationID, ope
   assert.equal(started.granted.kind, "granted")
   const identity = kind => ({ kind, operationID })
   await authority.markDispatched(fence, identity("prompt"), { now })
-  await authority.completeEffect(fence, identity("prompt"), { result: { messageID: "msg_" + plan.turnID, dispatches: 1 } }, { now })
+  await authority.completeEffect(fence, identity("prompt"), { result: {
+    messageID: "msg_" + plan.turnID, dispatches: 1, identity: owner, pin,
+  } }, { now })
   await authority.markDispatched(fence, identity("workspace-edit"), { now })
-  const selection = await continuity.commit(snapshot)
-  await authority.completeEffect(fence, identity("workspace-edit"), { result: selection }, { now })
+  const selection = await continuity.commit(source.snapshot)
+  const evidence = { snapshot: source.snapshot, patch: source.captured, historical: false }
+  const proof = await reviewer.inspect({
+    scratch, plan, initial: source.initial, completed: true, captured: source.captured, evidence,
+  })
+  await authority.completeEffect(fence, identity("workspace-edit"), { result: {
+    selection, snapshot: source.snapshot, patch: Buffer.from(source.captured).toString("base64"), signed: proof.check,
+  } }, { now })
   await authority.markDispatched(fence, identity("usage"), { now })
-  await authority.completeEffect(fence, identity("usage"), { result: { settledCalls: 3, costUSD: 0.00006 } }, { now })
-  const reconciled = await reconcileOperation(authority, fence, {}, { operationID, conversationID, now })
+  const usage = createUsageAdapter(authority)
+  await usage.dispatch(fence, await authority.getEffect("usage", operationID), request)
+  // A missing usage acknowledgement is reconciled by source, never by resending.
+  const reconciled = await reconcileOperation(authority, fence, { usage }, { operationID, conversationID, now })
   assert.equal(reconciled.receipt?.settled, true)
-  assert.equal(reconciled.receipt?.effects.every(effect => effect.state === "committed"), true)
-  return { selection, settled: reconciled.receipt?.settled === true, retirement: reconciled.receipt?.retirement }
+  assert.deepEqual(usage.counters(), { dispatches: 1, readbacks: 1 })
+  throw new Error("Lost joined result acknowledgement")
 }
 
 async function retainUnknownOperation(authority, fence, conversationID, operationID) {
@@ -309,14 +350,14 @@ export async function runJoinedP0Proof() {
   let service, continuity, ledger, stow, authority
   try {
     const plan = await buildPlan()
-    const source = await makeSource(scratch, plan)
+    let launch = await makeSource(scratch, plan)
     const run = join(scratch, "run")
     await writeFixtureFiles(run, join(scratch, "source"), join(scratch, "checkout"))
     const identity = {
       key: plan.key, tenantID: pilot.tenantID, agentID: pilot.agentID, ownerHash: plan.ownerHash,
       objectiveID: pilot.runID, turnID: plan.turnID, approvalSHA256: plan.approvalSHA256,
     }
-    const receipt = source.receipt
+    const receipt = launch.receipt
     const fullPlan = { ...plan, runID: pilot.runID, tenantID: pilot.tenantID, agentID: pilot.agentID, repository: receipt }
     const admitted = await admitJoinedStore(controller, identity, receipt)
     service = admitted.service
@@ -328,33 +369,50 @@ export async function runJoinedP0Proof() {
     const owner = await authority.claimOwner({ expectedGeneration: 0, ownerNonce: "original-owner", now })
     const fence = { scope: owner.scope, generation: owner.generation, ownerNonce: owner.ownerNonce }
     const operationID = fullPlan.turnID + ":patch_contract"
-    const reviewer = await independentChecker()
-    continuity = await openContinuity(resolver, run, fullPlan, true)
-    const operation = await recordJoinedOperation(authority, fence, fullPlan, plan.key, operationID, continuity, source.snapshot)
-    const selection = operation.selection
-    const workspaceID = randomUUID()
-    const backup = await continuity.backup(workspaceID)
-    assert.equal(backup.checkpoint.revisionID, selection.revisionID)
-    const check = await issueCheck(scratch, fullPlan, source, reviewer)
+    const pin = await (async () => {
+      const reviewer = await independentChecker()
+      continuity = await openContinuity(resolver, run, fullPlan, true)
+      const trusted = { ...reviewer.pin, assignment: plan.assignment, criteria: plan.criteria }
+      await assert.rejects(recordJoinedOperation({
+        authority, fence, plan: fullPlan, owner: identity, operationID, continuity, source: launch, reviewer, scratch, pin: trusted,
+      }), /Lost joined result acknowledgement/)
+      return trusted
+    })()
+    launch = undefined
+    const backup = await continuity.backup(randomUUID())
     const later = await continuity.advance()
-    assert.notEqual(later, selection.revisionID)
     await continuity.close()
     continuity = undefined
-    await rm(run, { recursive: true, force: true })
+    for (const dir of [run, join(scratch, "source"), join(scratch, "checkout")]) await rm(dir, { recursive: true, force: true })
     const unknownConversation = plan.key + ":unknown"
-    const unknownOperation = fullPlan.turnID + ":unknown_usage"
-    const unknown = await retainUnknownOperation(authority, fence, unknownConversation, unknownOperation)
-    const associationsBefore = await admitted.client.associations()
-    const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, {
-      checker: check.checker,
-    })
-    assert.deepEqual(await admitted.client.associations(), associationsBefore)
-    await verifyAssociationChange(resolver, identity, receipt, source, selection)
-    const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
-    assert.deepEqual(await admitted.client.associations(), associationsBefore)
+    const unknown = await retainUnknownOperation(authority, fence, unknownConversation, fullPlan.turnID + ":unknown_usage")
     await authority.close()
     authority = undefined
     const fenceEvidence = await fenceControls(fenceDir, "joined-p0-scope", owner, fullPlan, unknownConversation)
+    authority = await openFencedAuthority(fenceDir, { scope: fence.scope, expectedMinimumGeneration: fenceEvidence.successorGeneration })
+    const before = await authority.readSettingsRows()
+    assert.equal([...before.keys()].filter(key => key.startsWith("usage-source:")).length, 1)
+    const read = (store = authority) => readJoinedReceipt(store, identity, receipt, pin)
+    // Hide only the Settings source. A committed effect and retirement are insufficient.
+    await assert.rejects(read({
+      ...authority,
+      read: task => authority.read(tx => task({
+        ...tx, get: key => key.includes("usage-source:") ? undefined : tx.get(key),
+      })),
+    }), /Missing or inconsistent usage source/)
+    const retained = await read()
+    const { operation, selection, source, check, costUSD } = retained
+    assert.equal(backup.checkpoint.revisionID, selection.revisionID)
+    assert.notEqual(later, selection.revisionID)
+    const associationsBefore = await admitted.client.associations()
+    const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, check)
+    await verifyAssociationChange(resolver, identity, receipt, source, selection)
+    const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
+    assert.deepEqual(await admitted.client.associations(), associationsBefore)
+    assert.deepEqual(await read(), retained)
+    assert.deepEqual(await authority.readSettingsRows(), before)
+    await authority.close()
+    authority = undefined
 
     // #464 / #485 phase on the exact joined Stow store and ledger.
     const ownerRoot = join(admitted.storeDir, "objective-owner")
@@ -606,9 +664,11 @@ export async function runJoinedP0Proof() {
         bindingSHA256: digest(JSON.stringify(receipt)), target: "contract", permission: plan.approval.permission, limit: plan.limit,
       },
       selection, headAfterAdvance: later,
-      check: { checker: check.checker, pass: check.pass, signed: check.signatureValid, tree: check.tree,
+      check: { checker: check.checker, pass: check.pass, signed: true, tree: check.tree,
         workspace: check.workspace, patch: check.patch },
-      recovery: { ...recovery, identityRefusals: identityRefused },
+      recovery: { ...recovery, identityRefusals: identityRefused,
+        settlement: { operationID, costUSD, date: operation.date, sourceID: operationID },
+        git: { base: source.snapshot.base, tree: source.snapshot.tree, patch: source.snapshot.patch } },
       fencing: { ...fenceEvidence, operationSettled: operation.settled, operationRetirement: operation.retirement !== null,
         unknown: { state: unknown.effectState, reason: unknown.unknownReason } },
       ownership,
