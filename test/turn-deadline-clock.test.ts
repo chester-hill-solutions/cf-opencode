@@ -1,3 +1,7 @@
+import { grantTurnExtension, requestTurnExtension } from "../src/conversation/turn-deadline-extension"
+import { projectStoredTurnObservation } from "../src/conversation/turn-deadline-observation"
+import { acceptedPatch } from "../src/conversation/admission-bookkeeping"
+import { A1, AUTH_ORIGIN, browserEnv, browserLogin, conversation, matrixDb, prepareIsolationMatrix } from "./helpers/isolation-matrix"
 import { env, runInDurableObject } from "cloudflare:test"
 import { afterEach, expect, it } from "vitest"
 import type { Conversation } from "../src/conversation"
@@ -510,5 +514,106 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     })).toBeUndefined()
     expect(await recordTurnWait(storage, { ...finish, sequence: 5, atMs: finish.atMs + 1 })).toBeUndefined()
     expect(await storage.get(key)).toEqual(incomplete)
+  })
+})
+
+const minute = 60_000
+
+async function extensionFixture(maxMinutes: number) {
+  await prepareIsolationMatrix()
+  const owner = await browserLogin(A1.tenantID, A1.agentID)
+  const headers = await owner.headers()
+  name = conversation(A1, "deadline-" + crypto.randomUUID())
+  const request = (extra = {}) => new Request(AUTH_ORIGIN + "/deadline", {
+    method: "POST", headers: { ...headers, ...extra },
+  })
+  const proposal = { requestID: crypto.randomUUID(), sessionID: "ses_fixture", runtimeGeneration: "generation-a", minutes: 15 }
+  const binding = await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const store = await setup(instance, storage)
+    await store.patch({ sessionID: proposal.sessionID })
+    const turn = newTurn({ state: "accepted", delivery: "queue", digest: "extension" })
+    const admin = { enabled: true, maxActiveMs: maxMinutes * minute, maxWallMs: 90 * minute }
+    expect(await reservations(instance).markDispatched(reservation, "initial", { turn }, { admin })).toBe(true)
+    const state = await store.get()
+    await store.patch(acceptedPatch(state, "initial", false, proposal.runtimeGeneration))
+    if (!state.runStartedAt) throw new Error("Missing dispatch")
+    return { reservationID: reservation.reservationID, reservationDate: reservation.date, turnID: turn.id, runStartedAt: state.runStartedAt }
+  })
+  return { request, proposal, binding, now: () => binding.runStartedAt + minute }
+}
+
+it.each([15, 30])("only a verified owner extends a persisted dispatch by %i minutes once across eviction", async minutes => {
+  const { request, proposal, binding, now } = await extensionFixture(70)
+  const input = { ...proposal, minutes }
+  const host = browserEnv()
+  const before = await runInDurableObject(fresh(), async (_, ctx) => {
+    const state = await ctx.storage.get<ConversationState>("state")
+    const preview = () => projectStoredTurnObservation(new ConversationStore(ctx.storage), ctx.storage, now())
+    const original = await preview()
+    expect(await grantTurnExtension(ctx, host, request(), { binding, input, now })).toBeUndefined()
+    expect(await requestTurnExtension(ctx.storage, { binding, input, now })).toBe("pending")
+    expect(await preview()).toEqual(original)
+    for (const denied of [{ "x-csrf-token": "bad" }, { authorization: "Bearer " + host.OPERATOR_TOKEN }]) {
+      expect(await grantTurnExtension(ctx, host, request(denied), { binding, input, now })).toBeUndefined()
+    }
+    expect(await grantTurnExtension(ctx, host, request(), { binding, input: { ...input, minutes: minutes === 15 ? 30 : 15 }, now })).toBeUndefined()
+    const grant = () => grantTurnExtension(ctx, host, request(), { binding, input, now })
+    expect((await Promise.all([grant(), grant()])).sort()).toEqual(["granted", "replayed"])
+    expect((await preview()).deadlinePreview).toMatchObject({
+      enforced: false, remainingActiveMs: (39 + minutes) * minute, remainingWallMs: 89 * minute,
+    })
+    expect(await ctx.storage.get("state")).toEqual(state)
+    return load(ctx.storage, binding)
+  })
+  await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_, ctx) => {
+    expect(await grantTurnExtension(ctx, host, request(), { binding, input, now })).toBe("replayed")
+    expect(await load(ctx.storage, binding)).toEqual(before)
+    const oldStop = binding.runStartedAt + 40 * minute
+    const observation = await projectStoredTurnObservation(new ConversationStore(ctx.storage), ctx.storage, oldStop)
+    expect(observation.deadlinePreview).toMatchObject({ enforced: false, remainingMs: minutes * minute })
+    expect(observation.deadlinePreview?.due).not.toBe("stop")
+    await matrixDb().prepare("UPDATE tenants SET owner_user_id = NULL WHERE id = ?1").bind(A1.tenantID).run()
+    expect(await grantTurnExtension(ctx, host, request(), { binding, input, now })).toBeUndefined()
+  })
+})
+
+it("refuses stale, expired, over-cap and spend-bearing extensions without moving the clock", async () => {
+  const { request, proposal, binding, now } = await extensionFixture(55)
+  await runInDurableObject(fresh(), async (_, ctx) => {
+    const { storage } = ctx
+    const propose = (input: object) => requestTurnExtension(storage, { binding, input, now })
+    expect(await propose({ ...proposal, minutes: 30 })).toBeUndefined()
+    await expect(propose({ ...proposal, minutes: 16 })).rejects.toThrow()
+    await expect(propose({ ...proposal, budget: 1 })).rejects.toThrow()
+    expect(await propose(proposal)).toBe("pending")
+    const saved = await storage.get(key)
+    const grant = (at = now()) => grantTurnExtension(ctx, browserEnv(), request(), { binding, input: proposal, now: () => at })
+    expect(await grant(binding.runStartedAt + 40 * minute)).toBeUndefined()
+    const store = new ConversationStore(storage)
+    const state = await store.get()
+    await store.patch({ turns: state.turns?.map(turn => ({ ...turn, runtimeGeneration: "generation-b" })) })
+    expect(await grant()).toBeUndefined()
+    expect(await storage.get(key)).toEqual(saved)
+  })
+})
+
+it("keeps a pending extension across eviction but never borrows from the wall deadline", async () => {
+  const { request, proposal, binding, now } = await extensionFixture(70)
+  const input = { ...proposal, minutes: 30 }
+  await runInDurableObject(fresh(), async (_, { storage }) => {
+    expect(await requestTurnExtension(storage, { binding, input, now })).toBe("pending")
+    await recordTurnWait(storage, {
+      dispatch: binding, sessionID: input.sessionID, sequence: 1, atMs: now(),
+      requestID: "approval", kind: "approval", action: "open",
+    })
+  })
+  await expect(runInDurableObject(fresh(), (_, ctx) => ctx.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_, ctx) => {
+    const pending = await load(ctx.storage, binding)
+    expect(pending).toMatchObject({ extension: input, version: 1, policy: { stopAfterMs: 40 * minute } })
+    const late = () => now() + 21 * minute
+    expect(await grantTurnExtension(ctx, browserEnv(), request(), { binding, input, now: late })).toBeUndefined()
+    expect(await load(ctx.storage, binding)).toEqual(pending)
   })
 })
