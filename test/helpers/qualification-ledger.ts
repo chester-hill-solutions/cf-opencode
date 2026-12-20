@@ -23,6 +23,46 @@ export function assertNoAccountingWrite(before: ReadonlyMap<string, unknown>, af
       !isDeepStrictEqual(accountingRows(before), accountingRows(after))) throw new Error("Unverified or changed Settings inventory")
 }
 
+// Distinct scopes for usage and holds: a full first scan must not mask a
+// broken second one. Check all rows and the attempted allocation separately.
+export async function exerciseCapacityScan(
+  kind: "usage" | "reservation",
+  settings: SettingsHandle,
+  seed: (rows: ReadonlyMap<string, unknown>) => Promise<void>,
+  read: (prefix: string) => Promise<Map<string, unknown>>,
+) {
+  const date = "2026-12-16"
+  const expected = new Map<string, unknown>()
+  function add(index: number) {
+    const conversationID = `capacity-${String(index).padStart(3, "0")}`
+    const costUSD = index === 998 ? 0.1 : 0
+    const key = kind === "usage" ? `usage:${date}:${conversationID}` : `reservation:${conversationID}`
+    const row = kind === "usage" ? { costUSD, input: 0, output: 0 } :
+      { conversationID, reservationID: `unknown-${index}`, date, costUSD }
+    expected.set(key, row)
+    return [key, row] as const
+  }
+  async function refuse(id: string) {
+    const response = await settings.fetch("https://settings/usage/reserve", {
+      method: "POST", body: JSON.stringify({ conversationID: "scan-attempt", reservationID: id, costUSD: 0.01 }),
+    })
+    const body = await response.json() as { code?: string; spentUSD?: number; reservedUSD?: number }
+    const unchanged = isDeepStrictEqual(await read(kind + ":"), expected)
+    if (!unchanged || (await read("reservation:scan-attempt")).size) throw new Error("Capacity refusal changed accounting")
+    return { status: response.status, ...body }
+  }
+  for (let index = 0; index < 999; index++) add(index)
+  await seed(expected)
+  const below = await refuse("below-bound")
+  const counted = kind === "usage" ? below.spentUSD : below.reservedUSD
+  if (below.status !== 429 || below.code !== "budget_exceeded" || counted !== 0.1) {
+    throw new Error("Last below-capacity row was not accounted")
+  }
+  await seed(new Map([add(999)]))
+  const full = await refuse("at-bound")
+  if (full.status !== 503 || full.code !== "reservation_unavailable") throw new Error("Full scan did not fail closed")
+}
+
 // Dedicated synthetic scope only. Compare identities before redacting; never
 // print a diff containing keys, request data or arbitrary stored values.
 export function qualificationLedger(

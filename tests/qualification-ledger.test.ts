@@ -15,7 +15,7 @@ import { conversationKey } from "../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
 import { usageLogResponse } from "../test/helpers/usage-log"
 import { input } from "./fixtures/fetch-session"
-import { allocationReceipt, assertNoAccountingWrite, exerciseAccounting, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { allocationReceipt, assertNoAccountingWrite, exerciseAccounting, exerciseCapacityScan, qualificationLedger } from "../test/helpers/qualification-ledger"
 
 async function sqliteAuthority(directory: string, stores: Set<StandaloneConversationStorage>,
   name: string, dailyBudgetUSD: number) {
@@ -40,6 +40,15 @@ async function sqliteAuthority(directory: string, stores: Set<StandaloneConversa
     },
     reported: () => report,
     rows: () => store.transaction(tx => tx.list({ limit: 1000 })),
+    async seed(rows: ReadonlyMap<string, unknown>) {
+      const entries = [...rows]
+      for (let offset = 0; offset < entries.length; offset += 100) {
+        await store.transaction(async tx => {
+          for (const [key, value] of entries.slice(offset, offset + 100)) await tx.put(key, value)
+        })
+      }
+    },
+    scan: (prefix: string) => store.transaction(tx => tx.list({ prefix, limit: 1000 })),
     async restart() {
       await store.close()
       stores.delete(store)
@@ -88,6 +97,21 @@ test("blocks missing authority, a success-only Settings substitute and unexpecte
     ["usage-source:unexpected", { costUSD: 0 }],
   ])
   expect(() => qualificationLedger(rows, owner, "held")).toThrow("Extra Settings evidence")
+})
+
+test.each(["usage", "reservation"] as const)("accounts for row 999 and refuses a full SQLite Settings %s scan without writes", async kind => {
+  const directory = await mkdtemp(join(tmpdir(), "accounting-capacity-"))
+  const stores = new Set<StandaloneConversationStorage>()
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    setSystemTime(started)
+    const authority = await sqliteAuthority(directory, stores, "qualification-capacity-scan", 0.1)
+    await exerciseCapacityScan(kind, authority.settings, authority.seed, authority.scan)
+  } finally {
+    setSystemTime()
+    for (const store of stores) await store.close()
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 const day = "2026-12-16"
