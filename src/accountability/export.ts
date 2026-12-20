@@ -153,7 +153,7 @@ function buildGaps(
   records: readonly AccountabilityRecord[],
 ): AccountabilityGap[] {
   const gaps = missingSettings(input, range)
-  gaps.push(...missingDecisionEvidence(input, range))
+  gaps.push(...missingConversationEvidence(input, range))
   gaps.push(...filteredEvidence(records, range))
   const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
   const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
@@ -178,10 +178,21 @@ function buildGaps(
   return gaps
 }
 
-function missingDecisionEvidence(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
-  if (input.conversation.decisionReceipts !== undefined) return []
-  return [{ source: "conversation", kind: "not_recorded", reasonCode: "permission_decisions_not_read",
-    from: range.from, to: range.to }]
+const CONVERSATION_COLLECTIONS = [
+  ["decisionReceipts", "permission_decisions_not_read"],
+  ["checks", "conversation_checks_not_read"],
+  ["publications", "conversation_publications_not_read"],
+  ["reviewEvidence", "conversation_reviewEvidence_not_read"],
+] as const
+
+function missingConversationEvidence(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
+  const gaps: AccountabilityGap[] = []
+  for (const [name, reasonCode] of CONVERSATION_COLLECTIONS) {
+    if (input.conversation[name] === undefined) {
+      gaps.push({ source: "conversation", kind: "not_recorded", reasonCode, ...range })
+    }
+  }
+  return gaps
 }
 
 function filteredEvidence(records: readonly AccountabilityRecord[], range: TimeRange): AccountabilityGap[] {
@@ -345,9 +356,10 @@ function conversationWatermark(input: AccountabilityExportInput): string {
   const label = typeof phase === "string" && phase.length <= 32 ? phase : "unknown"
   return [
     "state:" + label, "turns:" + listLength(conversation.state.turns),
-    "decisionReceipts:" + (conversation.decisionReceipts === undefined ? "unknown" : listLength(conversation.decisionReceipts)),
-    "checks:" + listLength(conversation.checks),
-    "publications:" + listLength(conversation.publications), "reviewEvidence:" + listLength(conversation.reviewEvidence),
+    ...CONVERSATION_COLLECTIONS.map(([name]) => {
+      const values = conversation[name]
+      return name + ":" + (values === undefined ? "unknown" : listLength(values))
+    }),
   ].join(";")
 }
 
