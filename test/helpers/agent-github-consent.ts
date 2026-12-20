@@ -14,8 +14,10 @@ import { githubBrokerPrefix, type GithubConnection } from "../../src/agent-githu
 import { agentToolToken } from "../../src/agent-tool-token"
 import { revokeAuthBinding } from "../../src/auth-session"
 import { CREDENTIAL_CONSENT_SESSION_KEY, verifyCredentialConsentSession } from "../../src/credential-consent-session"
+import { agentToolEnvironment } from "../../src/agent-tool-config"
 import type { Env } from "../../src/env"
 import { conversationKey, type AgentRef } from "../../src/tenancy"
+import plugin from "../../runtime/opencode/agent-capabilities/server.ts"
 import { agentSettingsName } from "../../src/vault"
 import { browser, browserRequest } from "./agent-switch"
 import { client, fakeGithub } from "./agent-github-fixture"
@@ -165,9 +167,72 @@ async function browserList(app: Client): Promise<GithubConsentList> {
   return response.json<GithubConsentList>()
 }
 
+type PluginTool = {
+  name: string
+  execute(input: Record<string, unknown>, context: unknown): Promise<{ content: string; output?: unknown }>
+}
+
+interface ConsentPlugin {
+  tool: PluginTool
+  outbound: string[]
+  external: string[]
+}
+
+/** Register the real OpenCode capability plugin and route only its exact consented tool URL to the Worker. */
+async function registerConsentPlugin(input: { key: string; requestEnv: () => Env }): Promise<ConsentPlugin> {
+  const environment = agentToolEnvironment({
+    VAULT_GITHUB_CONSENT: "1",
+    AGENT_TOOLS_ORIGIN: ORIGIN,
+    AGENT_TOOLS_CONVERSATIONS: input.key,
+  }, input.key, CONTROL)
+  if (!environment.ABOITEAU_ORIGIN || !environment.ABOITEAU_TOOL_TOKEN || environment.ABOITEAU_GITHUB_CONSENT !== "1") {
+    throw new Error("agentToolEnvironment did not opt this conversation into the pilot")
+  }
+  vi.stubEnv("ABOITEAU_ORIGIN", environment.ABOITEAU_ORIGIN)
+  vi.stubEnv("ABOITEAU_CONVERSATION", environment.ABOITEAU_CONVERSATION ?? "")
+  vi.stubEnv("ABOITEAU_TOOL_TOKEN", environment.ABOITEAU_TOOL_TOKEN)
+  vi.stubEnv("ABOITEAU_GITHUB_CONSENT", environment.ABOITEAU_GITHUB_CONSENT)
+  const githubFetch = globalThis.fetch
+  const requestEnv = input.requestEnv
+  const outbound: string[] = []
+  const external: string[] = []
+  globalThis.fetch = (async (source: string | URL | Request, init?: RequestInit) => {
+    const url = typeof source === "string" ? source : source instanceof URL ? source.href : source.url
+    if (url === ORIGIN + CONSENT_TOOL) {
+      outbound.push(url)
+      return browserRequest(requestEnv(), new Request(url, { ...init, redirect: "manual" }))
+    }
+    if (new URL(url).origin === "https://api.github.com") return githubFetch(source, init)
+    external.push(url)
+    return new Response(null, { status: 500 })
+  }) as typeof fetch
+  const tools = new Map<string, PluginTool>()
+  const editor = { add: (tool: PluginTool) => { tools.set(tool.name, tool) } }
+  const context = { location: { directory: "/workspace" }, tool: { transform: async (fn: (value: typeof editor) => void) => fn(editor) } }
+  await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0])
+  const tool = tools.get("github_repository_inspection")
+  if (!tool) throw new Error("github_repository_inspection was not registered")
+  return { tool, outbound, external }
+}
+
+function consentRequestFromMessage(message: string): string {
+  const requestId = /request (req_[A-Za-z0-9-]+)/.exec(message)?.[1]
+  if (!requestId) throw new Error("Missing request ID in " + message)
+  return requestId
+}
+
+function consentReceiptFromMessage(message: string): string {
+  const receiptId = /receipt (att_[A-Za-z0-9-]+)/.exec(message)?.[1]
+  if (!receiptId) throw new Error("Missing receipt ID in " + message)
+  return receiptId
+}
+
 export function registerGithubConsentTests(environment: Environment, login: () => Promise<Login>) {
   describe("hosted GitHub credential consent", () => {
-    afterEach(() => vi.unstubAllGlobals())
+    afterEach(() => {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+    })
 
     it("stays off by default on browser, agent and generic credential routes", async () => {
       const env = environment({ VAULT_GITHUB_CONSENT: undefined } as Partial<Env>)
@@ -425,6 +490,191 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         expect(denied.status).toBe(403)
         expect(github.calls).toHaveLength(before)
         expect(TOKEN).toMatch(/^github_pat_/)
+      })
+    })
+
+    it("qualifies the registered plugin through discovery, owner setup, allow once and replay", async () => {
+      await withPilot(environment, async env => {
+        const owner = await login()
+        const app = await client(env, owner)
+        const github = fakeGithub()
+        const key = conversationKey(agentOf(owner), "work-plugin-flow-" + crypto.randomUUID())
+        await storeControl(env, key)
+        expect((await sendBrowserMessage({ env, owner, view: app.view, key })).ok).toBe(true)
+        const consent = await registerConsentPlugin({ key, requestEnv: () => env })
+        const missing = await consent.tool.execute({ action: "discover" }, {})
+        expect(missing.content).toContain("status: missing")
+        expect(missing.content).toContain("Settings > GitHub")
+        expect(missing.content).toContain("/settings/#github")
+        expect(missing.content).not.toContain(TOKEN)
+        expect(github.calls).toHaveLength(0)
+        expect(consent.external).toEqual([])
+
+        const saved = await (await app.connect()).json<GithubConnection>()
+        expect(saved.inspectionApprovals).toBe(true)
+        expect(saved.connection).toEqual({ login: "fixture", resource: TARGET })
+        const afterSetup = github.calls.length
+        const ready = await consent.tool.execute({ action: "discover" }, {})
+        expect(ready.content).toContain("status: approval_required")
+        expect(ready.content).toContain(TARGET)
+        expect(ready.content).toContain("/settings/#github")
+        expect(github.calls).toHaveLength(afterSetup)
+
+        const requestResult = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        const requestId = consentRequestFromMessage(requestResult.content)
+        expect(requestResult.content).toContain("Allow once")
+        expect(requestResult.content).not.toContain(TOKEN)
+        expect(github.calls).toHaveLength(afterSetup)
+        const pending = await browserList(app)
+        expect(pending.items.find(item => item.requestId === requestId)).toMatchObject({
+          state: "pending", resource: TARGET, actorId: owner.userID,
+        })
+
+        const approved = await decide(app, requestId, "allow")
+        expect(approved).toMatchObject({ state: "approved", leaseState: "active", decidedBy: owner.userID })
+        const status = await consent.tool.execute({ action: "status", requestId }, {})
+        expect(status.content).toContain("state approved")
+        expect(status.content).toContain("action use")
+        expect(status.content).not.toContain(TOKEN)
+
+        const useResult = await consent.tool.execute({ action: "use", requestId }, {})
+        const receiptId = consentReceiptFromMessage(useResult.content)
+        expect(useResult.content).toContain("succeeded")
+        expect(useResult.content).not.toContain(TOKEN)
+        expect(github.calls).toHaveLength(afterSetup + 1)
+        const replay = await consent.tool.execute({ action: "use", requestId }, {})
+        expect(replay.content).toContain("succeeded")
+        expect(consentReceiptFromMessage(replay.content)).toBe(receiptId)
+        expect(github.calls).toHaveLength(afterSetup + 1)
+        const second = await consent.tool.execute({ action: "use", requestId, operationId: "op-second" }, {})
+        expect(second.content).toContain("consumed")
+        expect(github.calls).toHaveLength(afterSetup + 1)
+
+        const finished = await browserList(app)
+        expect(finished.items.find(item => item.requestId === requestId)).toMatchObject({
+          state: "approved", leaseState: "consumed", attemptState: "succeeded", receiptId, unresolved: false,
+        })
+        expect(await storedToken(env, owner)).not.toContain(TOKEN)
+        expect(consent.external).toEqual([])
+        expect(consent.outbound.length).toBeGreaterThan(0)
+        expect(consent.outbound.every(url => url === ORIGIN + CONSENT_TOOL)).toBe(true)
+      })
+    })
+
+    it("denies and revokes through the registered tool with zero provider calls", async () => {
+      await withPilot(environment, async env => {
+        const { app, github, key } = await consensusFixture(environment, login, env)
+        const consent = await registerConsentPlugin({ key, requestEnv: () => env })
+        const before = github.calls.length
+
+        const denyRequest = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        const denyId = consentRequestFromMessage(denyRequest.content)
+        expect((await decide(app, denyId, "deny")).state).toBe("denied")
+        const denyUse = await consent.tool.execute({ action: "use", requestId: denyId }, {})
+        expect(denyUse.content).toContain("403")
+        expect(denyUse.content).toContain("lease_inactive")
+
+        const revokeRequest = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        const revokeId = consentRequestFromMessage(revokeRequest.content)
+        expect((await decide(app, revokeId, "allow")).leaseState).toBe("active")
+        expect((await decide(app, revokeId, "revoke")).leaseState).toBe("revoked")
+        const revokeUse = await consent.tool.execute({ action: "use", requestId: revokeId }, {})
+        expect(revokeUse.content).toContain("403")
+        expect(revokeUse.content).toContain("revoked")
+        expect(github.calls).toHaveLength(before)
+        expect(consent.external).toEqual([])
+      })
+    })
+
+    it("serializes concurrent plugin uses across restart and replays the same receipt", async () => {
+      await withPilot(environment, async env => {
+        const { owner, app, github, key } = await consensusFixture(environment, login, env)
+        const consent = await registerConsentPlugin({ key, requestEnv: () => env })
+        const before = github.calls.length
+        const requestResult = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        const requestId = consentRequestFromMessage(requestResult.content)
+        expect((await decide(app, requestId, "allow")).leaseState).toBe("active")
+        await abortDurable(env.CONVERSATION.getByName(key))
+        await abortDurable(brokerStub(env, owner))
+        await storeControl(env, key)
+        github.beforeReply = async () => { await new Promise(resolve => setTimeout(resolve, 25)) }
+        const [first, second] = await Promise.all([
+          consent.tool.execute({ action: "use", requestId }, {}),
+          consent.tool.execute({ action: "use", requestId }, {}),
+        ])
+        const messages = [first.content, second.content]
+        const succeeded = messages.find(message => message.includes("succeeded"))
+        const uncertain = messages.find(message => message.includes("outcome is uncertain"))
+        if (!succeeded || !uncertain) throw new Error("Expected one successful and one uncertain concurrent use.")
+        const receiptId = consentReceiptFromMessage(succeeded)
+        expect(github.calls).toHaveLength(before + 1)
+        const replay = await consent.tool.execute({ action: "use", requestId }, {})
+        expect(replay.content).toContain("succeeded")
+        expect(consentReceiptFromMessage(replay.content)).toBe(receiptId)
+        expect(github.calls).toHaveLength(before + 1)
+        const finished = await browserList(app)
+        expect(finished.items.find(item => item.requestId === requestId)).toMatchObject({
+          attemptState: "succeeded", leaseState: "consumed", unresolved: false,
+        })
+        expect(consent.external).toEqual([])
+      })
+    })
+
+    it("fails closed for an authenticated administrator through the registered tool and owner routes", async () => {
+      await withPilot(environment, async env => {
+        const { owner, app, github, key } = await consensusFixture(environment, login, env)
+        const consent = await registerConsentPlugin({ key, requestEnv: () => env })
+        const adminOwner = await login()
+        const admin = await client(env, adminOwner)
+        const team = await (await app.call(app.view, "/api/workspace/members")).json<{ revision: string }>()
+        const invitation = await (await app.call(app.view, "/api/workspace/invitations", {
+          expectedRevision: team.revision, email: adminOwner.email, role: "admin",
+        })).json<Record<string, string>>()
+        expect((await admin.call(admin.view, "/api/workspace/accept", {
+          workspaceID: invitation.workspaceID, invitationID: invitation.invitationID, token: invitation.token,
+        })).status).toBe(200)
+        expect((await admin.call(admin.view, "/api/session/agent", agentOf(owner))).status).toBe(200)
+        const adminView: View = await browser(env, adminOwner).read()
+        expect((await sendBrowserMessage({ env, owner: adminOwner, view: adminView, key, text: "admin hello" })).ok).toBe(true)
+        const before = github.calls.length
+        expect((await admin.call(adminView, githubConsentPath)).status).toBe(403)
+        expect((await admin.call(adminView, githubConsentDecisionPath, { requestId: "req_admin", decision: "allow" })).status).toBe(403)
+        const discovered = await consent.tool.execute({ action: "discover" }, {})
+        expect(discovered.content).toContain("failed (403)")
+        expect(discovered.content).not.toContain("approval_required")
+        const requested = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        expect(requested.content).toContain("failed (403)")
+        expect(github.calls).toHaveLength(before)
+        expect(consent.external).toEqual([])
+      })
+    })
+
+    it("blocks a previously approved request when the pilot is disabled", async () => {
+      await withPilot(environment, async env => {
+        const { owner, app, github, key } = await consensusFixture(environment, login, env)
+        let requestEnv = env
+        const consent = await registerConsentPlugin({ key, requestEnv: () => requestEnv })
+        const before = github.calls.length
+        const requestResult = await consent.tool.execute({ action: "request", repository: TARGET }, {})
+        const requestId = consentRequestFromMessage(requestResult.content)
+        expect((await decide(app, requestId, "allow")).leaseState).toBe("active")
+
+        const row = platformEnv as unknown as Record<string, unknown>
+        delete row.VAULT_GITHUB_CONSENT
+        requestEnv = environment({ VAULT_GITHUB_CONSENT: undefined } as Partial<Env>)
+        await abortDurable(env.CONVERSATION.getByName(key))
+        await abortDurable(brokerStub(env, owner))
+        await storeControl(env, key)
+        const useDisabled = await consent.tool.execute({ action: "use", requestId }, {})
+        expect(useDisabled.content).toContain("failed (404)")
+        expect(useDisabled.content).not.toContain("succeeded")
+        const statusDisabled = await consent.tool.execute({ action: "status", requestId }, {})
+        expect(statusDisabled.content).toContain("failed (404)")
+        const off = await client(requestEnv, owner)
+        expect((await off.call(off.view, githubConsentPath)).status).toBe(404)
+        expect((await off.call(off.view, githubConsentDecisionPath, { requestId, decision: "revoke" })).status).toBe(404)
+        expect(github.calls).toHaveLength(before)
+        expect(consent.external).toEqual([])
       })
     })
   })
