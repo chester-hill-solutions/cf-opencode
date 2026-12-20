@@ -68,6 +68,7 @@ async function serve(store, { readiness, admissionPath, held, sqliteCut }) {
         assert.deepEqual(editCall, { sessionID: pending.sessionID, messageID: pending.messageID, callID: pending.callID })
         assert.equal(pending.operationID, admission.operationID)
         assert.equal(pending.result, undefined)
+        if (live) assert.equal(pending.turnID, editCall.messageID)
         if (sqliteCut === "publish") await dispatch(generation, key, bytes, options)
         emit({ paused: { generation, pending, bytes: Array.from(bytes), options, writes, fence: live?.fence } })
         // The verifier retains this exact envelope independently of our death.
@@ -87,7 +88,7 @@ async function serve(store, { readiness, admissionPath, held, sqliteCut }) {
     assert.equal(JSON.parse(new TextDecoder().decode(head.data)).revisionID, published ? pending.candidateID : pending.expectedRevision)
     if (live) {
       assert.notEqual(live.fence.ownerNonce, held.fence.ownerNonce)
-      turn = { sessionID: pending.sessionID, operationID: pending.operationID, turnID: pending.operationID }
+      turn = { sessionID: pending.sessionID, operationID: pending.operationID, turnID: pending.turnID }
       await live.ledger.transaction(tx => resumeWorkspaceBinding(tx, live.fence, turn))
     } else {
       const stale = handle(held.generation)
@@ -107,6 +108,17 @@ async function serve(store, { readiness, admissionPath, held, sqliteCut }) {
   }
   const registered = await registeredTools(createWorkspaceToolsPlugin({
     workspace, ledger: owner.ledger, readPaths: ["README.md"], writePaths: ["README.md"],
+    // Bind only the validated edit, never a rejected preflight probe.
+    editTurnID: live ? async (call, operationID) => {
+      assert.deepEqual(call, editCall)
+      const selected = { sessionID: call.sessionID, operationID, turnID: call.messageID }
+      if (!turn) {
+        await live.bindTurn(selected)
+        turn = selected
+      }
+      assert.deepEqual(turn, selected)
+      return turn.turnID
+    } : undefined,
     async operationID(call) {
       assert.equal(call.sessionID, admission.sessionID)
       return admission.operationID
@@ -142,10 +154,6 @@ async function serve(store, { readiness, admissionPath, held, sqliteCut }) {
           sessionID !== held.pending.sessionID || body.operationID !== held.pending.operationID)) return deny(403)
         if (tool.name === edit) {
           if (editCall) return deny(409)
-          if (live && !turn) {
-            turn = { sessionID, operationID: admission.operationID, turnID: admission.operationID }
-            await live.bindTurn(turn)
-          }
           editCall = call
         }
         try {
