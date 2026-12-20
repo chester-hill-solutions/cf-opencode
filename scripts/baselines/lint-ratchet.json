@@ -303,11 +303,6 @@
       "test/slack-commands.test.ts:@typescript-eslint/no-unused-vars:'beforeEach' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-unused-vars:'realSchedule' is assigned a value but never used. Allowed unused vars must match /^_/u.#1",
       "tests/bench-idle.test.ts:@typescript-eslint/no-unused-vars:'init' is defined but never used. Allowed unused args must match /^_/u.#1",
-      "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'FormDetail' is defined but never used. Allowed unused vars must match /^_/u.#1",
-      "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'FormInfo' is defined but never used. Allowed unused vars must match /^_/u.#1",
-      "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'PermissionRequestListOutput' is defined but never used. Allowed unused vars must match /^_/u.#1",
-      "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'SessionInfo' is defined but never used. Allowed unused vars must match /^_/u.#1",
-      "tests/runtime-quiescence.test.ts:@typescript-eslint/no-unused-vars:'SessionMessageInfo' is defined but never used. Allowed unused vars must match /^_/u.#1",
       "web/ui-kit/overlays.tsx:@typescript-eslint/no-unused-vars:'Sheet' is defined but never used. Allowed unused vars must match /^_/u.#1"
     ],
     "complexity": [
