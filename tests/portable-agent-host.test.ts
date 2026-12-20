@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { startPortableAgentHost, type PortableAgentRuntimeContext } from "../scripts/portable-agent-host"
+import { conversationKey } from "../src/tenancy"
+import { providerDispatch } from "../scripts/standalone-session-recovery"
 
 const PROVIDER_SECRET = "real-provider-secret"
 const GIT_SECRET = "real-github-secret"
@@ -158,6 +160,59 @@ test("portable agent host fails closed without provider or git credentials", asy
     expect(process.env.ABOITEAU_PROVIDER_CREDENTIAL).toBe(PROVIDER_SECRET)
     expect(existsSync(configPath)).toBe(false)
   } finally { restoreEnv(saved) }
+})
+
+test("portable agent host refuses an unmetered dispatch without direct provider fallback", async () => {
+  const root = "."
+  const conversationID = conversationKey({ tenantID: "first", agentID: "default" }, "unmetered")
+  const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL", "ABOITEAU_GIT_CREDENTIAL"]
+  const saved = Object.fromEntries(credentials.map(name => [name, process.env[name]]))
+  for (const name of credentials) delete process.env[name]
+  process.env.ABOITEAU_PROVIDER_CREDENTIAL = PROVIDER_SECRET
+  process.env.ABOITEAU_PROVIDER_UPSTREAM = "https://provider.example.test/v1/chat/completions"
+  process.env.ABOITEAU_PROVIDER_MODEL = "synthetic-model"
+  process.env.ABOITEAU_GIT_CREDENTIAL = GIT_SECRET
+  const realFetch = globalThis.fetch
+  let upstreamCalls = 0
+  let meteringReads = 0
+  let runtimeClosed = false
+  const dispatch = providerDispatch(conversationID, 7, () => true, async () => {
+    meteringReads++
+    return false
+  })
+  dispatch.issued("session-a", "operation-a")
+  expect(dispatch.current()).toBeUndefined()
+  globalThis.fetch = (async (_request: Request) => {
+    upstreamCalls++
+    return new Response(null, { status: 403 })
+  }) as typeof fetch
+  try {
+    await expect(startPortableAgentHost(root, { conversationID })).rejects.toThrow("Provider dispatch")
+    dispatch.issued("session-a", "operation-a", "2026-12-20")
+    const grant = dispatch.current()
+    if (!grant) throw new Error("Expected a dated grant")
+    const host = await startPortableAgentHost(root, {
+      conversationID, providerDispatch: grant,
+      async runtime(context) {
+        const provider = Object.values(context.config.providers)[0]
+        if (!provider) throw new Error("provider config missing")
+        const response = await realFetch(provider.settings.baseURL + "/chat/completions", {
+          method: "POST", headers: { authorization: "Bearer " + provider.settings.apiKey, "content-type": "application/json" },
+          body: JSON.stringify({ model: "portable", messages: [{ role: "user", content: "synthetic" }] }),
+        })
+        // A refused final claim is masked as an upstream failure by the outer proxy.
+        expect(response.status).toBe(502)
+        return { close: async () => { runtimeClosed = true } }
+      },
+    })
+    await host.close()
+    expect(meteringReads).toBe(1)
+    expect(upstreamCalls).toBe(0)
+    expect(runtimeClosed).toBe(true)
+  } finally {
+    globalThis.fetch = realFetch
+    restoreEnv(saved)
+  }
 })
 
 test("portable agent host removes an explicit config and closes proxies when runtime start fails", async () => {
