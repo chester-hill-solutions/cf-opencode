@@ -77,6 +77,14 @@ jobs:
           bun --no-env-file --no-install test tests/standalone-workspace-ledger-owner.test.ts
           bun test bench/hybrid/standalone/pglite/journal/controller.test.ts bench/hybrid/standalone/pglite/restore/restore.test.ts bench/hybrid/standalone/pglite/restore/sealed.test.ts
           python3 -B -m unittest discover -s bench/hybrid/standalone/pglite/vm
+      - name: Recover pinned OpenCode edits after native Stow restarts before SQLite
+        timeout-minutes: 5
+        run: |
+          stow="$(cd bench/hybrid/storage && bun --no-env-file --no-install -e 'import { resolveStowBinary } from "@chester-hill-solutions/stow-s3"; console.log(resolveStowBinary())')"
+          for cut in stage publish; do
+            bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
+              "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --sqlite-"$cut"
+          done
       - name: Verify joined Settings reservation hold on the Linux locked turn
         run: |
           test -x /usr/bin/flock

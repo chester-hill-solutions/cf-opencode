@@ -22,9 +22,10 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..")
 const [binaryPath, expectedBinarySHA256, mode] = process.argv.slice(2)
 const lockedMode = mode === "--locked-turn"
 const lockedProductMode = mode === "--locked-turn-product"
-const lockedSource = lockedMode || lockedProductMode
+const sqliteCut = mode === "--sqlite-stage" ? "stage" : mode === "--sqlite-publish" ? "publish" : undefined
+const lockedSource = lockedMode || lockedProductMode || !!sqliteCut
 const ownerMode = mode === "--owner-interruption" || lockedSource
-if (lockedSource && process.platform !== "linux") throw new Error(`${mode} requires Linux flock`)
+if ((lockedMode || lockedProductMode) && process.platform !== "linux") throw new Error(`${mode} requires Linux flock`)
 if (mode !== undefined && !ownerMode && mode !== "--product" && mode !== "--native-writer" && mode !== "--native-interruption") throw new Error("unknown standalone verifier mode")
 const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
@@ -192,7 +193,12 @@ async function verifyWorkspace() {
     delete baseEnvironment.PORTABLE_WORKSPACE_PEER
     const { lockedTurn } = await import("./portable-locked-turn.mjs")
     interruption = await lockedTurn(api, managedStow.readiness, admissionPath, baseEnvironment,
-      lockedProductMode ? { onRoot(root) { journalDirectory = root } } : undefined)
+      { onRoot(root) { journalDirectory = root }, sqliteCut, async restart() {
+        await managedStow.stop()
+        const next = await startManagedStow(stowRoot, { binaryPath, binarySHA256 }, scope)
+        startedServices.push(next)
+        return next.readiness
+      } })
   } else if (ownerMode) {
     interruption = await (await import("./portable-owner-interruption.mjs")).pausePublication(api, ledgerStateDirectory)
   }
