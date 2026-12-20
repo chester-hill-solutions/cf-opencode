@@ -1,7 +1,7 @@
 {
   "basis": "4a10bf70a1f788ccd73ad7c59ccd9500f4312130",
   "routing": {
-    "src/conversation/agent-tools.ts": "bebb0ee11ae98c3ee5a9b9a8",
+    "src/conversation/agent-tools.ts": "f80119cb05bbcb72ed37f5fa",
     "src/conversation/workspace-access.ts": "488163d4089bfe19c7b5f16c",
     "src/workspace-access-ingress.ts": "f39c1f02c6451046a2866081",
     "src/harness-feedback-routes.ts": "c4432a9297ea31832f28bc7c",
@@ -74,7 +74,7 @@
     "src/workspace-features.ts": "3ce9a47fab0f449ec622379f",
     "src/worker-routes.ts": "0a650780383a3798a9d06762",
     "src/agent-name-route.ts": "95066d55a3a35591094b1b9f",
-    "src/agent-tool-route.ts": "6c5d7427ea139f411e456240",
+    "src/agent-tool-route.ts": "2c5826c273e8bd14dd745a3a",
     "src/provider-channel/routes.ts": "dbaff096e657386d80748f70",
     "src/provider-channel/modes.ts": "832326dc884cf6dca075731c",
     "src/conversation/workspace-github-ci.ts": "c28540d659e39d240e7f648e",
@@ -133,6 +133,7 @@
     "jobs": "fbad458d7f7e3c6f47988848",
     "files": "15be740e6819c7a1929de372",
     "native": "b31ba60cfd63f5e3cb3ae242",
+    "turnExtension": "fd044bcc97a938f62fc5f6c5",
     "agent": "5c159c9be9244bed2db4cbac",
     "credentials": "e57a4028cfdb23f232315ba1"
   }

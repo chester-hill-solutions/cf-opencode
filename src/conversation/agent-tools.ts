@@ -7,6 +7,7 @@
  */
 
 import { agentCredentialConsentPath } from "../agent-credential-consent"
+import { proposeTurnExtension, type ExtensionHost } from "./turn-extension-tool"
 import { agentToolToken } from "../agent-tool-token"
 import { codeChatText } from "../code-chat"
 import { bearerAuthorized } from "../control-auth"
@@ -19,6 +20,7 @@ import { logEvent } from "../log"
 import { printable } from "../printable"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
+const extensionPath = "/agent/turn-extension"
 export const AGENT_TRIAGE_PATH = "/agent/triage"
 export const AGENT_PUBLISH_PATH = "/agent/publish"
 export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
@@ -30,11 +32,12 @@ const GITHUB_API = "https://api.github.com"
 const JSON_LIMIT = 64 * 1024
 
 export function isAgentToolPath(path: string): boolean {
-  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH ||
+  return path === extensionPath || path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH ||
     path === AGENT_COMMIT_PATH || path === AGENT_CREDENTIAL_USE_PATH || path === AGENT_CREDENTIAL_CONSENT_PATH
 }
 
 export interface AgentToolPorts {
+  extension?: ExtensionHost
   controlToken: string | undefined
   binding: () => Promise<WorkspaceRepositoryBinding | undefined>
   token: (repository: string) => Promise<string | undefined>
@@ -59,6 +62,7 @@ function authorized(request: Request, ports: AgentToolPorts): boolean {
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } })
   if (!authorized(request, ports)) return reply({ error: "unauthorized" }, 401)
+  if (path === extensionPath) return extensionReply(request, ports)
   if (path === AGENT_PUBLISH_PATH) return reply({
     code: "WORKSPACE_PUBLICATION_REVIEW_REQUIRED",
     error: "Open Review in Work. An authorized reviewer must inspect and approve the exact revision before publishing a draft pull request.",
@@ -68,6 +72,11 @@ export async function handleAgentTool(request: Request, path: string, ports: Age
   if (path === AGENT_CREDENTIAL_USE_PATH) return credentialUse(request, ports)
   if (path === AGENT_CREDENTIAL_CONSENT_PATH) return credentialConsent(request, ports)
   return publishTriage(request, ports)
+}
+
+async function extensionReply(request: Request, ports: AgentToolPorts) {
+  const pending = ports.extension && await proposeTurnExtension(ports.extension, request, ports.controlToken).catch(() => false)
+  return pending ? reply({ status: "pending" }, 202) : reply({ error: "extension unavailable" }, 409)
 }
 
 async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise<Response> {

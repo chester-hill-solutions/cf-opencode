@@ -26,13 +26,13 @@ const prompt = z.object({
 const sync = z.object({ type: z.literal("log.synced"), aggregateID: z.string(), seq: z.number().int() })
 
 function requireProof(ok: boolean): asserts ok {
-  if (!ok) throw new Error("Unproven Slack dispatch")
+  if (!ok) throw new Error("Unproven tool dispatch")
 }
 
 // The runtime context identifies an assistant call, not its parent. Follow the
 // host's own contiguous durable log from the pre-dispatch cursor. No inference
 // from the latest message, the current session alone or a submit acknowledgement.
-export async function proveInvocation(client: ReturnType<typeof makeClient>, call: NativeToolCall, dispatch: Dispatch) {
+export async function proveInvocation(client: ReturnType<typeof makeClient>, call: NativeToolCall, dispatch: Dispatch, minutes?: 15 | 30) {
   const { sessionID } = call
   const inbox = dispatch.promptID
   const rows = await client.experimental.session.log({ sessionID, after: dispatch.baseline, follow: false })
@@ -58,7 +58,7 @@ export async function proveInvocation(client: ReturnType<typeof makeClient>, cal
       requireProof(data.inboxID === inbox)
       requireProof(await turnDigest({ text: payload.text, delivery: "queue" }) === dispatch.digest)
     }
-    checkIdentity(type, data, call, inbox)
+    checkIdentity(type, data, call, { inbox, minutes })
     if (!incidental.has(type)) path.push(type)
   }
   requireProof(synced)
@@ -79,14 +79,15 @@ const incidental = new Set([
   "session.text.started", "session.text.ended", "session.reasoning.started", "session.reasoning.ended",
 ])
 
-function checkIdentity(type: string, data: z.infer<typeof event>["data"], call: NativeToolCall, inbox: string) {
+function checkIdentity(type: string, data: z.infer<typeof event>["data"], call: NativeToolCall, { inbox, minutes }: { inbox: string; minutes?: 15 | 30 }) {
   if (type === "session.inbox.delivered") requireProof(data.inboxID === inbox)
   if (type.startsWith("session.step.") || type.startsWith("session.tool.")) {
     requireProof(data.assistantMessageID === call.messageID)
   }
   if (type.startsWith("session.tool.")) requireProof(data.id === call.callID)
-  if (type === "session.tool.input.started") requireProof(data.name === historyToolName)
+  if (type === "session.tool.input.started") requireProof(data.name === (minutes ? "request_turn_extension" : historyToolName))
   if (type === "session.tool.called") {
-    requireProof(data.executed === false && z.strictObject({}).safeParse(data.input).success)
+    const expected = minutes ? z.strictObject({ minutes: z.literal(minutes) }) : z.strictObject({})
+    requireProof(data.executed === false && expected.safeParse(data.input).success)
   }
 }
