@@ -4,6 +4,7 @@ import { join, sep } from "node:path"
 import { controllerPaths } from "../controller-paths"
 import { locked } from "./owner"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../../../../scripts/standalone-conversation-storage"
+import { readPodmanCapabilities } from "../../../../scripts/standalone-podman-discovery"
 import { observeLimits } from "../../../../tests/standalone-podman-fixture"
 
 async function withStores(root: string, marker: string, run: () => Promise<void>) {
@@ -43,16 +44,17 @@ async function withStores(root: string, marker: string, run: () => Promise<void>
       expect((await db.query("SELECT marker FROM fixture")).rows).toEqual([{ marker }])
     })
   } finally {
-    await Promise.all(stores.map(store => store.close()))
-    await rm(pg, { recursive: true, force: true })
+    try { await Promise.all(stores.map(store => store.close())) }
+    finally { await rm(pg, { recursive: true, force: true }) }
   }
 }
 
-if (process.env.ABOITEAU_PODMAN_STORAGE === "1") test("only the product checkout is visible to the rootless probe", async () => {
-  const result = await observeLimits(withStores)
-  if (result.status !== "observed") {
-    console.log(`::notice::Rootless storage isolation unqualified: ${result.reason}`)
-    return
-  }
-  console.log("Rootless storage isolation: checkout read/write; SQLite conversation, Settings, workspace ledger and PGlite fixture absent; markers unchanged")
-}, 180_000)
+if (process.env.ABOITEAU_PODMAN_STORAGE === "1") {
+  const host = await readPodmanCapabilities()
+  if (host.status !== "available") console.log(`::notice::Rootless storage isolation unqualified: ${host.reason}`)
+  test.skipIf(host.status !== "available")("only the product checkout is visible to the rootless probe", async () => {
+    const result = await observeLimits(withStores)
+    expect(result.status).toBe("observed")
+    console.log("Rootless storage isolation: checkout read/write; SQLite conversation, Settings, workspace ledger and PGlite fixture absent; markers unchanged")
+  }, 180_000)
+}
