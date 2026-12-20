@@ -10,17 +10,42 @@ const containerID = z.string().regex(/^[a-f0-9]{64}$/)
 
 async function local(args: string[]) {
   const { stdout, stderr } = await exec("/usr/bin/podman", ["--remote=false", ...args], {
-    timeout: 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8",
+    // A cold local info probe can initialize rootless storage on a fresh Linux runner.
+    timeout: args[0] === "info" ? 15_000 : 5000, killSignal: "SIGKILL", maxBuffer: 256 * 1024, encoding: "utf8",
     env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR },
+  }).catch(error => {
+    if (args[0] === "info") throw new PodmanUnavailable(infoFailure(error))
+    throw error
   })
-  if (stderr.trim()) throw new Error("Podman observation was incomplete")
+  if (stderr.trim()) throw new PodmanUnavailable("incomplete-output")
   return stdout.trim()
 }
 
+class PodmanUnavailable extends Error {}
+
+function infoFailure(error: NodeJS.ErrnoException & { killed?: boolean; signal?: string }) {
+  if (error.code === "ENOENT") return "podman-missing"
+  if (error.code === "EACCES") return "podman-not-executable"
+  if (error.killed && error.signal === "SIGKILL") return "info-timeout-15s"
+  return "info-command-failed"
+}
+
 export async function requireRootlessPodman() {
-  if (process.platform !== "linux" || !process.getuid?.() || !process.geteuid?.() ||
-    await local(["info", "--format", "{{.Host.Security.Rootless}}"]) !== "true") {
-    throw new Error("Local rootless Podman unavailable")
+  if (process.platform !== "linux") throw new PodmanUnavailable("non-linux")
+  if (!process.getuid?.() || !process.geteuid?.()) throw new PodmanUnavailable("root-or-unknown-uid")
+  if (await local(["info", "--format", "{{.Host.Security.Rootless}}"]) !== "true") {
+    throw new PodmanUnavailable("rootless-not-confirmed")
+  }
+}
+
+/** Only recognized host limitations may skip the disposable CI fixture. */
+export async function rootlessPreflight() {
+  try {
+    await requireRootlessPodman()
+    return "ready"
+  } catch (error) {
+    if (error instanceof PodmanUnavailable) return error.message
+    throw error
   }
 }
 
@@ -89,6 +114,12 @@ export function podmanCapabilities(info: unknown, caller: Layout, expected?: Lay
   return { status: "available", layout: { uid, gid } } as const
 }
 
+function unsupportedInfo(error: unknown) {
+  if (error instanceof SyntaxError) return { status: "unsupported", reason: "invalid-info-json" } as const
+  if (error instanceof PodmanUnavailable) return { status: "unsupported", reason: error.message } as const
+  throw error
+}
+
 export async function readPodmanCapabilities(expected?: Layout | null) {
   try {
     await requireRootlessPodman()
@@ -98,5 +129,5 @@ export async function readPodmanCapabilities(expected?: Layout | null) {
       return { status: "unsupported", reason: "caller" } as const
     }
     return podmanCapabilities(JSON.parse(await local(["info", "--format", "json"])), { uid, gid }, expected)
-  } catch { return { status: "unsupported", reason: "local-podman" } as const }
+  } catch (error) { return unsupportedInfo(error) }
 }

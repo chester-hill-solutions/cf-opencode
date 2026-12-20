@@ -49,8 +49,10 @@ jobs:
         run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check read-only discovery when local rootless Podman is available
         run: |
-          if ! bun --no-env-file --no-install -e 'import { requireRootlessPodman } from "./scripts/standalone-podman-discovery"; await requireRootlessPodman()'; then
-            echo "::notice::Rootless Podman unavailable or preflight failed; discovery unqualified"
+          probe=$(bun --no-env-file --no-install -e 'import { rootlessPreflight } from "./scripts/standalone-podman-discovery"; console.log(await rootlessPreflight())')
+          test -n "$probe"
+          if [ "$probe" != ready ]; then
+            echo "::notice::Rootless Podman unsupported: $probe; discovery unqualified"
             exit 0
           fi
           /usr/bin/podman --version
