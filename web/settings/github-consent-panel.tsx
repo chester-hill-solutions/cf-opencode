@@ -110,10 +110,13 @@ function PanelBody(props: {
   </>
 }
 
+type ApprovalList =
+  | { phase: "unavailable" }
+  | { phase: "loading" | "failed"; items?: GithubConsentView[] }
+  | { phase: "ready"; items: GithubConsentView[] }
+
 export function GithubConsentPanel({ disabled, name }: Props) {
-  const [items, setItems] = useState<GithubConsentView[]>()
-  const [available, setAvailable] = useState(true)
-  const [loading, setLoading] = useState(false)
+  const [list, setList] = useState<ApprovalList>({ phase: "loading" })
   const [pending, setPending] = useState<string>()
   const [confirmRevoke, setConfirmRevoke] = useState<string>()
   const [error, setError] = useState("")
@@ -123,21 +126,19 @@ export function GithubConsentPanel({ disabled, name }: Props) {
   const load = useCallback(async () => {
     if (lock.current) return
     lock.current = true
-    setLoading(true)
+    setList(previous => ({ phase: "loading", items: previous.phase === "unavailable" ? undefined : previous.items }))
     setError("")
     try {
-      setItems(parseGithubConsentList(await agentApi<unknown>(githubConsentPath)))
-      setAvailable(true)
+      const items = parseGithubConsentList(await agentApi<unknown>(githubConsentPath))
+      setList({ phase: "ready", items })
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 404) {
-        setAvailable(false)
-        setItems(undefined)
+        setList({ phase: "unavailable" })
       } else {
-        setError("Couldn’t load approval requests. Try refreshing.")
+        setList({ phase: "failed" })
       }
     } finally {
       lock.current = false
-      setLoading(false)
     }
   }, [])
 
@@ -169,15 +170,17 @@ export function GithubConsentPanel({ disabled, name }: Props) {
     }
   }
 
-  if (!available) return null
+  if (list.phase === "unavailable") return null
+  const loading = list.phase === "loading"
+  const loadError = list.phase === "failed" ? "Couldn’t load approval requests. Try refreshing." : ""
   const blocked = disabled || loading || Boolean(pending)
   function handleDecide(requestId: string, action: ConsentAction) { void decide(requestId, action) }
   return <div className="agent-name github-consent">
     <h3>Repository inspection approvals</h3>
     <p>Allow <strong>{name}</strong> to inspect one connected repository’s metadata once. Each approval is one use,
       expires automatically and never reveals the GitHub credential. A connection change or disconnect cancels it.</p>
-    <PanelBody items={items} loading={loading} pending={pending} confirmRevoke={confirmRevoke} blocked={blocked}
-      notice={notice} error={error} onDecide={handleDecide} onConfirm={setConfirmRevoke} />
+    <PanelBody items={list.items} loading={loading} pending={pending} confirmRevoke={confirmRevoke} blocked={blocked}
+      notice={notice} error={loadError || error} onDecide={handleDecide} onConfirm={setConfirmRevoke} />
     <div className="agent-name-actions">
       <Button size="sm" variant="ghost" pending={loading} pendingLabel="Refreshing…" isDisabled={disabled || Boolean(pending)}
         onPress={() => void load()}>Refresh approvals</Button>
