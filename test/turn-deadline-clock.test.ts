@@ -5,7 +5,7 @@ import { ConversationBudgetReservations, type ConversationBudgetReservationsOpti
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import {
   advanceTurnDeadlineClock as advance, bindTurnDeadlineClock as bind, loadTurnDeadlineClock as load,
-  resolveDispatchDeadline, TURN_DEADLINE_CLOCK_KEY as key,
+  recordTurnWait, resolveDispatchDeadline, TURN_DEADLINE_CLOCK_KEY as key,
   type TurnDeadlineBinding, type TurnDeadlineSample,
 } from "../src/conversation/turn-deadline-clock"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -454,5 +454,44 @@ it.each(["reset", "delete", "discard"])("%s keeps unresolved evidence and clears
     expect((await cleanup()).status).toBe(200)
     expect(await storage.get(key)).toBeUndefined()
     expect(await storage.get(key + ":other")).toBe("unrelated")
+  })
+})
+
+it("records only ordered dispatch receipts and recovers overlapping waits after eviction", async () => {
+  const first = await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, store } = await start(instance, storage)
+    await store.patch({ sessionID: "session-a" })
+    const event = {
+      dispatch: binding, sessionID: "session-a", sequence: 1, atMs: binding.runStartedAt + 5,
+      requestID: "permission", kind: "approval", action: "open",
+    }
+    expect(await recordTurnWait(storage, { ...event, sessionID: "session-b" })).toBeUndefined()
+    expect(await recordTurnWait(storage, { ...event, dispatch: { ...binding, reservationID: "old" } })).toBeUndefined()
+    expect(await recordTurnWait(storage, event)).toMatchObject({ version: 1, openApprovals: 1 })
+    const question = { ...event, requestID: "form", kind: "question", sequence: 2, atMs: event.atMs + 2 }
+    expect(await recordTurnWait(storage, question)).toMatchObject({ version: 2, openQuestions: 1 })
+    return { event, question }
+  })
+  await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_, { storage }) => {
+    const { event, question } = first
+    const close = { ...event, sequence: 3, action: "close", atMs: event.atMs + 4 }
+    const before = await load(storage, event.dispatch)
+    await storage.put(key, { ...before, history: { sessionID: event.sessionID, changes: before?.history?.changes.slice(1) } })
+    expect(await load(storage, event.dispatch)).toBeUndefined()
+    expect(await recordTurnWait(storage, close)).toBeUndefined()
+    await storage.put(key, before)
+    expect(await recordTurnWait(storage, event)).toEqual(before)
+    for (const bad of [{ sequence: 4 }, { sequence: 2 }, { action: "open" }, { requestID: "missing" },
+      { kind: "question" }, { atMs: event.atMs }]) {
+      await expect(recordTurnWait(storage, { ...close, ...bad })).rejects.toThrow()
+    }
+    expect(await load(storage, event.dispatch)).toEqual(before)
+    expect(await recordTurnWait(storage, close)).toMatchObject({ completedWaitMs: 0, openApprovals: 0 })
+    const finish = { ...question, sequence: 4, action: "close", atMs: event.atMs + 9 }
+    const done = await recordTurnWait(storage, finish)
+    expect(done).toMatchObject({ completedWaitMs: 9, version: 4, openQuestions: 0 })
+    expect(await recordTurnWait(storage, finish)).toEqual(done)
+    await expect(recordTurnWait(storage, { ...event, sequence: 5, atMs: finish.atMs })).rejects.toThrow()
   })
 })
