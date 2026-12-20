@@ -1,3 +1,4 @@
+import type { ArchiveObject } from "./archive-repository"
 import { brokerAccess, brokerModel, eligibleBroker } from "../provider-channel/broker"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { StartupContext } from "./startup-context"
@@ -170,7 +171,7 @@ export class ConversationReadiness {
     await this.options.store.patch({ sourceRestoreFailure: undefined })
   }
 
-  private async restoreWorkspaceArchive(control: ContainerPort, archive: R2ObjectBody, query: string): Promise<number> {
+  private async restoreWorkspaceArchive(control: ContainerPort, archive: ArchiveObject, query: string): Promise<number> {
     const workspace = await this.options.checkpoints.decryptBody(archive.body, archive.customMetadata?.encrypted === "1", archive.customMetadata)
     const startedAt = Date.now()
     const restored = await control.fetch("http://container/restore" + query, {

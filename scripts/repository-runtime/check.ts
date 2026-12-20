@@ -1,3 +1,4 @@
+import type { TrustedVerifierIdentity } from "../../bench/hybrid/authority/reader"
 import { generateKeyPairSync, sign } from "node:crypto"
 import { strict as assert } from "node:assert"
 import { lstat, readdir, readFile, rm, writeFile } from "node:fs/promises"
@@ -208,8 +209,10 @@ export async function independentChecker() {
   const { x } = pair.publicKey.export({ format: "jwk" })
   assert(x)
   const publicKey = Buffer.from(x, "base64url").toString("hex")
+  const identity: TrustedVerifierIdentity = Object.freeze({ checker, publicKey, status: "active" })
   return {
-    pin: { checker, publicKey },
+    identity,
+    pin: { checker: identity.checker, publicKey: identity.publicKey },
     async inspect(input: CheckerInspection) {
       const { completed } = input
       const proof = await inspectPatch({ ...input, checker })

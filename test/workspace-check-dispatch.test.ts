@@ -4,14 +4,14 @@ import worker from "../src/index"
 import type { Env } from "../src/env"
 import type { Conversation } from "../src/conversation"
 import { ConversationStore } from "../src/state"
-import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH, workspaceCheckObjectOID } from "../src/workspace-check-snapshot"
+import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../src/workspace-check-snapshot"
+import { checkedSource } from "./helpers/checked-source"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import { workspaceCheckRequestFrom, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import type { WorkspaceReview } from "../src/workspace-review"
 import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { parseWorkspacePatch } from "../src/workspace-patch"
-import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
-import { workspaceCheckRequestID } from "../src/conversation/workspace-check-dispatcher"
+import { workspaceCheckRequestID, type ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
 import { OperatorNativeCheckGrantDenied } from "../src/conversation/native-check-grants"
 import type { WorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { runtimeCache } from "./helpers/runtime-cache"
@@ -29,23 +29,12 @@ const channel = "CARFINTEST"
 const config = { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: "linux/amd64", CHECK_RUNNER_TIMEOUT_MS: "1000", CHECK_SLACK_CHANNEL_ID: channel }
 const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" }
 const enc = new TextEncoder()
-const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
 async function hash(value: string): Promise<string> { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("") }
 function api(path: string, method = "GET", body?: unknown, auth = headers, extra: Partial<Env> = {}) {
   return worker.fetch(new Request(`https://harness.test/api/check-collector/${path}`, { method, headers: auth,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), { ...env, ...config, ...extra } as Env, { waitUntil() {} } as unknown as ExecutionContext)
 }
 function dispatcher(instance: Conversation): ConversationWorkspaceCheckDispatcher { return Reflect.get(instance, "checkDispatcher") }
-async function checkedSource(content: string) {
-  const blob = enc.encode(content), blobOID = await workspaceCheckObjectOID("blob", blob, "SHA-1")
-  const prefix = enc.encode("100644 file.txt\0"), tree = new Uint8Array(prefix.length + 20)
-  tree.set(prefix); tree.set(Uint8Array.from(blobOID.match(/../g)!, value => parseInt(value, 16)), prefix.length)
-  const treeOID = await workspaceCheckObjectOID("tree", tree, "SHA-1")
-  const commit = enc.encode(`tree ${treeOID}\nauthor Fixture <f@example.invalid> 1 +0000\ncommitter Fixture <f@example.invalid> 1 +0000\n\nfixture\n`)
-  const commitOID = await workspaceCheckObjectOID("commit", commit, "SHA-1")
-  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", commit: commitOID, tree: treeOID,
-    objects: [{ oid: commitOID, type: "commit", contentBase64: b64(commit) }, { oid: treeOID, type: "tree", contentBase64: b64(tree) }, { oid: blobOID, type: "blob", contentBase64: b64(blob) }] }
-}
 async function fixture(instance: Conversation, state: DurableObjectState, atBase = false) {
   Object.assign(Reflect.get(instance, "env"), config)
   const store = new ConversationStore(state.storage)
@@ -271,6 +260,13 @@ describe("trusted workspace check dispatch", () => {
       expect(saved.notification).toEqual({ status: "not_requested", attempts: 0, nextAttemptAt: expect.any(Number) })
       expect(f.schedules()).toBe(0)
       expect(f.messages).toEqual([])
+      for (const row of [first, saved]) {
+        const foreign = crypto.randomUUID()
+        await state.storage.put("workspaceCheckExecution:" + foreign, row)
+        await expect(f.service.get(foreign)).rejects.toThrow("CHECK_REQUEST_CONFLICT")
+        await expect(f.service.status()).rejects.toThrow("CHECK_REQUEST_CONFLICT")
+        await state.storage.delete("workspaceCheckExecution:" + foreign)
+      }
     })
   })
 
