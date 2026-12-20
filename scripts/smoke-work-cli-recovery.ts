@@ -120,9 +120,12 @@ function runtimeFixture() {
     throw new Error(`Unexpected synthetic runtime request ${pathname}`)
   }
   let provisioning: ReturnType<typeof delegationGuest> | undefined
-  async function control(pathname: string): Promise<Response> {
+  async function provisionAfterCallerExit() {
     if (delegated && !await allowStart.promise) throw new Error("Caller did not finish")
     if (nativeGuest) guest = await (provisioning ??= delegationGuest())
+  }
+  async function control(pathname: string): Promise<Response> {
+    await provisionAfterCallerExit()
     if (pathname === "/status") return Response.json(guest ? await guest.status() : { initialized: true })
     if (pathname === "/start") {
       starts++
