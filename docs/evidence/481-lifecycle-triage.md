@@ -37,7 +37,7 @@ Two blockers dominate every remaining kind:
 | `checkpoint:retry` | `processCheckpointRetry`: retry encrypted workspace/state archive to R2 after `checkpointPending` with bounded backoff. | Refused: `dependency-blocked` (no trusted retry producer/store). | Portable checkpoint store/key custody, trusted retry producer, #456 durability, #458 atomic claim/ack; #487 helper unregistered. | Duplicate/partial archives, key mismatch, retry loops, data loss. | **Later slice after #456/#458; never derive a token from a marker.** |
 | `legacy:bootstrap` | Worker v1 alarm marker migration: rehydrate local jobs; sealed consumes marker once without work. | Refused: `host-only`; marker-only test proves no schedule/claim. | None portable: standalone has no legacy Worker alarm/migration marker. | Marker could be mistaken for authority/token. | **Explicit permanent refusal for standalone; keep Worker-only migration.** |
 | `lease:renew` | `processLeaseRenew`: quota-aware container lease renew/adopt/release with idle-close scheduling. | Refused: `host-only` (no standalone container lease). | Portable container/lease authority and renewal host binding; #456 authority. | Unbounded renewal, quota bypass, pinned slot. | **Host/Worker-only until portable supervisor/lease host exists.** |
-| `container:idle` | `idleClose.run`: quiescence proof, encrypted checkpoint, stop, lease release after idle deadline. | Refused: `host-only`; disposable health listener prerequisite only. | Portable container lifecycle, quiescence proof, shutdown, checkpoint and lease integration. | High: data loss, leaked processes or leases. | **Host/Worker-only until supervisor/checkpoint/lease are ported.** |
+| `container:idle` | `idleClose.run`: quiescence proof, encrypted checkpoint, stop, lease release after idle deadline. | Refused: `host-only` (no managed container idle close). | Portable container lifecycle, quiescence proof, shutdown, checkpoint and lease integration. | High: data loss, leaked processes or leases. | **Host/Worker-only until supervisor/checkpoint/lease are ported.** |
 | `check:notify` | `checkDispatcher.notify`: deliver workspace-check result notifications via Slack outbox. | Refused: `delivery-unported`. | Standalone workspace-check host, durable outbox/ack, Slack notify host; #458/#456. | Duplicate or missing notifications. | **Later slice (group B) after #458 with local recorder.** |
 | `reply:deliver` | `finalReplies.deliver` + `automations.deliverPending`: Slack final-reply and automation delivery outbox. | Refused: `delivery-unported` (standalone HTTP has no Slack host). | Standalone Slack transport/outbox with persisted delivery receipts, idempotency, #458/#456. | Duplicate Slack messages or lost replies. | **Later slice (group B) after #458 and Slack host.** |
 | `workspace:sync` | `workspaceSync.automatic`: keep-synced branch sync through bound repo, GitHub token and warm runtime control. | Refused: `delivery-unported`. | Bound repo/sync settings, GitHub credential host, controlled workspace/Stow sync, #458/#456. | Unauthorized push or conflicting remote head. | **Later slice (group B) after workspace/credential host; local recorder only.** |
@@ -76,6 +76,32 @@ Two blockers dominate every remaining kind:
    `harness-feedback:verify`; requires #160 terminal-state truth, portable
    provider/credential hosts and bounded retry/no-starvation proofs.
 
+## #487 · Disposable service prerequisite for `container:idle`
+
+The installed [controller](../../scripts/standalone-install/host.ts) drains
+maintenance, closes Fetch and releases its instance lock on shutdown. The
+[managed importer](../../scripts/serve-workspace-import.ts) also owns a Git
+proxy, database and persistent Stow child. Neither is an idle-close target.
+[Worker idle close](../../src/conversation/idle-close.ts) additionally needs a
+native generation, runtime quiescence, checkpoint and confirmed lease release.
+
+[Opt-in local control](../../scripts/standalone-idle-service.ts) creates only a
+fresh loopback health listener using the install listener and unconfigured
+Fetch adapter. It accepts no process, endpoint or shutdown callback. An already
+bound workspace and embedded empty idle session are required. The workspace
+checkpoint guard checks pending effects; additional rows or unfamiliar state
+fail closed. The listener has no native client, runtime data or session routes.
+
+Arming starts a monotonic quiet interval. A request or another transaction on
+the same ledger (even another scope or a rolled-back write) invalidates it.
+The host invokes the returned check after the deadline. It repeats the bound
+read and starts graceful listener stop without yielding after the final veto.
+Only successful shutdown returns the service ID, generation and turn identity.
+The proof and result are local to that instance, not durable receipts.
+[Isolated probes](../../tests/standalone-idle-service.test.ts) exercise traffic,
+queued writes during the final check, unresolved effects and cold reopen.
+No scheduler, deployed host, process recovery or native stop is qualified.
+
 ## Local verification
 
 All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-triage`:
@@ -102,29 +128,3 @@ All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-t
   durability authority.
 - Standalone `recovery:wake` covers dispatched observation/reconciliation, not
   the Worker's separate stale-admission recovery branch.
-
-### #487 · Disposable service prerequisite for `container:idle`
-
-The installed [controller](../../scripts/standalone-install/host.ts) drains
-maintenance, closes Fetch and releases its instance lock on shutdown. The
-[managed importer](../../scripts/serve-workspace-import.ts) also owns a Git
-proxy, database and persistent Stow child. Neither is an idle-close target.
-[Worker idle close](../../src/conversation/idle-close.ts) additionally needs a
-native generation, runtime quiescence, checkpoint and confirmed lease release.
-
-[Opt-in local control](../../scripts/standalone-idle-service.ts) creates only a
-fresh loopback health listener using the install listener and unconfigured
-Fetch adapter. It accepts no process, endpoint or shutdown callback. An already
-bound workspace and embedded empty idle session are required. The workspace
-checkpoint guard checks pending effects; additional rows or unfamiliar state
-fail closed. The listener has no native client, runtime data or session routes.
-
-Arming starts a monotonic quiet interval. A request or another transaction on
-the same ledger (even another scope or a rolled-back write) invalidates it.
-The host invokes the returned check after the deadline. It repeats the bound
-read and starts graceful listener stop without yielding after the final veto.
-Only successful shutdown returns the service ID, generation and turn identity.
-The proof and result are local to that instance, not durable receipts.
-[Isolated probes](../../tests/standalone-idle-service.test.ts) exercise traffic,
-queued writes during the final check, unresolved effects and cold reopen.
-No scheduler, deployed host, process recovery or native stop is qualified.
