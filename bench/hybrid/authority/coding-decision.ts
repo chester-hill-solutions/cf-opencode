@@ -1,4 +1,4 @@
-import { digest } from "../../../integrations/harness/objective-git"
+import { createHash } from "node:crypto"
 import { inspectCoding } from "./reader"
 
 // Synthetic role assignment, supplied independently of the retained coding rows.
@@ -21,7 +21,7 @@ export function reviewCodingEvidence(selection: Selection, currentReviewer: () =
   }
   return async (captured: Uint8Array, read: () => Promise<Evidence>) => {
     authorize()
-    const patch = digest(captured)
+    const patch = createHash("sha256").update(captured).digest("hex")
     const observed = await read()
     if (observed.witness !== witness || observed.revision !== revision || !criteria || observed.criteria !== criteria ||
       observed.executor !== executor || patch !== observed.patch) throw new Error("Evidence changed")
