@@ -162,9 +162,9 @@ function waitingRetryOwner(state: ConversationState, retry: StandaloneSessionWak
 // Only the opening sweep knows the previous local admission lock has retired.
 // Restore the phase atomically with reading the retry; its token and deadline
 // still govern dispatch. A dispatched prompt belongs to receipt recovery.
-export function startupWakes(storage: ConversationTransactionStorage) {
+export function startupWakes(storage: ConversationTransactionStorage, checkpoint = false) {
   return storage.transaction(async tx => {
-    const pending = await standaloneSessionJobs(tx).pending()
+    const pending = await standaloneSessionJobs(tx, checkpoint).pending()
     const retry = pending.find(wake => wake.kind === "admission:retry")
     if (!retry || !await embeddedOwner(tx)) return pending
     const store = new ConversationStore(tx)
@@ -174,8 +174,8 @@ export function startupWakes(storage: ConversationTransactionStorage) {
   })
 }
 
-export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake) {
-  return await embeddedOwner(tx) && standaloneSessionJobs(tx).current(due)
+export async function currentWake(tx: KeyValueStorage, due: StandaloneSessionWake, checkpoint = false) {
+  return await embeddedOwner(tx) && standaloneSessionJobs(tx, checkpoint).current(due)
 }
 
 export type ReservedDispatch = ReturnType<typeof guardedDispatch>

@@ -27,8 +27,28 @@ This is a workspace-only logical set (16 objects, 1 MiB aggregate backup limit,
 2 MiB encrypted object cap). It is not a split runtime/session checkpoint.
 No key is exported or persisted by the writer. The test retains its generated
 key in process across database reopen. Independent key recovery, host-selected
-source/key provisioning, quota, durable retry production and dispatch remain
-open. `checkpoint:retry` stays unsupported.
+source/key provisioning and quota remain open.
+
+### Configured checkpoint retry
+
+Only a trusted admission host with a `checkpointRetry` binding can call
+`checkpointRetry().schedule(at)`, `cancel()` and `status()`. Supply the same
+conversation, request UUID, bound turn, workspace pin, source, key and private
+archive on reopen. A wake carries only epoch, request ID and deadline. It
+cannot authorize a different operation. Without the binding the host refuses
+the capability and leaves its wake untouched.
+
+The timer and startup sweep use the same handler. The ledger counts each
+attempt before I/O. Receipt publication and wake removal commit together.
+After a lost reply, the handler verifies the original immutable object before
+considering another upload. A final read-only archive check can recover the
+third attempt without a fourth upload. Exhaustion retains the prior receipt.
+The Worker shares the three-attempt limit and 30-second delay; its split
+archive, quota handling and physical alarm are separate.
+
+Local evidence: `bun test tests/standalone-checkpoint*.test.ts` and
+`bun run test:workers test/checkpoint-manager.test.ts`. The host tests use
+SQLite reopen and controlled time, not process death or production activation.
 
 ## Reproduce from frozen root and runtime dependencies
 
@@ -77,7 +97,7 @@ The five-renewal receipt limit is specific to standalone pre-acknowledgement
 recovery. It is not a cutoff for observing a running provider turn.
 
 **Standalone capability limit:** only `admission:retry`, `turn:observe`
-and `recovery:wake` are supported. The [policy](../../src/conversation/job-policies.ts)
+and `recovery:wake` are supported by default. The [policy](../../src/conversation/job-policies.ts)
 refuses `checkpoint:retry`, `legacy:bootstrap`, `lease:renew`, `container:idle`,
 `check:notify`, `reply:deliver`, `workspace:sync`, `automation:run`,
 `github-review:run` and `harness-feedback:verify`. **Bootstrap is unacknowledged.**

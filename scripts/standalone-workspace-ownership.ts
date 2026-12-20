@@ -172,13 +172,32 @@ async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: W
   return owner
 }
 
+/** Reopen only the original operation, never replace a newer turn binding. */
+export async function resumeWorkspaceBinding(tx: Tx, fence: StandaloneLedgerFence, turn: WorkspaceOwnershipTurn) {
+  const owner = await requireOwner(tx, fence)
+  const previous = parseBinding(await tx.get(WORKSPACE_OWNERSHIP_BINDING_KEY))
+  if (owner.state !== "active" || !previous || !sameTurn(previous, checkedTurn(turn)) ||
+    previous.generation > fence.generation ||
+    (previous.generation === fence.generation && previous.ownerNonce !== fence.ownerNonce)) {
+    throw new WorkspaceOwnershipBindingError()
+  }
+  if (previous.generation !== fence.generation) {
+    await tx.put(WORKSPACE_OWNERSHIP_BINDING_KEY, { ...previous, ...fence, boundAt: Date.now() })
+  }
+}
+
+export async function assertWorkspaceBinding(tx: Tx, fence: StandaloneLedgerFence, turn: WorkspaceOwnershipTurn) {
+  const owner = await requireBinding(tx, fence, turn)
+  if (owner.state !== "active") throw new WorkspaceOwnershipBindingError()
+}
+
 /** Check the existing binding inside the same scoped transaction as the write.
  * This never acquires ownership or binds a turn on behalf of the caller. */
 export function boundWorkspaceTransaction(handle: StandaloneConversationStorage, fence = handle.fence) {
   return async <T>(turn: WorkspaceOwnershipTurn, generation: string, current: () => boolean,
     run: (tx: StandaloneConversationTransaction) => Promise<T>) => handle.transaction(async tx => {
-    const owner = await requireBinding(tx, fence, turn)
-    if (owner.state !== "active" || generation !== String(fence.generation)) throw new WorkspaceOwnershipBindingError()
+    await assertWorkspaceBinding(tx, fence, turn)
+    if (generation !== String(fence.generation)) throw new WorkspaceOwnershipBindingError()
     return run(tx)
   }, current, fence)
 }

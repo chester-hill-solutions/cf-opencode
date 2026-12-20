@@ -537,4 +537,31 @@ describe("ConversationCheckpoints publication fence", () => {
     expect(result.state?.checkpointPending).toBeUndefined()
     expect(result.state?.checkpointKey).toContain("/workspace-")
   })
+
+  it("abandons after three durable checkpoint retries, retaining the prior archive", async () => {
+    const stub = env.CONVERSATION.getByName("C1:checkpoint-retry-cap")
+    await runInDurableObject(stub, async (_, runtime) => {
+      const store = new ConversationStore(runtime.storage)
+      await store.patch({ phase: "idle", checkpointPending: true, checkpointKey: "prior" })
+      const deadlines: number[] = []
+      let cancellations = 0
+      const options = managerOptions(runtime, "retry-cap", {
+        getControl: async () => { throw new Error("offline") },
+        schedule: async at => { deadlines.push(at) },
+      })
+      options.retry.cancel = async () => { cancellations++ }
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const before = Date.now()
+        await new ConversationCheckpoints(options).retry()
+        expect((await store.get()).checkpointAttempts).toBe(attempt)
+        expect(deadlines.at(-1)).toBeGreaterThanOrEqual(before + 30_000)
+      }
+      await new ConversationCheckpoints(options).retry()
+      const after = await store.get()
+      expect(after.checkpointKey).toBe("prior")
+      expect(after.checkpointPending).toBeUndefined()
+      expect(deadlines).toHaveLength(3)
+      expect(cancellations).toBe(1)
+    })
+  }, 30_000)
 })

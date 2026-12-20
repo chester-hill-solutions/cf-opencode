@@ -7,6 +7,7 @@ import { decideWakeFence } from "../src/conversation/dispatcher"
 import type { StandaloneLedgerFence } from "./standalone-ledger-owner"
 import { openStandaloneWorkspaceLedger } from "./standalone-workspace-ledger"
 
+type WakeIndexKind = SupportedSessionJobKind | "checkpoint:retry"
 const WAKE_INDEX_PREFIX = "wakeIndex:"
 export const STANDALONE_WAKE_INDEX_MAX_ENTRIES = 256
 export const STANDALONE_WAKE_TOKEN_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -25,7 +26,7 @@ export class StandaloneWakeIndexOverflowError extends Error {
 export interface StandaloneWakeIndexEntry {
   readonly version: 1
   readonly conversationHash: string
-  readonly kind: SupportedSessionJobKind
+  readonly kind: WakeIndexKind
   readonly token: string
   readonly time: number
   readonly generation: number
@@ -72,7 +73,7 @@ function validHash(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
 }
 
-function parseWakeIndexKey(key: string): { hash: string; kind: SupportedSessionJobKind } {
+function parseWakeIndexKey(key: string): { hash: string; kind: WakeIndexKind } {
   const rest = key.startsWith(WAKE_INDEX_PREFIX) ? key.slice(WAKE_INDEX_PREFIX.length) : ""
   const hash = rest.slice(0, 64)
   const kind = rest.slice(65)
@@ -80,7 +81,7 @@ function parseWakeIndexKey(key: string): { hash: string; kind: SupportedSessionJ
     throw new Error("Invalid standalone wake index key")
   }
   const jobKind = kind as ConversationJobKind
-  if (!isSupportedSessionJobKind(jobKind)) throw new Error("Unsupported standalone wake index kind")
+  if (!isSupportedSessionJobKind(jobKind) && jobKind !== "checkpoint:retry") throw new Error("Unsupported standalone wake index kind")
   return { hash, kind: jobKind }
 }
 
@@ -98,7 +99,7 @@ function entryRecord(raw: unknown): Record<string, unknown> {
   return value
 }
 
-function validEntryIdentity(value: Record<string, unknown>, hash: string, kind: SupportedSessionJobKind): boolean {
+function validEntryIdentity(value: Record<string, unknown>, hash: string, kind: WakeIndexKind): boolean {
   return value.version === 1 && value.conversationHash === hash && value.kind === kind &&
     validStandaloneWakeToken(value.token) && validTime(value.time)
 }
@@ -116,7 +117,7 @@ function parseWakeIndexEntry(key: string, raw: unknown): StandaloneWakeIndexEntr
 }
 
 function indexEntry(input: {
-  fence: StandaloneLedgerFence; hash: string; kind: SupportedSessionJobKind; token: string; time: number
+  fence: StandaloneLedgerFence; hash: string; kind: WakeIndexKind; token: string; time: number
 }): StandaloneWakeIndexEntry {
   return {
     version: 1, conversationHash: input.hash, kind: input.kind, token: input.token, time: input.time,
@@ -127,7 +128,7 @@ function indexEntry(input: {
 export function createWakeIndexWriter(transaction: IndexTransaction, hash: string, fence: StandaloneLedgerFence): StandaloneWakeIndexWriter {
   return {
     async write({ kind, token, time }) {
-      if (!isSupportedSessionJobKind(kind)) throw new Error("Unsupported standalone wake index kind")
+      if (!isSupportedSessionJobKind(kind) && kind !== "checkpoint:retry") throw new Error("Unsupported standalone wake index kind")
       const key = wakeIndexKey(hash, kind)
       const existing = await transaction.get<unknown>(key)
       if (existing === undefined) {
@@ -164,11 +165,27 @@ function missingLedger(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT"
 }
 
+export function validCheckpointPayload(payload: unknown, time: number): payload is { claimID: string; epoch: number; dueAt: number } {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
+  const value = payload as Record<string, unknown>
+  return Object.keys(value).sort().join(",") === "claimID,dueAt,epoch" &&
+    Number.isSafeInteger(value.epoch) && (value.epoch as number) > 0 &&
+    validStandaloneWakeToken(value.claimID) &&
+    value.dueAt === time
+}
+
+function wakeMatchesEntry(wake: Record<string, unknown>, entry: StandaloneWakeIndexEntry): boolean {
+  return wake.version === 1 && wake.kind === entry.kind && wake.fn === conversationJobDescriptor(entry.kind).fn &&
+    wake.token === entry.token && wake.time === entry.time
+}
+
 function indexedWakeMatches(raw: unknown, entry: StandaloneWakeIndexEntry): boolean {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false
   const wake = raw as Record<string, unknown>
-  return wake.version === 1 && wake.kind === entry.kind && wake.fn === conversationJobDescriptor(entry.kind).fn &&
-    wake.token === entry.token && wake.time === entry.time
+  const matches = wakeMatchesEntry(wake, entry)
+  if (!matches || entry.kind !== "checkpoint:retry") return matches
+  if (!validCheckpointPayload(wake.payload, entry.time)) throw new Error("Invalid standalone checkpoint retry wake")
+  return true
 }
 
 function authorizedHashes(keys: readonly string[] | undefined): Map<string, string> | undefined {
@@ -227,7 +244,7 @@ export async function scanStandaloneWakeIndex(options: WakeIndexScanOptions): Pr
 
 export interface DiscoveredStandaloneWake {
   readonly conversationKey: string
-  readonly kind: SupportedSessionJobKind
+  readonly kind: WakeIndexKind
   readonly dueAt: number
 }
 

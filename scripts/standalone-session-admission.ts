@@ -9,11 +9,13 @@ import { ConversationMessagePipeline } from "../src/conversation/message-pipelin
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
-  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
-  recoverObservation, retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
+  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
+  recoverObservation, retryAdmission, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
-import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
+import type { CheckpointRetryBinding, CheckpointRetryControl } from "./standalone-checkpoint-binding"
+import { checkpointRetryHost } from "./standalone-checkpoint-retry"
+import { sessionWakeLoop } from "./standalone-session-wake-scheduler"
 import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
 import { createNativeStoragePorts } from "./standalone-native-storage"
@@ -43,9 +45,6 @@ import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
 import { parseNativeCheckGrant } from "../src/conversation/requests"
 import { CHECK_UUID } from "../src/workspace-check-dispatch"
-
-/** Look at the durable wake table at the product poll cadence. */
-const WAKE_INTERVAL_MS = 1_000
 
 export interface StandaloneOpenCodeAdmissionPort {
   createSession(input: { directory: string; title: string }): Promise<{ id: string }>
@@ -80,6 +79,7 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  checkpointRetry?: CheckpointRetryBinding
   /** Trusted host only: current verified Stow identity and immutable authorized plan. */
   authorizePodman?: PodmanAuthorization
   /** Opt-in local native writer; no native authority exists unless the trusted host supplies both components. */
@@ -103,6 +103,7 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  checkpointRetry(): CheckpointRetryControl
   providerDispatch(): StandaloneProviderDispatch | undefined
   /** Handles only ordinary HTTP queue messages. All other capabilities are refused before writes. */
   message(input: unknown): Promise<Response>
@@ -336,9 +337,8 @@ type Activation = {
 const activations = new Map<string, Activation>()
 
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
-  return a.workspaceDirectory === b.workspaceDirectory && a.openCode === b.openCode && a.settings === b.settings &&
-    a.observation === b.observation && a.beforeDispatch === b.beforeDispatch && a.recovery === b.recovery &&
-    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter && a.authorizePodman === b.authorizePodman
+  return (["checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
+    "recovery", "delivery", "queueLimit", "nativeWriter", "authorizePodman"] as const).every(key => a[key] === b[key])
 }
 
 export async function openStandaloneSessionAdmission(
@@ -626,7 +626,13 @@ async function createSessionHost(
     nextLookup = Date.now() + 5_000
     return resumeReserved(dispatch)
   }
+  const checkpoint = options.checkpointRetry && checkpointRetryHost({
+    handle, ownership, conversationID: options.conversationID, current: () => !state.closed,
+    blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
+    arm: () => { void scanWakes("sweep").catch(() => {}) },
+  }, options.checkpointRetry)
   const dispatchWake = async (due: StandaloneSessionWake): Promise<boolean> => {
+    if (due.kind === "checkpoint:retry") return checkpoint ? checkpoint.dispatch(due) : false
     if (due.kind === "admission:retry") return admissionWake(due)
     // A dispatched turn's recovery wake asks for the same reconciliation as
     // observation; standalone has no separate stale-admission recovery yet.
@@ -634,54 +640,15 @@ async function createSessionHost(
     return observationWake(due)
   }
   const shutdown = new AbortController()
-  const canDispatch = (due: StandaloneSessionWake) => storage.transaction(tx => currentWake(tx, due))
-  const actionable = (due: StandaloneSessionWake) => Boolean(observer) || due.kind === "admission:retry"
-  async function processWake(due: StandaloneSessionWake): Promise<boolean> {
-    if (!await canDispatch(due) || shutdown.signal.aborted) return false
-    return dispatchWake(due)
-  }
-  async function drainDueWakes(pending: StandaloneSessionWake[], scan: WakeScan): Promise<boolean> {
-    let progressed = false
-    for (const due of pending) {
-      if (!actionable(due)) continue
-      if (due.time > Date.now() || shutdown.signal.aborted) break
-      if (await processWake(due)) progressed = true
-      if (scan === "once") break
-    }
-    return progressed
-  }
-  let scheduler: WakeScheduler
-  async function armNextWake(): Promise<void> {
-    if (observer) { scheduler.armWake(WAKE_INTERVAL_MS); return }
-    const remaining = await sessionJobs.pending()
-    const next = remaining.find(due => actionable(due))
-    scheduler.armWake(next === undefined ? undefined : Math.max(WAKE_INTERVAL_MS, next.time - Date.now()))
-  }
-  async function runWakes(scan: WakeScan): Promise<boolean> {
-    const pending = await (scan === "startup" ? startupWakes(storage) : sessionJobs.pending())
-    const progressed = await drainDueWakes(pending, scan)
-    await armNextWake()
-    return !state.closed && progressed
-  }
-  scheduler = createWakeScheduler(runWakes, {
-    intervalMs: WAKE_INTERVAL_MS,
-    aborted: () => shutdown.signal.aborted,
-    closed: () => state.closed,
-    onStartupError: () => { state.closed = true },
-  })
-  const scanWakes = scheduler.scanWakes
-  const wakeOnce = () => scanWakes("once")
-  const startup = scanWakes("startup")
-  function stopWakes() {
-    shutdown.abort()
-    scheduler.stop()
-  }
-  async function suspendWakes(): Promise<void> {
-    stopWakes()
-    await scheduler.suspend()
-  }
+  const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes } = sessionWakeLoop(
+    storage, dispatchWake, shutdown, { state, observer: Boolean(observer), checkpoint: Boolean(checkpoint) },
+  )
   return {
     isLive: () => !state.closed,
+    checkpointRetry() {
+      if (!checkpoint) throw new StandaloneCapabilityUnsupportedError("checkpoint:retry")
+      return checkpoint.control
+    },
     providerDispatch: provider.current,
     recordNativeCreate: nativeLifecycle.recordNativeCreate,
     discoverNativeCreate: nativeLifecycle.discoverNativeCreate,

@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
-import { isAbsolute, relative, resolve } from "node:path"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { dirname, isAbsolute, relative, resolve } from "node:path"
 import ts from "typescript"
 import { sourceEdges } from "./edges"
 
@@ -109,6 +109,20 @@ export function scan(root: string, profile: Profile, files = entries[profile]) {
   return { errors, count }
 }
 
+// Pre-authored declarations are inputs, not TypeScript emit targets. Stage
+// them unchanged so both the edge scan and isolated consumer check them.
+function stageDeclaration(program: ts.Program, source: ts.SourceFile, outDir: string, file: string) {
+  if (source.isDeclarationFile) {
+    const target = resolve(outDir, file)
+    mkdirSync(dirname(target), { recursive: true })
+    copyFileSync(source.fileName, target)
+    return target
+  }
+  const result = program.emit(source)
+  if (result.emitSkipped || result.diagnostics.length) throw new Error("Admission declaration emit failed: " + file)
+  return resolve(outDir, file.replace(/\.ts$/, ".d.ts"))
+}
+
 // Emit only files reached through the public declarations. Emitting the entire
 // implementation graph would also publish private Worker adapters.
 function emitPublic(root: string, outDir: string, roots: string[]) {
@@ -120,10 +134,8 @@ function emitPublic(root: string, outDir: string, roots: string[]) {
   const pending = new Set(roots)
   for (const file of pending) {
     const source = program.getSourceFile(resolve(root, file))
-    if (!source || source.isDeclarationFile) throw new Error("Missing admission source: " + file)
-    const result = program.emit(source)
-    if (result.emitSkipped || result.diagnostics.length) throw new Error("Admission declaration emit failed: " + file)
-    const emitted = resolve(outDir, file.replace(/\.ts$/, ".d.ts"))
+    if (!source || !inside(file) || !checkoutFile(root, source.fileName)) throw new Error("Missing admission source: " + file)
+    const emitted = stageDeclaration(program, source, outDir, file)
     for (const { specifier } of sourceEdges(emitted)) {
       if (!specifier.startsWith(".")) continue
       const target = resolveEdge(root, file, specifier)

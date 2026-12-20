@@ -12,12 +12,13 @@ import type { StandaloneConversationStorage, StandaloneConversationTransaction }
 import { PODMAN_CREATE_INTENT } from "./standalone-native-lifecycle"
 import type { StandaloneLedgerFence } from "./standalone-workspace-ledger"
 import { requirePendingIndex, WORKSPACE_LIFECYCLE_PENDING_INDEX_PREFIX } from "./standalone-workspace-lifecycle"
-import { boundWorkspaceTransaction, type WorkspaceOwnershipTurn } from "./standalone-workspace-ownership"
+import { assertWorkspaceBinding, boundWorkspaceTransaction, type WorkspaceOwnershipTurn } from "./standalone-workspace-ownership"
+import { conversationScopeHash, STANDALONE_WAKE_TOKEN_PATTERN } from "./standalone-session-wake-index"
 
 export const CHECKPOINT_RECEIPT_KEY = "standalone:workspace-checkpoint:v1"
 const MAX_BYTES = 2 * 1024 * 1024 // #465 logical set (1 MiB), base64, JSON and ABO1 framing
 type Archive = Pick<ArchiveRepository, "put" | "get" | "head">
-type Receipt = { checkpoint: WorkspaceCheckpoint; key: string; version: string; size: number }
+export type Receipt = { checkpoint: WorkspaceCheckpoint; key: string; version: string; size: number }
 
 function digest(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest("hex")
@@ -52,7 +53,7 @@ export function standaloneCheckpointArchive(storage: StandaloneConversationStora
   }
 }
 
-interface Capture {
+export interface Capture {
   handle: StandaloneConversationStorage
   fence: StandaloneLedgerFence
   turn: WorkspaceOwnershipTurn
@@ -80,50 +81,96 @@ async function requireQuiet(tx: StandaloneConversationTransaction, sessionID: st
   }
 }
 
-async function verifyStored(archive: Archive, receipt: Receipt, key: CryptoKey) {
-  const head = await archive.head(receipt.key)
-  if (head?.key !== receipt.key || head.size !== receipt.size) throw new Error("Archive head mismatch")
-  const object = await archive.get(receipt.key)
+function validSize(size: number) {
+  return Number.isSafeInteger(size) && size > 0 && size <= MAX_BYTES
+}
+
+async function readVerified(archive: Archive, objectKey: string, checkpoint: WorkspaceCheckpoint, key: CryptoKey): Promise<Receipt | undefined> {
+  const head = await archive.head(objectKey)
+  if (!head) return undefined
+  if (head.key !== objectKey || !validSize(head.size)) {
+    throw new Error("Archive head mismatch")
+  }
+  const object = await archive.get(objectKey)
   if (!object) throw new Error("Archive object missing")
-  if (object.key !== receipt.key || object.size !== receipt.size || object.version !== receipt.version) {
+  if (object.key !== objectKey || object.size !== head.size) {
     await object.body.cancel()
     throw new Error("Archive object mismatch")
   }
-  const data = await readBoundedResponseBytes(new Response(object.body), receipt.size, 5000)
-  if (data.length !== receipt.size || digest(data) !== receipt.version) throw new Error("Archive bytes differ")
+  const data = await readBoundedResponseBytes(new Response(object.body), head.size, 5000)
+  if (data.length !== head.size || digest(data) !== object.version) throw new Error("Archive bytes differ")
+  const version = object.version
   const restored = await decryptBytes(data, key)
-  await verifyWorkspaceSnapshot(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(restored)), receipt.checkpoint)
+  await verifyWorkspaceSnapshot(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(restored)), checkpoint)
+  return { checkpoint, key: objectKey, size: data.length, version }
 }
 
-function requireAuthorization(key: CryptoKey, current: () => boolean) {
+export function requireCheckpointAuthorization(key: CryptoKey, current: () => boolean) {
   if (!current() || key.extractable || key.algorithm.name !== "AES-GCM" ||
     !("length" in key.algorithm) || key.algorithm.length !== 256) throw new Error("Checkpoint authorization unavailable")
 }
 
-/** Offline workspace-only publication. Hold the scoped SQLite writer fence across
- * the bounded local copy; an interrupted copy can orphan only a fresh archive key. */
-export async function writeStandaloneCheckpoint(input: Capture): Promise<Receipt> {
-  const { handle, archive, source, key, current } = input
-  const { workspaceID, revisionID, sha256 } = input.checkpoint
-  const checkpoint = { workspaceID, revisionID, sha256 }
+/** A retry uses one immutable archive key. A failed PUT response is not proof of absence. */
+type CaptureMode = "fresh" | "retry" | "reconcile"
+async function captureObject(input: Capture, objectKey: string, mode: CaptureMode) {
+  const { archive, key, checkpoint } = input
+  if (mode !== "fresh") {
+    const existing = await readVerified(archive, objectKey, checkpoint, key)
+    if (existing) return existing
+    if (mode === "reconcile") throw new Error("Checkpoint attempts exhausted")
+  }
+  return upload(input, objectKey, mode)
+}
+
+async function upload(input: Capture, objectKey: string, mode: CaptureMode) {
+  const { archive, source, key, current, checkpoint } = input
+  const snapshot = await exportWorkspaceObjects(source, checkpoint.revisionID, checkpoint.workspaceID)
+  await verifyWorkspaceSnapshot(snapshot, checkpoint)
+  const data = await encryptBytes(new TextEncoder().encode(JSON.stringify(snapshot)), key)
+  if (data.length > MAX_BYTES || !current()) throw new Error("Checkpoint capture refused")
+  const expected = digest(data)
+  try { await archive.put(objectKey, data) }
+  catch (error) {
+    if (mode === "fresh") throw error
+    const existing = await readVerified(archive, objectKey, checkpoint, key)
+    if (!existing) throw error
+    return existing
+  }
+  const stored = await readVerified(archive, objectKey, checkpoint, key)
+  if (stored?.version !== expected) throw new Error("Archive bytes differ")
+  return stored
+}
+
+async function publish(tx: StandaloneConversationTransaction, input: Capture, suffix: string, mode: CaptureMode) {
+  const { source, key, current, checkpoint } = input
+  requireCheckpointAuthorization(key, current)
+  await requireQuiet(tx, input.turn.sessionID)
+  const prior = await tx.get<Receipt>(CHECKPOINT_RECEIPT_KEY)
+  if (prior !== undefined && prior.checkpoint.workspaceID !== checkpoint.workspaceID) throw new Error("Workspace identity mismatch")
+  if ((await readWorkspaceHead(source)).revisionID !== checkpoint.revisionID) throw new Error("Workspace head changed")
+  const receipt = await captureObject(input, `workspace/${checkpoint.workspaceID}/${suffix}`, mode)
+  if (!current() || (await readWorkspaceHead(source)).revisionID !== checkpoint.revisionID) throw new Error("Workspace head changed")
+  await tx.put(CHECKPOINT_RECEIPT_KEY, receipt)
+  return receipt
+}
+
+/** The caller owns the scoped wake transaction; receipt and acknowledgement commit together. */
+export async function writeStandaloneCheckpointInTransaction(
+  tx: StandaloneConversationTransaction, input: Capture, request: { operationID: string; conversationID: string; mode: "retry" | "reconcile" },
+): Promise<Receipt> {
+  const { operationID, conversationID, mode } = request
+  if (!STANDALONE_WAKE_TOKEN_PATTERN.test(operationID)) throw new TypeError("Invalid checkpoint request")
+  await assertWorkspaceBinding(tx, input.fence, input.turn)
+  return publish(tx, input, `${conversationScopeHash(conversationID)}/${operationID}`, mode)
+}
+
+/** Offline workspace-only publication, independent of the retry queue. */
+export function writeStandaloneCheckpoint(input: Capture): Promise<Receipt> {
+  const { handle, current } = input
   const turn = { ...input.turn }
   const fence = { ...input.fence }
-  const bound = boundWorkspaceTransaction(handle, fence)
-  return bound(turn, String(fence.generation), current, async tx => {
-    requireAuthorization(key, current)
-    await requireQuiet(tx, turn.sessionID)
-    const prior = await tx.get<Receipt>(CHECKPOINT_RECEIPT_KEY)
-    if (prior !== undefined && prior.checkpoint.workspaceID !== workspaceID) throw new Error("Workspace identity mismatch")
-    if ((await readWorkspaceHead(source)).revisionID !== revisionID) throw new Error("Workspace head changed")
-    const snapshot = await exportWorkspaceObjects(source, revisionID, workspaceID)
-    await verifyWorkspaceSnapshot(snapshot, checkpoint)
-    const data = await encryptBytes(new TextEncoder().encode(JSON.stringify(snapshot)), key)
-    if (data.length > MAX_BYTES || !current()) throw new Error("Checkpoint capture refused")
-    const receipt = { checkpoint, key: `workspace/${workspaceID}/${crypto.randomUUID()}`, size: data.length, version: digest(data) }
-    await archive.put(receipt.key, data)
-    await verifyStored(archive, receipt, key)
-    if ((await readWorkspaceHead(source)).revisionID !== revisionID) throw new Error("Workspace head changed")
-    await tx.put(CHECKPOINT_RECEIPT_KEY, receipt)
-    return receipt
-  })
+  const { workspaceID, revisionID, sha256 } = input.checkpoint
+  const capture = { ...input, turn, fence, checkpoint: { workspaceID, revisionID, sha256 } }
+  return boundWorkspaceTransaction(handle, fence)(turn, String(fence.generation), current,
+    tx => publish(tx, capture, crypto.randomUUID(), "fresh"))
 }

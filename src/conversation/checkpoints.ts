@@ -1,3 +1,4 @@
+import { CHECKPOINT_RETRY_LIMIT, CHECKPOINT_RETRY_MS } from "./lifecycle-handlers"
 import { archiveKeyRing, configuredMasters, selectArchiveKey } from "./archive-keys"
 import { archiveMetadata } from "../archive-metadata"
 import { archiveKeyId } from "../vault"
@@ -28,8 +29,6 @@ export class StorageQuotaRefusedError extends Error {
   }
 }
 
-const CHECKPOINT_RETRY_MS = 30_000
-const CHECKPOINT_RETRY_LIMIT = 3
 const CHECKPOINT_KEEP = 5
 /** Archiving a large bound workspace legitimately takes minutes. */
 const CHECKPOINT_ARCHIVE_TIMEOUT_MS = 600_000
