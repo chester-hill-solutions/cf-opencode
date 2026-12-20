@@ -63,7 +63,9 @@ async function completion() {
   const sequence = checkLog(resumed, { sessionID, id, scenario: "replay" })
   assert.deepEqual(resumed, await snapshot(client, sessionID))
   const history = await client.session.context({ sessionID }) as MessageInfo[]
-  assert.ok(history[0] && history[1] && sequence[cursor])
+  assert.ok(history[0])
+  assert.ok(history[1])
+  assert.ok(sequence[cursor])
   assert.equal(history[0].id, id)
   assert.equal(history[1].id, sequence[cursor].assistantMessageID)
   if (!isSettled(history) || latestAssistantReply(history) !== marker || JSON.stringify(history).includes(secret) || calls !== 1) throw new Error()
