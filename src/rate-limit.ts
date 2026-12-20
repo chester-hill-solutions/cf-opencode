@@ -66,8 +66,8 @@ export function rateLimitExceeded(): Response {
 export async function enforceRateLimit(
   binding: RateLimitBinding | undefined,
   request: Request,
-  scope: string,
-  actor?: Caller,
+  ...[scope, actor]: [scope: `auth:${string}` | "provider" | "signup"] |
+    [scope: "messages" | "branch-mcp" | "harness-feedback", actor: Caller]
 ): Promise<Response | undefined> {
   if (!binding) return undefined
   const callerKey = actor ? "actor:v1:" + await sha256Hex(JSON.stringify(identity(actor))) : clientKey(request)

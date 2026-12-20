@@ -28,7 +28,7 @@ describe("clientKey", () => {
 
 describe("enforceRateLimit", () => {
   test("fails open when no binding is configured", async () => {
-    expect(await enforceRateLimit(undefined, request({}), "messages")).toBeUndefined()
+    expect(await enforceRateLimit(undefined, request({}), "provider")).toBeUndefined()
   })
 
   test("keys the limiter by scope and client", async () => {
@@ -41,9 +41,9 @@ describe("enforceRateLimit", () => {
     }
 
     expect(
-      await enforceRateLimit(binding, request({ "cf-connecting-ip": "203.0.113.9" }), "messages"),
+      await enforceRateLimit(binding, request({ "cf-connecting-ip": "203.0.113.9" }), "provider"),
     ).toBeUndefined()
-    expect(keys).toEqual(["messages:203.0.113.9"])
+    expect(keys).toEqual(["provider:203.0.113.9"])
   })
 
   test("authenticated callers sharing an IP exhaust independent buckets", async () => {
@@ -96,7 +96,7 @@ describe("enforceRateLimit", () => {
     const response = await enforceRateLimit(
       binding,
       request({ "cf-connecting-ip": "203.0.113.9" }),
-      "messages",
+      "messages", { kind: "operator" },
     )
 
     expect(response?.status).toBe(429)
