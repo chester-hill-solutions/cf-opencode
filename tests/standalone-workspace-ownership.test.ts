@@ -21,6 +21,7 @@ import {
 } from "../scripts/standalone-workspace-lifecycle"
 import { StandaloneLedgerStaleGenerationError } from "../scripts/standalone-workspace-ledger"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
+import type { ConversationState } from "../src/conversation-state"
 import type { SettingsReservationStorage } from "../src/settings-reservations"
 import type { SettingsHandle } from "../src/vault"
 import {
@@ -419,6 +420,7 @@ test("standalone admission lazily records generation-bound turn ownership and di
   const sessionID = "ses_ownership_fixture"
   const messages: unknown[] = []
   const promptIDs: string[] = []
+  let duringContext: (() => Promise<void>) | undefined
   let settingsLedger: Opened | undefined
   let host: StandaloneSessionAdmission | undefined
   let inspector: Opened | undefined
@@ -441,7 +443,10 @@ test("standalone admission lazily records generation-bound turn ownership and di
       openCode: {
         async createSession() { return { id: sessionID } },
         async getSession(id: string) { return { id } },
-        async context() { return messages },
+        async context() {
+          await duringContext?.()
+          return messages
+        },
         async prompt(id: string, text: string, input: { id: string }) {
           promptIDs.push(input.id)
           messages.push({ id: input.id, type: "user", text })
@@ -468,6 +473,23 @@ test("standalone admission lazily records generation-bound turn ownership and di
     const owner = await inspector.transaction(tx => tx.get<{ generation: number; ownerNonce: string; state: string }>(WORKSPACE_LIFECYCLE_OWNER_KEY))
     expect(owner).toEqual({ generation: fence.generation, ownerNonce: fence.ownerNonce, state: "active" })
     expect(await inspector.transaction(tx => tx.get(WORKSPACE_OWNERSHIP_BINDING_KEY))).toBeUndefined()
+    const { storage } = inspector
+    const original = await storage.get<ConversationState>("state")
+    if (!original?.turnID) throw new Error("missing active turn")
+    duringContext = async () => {
+      await storage.put("state", {
+        ...original,
+        turns: original.turns?.map(turn => turn.id === original.turnID
+          ? { ...turn, cancellation: { requested: true, observedStop: false, settled: false } }
+          : turn),
+      })
+    }
+    expect(await host.activeToolOwner({ sessionID, messageID: "assistant-ownership", callID: "call-cancelled" })).toBeUndefined()
+    const cancelled = await storage.get<ConversationState>("state")
+    expect(cancelled?.turns?.find(turn => turn.id === original.turnID)?.cancellation?.requested).toBe(true)
+    expect(await storage.get(WORKSPACE_OWNERSHIP_BINDING_KEY)).toBeUndefined()
+    duringContext = undefined
+    await storage.put("state", original)
     const toolOwner = await host.activeToolOwner({ sessionID, messageID: "assistant-ownership", callID: "call-1" })
     expect(toolOwner).toEqual({ operationID: reservationID, reservationID, sessionID, turnID: body.turn.id })
     const binding = await inspector.transaction(tx => tx.get<Record<string, unknown>>(WORKSPACE_OWNERSHIP_BINDING_KEY))
