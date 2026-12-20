@@ -10,6 +10,7 @@ const productFiles = [
   "scripts/standalone-conversation-storage.ts",
   "scripts/standalone-workspace-lifecycle.ts",
   "scripts/standalone-workspace-ownership.ts",
+  "scripts/standalone-native-storage.ts",
   "scripts/standalone-session-admission.ts",
   "scripts/standalone-session-wake-scheduler.ts",
   "scripts/standalone-session-recovery.ts",
