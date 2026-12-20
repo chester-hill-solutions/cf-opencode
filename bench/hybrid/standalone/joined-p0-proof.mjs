@@ -105,10 +105,10 @@ async function readJoinedReceipt(authority, identity, binding, pin, access) {
   const authorizeRead = () => {
     if (!access.reviewer || access.reviewer === identity.agentID || access.principal !== access.reviewer || access.currentReviewer() !== access.reviewer ||
         access.scope !== identity.key) throw new Error("Evidence read denied")
+    requireVerifier(pin, access.verifier())
   }
   authorizeRead()
   const operationID = identity.turnID + ":patch_contract"
-  requireVerifier(pin, access.verifier())
   const operation = await authority.readOperationReceipt(operationID, identity.key)
   authorizeRead()
   assert.equal(operation.settled, true)
@@ -436,6 +436,15 @@ export async function runJoinedP0Proof() {
       },
     }), /Evidence read denied/)
     currentEvidenceReader = reviewSelection.reviewer
+    await assert.rejects(read(reviewSelection.reviewer, identity.key, {
+      ...authority,
+      async getEffect(...args) {
+        const effect = await authority.getEffect(...args)
+        currentVerifier = { ...verifier, status: "revoked" }
+        return effect
+      },
+    }), /Verifier revoked/)
+    currentVerifier = verifier
     const { operation, selection, source, check, costUSD } = retained
     assert.equal(backup.checkpoint.revisionID, selection.revisionID)
     assert.notEqual(later, selection.revisionID)
