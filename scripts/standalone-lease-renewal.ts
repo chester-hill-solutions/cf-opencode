@@ -1,3 +1,4 @@
+import { requireUnretiredScope } from "./standalone-disposable-fence"
 import { z } from "zod"
 import { isConversationLeaseRecord } from "../src/conversation/lease-state"
 import { prepareLifecycleJob } from "../src/conversation/lifecycle-handlers"
@@ -52,7 +53,10 @@ export function standaloneLeaseRenewal(handle: StandaloneConversationStorage, bi
   const current = settingsActivationCurrent(activation, conversationID)
   const receiptKey = "standalone:lease-renew:v1:receipt:" + pin.requestID
   const run = boundWorkspaceTransaction(handle)
-  const transaction = <T>(work: (tx: Tx) => Promise<T>) => run(pin.turn, String(handle.fence.generation), current, work)
+  const transaction = <T>(work: (tx: Tx) => Promise<T>) => run(pin.turn, String(handle.fence.generation), current, async tx => {
+    await requireUnretiredScope(tx)
+    return work(tx)
+  })
 
   async function read(tx: Tx) {
     const saved = await tx.get<Receipt>(receiptKey)

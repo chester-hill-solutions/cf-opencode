@@ -1,3 +1,4 @@
+import { requireUnretiredScope } from "./standalone-disposable-fence"
 import { identity, operation, type Operation, type CheckpointRetryBinding, type CheckpointRetryControl } from "./standalone-checkpoint-binding"
 import { z } from "zod"
 import { CHECKPOINT_RETRY_LIMIT, CHECKPOINT_RETRY_MS, prepareLifecycleJob } from "../src/conversation/lifecycle-handlers"
@@ -30,6 +31,7 @@ function checkedIdentity(binding: CheckpointRetryBinding, scope: string) {
 }
 
 async function readState(tx: Tx, sessionID: string) {
+  await requireUnretiredScope(tx)
   const state = await tx.get<ConversationState>("state")
   if (!isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY)) ||
     !state || state.sessionID !== sessionID || state.lifecycleJobsSealed || await tx.get("lifecycleJobsSealed")) {

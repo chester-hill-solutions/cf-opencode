@@ -6,8 +6,8 @@ import { requireIdleScope } from "./standalone-idle-scope"
 import { podmanIdentity } from "./standalone-native-lifecycle"
 import { watchLedgerActivity } from "./standalone-workspace-ledger"
 import { boundWorkspaceTransaction, type WorkspaceOwnershipTurn } from "./standalone-workspace-ownership"
+import { admissionActive, DISPOSABLE_STOP_KEY as key } from "./standalone-disposable-fence"
 
-const key = "standalone:disposable-stop:v1"
 const identity = podmanIdentity.extend({ startedAt: z.iso.datetime({ offset: true }) })
 const observation = identity.extend({ status: z.enum(["running", "exited"]), running: z.boolean(), exitCode: z.int() })
 const receipt = z.strictObject({
@@ -59,11 +59,11 @@ export function disposableSupervisor(handle: StandaloneConversationStorage, bind
   }
 
   async function stop() {
-    if (!gate.idle || current() !== true || quiescent() !== true) return "blocked" as const
+    if (admissionActive(handle) || !gate.idle || current() !== true || quiescent() !== true) return "blocked" as const
     const epoch = gate.activityEpoch
     let quiet = watchLedgerActivity(handle.fence)
     const live = () => gate.activityEpoch === epoch && !gate.exclusivePending && current() === true && quiet()
-    const safe = () => workload.disposable === true && matches(workload.identity) && quiescent() === true && live()
+    const safe = () => !admissionActive(handle) && workload.disposable === true && matches(workload.identity) && quiescent() === true && live()
     return gate.exclusive(async () => {
       if (!safe()) return "blocked" as const
       const pending = bound(turn, pin.generation, safe, async tx => {

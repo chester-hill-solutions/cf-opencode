@@ -1,3 +1,7 @@
+import { openAdmission } from "./fixtures/standalone-admission"
+import { fixture as checkpointFixture } from "./fixtures/standalone-checkpoint"
+import { setup as leaseFixture } from "./fixtures/standalone-lease"
+import { requireQuiet, writeStandaloneCheckpoint } from "../scripts/standalone-checkpoint"
 import { expect, test } from "bun:test"
 import { RuntimeUseGate } from "../src/conversation/runtime-gate"
 import { sessionJobPolicies } from "../src/conversation/job-policies"
@@ -100,6 +104,7 @@ test.each(["timeout", "lost", "wrong exit", "still running"])("owned supervisor 
   exit.resolve()
   expect(await supervisor.stop()).toBe("unknown")
   await f.handle.close()
+  await expect(openAdmission(f.root, f.handle.scopeID, {})).rejects.toThrow("Disposable scope is retired")
   const next = await f.open()
   try {
     const owner = await openStandaloneWorkspaceOwnership(next)
@@ -128,4 +133,78 @@ test("owned supervisor cannot act on a late inspection or an unresolved scope", 
   expect(await second.supervisor.stop()).toBe("unknown")
   expect(second.state.inspections).toBe(0)
   expect(second.state.requests).toBe(0)
+})
+
+test("an active admission host vetoes disposal before intent even through a second SQLite handle", async () => {
+  await using f = await fixture()
+  const { supervisor, state, exit } = setup(f)
+  const host = await openAdmission(f.root, f.handle.scopeID, {})
+  try {
+    await host.startup
+    expect(await supervisor.stop()).toBe("blocked")
+    expect(await f.handle.storage.get(key)).toBeUndefined()
+    expect(state.inspections).toBe(0)
+  } finally { await host.close() }
+  state.after = async () => { state.exited = true; exit.resolve() }
+  expect(await supervisor.stop()).toBe("exited")
+  await expect(openAdmission(f.root, f.handle.scopeID, {})).rejects.toThrow("Disposable scope is retired")
+  expect(state.requests).toBe(1)
+})
+
+test("a committed stop fences racing admission before the private request and on cold reopen", async () => {
+  await using f = await fixture()
+  const { supervisor, state } = setup(f)
+  const reading = Promise.withResolvers<void>()
+  const resume = Promise.withResolvers<void>()
+  state.before = async () => { reading.resolve(); await resume.promise }
+  const stopped = supervisor.stop()
+  await reading.promise
+  try {
+    await expect(openAdmission(f.root, f.handle.scopeID, {})).rejects.toThrow("Disposable scope is retired")
+  } finally { resume.resolve() }
+  expect(await stopped).toBe("unknown")
+  expect(state.requests).toBe(0)
+  await f.handle.close()
+  await expect(openAdmission(f.root, f.handle.scopeID, {})).rejects.toThrow("Disposable scope is retired")
+  expect(await health(f.service.origin)).toBe("ok")
+})
+
+test("even a malformed stop blocks preparation only for its own scope", async () => {
+  await using f = await fixture()
+  await f.handle.storage.put(key, false)
+  await expect(openAdmission(f.root, f.handle.scopeID, {})).rejects.toThrow("Disposable scope is retired")
+  const other = await openAdmission(f.root, "sibling", {})
+  try { await other.startup; expect(other.isLive()).toBe(true) } finally { await other.close() }
+  await expect(f.handle.transaction(tx => requireQuiet(tx, turn.sessionID))).rejects.toThrow("Disposable scope is retired")
+})
+
+test.each(["sessionJob:checkpoint:retry", "sessionJob:lease:renew", "containerLease", "nativeWriterHost:v1:child"])(
+  "a pending %s prevents claiming the disposable scope", async row => {
+    await using f = await fixture()
+    const { supervisor, state } = setup(f)
+    await f.handle.storage.put(row, { outcome: "unknown" })
+    expect(await supervisor.stop()).toBe("unknown")
+    expect(await f.handle.storage.get(key)).toBeUndefined()
+    expect(state.inspections).toBe(0)
+    expect(state.requests).toBe(0)
+  })
+
+test("retired scopes cannot renew a lease or publish a configured workspace archive", async () => {
+  const lease = await leaseFixture()
+  try {
+    const before = lease.rows()
+    await lease.host.handle.storage.put(key, { outcome: "unknown" })
+    await expect(lease.host.renew()).rejects.toThrow("Disposable scope is retired")
+    expect(lease.rows()).toEqual(before)
+    expect(lease.updates()).toBe(0)
+  } finally { await lease.close() }
+
+  await checkpointFixture(async input => {
+    let puts = 0
+    await input.handle.storage.put(key, { outcome: "unknown" })
+    await expect(writeStandaloneCheckpoint({
+      ...input, archive: { ...input.archive, async put() { puts++ } },
+    })).rejects.toThrow("Disposable scope is retired")
+    expect(puts).toBe(0)
+  })
 })

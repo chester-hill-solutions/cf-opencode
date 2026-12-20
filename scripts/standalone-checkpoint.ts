@@ -1,3 +1,4 @@
+import { requireUnretiredScope } from "./standalone-disposable-fence"
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import { decryptBytes, encryptBytes } from "../src/archive-crypto"
@@ -71,6 +72,7 @@ function idle(state: ConversationState | undefined, sessionID: string) {
 }
 
 export async function requireQuiet(tx: StandaloneConversationTransaction, sessionID: string) {
+  await requireUnretiredScope(tx)
   const state = await tx.get<ConversationState>("state")
   if (!idle(state, sessionID)) throw new Error("Workspace is not idle")
   await requirePendingIndex(tx)
