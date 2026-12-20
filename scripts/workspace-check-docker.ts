@@ -21,7 +21,12 @@ export interface DockerResult {
   stdoutBytes: number
   stderrBytes: number
 }
-export interface DockerOptions { timeoutMs: number; input?: string; inputStream?: ReadableStream<Uint8Array>; retainedOutput?: { stdoutPath: string; stderrPath: string } }
+export interface DockerOptions {
+  timeoutMs: number
+  input?: string
+  inputStream?: ReadableStream<Uint8Array>
+  retainedOutput?: string
+}
 export type DockerRunner = (args: string[], options: DockerOptions) => Promise<DockerResult>
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
 const text = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)
@@ -49,9 +54,13 @@ async function sendDockerInput(sink: Bun.FileSink | number | undefined, stream?:
   }
 }
 
-async function retainedFile(paths: DockerOptions["retainedOutput"], stdout: boolean) {
-  if (!paths) return undefined
-  return open(stdout ? paths.stdoutPath : paths.stderrPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW)
+async function retainedFile(directory: string | undefined, stream: string) {
+  if (!directory) return undefined
+  return open(join(directory, stream + ".stream"), fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW)
+}
+
+async function markOverflow(directory: string | undefined, stream: string, before: number, after: number) {
+  if (directory && before <= CAPTURE_LIMIT && after > CAPTURE_LIMIT) await atomicJSON(directory, stream + ".overflow", true)
 }
 
 /** Only Docker client configuration is inherited; no host variables enter Linux. */
@@ -72,7 +81,8 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
     const collect = async (stream: ReadableStream<Uint8Array>, sink: typeof stdout) => {
       const reader = stream.getReader()
       readers.push(reader)
-      const file = await retainedFile(options.retainedOutput, sink === stdout)
+      const name = sink === stdout ? "stdout" : "stderr"
+      const file = await retainedFile(options.retainedOutput, name)
       try {
         for (;;) {
           const part = await reader.read()
@@ -84,6 +94,7 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
             await file?.writeFile(piece)
             await file?.sync()
           }
+          await markOverflow(options.retainedOutput, name, sink.bytes - part.value.byteLength, sink.bytes)
           if (sink.bytes > OBSERVED_LIMIT) { outputExceeded = true; killClient(); break }
         }
       } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); await file?.close() }
@@ -283,6 +294,10 @@ export interface WorkspaceCheckRetainedOutput {
   stdout: Uint8Array
   stderr: Uint8Array
   cursors: WorkspaceCheckByteCursors
+  streams: {
+    stdout: { truncation: "proven" | "unknown"; eof: false }
+    stderr: { truncation: "proven" | "unknown"; eof: false }
+  }
 }
 
 function validOffset(start: number, size: number) {
@@ -327,7 +342,20 @@ export async function resumeWorkspaceCheckOutput(directory: string, expected: Wo
       privateBytes(join(directory, "stdout.stream"), CAPTURE_LIMIT, saved.stdout),
       privateBytes(join(directory, "stderr.stream"), CAPTURE_LIMIT, saved.stderr),
     ])
-    return { source: "retained", stdout, stderr, cursors: { stdout: saved.stdout + stdout.length, stderr: saved.stderr + stderr.length } }
+    const overflow = async (stream: "stdout" | "stderr") => {
+      try {
+        const evidence = await privateBytes(join(directory, stream + ".overflow"), 128)
+        if (text(evidence) !== "true\n") throw new Error("Invalid overflow evidence")
+        return "proven" as const
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return "unknown" as const
+        throw error
+      }
+    }
+    const [stdoutOverflow, stderrOverflow] = await Promise.all([overflow("stdout"), overflow("stderr")])
+    return { source: "retained", stdout, stderr,
+      cursors: { stdout: saved.stdout + stdout.length, stderr: saved.stderr + stderr.length },
+      streams: { stdout: { truncation: stdoutOverflow, eof: false }, stderr: { truncation: stderrOverflow, eof: false } } }
   } catch { return { source: "unavailable", outcome: "unknown" } }
 }
 
@@ -411,7 +439,7 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
     journal.phase = "start_requested"; await atomicJSON(directory, "journal.json", journal)
     execution = await docker(["start", "--attach", "--interactive", createdID], { timeoutMs: request.timeoutMs,
       input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}}`,
-      retainedOutput: { stdoutPath: join(directory, "stdout.stream"), stderrPath: join(directory, "stderr.stream") } })
+      retainedOutput: directory })
     const inspection = json(await docker(["inspect", createdID], { timeoutMs: 10000 }))
     const state = object(inspected(inspection, createdID).State)
     if (execution.timedOut) outcome = "timeout"
