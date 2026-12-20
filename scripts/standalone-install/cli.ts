@@ -38,9 +38,11 @@ async function operate(command: string, root: string) {
   if (command !== "check" && command !== "inspect") throw new Error("Unknown operation")
   const report = await inspectInstall(root)
   if (!report.ok) process.exitCode = 1
-  if (!report.ok || command === "inspect") return report
+  if (command === "inspect") return report
+  const check = { ...report, signatureStatus: "not_checked" }
+  if (!report.ok) return check
   await requireExecutable(join(root, "current"))
-  return { ...report, version: INSTALL_VERSION, ...await checkHost(join(root, "state")) }
+  return { ...check, version: INSTALL_VERSION, ...await checkHost(join(root, "state")) }
 }
 
 async function start() {
