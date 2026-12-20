@@ -20,6 +20,7 @@ import { conversationKey, type AgentRef } from "../../src/tenancy"
 import plugin from "../../runtime/opencode/agent-capabilities/server.ts"
 import { agentSettingsName } from "../../src/vault"
 import { browser, browserRequest } from "./agent-switch"
+import { deferred } from "./delegation-fixture"
 import { client, fakeGithub } from "./agent-github-fixture"
 
 const ORIGIN = "https://app.test"
@@ -227,22 +228,28 @@ function consentReceiptFromMessage(message: string): string {
   return receiptId
 }
 
-function firstDispatchBarrier() {
-  let markDispatched!: () => void
-  let unblock!: () => void
-  const dispatched = new Promise<void>(resolve => { markDispatched = resolve })
-  const blocked = new Promise<void>(resolve => { unblock = resolve })
-  let first = true
-  return {
-    dispatched,
-    release: () => unblock(),
-    beforeReply: async () => {
-      if (!first) return
-      first = false
-      markDispatched()
-      await blocked
-    },
+async function overlappingUses<T>(github: ReturnType<typeof fakeGithub>, use: () => Promise<T>) {
+  const entered = deferred()
+  const release = deferred()
+  const original = github.beforeReply
+  github.beforeReply = async () => {
+    github.beforeReply = original
+    entered.resolve()
+    await release.promise
   }
+  const first = use()
+  let pending: T
+  try {
+    await Promise.race([
+      entered.promise,
+      first.then(() => { throw new Error("Consent use finished before GitHub dispatch") }),
+    ])
+    pending = await use()
+  } finally {
+    github.beforeReply = original
+    release.resolve()
+  }
+  return { completed: await first, pending }
 }
 
 export function registerGithubConsentTests(environment: Environment, login: () => Promise<Login>) {
@@ -462,30 +469,19 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        const barrier = firstDispatchBarrier()
-        github.beforeReply = barrier.beforeReply
-        const firstUse = (async () => {
+        const use = async () => {
           const response = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
           return { status: response.status, body: await response.json<Record<string, unknown>>() }
-        })()
-        let pending: { status: number; body: Record<string, unknown> } | undefined
-        try {
-          await barrier.dispatched
-          const response = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
-          pending = { status: response.status, body: await response.json<Record<string, unknown>>() }
-        } finally {
-          barrier.release()
         }
-        const completed = await firstUse
-        expect(pending?.status).toBe(202)
-        expect(pending?.body.outcome).toBe("uncertain")
+        const { completed, pending } = await overlappingUses(github, use)
+        expect(pending.status).toBe(202)
+        expect(pending.body.outcome).toBe("uncertain")
         expect(completed.status).toBe(200)
         expect(completed.body.accessible).toBe(true)
-        expect(completed.body.receiptId).toBe(pending?.body.receiptId)
+        expect(completed.body.receiptId).toMatch(/^att_/)
+        expect(completed.body.receiptId).toBe(pending.body.receiptId)
         expect(github.calls).toHaveLength(before + 1)
-        const replay = await tool(env, key, { action: "use", requestId, operationId: "op-concurrent" })
-        expect(replay.status).toBe(200)
-        expect(await replay.json()).toEqual(completed.body)
+        expect(await use()).toEqual(completed)
         expect(github.calls).toHaveLength(before + 1)
         const after = await browserList(app)
         expect(after.items[0]).toMatchObject({ requestId, attemptState: "succeeded", leaseState: "consumed", receiptId: completed.body.receiptId, unresolved: false })
@@ -630,21 +626,12 @@ export function registerGithubConsentTests(environment: Environment, login: () =
         await abortDurable(env.CONVERSATION.getByName(key))
         await abortDurable(brokerStub(env, owner))
         await storeControl(env, key)
-        const barrier = firstDispatchBarrier()
-        github.beforeReply = barrier.beforeReply
-        const firstUse = consent.tool.execute({ action: "use", requestId }, {})
-        let pending: Awaited<typeof firstUse> | undefined
-        try {
-          await barrier.dispatched
-          pending = await consent.tool.execute({ action: "use", requestId }, {})
-        } finally {
-          barrier.release()
-        }
-        const completed = await firstUse
-        expect(pending?.content).toContain("outcome is uncertain")
+        const use = () => consent.tool.execute({ action: "use", requestId }, {})
+        const { completed, pending } = await overlappingUses(github, use)
+        expect(pending.content).toContain("outcome is uncertain")
         expect(completed.content).toContain("succeeded")
         const receiptId = consentReceiptFromMessage(completed.content)
-        expect(consentReceiptFromMessage(pending?.content ?? "")).toBe(receiptId)
+        expect(consentReceiptFromMessage(pending.content)).toBe(receiptId)
         expect(github.calls).toHaveLength(before + 1)
         const replay = await consent.tool.execute({ action: "use", requestId }, {})
         expect(replay.content).toContain("succeeded")
