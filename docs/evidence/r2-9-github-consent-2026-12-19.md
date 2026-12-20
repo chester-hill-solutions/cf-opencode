@@ -8,6 +8,22 @@
   browser routes, agent tool and generic GitHub credential use unchanged/default off.
 - **Local checks only.** No production rollout or live provider qualification.
 
+## Agent workflow
+
+With the pilot enabled, only a namespaced conversation already allowed by
+`AGENT_TOOLS_CONVERSATIONS` receives the runtime opt-in on container startup.
+The tool requires the existing agent tool origin and scoped token. Registration
+does not probe the host or grant permission. The host checks access on each call.
+
+1. The owner sends a message in the signed-in Work conversation.
+2. The agent calls `github_repository_inspection` with action `request` and
+   repository `owner/name`. The host creates the request ID.
+3. The owner reviews the repository in Settings → GitHub and allows once or denies.
+4. The agent checks `status` with the request ID, then calls `use` if approved.
+   The request ID is the default idempotency key. Check status after an unknown
+   outcome; do not repeat the provider operation. Use `release` to cancel or
+   relinquish unused access. The owner can revoke unused approval in Settings.
+
 ## Implementation
 
 - **Contract and host boundary:** `src/agent-credential-consent.ts` defines strict
@@ -44,6 +60,12 @@
   renders nothing.
 
 ## Local verification
+
+[Initial PR CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50571316973)
+stopped at the #482 workflow inventory. Registered the consent tool and agent/owner
+routes, added inventory mutations, and verified the scoped edit smoke on both
+workerd and Bun locally. The runtime suite passed 62 tests. The workflow,
+portability, startup and work register suite passed 121 tests.
 
 | Check | Result |
 | --- | --- |

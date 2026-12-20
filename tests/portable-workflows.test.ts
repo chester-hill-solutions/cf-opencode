@@ -14,6 +14,8 @@ function change(file: string, token: string, replacement: string): Read {
 }
 
 const mutations = [
+  ["runtime/opencode/agent-capabilities/credential-consent-spec.ts", 'name: "github_repository_inspection"', 'name: "other_inspection"', "tool:other_inspection"],
+  ["src/agent-credential-consent.ts", '"/api/agent/credential-consent"', '"/api/agent/new-consent"', "agent:/api/agent/new-consent"],
   ["src/conversation/workspace-file-tools.ts", 'discard: "workspace_discard_edit"', 'discard: "workspace_erase_edit"', "tool:workspace_erase_edit"],
   ["src/branch-status-app.ts", 'server.registerResource("branch-status"', 'server.registerResource("unreviewed"', "resource:unreviewed"],
   ["src/workspace-team-route.ts", '"GET members":', '"GET guests": "guests", "GET members":', "GET:/api/workspace/guests"],
