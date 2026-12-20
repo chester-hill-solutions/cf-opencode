@@ -45,7 +45,7 @@ export class AmbiguousPodmanInventory extends Error {}
 export function singlePodmanID(output: string) {
   const ids = output.split("\n").map(id => containerID.parse(id))
   if (new Set(ids).size > 1) throw new AmbiguousPodmanInventory("Multiple Podman candidates")
-  if (ids.length !== 1) throw new Error("Repeated Podman inventory row")
+  if (ids.length !== 1 || !ids[0]) throw new Error("Repeated Podman inventory row")
   return ids[0]
 }
 
