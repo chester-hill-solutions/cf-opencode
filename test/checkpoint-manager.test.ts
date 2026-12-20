@@ -1,3 +1,4 @@
+import { DEFAULT_CHUNK_SIZE } from "../src/archive-crypto"
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
 import { ConversationCheckpoints } from "../src/conversation/checkpoints"
@@ -54,6 +55,101 @@ function managerOptions(
 }
 
 describe("ConversationCheckpoints publication fence", () => {
+  it.each([
+    { name: "missing", cursors: [undefined] },
+    { name: "cyclic", cursors: ["first", "second", "first"] },
+  ])("rejects a $name continuation instead of returning partial archive inventory", async ({ name, cursors }) => {
+    const stub = env.CONVERSATION.getByName(`C1:checkpoint-list-${name}`)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const options = managerOptions(runtime, runtime.id.toString(), {
+        getControl: async () => { throw new Error("unexpected control request") },
+      })
+      let calls = 0
+      const deleted: string[] = []
+      const checkpoints = new ConversationCheckpoints({ ...options, bucket: {
+        ...options.bucket,
+        async list() {
+          const index = calls++
+          const objects = index === cursors.length - 1 ? [{ key: "invalid-page", size: 1 }] : []
+          return { objects, truncated: index < cursors.length, cursor: cursors[index] }
+        },
+        async delete(key) { deleted.push(key) },
+      } })
+      await expect(checkpoints.objects()).rejects.toThrow(/pagination.*cursor/i)
+      expect(calls).toBe(cursors.length)
+      calls = 0
+      await expect(checkpoints.deleteAll()).rejects.toThrow(/pagination.*cursor/i)
+      expect(deleted).toEqual([])
+    })
+  })
+
+  it.each([
+    { frames: 16, changed: false },
+    { frames: 1, changed: true },
+  ])("streams encrypted split restore on stable versions only ($frames frames, changed=$changed)", async ({ frames, changed }) => {
+    const stub = env.CONVERSATION.getByName(`C1:checkpoint-stream-reopen-${frames}`)
+    await runInDurableObject(stub, async (_instance, runtime) => {
+      const size = frames * DEFAULT_CHUNK_SIZE
+      const options = managerOptions(runtime, runtime.id.toString(), {
+        archiveEnv: { VAULT_MASTER_KEY: "aa".repeat(32) },
+        getControl: async () => ({ fetch: async () => {
+          let sent = 0
+          return new Response(new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent === size) return controller.close()
+              controller.enqueue(new Uint8Array(DEFAULT_CHUNK_SIZE).fill(sent / DEFAULT_CHUNK_SIZE + 1))
+              sent += DEFAULT_CHUNK_SIZE
+            },
+          }), { headers: { "content-length": String(size), "x-aboiteau-checkpoint": "split" } })
+        } }),
+      })
+      expect(await new ConversationCheckpoints(options).captureOwned()).toBe(true)
+      const reads = new Map<string, number[]>()
+      const checkpoints = new ConversationCheckpoints({ ...options, bucket: {
+        ...options.bucket,
+        async get(key) {
+          const object = await options.bucket.get(key)
+          if (!object) return null
+          const counts = reads.get(key) ?? []
+          reads.set(key, counts)
+          const index = counts.push(0) - 1
+          const body = object.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+            transform(chunk, controller) {
+              counts[index] = counts[index]! + chunk.byteLength
+              controller.enqueue(chunk)
+            },
+          }))
+          const version = changed && index === 1 ? "changed" : object.version
+          return { key, version, size: object.size, customMetadata: object.customMetadata, body }
+        },
+      } })
+      if (changed) {
+        await expect(checkpoints.latest()).rejects.toThrow("checkpoint archive changed after verification")
+        return
+      }
+      const restored = await checkpoints.latest()
+      if (!restored?.state) throw new Error("missing split restore")
+      for (const part of [restored.workspace, restored.state]) {
+        const counts = reads.get(part.key)!
+        expect(counts).toHaveLength(2)
+        expect(counts[0]).toBe(part.size)
+        expect(counts[1]).toBeLessThanOrEqual(DEFAULT_CHUNK_SIZE)
+        const clear = await checkpoints.decryptBody(part.body, true, part.customMetadata)
+        let received = 0
+        await clear.pipeTo(new WritableStream<Uint8Array>({
+          write(chunk) {
+            expect(chunk.byteLength).toBe(DEFAULT_CHUNK_SIZE)
+            expect(chunk[0]).toBe(received / DEFAULT_CHUNK_SIZE + 1)
+            received += chunk.byteLength
+            expect(counts[1]! - received).toBeLessThan(2 * DEFAULT_CHUNK_SIZE)
+          },
+        }))
+        expect(received).toBe(size)
+        expect(counts[1]).toBe(part.size)
+      }
+    })
+  }, 30_000)
+
   it("publishes encrypted source before the full archive settles and recovers it with a cold runtime", async () => {
     const key = defaultConversationKey("C1:checkpoint-source-recovery")
     const stub = env.CONVERSATION.getByName(key)
