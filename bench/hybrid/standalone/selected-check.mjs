@@ -1,18 +1,27 @@
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
+import { isDeepStrictEqual } from "node:util"
+import { startNativeWorkspaceStore } from "../storage/native-service.mjs"
+import { parseWorkspaceCheckIntent } from "../../../src/workspace-check.ts"
+import { readReview } from "../../../src/conversation/workspace-review.ts"
+import { matchesReviewHead } from "../../../src/conversation/workspace-review-selection.ts"
 import { readWorkspaceHead, readWorkspaceRevision } from "../../../runtime/stow/workspace.mjs"
+import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObjects } from "../storage/backup.mjs"
 import { StowWorkspaceCheckSource } from "../../../src/stow-workspace-check-source.ts"
 import { verifyWorkspaceCheckSnapshot } from "../../../src/workspace-check-snapshot.ts"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, removeOwned, runDocker } from "../../../scripts/workspace-check-docker.ts"
 
 // Only create the sleeper after the actual staged edit and offline profile have been checked.
-const command = `import assert from "node:assert/strict";
+export const executable = { path: 'verify.sh', executable: true, data: '#!/bin/sh\necho selected\n' }
+const verifyFiles = `import assert from "node:assert/strict";
 assert.equal(await Bun.file("README.md").text(),"standalone seeded base\\nedited by standalone OpenCode\\n");
 assert.equal(process.getuid(),65532);
 assert.deepEqual(Object.keys(require("node:os").networkInterfaces()).filter(n=>n!=="lo"),[]);
-await Bun.spawn(["/bin/sleep","90"]).exited`.replaceAll("\n", " ")
+assert.equal(await Bun.file("verify.sh").text(),${JSON.stringify(executable.data)});
+assert.equal(require("node:fs").statSync("verify.sh").mode & 0o777,0o755);`.replaceAll("\n", " ")
+const command = verifyFiles + 'await Bun.spawn(["/bin/sleep","90"]).exited'
 
 if (import.meta.main) {
   const { directory, request, raw } = await Bun.stdin.json()
@@ -85,13 +94,95 @@ export async function selectedCheck({ api, base, baseRevision, selected, directo
   const snapshot = await project()
   const identity = { revisionID: selected, commit: snapshot.commit, tree: snapshot.tree }
   assert.deepEqual(await source.head(base.snapshot.workspaceRepository), identity)
+  const selectedRevision = await readWorkspaceRevision(api, selected)
+  assert.equal(selectedRevision.revisionID, selected, "the selected revision must exist exactly")
+  assert.equal(selectedRevision.parentRevision, baseRevision, "selected edit is not a direct child of its approved base")
   assert.notEqual(snapshot.tree, base.snapshot.tree)
   if (imageID !== undefined) assert.match(imageID, /^sha256:[0-9a-f]{64}$/)
-  const processCheck = imageID ? await interrupt(directory, snapshot, imageID) : undefined
+  await mkdir(directory, { mode: 0o700 })
+  const processCheck = imageID ? await interrupt(join(directory, "interrupted"), snapshot, imageID) : undefined
+  const interruptedEvidence = processCheck ? await readLocalCheck(join(directory, "interrupted")) : undefined
+  const first = imageID ? await boundedCheck(source, identity, snapshot, join(directory, "selected"), imageID) : undefined
+  const { restore, restoredCheck } = await restoreSelection(api, base, baseRevision, identity, snapshot, directory, imageID)
+  if (imageID) assert.equal(new Set([processCheck.requestID, first.requestID, restoredCheck.requestID]).size, 3)
   return async () => {
     assert.deepEqual(await source.head(base.snapshot.workspaceRepository), identity)
     assert.equal((await project()).canonicalJSON, snapshot.canonicalJSON)
-    return { ...identity, snapshotSHA256: snapshot.snapshotSHA256, processCheck }
+    if (interruptedEvidence) {
+      assert.deepEqual(await readLocalCheck(join(directory, "interrupted")), interruptedEvidence,
+        "the interrupted request remains unknown and is never retried")
+      assert.deepEqual(await observeWorkspaceCheck(join(directory, "interrupted")),
+        { status: "unknown", requestID: processCheck.requestID, executionRetried: false })
+    }
+    return { ...identity, bindingID: snapshot.workspaceRepository.bindingID, snapshotSHA256: snapshot.snapshotSHA256,
+      processCheck, selectedCheck: first, restore, restoredCheck, offlineChecks: imageID ? "passed" : "unverified" }
+  }
+}
+
+// Exercise Review with the retained local receipt; no server dispatch or independent custody is implied.
+export async function reviewSelection(source, identity, intent, directory) {
+  const { receipt } = await readLocalCheck(directory)
+  assert.ok(receipt, "missing selected check receipt")
+  assert.deepEqual(receipt.freshness, { before: "matched", after: "matched" })
+  const review = await readReview(intent.binding, {
+    reviewHead: async binding => {
+      const head = await source.head(binding)
+      assert.deepEqual(head, identity, "review selection changed")
+      return { commit: head.commit, tree: head.tree, observedAt: Date.now() }
+    },
+    list: async () => [intent],
+  }, { get: async requestID => ({ requestID, status: "completed", receipt }) })
+  assert.equal(matchesReviewHead(review.head, identity), true)
+  assert.equal(review.repository?.bindingID, intent.binding.bindingID)
+  const [check] = review.checks
+  assert.equal(check.comparison, "matches")
+  assert.equal(check.result?.cleanup, "confirmed")
+  assert.equal(check.result.outcome, "passed", "failed execution is not a passing check")
+  assert.equal(check.result.exitCode, 0)
+  assert.equal(review.coverage.worktree, "unverified")
+  return { revisionID: identity.revisionID, requestID: check.requestID, outcome: check.result.outcome, comparison: check.comparison,
+    commit: check.commit, tree: check.tree, snapshotSHA256: receipt.sourceSHA256, provenance: check.result.provenance }
+}
+
+async function boundedCheck(source, identity, snapshot, directory, imageID) {
+  const binding = snapshot.workspaceRepository
+  const request = { requestID: randomUUID(), expectedBindingID: binding.bindingID, commitOID: snapshot.commit,
+    imageID, timeoutMs: 30_000, argv: ["bun", "-e", verifyFiles] }
+  const intent = parseWorkspaceCheckIntent({ ...request, schemaVersion: 1, mode: "committed_only", binding,
+    status: "exported", checksNotRun: true, worktreeChanges: "unverified", createdAt: Date.now(),
+    source: { treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256 } })
+  await mkdir(directory, { mode: 0o700 })
+  assert.deepEqual(await source.head(binding), identity, "selected revision changed before execution")
+  await collectWorkspaceCheck({ directory, request, snapshot, before: "matched",
+    after: async () => isDeepStrictEqual(await source.head(binding), identity) ? "matched" : "stale" })
+  return reviewSelection(source, identity, intent, directory)
+}
+
+async function restoreSelection(api, base, baseRevision, identity, snapshot, directory, imageID) {
+  const checkpoint = await readWorkspaceCheckpoint(api, base.workspaceID)
+  assert.equal(checkpoint.revisionID, identity.revisionID)
+  const backup = await exportWorkspaceObjects(api, identity.revisionID, base.workspaceID)
+  const destination = await startNativeWorkspaceStore({ cacheRoot: join(import.meta.dir, "../storage"),
+    dataDir: join(directory, "data"), cacheDir: join(directory, "cache") })
+  try {
+    const restored = await restoreWorkspaceObjects(destination.objects, backup, checkpoint)
+    const source = checkSource(destination.objects, base, baseRevision)
+    const binding = snapshot.workspaceRepository
+    assert.deepEqual(await source.head(binding), identity, "restored selection changed")
+    const revision = await readWorkspaceRevision(destination.objects, identity.revisionID)
+    assert.equal(revision.parentRevision, baseRevision)
+    const copy = await verifyWorkspaceCheckSnapshot(await source.snapshot(revision.revisionID, binding))
+    assert.equal(copy.canonicalJSON, snapshot.canonicalJSON, "restored snapshot changed")
+    const tool = revision.files.find(file => file.path === executable.path)
+    assert.equal(tool?.mode, 0o755)
+    assert.equal(Buffer.from(tool.data).toString("hex"), Buffer.from(executable.data).toString("hex"))
+    const executableSHA256 = createHash("sha256").update(tool.data).digest("hex")
+    const restoredCheck = imageID ? await boundedCheck(source, identity, copy, join(directory, "restored"), imageID) : undefined
+    return { restore: { ...checkpoint, ...restored, parentRevision: revision.parentRevision,
+      commit: copy.commit, tree: copy.tree, snapshotSHA256: copy.snapshotSHA256, executableSHA256, mode: tool.mode }, restoredCheck }
+  } finally {
+    const stop = await destination.stop()
+    assert.ok(!stop.timedOut, "restored store did not stop")
   }
 }
 
