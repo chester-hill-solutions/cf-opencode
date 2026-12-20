@@ -150,10 +150,11 @@ function buildGaps(
   input: AccountabilityExportInput,
   range: TimeRange,
   counts: InvalidCounts,
+  records: readonly AccountabilityRecord[],
 ): AccountabilityGap[] {
   const gaps = missingSettings(input, range)
   gaps.push(...missingDecisionEvidence(input, range))
-  gaps.push(...filteredPolicyEvidence(input, range))
+  gaps.push(...filteredEvidence(records, range))
   const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
   const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
   const conversationTruncated = Array.isArray(input.conversation.truncated) ? input.conversation.truncated : []
@@ -183,13 +184,17 @@ function missingDecisionEvidence(input: AccountabilityExportInput, range: TimeRa
     from: range.from, to: range.to }]
 }
 
-function filteredPolicyEvidence(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
-  const updatedAt = input.settings.policy?.updatedAt
-  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return []
-  if ((range.from === null || updatedAt >= new Date(range.from).getTime()) &&
-    (range.to === null || updatedAt <= new Date(range.to).getTime())) return []
-  return [{ source: "settings", kind: "not_recorded", reasonCode: "policy_snapshot_outside_range",
-    from: range.from, to: range.to }]
+function filteredEvidence(records: readonly AccountabilityRecord[], range: TimeRange): AccountabilityGap[] {
+  const gaps: AccountabilityGap[] = []
+  for (const [kind, source, reasonCode] of [
+    ["policy.snapshot", "settings", "policy_snapshot_outside_range"],
+    ["decision.permission", "conversation", "permission_decisions_outside_range"],
+  ] as const) {
+    if (records.some(record => record.kind === kind && !recordInRange(record, range))) {
+      gaps.push({ source, kind: "not_recorded", reasonCode, ...range })
+    }
+  }
+  return gaps
 }
 
 interface InvalidCounts {
@@ -334,14 +339,13 @@ function listLength(values: readonly unknown[] | undefined): number {
   return Array.isArray(values) ? values.length : 0
 }
 
-function conversationWatermark(input: AccountabilityExportInput, records: AccountabilityRecord[]): string {
+function conversationWatermark(input: AccountabilityExportInput): string {
   const conversation = input.conversation
   const phase = conversation.state.phase
   const label = typeof phase === "string" && phase.length <= 32 ? phase : "unknown"
   return [
     "state:" + label, "turns:" + listLength(conversation.state.turns),
     "decisionReceipts:" + (conversation.decisionReceipts === undefined ? "unknown" : listLength(conversation.decisionReceipts)),
-    "selectedDecisions:" + records.filter(record => record.kind === "decision.permission").length,
     "checks:" + listLength(conversation.checks),
     "publications:" + listLength(conversation.publications), "reviewEvidence:" + listLength(conversation.reviewEvidence),
   ].join(";")
@@ -376,7 +380,7 @@ async function buildSources(build: SourceBuildInput): Promise<AccountabilitySour
     {
       source: "conversation",
       scope: ctx.scope.conversationKey,
-      watermark: conversationWatermark(input, records),
+      watermark: conversationWatermark(input),
       retention: SOURCE_RETENTION.conversation,
       readAt: readAtFor(input.conversation.readAt, generatedAt),
     },
@@ -432,7 +436,7 @@ export async function exportAccountabilityBundle(input: AccountabilityExportInpu
   const range = { from: filters.from, to: filters.to }
   const ctx: ProjectionContext = { contentMode, scope }
   const collected = await collectRecords(input, ctx)
-  const gaps = buildGaps(input, range, collected.invalid)
+  const gaps = buildGaps(input, range, collected.invalid, collected.records)
   const records = collected.records.filter((record) => recordInRange(record, range)).sort(compareAccountabilityRecords)
   if (records.length > ACCOUNTABILITY_MAX_RECORDS) throw new AccountabilityExportError("bounds_exceeded")
   const bytes = recordsByteLength(records)

@@ -332,12 +332,15 @@ function checkDecisionEvidence(envelope: AccountabilityEnvelope, errors: Verific
   }
   const declaredCount = Number(declared[1])
   const actualCount = envelope.records.filter((record) => record.kind === "decision.permission").length
-  const selected = /(?:^|;)selectedDecisions:(\d+)(?:;|$)/.exec(conversationSource.watermark)
-  const expected = envelope.bundle.filters.from === null ? declaredCount : Number(selected?.[1])
-  if (expected > declaredCount || actualCount > declaredCount ||
-    (actualCount !== expected && !hasEvidenceGap(envelope, "conversation", ["conversation_source_record_invalid"]))) {
+  if (actualCount === declaredCount) return
+  if (actualCount > declaredCount || !missingDecisionsExplained(envelope)) {
     errors.push(error("source_evidence_mismatch", "Decision-receipt count does not match retained records"))
   }
+}
+
+function missingDecisionsExplained(envelope: AccountabilityEnvelope) {
+  return hasEvidenceGap(envelope, "conversation", ["conversation_source_record_invalid"]) ||
+    (envelope.bundle.filters.from !== null && hasEvidenceGap(envelope, "conversation", ["permission_decisions_outside_range"]))
 }
 
 function checkRequiredEvidence(envelope: AccountabilityEnvelope, errors: VerificationError[]): void {
