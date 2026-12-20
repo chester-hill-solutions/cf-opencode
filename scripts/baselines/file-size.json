@@ -2,7 +2,7 @@
   "version": 1,
   "counts": {
     "scripts/stow-s3-probe.ts": 6,
-    "src/conversation.ts": 533,
+    "src/conversation.ts": 526,
     "src/settings-do.ts": 212,
     "test/container-image.test.ts": 79
   }

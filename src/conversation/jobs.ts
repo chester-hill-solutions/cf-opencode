@@ -1,6 +1,7 @@
 import {
   LifecycleCapability,
   type MemoryLimitContext,
+  type LifecycleJob,
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
@@ -21,7 +22,7 @@ export interface ConversationJobHandlers {
   admissionRetry(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   checkpointRetry(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   recoveryWake(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
-  legacyBootstrap(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
+  legacyBootstrap(job: LifecycleJob): Promise<LifecycleJobOutcome>
   leaseRenew(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   idleClose?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
   checkNotify?(payload: ConversationJobPayload): Promise<LifecycleJobOutcome>
@@ -73,6 +74,15 @@ export class ConversationJobs extends LifecycleCapability {
     await this.lifecycle.jobs.cancel(conversationJobDescriptor(kind).id)
   }
 
+  /** The SDK guards its own completion, not writes made inside a callback.
+   * Compare the delivered row before normalizing any payload fields. */
+  currentBootstrap(job: LifecycleJob): ConversationJobPayload | undefined {
+    const current = this.lifecycle.jobs.get("legacy:bootstrap")
+    if (!current || current.id !== job.id || current.fn !== job.fn || current.time !== job.time ||
+      current.createdAt !== job.createdAt || JSON.stringify(current.payload) !== JSON.stringify(job.payload)) return
+    return parseConversationJobPayload(current.payload)
+  }
+
   getPayload(kind: ConversationJobKind): ConversationJobPayload | undefined {
     const job = this.lifecycle.jobs.get(conversationJobDescriptor(kind).id)
     return job ? parseConversationJobPayload(job.payload) : undefined
@@ -93,6 +103,9 @@ export class ConversationJobs extends LifecycleCapability {
   async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome> {
     const kind = conversationJobKindForFunction(context.job.fn)
     if (!kind) return undefined
+    if (kind === "legacy:bootstrap") {
+      return await this.lifecycle.runInHostContext(() => this.handlers.legacyBootstrap(context.job)) as LifecycleJobOutcome
+    }
     const payload = parseConversationJobPayload(context.job.payload)
     const handler = conversationJobDescriptor(kind).fn
     return await this.lifecycle.runInHostContext(() => this.handlers[handler]?.(payload)) as LifecycleJobOutcome
@@ -101,6 +114,7 @@ export class ConversationJobs extends LifecycleCapability {
   async onJobError(context: LifecycleJobContext, error: unknown): Promise<LifecycleJobOutcome> {
     const kind = conversationJobKindForFunction(context.job.fn)
     if (!kind) return undefined
+    if (kind === "legacy:bootstrap" && !this.currentBootstrap(context.job)) return undefined
     const payload = parseConversationJobPayload(context.job.payload)
     return await this.lifecycle.runInHostContext(() => this.handlers.onJobError(kind, payload, error)) as LifecycleJobOutcome
   }
