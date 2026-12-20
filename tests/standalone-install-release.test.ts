@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { openStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { generateManifest } from "../scripts/standalone-install/manifest"
 import { activateRelease, rollbackRelease } from "../scripts/standalone-install/release"
+import { acquireStateLock } from "../scripts/standalone-state-lock"
 
 let sandbox: string
 let root: string
@@ -124,6 +125,24 @@ test("only one concurrent rollback can own the switch", async () => {
   expect(await current()).toBe("one")
   expect(await previous()).toBe("releases/two")
 }, 20000)
+
+test("install and rollback refuse while the service owns state and preserve both releases", async () => {
+  await activateRelease(root, await bundle("one"))
+  await activateRelease(root, await bundle("two"))
+  const three = await bundle("three")
+  const database = join(state, "workspace-tools.sqlite")
+  const inode = (await lstat(database)).ino
+  const lock = await acquireStateLock(state, "serve.lock")
+  try {
+    await expect(activateRelease(root, three)).rejects.toThrow("Stop the standalone service")
+    await expect(rollbackRelease(root)).rejects.toThrow("Stop the standalone service")
+    expect(await current()).toBe("two")
+    expect(await previous()).toBe("releases/one")
+    await expect(lstat(join(root, "releases/three"))).rejects.toHaveProperty("code", "ENOENT")
+    expect((await lstat(database)).ino).toBe(inode)
+  } finally { await lock.release() }
+  await expect(lstat(join(root, "state/serve.lock"))).rejects.toHaveProperty("code", "ENOENT")
+})
 
 test("rejects unsafe roots and existing state instead of adopting or repairing them", async () => {
   const input = await bundle("one")
