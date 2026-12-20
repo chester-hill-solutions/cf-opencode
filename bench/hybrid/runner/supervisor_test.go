@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -63,6 +64,10 @@ func TestReplaceSupervisor(t *testing.T) {
 		}
 	}
 	pid := phase(0)
+	child, err := strconv.Atoi(strings.TrimSpace(pid))
+	if err != nil || child <= 1 || child == owner.Process.Pid {
+		t.Fatal("invalid payload identity")
+	}
 	// Deliberately consume different, partial prefixes before the fault.
 	firstOut, firstErr := readStream("stdout", 0)[:513], readStream("stderr", 0)[:37]
 	saved := cursor{r, len(firstOut), len(firstErr)}
@@ -153,5 +158,5 @@ func TestReplaceSupervisor(t *testing.T) {
 	if _, err = os.Stat("terminal-" + r.OperationID + ".json"); !os.IsNotExist(err) {
 		t.Fatal("unexpected terminal receipt")
 	}
-	t.Logf("one payload, stdout=%d stderr=%d; exit unknown", len(firstOut), len(firstErr))
+	t.Logf("supervisor=SIGKILL child=%d samePID=true starts=1 saved=%d/%d stdout=%d stderr=%d exit=unknown", child, saved.Stdout, saved.Stderr, len(firstOut), len(firstErr))
 }
