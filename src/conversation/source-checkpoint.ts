@@ -177,6 +177,7 @@ export class ConversationSourceCheckpoint {
     binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>,
     bytes: Uint8Array<ArrayBuffer>,
     retained: boolean,
+    expectedKey?: string,
   ): Promise<StoredSourceCheckpoint> {
     const { revision } = parseWorkspacePatch(bytes, binding.repository)
     if (revision.base !== binding.baseCommit) throw new Error("Captured source has a different base.")
@@ -191,9 +192,14 @@ export class ConversationSourceCheckpoint {
     try {
       await this.ports.bucket.put(key, encoded, metadata)
       await this.verifiedBytes(source)
-      const current = await this.ports.store.get()
-      if (!sameSourceBinding(current.workspaceRepository, binding)) throw new Error("The binding changed.")
-      if (!retained) await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source })
+      if (retained) {
+        const current = await this.ports.store.get()
+        if (!sameSourceBinding(current.workspaceRepository, binding)) throw new Error("The binding changed.")
+      } else {
+        // Each capture has a unique object key. Check the previous winner inside the serialized mutation.
+        await this.ports.store.patch({ sourceCheckpointFailure: undefined, sourceCheckpoint: source },
+          current => sameSourceBinding(current.workspaceRepository, binding) && matchingSource(current)?.key === expectedKey)
+      }
       return source
     } catch (error) {
       await this.ports.bucket.delete(key).catch(() => undefined)
@@ -221,7 +227,7 @@ export class ConversationSourceCheckpoint {
   }
 
   private async publish(binding: ReturnType<typeof parseWorkspaceRepositoryReceipt>, bytes: Uint8Array<ArrayBuffer>, old?: StoredSourceCheckpoint) {
-    await this.storeSource(binding, bytes, false)
+    await this.storeSource(binding, bytes, false, old?.key)
     if (old) {
       await this.ports.bucket.delete(old.key).catch(() => undefined)
       await this.ports.quota?.release(old.key).catch(() => undefined)
