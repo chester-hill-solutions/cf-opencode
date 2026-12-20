@@ -529,8 +529,8 @@ interface ReservationSource {
   delete(key: string): Promise<boolean>
 }
 
-interface ReservationStorage extends ReservationSource {
-  transaction<T>(callback: () => Promise<T>): Promise<T>
+interface ReservationStorage {
+  transaction<T>(callback: (transaction: ReservationSource) => Promise<T>): Promise<T>
 }
 
 export function settingsReservationTransaction(storage: ReservationSource): SettingsReservationTransaction {
@@ -546,6 +546,6 @@ export function settingsReservationTransaction(storage: ReservationSource): Sett
 export function settingsReservationStorage(storage: ReservationStorage) {
   return {
     transaction: <T>(callback: (transaction: SettingsReservationTransaction) => Promise<T>) =>
-      storage.transaction(() => callback(settingsReservationTransaction(storage))),
+      storage.transaction(transaction => callback(settingsReservationTransaction(transaction))),
   }
 }
