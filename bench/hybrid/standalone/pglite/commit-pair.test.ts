@@ -162,7 +162,7 @@ for (const [name, open, failure] of [
       expect(receipts).toEqual([original.receipt])
       expect(dispatches).toEqual([original.wake])
       const current = await reopen(2, original)
-      await submit(current, { ...delayed, expected: 2, async beforeCommit() {} })
+      await submit(current, { expected: 2, value: replacement, rejectCommit: false, async beforeCommit() {} })
       await expect(submit(current, { ...delayed, value: original })).rejects.toThrow("stale generation")
       await reopen(2, replacement)
       expect(receipts).toEqual([original.receipt, replacement.receipt])
