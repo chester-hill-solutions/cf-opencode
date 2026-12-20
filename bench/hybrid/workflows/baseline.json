@@ -38,7 +38,7 @@
     "src/conversation/workspace-publish.ts": "a86f762dc0453d7e9485ea9c",
     "src/conversation/workspace-checks.ts": "384ffa9a5cfecece00253c98",
     "src/conversation/native-check-registration.ts": "6e0fcdf87241a4d3577bce82",
-    "src/conversation/workspace-review.ts": "d3cb91de1b431a0dc9aa8785",
+    "src/conversation/workspace-review.ts": "f3d47d834fc14c6e16ba21bb",
     "src/conversation/source-checkpoint.ts": "a55804bbe34cf2bfe2290d7c",
     "src/workspace-check-collector.ts": "29d61f78ccbb1c028deb7073",
     "src/workspace-project-setup-ingress.ts": "77ac1aa93fa9803746e7d884",

@@ -1,5 +1,7 @@
-import { expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { gitCloneEnvironment } from "../src/git-clone-env"
+import { GIT_PROXY_TTL_MS } from "../src/git-egress"
+import { expect, setSystemTime, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { startPortableAgentHost, type PortableAgentRuntimeContext } from "../scripts/portable-agent-host"
@@ -232,3 +234,86 @@ test("portable agent host removes an explicit config and closes proxies when run
     expect(existsSync(configPath)).toBe(false)
   } finally { restoreEnv(saved) }
 })
+
+async function readRefs(root: string, env: Record<string, string>, allowed: boolean) {
+  const child = Bun.spawn(["git", "-c", "protocol.version=0", "ls-remote", "https://github.com/acme/repo.git"], {
+    cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  })
+  const [code, output, trace] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+  for (const value of [GIT_SECRET, btoa("x-access-token:" + GIT_SECRET), PROVIDER_SECRET]) {
+    expect(JSON.stringify([env, output, trace]).includes(value)).toBe(false)
+  }
+  expect(trace).toContain("127.0.0.1")
+  expect(trace).not.toContain("remote-https ")
+  expect(code === 0).toBe(allowed)
+  expect(output).toBe(allowed ? "a".repeat(40) + "\trefs/heads/main\n" : "")
+}
+
+test("scoped Git accepts only the declared live fetch and fails closed after broker shutdown", async () => {
+  const root = mkdtempSync(join(tmpdir(), "aboiteau-git-loopback-"))
+  const conversationID = conversationKey({ tenantID: "first", agentID: "default" }, "git")
+  const dispatch = providerDispatch(conversationID, 7, () => true, async () => false)
+  const saved = { ...process.env }
+  const realFetch = globalThis.fetch
+  let attempts = 0, received = 0
+  const destination = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      received++
+      if (request.headers.get("authorization") !== "Basic " + btoa("x-access-token:" + GIT_SECRET)) return new Response(null, { status: 403 })
+      const ref = "a".repeat(40) + " refs/heads/main\n"
+      return new Response("001e# service=git-upload-pack\n0000" + (ref.length + 4).toString(16).padStart(4, "0") + ref + "0000", {
+        headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+      })
+    },
+  })
+  const path = "/acme/repo.git/info/refs?service=git-upload-pack"
+  globalThis.fetch = (async (request: Request) => {
+    attempts++
+    if (request.url !== "https://github.com" + path) throw new Error("Unexpected upstream")
+    return realFetch(`http://127.0.0.1:${destination.port}${path}`, { headers: request.headers, redirect: "error" })
+  }) as typeof fetch
+  const credentials = ["ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_GIT_CREDENTIAL"]
+  async function launch(operation: string, gitRepository?: string) {
+    process.env.ABOITEAU_PROVIDER_CREDENTIAL = PROVIDER_SECRET
+    process.env.ABOITEAU_PROVIDER_UPSTREAM = "https://provider.example.test/v1/chat/completions"
+    process.env.ABOITEAU_GIT_CREDENTIAL = GIT_SECRET
+    dispatch.issued("session-a", operation, "2026-12-20")
+    return startPortableAgentHost(root, { conversationID, providerDispatch: dispatch.current(), gitRepository,
+      runtime: () => ({ async close() {} }) })
+  }
+  const get = (host: Awaited<ReturnType<typeof launch>>, route = path, token = host.gitToken) =>
+    realFetch(host.gitBase + route, { headers: { authorization: "Basic " + btoa("x-access-token:" + token) } })
+  try {
+    const unbound = await launch("no-repo")
+    try { expect((await get(unbound)).status).toBe(503) } finally { await unbound.close() }
+    const host = await launch("read", "acme/repo")
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_ALLOW_PROTOCOL: "http", GIT_TERMINAL_PROMPT: "0", GIT_TRACE: "1", GIT_CEILING_DIRECTORIES: root,
+      ...gitCloneEnvironment("https://github.com/acme/repo.git", host.gitToken),
+    }
+    try {
+      expect(JSON.stringify(host.env).includes(GIT_SECRET)).toBe(false)
+      expect(env.GIT_CONFIG_KEY_0).toBe(`url.${host.gitBase}/.insteadOf`)
+      expect((await get(host, path.replace("acme", "other"))).status).toBe(403)
+      expect((await get(host, path.replace("upload", "receive"))).status).toBe(403)
+      expect((await get(host, path, unbound.gitToken)).status).toBe(401)
+      setSystemTime(Date.now() + GIT_PROXY_TTL_MS + 1)
+      try { expect((await get(host)).status).toBe(403) } finally { setSystemTime() }
+      expect([attempts, received]).toEqual([0, 0])
+      await readRefs(root, env, true)
+      expect([attempts, received]).toEqual([1, 1])
+      dispatch.issued("session-a", "replacement", "2026-12-20")
+      expect((await get(host)).status).toBe(403)
+    } finally { await host.close() }
+    await readRefs(root, env, false)
+    expect([attempts, received]).toEqual([1, 1])
+  } finally {
+    globalThis.fetch = realFetch
+    await destination.stop(true)
+    restoreEnv(Object.fromEntries(credentials.map(name => [name, saved[name]])))
+    rmSync(root, { recursive: true, force: true })
+  }
+  console.log("Scoped Git loopback: declared fetch 1; rejects 0 sends; stale 0 sends; stopped broker 0 sends")
+}, 15_000)

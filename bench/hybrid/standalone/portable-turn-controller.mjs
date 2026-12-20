@@ -10,7 +10,9 @@ import { MAX_WORKSPACE_REQUEST_BYTES } from "../../../src/workspace-file-limits.
 import { HEAD_KEY } from "../../../runtime/stow/workspace.mjs"
 import { stowWorkspaceObjectAPI } from "../../../workspace-repository-import-stow.ts"
 import { registeredTools } from "../harness/scoped-tool-fixture.ts"
-import { withLockedLedger } from "../storage/locked-owner.mjs"
+import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
+import { openStandaloneWorkspaceOwnership, resumeWorkspaceBinding } from "../../../scripts/standalone-workspace-ownership.ts"
+import { bindWorkspaceLifecycle } from "../../../scripts/standalone-workspace-lifecycle.ts"
 import { acquire, bind, ownerKey } from "../storage/workspace-lifetime.ts"
 
 // Only the verifier receives this private pipe. No ledger or storage operations
@@ -23,11 +25,13 @@ function exact(value, keys) {
   assert.deepEqual(Object.keys(value).sort(), keys)
 }
 
-async function serve(store, { readiness, admissionPath, held }) {
-  const { generation, state } = await acquire(store, held?.generation ?? 0)
+async function serve(store, { readiness, admissionPath, held, sqliteCut }) {
+  const live = sqliteCut && await openStandaloneWorkspaceOwnership(store)
+  const { generation, state } = live ? await live.readAdmission() : await acquire(store, held?.generation ?? 0)
   assert.equal(state, "active")
   const handle = token => bind(store, token, () => assert.fail("unexpected disconnect"))
-  const owner = handle(generation)
+  const owner = live || handle(generation)
+  let turn
   const api = stowWorkspaceObjectAPI(readiness)
   const peer = randomBytes(32).toString("base64url")
   const internal = randomBytes(32).toString("base64url")
@@ -48,10 +52,11 @@ async function serve(store, { readiness, admissionPath, held }) {
   }
 
   function dispatch(token, key, bytes, options) {
-    return handle(token).effect(() => {
+    const bound = live ? (token === generation ? live : bindWorkspaceLifecycle(store, held.fence, assert.fail)) : handle(token)
+    return bound.effect(() => {
       writes++
       return api.put(key, bytes, options)
-    })
+    }, turn)
   }
   const storage = {
     get(key) { reads++; return api.get(key) },
@@ -63,7 +68,9 @@ async function serve(store, { readiness, admissionPath, held }) {
         assert.deepEqual(editCall, { sessionID: pending.sessionID, messageID: pending.messageID, callID: pending.callID })
         assert.equal(pending.operationID, admission.operationID)
         assert.equal(pending.result, undefined)
-        emit({ paused: { generation, pending, bytes: Array.from(bytes), options, writes } })
+        if (live) assert.equal(pending.turnID, editCall.messageID)
+        if (sqliteCut === "publish") await dispatch(generation, key, bytes, options)
+        emit({ paused: { generation, pending, bytes: Array.from(bytes), options, writes, fence: live?.fence } })
         // The verifier retains this exact envelope independently of our death.
         await stopped.promise
         throw new Error("paused dispatch abandoned")
@@ -76,11 +83,19 @@ async function serve(store, { readiness, admissionPath, held }) {
     assert.deepEqual(await intent(pending.candidateID, pending), pending)
     const head = await api.get(HEAD_KEY)
     assert.ok(head.etag)
-    assert.equal(options.ifMatch, head.etag)
-    assert.equal(JSON.parse(new TextDecoder().decode(head.data)).revisionID, pending.expectedRevision)
-    const stale = handle(held.generation)
-    await assert.rejects(stale.ledger.transaction(tx => tx.get(ownerKey)), /stale generation/)
-    await assert.rejects(dispatch(held.generation, HEAD_KEY, Uint8Array.from(bytes), options), /stale generation/)
+    const published = sqliteCut === "publish"
+    if (!published) assert.equal(options.ifMatch, head.etag)
+    assert.equal(JSON.parse(new TextDecoder().decode(head.data)).revisionID, published ? pending.candidateID : pending.expectedRevision)
+    if (live) {
+      assert.notEqual(live.fence.ownerNonce, held.fence.ownerNonce)
+      turn = { sessionID: pending.sessionID, operationID: pending.operationID, turnID: pending.turnID }
+      await live.ledger.transaction(tx => resumeWorkspaceBinding(tx, live.fence, turn))
+    } else {
+      const stale = handle(held.generation)
+      await assert.rejects(stale.ledger.transaction(tx => tx.get(ownerKey)), /stale generation/)
+    }
+    await assert.rejects(dispatch(held.generation, HEAD_KEY, Uint8Array.from(bytes), options),
+      live ? { code: "STANDALONE_LEDGER_STALE_GENERATION" } : /stale generation/)
     assert.equal(writes, 0)
     assert.deepEqual(await api.get(HEAD_KEY), head)
   }
@@ -93,6 +108,17 @@ async function serve(store, { readiness, admissionPath, held }) {
   }
   const registered = await registeredTools(createWorkspaceToolsPlugin({
     workspace, ledger: owner.ledger, readPaths: ["README.md"], writePaths: ["README.md"],
+    // Bind only the validated edit, never a rejected preflight probe.
+    editTurnID: live ? async (call, operationID) => {
+      assert.deepEqual(call, editCall)
+      const selected = { sessionID: call.sessionID, operationID, turnID: call.messageID }
+      if (!turn) {
+        await live.bindTurn(selected)
+        turn = selected
+      }
+      assert.deepEqual(turn, selected)
+      return turn.turnID
+    } : undefined,
     async operationID(call) {
       assert.equal(call.sessionID, admission.sessionID)
       return admission.operationID
@@ -153,6 +179,13 @@ async function serve(store, { readiness, admissionPath, held }) {
 if (import.meta.main) {
   const input = await Bun.stdin.json()
   const { root, marker, held } = input
-  if (!held) await withLockedLedger(root, marker)
-  await withLockedLedger(root, marker, store => serve(store, input))
+  if (input.sqliteCut) {
+    if (!held) await provisionStandaloneWorkspaceLedger(root)
+    const store = await openStandaloneWorkspaceLedger(root)
+    try { await serve(store, input) } finally { await store.close() }
+  } else {
+    const { withLockedLedger } = await import("../storage/locked-owner.mjs")
+    if (!held) await withLockedLedger(root, marker)
+    await withLockedLedger(root, marker, store => serve(store, input))
+  }
 }
