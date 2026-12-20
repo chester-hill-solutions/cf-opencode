@@ -14,7 +14,7 @@ ENV PATH=/usr/local/bin:/usr/bin:/bin BUN_OPTIONS=""
 COPY --from=python /usr/local/bin/python3.13 /usr/bin/python3
 COPY --from=python /usr/local/lib/libpython3.13.so.1.0 /usr/lib/
 COPY --from=python /usr/local/lib/python3.13 /usr/lib/python3.13
-RUN /usr/bin/python3 -I -S -B -c 'import sys; assert sys.version_info[:2] == (3, 13)'
+RUN /usr/bin/python3 -I -S -B -c 'import json, sys; assert sys.version_info[:2] == (3, 13) and json.loads("[1]") == [1]'
 USER 65532:65532
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/bun", "--no-env-file", "--no-install", "--config=/opt/aboiteau-check/bunfig.toml", "/opt/aboiteau-check/runtime/check/bootstrap.ts"]

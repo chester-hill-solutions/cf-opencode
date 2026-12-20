@@ -84,7 +84,7 @@ async function runCommandMatrix(root: string, snapshot: VerifiedWorkspaceCheckSn
     },
     {
       name: "python3-stdin",
-      argv: ["/usr/bin/python3", "-c", "import sys; value=sys.stdin.read(); assert value == 'edited'; sys.stdout.write('python-stdin-ok\\n')"],
+      argv: ["/usr/bin/python3", "-I", "-S", "-B", "-c", "import json, sys; value=sys.stdin.read(); assert json.loads(json.dumps(value)) == 'edited'; sys.stdout.write('python-stdin-ok\\n')"],
       stdinPath: "input.txt",
       expected: { stdout: "python-stdin-ok\n", stderr: "" },
       outcome: "passed", exitCode: 0,
