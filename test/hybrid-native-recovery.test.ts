@@ -1,5 +1,6 @@
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
-import { completion } from "./helpers/check-completion"
+import { checkerImage, checkerFiles, timeoutCheck, checkCompletion, verifyWorkReceipt } from "./helpers/work-check-receipt"
+import { workspace, type Workspace } from "./helpers/hybrid-workspace"
 import type { Conversation } from "../src/conversation"
 import { TurnNativeChecks } from "../src/conversation/turn-native-check"
 import { parseWorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
@@ -15,7 +16,7 @@ import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObject
 import type { WorkspaceReview } from "../src/workspace-review"
 import { matchesReviewHead } from "../src/conversation/workspace-review-selection"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
-import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
+import { applyWorkspaceEdits, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
 import { OperatorNativeCheckGrants, OPERATOR_NATIVE_CHECK_SCOPE } from "../src/conversation/native-check-grants"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import { NATIVE_CHECK_WRITE_SCOPE } from "../src/conversation/requests"
@@ -27,8 +28,6 @@ import { workspaceObjects } from "./helpers/hybrid-object-store"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
 import { newTurn, turnDigest } from "../src/turns"
 import { verifyWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
-import { parseWorkspaceRepositoryReceipt } from "../src/workspace-repository"
-import { buildWorkspaceRevisionSnapshot } from "../src/workspace-revision-snapshot"
 import { nativeWriterEditsSHA256, type NormalizedNativeWriterEdit } from "../src/native-writer-edits"
 
 const call = { sessionID: "ses_hybrid", messageID: "msg_1", callID: "call1" }
@@ -36,42 +35,6 @@ const claimNonce = "abcdefghijklmnopqrstuvwx12345678"
 const machine = { schemaVersion: 1, profile: "offline-qemu-arm64-v1", accelerator: "hvf",
   imageID: "sha256:" + "2".repeat(64), identityHash: "2".repeat(64) }
 const measured = { state: "measured", starts: 1, activeMs: 1000, costUSD: null }
-
-async function workspace(extraFiles: Array<{ path: string; data: string }> = []) {
-  const conversationID = crypto.randomUUID()
-  const objects = workspaceObjects(`hybrid-test/${conversationID}/`)
-  let writes = 0
-  const api: typeof objects = {
-    ...objects,
-    put(...args) {
-      writes++
-      return objects.put(...args)
-    },
-  }
-  const revisionID = crypto.randomUUID(), inputRevision = crypto.randomUUID()
-  const imported = parseWorkspaceRepositoryReceipt({ schemaVersion: 1, repository: "https://github.com/example/hybrid",
-    baseBranch: "main", workingBranch: "work/hybrid", bindingID: crypto.randomUUID(), status: "bound", baseCommit: "a".repeat(40) })
-  const path = "input.txt", data = new TextEncoder().encode("imported")
-  const files = [{ path, data, mode: 0o644 }, ...extraFiles.map(file => ({
-    path: file.path, data: new TextEncoder().encode(file.data), mode: 0o644,
-  }))]
-  const root = await buildWorkspaceRevisionSnapshot(imported, imported.baseCommit, revisionID, files)
-  const binding = { ...imported, baseCommit: root.commit }
-  const snapshot = { ...root, workspaceRepository: binding }
-  expect(await createWorkspace(api, files.map(({ path, data }) => ({ path, data })), revisionID)).toMatchObject({ status: "committed" })
-  expect(await applyWorkspaceEdits(api, revisionID, [{ path, data: "edited" }], inputRevision)).toMatchObject({ status: "committed" })
-  const checkSource = (objects: typeof api) => new StowWorkspaceCheckSource({
-    base: async () => ({ revisionID, snapshot }),
-    head: async () => (await readWorkspaceHead(objects)).revisionID,
-    read: async id => {
-      const revision = await readWorkspaceRevision(objects, id)
-      return { ...revision, files: revision.files.map(({ path, mode, data }) => ({ path, mode, data })) }
-    },
-  })
-  return { conversationID, api, checkSource, source: checkSource(api), binding, inputRevision, writes: () => writes, collectorID: crypto.randomUUID(), operations: new Array<string>() }
-}
-
-type Workspace = Awaited<ReturnType<typeof workspace>>
 
 function connect(storage: DurableObjectStorage, fixture: Workspace, losePublicationReply = false,
   delayed?: Array<() => Promise<unknown>>) {
@@ -701,11 +664,12 @@ async function replaceTurn(store: ConversationStore) {
 function checkHost(instance: Conversation, storage: DurableObjectStorage, fixture: Workspace) {
   const checks: ConversationWorkspaceChecks = Reflect.get(instance, "workspaceChecks")
   const dispatcher: ConversationWorkspaceCheckDispatcher = Reflect.get(instance, "checkDispatcher")
-  const { store, grants } = connect(storage, fixture)
-  const config = () => ({ collectorID: fixture.collectorID, imageID: machine.imageID, timeoutMs: 1000, platform: "linux/amd64" })
+  const { store, grants, usage } = connect(storage, fixture)
+  Reflect.set(instance, "nativeUsage", usage)
+  const config = () => ({ collectorID: fixture.collectorID, imageID: checkerImage || machine.imageID, timeoutMs: timeoutCheck ? 15000 : 30000, platform: "linux/amd64" })
   Reflect.get(checks, "options").embeddedSource = fixture.source
   Object.assign(Reflect.get(dispatcher, "options"), {
-    config, turnCommand: grants.command.bind(grants), register: async () => {},
+    config, usage, turnCommand: grants.command.bind(grants), register: async () => {},
   })
   const port = new TurnNativeChecks({
     store, grants, checks, dispatcher, config, admission: task => task(),
@@ -713,7 +677,7 @@ function checkHost(instance: Conversation, storage: DurableObjectStorage, fixtur
   })
   const collector = async (path: string, body: unknown) => {
     const response = await dispatcher.fetch(new Request(`https://fixture/workspace/check-collector/${path}`, {
-      ...(path === "pending" ? {} : { method: "POST", body: JSON.stringify(body) }),
+      ...(path === "pending" || body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
     }))
     if (!response.ok) throw new Error(await response.text())
     return response.json<Record<string, unknown>>()
@@ -722,7 +686,7 @@ function checkHost(instance: Conversation, storage: DurableObjectStorage, fixtur
 }
 
 async function checkProgram(fault: "lost acknowledgement" | "revoke") {
-  const fixture = await workspace()
+  const fixture = await workspace(checkerFiles)
   const stub = env.CONVERSATION.getByName(fixture.conversationID)
   const { turnID } = await runInDurableObject(stub, (_, { storage }) => activate(fixture, connect(storage, fixture)))
   const tools = await registeredTools(nativeCheckTools(() => ({
@@ -744,11 +708,11 @@ async function checkProgram(fault: "lost acknowledgement" | "revoke") {
       return port.wait(id, session, identity, signal)
     }),
   })))
-  return { tools, stub, fixture }
+  return { tools, stub, fixture, turnID }
 }
 
 it("Code Mode check reuses one collector attempt after eviction and a late completion cannot settle its successor", async () => {
-  const { tools, stub, fixture } = await checkProgram("lost acknowledgement")
+  const { tools, stub, fixture, turnID } = await checkProgram("lost acknowledgement")
   const { inputRevision, collectorID } = fixture
   const code = `try { return await tools.native_check_start({revisionID:"${inputRevision}"}) } catch { return "no receipt" }`
   const { calls, value } = await scopedProgram(code, tools, call)
@@ -758,8 +722,8 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
   // Regression: the completed export's 90s timer used to keep the object
   // alive past the eviction deadline. A recreated tool alone cannot prove this.
   await expect(evictDurableObject(stub)).resolves.toBeUndefined()
-  const claimRequest = { collectorID, imageID: machine.imageID, claimRequestID: crypto.randomUUID() }
-  const claimed = await runInDurableObject(stub, async (instance, { storage }) => {
+  const claimRequest = { collectorID, imageID: checkerImage || machine.imageID, claimRequestID: crypto.randomUUID() }
+  const { claim: claimed, source } = await runInDurableObject(stub, async (instance, { storage }) => {
     const { port, collector } = checkHost(instance, storage, fixture)
     const queued = (await collector("pending", {})).pending
     expect(queued).toHaveLength(1)
@@ -770,14 +734,19 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     const result = parseWorkspaceCheckCollectorClaim((await collector("claim", claimRequest)).claim)
     expect(queued).toMatchObject([{ requestID: replay.requestID, status: "queued" }])
     expect(replay).toEqual({ requestID: result.workspaceCheck.requestID, inputRevision, status: "queued" })
-    return result
+    const route = "attempts/" + result.attemptID
+    expect(await collector(route + "/freshness", undefined)).toMatchObject({ status: "current" })
+    return { claim: result, source: await collector(route + "/source", undefined) }
   })
+  // Evict with the durable claim outstanding, before a long external check
+  // can let workerd retire the idle actor on its own.
   await evictDurableObject(stub)
-  await runInDurableObject(stub, async (instance, { storage }) => {
+  const complete = await checkCompletion(claimed, source)
+  const successor = await runInDurableObject(stub, async (instance, { storage }) => {
     const { collector, port, store, dispatcher } = checkHost(instance, storage, fixture)
     expect((await collector("claim", claimRequest)).claim).toEqual(claimed)
     const before = await replaceTurn(store)
-    const complete = await completion(claimed)
+    expect(await dispatcher.observation(claimed.workspaceCheck.requestID)).toBeUndefined()
     const path = `attempts/${claimed.attemptID}/complete`
     const accepted = await collector(path, complete)
     expect(await collector(path, complete)).toEqual(accepted)
@@ -786,8 +755,12 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     await expect(port.wait(requestID, call.sessionID)).rejects.toThrow("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
     expect(await store.get()).toEqual(before)
     expect((await collector("pending", {})).pending).toEqual([])
+    return before.turnID
   })
-})
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, (instance, { storage }) => { checkHost(instance, storage, fixture) })
+  await verifyWorkReceipt(stub, turnID, successor, complete)
+}, 120000)
 
 it("denies escalation and interrupts a registered native result wait on operator revocation", async () => {
   const { tools, fixture } = await checkProgram("revoke")

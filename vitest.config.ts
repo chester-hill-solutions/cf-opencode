@@ -1,12 +1,29 @@
+import { execFileSync } from "node:child_process"
+import { Response } from "miniflare"
 import { defineConfig } from "vitest/config"
 import { cloudflareTest } from "@cloudflare/vitest-plugin"
+
+const image = process.env.WORK_CHECK_IMAGE
+let collected = false
 
 export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.test.jsonc" },
       miniflare: {
+        serviceBindings: image ? {
+          async WORK_CHECK(request) {
+            if (collected) throw new Error("Second check dispatch")
+            collected = true
+            const body = execFileSync("bun", ["--no-env-file", "--no-install", "bench/hybrid/standalone/work-check-receipt.ts"], {
+              input: await request.text(), timeout: 90000, env: { PATH: process.env.PATH, WORK_CHECK_IMAGE: image, WORK_CHECK_CASE: process.env.WORK_CHECK_CASE },
+            })
+            return new Response(body.toString())
+          },
+        } : {},
         bindings: {
+          WORK_CHECK_IMAGE: image ?? "",
+          WORK_CHECK_CASE: process.env.WORK_CHECK_CASE ?? "",
           WORKSPACE_PINNED_STARTS: "true",
           OPERATOR_TOKEN: "test-token",
           GITHUB_APP_ID: "12345",
