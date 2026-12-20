@@ -56,10 +56,11 @@
     "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
     "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
     "@chester-hill-solutions/auth-d1": "./tools/vendor/chester-hill-solutions-auth-d1-0.11.1.tgz",
-    "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.5.1.tgz",
+    "@chester-hill-solutions/credential-broker": "./tools/vendor/chester-hill-solutions-credential-broker-0.1.2.tgz",
+    "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.5.2.tgz",
     "@chester-hill-solutions/encoding": "./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",
     "@chester-hill-solutions/telemetry": "./tools/vendor/chester-hill-solutions-telemetry-0.1.0.tgz",
-    "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.10.1.tgz",
+    "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.11.0.tgz",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@modelcontextprotocol/server": "2.4.0",
     "@opencode/client": "2.6.4",
@@ -104,6 +105,8 @@
     "wrangler": "^4.169.0"
   },
   "overrides": {
+    "@chester-hill-solutions/credential-catalog": "./tools/vendor/chester-hill-solutions-credential-catalog-0.5.2.tgz",
+    "@chester-hill-solutions/vault": "./tools/vendor/chester-hill-solutions-vault-0.11.0.tgz",
     "@chester-hill-solutions/app-origin": "./tools/vendor/chester-hill-solutions-app-origin-0.2.0.tgz",
     "@chester-hill-solutions/auth": "./tools/vendor/chester-hill-solutions-auth-0.16.0.tgz",
     "@chester-hill-solutions/encoding": "./tools/vendor/chester-hill-solutions-encoding-0.1.0.tgz",
