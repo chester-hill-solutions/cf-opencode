@@ -93,6 +93,11 @@ async function fixture() {
   return { ...credentials, key, call, job, token: proof.token }
 }
 
+async function usageSourceKeys() {
+  return runInDurableObject(settings, async (_instance, ctx) =>
+    [...(await ctx.storage.list({ prefix: "usage-source:" })).keys()])
+}
+
 it("binds inference and billing to one job, one model and the current vault revision", async () => {
   const { call, key, token, store } = await fixture()
   expect((await call({}, "prx_" + "0".repeat(64))).status).toBe(401)
@@ -100,11 +105,14 @@ it("binds inference and billing to one job, one model and the current vault revi
   expect((await call({ model: "unexpected" })).status).toBe(403)
   expect((await call({ service_tier: "priority" })).status).toBe(400)
   expect(fetch).not.toHaveBeenCalled()
+  const sourcesBeforeSend = await usageSourceKeys()
   const response = await call()
   expect(response.status).toBe(200)
   const body = await response.text()
   expect(body).toContain("done")
   expect(body).not.toContain(marker)
+  const responseID = /"id":"chatcmpl-([^"]+)"/.exec(body)?.[1]
+  expect(responseID).toBeTruthy()
   const outbound = vi.mocked(fetch).mock.calls[0]?.[0] as Request
   expect(outbound.url).toBe("https://api.openai.com/v1/chat/completions")
   expect(outbound.headers.get("authorization")).toBe("Bearer " + marker)
@@ -114,13 +122,21 @@ it("binds inference and billing to one job, one model and the current vault revi
   const ledger = await (await settings.fetch("https://settings/usage/today")).json<{ costUSD: number; reservedUSD: number }>()
   expect(ledger.costUSD).toBeGreaterThan(0)
   expect(ledger.reservedUSD).toBe(0)
+  const sourcesAfterSend = await usageSourceKeys()
+  const addedSources = sourcesAfterSend.filter(source => !sourcesBeforeSend.includes(source))
+  expect(addedSources).toHaveLength(1)
+  expect(JSON.parse((addedSources[0] ?? "").slice("usage-source:".length))).toEqual([
+    "provider-" + responseID, responseID, responseID,
+  ])
   await store.save(await store.load(), "openai")
   expect((await call()).status).toBe(403)
   expect(fetch).toHaveBeenCalledTimes(1)
+  expect(await usageSourceKeys()).toEqual(sourcesAfterSend)
 })
 
 it("blocks cancelled, revoked and downgraded jobs before calling upstream", async () => {
   const { auth, call, revoke, job } = await fixture()
+  const sourcesBeforeSend = await usageSourceKeys()
   await runInDurableObject(settings, instance => setMode(instance, "both"))
   expect(await auth()).toBeInstanceOf(Response)
   expect((await call()).status).toBe(403)
@@ -131,6 +147,7 @@ it("blocks cancelled, revoked and downgraded jobs before calling upstream", asyn
   expect((await revoke()).ok).toBe(true)
   expect((await call()).status).toBe(403)
   expect(fetch).not.toHaveBeenCalled()
+  expect(await usageSourceKeys()).toEqual(sourcesBeforeSend)
 })
 
 it("a cancelled job cannot spend after loading its Vault key", async () => {
