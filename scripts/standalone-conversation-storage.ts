@@ -19,6 +19,7 @@ export interface StandaloneConversationTransaction extends KeyValueStorage {
 }
 
 export interface StandaloneConversationStorage {
+  readonly scopeID: string
   /** Durable generation owned by this ledger lease. A stale token must be refused before writes. */
   readonly fence: StandaloneLedgerFence
   /** Direct operations are individually atomic. Multi-key admission uses transaction(). */
@@ -106,5 +107,5 @@ export async function openStandaloneConversationStorage(
       return transaction(tx => tx.delete(key))
     },
   }
-  return { fence: ledger.fence, storage, transaction, close: () => ledger.close() }
+  return { get scopeID() { return scopeID }, fence: ledger.fence, storage, transaction, close: () => ledger.close() }
 }

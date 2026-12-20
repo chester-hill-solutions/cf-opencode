@@ -39,6 +39,17 @@ export function createSettingsActivation(conversationID: string, current: () => 
   }
 }
 
+export function settingsActivationCurrent(activation: StandaloneSettingsActivation, scope: string) {
+  const token = activation.token
+  const record = settingsActivations.get(token)
+  if (!record || record.conversationID !== scope) throw new Error("Settings activation owner mismatch")
+  return activationPredicate(token, record)
+}
+
+function activationPredicate(token: string, record: { current: () => boolean }) {
+  return () => settingsActivations.get(token) === record && record.current()
+}
+
 function refusal(status: number, code: string, error: string): Response {
   return Response.json({ ok: false, code, error }, { status, headers: { "cache-control": "no-store" } })
 }
@@ -142,7 +153,7 @@ export function standaloneSettingsHandle(
       if (!await matchesActivation(request, record.conversationID)) {
         return refusal(409, "activation_owner_mismatch", "Accounting conversation does not own this activation")
       }
-      const current = () => settingsActivations.get(activationToken) === record && record.current()
+      const current = activationPredicate(activationToken, record)
       if (!current()) return refusal(409, "activation_retired", "Standalone Settings activation has retired")
       try {
         const response = await handleSettingsAccountingRequest(request, {
