@@ -86,6 +86,22 @@ function parseOwner(slot: unknown, expected: Reservation): Owner {
   return { ...expected, kind: "native", fence: r.fence }
 }
 
+function selectedCandidate(row: JobRow, job: NativeWriterJob) {
+  const result = row.result
+  if (!sameJob(row.job, job) || !result || (result.status !== "published" && result.status !== "conflict")) {
+    throw new Error("Native candidate unresolved")
+  }
+  const selected = result.status === "published" ? result.revisionID : result.candidateRevision
+  if (selected !== job.candidateRevision) throw new Error("Native candidate changed")
+  return { selected, status: result.status }
+}
+
+function assertInputSnapshot(job: NativeWriterJob, verified: Awaited<ReturnType<typeof verifyWorkspaceCheckSnapshot>>) {
+  if (verified.snapshotSHA256 !== job.snapshotSHA256 || verified.tree !== job.treeOID || verified.commit !== job.request.commitOID) {
+    throw new Error("Native writer snapshot changed")
+  }
+}
+
 /** The public tools receive only start/result. These collector and Stow methods belong to the trusted host. */
 export class StowNativeWriterHost implements EmbeddedNativeWriter {
   private port?: TurnNativeWriter
@@ -116,9 +132,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     const { job } = await this.row(id)
     const snapshot = await this.options.snapshot(job.inputRevision, job.binding)
     const verified = await verifyWorkspaceCheckSnapshot(snapshot)
-    if (verified.snapshotSHA256 !== job.snapshotSHA256 || verified.tree !== job.treeOID || verified.commit !== job.request.commitOID) {
-      throw new Error("Native writer snapshot changed")
-    }
+    assertInputSnapshot(job, verified)
     return { job, snapshot }
   }
 
@@ -311,6 +325,7 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     await this.recordProofUsage(job, row)
     if (row.result) return row.result
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
+    if (validateNativeWriterProof(job, proof) !== row.outcome) throw new Error("Native outcome changed")
     // The durable decision is a dispatch claim. A stale stopped observation
     // cannot distinguish a lost reply from an outstanding publication.
     const claimed = await this.options.storage.transaction(async tx => {
@@ -333,16 +348,14 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
    * parent and certified edits; never substitute the current workspace head. */
   async review(job: NativeWriterJob) {
     const row = await this.row(job.requestID)
-    const result = row.result
-    if (!sameJob(row.job, job) || !result || (result.status !== "published" && result.status !== "conflict")) {
-      throw new Error("Native candidate unresolved")
-    }
-    const selected = result.status === "published" ? result.revisionID : result.candidateRevision
-    if (selected !== job.candidateRevision) throw new Error("Native candidate changed")
-    const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
+    const { selected, status } = selectedCandidate(row, job)
+    const [proof, base, actual] = await Promise.all([
+      readNativeWriterProof(this.options.storage, job.requestID, row.proof),
+      this.options.snapshot(job.inputRevision, job.binding).then(verifyWorkspaceCheckSnapshot),
+      this.options.snapshot(selected, job.binding).then(verifyWorkspaceCheckSnapshot),
+    ])
+    assertInputSnapshot(job, base)
     const edits = reviewNativeWriterEdits(job, proof)
-    const { snapshot } = await this.input(job.requestID)
-    const base = await verifyWorkspaceCheckSnapshot(snapshot)
     const files = new Map(base.files.map(file => [file.path, {
       path: file.path, mode: Number.parseInt(file.mode, 8) & 0o777, data: Buffer.from(file.contentBase64, "base64"),
     }]))
@@ -351,9 +364,8 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
       else files.set(edit.path, { path: edit.path, mode: edit.executable ? 0o755 : 0o644, data: Buffer.from(edit.data) })
     }
     const expected = await buildWorkspaceRevisionSnapshot(job.binding, base.commit, selected, [...files.values()])
-    const actual = await verifyWorkspaceCheckSnapshot(await this.options.snapshot(selected, job.binding))
     if (actual.commit !== expected.commit || actual.tree !== expected.tree) throw new Error("Native candidate changed")
-    return { status: result.status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
+    return { status, inputRevision: job.inputRevision, selected, base: job.binding.baseCommit, inputCommit: base.commit,
       commit: actual.commit, tree: actual.tree, allowedPaths: [...job.paths], edits }
   }
 
