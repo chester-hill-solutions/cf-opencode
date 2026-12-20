@@ -32,7 +32,7 @@ export interface VerifiedWorkspaceCheckSnapshot extends WorkspaceCheckSnapshot {
 }
 
 /** Never open a caller path on the host or follow a staged link. */
-export function workspaceCheckStdin(snapshot: VerifiedWorkspaceCheckSnapshot, path: string) {
+export function workspaceCheckStdin(snapshot: VerifiedWorkspaceCheckSnapshot, path: string): Uint8Array<ArrayBuffer> {
   const file = snapshot.files.find(entry => entry.path === path)
   if (!file || file.contentBase64.length > 87384) throw new Error("Invalid check stdin")
   const bytes = Buffer.from(file.contentBase64, "base64")
