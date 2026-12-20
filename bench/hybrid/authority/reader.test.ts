@@ -73,15 +73,16 @@ async function retained(scale: number) {
       ...identity, assignment, criteria, base, proof, passed: pass, checkSHA256: hash(check), pinSHA256: hash(pin),
       ledgerSHA256: hash([]), knownUSD: 0, costUSD: null, settledCalls: 0, status: "unsettled",
     }
-    return { rows: { pin, check, seal, source: { snapshot }, head, admission }, expected, scope, captured }
+    return { rows: { pin, check, seal, source: { snapshot }, head, admission }, expected, scope, captured,
+      verifier: reviewer.identity }
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
 }
 
-function assignment({ expected, scope, rows }: Awaited<ReturnType<typeof retained>>) {
+function assignment({ expected, scope, rows, verifier }: Awaited<ReturnType<typeof retained>>) {
   return {
-    witness: expected, scope, reviewer: "fixture-reviewer", executor: rows.head.agentID,
+    witness: expected, scope, verifier, reviewer: "fixture-reviewer", executor: rows.head.agentID,
     revision: rows.head.revision, criteria: rows.pin.criteria,
   }
 }
@@ -112,7 +113,7 @@ test("independent coding review pins retained patch bytes and preserves the prio
     const later = structuredClone(original)
     later.rows.head.revision++
     await expect(decide(later)).rejects.toThrow("Evidence changed")
-    const history = await inspectCoding(later.rows, original.expected, original.scope)
+    const history = await inspectCoding(later.rows, original.expected, original.scope, original.verifier)
     expect(history.historicalRevision).toBe(true)
     const recorded = JSON.parse(await readFile(path, "utf8"))
     expect(hash(recorded)).toBe(anchor)
@@ -122,18 +123,18 @@ test("independent coding review pins retained patch bytes and preserves the prio
 
 test("the signed 999-mill failure survives loss of the checkout; a seal alone cannot establish failure", async () => {
   const failed = await retained(999)
-  const { rows, expected, scope } = failed
+  const { rows, expected, scope, verifier } = failed
   expect(await codingReview(assignment(failed), () => "fixture-reviewer")(failed)).toMatchObject({ verdict: "refuse", grantsAuthority: false })
-  expect(await inspectCoding(rows, expected, scope)).toMatchObject({
+  expect(await inspectCoding(rows, expected, scope, verifier)).toMatchObject({
     revision: 2, historicalRevision: false, check: "failed", completionClaim: true, reportedUsage: "unknown",
     currentByteAvailability: "unknown", accepted: false, grantsAuthority: false,
   })
-  await expect(inspectCoding({ ...rows, check: undefined }, expected, scope)).rejects.toThrow("Missing or malformed")
+  await expect(inspectCoding({ ...rows, check: undefined }, expected, scope, verifier)).rejects.toThrow("Missing or malformed")
 })
 
 test("the 1000-mill pass belongs only to the approved revision, even if later inputs revert", async () => {
-  const { rows, expected, scope } = await retained(1000)
-  const at = (revision: number) => inspectCoding({ ...rows, head: { ...rows.head, revision } }, expected, scope)
+  const { rows, expected, scope, verifier } = await retained(1000)
+  const at = (revision: number) => inspectCoding({ ...rows, head: { ...rows.head, revision } }, expected, scope, verifier)
   const report = await at(2)
   expect(report).toMatchObject({
     revision: 2, headRevision: 2, historicalRevision: false, check: "passed", reportedUsage: "unknown",
@@ -150,18 +151,37 @@ test("the 1000-mill pass belongs only to the approved revision, even if later in
   }
   await expect(at(1)).rejects.toThrow("predates")
   const head = { ...rows.head, creatorHash: digest("other owner") }
-  await expect(inspectCoding({ ...rows, head }, expected, scope)).rejects.toThrow("approval or scope")
+  await expect(inspectCoding({ ...rows, head }, expected, scope, verifier)).rejects.toThrow("approval or scope")
   const snapshot = { ...rows.source.snapshot, patch: digest("other patch") }
-  await expect(inspectCoding({ ...rows, source: { snapshot } }, expected, scope)).rejects.toThrow("Inconsistent")
+  await expect(inspectCoding({ ...rows, source: { snapshot } }, expected, scope, verifier)).rejects.toThrow("Inconsistent")
 })
 
 test("replay refuses a substituted verifier even when the evidence commitment is refreshed", async () => {
-  const { rows, expected, scope } = await retained(1000)
-  expect(await inspectCoding(rows, expected, scope)).toMatchObject({ check: "passed", accepted: false })
+  const { rows, expected, scope, verifier } = await retained(1000)
+  expect(await inspectCoding(rows, expected, scope, verifier)).toMatchObject({ check: "passed", accepted: false })
 
   const substituted = structuredClone(rows)
   substituted.check.checker = digest("replacement verifier")
   substituted.seal.checkSHA256 = hash(substituted.check)
 
-  await expect(inspectCoding(substituted, expected, scope)).rejects.toThrow("Inconsistent coding evidence")
+  await expect(inspectCoding(substituted, expected, scope, verifier)).rejects.toThrow("Inconsistent coding evidence")
+})
+
+test("cold reader requires an independently supplied active verifier and preserves historical decisions", async () => {
+  const selected = await retained(1000)
+  const { rows, expected, scope, verifier } = selected
+  await expect(inspectCoding(rows, expected, scope,
+    { ...verifier, checker: digest("substituted verifier") })).rejects.toThrow("Verifier substitution")
+  await expect(inspectCoding(rows, expected, scope, { ...verifier, status: "revoked" })).rejects.toThrow("Verifier revoked")
+
+  expect(Object.keys(verifier).sort()).toEqual(["checker", "publicKey", "status"])
+  const other = await independentChecker()
+  await expect(inspectCoding(rows, expected, scope, other.identity)).rejects.toThrow("Verifier substitution")
+  await expect(inspectCoding(rows, expected, scope, { ...verifier, inspect: other.inspect } as typeof verifier)).rejects.toThrow()
+  const decision = await codingReview(assignment(selected), () => "fixture-reviewer")(selected)
+  const later = { ...rows, head: { ...rows.head, revision: rows.head.revision + 1 } }
+  expect(await inspectCoding(later, expected, scope, verifier)).toMatchObject({
+    historicalRevision: true, check: "passed", accepted: false, grantsAuthority: false,
+  })
+  expect(decision).toMatchObject({ verdict: "accept", revision: rows.head.revision, grantsAuthority: false })
 })
