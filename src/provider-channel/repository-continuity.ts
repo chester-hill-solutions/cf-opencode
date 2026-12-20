@@ -48,6 +48,11 @@ function matchesSource(result: RepositoryResult, snapshot: RepositorySourceSnaps
   return fields.every(field => snapshot[field] === result[field])
 }
 
+function matchesApproval(snapshot: RepositorySourceSnapshot, identity: RepositoryIdentity) {
+  return snapshot.approvalSHA256 === identity.approvalSHA256 && snapshot.turnID === identity.turnID &&
+    snapshot.objectiveID === identity.objectiveID
+}
+
 function matchesOperation(result: RepositoryResult, expected: RepositorySelection, observed: Reconstruction) {
   return observed.status === "committed" && observed.operationID === expected.operationID &&
     observed.parentRevision === expected.parentRevision && observed.revisionID === expected.revisionID &&
@@ -63,7 +68,9 @@ export async function readRepositoryContinuity(env: Env, request: RecoveryReques
   const { snapshot, binding, patch, historical } = await readApprovedRepositorySource(env, request)
   if (historical || !matchesSource(result, snapshot)) throw denied()
   const identity = await verifiedRepositoryIdentity(env, request)
-  const observed = await reconstruct({ selection: { ...selection }, snapshot, binding, patch, identity })
+  // Source and owner identity come from separate reads. Join them before handing off patch bytes.
+  if (!matchesApproval(snapshot, identity)) throw denied()
+  const observed = await reconstruct({ selection: { ...selection }, snapshot, binding, patch, identity: { ...identity } })
   if (!matchesOperation(result, selection, observed)) throw denied()
   // Recheck owner, approval, original seal and settlement after external I/O.
   const [current, currentIdentity] = await Promise.all([
