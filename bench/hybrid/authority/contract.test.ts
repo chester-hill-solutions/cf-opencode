@@ -9,6 +9,8 @@ test("reconstructs a retained direction, authority, execution, steer, and indepe
     historicalVerdict: "accept",
     effect: "observed",
     usage: "settled",
+    turnID: rows[0].pin.turn,
+    policyRevision: history.trusted.facts.policyRevision,
     grantsAuthority: false,
     attribution: {
       director: "fixture-director",

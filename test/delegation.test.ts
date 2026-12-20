@@ -146,6 +146,54 @@ describe("structured delegation submit", () => {
     })])
   }, 15_000)
 
+  it("omits causal delegation projection when retained issuance disagrees with the recovered turn", async () => {
+    const conv = conversation("retained-identity")
+    const token = await defaultTenantKey(env)
+    const submitted = toolValue(await mcpTool(token, "submit", {
+      conversation: conv, text: goal, idempotencyKey: "retained-identity-1", delegation,
+    }))
+    const turnID = (submitted.turn as { id: string }).id
+    const original = (await storageSnapshot(conv, turnID)).record
+    if (!original) throw new Error("missing retained issuance")
+    const other = { ...(original.actor as object), id: "other-issuer" }
+    const substitutions = [
+      { ...original, actor: other, issuer: other },
+      { ...original, digest: "substituted-digest" },
+      { ...original, issuedAt: Number(original.issuedAt) + 1 },
+      { ...original, policyRevision: { schemaVersion: 1, id: "other-policy" } },
+      { ...original, actor: { ...(original.actor as object), id: "other-issuer" } },
+      { ...original, authority: { actorKind: "api_key", directorClaim: "claimed", delegationChain: "unsupported_pending_G1_805" } },
+      { ...original, recipient: { ...(original.recipient as object), agentID: "other-agent" } },
+      { ...original, conversation: "tenant:other:agent:other:work:substituted" },
+    ]
+    for (const substituted of substitutions) {
+      await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, { storage }) => {
+        await storage.put("delegationRecord:" + turnID, substituted)
+      })
+      const status = await http(conv, token, `/turns/${turnID}`)
+      expect(status.status).toBe(200)
+      const body = await status.json() as Record<string, unknown>
+      expect(body).not.toHaveProperty("delegation")
+      expect(body).not.toHaveProperty("handle")
+      await runInDurableObject(env.CONVERSATION.getByName(conv), async (_instance, { storage }) => {
+        await storage.put("delegationRecord:" + turnID, original)
+      })
+    }
+  }, 15_000)
+
+  it("attributes a session only to the same active delegated turn", async () => {
+    const conv = conversation("session-attribution")
+    const token = await defaultTenantKey(env)
+    const input = { conversation: conv, text: goal, idempotencyKey: "same-session", delegation }
+    const submitted = toolValue(await mcpTool(token, "submit", input))
+    const turnID = (submitted.turn as { id: string }).id
+    await installRuntime(conv, turnID)
+    const read = async () => (await http(conv, token, "/turns/" + turnID)).json()
+    expect(await read()).toMatchObject({ handle: { turnID, delegation: { executor: "turn_session" } } })
+    await patchState(conv, state => { state.sessionID = "ses_unrelated" })
+    expect(await read()).toMatchObject({ handle: { turnID, delegation: { executor: "unobserved" } } })
+  }, 15_000)
+
   it("replays identical input, refuses changed digest and missing keys, and survives eviction", async () => {
     const conv = conversation("replay")
     const token = await defaultTenantKey(env)
@@ -186,7 +234,10 @@ describe("structured delegation submit", () => {
     const status = toolValue(await mcpTool(token, "status", { conversation: conv, turn: turnID }))
     expect(status).toMatchObject({
       turn: { id: turnID, state: "queued" },
-      handle: { conversation: conv, turnID, state: "queued" },
+      handle: { conversation: conv, turnID, state: "queued", delegation: {
+        direction: "issuer_to_recipient", authorization: "api_key", executor: "unobserved",
+        policyRevision: { id: "delegation-policy-v1" },
+      } },
       delegation: { authority: { directorClaim: "not_claimed" } },
     })
     const reader = await defaultTenantKey(env, ["conversations:read"], "delegation reader")

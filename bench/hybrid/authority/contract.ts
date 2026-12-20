@@ -172,6 +172,7 @@ export async function inspect(rows: Episode, history: { anchor: string; trusted:
   const historicalVerdict = verdict(item, trusted)
   return {
     source: "proposed synthetic contract", historicalVerdict, effect: item.result.effect, usage: item.result.usage,
+    turnID: item.pin.turn, policyRevision: item.grant.policy,
     content: decision.data.content, canRecheckContent: decision.data.content === "present", grantsAuthority: false,
     attribution: roles(item, later),
   }
