@@ -38,6 +38,11 @@ export function savedSlackSource(turn: TurnRecord, key: string, target: SlackTar
   return source
 }
 
+function sourceFor(turn: TurnRecord, key: string, target: SlackTarget) {
+  if (turn.cancellation?.requested) return deny()
+  return savedSlackSource(turn, key, target) ?? deny()
+}
+
 function activeTurn(state: ConversationState, session: string) {
   if (state.transport !== "slack" || state.sessionID !== session || !state.turnID ||
       !["admitting", "running"].includes(state.phase ?? "")) return deny()
@@ -51,10 +56,8 @@ export function activeSlackDispatch(state: ConversationState, session: string, k
   const hold = state.budgetReservation
   if (!hold?.dispatched || !hold.reservationID || hold.reservationID !== turn.reservationID || turn.delivery !== "queue" ||
       (turn.state !== "dispatched" && turn.state !== "running") || turn.executionBaseline === undefined || !state.slack) return deny()
-  const source = savedSlackSource(turn, key, state.slack)
-  if (!source || turn.cancellation?.requested) return deny()
   return { turnID: turn.id, promptID: dispatchPromptID(hold.reservationID), baseline: turn.executionBaseline,
-    digest: turn.digest, source }
+    digest: turn.digest, source: sourceFor(turn, key, state.slack) }
 }
 
 async function retrieve(host: HistoryHost, adapter: Adapter, slack: SlackRead, call: NativeToolCall) {
