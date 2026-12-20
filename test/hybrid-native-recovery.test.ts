@@ -262,6 +262,14 @@ it("retains the competing edit and recovers one native publication after lost ac
     const { host, writer, usage } = connect(runtime.storage, fixture)
     const recovered = await writer.reconcile(requestID)
     expect(recovered).toEqual({ status: "published", inputRevision, requestID, publishedRevision: candidateRevision, nativeOutcome: "passed" })
+    expect(await host.review(bundle.job)).toEqual({
+      status: "published", inputRevision, selected: candidateRevision, base: fixture.binding.baseCommit,
+      inputCommit: bundle.job.request.commitOID,
+      commit: published.commit, tree: published.tree, allowedPaths: ["result.bin"],
+      edits: [{ path: "result.bin", data: Uint8Array.of(0, 255), executable: false }],
+    })
+    await expect(host.review({ ...bundle.job, paths: ["input.txt"] })).rejects.toThrow("unresolved")
+    await expect(host.review({ ...bundle.job, candidateRevision: later })).rejects.toThrow("unresolved")
     expect(await nativeResult(host, requestID)).toEqual(recovered)
     expect(await writer.start(inputRevision, call)).toEqual(recovered)
     expect(await host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ claimed: false })
@@ -385,4 +393,41 @@ it("rejects mismatched proof and discards verified output after revocation while
   await expect(readWorkspaceRevision(api, bundle.job.candidateRevision)).rejects.toMatchObject({ status: 404 })
   const next = await applyWorkspaceEdits(api, inputRevision, [{ path: "other.txt", data: "released" }], crypto.randomUUID())
   expect(next).toMatchObject({ status: "committed" })
+})
+
+it("keeps interrupted publication read-only even when Stow still reports stopped", async () => {
+  const fixture = await workspace()
+  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const bundle = await runInDurableObject(stub, async (_, { storage }) => {
+    const connected = connect(storage, fixture)
+    const claimed = await claim(fixture, connected)
+    await connected.host.submitProof(claimed.job.requestID, claimNonce, receipt(claimed))
+    return claimed
+  })
+  const operations: string[] = []
+  const interrupted = (storage: DurableObjectStorage) => {
+    const host = new StowNativeWriterHost({
+      storage, collectorID: fixture.collectorID, machineIdentityHash: machine.identityHash,
+      snapshot: fixture.source.snapshot.bind(fixture.source),
+      async post(name) {
+        operations.push(name)
+        if (name === "workspace-inspect-native-writer") return { status: "stopped" }
+        throw new Error("Interrupted staging")
+      },
+    })
+    host.connect(connect(storage, fixture).writer)
+    return host
+  }
+  await runInDurableObject(stub, async (_, { storage }) => {
+    await expect(interrupted(storage).settle(bundle.job, "publish")).rejects.toThrow("Interrupted staging")
+  })
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, async (_, { storage }) => {
+    const host = interrupted(storage)
+    expect(await host.settle(bundle.job, "publish")).toEqual({ status: "unknown" })
+    expect(await host.settle(bundle.job, "discard")).toEqual({ status: "unknown" })
+    await expect(host.review(bundle.job)).rejects.toThrow("unresolved")
+  })
+  expect(operations).toEqual(["workspace-publish-native-edits", "workspace-inspect-native-writer", "workspace-inspect-native-writer"])
+  expect(await readWorkspaceHead(fixture.api)).toEqual({ revisionID: fixture.inputRevision })
 })

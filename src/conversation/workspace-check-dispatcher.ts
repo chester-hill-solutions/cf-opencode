@@ -108,6 +108,11 @@ export class ConversationWorkspaceCheckDispatcher {
     return pin ? { imageID: pin.imageID, platform: pin.platform } : undefined
   }
   private key(id: string): string { return PREFIX + id }
+  private parseStoredExecution(key: string, value: unknown): WorkspaceCheckExecution {
+    const row = parseWorkspaceCheckExecution(value)
+    if (key !== this.key(row.requestID)) throw new WorkspaceCheckDispatcherError("CHECK_REQUEST_CONFLICT")
+    return row
+  }
   reportOfflineSetup(request: Request): Promise<Response> {
     return this.options.offlineSetupReport?.(request) ?? Promise.resolve(response({ error: "CHECK_ROUTE_NOT_FOUND" }, 404))
   }
@@ -119,11 +124,11 @@ export class ConversationWorkspaceCheckDispatcher {
   }
   projectSetupApprovalSHA256(): string | undefined { return this.options.projectSetup?.approvalSHA256() }
   private async rows(): Promise<WorkspaceCheckExecution[]> {
-    return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).values()].map(parseWorkspaceCheckExecution)
+    return [...(await this.options.storage.list({ prefix: PREFIX, limit: 11 })).entries()].map(([key, value]) => this.parseStoredExecution(key, value))
   }
   async get(id: string): Promise<WorkspaceCheckExecution | undefined> {
-    const value = await this.options.storage.get(this.key(id))
-    return value === undefined ? undefined : parseWorkspaceCheckExecution(value)
+    const key = this.key(id), value = await this.options.storage.get(key)
+    return value === undefined ? undefined : this.parseStoredExecution(key, value)
   }
   async hasUnresolved(): Promise<boolean> { return (await this.rows()).some(row => row.status === "queued" || unresolved(row) || row.notification.status === "pending") }
 

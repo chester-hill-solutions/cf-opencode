@@ -80,6 +80,7 @@ import { slackWorkspaceEnvironment, WORKSPACE_ACCESS_MIGRATE_PATH } from "./work
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import { recycleRoute } from "./conversation/recycle-route"
 import { readGitHubCredential, readGitHubReviewEvidenceCapability, writeCredential } from "./credential-read"
+import { captureCredentialConsentSession, handleAgentCredentialConsent } from "./agent-credential-consent-route"
 import { confirmWorkspacePublish, prepareWorkspacePublishConfirmation, publishFromReadyRuntime, workspacePublishRoute, type ReviewedConfirmationScope, type WorkspacePublishDeps } from "./conversation/workspace-publish"
 import { installPushGitEgress } from "./git-egress-startup"
 import { ConversationWorkspaceSync } from "./conversation/workspace-sync"
@@ -91,7 +92,6 @@ export type { MessageRequest, SlackEventRequest } from "./conversation/requests"
 import { recoverConversationRepositoryResult, type RepositoryResult } from "./provider-channel/repository-result"
 import { captureRepositorySource, recoverRepositorySource, type CaptureRequest } from "./provider-channel/repository-source"
 import type { RecoveryRequest } from "./provider-channel/repository-admission"
-
 const CONTROL_PORT = 4001
 const POLL_MS = 2000
 /** Delay before retrying a checkpoint that failed after a turn. */
@@ -690,7 +690,7 @@ export class Conversation extends DurableObject<Env> {
     return undefined
   }
   async onRequest(request: Request): Promise<Response> {
-    const identityError = this.acceptForwardedIdentity(request)
+    const identityError = this.acceptForwardedIdentity(request) ?? await captureCredentialConsentSession(this.env, this.key ?? this.ctx.id.name, request, this.ctx.storage)
     if (identityError) return identityError
     try {
       return await (this.workspaceAccess.route(request) ?? this.routeRequest(request))
@@ -880,7 +880,7 @@ export class Conversation extends DurableObject<Env> {
   }
   private feedbackPorts() {
     return { storage: this.ctx.storage, store: this.store, admissions: this.admissions, key: this.key ?? this.ctx.id.name,
-      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: (repository: string) => readGitHubCredential(this.settingsDO, repository), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }) },
+      agent: { controlToken: this.controlPlane.cachedToken, binding: async () => (await this.store.get()).workspaceRepository, token: (repository: string) => readGitHubCredential(this.settingsDO, repository), notify: (text: string) => postCodeChat(this.env, text), useWarm: <T>(task: () => Promise<T>) => this.runtimeAccess.useWarm(task), control: () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? ""), credential: (body: string) => this.settingsDO.fetch("https://settings/credentials/use", { method: "POST", headers: { "content-type": "application/json" }, body }), credentialConsent: (body: string) => handleAgentCredentialConsent({ env: this.env, conversationKey: this.key ?? this.ctx.id.name, storage: this.ctx.storage, body }) },
       configuration: () => feedbackVerificationConfig(this.env), schedule: (at: number) => this.scheduler.schedule("harness-feedback:verify", at),
     }
   }
