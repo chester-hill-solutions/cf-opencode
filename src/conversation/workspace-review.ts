@@ -155,12 +155,12 @@ async function reviewSummaryRequest(request: Request, store: ConversationStore, 
     const { revision, turnID } = selection
     const binding = selectedReviewBinding((await store.get()).workspaceRepository, selection)
     if (!binding) return summaryStale()
-    const review = await readReview(binding, checks, dispatcher)
+    const review = await readSourceReview(binding, checks, dispatcher)
     if (!matchesReviewHead(review.head, revision)) return summaryStale()
     const [order, githubCI] = await Promise.all([selectedSummaryOrder(store, turnID), readGitHubCI(request, checks, binding, review.head)])
     if (order === undefined) return summaryTurnUnavailable()
 
-    const head = await checks.reviewHead(binding)
+    const head = await checks.reviewSourceHead(binding)
     if (!matchesReviewHead(head, revision)) return summaryStale()
     const current = await store.get()
     if (JSON.stringify(current.workspaceRepository) !== JSON.stringify(binding)) return summaryStale()
@@ -203,7 +203,7 @@ function hasReviewCheckpoint(state: ConversationState): boolean {
   return Boolean(state.checkpointManifest?.workspace || state.checkpointKey)
 }
 
-type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
+type PublicReviewChecks = Pick<ConversationWorkspaceChecks, "reviewSourceHead" | "list" | "warm" | "listOfflineSetupReports" | "projectSetupReports" | "githubCI">
 type PublicReviewDispatcher = Pick<ConversationWorkspaceCheckDispatcher, "get" | "offlineSetupPin" | "projectSetupApprovalSHA256">
 type SetupReviewContext = { review: WorkspaceReview; identity: string; checks: PublicReviewChecks; dispatcher: PublicReviewDispatcher }
 
@@ -235,9 +235,13 @@ function readGitHubCI(request: Request, checks: PublicReviewChecks, binding: Wor
   return undefined
 }
 
+function readSourceReview(binding: WorkspaceRepositoryBinding | null, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher) {
+  return readReview(binding, { reviewHead: binding => checks.reviewSourceHead(binding), list: () => checks.list() }, dispatcher)
+}
+
 async function readPublicReview(state: ConversationState, checks: PublicReviewChecks, dispatcher: PublicReviewDispatcher, request: Request) {
   const binding = reviewBinding(state)
-  const review = await readReview(binding, checks, dispatcher)
+  const review = await readSourceReview(binding, checks, dispatcher)
   if (binding?.status === "bound") {
     const context = { review, identity: JSON.stringify(binding), checks, dispatcher }
     const [githubCI] = await Promise.all([readGitHubCI(request, checks, parseWorkspaceRepositoryReceipt(binding), review.head),
