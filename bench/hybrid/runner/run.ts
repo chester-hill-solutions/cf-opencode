@@ -70,8 +70,15 @@ async function cancel(dir: string, arm: Arm, item: Request, lostOwner: boolean) 
   writeFileSync(join(dir, "cancel"), cancellation(item))
   if (!lostOwner) await recorded(first, dir)
   const stopMs = await gone(pids, requested)
-  if (lostOwner) assert.deepEqual(await launch(dir, arm).reply(), { status: "unknown" })
-  return { status: lostOwner ? "unknown" : "recorded", stopMs }
+  if (lostOwner) {
+    const recovered = await launch(dir, arm).reply()
+    const terminal = JSON.parse(readFileSync(join(dir, `terminal-${item.operationID}.json`), "utf8"))
+    assert.equal(terminal.outcome, "cancel")
+    assert.deepEqual(recovered.receipts, [terminal])
+    assert.equal(recovered.status, "recovered")
+    assert.equal(recovered.digest, sha(JSON.stringify([terminal])))
+  }
+  return { status: lostOwner ? "recovered" : "recorded", stopMs }
 }
 
 async function recorded(first: ReturnType<typeof launch>, dir: string) {
@@ -107,6 +114,8 @@ async function trial(arm: Arm, kind: Case, batch: Request[]) {
   assert.equal(markers(join(dir, "supervisor")).length, 1)
   const starts = batch.map((_, i) => markers(join(dir, `${i}.starts`)))
   const effects = batch.map((_, i) => markers(join(dir, `${i}.effect`)))
+  const terminals = batch.map(item => join(dir, `terminal-${item.operationID}.json`))
+  assert.equal(terminals.filter(existsSync).length, observation.status === "unknown" ? 0 : batch.length)
   for (const [i, item] of batch.entries()) {
     assert.equal(starts[i].length, 1)
     assert.deepEqual(effects[i], item.scenario === "complete" ? starts[i] : [])
@@ -116,7 +125,7 @@ async function trial(arm: Arm, kind: Case, batch: Request[]) {
   assert.ok(![...starts.flat(), ...leaf].some(live))
   assert.ok(!existsSync(join(dir, "late")))
   const counts = { ...observation, starts: starts.length, effects: effects.flat().length, descendantsGone: leaf.length }
-  if (observation.status === "unknown") return counts
+  if (kind === "lostOwner") return counts
   const { receipts, ...metrics } = await Bun.file(join(dir, "receipt")).json()
   return { ...counts, ...metrics, operations: receipts.map((r: Receipt) => ({
     elapsedNs: r.elapsedNs, outcome: r.outcome, exitCode: r.exitCode, stdoutBytes: r.stdout.bytes, stderrBytes: r.stderr.bytes,
