@@ -16,7 +16,7 @@ PINS = VENDOR / "sources.json"
 DOC = VENDOR / "PROVENANCE.md"
 ORG = "chester-hill-solutions"
 GROUPS = {
-    "vault": ("vault", "credential-catalog"),
+    "vault": ("vault", "credential-catalog", "credential-broker"),
     "auth": ("app-origin", "auth", "auth-d1"),
     "chs-foundations": ("encoding", "telemetry"),
     "ratchet-strap": ("ratchet-strap",),

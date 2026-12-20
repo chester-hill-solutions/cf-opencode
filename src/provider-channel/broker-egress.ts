@@ -2,46 +2,57 @@ import { WorkerEntrypoint } from "cloudflare:workers"
 import type { Env } from "../env"
 import { authorizeProviderRequest } from "../provider-egress"
 import { brokerAccess } from "./broker"
-import { infer, reserveModel, settleModel } from "./model"
+import { infer as inferProvider, reserveModel, settleModel } from "./model"
 import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { channelModel, type ProviderInput } from "./types"
+import { runScopedProviderCall, type ScopedProviderCall } from "./scoped-provider-call"
 
 const denied = (status = 403) => new Response(null, { status })
 
-async function dispatch(env: Env, key: string, input: ProviderInput, tokenHash: string) {
-  if (!input.upstream) return denied()
-  const { agent, revision, scope } = await brokerAccess(env, key, "consume")
-  if (scope.tokenSHA256 !== tokenHash) return denied()
-  const beforeSend = async () => {
-    const current = await brokerAccess(env, key, "recheck")
-    return current.scope.tokenSHA256 === tokenHash && current.revision === revision
-  }
+type BrokerAccess = Awaited<ReturnType<typeof brokerAccess>>
+
+async function dispatch(env: Env, key: string, input: ProviderInput, initial: BrokerAccess) {
+  const upstream = input.upstream
+  if (!upstream) return denied()
   const id = crypto.randomUUID()
-  // Custom model pricing is unavailable inside OpenCode. Reserve and meter
-  // each request here even when another process uses the scoped credential.
-  const hold = await reserveModel(env, agent, id)
-  if (typeof hold === "number") return denied(hold === 429 ? 429 : 503)
-  const outcome = await infer(env, { ...agent, revision, beforeSend }, id, input.upstream)
-  if (outcome.outcome === "unknown") return denied(502) // retain uncertain hold
-  if (outcome.outcome !== "reported") {
-    await settleModel(env, agent, hold)
-    return denied(502)
+  const authorize = async (scope: ScopedProviderCall, phase: "consume" | "recheck") => {
+    const current = await brokerAccess(env, scope.conversationID, phase)
+    return current.scope.tokenSHA256 === initial.scope.tokenSHA256 && current.revision === scope.revision &&
+      current.agent.tenantID === scope.principal.tenantID && current.agent.agentID === scope.principal.agentID
   }
-  await settleModel(env, agent, hold, outcome.charge)
+  const attempt = await runScopedProviderCall({
+    scope: { conversationID: key, principal: initial.agent,
+      audience: "provider", model: channelModel, operationID: id, revision: initial.revision },
+    admit: scope => authorize(scope, "consume"),
+    async reserve(scope) {
+      const hold = await reserveModel(env, scope.principal, scope.operationID)
+      return typeof hold === "number" ? { kind: "refused", status: hold === 429 ? 429 : 503 } : { kind: "reserved", hold }
+    },
+    beforeSend: scope => authorize(scope, "recheck"),
+    infer(scope, beforeSend) {
+      return inferProvider(env, { ...scope.principal, revision: scope.revision, beforeSend }, scope.operationID, upstream)
+    },
+    async settle(scope, hold, sourceID, charge) {
+      if (hold.reservationID !== sourceID || hold.reservationID !== scope.operationID) throw new Error("Provider usage attribution mismatch")
+      await settleModel(env, scope.principal, hold, charge)
+    },
+  })
+  if (attempt.outcome === "unknown") return denied(502) // retain uncertain hold
+  if (attempt.outcome !== "reported") return denied(attempt.outcome === "refused" ? attempt.status : 502)
   return serializeProviderReply({
     kind: "chat", id: "chatcmpl-" + id, alias: channelModel, created: Math.floor(Date.now() / 1000),
-    status: "completed", store: false, background: false, includeUsage: true, result: outcome.result,
+    status: "completed", store: false, background: false, includeUsage: true, result: attempt.result,
   }, input.stream)
 }
 
 export async function brokerRequest(env: Env, key: string, request: Request) {
   try {
-    const { scope } = await brokerAccess(env, key)
-    const body = await authorizeProviderRequest(request, scope)
+    const access = await brokerAccess(env, key)
+    const body = await authorizeProviderRequest(request, access.scope)
     if (body instanceof Response) return body
     const input = normalizeProviderRequest("chat", body, { mode: "model", alias: channelModel })
     if (input instanceof Response) return input
-    return await dispatch(env, key, input, scope.tokenSHA256)
+    return await dispatch(env, key, input, access)
   } catch { return denied() }
 }
 
