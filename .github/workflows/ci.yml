@@ -43,6 +43,8 @@ jobs:
       - run: bun install --cwd runtime/opencode --frozen-lockfile
       - name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
+      - name: Observe rootless UID mapping and cgroup controllers without launching
+        run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check read-only discovery when local rootless Podman is available

@@ -47,3 +47,56 @@ export function podmanObservation(id: string, data: unknown) {
   return [{ containerID: id, executionID: row.Config.Labels[execution],
     generation: row.Config.Labels[generation], imageDigest: row.ImageDigest }]
 }
+
+// Dockerfile's agent is 1001:1001. Support the default rootless layout only:
+// guest root maps to the caller, then a disjoint subordinate range starts at 1.
+const mapping = z.strictObject({
+  container_id: z.int().nonnegative(), host_id: z.int().positive().lt(0xffffffff), size: z.int().positive(),
+})
+function mappedAgent(value: unknown, caller: number) {
+  const rows = z.array(mapping).length(2).safeParse(value)
+  if (!rows.success) return
+  const [root, subordinate] = rows.data.sort((a, b) => a.container_id - b.container_id)
+  if (root.container_id !== 0 || root.host_id !== caller || root.size !== 1) return
+  const end = subordinate.host_id + subordinate.size
+  if (subordinate.container_id !== 1 || subordinate.size < 1001 || end > 0xffffffff) return
+  if (caller >= subordinate.host_id && caller < end) return
+  return subordinate.host_id + 1000
+}
+
+const controls = ["cpu", "memory", "pids"] as const
+const hostInfo = z.object({ host: z.object({
+  security: z.object({ rootless: z.literal(true) }),
+  idMappings: z.object({ uidmap: z.unknown(), gidmap: z.unknown() }),
+  cgroupVersion: z.string(), cgroupControllers: z.array(z.string()),
+}) })
+type Layout = { uid: number; gid: number }
+
+/** Report availability only. No proof of applied limits or permission to launch.
+ * Restore callers must supply the previously pinned host layout. */
+export function podmanCapabilities(info: unknown, caller: Layout, expected?: Layout) {
+  const parsed = hostInfo.safeParse(info)
+  if (!parsed.success) return { status: "unsupported", reason: "host-info" } as const
+  const { idMappings, cgroupVersion, cgroupControllers } = parsed.data.host
+  const uid = mappedAgent(idMappings.uidmap, caller.uid)
+  const gid = mappedAgent(idMappings.gidmap, caller.gid)
+  if (!uid || !gid || (expected && (uid !== expected.uid || gid !== expected.gid))) {
+    return { status: "unsupported", reason: "agent-mapping" } as const
+  }
+  if (cgroupVersion !== "v2") return { status: "unsupported", reason: "cgroup-version" } as const
+  const missing = controls.filter(name => !cgroupControllers.includes(name))
+  if (missing.length) return { status: "unsupported", reason: "controllers", missing } as const
+  return { status: "available", layout: { uid, gid } } as const
+}
+
+export async function readPodmanCapabilities(expected?: Layout) {
+  try {
+    await requireRootlessPodman()
+    const uid = process.geteuid?.()
+    const gid = process.getegid?.()
+    if (!uid || !gid || uid !== process.getuid?.() || gid !== process.getgid?.()) {
+      return { status: "unsupported", reason: "caller" } as const
+    }
+    return podmanCapabilities(JSON.parse(await local(["info", "--format", "json"])), { uid, gid }, expected)
+  } catch { return { status: "unsupported", reason: "local-podman" } as const }
+}
