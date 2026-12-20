@@ -92,7 +92,7 @@ test("setup blocks unsupported input, stale revisions, missing profile and unapp
     { fixture: {}, supportedImage: true, exitCode: 1, calls: [] },
     { fixture: { snapshot, stale: true }, supportedImage: true, exitCode: 2, calls: [] },
     { fixture: { snapshot }, supportedImage: false, exitCode: 3, calls: ["image"] },
-    { fixture: { snapshot, staleAfter: true }, supportedImage: true, exitCode: 2, calls: ["image", "container", "create", "start", "inspect", "container", "inspect", "rm", "container"] },
+    { fixture: { snapshot, staleAfter: true }, supportedImage: true, exitCode: 2, calls: ["image", "container", "create", "start", "inspect", "inspect", "rm", "container"] },
   ]
   for (const { fixture, supportedImage, exitCode, calls } of cases) {
     const api = await apiFixture(fixture), docker = supportedImage ? setupDocker() : fakeCheckDocker()

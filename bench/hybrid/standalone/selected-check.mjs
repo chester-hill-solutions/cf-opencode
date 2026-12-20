@@ -11,7 +11,9 @@ import { readWorkspaceHead, readWorkspaceRevision } from "../../../runtime/stow/
 import { exportWorkspaceObjects, readWorkspaceCheckpoint, restoreWorkspaceObjects } from "../storage/backup.mjs"
 import { StowWorkspaceCheckSource } from "../../../src/stow-workspace-check-source.ts"
 import { verifyWorkspaceCheckSnapshot } from "../../../src/workspace-check-snapshot.ts"
-import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, removeOwned, runDocker } from "../../../scripts/workspace-check-docker.ts"
+import { consumeWorkspaceCheckOutput } from "../../../scripts/workspace-check-runner.ts"
+import { observeCheckContainment } from "../../../scripts/workspace-check-containment.ts"
+import { stopWorkspaceCheck, readWorkspaceCheckHandle, collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, removeOwned, runDocker } from "../../../scripts/workspace-check-docker.ts"
 
 // Only create the sleeper after the actual staged edit and offline profile have been checked.
 export const executable = { path: 'verify.sh', executable: true, data: '#!/bin/sh\necho selected\n' }
@@ -21,10 +23,53 @@ assert.equal(process.getuid(),65532);
 assert.deepEqual(Object.keys(require("node:os").networkInterfaces()).filter(n=>n!=="lo"),[]);
 assert.equal(await Bun.file("verify.sh").text(),${JSON.stringify(executable.data)});
 assert.equal(require("node:fs").statSync("verify.sh").mode & 0o777,0o755);`.replaceAll("\n", " ")
-const command = verifyFiles + 'await Bun.spawn(["/bin/sleep","90"]).exited'
+const output = { stdout: "O".repeat(65536), stderr: "E".repeat(65536) }
+const offsets = { stdout: 5, stderr: 9 }
+// The descendant inherits ignored TERM through exec; validate that in /proc.
+const command = verifyFiles + `process.stdout.write("O".repeat(131072));process.stderr.write("E".repeat(131072));` +
+  `await Bun.spawn(["/bin/sh","-c",'trap "" TERM; exec /bin/sleep 90']).exited`
+
+async function replay(directory, handle) {
+  const wrong = { ...handle, collectorID: randomUUID() }
+  let exposed = false
+  await assert.rejects(consumeWorkspaceCheckOutput(directory, wrong, async segment => {
+    exposed = true
+    return segment.cursors
+  }))
+  assert.equal(exposed, false)
+  const end = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
+    for (const key of ["stdout", "stderr"]) {
+      assert.equal(Buffer.from(segment[key]).toString(), output[key].slice(offsets[key]))
+    }
+    return segment.cursors
+  })
+  assert.deepEqual(end, { stdout: output.stdout.length, stderr: output.stderr.length })
+}
+
+async function savePrefixes(directory, handle) {
+  const deadline = performance.now() + 5000
+  for (;;) {
+    const saved = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
+      if (segment.stdout.length < output.stdout.length || segment.stderr.length < output.stderr.length) {
+        return { stdout: 0, stderr: 0 }
+      }
+      assert.equal(Buffer.from(segment.stdout).toString(), output.stdout)
+      assert.equal(Buffer.from(segment.stderr).toString(), output.stderr)
+      return offsets
+    })
+    if (saved.stdout) return
+    assert.ok(performance.now() < deadline, "checker output not retained")
+    await Bun.sleep(25)
+  }
+}
+
 
 if (import.meta.main) {
-  const { directory, request, raw } = await Bun.stdin.json()
+  const { directory, request, raw, handle } = await Bun.stdin.json()
+  if (handle) {
+    await replay(directory, handle)
+    process.exit(0)
+  }
   const snapshot = await verifyWorkspaceCheckSnapshot(raw)
   await collectWorkspaceCheck({ directory, request, snapshot, before: "matched", after: async () => "unknown" })
   throw new Error("Collector exited before interruption")
@@ -69,22 +114,37 @@ async function interrupt(directory, snapshot, imageID) {
     assert.deepEqual(journal.request, request)
     assert.equal(journal.sourceSHA256, snapshot.snapshotSHA256)
     for (const { pid } of rows) await readFile(`/proc/${pid}/stat`)
+    const handle = await readWorkspaceCheckHandle(directory)
+    assert.equal(handle.requestID, request.requestID)
+    assert.equal(handle.collectorID, journal.collectorID)
+    const sleeper = rows.find(row => row.comm === "sleep")
+    const mask = /^SigIgn:\s+([0-9a-f]+)$/mi.exec(await readFile(`/proc/${sleeper.pid}/status`, "utf8"))
+    assert.ok(mask && (BigInt("0x" + mask[1]) & (1n << 14n)), "descendant must ignore SIGTERM")
+    const empty = await observeCheckContainment(handle.containerID, Number(sleeper.pid))
+    await savePrefixes(directory, handle)
     collector.kill("SIGKILL")
     await collector.exited
     assert.equal(collector.signalCode, "SIGKILL")
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "running", requestID: request.requestID, executionRetried: false })
-    assert.deepEqual(await processes(journal.containerName), rows)
+    const reader = Bun.spawn([process.execPath, "--no-env-file", "--no-install", import.meta.path], {
+      stdin: new Blob([JSON.stringify({ directory, handle })]), stdout: "ignore", stderr: "inherit",
+      env: { PATH: process.env.PATH }, timeout: 10000,
+    })
+    assert.equal(await reader.exited, 0)
+    assert.deepEqual(await processes(handle.containerID), rows)
+    assert.equal(await empty(), false)
     assert.equal((await readFile(join(directory, "snapshot.json"), "utf8")), snapshot.canonicalJSON)
-    assert.ok(await removeOwned(runDocker, journal.containerName, request.requestID, journal.collectorID))
+    assert.ok(await stopWorkspaceCheck(directory, handle))
+    assert.equal(await empty(), true, "owned cgroup must be empty after removal")
     for (const { pid } of rows) await assert.rejects(readFile(`/proc/${pid}/stat`), { code: "ENOENT" })
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "unknown", requestID: request.requestID, executionRetried: false })
     assert.deepEqual((await readLocalCheck(directory)).journal, journal)
-    return { requestID: request.requestID, imageID, reconnected: "running", removedProcesses: rows.length, outcome: "unknown" }
+    return { requestID: request.requestID, imageID, reconnected: "running", removedProcesses: rows.length, emptyCgroup: true, saved: offsets, retainedPerStream: 65536, replayed: true, outcome: "unknown" }
   } finally {
     if (collector.exitCode === null && !collector.signalCode) collector.kill("SIGKILL")
     await collector.exited
     const { journal } = await readLocalCheck(directory)
-    if (journal) assert.ok(await removeOwned(runDocker, journal.containerName, request.requestID, journal.collectorID))
+    if (journal && !await Bun.file(join(directory, "removed.json")).exists()) await removeOwned(runDocker, journal.containerName, request.requestID, journal.containerID ? journal : journal.collectorID)
   }
 }
 

@@ -107,7 +107,7 @@ function setupDocker(snapshotApproval: WorkspaceProjectSetupApproval, options: {
     state.id = name.replace("aboiteau-project-setup-", ""); state.exists = true
     return dockerResult("fixture-container\n")
   }
-  const inspectResult = () => dockerResult(JSON.stringify([{ Image: imageID,
+  const inspectResult = () => dockerResult(JSON.stringify([{ Id: "d".repeat(64), Image: imageID,
     HostConfig: { NetworkMode: "none", ReadonlyRootfs: true, Privileged: false, Binds: null },
     Config: { User: "65532:65532", Env: image[0].Config.Env, Labels: { "org.aboiteau.check.request": state.id, "org.aboiteau.check.collector": state.id } },
     ...(state.started ? { State: { Status: "exited", Running: false, OOMKilled: false, ExitCode: 0 } } : {}) }]))

@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
 import { constants } from "node:fs"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, open, realpath, rename, rm, unlink } from "node:fs/promises"
+import { lstat, mkdir, open, realpath, rename, rm, rmdir, unlink } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { workspaceCheckRequestFrom, parseWorkspaceCheckLocalReceipt, sameWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
 import { verifyWorkspaceCheckSnapshot, WORKSPACE_CHECK_SNAPSHOT_LIMITS } from "../src/workspace-check-snapshot"
 import { WORKSPACE_CHECK_EXPORT_TIMEOUT_MS } from "../src/workspace-check-stream"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckCollectorCompletion, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
 import { workspaceAPITarget, workspaceAPIRequest, type WorkspaceFetcher } from "./lib/workspace-api"
+import { readWorkspaceCheckHandle, sameHandle, resumeWorkspaceCheckOutput, type WorkspaceCheckHandle, type WorkspaceCheckRetainedOutput, type WorkspaceCheckByteCursors } from "./workspace-check-docker"
 import { collectWorkspaceCheck, observeWorkspaceCheck, readLocalCheck, runDocker, type DockerRunner, type Freshness } from "./workspace-check-docker"
 import type { WorkspaceCheckMachineBackend } from "./workspace-check-machine"
 
@@ -90,6 +91,37 @@ async function capturedLog(directory: string, stream: "stdout" | "stderr", recei
     if (bytesRead !== receipt.logs[stream].capturedBytes || createHash("sha256").update(bytes).digest("hex") !== receipt.logs[stream].sha256) throw new Error("Captured log changed")
     return bytes.toString("base64")
   } finally { await fd.close() }
+}
+
+/** Local operator only. Serialize acknowledgements independently of the running
+ * collector. A lost acknowledgement can repeat bytes, never an execution. */
+export async function consumeWorkspaceCheckOutput(directory: string, expected: WorkspaceCheckHandle,
+  accept: (segment: WorkspaceCheckRetainedOutput) => Promise<WorkspaceCheckByteCursors>) {
+  await privateDirectory(directory)
+  const lock = join(directory, "reader.lock")
+  await mkdir(lock, { mode: 0o700 })
+  try {
+    const previous = await readJSON(join(directory, "cursor.json"), 2048)
+    const after = previous === undefined ? { stdout: 0, stderr: 0 } : savedOffsets(previous, expected)
+    const segment = await resumeWorkspaceCheckOutput(directory, expected, after)
+    if (segment.source === "unavailable") throw new Error("Check output unavailable")
+    const end = { ...segment.cursors }
+    const accepted = await accept(segment)
+    const valid = (key: keyof WorkspaceCheckByteCursors) =>
+      Number.isSafeInteger(accepted[key]) && accepted[key] >= after[key] && accepted[key] <= end[key]
+    if (!valid("stdout") || !valid("stderr")) throw new Error("Invalid check output acknowledgement")
+    const cursors = { stdout: accepted.stdout, stderr: accepted.stderr }
+    await save(directory, "cursor.json", { identity: expected, ...cursors })
+    return cursors
+  } finally { await rmdir(lock) }
+}
+
+function savedOffsets(value: unknown, expected: WorkspaceCheckHandle): WorkspaceCheckByteCursors {
+  const raw = obj(value), identity = obj(raw.identity)
+  if (!sameHandle(expected, identity) || typeof raw.stdout !== "number" || typeof raw.stderr !== "number") {
+    throw new Error("Check output identity changed")
+  }
+  return { stdout: raw.stdout, stderr: raw.stderr }
 }
 
 /** One private host lock, one durable claim, one collector execution. Restart only observes/reconciles. */
@@ -214,11 +246,24 @@ function assertJournalConfiguration(journal: Journal, origin: string, options: R
     throw new Error("Runner configuration changed with unresolved evidence")
   }
 }
+async function confirmedCleanup(attemptRoot: string, claim: Claim) {
+  const evidence = join(attemptRoot, "evidence")
+  try {
+    await privateDirectory(evidence)
+    const local = await readLocalCheck(evidence)
+    if (local.receipt?.cleanupConfirmed && matches(local.receipt, claim)) return true
+    const handle = await readWorkspaceCheckHandle(evidence)
+    const removed = obj(await readJSON(join(evidence, "removed.json"), 2048))
+    return handle.requestID === claim.workspaceCheck.requestID && handle.sourceSHA256 === claim.workspaceCheck.source?.sourceSHA256 &&
+      sameHandle(handle, removed)
+  } catch { return false }
+}
+
 async function reconcileRunner(input: { options: RunnerOptions; api: RunnerAPI; journal: Journal; claim: Claim; root: string; attemptRoot: string; route: string }): Promise<RunnerResult> {
   const { options, api, journal, claim, root, attemptRoot, route } = input
   if (journal.machineIdentity !== null) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
   const result = await (options.docker ?? runDocker)(["container", "ls", "--all", "--filter", "label=org.aboiteau.check.request=" + claim.workspaceCheck.requestID, "--format", "{{.ID}}"], { timeoutMs: 10000 })
-  if (!dockerAbsenceConfirmed(result)) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
+  if (!dockerAbsenceConfirmed(result) || !await confirmedCleanup(attemptRoot, claim)) return { status: "blocked", attemptID: claim.attemptID, executionRetried: false }
   const body = { collectorID: journal.collectorID, claimRequestID: journal.claimRequestID, attemptID: claim.attemptID, cleanupConfirmed: true }
   await save(attemptRoot, "reconcile-request.json", body)
   const response = await api(route + "/reconcile", { method: "POST", body, maxBytes: 32768 })
