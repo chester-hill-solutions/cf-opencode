@@ -70,6 +70,32 @@ Two blockers dominate every remaining kind:
    `harness-feedback:verify`; requires #160 terminal-state truth, portable
    provider/credential hosts and bounded retry/no-starvation proofs.
 
+## #487 · Disposable service prerequisite for `container:idle`
+
+The installed [controller](../../scripts/standalone-install/host.ts) drains
+maintenance, closes Fetch and releases its instance lock on shutdown. The
+[managed importer](../../scripts/serve-workspace-import.ts) also owns a Git
+proxy, database and persistent Stow child. Neither is an idle-close target.
+[Worker idle close](../../src/conversation/idle-close.ts) additionally needs a
+native generation, runtime quiescence, checkpoint and confirmed lease release.
+
+[Opt-in local control](../../scripts/standalone-idle-service.ts) creates only a
+fresh loopback health listener using the install listener and unconfigured
+Fetch adapter. It accepts no process, endpoint or shutdown callback. An already
+bound workspace and embedded empty idle session are required. The workspace
+checkpoint guard checks pending effects; additional rows or unfamiliar state
+fail closed. The listener has no native client, runtime data or session routes.
+
+Arming starts a monotonic quiet interval. A request or another transaction on
+the same ledger (even another scope or a rolled-back write) invalidates it.
+The host invokes the returned check after the deadline. It repeats the bound
+read and starts graceful listener stop without yielding after the final veto.
+Only successful shutdown returns the service ID, generation and turn identity.
+The proof and result are local to that instance, not durable receipts.
+[Isolated probes](../../tests/standalone-idle-service.test.ts) exercise traffic,
+queued writes during the final check, unresolved effects and cold reopen.
+No scheduler, deployed host, process recovery or native stop is qualified.
+
 ## Local verification
 
 All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-triage`:
