@@ -6,7 +6,7 @@ import { sha256Hex } from "../src/control-auth"
 import type { RepositoryHost } from "../src/provider-channel/repository-broker-authority"
 import { repositoryBrokerRequest } from "../src/provider-channel/repository-broker"
 import { recoverRepository } from "../src/provider-channel/repository-admission"
-import { stopRepositoryBroker, readSession, recoverRepositoryCall } from "../src/provider-channel/repository-broker-calls"
+import { stopRepositoryBroker, readSession, recoverRepositoryCall, settleCall } from "../src/provider-channel/repository-broker-calls"
 import { repositorySpend } from "../src/provider-channel/repository-spend"
 import { confirmedRepositoryCosts } from "../src/provider-channel/repository-result-ledger"
 import { ConversationStore } from "../src/state"
@@ -162,11 +162,41 @@ it.each([false, true])("preserves settlement through cancellation and cold resta
     costUSD: before.costUSD, knownUSD: before.knownUSD, unconfirmedReservationUSD: before.heldUSD,
     attempts: lost ? [{ phase: "settled" }, { phase: "uncertain", costUSD: null }] : [{ phase: "settled" }],
   })
+  let settledSnapshot = turnState
+  if (lost) {
+    const { hold, lateCharge } = await settleDelayed(broker, fixture.current.key)
+    const afterReceipt = await snapshot(fixture.current.key)
+    settledSnapshot = afterReceipt
+    expect(await confirmedRepositoryCosts(env, agent, await readSession(broker))).toMatchObject({
+      settledCalls: 2, heldUSD: 0, knownUSD: before.knownUSD + lateCharge.costUSD,
+      costUSD: before.knownUSD + lateCharge.costUSD,
+    })
+    await expect(settleCall(broker, agent, hold, lateCharge)).rejects.toThrow(denied)
+    await expect(runInDurableObject(fixture.stub(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    await expect(runInDurableObject(settings(), (_, ctx) => ctx.abort())).rejects.toThrow(/abort/i)
+    const reopened = coldHost()
+    expect(await recoverRepository(reopened, request)).toMatchObject({ turnID: fixture.current.turnID, state: "closed" })
+    expect(await recoverRepositoryCall(coldBroker(reopened))).toMatchObject({ phase: "settled" })
+    expect(await snapshot(fixture.current.key)).toEqual(afterReceipt)
+  }
   // Replay through the cold storage adapter with the original otherwise valid grant.
   const restarted = { ...fixture.host, storage: broker.storage }
   expect((await readSession(restarted)).stop).toBe(lost ? "unknown" : "requested")
   fixture.intercept.fetch = request => repositoryBrokerRequest(restarted, new Request(request))
   expect((await call("settled-attempt")).status).toBe(403)
   expect(fetch).toHaveBeenCalledTimes(lost ? 2 : 1)
-  expect(await snapshot(fixture.current.key)).toEqual(turnState)
+  expect(await snapshot(fixture.current.key)).toEqual(settledSnapshot)
 })
+
+async function settleDelayed(broker: RepositoryHost, key: string) {
+  const uncertain = (await readSession(broker)).calls[1]
+  if (!uncertain?.hold) throw new Error("Missing original uncertain reservation")
+  const lateCharge = { input: 12, output: 5, costUSD: 0.01 }
+  const pending = await snapshot(key)
+  const wrongDate = { ...uncertain.hold, date: "2000-01-01" }
+  await expect(settleCall(broker, agent, wrongDate, lateCharge)).rejects.toThrow(denied)
+  await expect(settleCall(broker, { ...agent, agentID: "other" }, uncertain.hold, lateCharge)).rejects.toThrow(denied)
+  expect(await snapshot(key)).toEqual(pending)
+  await settleCall(broker, agent, uncertain.hold, lateCharge)
+  return { hold: uncertain.hold, lateCharge }
+}
