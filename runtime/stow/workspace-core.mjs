@@ -35,13 +35,16 @@ function validateNativePublication(value, manifest) {
 
 function validateWriterState(value) {
   const pinned = isRecord(value) && Object.hasOwn(value, "publisher")
-  if (!isRecord(value) || Object.keys(value).length !== (pinned ? 6 : 5) || (pinned && !validPublisher(value.publisher)) ||
+  const cancelled = pinned && Object.hasOwn(value, "lastCancelled")
+  if (!isRecord(value) || Object.keys(value).length !== 5 + Number(pinned) + Number(cancelled) ||
+    (pinned && !validPublisher(value.publisher)) ||
+    (cancelled && (!validWriterEntry(value.lastCancelled) || value.lastCancelled.kind !== "native")) ||
     value.schemaVersion !== WRITER_VERSION ||
     !Number.isSafeInteger(value.nextFence) || value.nextFence < 1 ||
     !(value.owner === null || validWriterEntry(value.owner, { owner: true })) ||
     !Array.isArray(value.queue) || value.queue.length > WRITER_MAX_QUEUE || value.queue.some(entry => !validWriterEntry(entry)) ||
     !Array.isArray(value.completed) || value.completed.length > WRITER_MAX_RECEIPTS) fail("writer queue record is invalid")
-  const seen = new Set()
+  const seen = new Set(cancelled ? [value.lastCancelled.jobID] : [])
   for (const entry of [...(value.owner ? [value.owner] : []), ...value.queue]) {
     if (seen.has(entry.jobID)) fail("writer queue contains duplicate job IDs")
     seen.add(entry.jobID)

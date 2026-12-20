@@ -89,3 +89,58 @@ test("an edit losing its HEAD race cannot reserve a writer under the new publish
   assert.equal(head.owner, null)
   assert.deepEqual(head.queue, [])
 })
+
+test("takeover before cancellation commits leaves no pending intent for the new publisher", async () => {
+  const api = memoryApi()
+  const { revisionID } = await createWorkspace(api)
+  const request = {
+    expectedRevision: revisionID, jobID: crypto.randomUUID(),
+    candidateRevisionID: crypto.randomUUID(), intentSHA256: "c".repeat(64),
+  }
+  let pause = false, successor
+  const first = await acquireWorkspacePublisher({ ...api, async put(...args) {
+    if (pause) {
+      pause = false
+      successor = await acquireWorkspacePublisher(api)
+    }
+    return api.put(...args)
+  } })
+  const { owner } = await reserveNativeWorkspaceWriter(first, request)
+  pause = true
+  await assert.rejects(cancelUnissuedNativeWorkspaceWriter(first, request), /publisher is stale/)
+  const resumed = await reserveNativeWorkspaceWriter(successor, request)
+  assert.equal(resumed.status, "owner")
+  assert.deepEqual(resumed.owner, owner)
+  assert.equal(api.objects.has(`workspace/native-cancel-intents/${request.jobID}`), false)
+})
+
+test("a cancellation winning before takeover survives interruption, replacement and replay", async () => {
+  const api = memoryApi()
+  const { revisionID } = await createWorkspace(api)
+  const request = {
+    expectedRevision: revisionID, jobID: crypto.randomUUID(),
+    candidateRevisionID: crypto.randomUUID(), intentSHA256: "d".repeat(64),
+  }
+  const first = await acquireWorkspacePublisher(api)
+  await reserveNativeWorkspaceWriter(first, request)
+  await cancelUnissuedNativeWorkspaceWriter(first, request)
+  let interrupt = true
+  const successor = await acquireWorkspacePublisher({ ...api, async put(key, ...args) {
+    if (interrupt && key === "workspace/native-cancel-decisions/" + request.jobID) {
+      interrupt = false
+      throw new Error("archive interrupted")
+    }
+    return api.put(key, ...args)
+  } })
+  const cancelled = { status: "cancelled", settled: true }
+  assert.deepEqual(await reserveNativeWorkspaceWriter(successor, request), cancelled)
+  const other = { ...request, jobID: crypto.randomUUID(), candidateRevisionID: crypto.randomUUID() }
+  await assert.rejects(cancelUnissuedNativeWorkspaceWriter(successor, other), /archive interrupted/)
+  assert.deepEqual(await reserveNativeWorkspaceWriter(successor, request), cancelled)
+  assert.equal(api.objects.has("workspace/native-cancel-intents/" + other.jobID), false)
+  await cancelUnissuedNativeWorkspaceWriter(successor, other)
+  const reopened = await acquireWorkspacePublisher(api)
+  assert.deepEqual(await reserveNativeWorkspaceWriter(reopened, request), cancelled)
+  assert.deepEqual(await reserveNativeWorkspaceWriter(reopened, other), cancelled)
+  await assert.rejects(reserveNativeWorkspaceWriter(reopened, { ...other, intentSHA256: "e".repeat(64) }), /identity changed/)
+})
