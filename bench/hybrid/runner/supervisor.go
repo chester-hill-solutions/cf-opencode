@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,6 +98,9 @@ func supervise(r request, slot int) receipt {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = &out.Stdout
 	cmd.Stderr = &out.Stderr
+	if r.Scenario == "reconnect" {
+		defer attachStreams(cmd, r)()
+	}
 	must(cmd.Start())
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -146,6 +150,8 @@ func mark(file string) {
 func payload(slot, scenario string) {
 	mark(slot + ".starts")
 	switch scenario {
+	case "reconnect":
+		streamPayload(slot)
 	case "complete", "failed", "overflow":
 		data := make([]byte, 65537)
 		for i := range data {
@@ -179,9 +185,107 @@ func payload(slot, scenario string) {
 	}
 }
 
+// Fixed offline replacement probe only. Inherited files survive the loss of
+// Go's pipe readers. The payload itself bounds each stream and its lifetime.
+type cursor struct {
+	Request        request
+	Stdout, Stderr int
+}
+
+func exclusive(name string) *os.File {
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	return f
+}
+
+func attachStreams(cmd *exec.Cmd, r request) func() {
+	claim := exclusive("stream.claim")
+	must(json.NewEncoder(claim).Encode(r))
+	must(claim.Sync())
+	must(claim.Close())
+	out, errOut := exclusive("stdout"), exclusive("stderr")
+	cmd.Stdout, cmd.Stderr = out, errOut
+	return func() {
+		must(out.Close())
+		must(errOut.Close())
+	}
+}
+
+// A replacement can read the retained prefix but cannot wait(2) on the
+// orphan. Do not synthesize a terminal receipt, signal a PID or dispatch.
+func resume() {
+	var c cursor
+	input := json.NewDecoder(os.Stdin)
+	input.DisallowUnknownFields()
+	must(input.Decode(&c))
+	var pinned request
+	data, err := os.ReadFile("stream.claim")
+	must(err)
+	must(json.Unmarshal(data, &pinned))
+	if pinned != c.Request || pinned.Scenario != "reconnect" {
+		panic("foreign stream handle")
+	}
+	output := json.NewEncoder(os.Stdout)
+	for {
+		var next bool
+		if err := input.Decode(&next); err == io.EOF {
+			return
+		} else if err != nil || !next {
+			panic("expected read")
+		}
+		out, errOut := readStream("stdout", c.Stdout), readStream("stderr", c.Stderr)
+		c.Stdout += len(out)
+		c.Stderr += len(errOut)
+		must(output.Encode(struct {
+			Cursor         cursor
+			Stdout, Stderr []byte
+			Outcome        string
+		}{c, out, errOut, "unknown"}))
+	}
+}
+
+func readStream(name string, offset int) []byte {
+	f, err := os.Open(name)
+	must(err)
+	defer f.Close()
+	info, err := f.Stat()
+	must(err)
+	if offset < 0 || int64(offset) > info.Size() || info.Size() > 65536 {
+		panic("invalid stream cursor")
+	}
+	data := make([]byte, int(info.Size())-offset)
+	_, err = f.ReadAt(data, int64(offset))
+	must(err)
+	return data
+}
+
+func streamPayload(slot string) {
+	deadline := time.Now().Add(4 * time.Second)
+	for phase := 0; phase < 3; phase++ {
+		if phase > 0 {
+			for {
+				if time.Now().After(deadline) {
+					return
+				}
+				if _, err := os.Stat(fmt.Sprint("continue-", phase)); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		_, err := os.Stdout.Write(bytes.Repeat([]byte{byte(phase)}, 16384))
+		must(err)
+		_, err = os.Stderr.Write(bytes.Repeat([]byte{byte(phase + 10)}, 8193))
+		must(err)
+		mark(fmt.Sprint(slot, ".phase-", phase))
+	}
+}
+
 func main() {
 	args := os.Args[1:]
 	switch {
+	case len(args) == 1 && args[0] == "resume":
+		resume()
 	case len(args) == 1 && args[0] == "leaf":
 		mark("leaf")
 		time.Sleep(6 * time.Second)
@@ -202,6 +306,9 @@ func main() {
 		var results []receipt
 		for i, r := range batch {
 			result := supervise(r, i)
+			if r.Scenario == "reconnect" {
+				return
+			}
 			persistTerminal(result)
 			results = append(results, result)
 		}
