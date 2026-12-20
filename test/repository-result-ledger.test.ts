@@ -216,6 +216,25 @@ it("keeps a restarted uncertain send unpriced across competing reads, recovery a
   expect(fetch).toHaveBeenCalledTimes(3)
 })
 
+it("keeps the restarted unknown hold intact when another tenant requests release", async () => {
+  const { host, stub, session } = await run(true)
+  const hold = session.calls[2]?.hold
+  if (!hold) throw new Error("Missing uncertain hold")
+  const pending = await costs(session)
+  await restart(stub)
+
+  const otherTenant = { tenantID: "other-runtime", agentID: actor.agentID }
+  const otherSettings = env.SETTINGS.getByName(agentSettingsName(otherTenant))
+  const before = await records()
+  expect((await otherSettings.fetch("https://settings/usage/release", {
+    method: "POST", body: JSON.stringify(hold),
+  })).status).toBe(200)
+  await expect(confirmedRepositoryCosts(env, otherTenant, session)).rejects.toThrow(unavailable)
+  expect(await records()).toEqual(before)
+  expect(await costs(await readSession(host))).toEqual(pending)
+  expect(fetch).toHaveBeenCalledTimes(3)
+})
+
 it("replays late usage once after release and a failed final broker write, without moving cost between attempts", async () => {
   const { host, stub, session } = await run(true)
   const hold = session.calls[2]?.hold

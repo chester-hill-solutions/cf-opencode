@@ -21,9 +21,7 @@ export async function locked<T>(root: string, marker: string, bootstrap: boolean
       if (bootstrap) {
         await db.exec("CREATE TABLE fixture(marker text PRIMARY KEY)")
         await db.query("INSERT INTO fixture VALUES ($1)", [marker])
-      } else {
-        await verifyFixture(db, marker)
-      }
+      } else return await withVerifiedFixture(db, marker, run)
       return await run(db)
     } finally { await db.close() }
   } finally {
@@ -31,18 +29,43 @@ export async function locked<T>(root: string, marker: string, bootstrap: boolean
   }
 }
 
-async function verifyFixture(db: PGlite, marker: string) {
+export async function withVerifiedFixture<T>(db: PGlite, marker: string, run: (db: PGlite) => Promise<T>) {
   const { rows } = await db.query<{ marker: string }>("SELECT marker FROM fixture")
   if (rows.length !== 1 || rows[0]?.marker !== marker) throw new Error("Wrong fixture")
   await revision(db)
+  return run(db)
 }
 
 async function revision(db: PGlite | Transaction) {
+  await requireTable(db, "revisions", "version", "integer")
   const { rows } = await db.query<{ version: number }>("SELECT version FROM revisions ORDER BY version")
-  const versions = rows.map(row => row.version).join(",")
-  if (versions === "1,2") return 2
-  if (versions === "1") return 1
-  throw new Error("Unsupported schema")
+  if (rows.length === 1 && rows[0].version === 1) {
+    const result = await db.query("SELECT to_regclass('migrated') AS relation")
+    if (result.rows[0]?.relation !== null) throw new Error("Unsupported schema")
+    return 1
+  }
+  if (rows.length !== 2 || rows[0].version !== 1 || rows[1].version !== 2) throw new Error("Unsupported schema")
+  await requireTable(db, "migrated", "scope", "text")
+  const { rows: mismatch } = await db.query(`
+    (SELECT scope FROM migrated EXCEPT ALL SELECT scope FROM owners)
+    UNION ALL
+    (SELECT scope FROM owners EXCEPT ALL SELECT scope FROM migrated)`)
+  if (mismatch.length) throw new Error("Unsupported schema")
+  return 2
+}
+
+async function requireTable(db: PGlite | Transaction, table: string, column: string, type: string) {
+  const { rows } = await db.query(`
+    SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull,
+      EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = c.oid AND contype = 'p'
+        AND conkey = ARRAY[a.attnum] AND convalidated) AS pk,
+      EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = c.oid AND contype = 'f'
+        AND convalidated AND pg_get_constraintdef(oid) = 'FOREIGN KEY (scope) REFERENCES owners(scope)') AS fk
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.oid = to_regclass($1) AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped`, [table])
+  const value = rows[0]
+  if (rows.length !== 1 || value.attname !== column || value.type !== type || !value.attnotnull ||
+      !value.pk || (table === "migrated" && !value.fk)) throw new Error("Unsupported schema")
 }
 
 export async function migrate(db: PGlite, staged?: () => void) {

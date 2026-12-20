@@ -85,18 +85,31 @@ async function disposable(id: string, check: (root: string) => Promise<void>) {
   }
 }
 
-async function processLoss(mode: string, stage: string) {
+const boundaries = {
+  'before-commit': { ack: [], rows: [], outcome: 'not-committed' },
+  'after-commit-before-ack': { ack: [], rows: first, outcome: 'unknown' },
+  'after-ack': { ack: first, rows: first, outcome: 'acknowledged' },
+  'next-open': { ack: first, rows: first, outcome: 'acknowledged' },
+}
+
+async function processLoss(mode: string, stage: keyof typeof boundaries) {
   const id = mode + '/' + stage
   await disposable(id, async root => {
     const { acknowledged, events, signal, settings } = await runChild(root, mode, stage)
     const { observed, exit } = await runChild(root, mode, 'read')
-    const expected = stage === 'before-commit' ? [] : first
+    const expected = boundaries[stage]
     const pass = validSettings(mode, settings) && signal === 'SIGKILL' && events.has('ready')
-      && matches(expected, acknowledged)
-      && exit === 0 && observed && matches(acknowledged, observed)
-    record(id, pass ? 'PASS' : 'FAIL', pass ? 'Restart matched the parent acknowledgement ledger.' :
-      'Interruption or recovered receipt and wake IDs did not match.',
-      { evidence: { ...settings, signal, acknowledged, observed } })
+      && matches(expected.ack, acknowledged)
+      && exit === 0 && observed && matches(expected.rows, observed)
+    const detail = stage === 'after-commit-before-ack'
+      ? 'Commit survived process loss without an acknowledgement; outcome remains unknown to the caller.'
+      : 'Restart matched the expected commit boundary and parent acknowledgement ledger.'
+    record(id, pass ? 'PASS' : 'FAIL', pass ? detail :
+      'Interruption or recovered receipt and wake IDs did not match the expected boundary.',
+      { evidence: {
+        ...settings, signal, acknowledged, observed,
+        callerOutcome: expected.outcome,
+      } })
   })
 }
 
@@ -176,7 +189,7 @@ try {
   host.pglite = (await Bun.file(import.meta.dir + '/node_modules/@electric-sql/pglite/package.json').json()).version
   if (host.platform !== 'linux' || host.bun !== '1.4.5' || host.pglite !== '0.6.3') throw new Error('Unsupported host')
   for (const mode of ['default', 'fsync-on']) {
-    for (const stage of ['before-commit', 'after-ack', 'next-open']) await processLoss(mode, stage)
+    for (const stage of ['before-commit', 'after-commit-before-ack', 'after-ack', 'next-open'] as const) await processLoss(mode, stage)
     await synchronization(mode)
   }
   await faults()

@@ -40,6 +40,9 @@ async function commitPair(id = 1) {
     }
     if (action === 'before-commit') stop()
   })
+  // Model a process dying after PostgreSQL reports COMMIT but before the
+  // caller can observe an acknowledgement. The parent ledger must stay empty.
+  if (action === 'after-commit-before-ack') stop()
   emit('ack', { receipt: 'receipt-' + id, wake: 'wake-' + id })
 }
 
