@@ -31,6 +31,7 @@ export default defineConfig({
     }),
   ],
   test: {
+    provide: { coldPatchFixture: process.env.COLD_PATCH_FIXTURE },
     include: ["test/**/*.test.ts"],
     setupFiles: ["./test/helpers/tenancy-setup.ts"],
   },

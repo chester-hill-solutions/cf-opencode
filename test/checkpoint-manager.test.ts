@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest"
+import { Buffer } from "node:buffer"
+import { describe, expect, inject, it } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
+import type { ConversationTurnList } from "../src/conversation/turn-list"
+import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 import { ConversationCheckpoints } from "../src/conversation/checkpoints"
 import { ConversationSourceCheckpoint } from "../src/conversation/source-checkpoint"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -52,6 +55,66 @@ function managerOptions(
     deliverError: async () => {},
   }
 }
+
+declare module "vitest" {
+  interface ProvidedContext { coldPatchFixture?: string }
+}
+
+// The Bun Git fixture owns the checkout and asserts the downloaded tree and Work markup.
+const fixture = inject("coldPatchFixture")
+if (fixture) it("cold interrupted publication", async () => {
+  const { binding, first, second }: { binding: WorkspaceRepositoryReceipt; first: string; second: string } = JSON.parse(fixture)
+  const initial = new Uint8Array(Buffer.from(first, "base64"))
+  const laterPatch = new Uint8Array(Buffer.from(second, "base64"))
+  const patches = [initial, laterPatch]
+  const original = await sourceCheckpointSHA256(initial)
+  const replacement = await sourceCheckpointSHA256(laterPatch)
+  expect(original).not.toBe(replacement)
+  const key = defaultConversationKey("C1:cold-applied")
+  const stub = env.CONVERSATION.getByName(key)
+  const headers = await defaultTenantAuth(env)
+  await runInDurableObject(stub, async (_, runtime) => {
+    const control = { fetch: async () => new Response(patches.shift()) }
+    const options = managerOptions(runtime, runtime.id.toString(), { archiveEnv: env, getControl: async () => control })
+    const { store } = options
+    const { repository, baseBranch, workingBranch } = binding
+    await store.selectWorkspaceRepository({ repository, baseBranch, workingBranch }, binding.bindingID)
+    expect(await store.acknowledgeWorkspaceRepository(binding)).toBe(true)
+    const { source } = new ConversationCheckpoints({ ...options, workspaceID: workspaceID(env) })
+    expect(await source.capture()).toBe(true)
+    const old = (await store.get()).sourceCheckpoint
+    if (!old) throw new Error("Missing first checkpoint")
+    expect(old).toMatchObject({ encrypted: true, sha256: original })
+    const later = newTurn({ delivery: "queue", digest: "later-edit", state: "completed" })
+    await store.beginTurn({ ...later, finishedAt: old.capturedAt + 1 })
+    const patch = store.patch.bind(store)
+    let interrupted: string | undefined
+    store.patch = async (delta, guard) => {
+      if (delta.sourceCheckpoint) {
+        interrupted = delta.sourceCheckpoint.sha256
+        throw new Error("Interrupt after verification, before pointer publication")
+      }
+      return patch(delta, guard)
+    }
+    expect(await source.capture()).toBe(false)
+    expect(interrupted).toBe(replacement)
+    expect((await store.get()).sourceCheckpoint).toEqual(old)
+  })
+  await expect(runInDurableObject(stub, (_, state) => state.abort())).rejects.toThrow(/abort/i)
+  const url = `https://harness.test/api/conversations/${encodeURIComponent(key)}`
+  const turns = await SELF.fetch(url + "/turns", { headers })
+  expect(turns.status).toBe(200)
+  const { sourceRecovery: status } = await turns.json<ConversationTurnList>()
+  expect(status).toMatchObject({
+    source: { sha256: original, base: binding.baseCommit }, activityAfterCapture: true, sourceFailure: { phase: "source" },
+  })
+  const path = url + WORKSPACE_SOURCE_CHECKPOINT + "/patch?sha256="
+  expect((await SELF.fetch(path + replacement, { headers })).status).toBe(409)
+  const download = await SELF.fetch(path + status?.source?.sha256, { headers })
+  expect(download.status).toBe(200)
+  const bytes = Buffer.from(await download.arrayBuffer()).toString("base64")
+  console.log("COLD_PATCH_RESULT=" + JSON.stringify({ status, bytes }))
+}, 20000)
 
 describe("ConversationCheckpoints publication fence", () => {
   it("publishes encrypted source before the full archive settles and recovers it with a cold runtime", async () => {
