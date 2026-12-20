@@ -1,42 +1,25 @@
 # Aboiteau
 
-**Give an AI agent a task. Set the rules, track spending and decide which
-changes to keep.**
+**Aboiteau is an open-source, API-first control plane for AI coding agents.**
+Run [OpenCode](https://opencode.ai) in your own Cloudflare account. Aboiteau
+keeps a record of each request, approval and charge so you can see what you
+asked for, what you authorized and what it cost.
 
-**Where the authority lives.** [OpenCode](https://opencode.ai) is the coding
-harness; the authority — admission, queue, approvals, budget holds, settlement,
-credentials, review and publication — is this repository, and the execution
-substrate is replaceable. New here? [START-HERE.md](START-HERE.md) has the
-question this codebase answers and dated receipts for its properties.
+Ask one agent to [fix a retry bug](#check-the-retry-fix). Set a daily budget
+and choose which commands need approval. Reopen the same conversation after
+disconnecting. Could a retry charge a customer twice? Ask for that test.
+In **Work** on the web, review the diff and tests for the exact commit and
+tree. Download the patch or, with separate publication access, confirm that
+you want to open a draft pull request.
 
-Aboiteau is an API-first platform for accountable delegation. The
-[web, Slack, CLI and MCP](#surfaces) are
-interfaces to the same work. Each has its own permissions and supported
-actions. Close the client and the conversation, pending questions and
-spending records stay with Aboiteau.
+The [web, Slack, CLI and MCP](#surfaces) have different permissions and
+supported actions. A standalone Linux host is in development.
+[Synthetic tests](docs/roadmap.md#product-work-order) cover recovering the
+original code revision after a lost reply and having an independent reviewer
+accept or refuse it against saved criteria. These workflows haven’t shipped.
 
-Suppose you ask one agent to [fix a retry bug](#check-the-retry-fix).
-The tests pass when a page request times out. But what if retrying a payment
-charges someone twice? Reopen the same conversation, ask for that test and
-review the revised patch. You choose whether to download it or publish the
-exact commit and tree you reviewed.
-
-**Where it runs.** The goal is to move your work between hosts without
-losing its history, permissions or spending records. The current deployment
-uses Cloudflare. A [standalone Linux host](docs/roadmap.md#product-work-order)
-that needs no Cloudflare account or services is in development. Installation,
-upgrade and recovery still need end-to-end verification.
-
-**Today**, you can [save a goal](#save-a-goal) with criteria and a spending
-ceiling without starting a run. On eligible deployments, the creator can
-authorize one text response and record a reasoned verdict once usage settles.
-Coding uses a separate Work request.
-
-**What we're building toward:** a reviewer should be able to pick up the
-[original Objective](docs/objectives.md) after the agent is gone, recover
-the exact workspace revision, check each criterion and see what the work
-cost. A passing check is evidence. An authorized reviewer decides whether
-the result meets the goal. [Track the work](docs/roadmap.md#product-work-order).
+[Start here: evidence and limits](START-HERE.md) ·
+[MIT license](LICENSE) · [Inspect and reproduce vendored packages](tools/vendor/PROVENANCE.md)
 
 | I want to… | Start here |
 | --- | --- |
