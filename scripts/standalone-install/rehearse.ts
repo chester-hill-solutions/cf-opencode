@@ -4,6 +4,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { acquireStateLock } from "../standalone-state-lock"
 import { fingerprint } from "../portability/offline"
 import { fixtureConversationKey, fixtureEnvironment, writeFixtureProfile, type FixtureProfile } from "./fixture"
 import { buildGuard, executable, runGuarded } from "./invoke"
@@ -281,6 +282,18 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       await check(old.version, before, true)
       assert.equal(invoke(next, after, "install", { bundle: next }).changed, true)
       await check(update.version, after, true)
+      // Exercise the compiled commands against a separate live lock holder.
+      const held = await acquireStateLock(state, "serve.lock")
+      try {
+        const selected = realpathSync(current)
+        const previous = realpathSync(join(root, "previous"))
+        const snapshot = stateSnapshot(state)
+        invoke(first, before, "install", { bundle: first, expectedExit: 1 })
+        invoke(current, after, "rollback", { expectedExit: 1 })
+        assert.equal(realpathSync(current), selected)
+        assert.equal(realpathSync(join(root, "previous")), previous)
+        assert.deepEqual(stateSnapshot(state), snapshot)
+      } finally { await held.release() }
       invoke(current, after, "rollback")
       await check(old.version, before, true)
       const marker = join(state, "data-version")
