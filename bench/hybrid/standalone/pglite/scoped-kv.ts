@@ -65,6 +65,13 @@ export async function exercise(kv: ScopedKV, scope: string, other: string) {
     return tx.list({ prefix, limit: 1 })
   })).rejects.toThrow("list cap exceeded (1)")
 
+  // SQLite refuses values without a JSON representation before issuing a write.
+  // Keep PGlite from coercing JSON.stringify(undefined) into SQL NULL instead.
+  await expect(kv(scope, async tx => {
+    await tx.put(second, "must roll back")
+    await tx.put("unserializable", undefined)
+  })).rejects.toThrow(TypeError)
+
   let rolledBack: KV | undefined
   await expect(kv(scope, async tx => {
     rolledBack = tx
@@ -97,7 +104,7 @@ export async function verifyReopened(kv: ScopedKV, scope: string, other: string)
     expect(Buffer.from(stored.contentBase64, "base64")).toEqual(bytes)
     expect(await tx.get("counter")).toBe(2)
     expect((await tx.list({ prefix: "bulk:" })).size).toBe(0)
-    for (const key of ["discard", "overflow", "inserted"]) expect(await tx.get(key)).toBeUndefined()
+    for (const key of ["discard", "overflow", "inserted", "unserializable"]) expect(await tx.get(key)).toBeUndefined()
     const proof = await readNativeWriterProof(tx, requestID, await tx.get("ref"))
     expect(proof).toEqual(payload)
   })
