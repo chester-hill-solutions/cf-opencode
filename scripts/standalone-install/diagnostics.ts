@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util"
 import { realpath } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { redactionFindings } from "../g1-qualification/receipt"
@@ -6,16 +7,15 @@ import { compatible, dataVersion, metadata, pointer, privateDatabase, privateDir
 
 // Manifest labels are syntactically bounded but may still contain credentials.
 // Only the offline profile's public vocabulary may cross into diagnostics.
-const supported = ["health", "local-traces", "maintenance", "synthetic-limit"]
-const disabled = ["accounts", "browser", "cloudflared", "email", "executor", "opencode", "pglite",
+const supported = ["health", "maintenance", "synthetic-limit"]
+const disabled = ["accounts", "browser", "cloudflared", "email", "executor", "local-traces", "opencode", "pglite",
   "pgvector", "providers", "signup", "stow", "telemetry-export", "tenants"]
 
 export const offlineCapabilities = { enabled: supported, disabled }
 
 function declarations({ capabilities, dependencies }: BundleManifest) {
   // The offline build declares no outbound services. Do not silently drop a new one.
-  if (dependencies.length || !capabilities.enabled.every(name => supported.includes(name)) ||
-    !capabilities.disabled.every(name => disabled.includes(name))) return undefined
+  if (dependencies.length || !isDeepStrictEqual(capabilities, offlineCapabilities)) return undefined
   return { capabilities, dependencies }
 }
 
@@ -47,7 +47,7 @@ export async function inspectInstall(root: string) {
     const selected = join(releases, version)
     action = "Restore the selected release from a verified bundle matching this architecture and version."
     const manifest = await verifiedRelease(selected, version)
-    action = "Review unknown capability or outbound dependency labels in the release manifest."
+    action = "Review missing or unexpected capabilities and outbound dependencies in the release manifest."
     const profile = declarations(manifest)
     if (!profile || redactionFindings(profile).length) return failure(action)
     action = "Check state ownership, directory mode 0700 and the private data-version marker."
