@@ -75,7 +75,7 @@ it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK �
   }
 })
 
-it("Worker Fetch: authenticated queued receipt wakes after eviction and retains a bounded offline retry", async () => {
+it("Worker Fetch: queued receipt survives eviction, five offline failures or cancellation without dispatch", async () => {
   const name = localName + ":replace"
   const body = { ...input, replaceQueue: true }
   const scopes = await Promise.all(["default", "second"].map(async tenant => {
@@ -104,39 +104,51 @@ it("Worker Fetch: authenticated queued receipt wakes after eviction and retains 
     expect(committed.queue).toMatchObject([{ id: queue.id, turnID: turn.id }])
     expect(committed.hold).toBeUndefined()
     expect(committed.alarm).toBeTypeOf("number")
-    await evictDurableObject(stub)
+    const sdk = accountingRuntime(() => [], "refuse-session")
+    const tick = () => runInDurableObject(stub, async (instance, state) => {
+      instance.transport = sdk.transport
+      await driveConversationJobs(instance, state.storage, ["admission:retry"], { queued: true })
+    })
+    const expectedState = tenant === "default" ? "failed" : "cancelled"
     if (tenant === "default") {
-      // Let the persisted retry become due, then invoke the Worker alarm after
-      // eviction. Offline session creation refuses before prompt dispatch: no
-      // provider result or settlement is synthesized.
-      const sdk = accountingRuntime(() => [], "refuse-session")
-      const before = Date.now()
-      await runInDurableObject(stub, async (instance, state) => {
-        instance.transport = sdk.transport
-        await driveConversationJobs(instance, state.storage, ["admission:retry"], { queued: true })
-      })
-      expect(sdk.count()).toBe(0)
-      const awakened = await snapshot()
-      expect(awakened.turns).toMatchObject([{ id: turn.id, state: "queued" }])
-      expect(awakened.queue).toMatchObject([{ id: queue.id, turnID: turn.id, attempts: 1 }])
-      const head = awakened.queue?.[0]
-      if (!head) throw new Error("Missing retry head")
-      expect(head.lastError).toContain("offline runtime unavailable")
-      expect(head.nextAttemptAt).toBeGreaterThan(before)
-      expect(head.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 5_000)
-      expect(awakened.hold).toBeUndefined()
-      expect(awakened.jobs).toMatchObject([{ id: "admission:retry", capability: "conversation-jobs" }])
-      expect(awakened.jobs[0]?.time).toBe(head.nextAttemptAt)
-      expect(awakened.alarm).toBe(awakened.jobs[0]?.time)
+      await evictDurableObject(stub)
+      const exhaust = async () => {
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          const now = Date.now()
+          vi.setSystemTime(now)
+          await tick()
+          const current = await snapshot()
+          if (attempt === 5) {
+            expect(current.turns).toMatchObject([{ id: turn.id, state: "failed", admissionFailure: "session_start_retry_limit" }])
+            break
+          }
+          const due = now + 5000 * attempt
+          expect(current.queue).toMatchObject([{ id: queue.id, turnID: turn.id, attempts: attempt, nextAttemptAt: due }])
+          expect(current.queue?.[0]?.lastError).toContain("offline runtime unavailable")
+          expect(current.turns).toMatchObject([{ id: turn.id, state: "queued" }])
+          expect(current.hold).toBeUndefined()
+          expect(current.jobs).toMatchObject([{ id: "admission:retry", capability: "conversation-jobs", time: due }])
+          expect(current.alarm).toBe(due)
+          vi.setSystemTime(due)
+        }
+      }
+      try { await exhaust() } finally { vi.useRealTimers() }
     } else {
-      expect(await snapshot()).toEqual(committed)
+      const control = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:control"])
+      const cancelled = await SELF.fetch(sessionRequest(tenant, control, `turns/${turn.id}/cancel`, { body: {}, name }))
+      expect(cancelled.status).toBe(202)
+      await cancelled.text()
+      await evictDurableObject(stub)
     }
+    await tick()
+    expect(sdk.count()).toBe(0)
     const stable = await snapshot()
+    expect(stable).toMatchObject({ turns: [{ id: turn.id, state: expectedState }], queue: [], jobs: [], hold: undefined })
 
     expect([403, 404]).toContain((await send("messages/replay", other.token)).status)
     for (const path of ["messages/replay", "messages"]) {
       const replay = await send(path)
-      expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id, state: "queued" } })
+      expect(await replay.json()).toMatchObject({ replayed: true, turn: { id: turn.id, state: expectedState } })
     }
     expect(await snapshot()).toEqual(stable)
   }
