@@ -5,6 +5,8 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { exportPKCS8, exportSPKI, generateKeyPair } from "jose"
 import { openStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
+import { offlineCapabilities } from "../scripts/standalone-install/diagnostics"
+import { captureSelection, captureState, expectSelected, hash, seedState } from "./fixtures/standalone-install-state"
 import {
   assertOutsideBundle, spkiKeyId, signReleaseAttestation, validateReleaseSignature, validateReleaseTrust,
   verifyReleaseSignature,
@@ -19,13 +21,9 @@ import {
 const arch: "arm64" | "x64" = process.arch === "arm64" ? "arm64" : "x64"
 const target = { os: "linux" as const, arch }
 const data = { min: 1, max: 1 }
-const capabilities = { enabled: ["health"], disabled: ["browser", "email"] }
+const defaultCapabilities = { enabled: ["health"], disabled: ["browser", "email"] }
 const version = "0.1.0"
 const directories: string[] = []
-
-function hash(value: string | Uint8Array) {
-  return createHash("sha256").update(value).digest("hex")
-}
 
 function iso(time: number) {
   return new Date(time).toISOString()
@@ -66,9 +64,11 @@ function trustFor(keyId = issuerKeyId, publicKey = publicKeyPem, now = Date.now(
 
 async function makeBundle(options: {
   version?: string; binaryBytes?: Uint8Array; humanNotes?: string; signer?: "issuer" | "rotation"
+  capabilities?: typeof offlineCapabilities
 } = {}) {
   const dir = await sandbox()
   const releaseVersion = options.version ?? version
+  const capabilities = options.capabilities ?? defaultCapabilities
   await mkdir(join(dir, "bin"))
   const binary = options.binaryBytes ?? new TextEncoder().encode("fixture executable")
   const binaryHash = hash(binary)
@@ -634,47 +634,6 @@ function expectRefusal(result: CliResult, reason: string) {
   })
 }
 
-async function seedState(root: string) {
-  const state = join(root, "state")
-  const store = await openStandaloneConversationStorage(state, "fixture")
-  try { await store.storage.put("cursor", 17) } finally { await store.close() }
-  const database = join(state, "workspace-tools.sqlite")
-  const inode = (await lstat(database)).ino
-  const databaseHash = hash(await readFile(database))
-  return async () => {
-    expect((await lstat(database)).ino).toBe(inode)
-    expect(hash(await readFile(database))).toBe(databaseHash)
-    expect(await readFile(join(state, "data-version"), "utf8")).toBe("1\n")
-    for (const lock of [join(root, ".release-lock"), join(state, "serve.lock")]) {
-      await expect(lstat(lock)).rejects.toHaveProperty("code", "ENOENT")
-    }
-  }
-}
-
-async function expectSelected(root: string, pointer: string, bundle: FixtureBundle) {
-  const target = "releases/" + bundle.manifest.version
-  expect(await readlink(join(root, pointer))).toBe(target)
-  const release = join(root, target)
-  expect(await readFile(join(release, "manifest.json"), "utf8")).toBe(bundle.manifestText)
-  expect(await verifyBundle(release)).toEqual(bundle.manifest)
-}
-
-async function captureSelection(root: string, current: FixtureBundle, previous?: FixtureBundle) {
-  const selected = [{ pointer: "current", bundle: current }]
-  if (previous) selected.push({ pointer: "previous", bundle: previous })
-  const paths = selected.flatMap(({ pointer, bundle }) => {
-    const release = join(root, "releases", bundle.manifest.version)
-    return [join(root, pointer), release, join(release, "manifest.json")]
-  })
-  const inodes = () => Promise.all(paths.map(async path => (await lstat(path)).ino))
-  const before = await inodes()
-  return async () => {
-    expect(await inodes()).toEqual(before)
-    if (!previous) await expect(lstat(join(root, "previous"))).rejects.toHaveProperty("code", "ENOENT")
-    for (const { pointer, bundle } of selected) await expectSelected(root, pointer, bundle)
-  }
-}
-
 test("attested CLI refuses different signed contents under an installed version and accepts the original retry", async () => {
   const binaryBytes = await readFile(process.execPath)
   const original = await makeBundle({ binaryBytes, humanNotes: "Original fixture release." })
@@ -781,6 +740,49 @@ test("CLI rollback and reversal preserve shared state after two attested install
   const reopened = await openStandaloneConversationStorage(join(root, "state"), "fixture")
   try { expect(await reopened.storage.get("cursor")).toBe(17) } finally { await reopened.close() }
 }, 60000)
+
+async function installForCheck(mode: "signed" | "legacy") {
+  const bundle = await makeBundle({ binaryBytes: await readFile(process.execPath), capabilities: offlineCapabilities })
+  const root = join(await sandbox(), "root")
+  if (mode === "signed") {
+    const trust = join(dirname(root), "release-trust.json")
+    await writeFile(trust, JSON.stringify(bundle.trust), { mode: 0o600 })
+    const staged = await stageInstaller(root, bundle, trust)
+    await staged.verify(issuerKeyId)
+    expectInstalled(await staged.install(), version, true)
+  } else expectInstalled(await releaseCli(["install", root, bundle.dir], join(bundle.dir, "bin/aboiteau")), version, true)
+  async function report(command: "check" | "inspect", exit: 0 | 1) {
+    const result = await releaseCli([command, root], join(root, "current/bin/aboiteau"))
+    expect(result).toMatchObject({ exit, err: "" })
+    return JSON.parse(result.out)
+  }
+  return { root, report }
+}
+
+for (const mode of ["signed", "legacy"] as const) {
+  test(`check reports unchecked signatures on a healthy ${mode} install`, async () => {
+    const { report } = await installForCheck(mode)
+    const healthy = { ok: true, errors: [], database: "private", capabilities: offlineCapabilities, dependencies: [] }
+    expect(await report("inspect", 0)).toEqual(healthy)
+    expect(await report("check", 0)).toEqual({
+      ...healthy, version, health: 200, syntheticLimit: 429, recovered: false,
+      maintenance: expect.stringMatching(/^(due|catch-up)$/), signatureStatus: "not_checked",
+    })
+  }, 30000)
+
+  test(`check reports unchecked signatures and redacts an invalid marker on a ${mode} install`, async () => {
+    const { root, report } = await installForCheck(mode)
+    const marker = "private-fixture-marker"
+    await writeFile(join(root, "state/data-version"), marker)
+    const expectUnchanged = await captureState(root, marker)
+    const refused = { ok: false, errors: ["Check state ownership, directory mode 0700 and the private data-version marker."],
+      capabilities: { enabled: [], disabled: [] }, dependencies: [] }
+    expect(await report("inspect", 1)).toEqual(refused)
+    await expectUnchanged()
+    expect(await report("check", 1)).toEqual({ ...refused, signatureStatus: "not_checked" })
+    await expectUnchanged()
+  }, 30000)
+}
 
 test("signed documented bundles still activate through the release lifecycle", async () => {
   const bundle = await makeBundle()
