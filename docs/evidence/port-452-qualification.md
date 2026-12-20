@@ -123,3 +123,25 @@ operation IDs and receipts still require reconciliation.
 - **#480 / #462:** #480 closed via #704 (11f7704). #462 closed for the
   private Fetch entry point via #751 ([main CI](https://github.com/chester-hill-solutions/cf-opencode/actions/runs/50165702817)).
   These runs do not establish Linux host parity or deployment readiness.
+
+## #487 · Worker legacy alarm delivery
+
+#482 is closed. #458 remains open. Standalone has no checkpoint writer,
+pre-Lifecycle physical alarm, container lease authority or idle supervisor.
+The first group therefore adds **zero** standalone kinds. The shared inventory
+remains three of thirteen. Workspace verification is not checkpoint creation.
+
+The Worker translates its existing physical alarm to a scheduled v1 marker.
+Delivery compares the SDK row and persisted epoch, validates the raw payload
+and marker with `prepareLifecycleJob`, and honors the original deadline.
+Open delivery repairs absent typed wakes; sealed delivery consumes only.
+One local transaction records consumption and removes the row before reply.
+Malformed input leaves the marker unconsumed and records a job error.
+Cancellation and replacement prevent the old callback from consuming it.
+
+Run `bun run test:workers test/lifecycle-startup.test.ts test/conversation-jobs.test.ts`
+for cold catch-up, early, invalid, cancelled, replaced and stale deliveries,
+lost callback reply and replay. Alarms are driven in the test runtime.
+Run `bun test tests/standalone-bootstrap-restart.test.ts tests/lifecycle-handlers.test.ts`
+for refusal on reopen and shared decisions. The separate synthetic token
+probe demonstrates storage behavior only, not a standalone producer or ACK.

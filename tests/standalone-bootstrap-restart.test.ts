@@ -14,7 +14,7 @@ import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY, verifySessionOwner }
 // synthetic acknowledgement outside the sessionJob namespace.
 const pending = "fixture:bootstrap-token"
 const marker = { version: 1, scheduled: true, consumed: false, dueAt: 100 } as const
-const wake = { kind: "legacy:bootstrap", time: 100, token: "original", payload: { epoch: 1, dueAt: 100 } } as const
+const wake = { kind: "legacy:bootstrap", time: 100, token: "original", payload: { epoch: 1, dueAt: 100, claimID: "original", reason: "legacy-alarm-bootstrap" } } as const
 
 async function reopen<T>(directory: string, run: (db: StandaloneConversationStorage) => Promise<T>) {
   const db = await openStandaloneConversationStorage(directory, "sealed")

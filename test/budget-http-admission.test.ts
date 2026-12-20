@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { usageLogResponse } from "./helpers/usage-log"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
-import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { driveLegacyBootstrap, driveConversationJobs } from "./helpers/conversation-jobs"
 import { TURN_TIMEOUT_MS } from "../src/lifecycle"
 
 function fakeContainer(promptFailure = false, contextMessages: unknown[] = []) {
@@ -52,13 +52,7 @@ const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
 
 async function runLegacyBootstrap(instance: { fetch(request: Request): Promise<Response>; alarm(): Promise<void> }, storage: DurableObjectStorage) {
   await (await instance.fetch(new Request("https://conversation/health"))).text()
-  storage.sql.exec(
-    "UPDATE cf_agents_jobs SET time = ?, running = 0, execution_started_at = NULL WHERE id = ? AND capability = ?",
-    Date.now(),
-    "legacy:bootstrap",
-    "conversation-jobs",
-  )
-  await instance.alarm()
+  await driveLegacyBootstrap(instance, storage)
 }
 
 async function post(path: string, body: unknown): Promise<Response> {

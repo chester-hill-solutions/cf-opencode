@@ -1,6 +1,7 @@
+import { prepareLifecycleJob } from "./lifecycle-handlers"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
-import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
+import type { MemoryLimitContext, LifecycleJob, LifecycleJobOutcome } from "agents/lifecycle"
 import { ConversationJobs, type ConversationJobKind, type ConversationJobPayload } from "./jobs"
 import { decideJobClaim } from "./dispatcher"
 import { CONTROL_PREFIXES } from "./control-receipts"
@@ -63,7 +64,7 @@ export class ConversationScheduler {
       admissionRetry: (payload) => this.handoff("admission:retry", payload, () => options.work.admissionRetry(payload)),
       checkpointRetry: (payload) => this.handoff("checkpoint:retry", payload, () => options.work.checkpointRetry(payload)),
       recoveryWake: (payload) => this.handoff("recovery:wake", payload, () => options.work.recoveryWake(payload)),
-      legacyBootstrap: (payload) => this.runLegacyAlarmBootstrap(payload),
+      legacyBootstrap: (job) => this.runLegacyAlarmBootstrap(job),
       leaseRenew: (payload) => this.handoff("lease:renew", payload, () => this.renewLease(payload)),
       idleClose: (payload) => this.handoff("container:idle", payload, () => options.work.idleClose?.(payload) ?? Promise.resolve(undefined)),
       checkNotify: (payload) => this.handoff("check:notify", payload, () => options.work.checkNotify?.(payload) ?? Promise.resolve(undefined)),
@@ -171,31 +172,40 @@ export class ConversationScheduler {
       if (!migration || migration.version !== 1 || migration.dueAt === null ||
         migration.scheduled || migration.consumed || await txn.get<boolean>("lifecycleJobsSealed")) return
       const dueAt = Math.max(Date.now(), migration.dueAt)
-      await this.schedule("legacy:bootstrap", dueAt, { reason: "legacy-alarm-bootstrap" })
+      await this.schedule("legacy:bootstrap", dueAt, { reason: "legacy-alarm-bootstrap", claimID: crypto.randomUUID() })
       await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, { ...migration, dueAt, scheduled: true })
     })
     await this.options.adoptLeaseIfNeeded()
   }
 
-  private async runLegacyAlarmBootstrap(payload: ConversationJobPayload): Promise<LifecycleJobOutcome> {
-    if (!(await this.isCurrent(payload))) return undefined
-    await this.options.storage.transaction(async (txn) => {
+  private async runLegacyAlarmBootstrap(job: LifecycleJob): Promise<LifecycleJobOutcome> {
+    return this.options.storage.transaction(async txn => {
+      const current = this.capability.currentBootstrap(job)
+      if (!current) return undefined
+      const epoch = await txn.get<number>("conversationJobEpoch")
+      if (!epoch || epoch !== current.epoch) return undefined
       const migration = await txn.get<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY)
-      if (!migration || migration.version !== 1 || !migration.scheduled || migration.consumed) return
-      if (await txn.get<boolean>("lifecycleJobsSealed")) {
-        await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, {
-          ...migration,
-          scheduled: false,
-          consumed: true,
-        })
-        return
-      }
-      await this.rehydrateConversationJobs()
-      await txn.put<LegacyAlarmMigration>(LEGACY_ALARM_MIGRATION_KEY, {
-        ...migration,
-        scheduled: false,
-        consumed: true,
+      const decision = prepareLifecycleJob({
+        kind: "legacy:bootstrap", token: job.id, time: current.dueAt ?? -1, payload: job.payload,
+      }, {
+        epoch, currentToken: job.id, now: Date.now(), migration,
+        sealed: await txn.get<boolean>("lifecycleJobsSealed") === true, receipt: "new",
       })
+      if (decision.action === "defer") return { rescheduleAt: decision.rescheduleAt }
+      if (!("consumed" in decision)) {
+        // Retrying malformed durable input cannot repair it. Keep the source
+        // marker unconsumed and report the refusal instead of looping.
+        await this.options.store.patch({ lifecycleJobError: {
+          kind: job.id, message: "Invalid legacy bootstrap delivery or marker", at: Date.now(),
+        } })
+        return undefined
+      }
+      if (decision.action === "bootstrap") await this.rehydrateConversationJobs()
+      await txn.put(LEGACY_ALARM_MIGRATION_KEY, decision.consumed)
+      // Remove the exact SDK row alongside its receipt. A lost handler reply
+      // must not leave a live retry after the local transaction commits.
+      await this.capability.cancel("legacy:bootstrap")
+      return undefined
     })
   }
 
