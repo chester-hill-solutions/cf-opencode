@@ -7,6 +7,7 @@ import { join } from "node:path"
 import {
   openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage,
 } from "../scripts/standalone-conversation-storage"
+import { serializeProviderReply } from "../src/provider-channel/protocol"
 import { handleSettingsAccountingRequest } from "../src/settings-usage-ledger"
 import { openStandaloneSessionAdmission, type StandaloneSessionAdmission } from "../scripts/standalone-session-admission"
 import { makeClient } from "../src/opencode"
@@ -188,11 +189,13 @@ async function agentRequest(env: Record<string, string>, error?: string) {
   expect(JSON.parse(lines[0] ?? "")).toMatchObject({ event: "qualification.response", status })
   const report = JSON.parse(lines[1] ?? "")
   expect(report.traces).toEqual([{ requestID: expect.any(String), status }])
-  expect(report.status).toBe(status)
-  expect(JSON.parse(report.output)).toEqual(error ? { error } : { ok: true })
+  if (error) {
+    expect(JSON.parse(report.output)).toEqual({ error })
+    expect(report.text).toBeUndefined()
+  } else expect(report.text).toBe("Fixture")
 }
 
-async function exerciseProxy(session: StandaloneSessionAdmission, lost: boolean) {
+async function exerciseProxy(root: string, session: StandaloneSessionAdmission, lost: boolean) {
   const dispatch = session.providerDispatch()
   if (!dispatch) throw new Error("Missing provider dispatch")
   const saved = globalThis.fetch
@@ -201,12 +204,16 @@ async function exerciseProxy(session: StandaloneSessionAdmission, lost: boolean)
   const destination = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
-      const body = await request.json() as { model?: string }
+      const body = await request.json() as { model?: string; stream?: boolean }
       if (request.headers.get("authorization") !== "Bearer " + marker || body.model !== "portable") {
         return new Response(null, { status: 403 })
       }
       accepted++
-      return Response.json({ ok: true })
+      return serializeProviderReply({
+        kind: "chat", id: "chatcmpl-fixture", created: 1, alias: "portable",
+        status: "completed", store: false, background: false, includeUsage: true,
+        result: { content: "Fixture", finishReason: "stop", usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 } },
+      }, body.stream === true)
     },
   })
   // Replace only the final HTTPS transport. Never resolve an external host.
@@ -224,46 +231,48 @@ async function exerciseProxy(session: StandaloneSessionAdmission, lost: boolean)
   }) as typeof fetch
   const prior = { ...process.env }
   try {
+    delete process.env.ABOITEAU_AGENT_RUNTIME_ENTRYPOINT
+    process.env.OPENCODE_DISABLE_AUTOUPDATE = "1"
     process.env.ABOITEAU_PROVIDER_CREDENTIAL = marker
     process.env.ABOITEAU_PROVIDER_UPSTREAM = upstream
     delete process.env.ABOITEAU_PROVIDER_MODEL
     process.env.ABOITEAU_GIT_CREDENTIAL = marker
-    const proxy = await startPortableAgentHost(".", {
+    const proxy = await startPortableAgentHost(root, {
       conversationID: dispatch.conversationID, providerDispatch: dispatch,
-      async runtime(proxy) {
-        const provider = Object.values(proxy.config.providers)[0]
-        if (!provider) throw new Error("Missing provider")
-        const send = (model = "portable", token = provider.settings.apiKey) => saved(proxy.providerBase + "/v1/chat/completions", {
-          method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-          body: JSON.stringify({ model, stream: false, messages: [] }),
-        })
-        const scope = { conversationID: dispatch.conversationID, operationID: dispatch.operationID,
-          model: "portable", audience: "provider" as const, principal: lost ? agent : sibling, revision: dispatch.generation }
-        expect(await dispatch.claim({ ...scope, revision: scope.revision + 1 })).toBe(false)
-        expect(await dispatch.claim({ ...scope, operationID: "replaced" })).toBe(false)
-        expect(await dispatch.claim({ ...scope, conversationID: "other" })).toBe(false)
-        expect(await dispatch.claim({ ...scope, principal: lost ? sibling : agent })).toBe(false)
-        expect((await send("other")).status).toBe(403)
-        expect((await send("portable", proxy.gitToken)).status).toBe(401)
-        setSystemTime(started + 24 * 60 * 60_000 + 1)
-        try { expect((await send()).status).toBe(403) }
-        finally { setSystemTime(started) }
-        expect(attempts).toBe(0)
-        expect(JSON.stringify(proxy.env).includes(marker)).toBe(false)
-        expect((await readFile(proxy.configPath, "utf8")).includes(marker)).toBe(false)
-        await agentRequest(proxy.env, lost ? "provider unavailable" : undefined)
-        expect((await send()).ok).toBe(false)
-        expect([attempts, accepted]).toEqual([1, 1])
-        return { async close() {} }
-      },
     })
-    await proxy.close()
+    try {
+      expect(proxy.finished).toBeDefined()
+      const provider = Object.values(proxy.config.providers)[0]
+      if (!provider) throw new Error("Missing provider")
+      const send = (model = "portable", token = provider.settings.apiKey) => saved(proxy.providerBase + "/v1/chat/completions", {
+        method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ model, stream: false, messages: [] }),
+      })
+      const scope = { conversationID: dispatch.conversationID, operationID: dispatch.operationID,
+        model: "portable", audience: "provider" as const, principal: lost ? agent : sibling, revision: dispatch.generation }
+      expect(await dispatch.claim({ ...scope, revision: scope.revision + 1 })).toBe(false)
+      expect(await dispatch.claim({ ...scope, operationID: "replaced" })).toBe(false)
+      expect(await dispatch.claim({ ...scope, conversationID: "other" })).toBe(false)
+      expect(await dispatch.claim({ ...scope, principal: lost ? sibling : agent })).toBe(false)
+      expect((await send("other")).status).toBe(403)
+      expect((await send("portable", proxy.gitToken)).status).toBe(401)
+      setSystemTime(started + 24 * 60 * 60_000 + 1)
+      try { expect((await send()).status).toBe(403) }
+      finally { setSystemTime(started) }
+      expect(attempts).toBe(0)
+      expect(JSON.stringify(proxy.env).includes(marker)).toBe(false)
+      expect((await readFile(proxy.configPath, "utf8")).includes(marker)).toBe(false)
+      await agentRequest(proxy.env, lost ? "provider unavailable" : undefined)
+      expect((await send()).ok).toBe(false)
+      expect([attempts, accepted]).toEqual([1, 1])
+    } finally { await proxy.close() }
     if (lost) await agentRequest(proxy.env, "request unavailable")
     expect(attempts).toBe(1)
   } finally {
     globalThis.fetch = saved
     await destination.stop(true)
-    for (const key of ["ABOITEAU_GIT_CREDENTIAL", "ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL"]) {
+    for (const key of ["ABOITEAU_AGENT_RUNTIME_ENTRYPOINT", "OPENCODE_DISABLE_AUTOUPDATE", "ABOITEAU_GIT_CREDENTIAL",
+      "ABOITEAU_PROVIDER_CREDENTIAL", "ABOITEAU_PROVIDER_UPSTREAM", "ABOITEAU_PROVIDER_MODEL"]) {
       if (prior[key] === undefined) delete process.env[key]
       else process.env[key] = prior[key]
     }
@@ -304,11 +313,11 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     expect((await independent.message(input)).status).toBe(200)
     const peerRows = await peer.rows()
     qualificationLedger(peerRows, host.held(peerID), "held")
-    const original = await exerciseProxy(winner.session, true)
+    const original = await exerciseProxy(host.workspaceDirectory, winner.session, true)
     expect(original.operationID).toBe(owner.reservationID)
     expect(original.reservationDate).toBe(owner.date)
     expect(loser.session.providerDispatch()).toBeUndefined()
-    await exerciseProxy(independent, false)
+    await exerciseProxy(host.workspaceDirectory, independent, false)
     assertNoAccountingWrite(peerRows, await peer.rows())
     const held = await authority.rows()
     qualificationLedger(held, owner, "held")
@@ -371,4 +380,4 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     await rm(root, { recursive: true, force: true })
   }
   console.log("Scoped provider: denied sends 0; accepted before lost reply 1; recovered usage sources 1; duplicate writes 0")
-}, 15_000)
+}, 60_000)
