@@ -9,7 +9,7 @@ import type { WorkspaceRepositoryReceipt } from "../src/workspace-repository"
 
 const id = () => crypto.randomUUID()
 
-function fixture(options: { binding?: WorkspaceRepositoryReceipt; receiptBinding?: WorkspaceRepositoryReceipt; cleanupConfirmed?: boolean; queueFirstPublication?: boolean; beforePublication?: () => void } = {}) {
+function fixture(options: { binding?: WorkspaceRepositoryReceipt; receiptBinding?: WorkspaceRepositoryReceipt; cleanupConfirmed?: boolean; exitCode?: number | null; queueFirstPublication?: boolean; beforePublication?: () => void } = {}) {
   const binding = options.binding ?? repository()
   const requestID = id(), operationID = id(), revisionID = id(), sessionID = "ses_native_check_fixture"
   const owner = { turnID: `turn_${id()}`, sessionID, operationID, revisionID }
@@ -18,7 +18,7 @@ function fixture(options: { binding?: WorkspaceRepositoryReceipt; receiptBinding
   const receipt = { schemaVersion: 1 as const, mode: "committed_only" as const, provenance: "local_operator" as const, request,
     binding: options.receiptBinding ?? binding,
     treeOID: "b".repeat(40), sourceSHA256: "c".repeat(64), platform: "linux/amd64", startedAt: 100, finishedAt: 200,
-    outcome: "passed" as const, exitCode: 0, cleanupConfirmed: options.cleanupConfirmed ?? true, freshness: { before: "matched" as const, after: "matched" as const },
+    outcome: "passed" as const, exitCode: options.exitCode === undefined ? 0 : options.exitCode, cleanupConfirmed: options.cleanupConfirmed ?? true, freshness: { before: "matched" as const, after: "matched" as const },
     worktreeChanges: "unverified" as const, baselineChecks: "not_run" as const, testOrConfigChanges: "not_evaluated" as const,
     logs: { stdout: log(), stderr: log() } }
   const execution: WorkspaceCheckExecution = { schemaVersion: 1, requestID, status: "completed", queuedAt: 50, target: null,
@@ -71,6 +71,13 @@ function log() { return { sha256: "0".repeat(64), bytes: 0, capturedBytes: 0, tr
 describe("turn scoped native check publication", () => {
   it("does not publish a receipt with unconfirmed cleanup", async () => {
     const value = fixture({ cleanupConfirmed: false })
+    const result = await value.port.observe(value.receipt.request.requestID, value.owner.sessionID)
+    expect(result).toMatchObject({ status: "unknown" })
+    expect(value.published).toEqual([])
+  })
+
+  it("does not publish a purported pass without an exact zero exit", async () => {
+    const value = fixture({ exitCode: null })
     const result = await value.port.observe(value.receipt.request.requestID, value.owner.sessionID)
     expect(result).toMatchObject({ status: "unknown" })
     expect(value.published).toEqual([])

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { boundedDockerRunner, checkerCreateArgs, collectWorkspaceCheck, inspectCheckerImage, observeWorkspaceCheck, readLocalCheck } from "../scripts/workspace-check-docker"
+import { boundedDockerRunner, checkerCreateArgs, collectWorkspaceCheck, inspectCheckerImage, observeWorkspaceCheck, readLocalCheck, readWorkspaceCheckHandle, resumeWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
 import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { checkRequest, checkSnapshot, checkerImage, fakeCheckDocker } from "./fixtures/workspace-check"
 import "../runtime/check/bootstrap"
@@ -60,12 +60,13 @@ test("collector journals before create, ignores fake success stdout, and retains
 })
 
 test("timeouts, OOM, flood, lost create acknowledgment and failed cleanup stay distinct", async () => {
-  for (const [options, outcome] of [[{ timeout: true }, "timeout"], [{ oom: true, exitCode: 137 }, "oom"], [{ flood: true }, "collector_error"], [{ exitCode: 125 }, "collector_error"], [{ createLost: true }, "collector_error"], [{ cleanupFails: true }, "cleanup_unknown"]] as const) {
+  for (const [options, outcome] of [[{ timeout: true }, "cleanup_unknown"], [{ oom: true, exitCode: 137 }, "oom"], [{ flood: true }, "collector_error"], [{ exitCode: 125 }, "collector_error"], [{ createLost: true }, "collector_error"], [{ cleanupFails: true }, "cleanup_unknown"]] as const) {
     const docker = fakeCheckDocker(options)
     const receipt = await collectWorkspaceCheck({ directory: await directory(), request: await checkRequest(), snapshot: await checkSnapshot(), before: "matched", after: async () => "unknown", docker: docker.runner })
     expect(receipt.outcome).toBe(outcome)
     expect(receipt.freshness.after).toBe("unknown")
-    expect(docker.calls.some(args => args[0] === "rm")).toBe(true)
+    expect(docker.calls.some(args => args[0] === "rm")).toBe(!options.timeout)
+    if (options.timeout) expect(docker.calls.at(-1)).toEqual(["kill", "f".repeat(64)])
     if (options.flood) expect(receipt.logs.stdout.truncated).toBe(true)
   }
 })
@@ -80,7 +81,7 @@ test("stale/unknown source prevents Docker entirely, observe does not repeat unr
   await expect(readLocalCheck(dir)).rejects.toThrow("digest")
   const unresolved = await directory()
   const collectorID = "33333333-3333-4333-8333-333333333333"
-  await writeFile(join(unresolved, "journal.json"), JSON.stringify({ schemaVersion: 1, provenance: "local_operator", request, collectorID, sourceSHA256: snapshot.snapshotSHA256, containerName: "aboiteau-check-" + collectorID, phase: "start_requested" }))
+  await writeFile(join(unresolved, "journal.json"), JSON.stringify({ schemaVersion: 1, provenance: "local_operator", request, collectorID, sourceSHA256: snapshot.snapshotSHA256, containerName: "aboiteau-check-" + collectorID, phase: "start_requested" }), { mode: 0o600 })
   const observed = await observeWorkspaceCheck(unresolved, docker.runner)
   expect(observed).toEqual({ status: "stopped_unsettled", requestID: request.requestID, executionRetried: false })
   expect(docker.calls.map(args => args[0])).toEqual(["inspect"])
@@ -91,6 +92,22 @@ test("lost create acknowledgement never removes a different collector's containe
   const receipt = await collectWorkspaceCheck({ directory: await directory(), request: await checkRequest(), snapshot: await checkSnapshot(), before: "matched", after: async () => "matched", docker: docker.runner })
   expect(receipt.outcome).toBe("cleanup_unknown")
   expect(docker.calls.some(args => args[0] === "rm")).toBe(false)
+})
+
+test("collector persists an immutable execution handle and retained stream files before settlement", async () => {
+  const dir = await directory(), request = await checkRequest(), snapshot = await checkSnapshot()
+  await collectWorkspaceCheck({ directory: dir, request, snapshot, before: "matched", after: async () => "matched", docker: fakeCheckDocker().runner })
+  await rm(join(dir, "receipt.json"))
+  const journal = await Bun.file(join(dir, "journal.json")).json()
+  await writeFile(join(dir, "journal.json"), JSON.stringify({ ...journal, phase: "start_requested" }))
+  await rm(join(dir, "receipt-sha256.json"))
+  const handle = await readWorkspaceCheckHandle(dir)
+  expect(handle).toMatchObject({ requestID: request.requestID, collectorID: journal.collectorID, containerID: "f".repeat(64), sourceSHA256: snapshot.snapshotSHA256 })
+  expect(await resumeWorkspaceCheckOutput(dir, handle, { stdout: 0, stderr: 0 })).toMatchObject({
+    source: "retained", stdout: new Uint8Array(), stderr: new Uint8Array(), cursors: { stdout: 0, stderr: 0 },
+  })
+  expect(await resumeWorkspaceCheckOutput(dir, { ...handle, containerID: "a".repeat(64) }, { stdout: 0, stderr: 0 }))
+    .toEqual({ source: "unavailable", outcome: "unknown" })
 })
 
 test("real bounded Docker-client subprocess drops service environment and bounds floods/timeouts/descendants", async () => {

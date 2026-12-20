@@ -1,8 +1,10 @@
+import { observeCheckContainment } from "./workspace-check-containment"
 import { createHash } from "node:crypto"
+import { constants as fsConstants } from "node:fs"
 import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
-import { type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_PROFILE } from "../src/workspace-offline-setup"
 
 export const CHECK_PROFILE = "committed-offline-v1"
@@ -19,7 +21,7 @@ export interface DockerResult {
   stdoutBytes: number
   stderrBytes: number
 }
-export interface DockerOptions { timeoutMs: number; input?: string; inputStream?: ReadableStream<Uint8Array> }
+export interface DockerOptions { timeoutMs: number; input?: string; inputStream?: ReadableStream<Uint8Array>; retainedOutput?: { stdoutPath: string; stderrPath: string } }
 export type DockerRunner = (args: string[], options: DockerOptions) => Promise<DockerResult>
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
 const text = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)
@@ -47,6 +49,11 @@ async function sendDockerInput(sink: Bun.FileSink | number | undefined, stream?:
   }
 }
 
+async function retainedFile(paths: DockerOptions["retainedOutput"], stdout: boolean) {
+  if (!paths) return undefined
+  return open(stdout ? paths.stdoutPath : paths.stderrPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW)
+}
+
 /** Only Docker client configuration is inherited; no host variables enter Linux. */
 export function boundedDockerRunner(command: readonly string[] = ["docker"]): DockerRunner {
   return async (args, options) => {
@@ -65,6 +72,7 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
     const collect = async (stream: ReadableStream<Uint8Array>, sink: typeof stdout) => {
       const reader = stream.getReader()
       readers.push(reader)
+      const file = await retainedFile(options.retainedOutput, sink === stdout)
       try {
         for (;;) {
           const part = await reader.read()
@@ -73,10 +81,12 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
           if (sink.captured < CAPTURE_LIMIT) {
             const piece = part.value.subarray(0, CAPTURE_LIMIT - sink.captured)
             sink.chunks.push(piece); sink.captured += piece.byteLength
+            await file?.writeFile(piece)
+            await file?.sync()
           }
           if (sink.bytes > OBSERVED_LIMIT) { outputExceeded = true; killClient(); break }
         }
-      } finally { void reader.cancel().catch(() => {}); reader.releaseLock() }
+      } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); await file?.close() }
     }
     const result = (exitCode: number | null): DockerResult => ({ exitCode, timedOut, outputExceeded, stdout: new Uint8Array(Buffer.concat(stdout.chunks)), stderr: new Uint8Array(Buffer.concat(stderr.chunks)), stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes })
     try {
@@ -176,16 +186,26 @@ export interface CheckJournal {
   collectorID: string
   sourceSHA256: string
   containerName: string
+  containerID?: string
   phase: "prepared" | "create_requested" | "start_requested" | "settled"
 }
 
+function journalContainer(journal: Record<string, unknown>) {
+  return typeof journal.containerID === "string" ? { containerID: journal.containerID } : {}
+}
+function validJournalKeys(journal: Record<string, unknown>) {
+  const keys = Object.keys(journal).sort().join(",")
+  if (keys === "collectorID,containerName,phase,provenance,request,schemaVersion,sourceSHA256") return true
+  return keys === "collectorID,containerID,containerName,phase,provenance,request,schemaVersion,sourceSHA256" &&
+    typeof journal.containerID === "string" && /^[a-f0-9]{64}$/.test(journal.containerID)
+}
 export async function readLocalCheck(directory: string): Promise<{ receipt?: WorkspaceCheckLocalReceipt; journal?: CheckJournal }> {
   const info = await lstat(directory)
   if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077)) throw new Error("Evidence directory must be private")
   const read = async (name: string): Promise<unknown | undefined> => {
     try {
       const path = join(directory, name), stat = await lstat(path)
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32768) throw new Error("Evidence metadata invalid")
+      if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) || stat.size > 32768) throw new Error("Evidence metadata invalid")
       return JSON.parse(await readFile(path, "utf8")) as unknown
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined
@@ -201,23 +221,124 @@ export async function readLocalCheck(directory: string): Promise<{ receipt?: Wor
   const raw = await read("journal.json")
   if (raw === undefined) return {}
   const journal = object(raw), request = parseWorkspaceCheckRequest(journal.request)
-  if (Object.keys(journal).sort().join(",") !== "collectorID,containerName,phase,provenance,request,schemaVersion,sourceSHA256" || journal.schemaVersion !== 1 || journal.provenance !== "local_operator" || typeof journal.collectorID !== "string" || journal.containerName !== "aboiteau-check-" + journal.collectorID || typeof journal.sourceSHA256 !== "string" || !/^[0-9a-f]{64}$/.test(journal.sourceSHA256) || !["prepared", "create_requested", "start_requested", "settled"].includes(String(journal.phase))) throw new Error("Journal invalid")
+  if (!validJournalKeys(journal) || journal.schemaVersion !== 1 || journal.provenance !== "local_operator" || typeof journal.collectorID !== "string" ||
+    journal.containerName !== "aboiteau-check-" + journal.collectorID ||
+    typeof journal.sourceSHA256 !== "string" || !/^[0-9a-f]{64}$/.test(journal.sourceSHA256) ||
+    !["prepared", "create_requested", "start_requested", "settled"].includes(String(journal.phase))) throw new Error("Journal invalid")
   parseWorkspaceCheckRequest({ ...request, requestID: journal.collectorID })
-  return { journal: { schemaVersion: 1, provenance: "local_operator", request, collectorID: journal.collectorID, sourceSHA256: journal.sourceSHA256, containerName: journal.containerName, phase: journal.phase as CheckJournal["phase"] } }
+  return { journal: { schemaVersion: 1, provenance: "local_operator", request, collectorID: journal.collectorID, sourceSHA256: journal.sourceSHA256, containerName: journal.containerName,
+    ...journalContainer(journal), phase: journal.phase as CheckJournal["phase"] } }
 }
 
 async function absent(docker: DockerRunner, name: string): Promise<boolean> {
   const result = await docker(["container", "ls", "--all", "--filter", "name=^/" + name + "$", "--format", "{{.ID}}"], { timeoutMs: 10000 })
   return successful(result) && result.stdoutBytes === 0
 }
-export async function removeOwned(docker: DockerRunner, name: string, requestID: string, collectorID: string): Promise<boolean> {
-  if (await absent(docker, name)) return true
-  const inspection = json(await docker(["inspect", name], { timeoutMs: 10000 }))
-  if (!Array.isArray(inspection) || inspection.length !== 1) return false
-  const labels = object(object(object(inspection[0]).Config).Labels)
+function inspected(value: unknown, expectedID?: string) {
+  if (!Array.isArray(value) || value.length !== 1) throw new Error("Container state unavailable")
+  const container = object(value[0])
+  if (expectedID && container.Id !== expectedID) throw new Error("Foreign container")
+  return container
+}
+
+async function cleanupWitness(containerID: string, state: Record<string, unknown>) {
+  if (state.Running === true) return observeCheckContainment(containerID, Number(state.Pid)).catch(() => undefined)
+  if (state.Running === false && (state.Status === "exited" || state.Status === "created")) return () => true
+  return undefined
+}
+
+export async function removeOwned(docker: DockerRunner, name: string, requestID: string, owner: string | { collectorID: string; containerID: string; enforceDeadline?: true }): Promise<boolean> {
+  const expectedID = typeof owner === "string" ? undefined : owner.containerID
+  const collectorID = typeof owner === "string" ? owner : owner.collectorID
+  if (!expectedID && await absent(docker, name)) return true
+  const container = inspected(json(await docker(["inspect", expectedID ?? name], { timeoutMs: 10000 })), expectedID)
+  const labels = object(object(container.Config).Labels)
   if (labels["org.aboiteau.check.request"] !== requestID || labels["org.aboiteau.check.collector"] !== collectorID) return false
-  await docker(["rm", "--force", name], { timeoutMs: 10000 })
-  return absent(docker, name)
+  return removeInspected(docker, name, container, typeof owner === "string" ? undefined : owner)
+}
+
+async function removeInspected(docker: DockerRunner, name: string, container: Record<string, unknown>, owner?: { enforceDeadline?: true; containerID: string }) {
+  if (typeof container.Id !== "string" || !/^[a-f0-9]{64}$/.test(container.Id)) return false
+  const empty = owner ? await cleanupWitness(container.Id, object(container.State)) : () => true
+  if (!empty) {
+    // The original collector must bound its own workload even on a host
+    // without a witness. Preserve the object and keep the fence unresolved.
+    if (owner?.enforceDeadline) await docker(["kill", container.Id], { timeoutMs: 10000 })
+    return false
+  }
+  const removal = await docker(["rm", "--force", container.Id], { timeoutMs: 10000 })
+  return successful(removal) && await absent(docker, name) && empty()
+}
+
+export interface WorkspaceCheckHandle {
+  schemaVersion: 1
+  requestID: string
+  collectorID: string
+  containerID: string
+  sourceSHA256: string
+}
+export interface WorkspaceCheckByteCursors { stdout: number; stderr: number }
+export interface WorkspaceCheckRetainedOutput {
+  source: "retained"
+  stdout: Uint8Array
+  stderr: Uint8Array
+  cursors: WorkspaceCheckByteCursors
+}
+
+function validOffset(start: number, size: number) {
+  return Number.isSafeInteger(start) && start >= 0 && start <= size
+}
+async function privateBytes(path: string, limit: number, start = 0) {
+  const fd = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+  try {
+    const stat = await fd.stat()
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > limit ||
+      !validOffset(start, stat.size)) throw new Error("Invalid retained evidence")
+    const bytes = new Uint8Array(stat.size - start)
+    if (bytes.length && (await fd.read(bytes, 0, bytes.length, start)).bytesRead !== bytes.length) throw new Error("Incomplete retained evidence")
+    return bytes
+  } finally { await fd.close() }
+}
+
+export function sameHandle(a: WorkspaceCheckHandle, b: WorkspaceCheckHandle | Record<string, unknown>) {
+  return a.schemaVersion === b.schemaVersion && a.requestID === b.requestID && a.collectorID === b.collectorID &&
+    a.containerID === b.containerID && a.sourceSHA256 === b.sourceSHA256
+}
+
+export async function readWorkspaceCheckHandle(directory: string): Promise<WorkspaceCheckHandle> {
+  const { journal } = await readLocalCheck(directory)
+  if (!journal?.containerID || journal.phase !== "start_requested") throw new Error("Retained output handle unavailable")
+  const expected = { schemaVersion: 1 as const, requestID: journal.request.requestID, collectorID: journal.collectorID,
+    containerID: journal.containerID, sourceSHA256: journal.sourceSHA256 }
+  const handle = JSON.parse(text(await privateBytes(join(directory, "handle.json"), 4096)))
+  if (!sameHandle(expected, handle)) throw new Error("Retained output identity mismatch")
+  if (sha256(await privateBytes(join(directory, "snapshot.json"), WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes)) !== journal.sourceSHA256) {
+    throw new Error("Retained output source snapshot mismatch")
+  }
+  return expected
+}
+
+/** The captured prefix can outlive the collector. Its end never implies EOF. */
+export async function resumeWorkspaceCheckOutput(directory: string, expected: WorkspaceCheckHandle,
+  saved: WorkspaceCheckByteCursors): Promise<WorkspaceCheckRetainedOutput | { source: "unavailable"; outcome: "unknown" }> {
+  try {
+    if (!sameHandle(await readWorkspaceCheckHandle(directory), expected)) throw new Error("Foreign check")
+    const [stdout, stderr] = await Promise.all([
+      privateBytes(join(directory, "stdout.stream"), CAPTURE_LIMIT, saved.stdout),
+      privateBytes(join(directory, "stderr.stream"), CAPTURE_LIMIT, saved.stderr),
+    ])
+    return { source: "retained", stdout, stderr, cursors: { stdout: saved.stdout + stdout.length, stderr: saved.stderr + stderr.length } }
+  } catch { return { source: "unavailable", outcome: "unknown" } }
+}
+
+/** Explicit operator cleanup, separate from observation and reconciliation.
+ * A missing container is not a witness. Save only confirmed owned removal. */
+export async function stopWorkspaceCheck(directory: string, expected: WorkspaceCheckHandle, docker: DockerRunner = runDocker) {
+  const handle = await readWorkspaceCheckHandle(directory)
+  if (!sameHandle(handle, expected)) return false
+  if (!await removeOwned(docker, "aboiteau-check-" + handle.collectorID, handle.requestID, handle)) return false
+  await atomicJSON(directory, "removed.json", handle)
+  return true
 }
 
 function logReceipt(data: Uint8Array, bytes: number): WorkspaceCheckLog {
@@ -255,6 +376,9 @@ async function checkCollectionProfile(options: CollectCheckOptions): Promise<boo
 }
 
 /** Collector-owned state/exit/logs; repository output is never parsed as proof. */
+function removalOwner(journal: CheckJournal) {
+  return journal.containerID ? { collectorID: journal.collectorID, containerID: journal.containerID, enforceDeadline: true as const } : journal.collectorID
+}
 export async function collectWorkspaceCheck(options: CollectCheckOptions): Promise<WorkspaceCheckLocalReceipt> {
   const { directory, snapshot } = options, request = parseWorkspaceCheckRequest(options.request)
   if (snapshot.commit !== request.commitOID || snapshot.workspaceRepository.bindingID !== request.expectedBindingID) throw new Error("Source identity mismatch")
@@ -275,13 +399,21 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
     if (!await absent(docker, name)) throw new Error("Existing container requires review")
     journal.phase = "create_requested"; await atomicJSON(directory, "journal.json", journal)
     attempted = true; cleanupConfirmed = false
-    if (!successful(await docker(checkerCreateArgs(request, collectorID), { timeoutMs: 10000 }))) throw new Error("Create acknowledgement unavailable")
+    const created = await docker(checkerCreateArgs(request, collectorID), { timeoutMs: 10000 })
+    const createdID = text(created.stdout).trim()
+    if (!successful(created) || created.stdoutBytes !== created.stdout.byteLength || !/^[a-f0-9]{64}$/.test(createdID)) throw new Error("Create acknowledgement unavailable")
+    journal.containerID = createdID
+    await atomicJSON(directory, "journal.json", journal)
+    await durableCreate(directory, join(directory, "stdout.stream"), new Uint8Array())
+    await durableCreate(directory, join(directory, "stderr.stream"), new Uint8Array())
+    const handle: WorkspaceCheckHandle = { schemaVersion: 1, requestID: request.requestID, collectorID, containerID: createdID, sourceSHA256: snapshot.snapshotSHA256 }
+    await atomicJSON(directory, "handle.json", handle)
     journal.phase = "start_requested"; await atomicJSON(directory, "journal.json", journal)
-    execution = await docker(["start", "--attach", "--interactive", name], { timeoutMs: request.timeoutMs,
-      input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}}` })
-    const inspection = json(await docker(["inspect", name], { timeoutMs: 10000 }))
-    if (!Array.isArray(inspection) || inspection.length !== 1) throw new Error("Container state unavailable")
-    const state = object(object(inspection[0]).State)
+    execution = await docker(["start", "--attach", "--interactive", createdID], { timeoutMs: request.timeoutMs,
+      input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}}`,
+      retainedOutput: { stdoutPath: join(directory, "stdout.stream"), stderrPath: join(directory, "stderr.stream") } })
+    const inspection = json(await docker(["inspect", createdID], { timeoutMs: 10000 }))
+    const state = object(inspected(inspection, createdID).State)
     if (execution.timedOut) outcome = "timeout"
     else if (execution.outputExceeded) outcome = "collector_error"
     else if (state.Running !== false || state.Status !== "exited" || typeof state.OOMKilled !== "boolean" || !Number.isInteger(state.ExitCode) || Number(state.ExitCode) < 0 || Number(state.ExitCode) > 255) throw new Error("Container exit unavailable")
@@ -293,7 +425,7 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
     if (options.before === "matched") outcome = execution?.timedOut ? "timeout" : "collector_error"
   } finally {
     if (attempted) {
-      try { cleanupConfirmed = await removeOwned(docker, name, request.requestID, collectorID) } catch { cleanupConfirmed = false }
+      try { cleanupConfirmed = await removeOwned(docker, name, request.requestID, removalOwner(journal)) } catch { cleanupConfirmed = false }
     }
     try { after = await options.after() } catch { after = "unknown" }
   }
@@ -313,9 +445,9 @@ export async function observeWorkspaceCheck(directory: string, docker: DockerRun
   if (saved.receipt) return { receipt: saved.receipt }
   if (!saved.journal) return { status: "unknown", executionRetried: false }
   try {
-    const value = json(await docker(["inspect", saved.journal.containerName], { timeoutMs: 10000 }))
-    if (!Array.isArray(value) || value.length !== 1) throw new Error()
-    const state = object(object(value[0]).State), labels = object(object(object(value[0]).Config).Labels)
+    const value = json(await docker(["inspect", saved.journal.containerID ?? saved.journal.containerName], { timeoutMs: 10000 }))
+    const container = inspected(value, saved.journal.containerID)
+    const state = object(container.State), labels = object(object(container.Config).Labels)
     if (labels["org.aboiteau.check.request"] !== saved.journal.request.requestID || labels["org.aboiteau.check.collector"] !== saved.journal.collectorID) throw new Error()
     return { status: state.Running === true ? "running" : "stopped_unsettled", requestID: saved.journal.request.requestID, executionRetried: false }
   } catch { return { status: "unknown", requestID: saved.journal.request.requestID, executionRetried: false } }

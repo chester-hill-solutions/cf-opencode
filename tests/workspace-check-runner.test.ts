@@ -3,8 +3,8 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runWorkspaceCheckRunner } from "../scripts/workspace-check-runner"
-import { saveWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
+import { consumeWorkspaceCheckOutput, runWorkspaceCheckRunner } from "../scripts/workspace-check-runner"
+import { boundedDockerRunner, readWorkspaceCheckHandle, stopWorkspaceCheck, type DockerRunner, saveWorkspaceCheckOutput } from "../scripts/workspace-check-docker"
 import { checkBinding, checkRequest, checkSnapshot, dockerResult, fakeCheckDocker } from "./fixtures/workspace-check"
 import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckCollectorCompletion } from "../src/workspace-check-dispatch"
 import type { WorkspaceFetcher } from "../scripts/lib/workspace-api"
@@ -169,7 +169,59 @@ test("owned claimed work without a local journal blocks new execution, including
   expect(f.docker.calls).toHaveLength(0)
 })
 
-test("cleanup unknown retains journal and ownership until explicit container-absence reconciliation", async () => {
+test("a replacement consumes both retained prefixes once and needs owned removal before reconciliation", async () => {
+  const f = await fixture()
+  const client = boundedDockerRunner([process.execPath, "-e", 'process.stdout.write("abcdef");process.stderr.write("12345")', "--"])
+  let evidence = ""
+  const docker: DockerRunner = async (args, options) => {
+    if (args[0] === "rm") return dockerResult("", 1)
+    if (args[0] !== "start") return f.docker.runner(args, options)
+    evidence = join(f.directory, parseWorkspaceCheckCollectorClaimRequest(f.claims[0]).claimRequestID, "evidence")
+    const handle = await readWorkspaceCheckHandle(evidence)
+    expect(args.at(-1)).toBe(handle.containerID)
+    await client([], { timeoutMs: 3000, retainedOutput: options.retainedOutput })
+    await consumeWorkspaceCheckOutput(evidence, handle, async () => ({ stdout: 2, stderr: 1 }))
+    // Interrupt receipt creation after streaming, with removal still unconfirmed.
+    await writeFile(join(evidence, "stdout.log"), "", { mode: 0o600 })
+    return f.docker.runner(args, options)
+  }
+  expect((await runWorkspaceCheckRunner({ ...f.options, docker })).status).toBe("error")
+  expect(f.completions).toHaveLength(0)
+  const handle = await readWorkspaceCheckHandle(evidence)
+  const foreign = { ...handle, containerID: "a".repeat(64) }
+  let exposed = false
+  await expect(consumeWorkspaceCheckOutput(evidence, foreign, async segment => {
+    exposed = true
+    return segment.cursors
+  })).rejects.toThrow()
+  expect(exposed).toBe(false)
+  await expect(consumeWorkspaceCheckOutput(evidence, handle, async () => ({ stdout: 7, stderr: 1 }))).rejects.toThrow()
+  await consumeWorkspaceCheckOutput(evidence, handle, async segment => {
+    expect(Buffer.from(segment.stdout).toString()).toBe("cdef")
+    expect(Buffer.from(segment.stderr).toString()).toBe("2345")
+    return segment.cursors
+  })
+  await consumeWorkspaceCheckOutput(evidence, handle, async segment => {
+    expect(segment.stdout.length + segment.stderr.length).toBe(0)
+    return segment.cursors
+  })
+  expect(await stopWorkspaceCheck(evidence, foreign, docker)).toBe(false)
+  const commands: string[] = []
+  expect(await stopWorkspaceCheck(evidence, handle, async (args, options) => {
+    commands.push(args[0] ?? "")
+    const result = await f.docker.runner(args, options)
+    const data = JSON.parse(Buffer.from(result.stdout).toString())
+    data[0].State = { Running: true, Pid: 0 }
+    return dockerResult(JSON.stringify(data))
+  })).toBe(false)
+  expect(commands).toEqual(["inspect"])
+  expect((await runWorkspaceCheckRunner({ ...f.options, reconcile: true })).status).toBe("blocked")
+  expect(await stopWorkspaceCheck(evidence, handle, f.docker.runner)).toBe(true)
+  expect((await runWorkspaceCheckRunner({ ...f.options, reconcile: true })).status).toBe("reconciled")
+  expect(f.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
+})
+
+test("cleanup unknown retains journal and ownership even after container disappearance", async () => {
   const f = await fixture({ cleanupFails: true })
   expect(await runWorkspaceCheckRunner(f.options)).toEqual({ status: "blocked", attemptID, outcome: "cleanup_unknown", executionRetried: false })
   const previousCalls = f.docker.calls.length
@@ -179,14 +231,14 @@ test("cleanup unknown retains journal and ownership until explicit container-abs
   expect((await runWorkspaceCheckRunner({ ...f.options, reconcile: true, docker: async () => dockerResult("ownedcontainer\n") })).status).toBe("blocked")
   const commands: string[][] = []
   const absent = await runWorkspaceCheckRunner({ ...f.options, reconcile: true, docker: async args => { commands.push(args); return dockerResult("") } })
-  expect(absent.status).toBe("reconciled")
+  expect(absent.status).toBe("blocked")
   expect(commands).toEqual([["container", "ls", "--all", "--filter", "label=org.aboiteau.check.request=" + f.request.requestID, "--format", "{{.ID}}"]])
   expect(parseWorkspaceCheckCollectorCompletion(f.completions[0]).receipt.outcome).toBe("cleanup_unknown")
   expect(f.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
-  expect(await Bun.file(join(f.directory, "active.json")).exists()).toBe(false)
+  expect(await Bun.file(join(f.directory, "active.json")).exists()).toBe(true)
 })
 
-test("explicit recovery of a lost host journal reuses server claim and only observes absence", async () => {
+test("lost host journal reuses server claim but absence alone cannot release it", async () => {
   const f = await fixture({ badSource: true })
   expect((await runWorkspaceCheckRunner(f.options)).status).toBe("error")
   const body = parseWorkspaceCheckCollectorClaimRequest(f.claims[0])
@@ -195,7 +247,7 @@ test("explicit recovery of a lost host journal reuses server claim and only obse
     ? Response.json({ pending: [{ conversationKey: "channel:thread", requestID: f.request.requestID, imageID: f.request.imageID, queuedAt: 1, status: "claimed", attemptID, collectorID, claimRequestID: body.claimRequestID }], nextCursor: null })
     : f.options.fetcher(request)
   const dockerCalls: string[][] = []
-  expect((await runWorkspaceCheckRunner({ ...f.options, fetcher, reconcile: true, docker: async args => { dockerCalls.push(args); return dockerResult("") } })).status).toBe("reconciled")
+  expect((await runWorkspaceCheckRunner({ ...f.options, fetcher, reconcile: true, docker: async args => { dockerCalls.push(args); return dockerResult("") } })).status).toBe("blocked")
   expect(f.claims).toHaveLength(2); expect(f.claims[1]).toEqual(f.claims[0])
   expect(dockerCalls.map(args => args[0])).toEqual(["container"])
   expect(f.completions).toHaveLength(0)

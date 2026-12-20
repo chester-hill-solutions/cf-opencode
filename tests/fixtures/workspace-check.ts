@@ -49,7 +49,9 @@ export function fakeCheckDocker(options: { exitCode?: number; oom?: boolean; tim
       const output = options.output ?? '{"passed":true,"exitCode":0}'
       return { ...dockerResult(output, options.exitCode ?? 0), timedOut: Boolean(options.timeout), outputExceeded: Boolean(options.flood), ...(options.flood ? { stdout: new Uint8Array(65536), stdoutBytes: 1048577 } : {}) }
     }
-    if (args[0] === "inspect") return dockerResult(JSON.stringify([{ Config: { Labels: { "org.aboiteau.check.request": requestID, "org.aboiteau.check.collector": options.observedOwner ?? collectorID } }, State: { Running: Boolean(options.timeout && started), Status: options.timeout && started ? "running" : "exited", ExitCode: options.exitCode ?? 0, OOMKilled: Boolean(options.oom) } }]))
+    const running = Boolean(options.timeout && started)
+    if (args[0] === "inspect") return dockerResult(JSON.stringify([{ Id: "f".repeat(64), Config: { Labels: { "org.aboiteau.check.request": requestID, "org.aboiteau.check.collector": options.observedOwner ?? collectorID } }, State: { Running: running, Status: running ? "running" : "exited", ExitCode: options.exitCode ?? 0, OOMKilled: Boolean(options.oom) } }]))
+    if (args[0] === "kill") return dockerResult("")
     if (args[0] === "rm") { if (!options.cleanupFails) exists = false; return dockerResult("", options.cleanupFails ? 1 : 0) }
     throw new Error("Unexpected Docker command")
   }

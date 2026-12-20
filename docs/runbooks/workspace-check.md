@@ -180,9 +180,20 @@ The runner uses its own host-only `CHECK_COLLECTOR_TOKEN`, distinct from the API
 token, plus a fixed collector UUID and immutable checker image ID. A durable
 global owner allows one unresolved attempt. Its private journal survives process
 restarts; lost acknowledgements reuse the same attempt. Existing or uncertain
-attempts never automatically rerun. A cleanup-only reconciliation can release
-ownership after independently observing Docker absence, while retaining the
-original result. Reset/deletion refuses unresolved attempts.
+attempts never automatically rerun. For an interrupted Docker check, keep the original private evidence
+directory. Use `readWorkspaceCheckHandle` and `consumeWorkspaceCheckOutput`
+locally to acknowledge independent stdout/stderr byte offsets. Only the first
+64 KiB per stream captured before loss can be replayed. An empty read proves
+neither EOF nor exit. A lost acknowledgement may repeat bytes.
+
+Explicit `stopWorkspaceCheck` verifies the handle and labels before removing
+the immutable container ID. For running checks it requires an observed local
+Linux cgroup v2 and verifies it emptied or was removed. Reconciliation requires
+a matching cleanup witness or confirmed receipt as well as Docker absence.
+Without a witness, a replacement refuses removal. The original collector
+still enforces its execution deadline by requesting a kill of its own immutable
+ID. Missing evidence leaves the owner blocked; do not delete journals or replay
+the request. Reset/deletion refuses unresolved attempts.
 
 The service verifies receipt identity and captured log hashes, encrypts those
 logs in R2, and persists an outbox addressed to the initiating Slack thread.

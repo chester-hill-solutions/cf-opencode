@@ -139,14 +139,19 @@ export class TurnNativeChecks {
     const receipt = execution.receipt
     if (!receipt?.cleanupConfirmed || !execution.completionSHA256) return { ...job, status: "unknown" }
     if (receipt.outcome !== "passed") return { ...job, status: "finished", nativeOutcome: receipt.outcome }
+    if (receipt.exitCode !== 0) return { ...job, status: "unknown" }
     await this.options.checks.assertTurnOwner(owner, receipt.binding)
     const argv = await this.options.grants.command(owner, job.requestID, receipt.binding)
     signal?.throwIfAborted()
-    if (JSON.stringify(argv) !== JSON.stringify(receipt.request.argv)) throw new Error("Native check grant changed")
+    assertGrantedCommand(argv, receipt.request.argv)
     await this.options.grants.assertPublication(owner, job.requestID, receipt.binding)
     signal?.throwIfAborted()
     const publication = await this.options.host.publish({ ...job, completionSHA256: execution.completionSHA256 })
     if (publication.status === "committed") return { ...job, status: "published", publishedRevision: publication.revisionID, nativeOutcome: receipt.outcome }
     return { ...job, status: publication.status, candidateRevision: publication.candidateRevision, nativeOutcome: receipt.outcome }
   }
+}
+
+function assertGrantedCommand(argv: readonly string[], requested: readonly string[]) {
+  if (JSON.stringify(argv) !== JSON.stringify(requested)) throw new Error("Native check grant changed")
 }
