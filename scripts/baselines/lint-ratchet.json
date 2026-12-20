@@ -585,7 +585,6 @@
       "src/archive-crypto.ts:gold/async-sequencing:encryptBytes: await-in-loop; review dependencies and ordering before parallelising#1",
       "src/archive-crypto.ts:gold/async-sequencing:encryptTransform/transform: await-in-loop; review dependencies and ordering before parallelising#1",
       "src/conversation/checkpoints.ts:gold/async-sequencing:ConversationCheckpoints/deleteAll: await-in-loop; review dependencies and ordering before parallelising#1",
-      "src/conversation/checkpoints.ts:gold/async-sequencing:ConversationCheckpoints/deleteAll: await-in-loop; review dependencies and ordering before parallelising#2",
       "src/conversation/checkpoints.ts:gold/async-sequencing:ConversationCheckpoints/objects: await-in-loop; review dependencies and ordering before parallelising#1",
       "src/conversation/checkpoints.ts:gold/async-sequencing:ConversationCheckpoints/prune: await-in-loop; review dependencies and ordering before parallelising#1",
       "src/conversation/checkpoints.ts:gold/async-sequencing:ConversationCheckpoints/verifySplitArchive: await-in-loop; review dependencies and ordering before parallelising#1",

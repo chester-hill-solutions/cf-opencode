@@ -17,7 +17,7 @@ import { checkpointFailure, ConversationSourceCheckpoint, type SourceCaptureResu
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
 import type { QuotaRefusal } from "../tenancy-quota-contract"
 import type { QuotaStorageHandle, QuotaStoragePort } from "./quota-types"
-import type { ArchiveObject, ArchiveObjectInfo, ArchiveRepository } from "./archive-repository"
+import { nextArchiveCursor, type ArchiveObject, type ArchiveObjectInfo, type ArchiveRepository } from "./archive-repository"
 export { isSourceCheckpointPath } from "./source-checkpoint"
 
 /** Named storage-quota refusal; thrown before any R2 put commits. */
@@ -152,26 +152,22 @@ export class ConversationCheckpoints {
   async objects(): Promise<ArchiveObjectInfo[]> {
     const objects: ArchiveObjectInfo[] = []
     let cursor: string | undefined
+    const seenCursors = new Set<string>()
     do {
       const page = await this.options.bucket.list({ prefix: this.prefix(), cursor })
       objects.push(...page.objects)
-      cursor = page.truncated ? page.cursor : undefined
+      cursor = nextArchiveCursor(page, seenCursors)
     } while (cursor)
     return objects
   }
   async deleteAll(): Promise<void> {
-    const prefix = this.prefix()
-    let cursor: string | undefined
-    do {
-      const page = await this.options.bucket.list({ prefix, cursor })
-      for (const object of page.objects) {
-        await Promise.all([
-          this.options.bucket.delete(object.key),
-          this.options.quota?.release(object.key),
-        ])
-      }
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
+    // Validate the complete inventory before deleting objects or releasing quota.
+    for (const object of await this.objects()) {
+      await Promise.all([
+        this.options.bucket.delete(object.key),
+        this.options.quota?.release(object.key),
+      ])
+    }
     const legacyKey = `workspaces/${this.options.conversationID}.tar.gz`
     await this.options.bucket.delete(legacyKey)
     await this.options.quota?.release(legacyKey)

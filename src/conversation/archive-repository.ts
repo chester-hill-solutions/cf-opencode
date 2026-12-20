@@ -16,6 +16,17 @@ export interface ArchiveListPage {
   readonly cursor?: string
 }
 
+/** Return a validated continuation cursor, rejecting malformed/cyclic pages. */
+export function nextArchiveCursor(page: ArchiveListPage, seen: Set<string>): string | undefined {
+  if (!page.truncated) return undefined
+  const cursor = page.cursor
+  if (typeof cursor !== "string" || cursor.length === 0 || seen.has(cursor)) {
+    throw new Error("archive pagination returned an invalid continuation cursor")
+  }
+  seen.add(cursor)
+  return cursor
+}
+
 /** The storage operations used by the conversation checkpoint stream. */
 export interface ArchiveRepository {
   put(key: string, value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array, options?: { customMetadata?: Record<string, string> }): Promise<unknown>
