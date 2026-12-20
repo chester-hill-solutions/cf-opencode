@@ -132,7 +132,7 @@ export function acquireWorkspaceLifecycle(store: WorkspaceLifecycleStore): Promi
       throw new StandaloneLedgerStaleGenerationError()
     }
     const owner: WorkspaceLifecycleOwner = {
-      ...fence, state: current?.state ?? "active",
+      ...fence, state: current?.state === "draining" ? "draining" : "active",
     }
     await tx.put(WORKSPACE_LIFECYCLE_OWNER_KEY, owner)
     await ensurePendingIndex(tx)
@@ -213,11 +213,12 @@ export function bindWorkspaceLifecycle(
       return transition ?? "released"
     },
     ledger: {
-      async transaction<T>(callback: (tx: Pick<Tx, "get" | "put">) => Promise<T>) {
+      async transaction<T>(callback: (tx: Pick<Tx, "get" | "put" | "list">) => Promise<T>) {
         const { result, released } = await guarded(async (tx, owner) => {
           let changed = false
           const result = await callback({
             get: tx.get,
+            list: tx.list,
             async put(name, value) {
               if (owner.state === "released" || (owner.state === "draining" && await tx.get(name) === undefined)) {
                 throw new Error("workspace closing")
@@ -236,10 +237,10 @@ export function bindWorkspaceLifecycle(
         return result
       },
     },
-    effect<T>(write: () => Promise<T>) {
-      return guarded(async (_, owner) => {
+    effect<T>(write: (tx: Tx, owner: WorkspaceLifecycleOwner) => Promise<T>) {
+      return guarded(async (tx, owner) => {
         if (owner.state !== "active") throw new Error("workspace closing")
-        return write()
+        return write(tx, owner)
       })
     },
   }

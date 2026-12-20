@@ -14,9 +14,8 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
-import {
-  openStandaloneConversationStorage,
-} from "./standalone-conversation-storage"
+import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
+import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata, verifySessionOwner } from "../src/conversation/session-owner"
 import { dispatchedWorkspaceOperation } from "../src/conversation/workspace-file-tools"
@@ -29,11 +28,12 @@ import {
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
+import { createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
 import type { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
-import { NativeExecutionUsage, type NativeExecutionUsageStorage } from "../src/conversation/native-execution-usage"
+import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import type { StowNativeWriterStorage } from "../src/conversation/stow-native-writer"
 import type { SettingsHandle } from "../src/vault"
 import type { AdmissionRecovery } from "../src/recovery"
@@ -123,25 +123,6 @@ export interface StandaloneSessionAdmission {
 
 type NativeWriterConfig = NonNullable<StandaloneSessionAdmissionOptions["nativeWriter"]>
 type NativeJobs = { grants: OperatorNativeCheckGrants; writer: TurnNativeWriter; host: StowNativeWriterHost }
-
-function createNativeStoragePorts(handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>) {
-  const storage: ConversationTransactionStorage = {
-    ...handle.storage,
-    transaction: callback => handle.transaction(transaction => callback(transaction)),
-  }
-  const nativeStorage = Object.assign(storage, {
-    list: <T = unknown>(options?: { prefix?: string; limit?: number }) => handle.transaction(transaction => transaction.list<T>(options)),
-  }) as ConversationTransactionStorage & StowNativeWriterStorage
-  const getNativeValue = async <T>(key: string | string[]) => {
-    if (Array.isArray(key)) {
-      const rows = await Promise.all(key.map(async item => [item, await nativeStorage.get<T>(item)] as const))
-      return new Map(rows.filter((row): row is readonly [string, Awaited<T>] => row[1] !== undefined))
-    }
-    return nativeStorage.get<T>(key)
-  }
-  const usageStorage = Object.assign({}, nativeStorage, { get: getNativeValue }) as NativeExecutionUsageStorage
-  return { storage, nativeStorage, nativeExecutionUsage: new NativeExecutionUsage(usageStorage) }
-}
 
 async function hasNativeRecoveryBlocker(options: StandaloneSessionAdmissionOptions): Promise<boolean> {
   if (options.recovery.active() || options.recovery.pumping()) return true
@@ -429,6 +410,10 @@ async function createSessionHost(
   // A sent request may commit after retirement. Only the current owner can
   // reconcile that effect; don't advance a retired reader on its late reply.
   const fence = handle.fence
+  const ownership = createStandaloneWorkspaceOwnershipGate({
+    get fence() { return handle.fence },
+    transaction: (run, current, expectedFence) => handle.transaction(tx => run(tx), current, expectedFence),
+  }, { disconnect: () => { state.closed = true } })
   const settings: SettingsHandle = {
     async fetch(input, init) {
       if (state.closed) throw new Error("Standalone conversation is closed")
@@ -726,12 +711,17 @@ async function createSessionHost(
         return badRequest("standalone conversation ownership is unavailable", 409)
       }
       try {
+        await ownership.acquire()
         const response = await pipeline.handle(parsed)
         if (!observer) void scanWakes("once").catch(() => {})
         return state.closed ? badRequest("standalone conversation is closed", 503) : response
       } catch { return badRequest("conversation admission is unavailable", 503) }
     },
-    activeToolOwner: call => lookupActiveToolOwner(storage, store, options.openCode, call),
+    async activeToolOwner(call) {
+      const owner = await lookupActiveToolOwner(storage, store, options.openCode, call)
+      if (owner) await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
+      return owner
+    },
     async startNativeWriter(input) {
       const jobs = nativeJobs
       const config = options.nativeWriter
@@ -745,6 +735,7 @@ async function createSessionHost(
           current.budgetReservation?.reservationID !== owner.operationID || !current.budgetReservation.dispatched) {
           throw new Error("native writer owner changed before admission")
         }
+        await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
         const result = await jobs.writer.start(parsed.revisionID, parsed.call)
         if (result.status === "queued") config.collect(jobs.host, result.requestID)
         return result
@@ -757,6 +748,7 @@ async function createSessionHost(
       if (!jobs || !config || !parsed) throw new StandaloneCapabilityUnsupportedError("native-writer")
       const owner = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
       if (!owner || owner.sessionID !== parsed.sessionID) throw new Error("native writer result has no verified active tool owner")
+      await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
       const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
       await config.afterWait?.(parsed.requestID, result)
       return result
@@ -786,9 +778,13 @@ async function createSessionHost(
       state.closed = true
       activation.retire()
       stopWakes()
-      // Drain queued transactions, not external calls. Late callbacks retain
-      // only this retired ledger and cannot write to a reopened activation.
-      await handle.close()
+      try {
+        // Drain pending workspace lifetime first, then drain queued transactions, not external calls.
+        await ownership.dispose()
+      } finally {
+        // Late callbacks retain only this retired ledger and cannot write to a reopened activation.
+        await handle.close()
+      }
     },
   }
 }
