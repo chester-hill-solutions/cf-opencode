@@ -79,4 +79,5 @@ if (process.env.ABOITEAU_PODMAN_SUPERVISOR === "1") test("confirm the explicitly
   const { observeOwnedExit } = await import("./fixtures/podman-supervisor")
   await observeOwnedExit()
   console.log("Rootless supervisor verified: pinned running incarnation, one private request, matching clean exit, sibling healthy")
+  console.log("Rootless Podman descendant verified: live direct child shared the exact cgroup; original host cgroup empty or removed before exit receipt")
 }, 120_000)

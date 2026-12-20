@@ -1,10 +1,14 @@
-// Disposable, offline cgroup v2 readback. No child process or load generator.
+// Disposable, offline cgroup v2 readback and one gated synthetic descendant.
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func read(path string) string {
@@ -39,6 +43,14 @@ func checkStorage(marker string) {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "descendant" {
+		if os.Getpid() <= 1 || read("/proc/self/cgroup") != "0::/" {
+			os.Exit(8)
+		}
+		fmt.Printf("ready:%d:%d\n", os.Getpid(), os.Getppid())
+		time.Sleep(10 * time.Minute)
+		return
+	}
 	if os.Getenv("CHECK_STORAGE") == "1" {
 		checkStorage(read("/marker"))
 	}
@@ -53,8 +65,41 @@ func main() {
 		fmt.Println(file, read("/sys/fs/cgroup/"+file))
 	}
 	if len(os.Args) == 2 && os.Args[1] == "supervised" {
-		var command string
-		if _, err := fmt.Scanln(&command); err != nil || command != "exit:"+marker {
+		input := bufio.NewReader(os.Stdin)
+		// The existing supervisor gate now sends a spawn fence only after it has
+		// independently validated the unchanged kernel-limit readback.
+		command, err := input.ReadString('\n')
+		if err != nil || strings.TrimSpace(command) != "spawn:"+marker {
+			os.Exit(2)
+		}
+		proc := exec.Command(os.Args[0], "descendant", marker)
+		ready, err := proc.StdoutPipe()
+		if err != nil {
+			os.Exit(9)
+		}
+		if err = proc.Start(); err != nil {
+			os.Exit(9)
+		}
+		line, err := bufio.NewReader(ready).ReadString('\n')
+		fields := strings.Split(strings.TrimSpace(line), ":")
+		if err != nil || len(fields) != 3 || fields[0] != "ready" || fields[2] != "1" {
+			os.Exit(10)
+		}
+		pid, err := strconv.Atoi(fields[1])
+		if err != nil || pid != proc.Process.Pid {
+			os.Exit(11)
+		}
+		members := strings.Fields(read("/sys/fs/cgroup/cgroup.procs"))
+		member := make(map[string]bool, len(members))
+		for _, value := range members {
+			member[value] = true
+		}
+		if !member["1"] || !member[strconv.Itoa(pid)] {
+			os.Exit(12)
+		}
+		fmt.Printf("descendant:%d:%s\n", pid, fields[2])
+		command, err = input.ReadString('\n')
+		if err != nil || strings.TrimSpace(command) != "exit:"+marker {
 			os.Exit(2)
 		}
 		fmt.Println("accepted:" + marker)

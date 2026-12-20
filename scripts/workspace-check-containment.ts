@@ -1,15 +1,24 @@
 import { readFile, stat } from "node:fs/promises"
 import { basename, join } from "node:path"
 
-/** Observe the original Docker cgroup on a local Linux v2 host. A missing
- * process alone says nothing about other members, the exit code or usage. */
-export async function observeCheckContainment(containerID: string, pid: number) {
-  if (!/^[a-f0-9]{64}$/.test(containerID) || !Number.isSafeInteger(pid) || pid <= 1) throw new Error("Invalid containment identity")
+async function containmentPath(containerID: string, pid: number, runtime: "docker" | "podman") {
   const membership = await readFile(`/proc/${pid}/cgroup`, "utf8")
   const path = /^0::(\/[^\n]+)\n?$/.exec(membership)?.[1]
-  if (!path || path.split("/").includes("..") || ![containerID, `docker-${containerID}.scope`].includes(basename(path))) {
+  const name = path ? basename(path) : ""
+  const expected = runtime === "docker"
+    ? [containerID, `docker-${containerID}.scope`]
+    : [containerID, `libpod-${containerID}`, `libpod-${containerID}.scope`]
+  if (!path || path.split("/").includes("..") || !expected.includes(name)) {
     throw new Error("Checker containment unavailable")
   }
+  return path
+}
+
+/** Observe the original Docker or explicitly selected Podman cgroup on a local Linux v2 host. A missing
+ * process alone says nothing about other members, the exit code or usage. */
+export async function observeCheckContainment(containerID: string, pid: number, runtime: "docker" | "podman" = "docker") {
+  if (!/^[a-f0-9]{64}$/.test(containerID) || !Number.isSafeInteger(pid) || pid <= 1) throw new Error("Invalid containment identity")
+  const path = await containmentPath(containerID, pid, runtime)
   const root = "/sys/fs/cgroup"
   const group = join(root, path)
   const events = () => readFile(join(group, "cgroup.events"), "utf8")

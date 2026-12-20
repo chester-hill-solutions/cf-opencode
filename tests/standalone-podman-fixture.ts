@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { isDeepStrictEqual, promisify } from "node:util"
 import { readPodmanCapabilities, readRootlessPodman, requireRootlessPodman } from "../scripts/standalone-podman-discovery"
+import { observeCheckContainment } from "../scripts/workspace-check-containment"
 
 const execFile = promisify(execFileCallback)
 
@@ -22,6 +23,14 @@ async function podman(args: string[]) {
     },
   })
   return stdout.trim()
+}
+
+/** Pin the running creator PID to its exact Podman cgroup before requesting exit. */
+export async function observeRootlessPodmanContainment(containerID: string) {
+  if (!/^[a-f0-9]{64}$/.test(containerID)) throw new Error("Invalid Podman containment identity")
+  const output = await podman(["container", "inspect", "--format", "{{.State.Pid}}", containerID])
+  if (!/^[1-9][0-9]*$/.test(output)) throw new Error("Podman containment PID unavailable")
+  return observeCheckContainment(containerID, Number(output), "podman")
 }
 
 function requireFixture(probe: boolean | "supervised") {
