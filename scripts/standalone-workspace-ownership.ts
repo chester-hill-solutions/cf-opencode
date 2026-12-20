@@ -107,7 +107,7 @@ function checkedTurn(turn: WorkspaceOwnershipTurn): WorkspaceOwnershipTurn {
   }
 }
 
-function sameTurn(left: WorkspaceOwnershipTurn, right: WorkspaceOwnershipTurn): boolean {
+export function sameWorkspaceTurn(left: WorkspaceOwnershipTurn, right: WorkspaceOwnershipTurn): boolean {
   return left.sessionID === right.sessionID && left.turnID === right.turnID && left.operationID === right.operationID
 }
 
@@ -165,7 +165,7 @@ async function requireBinding(tx: Reader, fence: StandaloneLedgerFence, turn?: W
   if (!turn) return owner
   const expected = checkedTurn(turn)
   const binding = parseBinding(await tx.get<unknown>(WORKSPACE_OWNERSHIP_BINDING_KEY))
-  if (!binding || binding.generation !== fence.generation || binding.ownerNonce !== fence.ownerNonce || !sameTurn(binding, expected)) {
+  if (!binding || binding.generation !== fence.generation || binding.ownerNonce !== fence.ownerNonce || !sameWorkspaceTurn(binding, expected)) {
     throw new WorkspaceOwnershipBindingError()
   }
   return owner
@@ -218,7 +218,7 @@ export async function openStandaloneWorkspaceOwnership(
         const current = await requireOwner(tx, fence)
         if (current.state !== "active") throw new Error("workspace closing")
         const binding = parseBinding(await tx.get<unknown>(WORKSPACE_OWNERSHIP_BINDING_KEY))
-        if (binding && binding.generation === fence.generation && binding.ownerNonce === fence.ownerNonce && sameTurn(binding, turn)) {
+        if (binding && binding.generation === fence.generation && binding.ownerNonce === fence.ownerNonce && sameWorkspaceTurn(binding, turn)) {
           return binding
         }
         const next: WorkspaceOwnershipBinding = {

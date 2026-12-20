@@ -28,7 +28,7 @@ import {
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
-import { createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
+import { createStandaloneWorkspaceOwnershipGate, sameWorkspaceTurn } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
@@ -247,10 +247,6 @@ function nativeWaitInput(value: unknown): { requestID: string; sessionID: string
     typeof value.requestID !== "string" || !CHECK_UUID.test(value.requestID) || typeof value.sessionID !== "string") return undefined
   const call = toolIdentity(value.call)
   return call ? { requestID: value.requestID, sessionID: value.sessionID, call } : undefined
-}
-
-function sameNativeToolOwner(current: StandaloneToolOwner | undefined, original: StandaloneToolOwner) {
-  return current?.turnID === original.turnID && current.sessionID === original.sessionID && current.operationID === original.operationID
 }
 
 function activeDispatchedOwner(state: ConversationState, sessionID: string,
@@ -754,7 +750,7 @@ async function createSessionHost(
       const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
       await config.afterWait?.(parsed.requestID, result)
       const current = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
-      if (state.closed || !sameNativeToolOwner(current, owner)) throw new Error("Native writer result owner changed")
+      if (state.closed || !current || !sameWorkspaceTurn(current, owner)) throw new Error("Native writer result owner changed")
       return result
     },
     observe,
