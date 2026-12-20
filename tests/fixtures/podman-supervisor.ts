@@ -5,7 +5,7 @@ import { readPodmanCapabilities, readRootlessWorkload } from "../../scripts/stan
 import { observeRootlessPodmanContainment, verifyLimits, withOfflineImage } from "../standalone-podman-fixture"
 import { fixture, health, turn } from "./standalone-idle"
 
-type PodmanOutputReader = { read(): Promise<{ done: boolean; value?: Uint8Array }> }
+type PodmanOutputReader = { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> }
 
 async function readLine(reader: PodmanOutputReader, label: string, timeoutMs = 2500) {
   let output = ""
@@ -16,12 +16,17 @@ async function readLine(reader: PodmanOutputReader, label: string, timeoutMs = 2
         const decoder = new TextDecoder()
         while (!output.endsWith("\n")) {
           const chunk = await reader.read()
-          if (chunk.done || output.length > 256) throw new Error(`Missing ${label}`)
+          if (chunk.done || !chunk.value || output.length + chunk.value.length > 256) throw new Error(`Missing ${label}`)
           output += decoder.decode(chunk.value)
         }
         return output
       })(),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs) }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for ${label}`))
+          void reader.cancel().catch(() => {})
+        }, timeoutMs)
+      }),
     ])
   } finally { if (timer) clearTimeout(timer) }
 }
