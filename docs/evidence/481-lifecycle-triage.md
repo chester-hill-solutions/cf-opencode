@@ -148,6 +148,35 @@ cover ambiguity, owner rotation, activity and lost acknowledgements.
 A cooperative, childless probe does not qualify arbitrary descendants, native
 OpenCode shutdown, checkpoint publication, capacity release or `container:idle`.
 
+## #487 · Disposal fences preparation
+
+[Worker idle close](../../src/conversation/idle-close.ts) excludes new
+preparation while closing. The [disposable supervisor](../../scripts/standalone-disposable-supervisor.ts)
+already excluded a second request, but that alone did not prevent an
+admission host reopening the same session after a lost reply.
+
+Conversation storage opens the ledger in [exclusive mode](../../scripts/standalone-ledger-owner.ts).
+A competing process cannot open the supervisor handle while admission owns
+the directory. The in-memory claim coordinates handles within that lease.
+
+The [scope fence](../../scripts/standalone-disposable-fence.ts) uses the
+existing stop row without a new migration. An activation first claims its
+conversation on the shared ledger generation and reads the row before Settings
+activation or wake startup. A live host blocks disposal, even between messages.
+If disposal committed first, any stop row, including an unknown, malformed or
+confirmed receipt, prevents admission. The durable check survives a cold
+reopen. The same veto protects direct workspace publication and lease renewal.
+There is no reset, resumption or automatic second close for this scope.
+
+**No `container:idle` registration.** #994 can confirm a cooperative
+child's exit only. #987 verifies an encrypted workspace snapshot, not the
+native session archive. Neither proves native stream drain, usage-log replay,
+runtime generation and descendant quiescence, verified split publication or
+conditional capacity release. Scheduling a stop on a timer would bypass those
+obligations. [Tests](../../tests/standalone-disposable-supervisor.test.ts)
+exercise both claim orders, cold reopen, pending obligations and sibling
+isolation with synthetic control channels and private SQLite.
+
 ## Local verification
 
 All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-triage`:

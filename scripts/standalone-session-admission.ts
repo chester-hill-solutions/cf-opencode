@@ -21,7 +21,7 @@ import { standaloneLeaseRenewal } from "./standalone-lease-renewal"
 import { checkpointRetryHost } from "./standalone-checkpoint-retry"
 import { sessionWakeLoop } from "./standalone-session-wake-scheduler"
 import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
-import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
+import { openAdmissionStorage } from "./standalone-disposable-fence"
 import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata, verifySessionOwner } from "../src/conversation/session-owner"
@@ -385,7 +385,7 @@ export async function openStandaloneSessionAdmission(
 interface SessionActivationState { closed: boolean }
 
 async function activate(options: StandaloneSessionAdmissionOptions) {
-  const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
+  const handle = await openAdmissionStorage(options.stateDirectory, options.conversationID)
   const state: SessionActivationState = { closed: false }
   const activation = createSettingsActivation(options.conversationID, () => !state.closed)
   try {
@@ -399,7 +399,7 @@ async function activate(options: StandaloneSessionAdmissionOptions) {
 
 async function createSessionHost(
   options: StandaloneSessionAdmissionOptions,
-  handle: Awaited<ReturnType<typeof openStandaloneConversationStorage>>,
+  handle: Awaited<ReturnType<typeof openAdmissionStorage>>,
   state: SessionActivationState,
   activation: StandaloneSettingsActivation,
 ): Promise<StandaloneSessionAdmission> {
