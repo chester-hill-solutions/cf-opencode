@@ -1,3 +1,11 @@
+import { completion } from "./helpers/check-completion"
+import type { Conversation } from "../src/conversation"
+import { TurnNativeChecks } from "../src/conversation/turn-native-check"
+import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
+import { parseWorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
+import { nativeCheckTools, nativeWriterTools } from "../src/conversation/native-check-tools"
+import { scopedProgram } from "../runtime/opencode/scoped-program"
+import { increment, original } from "../bench/hybrid/compat/count"
 import { Buffer } from "node:buffer"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
@@ -8,12 +16,12 @@ import type { WorkspaceReview } from "../src/workspace-review"
 import { matchesReviewHead } from "../src/conversation/workspace-review-selection"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
 import { applyWorkspaceEdits, createWorkspace, readWorkspaceHead, readWorkspaceRevision } from "../runtime/stow/workspace.mjs"
-import { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
+import { OperatorNativeCheckGrants, OPERATOR_NATIVE_CHECK_SCOPE } from "../src/conversation/native-check-grants"
 import { NativeExecutionUsage } from "../src/conversation/native-execution-usage"
 import { NATIVE_CHECK_WRITE_SCOPE } from "../src/conversation/requests"
 import { StowNativeWriterHost } from "../src/conversation/stow-native-writer"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
-import { matchesWorkspaceCheckTurnOwner } from "../src/conversation/workspace-checks"
+import { matchesWorkspaceCheckTurnOwner, type ConversationWorkspaceChecks } from "../src/conversation/workspace-checks"
 import { ConversationStore } from "../src/state"
 import { workspaceObjects } from "./helpers/hybrid-object-store"
 import { StowWorkspaceCheckSource } from "../src/stow-workspace-check-source"
@@ -94,8 +102,8 @@ function connect(storage: DurableObjectStorage, fixture: Workspace, losePublicat
   return { store, grants, writer, host, usage }
 }
 
-async function admit(fixture: Workspace, { store, grants, writer }: ReturnType<typeof connect>, paths = ["result.bin"]) {
-  const grant = { scope: NATIVE_CHECK_WRITE_SCOPE, paths }
+async function activate(fixture: Workspace, { store, grants }: ReturnType<typeof connect>, paths?: string[]) {
+  const grant = paths ? { scope: NATIVE_CHECK_WRITE_SCOPE, paths } : OPERATOR_NATIVE_CHECK_SCOPE
   const digest = await turnDigest({ text: "produce result", delivery: "queue", nativeCheckGrant: grant })
   const turn = newTurn({ state: "accepted", delivery: "queue", digest })
   const turnID = turn.id, reservationID = crypto.randomUUID(), sessionID = call.sessionID
@@ -107,7 +115,12 @@ async function admit(fixture: Workspace, { store, grants, writer }: ReturnType<t
   await grants.reserveAdmission(turnID, "admission", grant)
   await store.patch({ phase: "running", sessionID, budgetReservation: { reservationID, dispatched: true },
     turns: [{ ...turn, state: "dispatched", reservationID, sessionID }] })
-  const queued = await writer.start(fixture.inputRevision, call)
+  return { turnID, operationID: reservationID }
+}
+
+async function admit(fixture: Workspace, ports: ReturnType<typeof connect>, paths = ["result.bin"]) {
+  const { turnID, operationID: reservationID } = await activate(fixture, ports, paths)
+  const queued = await ports.writer.start(fixture.inputRevision, call)
   expect(queued).toMatchObject({ status: "queued", inputRevision: fixture.inputRevision })
   return { requestID: queued.requestID, turnID, operationID: reservationID }
 }
@@ -600,4 +613,160 @@ it("native_writer_inspect inspects staged changes without replay and hides them 
   expect(operations).toEqual([
     "workspace-try-native-writer", "workspace-publish-native-edits",
   ])
+})
+
+it("Code Mode recovers one native writer after lost enqueue acknowledgement and fences its late proof", async () => {
+  const fixture = await workspace([{ path: "task.json", data: original }])
+  const { conversationID, inputRevision, collectorID } = fixture
+  const stub = env.CONVERSATION.getByName(conversationID)
+  const ownerID = await runInDurableObject(stub, async (_, { storage }) =>
+    activate(fixture, connect(storage, fixture), ["result.bin"]))
+  const tools = await registeredTools(nativeWriterTools(() => ({
+    start: (revisionID, identity) => runInDurableObject(stub, async (_, { storage }) => {
+      const { host, writer } = connect(storage, fixture)
+      const start = host.start.bind(host)
+      host.start = async job => {
+        await start(job)
+        throw new Error("Lost durable enqueue acknowledgement")
+      }
+      return writer.start(revisionID, identity)
+    }),
+    async wait() { throw new Error("No automatic retry") },
+  })), createWorkspaceToolsPlugin({
+    ledger: { transaction: callback => runInDurableObject(stub, (_, ctx) => ctx.storage.transaction(callback)) },
+    operationID: async () => ownerID.operationID, readPaths: ["task.json"], writePaths: [],
+    workspace: { async fetch(request) {
+      if (new URL(request.url).pathname !== "/workspace-file") throw new Error("Only the count read is expected")
+      return Response.json(await workspacePhase(fixture.api, "workspace-file", await request.json()))
+    } },
+  }))
+  const code = `
+    const source = JSON.parse(await tools.workspace_read_file({revisionID:"${inputRevision}",path:"task.json"}));
+    const count = JSON.parse(source.text).count + 1;
+    const job = JSON.parse(await tools.native_writer_start({revisionID:source.revisionID}));
+    return {count, job};
+  `
+  const { value, calls } = await scopedProgram(code, tools, call)
+  expect(value).toMatchObject({ count: increment(41), job: { status: "unknown", inputRevision } })
+  expect(calls.map(item => item.name)).toEqual(["workspace_read_file", "native_writer_start"])
+  const issued = calls[1]
+  if (!issued) throw new Error("Missing interpreter request")
+  await evictDurableObject(stub)
+  const job = await runInDurableObject(stub, async (_, { storage }) => {
+    const rows = await connect(storage, fixture).host.listJobs()
+    expect(rows.size).toBe(1)
+    const [row] = rows.values()
+    if (!row) throw new Error("Missing durable enqueue")
+    expect(row.job.owner).toMatchObject(ownerID)
+    expect(value).toMatchObject({ job: { requestID: row.job.requestID } })
+    return row.job
+  })
+  const { requestID, owner } = job
+  const bundle = await runInDurableObject(stub, async (_, { storage }) => {
+    const { host } = connect(storage, fixture)
+    const start = (await registeredTools(host.tools())).get(issued.name)
+    if (!start) throw new Error("Missing native tool")
+    const replay = await start.execute(issued.input, issued.context)
+    expect(JSON.parse(replay.content)).toEqual({ requestID, inputRevision, status: "queued" })
+    await expect(start.execute({ revisionID: crypto.randomUUID() }, issued.context)).rejects.toThrow("unavailable")
+    expect([...(await host.listJobs()).values()].map(row => row.job)).toEqual([job])
+    const claim = await host.claim(requestID, machine, collectorID, claimNonce)
+    if (!claim.bundle || claim.replayed) throw new Error("Expected a single issued job")
+    expect(await host.claim(requestID, machine, collectorID, claimNonce)).toEqual({ ...claim, replayed: true })
+    return claim.bundle
+  })
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, async (_, { storage }) => {
+    const ports = connect(storage, fixture)
+    // Inject a successor in the same session before delivering the original collector callback.
+    const before = await replaceTurn(ports.store)
+    await ports.host.submitProof(requestID, claimNonce, receipt(bundle))
+    await expect(nativeResult(ports.host, requestID)).rejects.toThrow("another operation")
+    expect(await ports.store.get()).toEqual(before)
+    expect(await ports.usage.get(owner.turnID)).toEqual(measured)
+    expect(await ports.usage.get(before.turnID)).toBeUndefined()
+  })
+  expect(fixture.operations).toEqual(["workspace-try-native-writer"])
+  expect(await readWorkspaceHead(fixture.api)).toEqual({ revisionID: inputRevision })
+})
+
+async function replaceTurn(store: ConversationStore) {
+  const prior = await store.get()
+  const next = newTurn({ state: "accepted", delivery: "queue", digest: "b".repeat(64) })
+  const reservationID = crypto.randomUUID()
+  await store.patch({ turnID: next.id, turns: [...(prior.turns ?? []), { ...next, state: "dispatched", sessionID: call.sessionID, reservationID }],
+    budgetReservation: { reservationID, dispatched: true } })
+  const current = await store.get()
+  if (current.turnID !== next.id || current.sessionID !== call.sessionID) throw new Error("Missing successor")
+  return { ...current, turnID: next.id }
+}
+
+function checkHost(instance: Conversation, storage: DurableObjectStorage, fixture: Workspace) {
+  const checks: ConversationWorkspaceChecks = Reflect.get(instance, "workspaceChecks")
+  const dispatcher: ConversationWorkspaceCheckDispatcher = Reflect.get(instance, "checkDispatcher")
+  const { store, grants } = connect(storage, fixture)
+  const config = () => ({ collectorID: fixture.collectorID, imageID: machine.imageID, timeoutMs: 1000, platform: "linux/amd64" })
+  Reflect.get(checks, "options").embeddedSource = fixture.source
+  Object.assign(Reflect.get(dispatcher, "options"), {
+    config, turnCommand: grants.command.bind(grants), register: async () => {},
+  })
+  const port = new TurnNativeChecks({
+    store, grants, checks, dispatcher, config, admission: task => task(),
+    host: { source: fixture.source, connect() {}, async publish() { throw new Error("No successor publication") } },
+  })
+  const collector = async (path: string, body: unknown) => {
+    const response = await dispatcher.fetch(new Request(`https://fixture/workspace/check-collector/${path}`, {
+      ...(path === "pending" ? {} : { method: "POST", body: JSON.stringify(body) }),
+    }))
+    if (!response.ok) throw new Error(await response.text())
+    return response.json<Record<string, unknown>>()
+  }
+  return { store, dispatcher, port, collector }
+}
+
+it("Code Mode check reuses one collector attempt after eviction and a late completion cannot settle its successor", async () => {
+  const fixture = await workspace()
+  const stub = env.CONVERSATION.getByName(fixture.conversationID)
+  const { inputRevision, collectorID } = fixture
+  await runInDurableObject(stub, (_, { storage }) => activate(fixture, connect(storage, fixture)))
+  const tools = await registeredTools(nativeCheckTools(() => ({
+    start: (revision, identity) => runInDurableObject(stub, (instance, { storage }) =>
+      checkHost(instance, storage, fixture).port.start(revision, identity)),
+    async wait() { throw new Error("No automatic retry") },
+  })))
+  const code = `return JSON.parse(await tools.native_check_start({revisionID:"${inputRevision}"}))`
+  const { calls, value } = await scopedProgram(code, tools, call)
+  expect(value).toMatchObject({ status: "queued", inputRevision })
+  const [issued] = calls
+  if (!issued) throw new Error("Missing check")
+  // The test observes the server response but delivers only the saved request to the retry.
+  await evictDurableObject(stub)
+  const claimRequest = { collectorID, imageID: machine.imageID, claimRequestID: crypto.randomUUID() }
+  const claimed = await runInDurableObject(stub, async (instance, { storage }) => {
+    const { port, collector } = checkHost(instance, storage, fixture)
+    expect((await collector("pending", {})).pending).toHaveLength(1)
+    const start = (await registeredTools(nativeCheckTools(() => port))).get(issued.name)
+    if (!start) throw new Error("Missing check tool")
+    const replay = JSON.parse((await start.execute(issued.input, issued.context)).content)
+    await expect(start.execute({ revisionID: crypto.randomUUID() }, issued.context)).rejects.toThrow("unavailable")
+    const result = parseWorkspaceCheckCollectorClaim((await collector("claim", claimRequest)).claim)
+    expect(replay).toEqual(value)
+    expect(replay).toEqual({ requestID: result.workspaceCheck.requestID, inputRevision, status: "queued" })
+    return result
+  })
+  await evictDurableObject(stub)
+  await runInDurableObject(stub, async (instance, { storage }) => {
+    const { collector, port, store, dispatcher } = checkHost(instance, storage, fixture)
+    expect((await collector("claim", claimRequest)).claim).toEqual(claimed)
+    const before = await replaceTurn(store)
+    const complete = await completion(claimed)
+    const path = `attempts/${claimed.attemptID}/complete`
+    const accepted = await collector(path, complete)
+    expect(await collector(path, complete)).toEqual(accepted)
+    const { requestID } = claimed.workspaceCheck
+    expect(await dispatcher.get(requestID)).toMatchObject({ status: "completed", attempt: { attemptID: claimed.attemptID } })
+    await expect(port.wait(requestID, call.sessionID)).rejects.toThrow("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
+    expect(await store.get()).toEqual(before)
+    expect((await collector("pending", {})).pending).toEqual([])
+  })
 })

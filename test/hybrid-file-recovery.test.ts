@@ -1,9 +1,11 @@
+import { scopedProgram } from "../runtime/opencode/scoped-program"
+import { requestWorkspaceEdit, ledgerWorkspaceFiles, expectedLedgerFiles } from "../bench/hybrid/harness/workspace-fixture"
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { expect, it } from "vitest"
 import { workspacePhase } from "../bench/hybrid/storage/workspace-api.mjs"
 import { createWorkspace, readWorkspaceHead, readWorkspaceRevision, type WorkspaceObjectAPI } from "../runtime/stow/workspace.mjs"
 import type { ScopedTool } from "../src/conversation/native-check-tools"
-import { dispatchedWorkspaceTools, workspaceToolNames } from "../bench/hybrid/harness/workspace-tools"
+import { dispatchedWorkspaceTools, workspaceToolNames, WORKSPACE_TEST_GRANT } from "../bench/hybrid/harness/workspace-tools"
 import { ConversationStore } from "../src/state"
 import { workspaceObjects } from "./helpers/hybrid-object-store"
 
@@ -11,7 +13,7 @@ type Loss = "before write" | "after commit"
 const sessionID = "ses_light"
 const edit = (expectedRevision: string, path: string) => ({ expectedRevision, edits: [{ path, text: "edited" }] })
 
-function workspace(api: WorkspaceObjectAPI, actions: string[], lose?: Loss) {
+function workspace(api: WorkspaceObjectAPI, actions: string[], lose?: Loss, loseAt = 2) {
   return { async fetch(request: Request) {
     const operation = new URL(request.url).pathname.slice(1)
     const input = await request.json<Record<string, unknown>>()
@@ -22,8 +24,9 @@ function workspace(api: WorkspaceObjectAPI, actions: string[], lose?: Loss) {
       const counted = { ...api, writeCount: () => writes, async put() { writes++; throw new Error("Inspection attempted a write") } }
       return Response.json(await workspacePhase(counted, operation, input))
     }
+    if (operation === "workspace-head" || operation === "workspace-file") return Response.json(await workspacePhase(api, operation, input))
     if (operation !== "workspace-edit") throw new Error("Unexpected operation")
-    const interrupt = actions.length === 2 ? lose : undefined
+    const interrupt = actions.length === loseAt ? lose : undefined
     if (interrupt === "before write") throw new Error("Edit never reached Stow")
     const result = await workspacePhase(api, operation, input)
     if (interrupt === "after commit") throw new Error("Lost edit acknowledgement")
@@ -42,9 +45,9 @@ function history(operationID: string, assistant = "msg_1") {
   return [{ type: "user", id: "msg_" + operationID }, { type: "assistant", id: assistant }]
 }
 
-async function register(stub: DurableObjectStub, target: ReturnType<typeof workspace>,
-  messages: ReturnType<typeof history>, hooks: { onClaim?: () => Promise<void>; beforeLedger?: () => Promise<void> } = {}) {
-  const paths = ["a.txt", "b.txt"]
+async function registry(stub: DurableObjectStub, target: ReturnType<typeof workspace>,
+  messages: ReturnType<typeof history>, hooks: { paths?: readonly string[]; onClaim?: () => Promise<void>; beforeLedger?: () => Promise<void> } = {}) {
+  const paths = hooks.paths ?? ["a.txt", "b.txt"]
   const plugin = dispatchedWorkspaceTools({
     workspace: target, readPaths: paths, writePaths: paths,
     ledger: { transaction: async callback => {
@@ -58,6 +61,11 @@ async function register(stub: DurableObjectStub, target: ReturnType<typeof works
   })
   const tools = new Map<string, ScopedTool>()
   await plugin.setup({ session: { context: async () => messages }, tool: { async transform(add) { add({ add(tool) { tools.set(tool.name, tool) } }) } } })
+  return tools
+}
+
+async function register(...args: Parameters<typeof registry>) {
+  const tools = await registry(...args)
   return async (name: string, id: string, input: unknown) => {
     const tool = tools.get(name)
     if (!tool) throw new Error("Missing workspace tool")
@@ -231,4 +239,46 @@ it.each(["cancel", "replace", "retain"])("checks the live owner inside conflict 
   expect(await readWorkspaceRevision(api, handle.candidateRevision)).toEqual(original)
   expect(await readWorkspaceHead(api)).toEqual({ revisionID: winner.revisionID })
   expect(actions).toEqual(["workspace-edit", "workspace-edit"])
+})
+
+it("Code Mode ledger edit survives a lost commit reply and refuses changed and successor callbacks", async () => {
+  const operation = crypto.randomUUID()
+  const stub = env.CONVERSATION.getByName(operation)
+  const api = workspaceObjects(`ledger/${operation}/`)
+  const origin = crypto.randomUUID()
+  expect(await createWorkspace(api, ledgerWorkspaceFiles().map(({ path, data }) => ({ path, data: new TextEncoder().encode(data) })), origin)).toMatchObject({ status: "committed" })
+  const actions: string[] = []
+  const messages = history(operation)
+  const first = runningTurn(operation)
+  const patch = (changes: Parameters<ConversationStore["patch"]>[0]) =>
+    runInDurableObject(stub, (_, ctx) => new ConversationStore(ctx.storage).patch(changes))
+  await patch({ sessionID, phase: "running", turnID: first.id, turns: [first],
+    budgetReservation: { reservationID: operation, dispatched: true } })
+  const grant = { paths: WORKSPACE_TEST_GRANT }
+  const tools = await registry(stub, workspace(api, actions, "after commit", 3), messages, grant)
+  const result = await scopedProgram(requestWorkspaceEdit + "return receipt", tools, { sessionID, messageID: "msg_1" })
+  expect(result.value).toMatchObject({ status: "unknown", parentRevision: origin })
+  const issued = result.calls.at(-1)
+  if (issued?.name !== workspaceToolNames.edit) throw new Error("Missing interpreter edit")
+  await evictDurableObject(stub)
+  const retry = (await registry(stub, workspace(api, actions), messages, grant)).get(issued.name)
+  if (!retry) throw new Error("Missing edit handler")
+  const { revisionID } = await readWorkspaceHead(api)
+  const response = await retry.execute(issued.input, issued.context)
+  expect(JSON.parse(response.content)).toEqual({ status: "committed", parentRevision: origin, revisionID })
+  await expect(retry.execute(edit(origin, "src/index.ts"), issued.context)).rejects.toThrow("different input")
+  const saved = await readWorkspaceRevision(api, revisionID)
+  expect(Object.fromEntries(saved.files.map(file => [file.path, new TextDecoder().decode(file.data)]))).toEqual(expectedLedgerFiles())
+  const next = runningTurn(crypto.randomUUID())
+  messages.push(...history(next.reservationID, "msg_2"))
+  await patch({ turnID: next.id, turns: [{ ...first, state: "completed" }, next],
+    budgetReservation: { reservationID: next.reservationID, dispatched: true } })
+  await expect(retry.execute(issued.input, issued.context)).rejects.toThrow("dispatched prompt")
+  expect(actions).toEqual(["workspace-head", "workspace-file", "workspace-edit", "workspace-inspect", "workspace-inspect"])
+  await runInDurableObject(stub, async (_, { storage }) => {
+    expect([...(await storage.list<Intent>({ prefix: "workspace-tool:v1:" })).values()]).toMatchObject([
+      { operationID: operation, callID: issued.context.id, candidateID: revisionID, result: { status: "committed" } },
+    ])
+    expect(await new ConversationStore(storage).get()).toMatchObject({ turnID: next.id, budgetReservation: { reservationID: next.reservationID } })
+  })
 })
