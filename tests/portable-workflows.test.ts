@@ -14,6 +14,7 @@ function change(file: string, token: string, replacement: string): Read {
 }
 
 const mutations = [
+  ["src/conversation/native-check-tools.ts", '"native_writer_inspect"', '"native_writer_other"', "tool:native_writer_other"],
   ["runtime/opencode/agent-capabilities/credential-consent-spec.ts", 'name: "github_repository_inspection"', 'name: "other_inspection"', "tool:other_inspection"],
   ["src/agent-credential-consent.ts", '"/api/agent/credential-consent"', '"/api/agent/new-consent"', "agent:/api/agent/new-consent"],
   ["src/conversation/workspace-file-tools.ts", 'discard: "workspace_discard_edit"', 'discard: "workspace_erase_edit"', "tool:workspace_erase_edit"],
