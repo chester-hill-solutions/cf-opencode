@@ -208,3 +208,27 @@ test("retired scopes cannot renew a lease or publish a configured workspace arch
     expect(puts).toBe(0)
   })
 })
+
+test("admission alone excludes a supervisor storage open in a separate process", async () => {
+  await using f = await fixture()
+  const scope = f.handle.scopeID
+  await f.handle.close()
+  const host = await openAdmission(f.root, scope, {})
+  try {
+    await host.startup
+    const moduleURL = import.meta.resolve("../scripts/standalone-conversation-storage.ts")
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", "--eval", `
+      const { openStandaloneConversationStorage } = await import(${JSON.stringify(moduleURL)})
+      try {
+        const handle = await openStandaloneConversationStorage(${JSON.stringify(f.root)}, ${JSON.stringify(scope)})
+        await handle.close()
+        process.exitCode = 1
+      } catch (error) {
+        if (error.code !== "STANDALONE_LEDGER_OWNED") throw error
+      }
+    `], { stdout: "ignore", stderr: "inherit" })
+    expect(await child.exited).toBe(0)
+  } finally { await host.close() }
+  const next = await f.open()
+  try { expect(await next.storage.get(key)).toBeUndefined() } finally { await next.close() }
+})

@@ -10,7 +10,8 @@ export async function requireUnretiredScope(tx: StandaloneConversationTransactio
   if (await tx.get(DISPOSABLE_STOP_KEY) !== undefined) throw new Error("Disposable scope is retired")
 }
 
-// All open handles share the ledger's frozen generation fence. The host owns
+// Conversation storage takes the exclusive OS lease before SQLite opens.
+// Within that process, all handles share its frozen fence. The host owns
 // this claim from before its first read until retirement drains the handle.
 const admissions = new WeakMap<StandaloneConversationStorage["fence"], Set<string>>()
 

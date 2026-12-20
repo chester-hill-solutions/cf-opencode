@@ -155,6 +155,10 @@ preparation while closing. The [disposable supervisor](../../scripts/standalone-
 already excluded a second request, but that alone did not prevent an
 admission host reopening the same session after a lost reply.
 
+Conversation storage opens the ledger in [exclusive mode](../../scripts/standalone-ledger-owner.ts).
+A competing process cannot open the supervisor handle while admission owns
+the directory. The in-memory claim coordinates handles within that lease.
+
 The [scope fence](../../scripts/standalone-disposable-fence.ts) uses the
 existing stop row without a new migration. An activation first claims its
 conversation on the shared ledger generation and reads the row before Settings
