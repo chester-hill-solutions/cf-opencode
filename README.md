@@ -1,146 +1,70 @@
 # Aboiteau
 
-**Give an AI agent a task. Set the rules, track spending and decide which
-changes to keep.**
+**Delegate the work. Keep control of the outcome.**
 
-**Where the authority lives.** [OpenCode](https://opencode.ai) is the coding
-harness; the authority — admission, queue, approvals, budget holds, settlement,
-credentials, review and publication — is this repository, and the execution
-substrate is replaceable. New here? [START-HERE.md](START-HERE.md) has the
-question this codebase answers and dated receipts for its properties.
+You ask an AI agent to [fix a retry bug](#check-the-retry-fix), close your
+laptop and come back to “Done.” What changed? What did you authorize?
+What did it cost? Is it safe to ship, or could a timeout charge a customer
+twice?
 
-Aboiteau is an API-first platform for accountable delegation. The
-[web, Slack, CLI and MCP](#surfaces) are
-interfaces to the same work. Each has its own permissions and supported
-actions. Close the client and the conversation, pending questions and
-spending records stay with Aboiteau.
+With Aboiteau, set a budget and choose which commands need approval before
+you step away. Reopen the same conversation from another authorized tool.
+If the agent only tested page loads, ask for a simulated payment test.
+In Work, review the diff and reported cost, then check the test results:
+two page requests, just one payment attempt. You decide whether to publish.
 
-Suppose you ask one agent to [fix a retry bug](#check-the-retry-fix).
-The tests pass when a page request times out. But what if retrying a payment
-charges someone twice? Reopen the same conversation, ask for that test and
-review the revised patch. You choose whether to download it or publish the
-exact commit and tree you reviewed.
-
-**Where it runs.** The goal is to move your work between hosts without
-losing its history, permissions or spending records. The current deployment
-uses Cloudflare. A [standalone Linux host](docs/roadmap.md#product-work-order)
-that needs no Cloudflare account or services is in development. Installation,
-upgrade and recovery still need end-to-end verification.
-
-**Today**, you can [save a goal](#save-a-goal) with criteria and a spending
-ceiling without starting a run. On eligible deployments, the creator can
-authorize one text response and record a reasoned verdict once usage settles.
-Coding uses a separate Work request.
-
-**What we're building toward:** a reviewer should be able to pick up the
-[original Objective](docs/objectives.md) after the agent is gone, recover
-the exact workspace revision, check each criterion and see what the work
-cost. A passing check is evidence. An authorized reviewer decides whether
-the result meets the goal. [Track the work](docs/roadmap.md#product-work-order).
+[Start here: can I stand behind this work?](START-HERE.md) ·
+[MIT license](LICENSE) · [Inspect and reproduce vendored packages](tools/vendor/PROVENANCE.md)
 
 | I want to… | Start here |
 | --- | --- |
-| Understand what this is and is not | [What it is](#what-it-is) · [Access and trust](#access-and-trust) · [Limits](#limits-and-open-work) |
-| Try a task on a configured deployment | [First run in the browser](#first-run-in-the-browser) |
-| Return to a plan before spending anything | [Save a goal](#save-a-goal) |
+| Understand what I control | [What it is](#what-it-is) · [What it is not](#what-it-is-not) · [Access and trust](#access-and-trust) |
+| Save a plan without starting work | [Save a goal](#save-a-goal) |
+| Try a task without a repository | [First run in the browser](#first-run-in-the-browser) |
 | Review a code change | [Check the retry fix](#check-the-retry-fix) · [Download a patch](#browser-workspace) |
-| Run Aboiteau in my Cloudflare account | [Deploy](#deploy-workers-builds-no-local-docker) · [Limits](#limits-and-open-work) |
 | Connect an existing client | [Surfaces](#surfaces) · [HTTP and SSE](#httpsse-api) · [CLI](#reference-cli) · [Slack](#slack-adapter) |
 | Use a coding harness over MCP | [Connect a branch client](#connect-a-branch-client) · [Branch status app](docs/mcp-apps.md) |
+| Run my own deployment | [Current architecture](#current-deployment-and-architecture) · [Deploy](#deploy-workers-builds-no-local-docker) · [Limits](#limits-and-open-work) |
 
 ## What it is
 
-Aboiteau runs [OpenCode](https://opencode.ai) for execution and uses Stow
-for the active workspace. The architecture below describes the current Cloudflare
-host. One operator manages the deployment and its integrations.
+Aboiteau is an open-source, API-first platform for individuals and small teams.
+You or someone on your team runs the service and controls its integrations.
+Start with one agent, choose a provider and limit what the agent can do and
+spend. When you close the client, the conversation keeps your request,
+pending questions, approvals, results and recorded costs.
 
-- **A conversation is a Durable Object.** Queue, session, approvals, turn
-  records, idempotency keys and budget holds live in its SQLite storage. The DO
-  starts and stops a container, pumps events to SSE, and runs the alarm
-  schedule that admits, settles and observes overdue work.
-- **A workspace is a container.** OpenCode serves on `:4000`, a control server on
-  `:4001`, and a native Stow workspace serves the same `/workspace` bytes over a
-  loopback S3 endpoint. One container per conversation, `maxContainers`
-  (default 2) per agent.
-- **Cold state is R2.** After a settled turn the DO archives workspace and
-  OpenCode state separately and keeps the newest five. Archives are sealed with
-  a key derived from `VAULT_MASTER_KEY`; without a master the deployment
-  refuses to write checkpoints unless `ALLOW_PLAINTEXT_ARCHIVES=1` makes that
-  choice explicit. Rotation keeps the older secret readable through
-  `VAULT_MASTER_KEY_PREVIOUS`. A cold container restores both parts before
-  starting.
-- **Four primary client surfaces.** Slack, the browser (`/chat/`, `/workspace/`,
-  `/settings/`, `/onboarding/`), the reference CLI, and MCP. The operator API
-  and the inbound webhooks drive the same conversations. See
-  [Surfaces](#surfaces).
-- **Tenants and agents are namespacing, not a second runtime.** The
-  `tenant:…:agent:…` key prefix separates DO storage, Settings records, vault
-  secrets and conversations inside one deployment. The Cloudflare account,
-  provider accounts and bill are shared.
-- **GitHub is the only repository host.** Binding, review, patch export and
-  draft-PR publication call GitHub. There is no GitLab or Bitbucket adapter.
+- **Plan without spending.** [Save a goal](#save-a-goal) with criteria and a
+  ceiling. Only its creator can reopen it by ID in browser Work. On eligible
+  deployments, requesting one text response is a separate authorization.
+- **Start work when ready.** Send a request in [Work](#first-run-in-the-browser)
+  with or without a repository. Coding uses a separate request from the saved
+  goal. A daily budget can block new work; a running request can exceed it.
+- **Pick up the thread.** With the right access, use the CLI or MCP to check a
+  turn or read its reply. Keep Slack approvals in the original thread.
+  [Client permissions differ](docs/objectives.md#caller-continuity).
+- **Decide what to keep.** Compare the result and reported cost with your
+  criteria. A passing test is evidence, not your acceptance. For code, review
+  the exact commit and tree in Work. Downloading a patch does not publish it.
+  Opening a draft pull request needs separate access and confirmation.
 
 ## What it is not
 
-- **Not a self-serve SaaS.** One operator runs the deployment. A team workspace
-  controls membership and roles, but a tenant does not get its own isolated
-  runtime or its own bill.
-- **Not a sandbox for untrusted code.** The agent runs as a trusted
-  collaborator and can reach the provider credentials injected for its turn.
-  See [Access and trust](#access-and-trust).
-- **Not high availability.** A conversation lives in one Durable Object at one
-  location. There is no read replica or cross-region failover; recovery comes
-  from storage and the last checkpoint.
-- **Not an editor.** There is no IDE, desktop or mobile app. Review and
-  publication happen in the browser or over the API.
-- **Not a general-purpose scheduler.** One automation per Work conversation,
-  with a daily time or a five-field cron, plus an optional signed webhook.
-
-## Access and trust
-
-The project and deployment identifier is `cf-opencode`.
-
-**Use trusted repositories and collaborators only.** Separate workspaces keep
-changes apart, but code running in a workspace can access provider credentials
-injected for its turn. Permission rules and sandbox isolation are UX guardrails,
-not an OS or credential boundary yet. The
-[release gates](docs/roadmap.md#current-gate-ledger) record **G1 (safe execution
-boundary) as OPEN**, alongside credential isolation, tenant limits, upgrade
-recovery and the related G0/G1/G1-C/C0 gates. Do not treat the current
-deployment as safe for untrusted repositories, collaborators or tenants.
-
-One operator runs the deployment. A team workspace controls membership and
-roles. Each conversation gets separate files and state within that deployment.
-Tenant and agent IDs scope access, settings and secrets. They do not create
-separate Cloudflare accounts or bills.
-
-| Entry | Required authority |
-| --- | --- |
-| [Work and Chat](#browser-workspace) | Verified sign-in and access to the selected workspace and agent |
-| [Settings](#settings-ui) | Workspace permissions for each action. The owner manages GitHub connections. |
-| [Slack](#slack-adapter) | Signed events, the configured mapping and Slack access policy |
-| [Operator API](#httpsse-api) and [CLI](#reference-cli) | Private deployment token |
-| [MCP](#mcp-connectors-optional) | Explicitly enabled operator connector or a separate scoped branch grant |
-| [Automation webhook](#trigger-an-automation-from-a-webhook) | Signed delivery for one configured trigger |
-
-## Surfaces
-
-| Surface | Entry | Authority | What it does |
-| --- | --- | --- | --- |
-| Slack | `/slack/events`, `/slack/interactivity` | signing secret; configured mapping and channel membership | threads and DMs, `!` commands, approvals, questions, images |
-| Work and Chat | `/workspace/`, `/chat/` | session cookie, Origin and CSRF | submit, queue, stop, answer, review, patch, publish, automations |
-| Settings | `/settings/`, `/onboarding/` | session cookie and workspace permissions; deployment settings need `OPERATOR_TOKEN` | providers and BYOK, model, budget, command rules, Internet policy, GitHub connections |
-| CLI | `bun run cli` | tenant API key (`ABOITEAU_API_KEY`) | submit, status, wait, read, cancel, questions, answer, review, revise |
-| MCP operator | `POST /mcp` | tenant API key with tool capabilities | `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`; off unless `MCP_ENABLED=1` |
-| MCP branches | `/mcp/branches` | scoped grant; `WORKSPACE_PINNED_STARTS=true` and qualified images | list, start, check, read and cancel granted slots; off unless `BRANCH_MCP_GRANTS` is set |
-| Webhooks | `/api/webhooks/github/*` (tickets, review delivery), harness feedback, automation webhook | per-feature secret, HMAC | ticket intake, conditional PR review, signed automation triggers |
-| Operator API | `/api/tenants`, `/api/agents`, `/api/metrics`, `/api/alerts`, `/api/leases`, `/api/tenants/:tenantID/keys` | `OPERATOR_TOKEN` | tenancy records, key management, metrics, alerts, runtime leases |
+- **Not a hosted subscription.** One operator manages the deployment.
+  Workspaces control membership and roles, not separate runtimes or bills.
+- **Not a sandbox for untrusted code.** In trusted mode, workspace code can
+  reach provider credentials. Use [trusted repositories and collaborators](#access-and-trust).
+- **Not a guarantee against lost edits.** A crash can lose changes since the
+  [last checkpoint](#how-work-survives-a-restart). There is no automatic regional failover.
+- **Not an editor or general-purpose scheduler.** Review in the browser or
+  over the API. A Work conversation supports [one automation](#manage-an-agent)
+  with a daily or cron schedule and an optional signed webhook.
 
 ## First run in the browser
 
 Start with a simulation. You need access to a configured deployment and a
-model. GitHub, Slack and an OpenCode account are optional. Provider usage can
-incur charges. **Use trusted repositories and collaborators.** Code in a workspace
+model. You don’t need a repository or Slack. Provider usage can incur charges.
+**Use trusted repositories and collaborators.** Code in a workspace
 can access provider credentials.
 
 1. **Set up.** Open `/onboarding/` to enter Settings. Sign in, or create an
@@ -215,6 +139,47 @@ can still exceed it.
 to a trusted conversation. The agent can inspect a rendered page, interact
 with its controls and capture a screenshot. Crab is off by default and uses
 its own Chromium profile. Opening Work does not share your tabs or logins.
+
+## Access and trust
+
+The project and deployment identifier is `cf-opencode`.
+
+**Use trusted repositories and collaborators only.** Separate workspaces keep
+changes apart, but code running in a workspace can access provider credentials
+injected for its turn. Permission rules and sandbox isolation are UX guardrails,
+not an OS or credential boundary yet. The
+[release gates](docs/roadmap.md#current-gate-ledger) record **G1 (safe execution
+boundary) as OPEN**, alongside credential isolation, tenant limits, upgrade
+recovery and the related G0/G1/G1-C/C0 gates. Do not treat the current
+deployment as safe for untrusted repositories, collaborators or tenants.
+
+One operator runs the deployment. A team workspace controls membership and
+roles. Each conversation gets separate files and state within that deployment.
+Tenant and agent IDs scope access, settings and secrets. They do not create
+separate Cloudflare accounts or bills.
+
+| Entry | Required authority |
+| --- | --- |
+| [Work and Chat](#browser-workspace) | Verified sign-in and access to the selected workspace and agent |
+| [Settings](#settings-ui) | Workspace permissions for each action. The owner manages GitHub connections. |
+| [Slack](#slack-adapter) | Signed events, the configured mapping and Slack access policy |
+| [CLI](#reference-cli) | Tenant API key with the required permissions |
+| [Operator API](#httpsse-api) | Private deployment token for administration only |
+| [MCP](#mcp-connectors-optional) | Explicitly enabled operator connector or a separate scoped branch grant |
+| [Automation webhook](#trigger-an-automation-from-a-webhook) | Signed delivery for one configured trigger |
+
+## Surfaces
+
+| Surface | Entry | Authority | What it does |
+| --- | --- | --- | --- |
+| Slack | `/slack/events`, `/slack/interactivity` | signing secret; configured mapping and channel membership | threads and DMs, `!` commands, approvals, questions, images |
+| Work and Chat | `/workspace/`, `/chat/` | session cookie, Origin and CSRF | submit, queue, stop, answer, review, patch, publish, automations |
+| Settings | `/settings/`, `/onboarding/` | session cookie and workspace permissions; deployment settings need `OPERATOR_TOKEN` | providers and BYOK, model, budget, command rules, Internet policy, GitHub connections |
+| CLI | `bun run cli` | tenant API key (`ABOITEAU_API_KEY`) | submit, status, wait, read, cancel, questions, answer, review, revise |
+| MCP operator | `POST /mcp` | tenant API key with tool capabilities | `submit`, `status`, `wait`, `read`, `cancel`, `questions`, `answer`; off unless `MCP_ENABLED=1` |
+| MCP branches | `/mcp/branches` | scoped grant; `WORKSPACE_PINNED_STARTS=true` and qualified images | list, start, check, read and cancel granted slots; off unless `BRANCH_MCP_GRANTS` is set |
+| Webhooks | `/api/webhooks/github/*` (tickets, review delivery), harness feedback, automation webhook | per-feature secret, HMAC | ticket intake, conditional PR review, signed automation triggers |
+| Operator API | `/api/tenants`, `/api/agents`, `/api/metrics`, `/api/alerts`, `/api/leases`, `/api/tenants/:tenantID/keys` | `OPERATOR_TOKEN` | tenancy records, key management, metrics, alerts, runtime leases |
 
 ## Connect a branch client
 
@@ -312,6 +277,36 @@ The scope limits the connector's tools. Written constraints are instructions
 to the agent. Handle approvals, review and publication in Work. See the
 [branch guide](integrations/harness/README.md) for other MCP clients, parallel
 orders, reconnects and offline recovery.
+
+## Current deployment and architecture
+
+New development targets a [portable core and standalone Linux host](docs/sovereignty-exit-map.md#governing-rule).
+The existing Cloudflare adapter remains supported as the legacy deployment.
+It runs [OpenCode](https://opencode.ai) for coding tasks and uses Stow for the
+workspace. You don’t need an OpenCode account. The standalone host is in
+development; there is no supported migration between hosts.
+
+- **A conversation is a Durable Object.** Queue, session, approvals, turn
+  records, idempotency keys and budget holds live in its SQLite storage. The DO
+  starts and stops a container, pumps events to SSE, and runs the alarm
+  schedule that admits, settles and observes overdue work.
+- **A workspace is a container.** OpenCode serves on `:4000`, a control server on
+  `:4001`, and a native Stow workspace serves the same `/workspace` bytes over a
+  loopback S3 endpoint. One container per conversation, `maxContainers`
+  (default 2) per agent.
+- **Cold state is R2.** After a settled turn the DO archives workspace and
+  OpenCode state separately and keeps the newest five. Archives are sealed with
+  a key derived from `VAULT_MASTER_KEY`; without a master the deployment
+  refuses to write checkpoints unless `ALLOW_PLAINTEXT_ARCHIVES=1` makes that
+  choice explicit. Rotation keeps the older secret readable through
+  `VAULT_MASTER_KEY_PREVIOUS`. A cold container restores both parts before
+  starting.
+- **Tenants and agents are namespacing, not a second runtime.** The
+  `tenant:…:agent:…` key prefix separates DO storage, Settings records, vault
+  secrets and conversations inside one deployment. The Cloudflare account,
+  provider accounts and bill are shared.
+- **GitHub is the only repository host.** Binding, review, patch export and
+  draft-PR publication call GitHub. There is no GitLab or Bitbucket adapter.
 
 ## How work survives a restart
 
@@ -824,6 +819,9 @@ credential isolation boundary; see [Access and trust](#access-and-trust).
 
 ## Failures and retries
 
+If you lose a reply, check the original turn before sending another request.
+An unknown charge is not zero. See [held-turn recovery](docs/runbook.md#held-turn-recovery).
+
 A turn that ends with a transient runtime or provider failure resumes in the same
 session and keeps its usage reservation. Transport errors, timeouts, `429`/`5xx`,
 plugin activation, interrupted streams and container restarts are retryable:
@@ -1049,13 +1047,18 @@ Git/package egress remain gated in R1-7a/R1-7.
 
 [Contributor rules](AGENTS.md) · [Live work register](TODO.md)
 
-The [Aboiteau master plan](docs/roadmap.md) owns product direction, release gates
-and acceptance criteria. Follow its [delivery order](docs/roadmap.md#product-work-order).
-See [active assignments and stops](TODO.md) for owners, evidence and next steps.
+[Accountable delegation](docs/roadmap.md#accountable-delegation) means you
+can explain what you authorized, what happened, what it cost and why you
+accepted or refused the result. Changing hosts or execution engines should
+preserve those permissions, history, costs and evidence. That portability
+isn’t available today.
+See the [delivery order](docs/roadmap.md#product-work-order) and
+[standalone Linux direction](docs/sovereignty-exit-map.md#governing-rule).
+
 The [document index](docs/roadmap.md#document-index) links supporting designs
 and evidence. Operating notes (deploy, health, first turn, failures, rollback) are in
 [docs/runbook.md](docs/runbook.md); [secret requests](docs/secret-requests.md)
-cover the one-time page an agent uses to collect a credential without seeing it;
+describe one-time credential entry outside the conversation;
 the test layers are in [docs/testing.md](docs/testing.md).
 
 ## Limits and open work
@@ -1067,7 +1070,12 @@ the test layers are in [docs/testing.md](docs/testing.md).
   UX guardrails, not OS or credential isolation. The
   [release gates](docs/roadmap.md#current-gate-ledger) track credential
   isolation, tenant limits and upgrade recovery.
-- **A real turn is not tested in CI.** Unit and Worker tests stub the runtime.
+- **Coding acceptance is still being tested.** [Synthetic exercises](docs/roadmap.md#product-work-order)
+  cover recovering the original coding revision after a lost reply and an
+  independent reviewer accepting or refusing a result against saved criteria.
+  These are not shipped workflows. [Saved-goal review](docs/objectives.md)
+  applies to an eligible text response.
+- **CI uses synthetic provider traffic.**
   CI cannot establish live provider quality, billed cost, live Slack access,
   Durable Object placement or production egress. `bench/measure.ts` measures a
   deployed environment and is not part of `ci:local`.
@@ -1116,4 +1124,4 @@ the test layers are in [docs/testing.md](docs/testing.md).
 
 ## License
 
-MIT © Chester Hill Solutions
+[MIT](LICENSE) © Chester Hill Solutions

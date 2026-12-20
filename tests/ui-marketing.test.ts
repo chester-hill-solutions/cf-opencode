@@ -64,9 +64,16 @@ test("one task leads the homepage, sharing metadata and first run", () => {
   const first = guide.split("## Connect a branch client")[0] ?? ""
   expect(first).toMatch(/one agent/i)
   expect(first).toContain("Reopen the same conversation")
-  for (const text of [hero, workflow, first, ...descriptions.map(match => match[1] ?? "")]) {
-    expect(text).not.toMatch(/parallel|two branches|delegate|worker to|#harness"/i)
+  const homepage = [hero, workflow, ...descriptions.map(match => match[1] ?? "")]
+  for (const text of [first, ...homepage]) {
+    expect(text).not.toMatch(/parallel|two\s+branches|worker\s+to|#harness"/i)
   }
+  for (const text of homepage) expect(text).not.toMatch(/delegate/i)
+
+  // A person can delegate one task. The first run must not pitch agents delegating to each other.
+  const intro = first.replace(/\s+/g, " ")
+  expect(intro).not.toMatch(/\b(?:multi[- ]?agents?|sub[- ]?agents?|agent[- ]to[- ]agent|another agent|(?:two|multiple|other|several) agents)\b/i)
+  expect(intro).not.toMatch(/\bagents? (?:(?:can|will|to) )?delegat/i)
   expect(home).toContain('<details id="harness"')
   expect(home).toContain("Optional branch access over MCP")
   expect(guide).toContain("[Connect a branch client](#connect-a-branch-client)")
