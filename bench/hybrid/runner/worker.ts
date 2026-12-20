@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs"
-import { boundedDockerRunner } from "../../../scripts/workspace-check-docker"
+import { boundedDockerRunner, durableCreate } from "../../../scripts/workspace-check-docker"
 import { cancellation, validateBatch, type Receipt, type Request } from "./contract"
 
 // Feed withdrawal through the actual runner's input pump. There is no cancel API.
@@ -39,5 +39,9 @@ appendFileSync("supervisor", process.pid + "\n")
 const batch: Request[] = await Bun.file("batch.json").json()
 validateBatch(batch)
 const results = []
-for (const [slot, item] of batch.entries()) results.push(await execute(item, slot))
+for (const [slot, item] of batch.entries()) {
+  const result = await execute(item, slot)
+  await durableCreate(".", `terminal-${item.operationID}.json`, JSON.stringify(result))
+  results.push(result)
+}
 console.log(JSON.stringify(results))
