@@ -96,6 +96,31 @@ The proof and result are local to that instance, not durable receipts.
 queued writes during the final check, unresolved effects and cold reopen.
 No scheduler, deployed host, process recovery or native stop is qualified.
 
+## #487 · Scheduled native idle observation
+
+A health listener is not the runtime generation named by `container:idle`.
+The Worker [close path](../../src/conversation/idle-close.ts) requires a
+native supervisor, stream and usage coordination, verified checkpoint,
+durable closing intent, confirmed stop and capacity release. Standalone has
+no such supervisor. The descriptor stays refused, even on a probe-enabled host.
+
+[Admission control](../../scripts/standalone-idle-probe.ts) schedules one
+read-only observation using the shared wake timer. Its trusted binding supplies
+the existing warm client, its actual runtime use gate, authenticated generation
+reader and original conversation and turn. No runtime is started. The host
+serializes admission and usage, requires a quiet workspace and empty usage
+inventory, and runs the [native proof](../../src/runtime-quiescence.ts)
+under exclusive access. Demand, retirement, scope changes or a different
+usage snapshot veto the result. The caller sees only an observation digest
+or `unverified`; neither authorizes closure.
+
+The timer belongs to one activation. There is no durable close job, startup
+replay or acknowledgement. Reopening requires a fresh binding and schedule.
+[Tests](../../tests/standalone-idle-probe.test.ts) use real admission,
+SQLite and a loopback sibling with synthetic Settings and native reads.
+They do not prove a live runtime idle, replay financial logs or qualify
+checkpoint, shutdown, lease release or crash recovery.
+
 ## Local verification
 
 All commands ran on the local macOS checkout at branch `delivery/481-lifecycle-triage`:

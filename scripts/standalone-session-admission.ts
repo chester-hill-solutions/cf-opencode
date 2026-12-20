@@ -14,6 +14,8 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import type { CheckpointRetryBinding, CheckpointRetryControl } from "./standalone-checkpoint-binding"
+import type { IdleProbe, IdleProbeBinding } from "./standalone-idle-binding"
+import { idleProbeHost } from "./standalone-idle-probe"
 import type { LeaseWakeBinding, LeaseWakeControl } from "./standalone-lease-binding"
 import { standaloneLeaseRenewal } from "./standalone-lease-renewal"
 import { checkpointRetryHost } from "./standalone-checkpoint-retry"
@@ -81,6 +83,7 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  idleProbe?: IdleProbeBinding
   leaseRenewal?: LeaseWakeBinding
   checkpointRetry?: CheckpointRetryBinding
   /** Trusted host only: current verified Stow identity and immutable authorized plan. */
@@ -106,6 +109,7 @@ export interface StandaloneToolOwner {
 export interface StandaloneSessionAdmission {
   /** Synchronous lifetime check for this activation, including automatic startup retirement. */
   isLive(): boolean
+  scheduleIdleProbe(at: number): IdleProbe
   leaseRenewal(): LeaseWakeControl
   checkpointRetry(): CheckpointRetryControl
   providerDispatch(): StandaloneProviderDispatch | undefined
@@ -341,7 +345,7 @@ type Activation = {
 const activations = new Map<string, Activation>()
 
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
-  return (["leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
+  return (["idleProbe", "leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
     "recovery", "delivery", "queueLimit", "nativeWriter", "authorizePodman"] as const).every(key => a[key] === b[key])
 }
 
@@ -651,11 +655,18 @@ async function createSessionHost(
     return observationWake(due)
   }
   const shutdown = new AbortController()
+  const idle = idleProbeHost({
+    handle, signal: shutdown.signal, usage, blocked: reservedDispatchBlocked, lock: task => admissions.withLock(task),
+  }, options.idleProbe)
   const { wakeOnce, startup, suspendWakes, stopWakes, scanWakes } = sessionWakeLoop(
     storage, dispatchWake, shutdown, { state, observer: Boolean(observer), enabled },
   )
   return {
     isLive: () => !state.closed,
+    scheduleIdleProbe(at) {
+      if (!idle.schedule) throw new StandaloneCapabilityUnsupportedError("idle observation")
+      return idle.schedule(at)
+    },
     leaseRenewal() {
       if (!lease) throw new StandaloneCapabilityUnsupportedError("lease:renew")
       return {
@@ -686,6 +697,7 @@ async function createSessionHost(
       return response
     },
     async message(input) {
+      idle.invalidate()
       if (state.closed) return badRequest("standalone conversation is closed", 503)
       const parsed = ordinaryHttpMessage(input)
       if (parsed instanceof Response) return parsed

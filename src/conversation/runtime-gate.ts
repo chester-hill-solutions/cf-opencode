@@ -15,6 +15,10 @@ export class RuntimeUseGate {
   private readonly queue: Waiter[] = []
   private epoch = 0
 
+  get idle(): boolean {
+    return !this.runningExclusive && !this.runningUses && !this.queue.length
+  }
+
   get activeUses(): number {
     return this.runningUses
   }
