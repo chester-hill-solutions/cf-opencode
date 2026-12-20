@@ -27,8 +27,8 @@ import {
   createSettingsActivation, fenceSettingsRequest, type StandaloneSettingsActivation,
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
-import { createStandaloneNativeLifecycle } from "./standalone-native-lifecycle"
-import { createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
+import { createStandaloneNativeLifecycle, type PodmanAuthorization } from "./standalone-native-lifecycle"
+import { boundWorkspaceTransaction, createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
@@ -79,6 +79,8 @@ export interface StandaloneSessionAdmissionOptions {
     waitUntil(promise: Promise<unknown>): void
   }
   queueLimit?: number
+  /** Trusted host only: current verified Stow identity and immutable authorized plan. */
+  authorizePodman?: PodmanAuthorization
   /** Opt-in local native writer; no native authority exists unless the trusted host supplies both components. */
   nativeWriter?: {
     source: EmbeddedWorkspaceCheckSource
@@ -107,6 +109,7 @@ export interface StandaloneSessionAdmission {
   replay(input: unknown): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
+  recordNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["recordNativeCreate"]
   discoverNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["discoverNativeCreate"]
   /** Serialize an authorized native start against terminal settlement. */
   startNativeWriter(input: { revisionID: string; call: unknown }): Promise<unknown>
@@ -344,7 +347,7 @@ const activations = new Map<string, Activation>()
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
   return a.workspaceDirectory === b.workspaceDirectory && a.openCode === b.openCode && a.settings === b.settings &&
     a.observation === b.observation && a.beforeDispatch === b.beforeDispatch && a.recovery === b.recovery &&
-    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter
+    a.delivery === b.delivery && a.queueLimit === b.queueLimit && a.nativeWriter === b.nativeWriter && a.authorizePodman === b.authorizePodman
 }
 
 export async function openStandaloneSessionAdmission(
@@ -432,7 +435,8 @@ async function createSessionHost(
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
   let nativeJobs: NativeJobs | undefined
-  const nativeLifecycle = createStandaloneNativeLifecycle({ store, storage, current: () => !state.closed, pendingNativeJob: async owner => {
+  const nativeLifecycle = createStandaloneNativeLifecycle({ store, storage, bound: boundWorkspaceTransaction(handle), authorizePodman: options.authorizePodman,
+    current: () => !state.closed, pendingNativeJob: async owner => {
     const jobs = nativeJobs
     if (!jobs) return false
     const requestID = await jobs.grants.pinnedRequestID(owner.turnID)
@@ -686,6 +690,7 @@ async function createSessionHost(
   return {
     isLive: () => !state.closed,
     providerDispatch: provider.current,
+    recordNativeCreate: nativeLifecycle.recordNativeCreate,
     discoverNativeCreate: nativeLifecycle.discoverNativeCreate,
     async replay(input) {
       if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {

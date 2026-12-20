@@ -47,7 +47,7 @@ jobs:
         run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
-      - name: Check read-only discovery when local rootless Podman is available
+      - name: Check rootless discovery with stopped offline fixtures when supported
         run: |
           probe=$(bun --no-env-file --no-install -e 'import { rootlessPreflight } from "./scripts/standalone-podman-discovery"; console.log(await rootlessPreflight())')
           test -n "$probe"
@@ -56,7 +56,7 @@ jobs:
             exit 0
           fi
           /usr/bin/podman --version
-          ABOITEAU_PODMAN_READ_ONLY=1 bun --no-env-file --no-install test tests/standalone-native-lifecycle.test.ts -t "rootless Podman:"
+          ABOITEAU_PODMAN_READ_ONLY=1 ABOITEAU_PODMAN_FIXTURE=1 bun --no-env-file --no-install test tests/standalone-native-lifecycle.test.ts -t "rootless Podman:"
       - name: Compare scoped edit recovery in local workerd and Bun
         run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
       - name: Verify controller ownership, restore and guest recovery checks

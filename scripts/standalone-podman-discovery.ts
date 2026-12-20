@@ -57,10 +57,20 @@ export const readRootlessPodman: PodmanInventory = async executionID => {
   const list = () => local(["ps", "--all", "--no-trunc", "--filter", `label=${execution}=${executionID}`, "--format", "{{.ID}}"])
   const ids = await list()
   if (!ids) return []
-  const id = containerID.parse(ids)
+  const id = singlePodmanID(ids)
   const data = await local(["container", "inspect", id])
   if (await list() !== id) throw new Error("Podman inventory changed")
   return podmanObservation(id, JSON.parse(data))
+}
+
+export class AmbiguousPodmanInventory extends Error {}
+
+/** Separate competing full IDs from a malformed or failed inventory read. */
+export function singlePodmanID(output: string) {
+  const ids = output.split("\n").map(id => containerID.parse(id))
+  if (new Set(ids).size > 1) throw new AmbiguousPodmanInventory("Multiple Podman candidates")
+  if (ids.length !== 1 || !ids[0]) throw new Error("Repeated Podman inventory row")
+  return ids[0]
 }
 
 /** Only the immutable manifest digest counts; never substitute a tag or config ID. */

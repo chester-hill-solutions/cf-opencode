@@ -1,12 +1,12 @@
 import { z } from "zod"
-import type { ConversationState } from "../src/state"
+import type { ConversationState, KeyValueStorage } from "../src/state"
 import { consistentOwner } from "../src/recovery"
 import { turnByID } from "../src/turns"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 
-// A single uncertain create in the scoped conversation ledger. Only a future
-// issuer may write this row. Never infer Podman ownership from a QEMU claim,
+// A single uncertain create in the scoped conversation ledger. Only an explicitly
+// configured host may record this row. Never infer Podman ownership from a QEMU claim,
 // Docker journal, current controller lease or the inventory itself.
 export const PODMAN_CREATE_INTENT = "standalone:podman-create:v1"
 const identity = z.strictObject({
@@ -16,6 +16,8 @@ const identity = z.strictObject({
 })
 const ownerID = z.string().min(1).max(256)
 const createIntent = identity.extend({
+  stowWorkspaceID: z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/), stowRevision: z.uuid().lowercase(),
+  planDigest: identity.shape.imageDigest,
   phase: z.literal("create_requested"), epoch: z.int().nonnegative(),
   turnID: ownerID, sessionID: ownerID, operationID: ownerID,
 })
@@ -29,14 +31,43 @@ function matchesOwner(state: ConversationState, intent: z.infer<typeof createInt
     consistentOwner(state) && !turnByID(state, intent.turnID)?.cancellation?.requested
 }
 
+type Intent = z.infer<typeof createIntent>
+export type PodmanAuthorization = () => Intent | undefined
+type Recording = "disabled" | "recorded" | "unchanged" | "quarantined"
+
+async function authorized(tx: KeyValueStorage, intent: Intent) {
+  const state = await tx.get<ConversationState>("state")
+  return !!state && !state.lifecycleJobsSealed && !await tx.get("lifecycleJobsSealed") &&
+    isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY)) &&
+    intent.epoch === await tx.get("conversationJobEpoch") && matchesOwner(state, intent)
+}
+
+// Only the trusted host supplies the verified Stow selection and pinned plan.
+// The caller cannot choose or replace any field. Never refresh an old intent
+// from a new reader lease, even when its turn is still running.
+type BoundTransaction = <T>(turn: Pick<Intent, "turnID" | "sessionID" | "operationID">,
+  generation: string, current: () => boolean, run: (tx: KeyValueStorage) => Promise<T>) => Promise<T>
+
+async function record(bound: BoundTransaction, current: () => boolean,
+  authorize: PodmanAuthorization, intent: Intent): Promise<Recording> {
+  const expected = JSON.stringify(intent)
+  const valid = () => current() && JSON.stringify(createIntent.parse(authorize())) === expected
+  const { turnID, sessionID, operationID } = intent
+  return bound({ turnID, sessionID, operationID }, intent.generation, valid, async tx => {
+    if (!valid() || !await authorized(tx, intent)) return "quarantined"
+    const existing = await tx.get(PODMAN_CREATE_INTENT)
+    if (existing !== undefined) {
+      return JSON.stringify(createIntent.parse(existing)) === expected ? "unchanged" : "quarantined"
+    }
+    await tx.put(PODMAN_CREATE_INTENT, intent)
+    return "recorded"
+  })
+}
+
 async function currentIntent(storage: ConversationTransactionStorage) {
   return storage.transaction(async tx => {
     const intent = createIntent.parse(await tx.get(PODMAN_CREATE_INTENT))
-    const state = await tx.get<ConversationState>("state")
-    if (!state || state.lifecycleJobsSealed || await tx.get("lifecycleJobsSealed") ||
-      !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY)) ||
-      intent.epoch !== await tx.get("conversationJobEpoch")) return
-    return matchesOwner(state, intent) ? intent : undefined
+    return await authorized(tx, intent) ? intent : undefined
   })
 }
 
@@ -60,6 +91,8 @@ function sameActiveOwner(current: ConversationState, observed: ConversationState
 /** Shared local fence for verified native starts and terminal turn settlement. */
 export function createStandaloneNativeLifecycle(input: {
   store: { get(): Promise<ConversationState> }
+  bound?: BoundTransaction
+  authorizePodman?: PodmanAuthorization
   storage?: ConversationTransactionStorage
   current?(): boolean
   pendingNativeJob?(owner: { turnID: string; sessionID: string; operationID: string }): Promise<boolean>
@@ -82,6 +115,16 @@ export function createStandaloneNativeLifecycle(input: {
     })
   }
 
+  async function recordNativeCreate(): Promise<Recording> {
+    const { authorizePodman, bound, current } = input
+    if (!authorizePodman) return "disabled"
+    try {
+      if (!bound || !current?.()) return "quarantined"
+      const intent = createIntent.parse(authorizePodman())
+      return await withFence(() => record(bound, current, authorizePodman, intent))
+    } catch { return "quarantined" }
+  }
+
   // Host-only observation. No result authorizes start, cleanup or settlement.
   async function discoverNativeCreate(inventory?: PodmanInventory): Promise<Discovery> {
     if (!inventory) return { status: "disabled" }
@@ -97,7 +140,7 @@ export function createStandaloneNativeLifecycle(input: {
     } catch { return { status: "quarantined" } }
   }
 
-  return { withFence, terminalFence, discoverNativeCreate }
+  return { withFence, terminalFence, recordNativeCreate, discoverNativeCreate }
 }
 
 export type StandaloneNativeLifecycle = ReturnType<typeof createStandaloneNativeLifecycle>
