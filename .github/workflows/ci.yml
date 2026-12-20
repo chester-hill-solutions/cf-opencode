@@ -132,6 +132,7 @@ jobs:
           bun --no-env-file --no-install scripts/smoke-work-submit.ts
           bun --no-env-file scripts/smoke-objective-contract.ts
           bun --no-env-file scripts/smoke-work-cli-recovery.ts
+          bun --no-env-file scripts/smoke-work-cli-recovery.ts --lost-ack
           bun --no-env-file scripts/smoke-provider-clients.ts
           bun scripts/smoke-openai-channel.ts
           bun --no-env-file scripts/smoke-mcp-app.ts
