@@ -55,13 +55,15 @@ async function completion() {
     await Bun.sleep(25)
   }
   const prefix = await drop(client, sessionID)
-  const cursor = prefix[prefix.length - 1].durable.seq
+  const cursor = prefix.at(-1)?.durable.seq
+  assert.ok(cursor)
   release.resolve()
   await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(25_000) })
   const resumed = [...prefix, ...await snapshot(client, sessionID, cursor)]
   const sequence = checkLog(resumed, { sessionID, id, scenario: "replay" })
   assert.deepEqual(resumed, await snapshot(client, sessionID))
   const history = await client.session.context({ sessionID }) as MessageInfo[]
+  assert.ok(history[0] && history[1] && sequence[cursor])
   assert.equal(history[0].id, id)
   assert.equal(history[1].id, sequence[cursor].assistantMessageID)
   if (!isSettled(history) || latestAssistantReply(history) !== marker || JSON.stringify(history).includes(secret) || calls !== 1) throw new Error()
