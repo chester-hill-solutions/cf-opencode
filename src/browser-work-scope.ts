@@ -1,4 +1,6 @@
 import { githubCodePath, githubStartPath } from "./agent-github-contract"
+import { githubConsentDecisionPath, githubConsentPath } from "./agent-credential-consent"
+import { agentCredentialConsentRoute } from "./agent-credential-consent-route"
 import { objectiveRoute } from "./objective-route"
 import { recentRequestRoute } from "./recent-request-route"
 import { agentGithub, githubConnectionPath, githubPermission } from "./agent-github"
@@ -237,13 +239,21 @@ function authorizedWork(request: Request, url: URL, actor: BrowserActor, workspa
   return can(workspace, "approvals.persist") ? "manager" : "work"
 }
 
+function githubConsentOperation(pathname: string, method: string) {
+  return (pathname === githubConsentPath && method === "GET") || (pathname === githubConsentDecisionPath && method === "POST")
+}
+
 function githubOperation(pathname: string, method: string) {
-  return pathname === githubConnectionPath || pathname === githubCodePath || (method === "POST" && pathname === githubStartPath)
+  return pathname === githubConnectionPath || pathname === githubCodePath || (method === "POST" && pathname === githubStartPath) ||
+    githubConsentOperation(pathname, method)
 }
 
 function githubAction(request: Request, env: Env, actor: BrowserActor, workspace: AuthorizedWorkspace) {
   if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return denied()
   const pathname = new URL(request.url).pathname
+  if (githubConsentOperation(pathname, request.method)) {
+    return matchesSelection(request, actor, workspace.agentScope) ? agentCredentialConsentRoute(request, env, actor, workspace) : denied()
+  }
   const permission = githubPermission(pathname === githubStartPath ? "START" : request.method, pathname === githubCodePath ? "code" : "metadata")
   if (!permission || !can(workspace, permission) || !matchesSelection(request, actor, workspace.agentScope)) return denied()
   return agentGithub(request, env, actor, workspace)

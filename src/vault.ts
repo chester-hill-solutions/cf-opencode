@@ -129,10 +129,13 @@ export function settingsVaultWorkspace(name: string | undefined): string {
   return agent ? agentVaultWorkspace(agent) : "default"
 }
 
+// Reader-first release: keep legacy rows readable until a separate rollout.
+export const vaultWriteMode = "reader-first"
+
 export function accountVault(env: VaultEnv, storage: VaultKeyValueStorage): Vault | undefined {
   const key = env.VAULT_MASTER_KEY
   if (!key) return undefined
-  // The 0.2.0 vault validates the master key in its constructor and derives
-  // the workspace key from it (HKDF input keying material).
-  return new Vault(createKeyValueVaultStore(storage), key)
+  // Settings serializes requests. Other writers pass an active DO transaction.
+  const store = createKeyValueVaultStore(storage, undefined, "serialized")
+  return new Vault(store, key, vaultWriteMode)
 }

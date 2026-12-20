@@ -12,6 +12,7 @@ import { agentApi } from "./agent-api"
 import {
   checkAccess, checkCodeAccess, connectionFailure, returnMessage, startAuthorization, validated, validatedCode,
 } from "./github-access"
+import { GithubConsentPanel } from "./github-consent-panel"
 
 export type GithubEdit = "app" | "token" | "disconnect" | "code" | "code-disconnect"
 type Props = {
@@ -470,6 +471,8 @@ function MetadataSection({ props, name }: { props: Props; name: string }) {
     {editor.notice && <p role="status" tabIndex={-1} ref={focusDetails}>{editor.notice}</p>}
     {editor.error && <p role="alert" ref={showError} tabIndex={-1}>{editor.error}</p>}
     <Controls editor={editor} blocked={blocked} props={props} expired={expired} />
+    {editor.saved?.inspectionApprovals === true &&
+      <GithubConsentPanel key={editor.saved.revision} disabled={blocked} name={name} />}
   </div>
 }
 

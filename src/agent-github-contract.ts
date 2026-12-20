@@ -8,6 +8,7 @@ export type GithubConnection = {
   revision: string
   connection: { login: string; resource: string; expiresAt?: number } | null
   app?: { installURL: string }
+  inspectionApprovals?: true
 }
 export type GithubCodeConnection = {
   revision: string

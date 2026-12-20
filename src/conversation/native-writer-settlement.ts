@@ -78,6 +78,12 @@ function pinnedProof(job: NativeWriterJob, proof: unknown) {
   return { passed: true as const, edits: certifiedEdits(job, row, row.edits), facts, payload }
 }
 
+export function reviewNativeWriterEdits(job: NativeWriterJob, proof: unknown) {
+  const pinned = pinnedProof(job, proof)
+  if (!pinned.passed) throw new Error("No verified native changes")
+  return pinned.edits
+}
+
 function timestamp(value: unknown): number | undefined {
   if (typeof value !== "string") throw new Error("Native writer timing evidence is invalid")
   const parsed = Date.parse(value)

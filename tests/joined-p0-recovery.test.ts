@@ -18,8 +18,27 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   // #695: independent Git/Stow check, original identity recovery, substitution refusal.
   expect(proof.check).toMatchObject({ pass: true, signed: true })
   expect(proof.check.tree).toBe(proof.review.selectedTree)
+  // WP-08/09: decide independently from the exact signed coding receipt
+  // recovered from the cold retained operation, not a detached fixture.
+  expect(proof.codingDecision).toMatchObject({
+    verdict: "accept", reviewer: "fixture-independent-verifier", grantsAuthority: false,
+    changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
+    historicalRevision: true, historicalVerdict: "accept",
+  })
+  expect(proof.independentRead).toMatchObject({
+    authorized: true, selectedRevision: proof.selection.revisionID, laterRevision: proof.headAfterAdvance,
+    originalBytesMatch: true, foreignDenied: true, revokedDenied: true, wrongScopeDenied: true,
+    deniedRawReads: 0, authorizedReadsBeforeVerdict: 1, noDispatchOrWrite: true,
+  })
   expect(proof.recovery).toMatchObject({
     status: "committed", recoveryWrites: 0, repeatedStable: true, freshProcess: true,
+  })
+  expect(proof.recovery.git).toEqual({
+    base: proof.baseRevision, tree: proof.check.tree, patch: proof.check.patch,
+  })
+  expect(proof.recovery.settlement).toEqual({
+    operationID: proof.selection.operationID, sourceID: proof.selection.operationID,
+    costUSD: 0.00006, date: "2026-12-18",
   })
   expect(proof.recovery.refused).toEqual(expect.arrayContaining([
     "same-bytes-substitution", "wrong-operation", "wrong-parent",
