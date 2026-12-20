@@ -178,6 +178,7 @@ jobs:
         run: |
           bun install --frozen-lockfile --ignore-scripts
           bun --no-env-file --no-install test ./probe.test.ts ./owner.test.ts
+          ABOITEAU_PODMAN_LIMITS=1 ABOITEAU_PODMAN_STORAGE=1 bun --no-env-file --no-install test ./isolation.test.ts
       - name: Build, audit and rehearse the packaged Linux installer
         run: |
           set -euo pipefail

@@ -1,3 +1,4 @@
+import { controllerPaths } from "../bench/hybrid/standalone/controller-paths"
 import { randomUUID } from "node:crypto"
 import { execFile as execFileCallback } from "node:child_process"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
@@ -25,7 +26,7 @@ async function podman(args: string[]) {
 
 // Discovery remains stopped and inert. Only the separately gated limits probe is runnable.
 export async function withOfflineImage(check: (executionID: string, digest: string,
-  create: (generation: string) => Promise<string>) => Promise<void>, probe = false) {
+  create: (generation: string) => Promise<string>, temp: string) => Promise<void>, probe = false) {
   if ((probe ? process.env.ABOITEAU_PODMAN_LIMITS : process.env.ABOITEAU_PODMAN_FIXTURE) !== "1") throw new Error("Hosted fixture disabled")
   await requireRootlessPodman()
   const executionID = randomUUID()
@@ -48,8 +49,12 @@ export async function withOfflineImage(check: (executionID: string, digest: stri
     imported = true
     const digest = await podman(["image", "inspect", "--format", "{{.Digest}}", reference])
     if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error("No local image manifest digest")
+    const storage = probe === true && process.env.ABOITEAU_PODMAN_STORAGE === "1"
+    const { workspaceRoot } = controllerPaths(temp)
     await check(executionID, digest, async generation => {
       const id = await podman(["create", "--pull=never", "--network=none",
+        ...(storage ? ["--userns=keep-id:uid=1001,gid=1001", "--env=CHECK_STORAGE=1",
+          "--workdir", workspaceRoot, "--volume", `${workspaceRoot}:${workspaceRoot}:rw`] : []),
         "--label", `org.aboiteau.execution=${executionID}`,
         "--label", `org.aboiteau.generation=${generation}`,
         ...(probe ? [...limits, "--user=1001:1001", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges",
@@ -57,7 +62,7 @@ export async function withOfflineImage(check: (executionID: string, digest: stri
       if (!/^[a-f0-9]{64}$/.test(id)) throw new Error("Missing fixture ID")
       containers.push(id)
       return id
-    })
+    }, temp)
   } finally {
     try {
       if (containers.length) await podman(["rm", ...(probe ? ["--force"] : []), ...containers])
@@ -78,23 +83,35 @@ export function verifyLimits(executionID: string, output: string) {
 }
 
 // The probe lives in a separate image from the stopped discovery fixtures.
-export async function observeLimits() {
+export async function observeLimits(storage?: (root: string, marker: string, run: () => Promise<void>) => Promise<void>) {
+  if (!!storage !== (process.env.ABOITEAU_PODMAN_STORAGE === "1")) throw new Error("Storage probe configuration mismatch")
   if (process.env.ABOITEAU_PODMAN_LIMITS !== "1") throw new Error("Hosted limits probe disabled")
   const host = await readPodmanCapabilities()
   if (host.status !== "available") return host
   let readback: string | undefined
-  await withOfflineImage(async (executionID, imageDigest, create) => {
-    const id = await create("1")
-    const inventory = await readRootlessPodman(executionID)
-    if (!isDeepStrictEqual(inventory, [{ containerID: id, executionID, imageDigest, generation: "1" }])) {
-      throw new Error("Podman limit fixture identity changed")
+  await withOfflineImage(async (executionID, imageDigest, create, root) => {
+    async function run() {
+      const id = await create("1")
+      const inventory = await readRootlessPodman(executionID)
+      if (!isDeepStrictEqual(inventory, [{ containerID: id, executionID, imageDigest, generation: "1" }])) {
+        throw new Error("Podman limit fixture identity changed")
+      }
+      const current = await readPodmanCapabilities(host.layout)
+      if (current.status !== "available") throw new Error(`Podman limit preflight changed: ${current.reason}`)
+      if (storage) {
+        const { workspaceRoot } = controllerPaths(root)
+        const mounts = JSON.parse(await podman(["container", "inspect", "--format", "{{json .Mounts}}", id]))
+        const [mount] = mounts
+        if (mounts.length !== 1 || mount.Type !== "bind" || mount.Source !== workspaceRoot ||
+          mount.Destination !== workspaceRoot || mount.RW !== true) throw new Error("Expected only the checkout mount")
+      }
+      const output = await podman(["start", "--attach", id])
+      const state = await podman(["container", "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", id])
+      if (state !== "exited:0") throw new Error(`Podman limit probe did not exit cleanly: ${state}`)
+      readback = verifyLimits(executionID, output)
     }
-    const current = await readPodmanCapabilities(host.layout)
-    if (current.status !== "available") throw new Error(`Podman limit preflight changed: ${current.reason}`)
-    const output = await podman(["start", "--attach", id])
-    const state = await podman(["container", "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", id])
-    if (state !== "exited:0") throw new Error(`Podman limit probe did not exit cleanly: ${state}`)
-    readback = verifyLimits(executionID, output)
+    if (storage) await storage(root, executionID, run)
+    else await run()
   }, true)
   if (!readback) throw new Error("Podman limits unqualified: no readback")
   return { status: "observed" as const, readback }

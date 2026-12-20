@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { mkdir } from "node:fs/promises"
-import { join } from "node:path"
 import { assertAccountingPolicy } from "../../../src/accounting-policy.ts"
 import { ConversationStore } from "../../../src/state.ts"
 import { handleSettingsAccountingRequest } from "../../../src/settings-usage-ledger.ts"
@@ -18,9 +17,8 @@ const text = "Use CodeMode to read README.md at the current revision, append the
 const body = { text, idempotencyKey: "standalone-read-edit-restart" }
 
 /** Exercise the ordinary authenticated message path, using the pinned local model and server. */
-export async function productSessionEpisode(root, workspaceDirectory, client, native = undefined, joined = undefined, binding = native?.binding) {
-  const stateDirectory = join(root, "conversation")
-  const settingsDirectory = join(root, "settings")
+export async function productSessionEpisode(paths, client, native = undefined, joined = undefined, binding = native?.binding) {
+  const { stateDirectory, settingsDirectory, workspaceRoot: workspaceDirectory, ledgerStateDirectory } = paths
   for (const directory of [stateDirectory, settingsDirectory]) {
     await mkdir(directory, { mode: 0o700 })
     await provisionStandaloneConversationStorage(directory)
@@ -122,7 +120,7 @@ export async function productSessionEpisode(root, workspaceDirectory, client, na
       return standaloneEditDecision({
         conversation: readState, activeToolOwner: call => active.activeToolOwner(call),
         receipts: { async transaction(read) {
-          const ledger = await openStandaloneWorkspaceLedger(join(root, "workspace-ledger"))
+          const ledger = await openStandaloneWorkspaceLedger(ledgerStateDirectory)
           try { return await ledger.transaction(read) } finally { await ledger.close() }
         } },
         current: () => !retiring && active === host && active.isLive(),
