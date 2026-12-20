@@ -10,16 +10,16 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as commands from "@aws-sdk/client-s3"
-import { resolveStowBinary, Stow } from "@chester-hill-solutions/stow-s3"
+import { EmbeddedStow, loadNodeWasmHost, resolveStowBinary, Stow } from "@chester-hill-solutions/stow-s3"
 import { openStandaloneWorkspaceLedger, provisionStandaloneWorkspaceLedger } from "../../../scripts/standalone-workspace-ledger.ts"
 import { stowWorkspaceObjectAPI } from "../../../workspace-repository-import-stow.ts"
 import { verifyManagedStowAuthority } from "../../../scripts/managed-stow-authority.ts"
 import { createWorkspaceToolsPlugin, workspaceToolNames } from "../../../src/conversation/workspace-file-tools.ts"
 import { registeredTools } from "../harness/scoped-tool-fixture.ts"
-import { phase } from "./contract.mjs"
+import { embeddedAPI, phase } from "./contract.mjs"
 import { makeNativeAPI, startNativeWorkspaceStore } from "./native-service.mjs"
 import { workspacePhase } from "./workspace-api.mjs"
-import { acquireWorkspacePublisher, applyWorkspaceEdits, HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters, reconcileWorkspaceEdit } from "./workspace.mjs"
+import { acquireWorkspacePublisher, applyWorkspaceEdits, createWorkspace, HEAD_KEY, REVISION_PREFIX, readWorkspaceWriters, reconcileWorkspaceEdit } from "./workspace.mjs"
 
 const operationID = "owner-recovery-464"
 const context = { sessionID: "fixture", messageID: "edit", id: "call" }
@@ -600,37 +600,84 @@ async function fenceCase() {
   })
 }
 
+async function parityContract(initial, reopen) {
+  const staged = await phase(initial, "stage")
+  await assert.rejects(async () => initial.put("base", Uint8Array.of(1), { ifNoneMatch: "*" }), initial.precondition)
+  const published = await phase(await reopen("stage"), "publish")
+  const later = await phase(await reopen("publish"), "later")
+  const objects = await reopen("later")
+  const before = objects.writeCount()
+  const keys = []
+  let cursor
+  for (let page = 0; page < 3; page++) {
+    const result = await objects.list(cursor)
+    assert.equal(result.keys.length, 3)
+    assert.equal(Boolean(result.next), page < 2)
+    keys.push(...result.keys)
+    cursor = result.next
+  }
+  assert.deepEqual(keys.sort(), ["base", "head", "job-alpha", "job-beta", "later",
+    "revision/base", "revision/job-alpha", "revision/job-beta", "revision/job-later"])
+  const missing = await phase(objects, "reconcile-missing")
+  const truncated = await phase(objects, "reconcile-truncated")
+  for (const row of [missing, truncated]) {
+    assert.equal(row.status, "unknown")
+    assert.equal(row.winner, "unknown")
+  }
+  const recovered = await phase(objects, "reconcile")
+  assert.equal(recovered.status, "resolved")
+  assert.equal(recovered.winner, later.parent)
+  assert.equal(recovered.losingCandidate, "not-in-committed-ancestry")
+  assert.deepEqual(recovered.ancestry, ["job-later", later.parent, "base"])
+  assert.equal(objects.writeCount(), before)
+
+  const api = (name, payload) => workspacePhase(objects, name, payload)
+  const base = await createWorkspace(objects, [
+    { path, data: content }, { path: "bin/tool", data: Uint8Array.from(binary), executable: true },
+  ])
+  assert.equal(base.status, "committed")
+  await checkBytes(api, base.revisionID, content, null)
+  const writes = objects.writeCount()
+  await assert.rejects(api("workspace-edit", { expected: base.revisionID, edits: [{ path: "../outside", data: "bad" }] }), /traversal/)
+  assert.equal(objects.writeCount(), writes)
+  return { staged, published, later, missing, truncated, recovered }
+}
+
 async function contractCase() {
-  return withStore(async (_, initial, restart) => {
-    const staged = await phase(initial.objects, "stage")
-    const published = await phase((await restart("stage")).objects, "publish")
-    const later = await phase((await restart("publish")).objects, "later")
-    const { objects, api } = await restart("later")
-    const page = await objects.list()
-    assert.equal(page.keys.length, 3)
-    assert.ok(page.next)
-    assert.equal((await objects.inventory()).objects, 9)
-    // Drop only the cursor from a real truncated response.
-    const incomplete = makeNativeAPI({
-      async send(command) {
-        const response = await api.s3.send(command)
-        return { ...response, NextContinuationToken: undefined }
-      },
-    }, commands, { count: 0 })
-    await assert.rejects(incomplete.inventory(), /truncated page without a cursor/)
-    const missing = await phase(objects, "reconcile-missing")
-    const truncated = await phase(objects, "reconcile-truncated")
-    for (const row of [missing, truncated]) {
-      assert.equal(row.status, "unknown")
-      assert.equal(row.winner, "unknown")
-    }
-    const recovered = await phase(objects, "reconcile")
-    assert.equal(recovered.status, "resolved")
-    assert.equal(recovered.winner, later.parent)
-    assert.equal(recovered.losingCandidate, "not-in-committed-ancestry")
-    assert.equal(objects.writeCount(), 0)
-    return { staged, published, later, missing, truncated, recovered, missingCursorRejected: true }
+  const native = await withStore(async (_, initial, restart) => {
+    const result = await parityContract(initial.objects, async reason => {
+      const { objects, api } = await restart(reason)
+      if (reason === "later") {
+        assert.equal((await objects.inventory()).objects, 9)
+        const incomplete = makeNativeAPI({
+          async send(command) {
+            return { ...await api.s3.send(command), NextContinuationToken: undefined }
+          },
+        }, commands, { count: 0 })
+        await assert.rejects(incomplete.inventory(), /truncated page without a cursor/)
+      }
+      return objects
+    })
+    return { ...result, missingCursorRejected: true }
   })
+
+  // The embedded JS client is in-memory. Only the native leg proves process restart.
+  const host = await loadNodeWasmHost()
+  try {
+    const runtime = EmbeddedStow.open(host, { maxBytes: 1_000_000, maxObjects: 16 })
+    try {
+      const objects = embeddedAPI(runtime)
+      const js = await parityContract(objects, async () => objects)
+      const incomplete = embeddedAPI({
+        listObjects: (...args) => ({ ...runtime.listObjects(...args), nextCursor: undefined }),
+      })
+      await assert.rejects(incomplete.list(), /incomplete embedded listing/)
+      assert.deepEqual(js.published, native.result.published)
+      assert.deepEqual(js.staged, native.result.staged)
+      console.error("Stow 0.4.4 parity: native + JS; 3 pages, missing cursor refused, exact paths/bytes/modes, one CAS winner, later HEAD reconciled")
+      return { ...native, embeddedJS: { ...js, missingCursorRejected: true, persistent: false } }
+    } finally { runtime.close() }
+  } finally { await host.close() }
 }
 
 async function run() {
