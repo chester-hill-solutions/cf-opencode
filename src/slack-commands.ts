@@ -21,11 +21,18 @@ import {
 } from "./slack-forms"
 import type { MemoryEntry, MemoryScope, MemorySelection } from "./memory"
 import type { TurnObservation } from "./turn-observation"
+import type { WorkExtension } from "./questions"
 import { workAttentionLabel, workProgressLabel, type SettlementStatus, type TurnRetryStatus, type WorkAttention, type WorkProgress } from "./work-progress"
 import { parseWorkspaceRepositoryBinding } from "./workspace-repository"
 import { handleSlackWorkspaceCommand, readSlackWorkspaceProfile, type SlackWorkspaceCommandServices } from "./slack-workspace-commands"
 import { slackWorkspaceReview } from "./slack-workspace-review"
 import { checkpointFailureDisplay, SOURCE_RECOVERY_TERM, shortCommit, sourceRestoreFailureDisplay, type CheckpointFailure, type SourceRestoreFailureValue } from "./workspace-source-checkpoint"
+
+export interface SlackTurnObservation extends TurnObservation {
+  extension?: Pick<WorkExtension, "minutes" | "status">
+  waitingFor?: "question" | "approval"
+  stopVerified?: boolean
+}
 
 export interface SlackCommandServices {
   getState(): Promise<{
@@ -36,7 +43,7 @@ export interface SlackCommandServices {
     settlementError?: string
     workspaceRepository?: unknown
     queue?: Array<{ id?: string; text: string; enqueuedAt?: number }>
-    turnObservation?: TurnObservation
+    turnObservation?: SlackTurnObservation
     lastProgress?: WorkProgress | null
     attention?: WorkAttention | null
     settlement?: SettlementStatus | null
@@ -402,6 +409,7 @@ function queueLines(queue: NonNullable<ConversationState["queue"]>): string[] {
 }
 
 function deadlineDuration(ms: number): string {
+  if (ms > 0 && ms < 1_000) return "under 1s"
   const totalSeconds = Math.max(0, Math.round(ms / 1_000))
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
@@ -424,16 +432,29 @@ function deadlineWindow(kind: "active" | "wall", elapsedMs: number, remainingMs:
   return `effective ${kind} ${deadlineDuration(elapsedMs + remainingMs)} (${deadlineDuration(elapsedMs)} elapsed, ${deadlineDuration(remainingMs)} remaining)`
 }
 
-function deadlinePreviewLines(observation: TurnObservation | undefined): string[] {
+function deadlinePreviewLines(observation: SlackTurnObservation | undefined): string[] {
+  if (observation?.stopVerified !== undefined) return [observation.stopVerified ? "Turn stop verified." : "Stop requested; termination has not been verified."]
   const preview = observation?.deadlinePreview
   if (!preview) return []
   const active = deadlineWindow("active", preview.activeElapsedMs, preview.remainingActiveMs)
   const wall = deadlineWindow("wall", preview.wallElapsedMs, preview.remainingWallMs)
-  const canShowPaused = preview.remainingActiveMs > 0 && preview.remainingWallMs > 0
+  const canShowPaused = preview.remainingMs > 0 && preview.wallElapsedMs > preview.activeElapsedMs
   const paused = canShowPaused
     ? `, ${deadlineDuration(Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs))} paused`
     : ""
-  return [`Deadline preview (read-only; execution is not automatically stopped): ${deadlineStatus(preview)}; ${active}, ${wall}${paused}.`]
+  const wait = observation.waitingFor ? " Active time paused for " + (observation.waitingFor === "approval" ? "approval." : "a question.") : ""
+  return [`Deadline preview (read-only; execution is not automatically stopped): ${deadlineStatus(preview)}; ${active}, ${wall}${paused}.${wait}`, ...extensionLines(observation.extension)]
+}
+
+function extensionLines(extension: SlackTurnObservation["extension"]) {
+  if (!extension) return []
+  const labels = {
+    pending: "pending; no time added",
+    granted: "granted; included in the active limit",
+    declined: "declined; no time added",
+    unavailable: "unavailable; no time added",
+  }
+  return [`Time extension: ${extension.minutes} min ${labels[extension.status]}.`]
 }
 
 function problemLines(state: ConversationState): string[] {

@@ -10,7 +10,6 @@ import type { ConversationState, ConversationStore } from "../state"
 import { benignSlackControlCommand } from "../state"
 import { readSlackWorkspaceProfile, slackWorkspaceDiscardRequestID, slackWorkspacePublishRequestID, type SlackPublicationScope, type SlackWorkspaceCommandServices } from "../slack-workspace-commands"
 import type { SlackAccessRequester, SlackEventRequest } from "./requests"
-import type { TurnObservation } from "../turn-observation"
 import { admissionFailureGuidance, conversationProgress } from "../work-progress"
 import { isTerminalTurn, newTurn, turnDigest, type TurnRecord } from "../turns"
 import { isBusyPhase, ownsDispatchNotice, type AcceptedDispatch, type ConversationAdmissions } from "./admissions"
@@ -28,7 +27,7 @@ import { isSettled } from "../messages"
 import { parseModelRef, type Env } from "../env"
 import { checkSlackImageModel, downloadSlackImage, formatSlackImageModelSuggestions, type ImageModelCheck, type SlackImageAttachment } from "../slack-images"
 import { parseSlackCommand } from "../slack-command-format"
-import { handleSlackCommand } from "../slack-commands"
+import { handleSlackCommand, type SlackTurnObservation } from "../slack-commands"
 import { personalMemoryUser, renderMemoryContext, scopedMemoryContext, type MemoryContext, type MemoryServices } from "./memory-port"
 import { slackStopOutcome, slackStopRequested, type SlackNoticeBlocks } from "../slack-notices"
 import { stopMessage, type DeliveryControlResult } from "./delivery-controls"
@@ -81,7 +80,7 @@ export interface ConversationSlackAdapterOptions {
     check(argv: string[], target: SlackTarget, eventID: string | undefined, checkTarget?: Parameters<SlackWorkspaceCommandServices["check"]>[1]): Promise<string>
     checks(target: SlackTarget): Promise<string>
   }
-  observation(): Promise<TurnObservation>
+  observation(state: ConversationState, target: SlackTarget, source?: TurnRecord["slackHistorySource"]): Promise<SlackTurnObservation>
   scheduler: Pick<ConversationScheduler, "schedule">
   recovery: Pick<ConversationRecoveryActions, "active">
   /** Whether an execution is already warm; asking must never start one. */
@@ -114,7 +113,8 @@ export class ConversationSlackAdapter {
     await handleSlackCommand(text, {
       getState: async () => {
         const state = await this.options.store.get()
-        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation() }
+        const source = slackHistorySource(this.options.conversationKey(), input)
+        return { ...state, ...conversationProgress(state), turnObservation: await this.options.observation(state, target, source) }
       },
       runtime: () => ({ warm: this.options.runtimeWarm() }),
       getDefaultModel: async () => (await this.options.settings()).model,

@@ -26,16 +26,21 @@ const unavailable = "Slack history unavailable. Ask for clarification before mak
 
 function deny(): never { throw new Error("Unavailable") }
 
-function sourceFor(turn: TurnRecord, key: string, target: SlackTarget) {
+export function savedSlackSource(turn: TurnRecord, key: string, target: SlackTarget) {
   const original = turn.slackHistorySource
-  if (original?.key !== key || turn.cancellation?.requested) return deny()
+  if (original?.key !== key) return undefined
   const { teamID, eventID, channel, user, ts, threadTs, isDm } = original
   const source = slackHistorySource(key, {
     teamID, eventID, replyTs: target.replyTs,
     event: { type: isDm ? "message" : "app_mention", channel_type: isDm ? "im" : "channel", channel, user, ts, thread_ts: threadTs },
   })
-  if (!source || target.channel !== source.channel) return deny()
+  if (!source || target.channel !== source.channel) return undefined
   return source
+}
+
+function sourceFor(turn: TurnRecord, key: string, target: SlackTarget) {
+  if (turn.cancellation?.requested) return deny()
+  return savedSlackSource(turn, key, target) ?? deny()
 }
 
 function activeTurn(state: ConversationState, session: string) {

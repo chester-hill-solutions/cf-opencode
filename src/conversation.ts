@@ -38,7 +38,7 @@ import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
 import { queueCapacity, queueRetryDelay } from "./queue"
-import { projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
+import { projectSlackObservation, projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
 import { settingsDispatchDeadline, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
@@ -497,7 +497,7 @@ export class Conversation extends DurableObject<Env> {
         },
         ...slackWorkspaceReviewCommands(this.store, () => this.workspaceChecks, () => this.checkDispatcher, { storage: ctx.storage, evidenceCapability: (repository) => readGitHubReviewEvidenceCapability(this.settingsDO, repository) }),
       },
-      observation: () => this.turnObservation(),
+      observation: (state, target, source) => projectSlackObservation(ctx.storage, state, { target, source, generation: () => this.runtime.generation }),
       controls: {
         steer: async (text) => {
           const result = await this.deliveryControls.steer(text)

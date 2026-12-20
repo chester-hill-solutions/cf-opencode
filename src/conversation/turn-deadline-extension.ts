@@ -42,6 +42,14 @@ export function eligible(state: ConversationState, clock: TurnDeadlineClock, inp
     preview.remainingActiveMs + extra <= preview.remainingWallMs
 }
 
+export function extensionStatus(
+  state: ConversationState, clock: TurnDeadlineClock, saved: NonNullable<TurnDeadlineClock["extension"]>, now: number,
+) {
+  if (saved.grant) return "granted"
+  if (saved.decline) return "declined"
+  return eligible(state, clock, saved, now) ? "pending" : "unavailable"
+}
+
 interface Ruling { owner: string; action: "grant" | "decline" }
 
 function decided(saved: TurnDeadlineClock["extension"]): saved is NonNullable<TurnDeadlineClock["extension"]> & ({ grant: object } | { decline: object }) {
