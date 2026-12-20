@@ -23,12 +23,16 @@ async function podman(args: string[]) {
   return stdout.trim()
 }
 
-// Discovery remains stopped and inert. Only the separately gated offline probe is runnable.
-export async function withOfflineImage(check: (executionID: string, digest: string,
-  create: (generation: string) => Promise<string>) => Promise<void>, probe: boolean | "supervised" = false) {
+function requireFixture(probe: boolean | "supervised") {
   const enabled = probe === "supervised" ? process.env.ABOITEAU_PODMAN_SUPERVISOR :
     probe ? process.env.ABOITEAU_PODMAN_LIMITS : process.env.ABOITEAU_PODMAN_FIXTURE
   if (enabled !== "1") throw new Error("Hosted fixture disabled")
+}
+
+// Discovery remains stopped and inert. Only the separately gated offline probe is runnable.
+export async function withOfflineImage(check: (executionID: string, digest: string,
+  create: (generation: string) => Promise<string>) => Promise<void>, probe: boolean | "supervised" = false) {
+  requireFixture(probe)
   await requireRootlessPodman()
   const executionID = randomUUID()
   const reference = `localhost/aboiteau-${executionID}:test`
