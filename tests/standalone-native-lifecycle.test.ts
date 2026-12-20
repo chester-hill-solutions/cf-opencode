@@ -7,7 +7,7 @@ import { SESSION_OWNER_KEY, EMBEDDED_MARKER } from "../src/conversation/session-
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import { openStandaloneConversationStorage, provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { createNativeStoragePorts } from "../scripts/standalone-native-storage"
-import { podmanObservation, readRootlessPodman } from "../scripts/standalone-podman-discovery"
+import { AmbiguousPodmanInventory, podmanObservation, readRootlessPodman, singlePodmanID } from "../scripts/standalone-podman-discovery"
 import { expect, test } from "bun:test"
 import { createStandaloneNativeLifecycle, PODMAN_CREATE_INTENT } from "../scripts/standalone-native-lifecycle"
 import type { ConversationState } from "../src/state"
@@ -179,6 +179,16 @@ test("stale ownership, changed intent, retirement or missing evidence cannot ado
   })
 })
 
+test("only distinct complete Podman IDs establish ambiguous inventory", () => {
+  const id = candidate.containerID
+  expect(singlePodmanID(id)).toBe(id)
+  expect(() => singlePodmanID(id + "\n" + "d".repeat(64))).toThrow(AmbiguousPodmanInventory)
+  for (const invalid of [id, "partial"]) {
+    expect(() => singlePodmanID(id + "\n" + invalid)).toThrow()
+    expect(() => singlePodmanID(id + "\n" + invalid)).not.toThrow(AmbiguousPodmanInventory)
+  }
+})
+
 // Opt-in Linux observation only. No fixture containers are created or started.
 if (process.env.ABOITEAU_PODMAN_READ_ONLY === "1") test("rootless Podman: an absent job stays quarantined", async () => {
   await withReopenedIntent(async storage => {
@@ -203,9 +213,15 @@ if (process.env.ABOITEAU_PODMAN_FIXTURE === "1") test("rootless Podman: stopped 
       const containerID = await create(pinned.generation)
       expect(await lookup()).toEqual({ status: "observed", containerID })
       expect(await create("2")).not.toBe(containerID)
-      expect(await lookup()).toEqual({ status: "quarantined" })
+      let observedError: unknown
+      const ambiguous = await lifecycle.discoverNativeCreate(async id => {
+        try { return await readRootlessPodman(id) }
+        catch (error) { observedError = error; throw error }
+      })
+      expect(ambiguous).toEqual({ status: "quarantined" })
+      expect(observedError).toBeInstanceOf(AmbiguousPodmanInventory)
       expect(await storage.get(PODMAN_CREATE_INTENT)).toEqual(pinned)
-      console.log("Rootless local Podman: stopped exact match observed; second generation quarantined; no start")
+      console.log("Rootless local Podman: stopped exact match observed; second generation quarantined; no start; distinct full IDs confirmed")
     }, pinned)
   })
 }, 60_000)
