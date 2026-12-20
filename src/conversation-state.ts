@@ -94,7 +94,7 @@ export interface BudgetReservation {
   reservationID: string
   /** UTC day assigned by Settings when the hold was first granted. */
   date?: string
-  /** Dated queue grant. A cancelled grant is release-only, even after eviction. */
+  /** Queue identity from proposal through grant. A cancelled hold is release-only, even after eviction. */
   queueID?: string
   cancelled?: true
   /** True once the provider request may have been sent. */

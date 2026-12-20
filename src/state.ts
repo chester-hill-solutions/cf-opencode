@@ -323,10 +323,11 @@ export class ConversationStore {
    * Persist a proposal before contacting Settings. Retries reuse the current
    * ID, while a possibly dispatched reservation is never replaced.
    */
-  async ensureBudgetReservation(proposedID: string): Promise<BudgetReservation> {
+  async ensureBudgetReservation(proposedID: string, queueID?: string): Promise<BudgetReservation> {
     return this.transact((state) => {
+      if (queueID !== undefined && state.queue?.[0]?.id !== queueID) throw new Error("queued admission withdrawn")
       if (state.budgetReservation) return { result: state.budgetReservation }
-      const reservation = { reservationID: proposedID, dispatched: false }
+      const reservation = { reservationID: proposedID, dispatched: false, queueID }
       return { next: { ...state, budgetReservation: reservation }, result: reservation }
     })
   }
@@ -338,7 +339,8 @@ export class ConversationStore {
       if (!reservation || reservation.reservationID !== reservationID || reservation.dispatched !== false) {
         return { result: false }
       }
-      if (reservation.cancelled) return { result: false }
+      // A late grant may date its own withdrawn proposal for release only.
+      if (reservation.cancelled && (!queueID || reservation.queueID !== queueID || reservation.date)) return { result: false }
       if (reservation.date === date && reservation.queueID === queueID) return { result: true }
       return {
         next: { ...state, budgetReservation: { ...reservation, date, queueID } },
