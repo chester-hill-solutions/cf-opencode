@@ -78,7 +78,17 @@ async function post(actor: Authority, suffix: string, body: object, status = 200
 async function reserve(actor: Authority) {
   const reservationID = "original-operation"
   const { conversationID } = actor
-  const response = await post(actor, "/reserve", { conversationID, reservationID, costUSD: 0.1 })
+  const response = await actor.settings.fetch("https://settings/usage/reserve", {
+    method: "POST", body: JSON.stringify({ conversationID, reservationID, costUSD: 0.1 }),
+  })
+  if (response.status === 429) {
+    const refusal = await response.json() as { code: string; reservedUSD: number; budgetUSD: number }
+    if (refusal.code !== "budget_exceeded" || refusal.reservedUSD !== 0.1 || refusal.budgetUSD !== 0.1) {
+      throw new Error("Expected the final allocation to be held")
+    }
+    return undefined
+  }
+  if (!response.ok) throw new Error("Unexpected reservation response")
   const grant = await response.json() as { date: string; reservationID: string; ok: boolean }
   if (grant.ok !== true || grant.reservationID !== reservationID || !/^\d{4}-\d\d-\d\d$/.test(grant.date)) {
     throw new Error("Invalid Settings grant")
@@ -157,29 +167,55 @@ async function raceLateUsage(actor: Authority, owner: ReleaseUsageInput) {
   await actor.restart()
 }
 
+export const allocationReceipt = [
+  { date: "2026-12-16", phase: "settled", costUSD: 0.01, heldUSD: 0 },
+  { date: "2026-12-16", phase: "held", costUSD: null, heldUSD: 0.1 },
+]
+
+async function contend(a: Authority, b: Authority) {
+  if (a.conversationID === b.conversationID) throw new Error("Expected distinct conversations")
+  const [left, right] = await Promise.all([reserve(a), reserve(b)])
+  if (left && !right) return { first: a, loser: b, owner: left }
+  if (right && !left) return { first: b, loser: a, owner: right }
+  throw new Error("Expected exactly one final allocation")
+}
+
 // Adapter qualification only. Generation fencing belongs before /usage: the
 // Settings report has no generation. A duplicate is not proof of that fence.
-export async function exerciseAccounting(open: (name: string, key: string) => Promise<Authority>) {
-  const connect = (tenantID: string) => {
+export async function exerciseAccounting(
+  open: (name: string, key: string) => Promise<Authority>, advance: (at: Date) => void,
+) {
+  const connect = (tenantID: string, name: string) => {
     const agent = { tenantID, agentID: "default" }
-    return open(agentSettingsName(agent), conversationKey(agent, localName))
+    return open(agentSettingsName(agent), conversationKey(agent, name))
   }
-  const first = await connect("oracle-a")
-  const other = await connect("oracle-b")
-  const owner = await reserve(first)
+  const a = await connect("oracle-a", localName)
+  const b = await connect("oracle-a", localName + ":second")
+  const { first, loser, owner } = await contend(a, b)
+  const other = await connect("oracle-b", first === a ? localName : localName + ":second")
   const pending = await reserve(other)
+  if (!pending) throw new Error("Sibling scope lost its independent balance")
   await replay(other, pending.date, "unknown")
+  const liability = await other.rows()
+  advance(new Date("2026-12-17T00:01:00Z"))
+  await first.restart()
+  if (new Date().toISOString().slice(0, 10) !== "2026-12-17") throw new Error("Expected UTC rollover")
+  const held = await first.rows()
+  qualificationLedger(held, owner, "held")
+  if (await reserve(loser)) throw new Error("Rollover admitted another conversation")
+  assertNoAccountingWrite(held, await first.rows())
   await replay(first, owner.date, "lost")
   await first.restart()
   qualificationLedger(await first.rows(), owner, "reported")
   await replay(first, owner.date, "retry")
   const before = await first.rows()
-  await post(first, "/release", { ...owner, date: "2000-01-01" }, 409)
+  await post(first, "/release", { ...owner, date: "2026-12-17" }, 409)
   assertNoAccountingWrite(before, await first.rows())
   qualificationLedger(before, owner, "reported")
   await post(first, "/release", owner)
   await raceLateUsage(first, owner)
   await other.restart()
+  assertNoAccountingWrite(liability, await other.rows())
   return [
     qualificationLedger(await first.rows(), owner, "settled"),
     qualificationLedger(await other.rows(), pending, "held"),

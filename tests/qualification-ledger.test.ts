@@ -13,7 +13,7 @@ import { conversationKey } from "../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../src/vault"
 import { usageLogResponse } from "../test/helpers/usage-log"
 import { input } from "./fixtures/fetch-session"
-import { assertNoAccountingWrite, exerciseAccounting, qualificationLedger } from "../test/helpers/qualification-ledger"
+import { allocationReceipt, assertNoAccountingWrite, exerciseAccounting, qualificationLedger } from "../test/helpers/qualification-ledger"
 
 async function sqliteAuthority(directory: string, stores: Set<StandaloneConversationStorage>,
   name: string, dailyBudgetUSD: number) {
@@ -49,19 +49,26 @@ test("qualifies shared Settings transitions over scoped SQLite through close/reo
   const stores = new Set<StandaloneConversationStorage>()
   try {
     await provisionStandaloneConversationStorage(directory)
-    const receipt = await exerciseAccounting(async (name, conversationID) => ({
-      ...await sqliteAuthority(directory, stores, name, 1),
-      conversationID,
-      async withStorage(run) {
-        const conversation = await openStandaloneConversationStorage(directory, conversationID)
-        try { await run(conversation.storage) } finally { await conversation.close() }
-      },
-    }))
-    expect(receipt).toMatchObject([
-      { phase: "settled", costUSD: 0.01, heldUSD: 0 },
-      { phase: "held", costUSD: null, heldUSD: 0.1 },
-    ])
+    setSystemTime(started)
+    const scopes = new Map<string, Awaited<ReturnType<typeof sqliteAuthority>>>()
+    const receipt = await exerciseAccounting(async (name, conversationID) => {
+      let scope = scopes.get(name)
+      if (!scope) {
+        scope = await sqliteAuthority(directory, stores, name, 0.1)
+        scopes.set(name, scope)
+      }
+      return {
+        ...scope,
+        conversationID,
+        async withStorage(run) {
+          const conversation = await openStandaloneConversationStorage(directory, conversationID)
+          try { await run(conversation.storage) } finally { await conversation.close() }
+        },
+      }
+    }, at => setSystemTime(at))
+    expect(receipt).toEqual(allocationReceipt)
   } finally {
+    setSystemTime()
     for (const store of stores) await store.close()
     await rm(directory, { recursive: true, force: true })
   }
