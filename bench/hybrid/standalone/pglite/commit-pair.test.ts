@@ -117,14 +117,14 @@ for (const [name, open, failure] of [
         dispatches.push(result.wake)
         return result
       })
-      const expected = (generation: number, committed: boolean) => ({
-        generation, state: committed ? stateOf(original) : null, wake: committed ? original.wake : null,
+      const expected = (generation: number, committed?: typeof original) => ({
+        generation, state: committed ? stateOf(committed) : null, wake: committed?.wake ?? null,
       })
-      const reopen = async (generation: number, committed: boolean) => {
+      const reopen = async (generation: number, committed?: typeof original) => {
         await db?.close()
         db = await open(root, false)
         expect(await db.read(scope)).toEqual(expected(generation, committed))
-        expect(await db.read(other)).toEqual(expected(9, false))
+        expect(await db.read(other)).toEqual(expected(9))
         return db
       }
       for (const rejectCommit of [true, false]) {
@@ -149,7 +149,7 @@ for (const [name, open, failure] of [
         } else {
           expect(await pending).toEqual({ state: stateOf(original), wake: original.wake })
         }
-        db = await reopen(1, !rejectCommit)
+        db = await reopen(1, rejectCommit ? undefined : original)
       }
       const delayed = {
         expected: 1, value: replacement, rejectCommit: false,
@@ -157,9 +157,16 @@ for (const [name, open, failure] of [
       }
       await db.rotate()
       await expect(submit(db, delayed)).rejects.toThrow("stale generation")
-      await reopen(2, true)
+      const successor = await reopen(2, original)
+      await expect(submit(successor, delayed)).rejects.toThrow("stale generation")
       expect(receipts).toEqual([original.receipt])
       expect(dispatches).toEqual([original.wake])
+      const current = await reopen(2, original)
+      await submit(current, { ...delayed, expected: 2, async beforeCommit() {} })
+      await expect(submit(current, { ...delayed, value: original })).rejects.toThrow("stale generation")
+      await reopen(2, replacement)
+      expect(receipts).toEqual([original.receipt, replacement.receipt])
+      expect(dispatches).toEqual([original.wake, replacement.wake])
     } finally {
       await db?.close()
       await rm(root, { recursive: true, force: true })

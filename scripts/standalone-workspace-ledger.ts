@@ -266,7 +266,7 @@ function validKey(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 4096 && !value.includes("\0") && !hasReservedLedgerPrefix(value)
 }
 
-function encodeValue(value: unknown): string {
+export function encodeLedgerValue(value: unknown): string {
   const serialized = JSON.stringify(value)
   if (serialized === undefined) throw new TypeError("Standalone ledger values must be JSON serializable")
   return serialized
@@ -543,7 +543,7 @@ export async function openStandaloneWorkspaceLedger(
       async put(key: string, value: unknown): Promise<void> {
         if (!active) throw new Error("Standalone ledger transaction has ended")
         if (!validKey(key)) throw new TypeError("Standalone ledger key is invalid")
-        const serialized = encodeValue(value)
+        const serialized = encodeLedgerValue(value)
         mutated = true
         db.query("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, serialized)
       },

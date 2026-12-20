@@ -1,5 +1,6 @@
 import { deferForeignKeyFailure, initializePair, scope } from "./pair-store"
 import { PGlite, type Transaction } from "@electric-sql/pglite"
+import { encodeLedgerValue } from "../../../../scripts/standalone-workspace-ledger"
 import type { StandaloneConversationTransaction as KV } from "../../../../scripts/standalone-conversation-storage"
 
 // Parent waits for child death before reopen; no directory lock here.
@@ -24,7 +25,7 @@ export function postgresKV(tx: Transaction, scope: string): KV {
     },
     async put(key, value) {
       await tx.query(`INSERT INTO kv(scope,key,value) VALUES ($1,$2,$3)
-        ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value`, [scope, key, JSON.stringify(value)])
+        ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value`, [scope, key, encodeLedgerValue(value)])
     },
     async delete(key) {
       const result = await tx.query("DELETE FROM kv WHERE scope=$1 AND key=$2", [scope, key])
