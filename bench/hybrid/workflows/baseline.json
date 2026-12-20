@@ -78,7 +78,7 @@
     "src/provider-channel/routes.ts": "dbaff096e657386d80748f70",
     "src/provider-channel/modes.ts": "832326dc884cf6dca075731c",
     "src/conversation/workspace-github-ci.ts": "c28540d659e39d240e7f648e",
-    "src/conversation/workspace-check-dispatcher.ts": "d2365166e4b50e6596fdb540",
+    "src/conversation/workspace-check-dispatcher.ts": "91b7300b7fd112cb5578e39d",
     "src/agent-credential-consent-route.ts": "4e8046fb3835c58c7acf0d5e",
     "src/agent-credential-consent.ts": "650d669be9d07cd1debee736"
   },
