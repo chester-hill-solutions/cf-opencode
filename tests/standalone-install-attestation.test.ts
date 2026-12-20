@@ -651,6 +651,14 @@ async function seedState(root: string) {
   }
 }
 
+async function expectSelected(root: string, pointer: string, bundle: FixtureBundle) {
+  const target = "releases/" + bundle.manifest.version
+  expect(await readlink(join(root, pointer))).toBe(target)
+  const release = join(root, target)
+  expect(await readFile(join(release, "manifest.json"), "utf8")).toBe(bundle.manifestText)
+  expect(await verifyBundle(release)).toEqual(bundle.manifest)
+}
+
 async function captureSelection(root: string, current: FixtureBundle, previous?: FixtureBundle) {
   const selected = [{ pointer: "current", bundle: current }]
   if (previous) selected.push({ pointer: "previous", bundle: previous })
@@ -663,13 +671,7 @@ async function captureSelection(root: string, current: FixtureBundle, previous?:
   return async () => {
     expect(await inodes()).toEqual(before)
     if (!previous) await expect(lstat(join(root, "previous"))).rejects.toHaveProperty("code", "ENOENT")
-    for (const { pointer, bundle } of selected) {
-      const target = "releases/" + bundle.manifest.version
-      expect(await readlink(join(root, pointer))).toBe(target)
-      const release = join(root, target)
-      expect(await readFile(join(release, "manifest.json"), "utf8")).toBe(bundle.manifestText)
-      expect(await verifyBundle(release)).toEqual(bundle.manifest)
-    }
+    for (const { pointer, bundle } of selected) await expectSelected(root, pointer, bundle)
   }
 }
 
@@ -705,16 +707,21 @@ test("attested CLI refuses different signed contents under an installed version 
   await expectStateUnchanged()
 }, 30000)
 
-test("attested CLI upgrades during signer overlap and refuses a newer release from the revoked signer", async () => {
-  const binaryBytes = await readFile(process.execPath)
+async function stageUpgrade(binaryBytes: Uint8Array) {
   const original = await makeBundle({ binaryBytes, version: "0.1.0", signer: "issuer" })
   const upgrade = await makeBundle({ binaryBytes, version: "0.2.0", signer: "rotation" })
-  const newer = await makeBundle({ binaryBytes, version: "0.3.0", signer: "issuer" })
   const side = await sandbox()
   const root = join(side, "root")
   const trust = join(side, "release-trust.json")
   const first = await stageInstaller(root, original, trust)
   const second = await stageInstaller(root, upgrade, trust)
+  return { root, trust, original, upgrade, first, second }
+}
+
+test("attested CLI upgrades during signer overlap and refuses a newer release from the revoked signer", async () => {
+  const binaryBytes = await readFile(process.execPath)
+  const { root, trust, original, upgrade, first, second } = await stageUpgrade(binaryBytes)
+  const newer = await makeBundle({ binaryBytes, version: "0.3.0", signer: "issuer" })
   const third = await stageInstaller(root, newer, trust)
 
   await writeFile(trust, JSON.stringify(original.trust), { mode: 0o600 })
@@ -747,6 +754,32 @@ test("attested CLI upgrades during signer overlap and refuses a newer release fr
   expectInstalled(await second.install(), "0.2.0", false)
   await expectUpgrade()
   await expectStateUnchanged()
+}, 60000)
+
+test("CLI rollback and reversal preserve shared state after two attested installs", async () => {
+  const { root, trust, original, upgrade, first, second } = await stageUpgrade(await readFile(process.execPath))
+  const keys = [...original.trust.keys, ...upgrade.trust.keys]
+  await writeFile(trust, JSON.stringify({ schemaVersion: 1, keys }), { mode: 0o600 })
+  await first.verify(issuerKeyId)
+  expectInstalled(await first.install(), "0.1.0", true)
+  const expectStateUnchanged = await seedState(root)
+  await second.verify(rotationKeyId)
+  expectInstalled(await second.install(), "0.2.0", true)
+  await expectSelected(root, "current", upgrade)
+  await expectSelected(root, "previous", original)
+  await expectStateUnchanged()
+
+  const executable = join(root, "current/bin/aboiteau")
+  for (const [from, to] of [[upgrade, original], [original, upgrade]] as const) {
+    const result = await releaseCli(["rollback", root], executable, from.manifest.version)
+    expect(result).toMatchObject({ exit: 0, err: "" })
+    expect(JSON.parse(result.out)).toEqual({ ok: true })
+    await expectSelected(root, "current", to)
+    await expectSelected(root, "previous", from)
+    await expectStateUnchanged()
+  }
+  const reopened = await openStandaloneConversationStorage(join(root, "state"), "fixture")
+  try { expect(await reopened.storage.get("cursor")).toBe(17) } finally { await reopened.close() }
 }, 60000)
 
 test("signed documented bundles still activate through the release lifecycle", async () => {
