@@ -235,7 +235,7 @@ export async function startPortableAgentHost(root: string, options: PortableAgen
   try {
     providerProxy = await localProviderProxy(root, alias, options.providerDispatch)
     const provider = providerProxy
-    gitProxy = localGitProxy(root)
+    gitProxy = localGitProxy(root, options.providerDispatch)
     const git = gitProxy
     const gitGrant = await createGitProxyGrant(conversationID, gitOperation,
       gitRepository === undefined ? {} : { repository: gitRepository })
