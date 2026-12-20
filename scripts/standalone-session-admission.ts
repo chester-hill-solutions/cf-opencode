@@ -10,7 +10,7 @@ import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
   AdmissionStore, providerDispatch, type StandaloneProviderDispatch, currentWake, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
-  retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
+  recoverObservation, retryAdmission, startupWakes, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
@@ -288,7 +288,7 @@ async function activeOwnerSnapshot(
   const state = await store.get()
   const reservationID = state.budgetReservation?.reservationID
   const turn = state.turns?.find(candidate => candidate.id === state.turnID)
-  if (!activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
+  if (turn?.cancellation?.requested || !activeDispatchedOwner(state, identity.sessionID, reservationID, turn) || !reservationID) return undefined
   return { state, operationID: dispatchedWorkspaceOperation(state, identity), reservationID }
 }
 
@@ -575,17 +575,14 @@ async function createSessionHost(
   // spinning, and a pump that settles consumes it.
   const observationWake = async (due: StandaloneSessionWake): Promise<boolean> => {
     if (!observer) return false
-    if (due.kind === "turn:observe") {
-      if (admissions.active) return false
-      const decision = await prepareObservation(storage, due, (id, signal) => options.openCode.context(id, { signal }), shutdown.signal)
-      if (decision !== "observe") return decision !== "stale"
-      if (!await hasPersistedObservationOwner(storage, store)) {
-        await sessionJobs.acknowledge(due.kind, due.token)
-        return false
-      }
+    if (admissions.active) return false
+    if (due.kind === "recovery:wake") return recoverObservation(storage, due)
+    const decision = await prepareObservation(storage, due, (id, signal) => options.openCode.context(id, { signal }), shutdown.signal)
+    if (decision !== "observe") return decision !== "stale"
+    if (!await hasPersistedObservationOwner(storage, store)) {
+      await sessionJobs.acknowledge(due.kind, due.token)
+      return false
     }
-    // Stale-admission recovery belongs to a dispatcher, not to observation.
-    if (due.kind === "recovery:wake" && !(await store.get()).budgetReservation?.dispatched) return false
     const progressed = await observe()
     if (progressed) await sessionJobs.acknowledge(due.kind, due.token)
     else await storage.transaction(async tx => {
