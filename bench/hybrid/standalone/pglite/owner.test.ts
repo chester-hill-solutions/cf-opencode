@@ -171,3 +171,26 @@ test.skipIf(process.platform !== "linux")("PGlite: one writer, interrupted upgra
     })).rejects.toThrow("Unsupported schema")
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 90_000)
+
+test.skipIf(process.platform !== "linux")("PGlite: reconcile a committed but unacknowledged receipt and wake after owner loss", async () => {
+  const root = mkdtempSync("/tmp/port-journal-")
+  const marker = crypto.randomUUID()
+  writeFileSync(root + "/marker", marker, { flag: "wx", mode: 0o600 })
+  const child = start(root, "ambiguous", script)
+  try {
+    expect(await child.next()).toEqual({ ready: true })
+    writeFileSync(root + "/go", "", { flag: "wx", mode: 0o600 })
+    const committed = await child.next()
+    expect(committed).toEqual({ committed: true, pid: expect.any(Number) })
+    expect(await child.stop()).toBe("SIGKILL")
+
+    // The successor discovers the missed wake from storage alone. Reopening
+    // again must yield the same one pair, including the untouched peer scope.
+    const expected = pair(Number(committed.pid))
+    await locked(root, marker, false, db => verifyPair(db, 1, expected))
+    await locked(root, marker, false, db => verifyPair(db, 1, expected))
+  } finally {
+    await child.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 90_000)
