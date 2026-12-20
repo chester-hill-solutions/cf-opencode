@@ -152,6 +152,8 @@ function buildGaps(
   counts: InvalidCounts,
 ): AccountabilityGap[] {
   const gaps = missingSettings(input, range)
+  gaps.push(...missingDecisionEvidence(input, range))
+  gaps.push(...filteredPolicyEvidence(input, range))
   const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
   const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
   const conversationTruncated = Array.isArray(input.conversation.truncated) ? input.conversation.truncated : []
@@ -173,6 +175,21 @@ function buildGaps(
   }
   if (gaps.length > 64) throw new AccountabilityExportError("bounds_exceeded")
   return gaps
+}
+
+function missingDecisionEvidence(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
+  if (input.conversation.decisionReceipts !== undefined) return []
+  return [{ source: "conversation", kind: "not_recorded", reasonCode: "permission_decisions_not_read",
+    from: range.from, to: range.to }]
+}
+
+function filteredPolicyEvidence(input: AccountabilityExportInput, range: TimeRange): AccountabilityGap[] {
+  const updatedAt = input.settings.policy?.updatedAt
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return []
+  if ((range.from === null || updatedAt >= new Date(range.from).getTime()) &&
+    (range.to === null || updatedAt <= new Date(range.to).getTime())) return []
+  return [{ source: "settings", kind: "not_recorded", reasonCode: "policy_snapshot_outside_range",
+    from: range.from, to: range.to }]
 }
 
 interface InvalidCounts {
@@ -317,13 +334,15 @@ function listLength(values: readonly unknown[] | undefined): number {
   return Array.isArray(values) ? values.length : 0
 }
 
-function conversationWatermark(input: AccountabilityExportInput): string {
+function conversationWatermark(input: AccountabilityExportInput, records: AccountabilityRecord[]): string {
   const conversation = input.conversation
   const phase = conversation.state.phase
   const label = typeof phase === "string" && phase.length <= 32 ? phase : "unknown"
   return [
     "state:" + label, "turns:" + listLength(conversation.state.turns),
-    "decisionReceipts:" + listLength(conversation.decisionReceipts), "checks:" + listLength(conversation.checks),
+    "decisionReceipts:" + (conversation.decisionReceipts === undefined ? "unknown" : listLength(conversation.decisionReceipts)),
+    "selectedDecisions:" + records.filter(record => record.kind === "decision.permission").length,
+    "checks:" + listLength(conversation.checks),
     "publications:" + listLength(conversation.publications), "reviewEvidence:" + listLength(conversation.reviewEvidence),
   ].join(";")
 }
@@ -357,7 +376,7 @@ async function buildSources(build: SourceBuildInput): Promise<AccountabilitySour
     {
       source: "conversation",
       scope: ctx.scope.conversationKey,
-      watermark: conversationWatermark(input),
+      watermark: conversationWatermark(input, records),
       retention: SOURCE_RETENTION.conversation,
       readAt: readAtFor(input.conversation.readAt, generatedAt),
     },
