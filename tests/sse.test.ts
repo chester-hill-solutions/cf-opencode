@@ -23,6 +23,19 @@ describe("createSseParser", () => {
     expect(messages[0]!.event).toBe("assistant")
   })
 
+  test("handles a CRLF delimiter split across chunks", () => {
+    const { messages, parse } = collect()
+    parse("event: assistant\r\ndata: hi\r")
+    parse("\n\r\n")
+    expect(messages).toEqual([{ event: "assistant", data: "hi" }])
+  })
+
+  test("joins repeated data fields with newlines", () => {
+    const { messages, parse } = collect()
+    parse("data: first\ndata: second\n\n")
+    expect(messages).toEqual([{ data: "first\nsecond" }])
+  })
+
   test("parses several frames in one chunk", () => {
     const { messages, parse } = collect()
     parse("event: assistant\ndata: {}\n\nevent: settled\ndata: {}\n\n")
