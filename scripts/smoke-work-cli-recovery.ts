@@ -26,6 +26,8 @@ const approvalID = "perm_portable_issue"
 const issueURL = "https://github.com/example/portable-fixture/issues/42"
 const issue = { title: "Check the synthetic handoff", body: "Return a bounded fixture report.", url: issueURL }
 const delegated = process.argv.includes("--delegation")
+const nativeGuest = process.argv.includes("--native-guest")
+assert.ok(!nativeGuest || delegated)
 const delegation = { version: 1, goal: issue.title, workspace: { class: "disposable" },
   context: [{ kind: "caller_note", content: issue.body }], acceptanceCriteria: ["Return the report"], policy: { actionGrants: ["edit"] } }
 const parsed = parseDelegationSubmission({ delegation, text: issue.title, idempotencyKey: "delegation-134" })
@@ -117,10 +119,12 @@ function runtimeFixture() {
     if (pathname === "/api/event") return new Response("")
     throw new Error(`Unexpected synthetic runtime request ${pathname}`)
   }
+  let provisioning: ReturnType<typeof delegationGuest> | undefined
   async function control(pathname: string): Promise<Response> {
+    if (delegated && !await allowStart.promise) throw new Error("Caller did not finish")
+    if (nativeGuest) guest = await (provisioning ??= delegationGuest())
     if (pathname === "/status") return Response.json(guest ? await guest.status() : { initialized: true })
     if (pathname === "/start") {
-      if (delegated && !await allowStart.promise) throw new Error("Caller did not finish")
       starts++
       if (guest) return Response.json(await guest.start())
       return Response.json(accountingPolicyStart)
@@ -195,7 +199,7 @@ function parseRPC(raw: string) {
 }
 
 async function waitFor<T>(label: string, read: () => Promise<T | undefined>): Promise<T> {
-  const until = Date.now() + (guest ? 60_000 : 20_000)
+  const until = Date.now() + (nativeGuest ? 60_000 : 20_000)
   for (;;) {
     const value = await read()
     if (value !== undefined) return value
@@ -305,7 +309,6 @@ const directory = await mkdtemp(join(tmpdir(), "aboiteau-portable-cli-"))
 const fixture = runtimeFixture()
 let local: LocalWorker | undefined
 try {
-  if (delegated && process.argv.includes("--native-guest")) guest = await delegationGuest()
   const gh = join(directory, "gh")
   await writeFile(gh, '#!/bin/sh\n[ "$#" -eq 5 ] && [ "$1" = issue ] && [ "$2" = view ] && [ "$3" = https://github.com/example/portable-fixture/issues/42 ] && [ "$4" = --json ] && [ "$5" = title,body,url ] && [ -z "${OPERATOR_TOKEN+x}" ] && [ "$GH_PROMPT_DISABLED" = 1 ] || exit 12\nprintf \'%s\' "$GH_FIXTURE_JSON"\n')
   await chmod(gh, 0o700)
@@ -432,6 +435,9 @@ async function verifyDelegation(origin: string, restart: () => Promise<LocalWork
   assert.equal(fixture.prompts.length, 1)
   const [message] = fixture.prompts
   assert.ok(message)
-  await guest?.verify(message)
+  if (nativeGuest) {
+    assert.ok(guest)
+    await guest.verify(message)
+  }
   console.log("Delegation: empty caller exited before startup, conflict refused, one prompt, one answer, HTTP replay after Worker restart")
 }
