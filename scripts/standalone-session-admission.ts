@@ -28,7 +28,7 @@ import {
 } from "./standalone-settings-authority"
 import { createStandaloneSessionObserver } from "./standalone-session-observer"
 import { createStandaloneNativeLifecycle, type PodmanAuthorization } from "./standalone-native-lifecycle"
-import { createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
+import { boundWorkspaceTransaction, createStandaloneWorkspaceOwnershipGate } from "./standalone-workspace-ownership"
 import type { OperatorNativeCheckGrants } from "../src/conversation/native-check-grants"
 import { OperatorNativeCheckGrants as NativeGrantStore } from "../src/conversation/native-check-grants"
 import { TurnNativeWriter } from "../src/conversation/turn-native-writer"
@@ -439,7 +439,7 @@ async function createSessionHost(
     if (state.closed) throw new Error("Standalone prompt owner retired")
   }
   let nativeJobs: NativeJobs | undefined
-  const nativeLifecycle = createStandaloneNativeLifecycle({ store, storage, handle, authorizePodman: options.authorizePodman,
+  const nativeLifecycle = createStandaloneNativeLifecycle({ store, storage, bound: boundWorkspaceTransaction(handle), authorizePodman: options.authorizePodman,
     current: () => !state.closed, pendingNativeJob: async owner => {
     const jobs = nativeJobs
     if (!jobs) return false

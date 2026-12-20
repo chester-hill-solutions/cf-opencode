@@ -1,5 +1,5 @@
 import { withOfflineImage } from "./standalone-podman-fixture"
-import { openStandaloneWorkspaceOwnership } from "../scripts/standalone-workspace-ownership"
+import { boundWorkspaceTransaction, openStandaloneWorkspaceOwnership } from "../scripts/standalone-workspace-ownership"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -86,7 +86,7 @@ async function withReopenedIntent(check: (storage: ConversationTransactionStorag
         fence: original.fence,
         transaction: (run, current, fence) => original.transaction(tx => run(tx), current, fence),
       })
-      const config = { store: { get: async () => owner }, handle: original, current: () => true }
+      const config = { store: { get: async () => owner }, bound: boundWorkspaceTransaction(original), current: () => true }
       const record = (value: typeof intent) =>
         createStandaloneNativeLifecycle({ ...config, authorizePodman: () => value }).recordNativeCreate()
       expect(await createStandaloneNativeLifecycle(config).recordNativeCreate()).toBe("disabled")
@@ -116,7 +116,7 @@ async function withReopenedIntent(check: (storage: ConversationTransactionStorag
     } finally { await original.close() }
     const reopened = await open()
     try {
-      const reader = createStandaloneNativeLifecycle({ store: { get: async () => owner }, handle: reopened,
+      const reader = createStandaloneNativeLifecycle({ store: { get: async () => owner }, bound: boundWorkspaceTransaction(reopened),
         current: () => true, authorizePodman: () => ({ ...intent, generation: String(reopened.fence.generation) }) })
       expect(await reader.recordNativeCreate()).toBe("quarantined")
       expect(await reopened.storage.get(PODMAN_CREATE_INTENT)).toEqual(intent)

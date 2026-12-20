@@ -1,6 +1,4 @@
 import { z } from "zod"
-import { requireBinding } from "./standalone-workspace-ownership"
-import type { StandaloneConversationStorage } from "./standalone-conversation-storage"
 import type { ConversationState, KeyValueStorage } from "../src/state"
 import { consistentOwner } from "../src/recovery"
 import { turnByID } from "../src/turns"
@@ -47,23 +45,23 @@ async function authorized(tx: KeyValueStorage, intent: Intent) {
 // Only the trusted host supplies the verified Stow selection and pinned plan.
 // The caller cannot choose or replace any field. Never refresh an old intent
 // from a new reader lease, even when its turn is still running.
-async function record(handle: StandaloneConversationStorage, current: () => boolean,
+type BoundTransaction = <T>(turn: Pick<Intent, "turnID" | "sessionID" | "operationID">,
+  generation: string, current: () => boolean, run: (tx: KeyValueStorage) => Promise<T>) => Promise<T>
+
+async function record(bound: BoundTransaction, current: () => boolean,
   authorize: PodmanAuthorization, intent: Intent): Promise<Recording> {
   const expected = JSON.stringify(intent)
   const valid = () => current() && JSON.stringify(createIntent.parse(authorize())) === expected
-  const fence = handle.fence
-  return handle.transaction(async tx => {
+  const { turnID, sessionID, operationID } = intent
+  return bound({ turnID, sessionID, operationID }, intent.generation, valid, async tx => {
     if (!valid() || !await authorized(tx, intent)) return "quarantined"
-    const { turnID, sessionID, operationID } = intent
-    const owner = await requireBinding(tx, fence, { turnID, sessionID, operationID })
-    if (owner.state !== "active" || intent.generation !== String(fence.generation)) return "quarantined"
     const existing = await tx.get(PODMAN_CREATE_INTENT)
     if (existing !== undefined) {
       return JSON.stringify(createIntent.parse(existing)) === expected ? "unchanged" : "quarantined"
     }
     await tx.put(PODMAN_CREATE_INTENT, intent)
     return "recorded"
-  }, valid, fence)
+  })
 }
 
 async function currentIntent(storage: ConversationTransactionStorage) {
@@ -93,7 +91,7 @@ function sameActiveOwner(current: ConversationState, observed: ConversationState
 /** Shared local fence for verified native starts and terminal turn settlement. */
 export function createStandaloneNativeLifecycle(input: {
   store: { get(): Promise<ConversationState> }
-  handle?: StandaloneConversationStorage
+  bound?: BoundTransaction
   authorizePodman?: PodmanAuthorization
   storage?: ConversationTransactionStorage
   current?(): boolean
@@ -118,12 +116,12 @@ export function createStandaloneNativeLifecycle(input: {
   }
 
   async function recordNativeCreate(): Promise<Recording> {
-    const { authorizePodman, handle, current } = input
+    const { authorizePodman, bound, current } = input
     if (!authorizePodman) return "disabled"
     try {
-      if (!handle || !current?.()) return "quarantined"
+      if (!bound || !current?.()) return "quarantined"
       const intent = createIntent.parse(authorizePodman())
-      return await withFence(() => record(handle, current, authorizePodman, intent))
+      return await withFence(() => record(bound, current, authorizePodman, intent))
     } catch { return "quarantined" }
   }
 
