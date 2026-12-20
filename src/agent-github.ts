@@ -5,8 +5,9 @@ import type { Env } from "./env"
 import { readBoundedJsonResponse } from "./http-json"
 import type { AgentRef } from "./tenancy"
 import { githubCallbackPath, githubCodePath, githubStartPath } from "./agent-github-contract"
+import type { ConsentActionMethod } from "./agent-credential-consent"
 import { agentSettingsName } from "./vault"
-import { hasWorkspacePermission } from "./workspace-permissions"
+import { hasWorkspacePermission, type WorkspacePermission } from "./workspace-permissions"
 import { parseWorkspaceRepositoryURL } from "./workspace-repository"
 
 export { githubConnectionPath, githubCodePath } from "./agent-github-contract"
@@ -31,18 +32,19 @@ type Action = { method: "GET" }
   | { method: "PUT"; expectedRevision: string; resource: string; token: string }
   | { method: "PATCH"; expectedRevision: string; reviewEvidence: boolean }
   | { method: "POST" | "DELETE"; expectedRevision: string }
+  | { method: ConsentActionMethod }
 export type GithubCommand = { authority: GithubAuthority; scope: GithubScope; action: Action }
 
+const METADATA_GITHUB_PERMISSIONS = new Map<string, WorkspacePermission>(Object.entries({
+  GET: "github.read", CALLBACK: "github.manage", START: "github.manage", PUT: "github.manage",
+  POST: "github.inspect", DELETE: "github.disconnect",
+  CONSENT_REQUEST: "github.inspect", CONSENT_USE: "github.inspect",
+  CONSENT_STATUS: "github.read", CONSENT_RELEASE: "github.read",
+  CONSENT_LIST: "github.manage", CONSENT_DECISION: "github.manage", CONSENT_REVOKE: "github.manage",
+} as const))
+
 function metadataGithubPermission(method: string) {
-  switch (method) {
-    case "GET": return "github.read"
-    case "CALLBACK":
-    case "START":
-    case "PUT": return "github.manage"
-    case "POST": return "github.inspect"
-    case "DELETE": return "github.disconnect"
-    default: return undefined
-  }
+  return METADATA_GITHUB_PERMISSIONS.get(method)
 }
 
 function codeGithubPermission(method: string) {
@@ -136,6 +138,20 @@ function send(env: Env, { sessionID, userID, binding }: Session,
   const authority = { userID, sessionID, home, agentScope, expiresAt: Date.now() + 30_000 }
   return env.SETTINGS.getByName(githubBrokerPrefix + agentSettingsName(agent)).fetch(command.scope === "code" ? githubCodeBrokerURL : githubBrokerURL, {
     method: "POST", body: JSON.stringify({ ...command, authority } satisfies GithubCommand),
+  })
+}
+
+/** Re-read the live session, binding and workspace role for a consent action. */
+export async function currentGithubConsentAccess(
+  env: Env,
+  agent: AgentRef,
+  authority: GithubAuthority,
+  method: ConsentActionMethod,
+): Promise<boolean> {
+  return currentGithubAccess(env, agent, {
+    authority,
+    scope: "metadata",
+    action: { method },
   })
 }
 

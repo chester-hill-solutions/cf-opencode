@@ -8,6 +8,9 @@ type Group = [workflow: string, file: string, anchor: string, verbs: string, pat
 const groups: Group[] = [
   ["agent", "conversation/agent-tools", "AGENT_TRIAGE_PATH", "POST", "/api/agent/triage /api/agent/code-chat /api/agent/commit"],
   ["agentPublish", "conversation/agent-tools", "AGENT_PUBLISH_PATH", "POST", "/api/agent/publish"],
+  ["credentials", "conversation/agent-tools", "AGENT_CREDENTIAL_CONSENT_PATH", "POST", "/api/agent/credential-consent"],
+  ["credentials", "agent-credential-consent-route", "githubConsentPath", "GET", "/api/agent/credential-consents"],
+  ["credentials", "agent-credential-consent-route", "githubConsentDecisionPath", "POST", "/api/agent/credential-consents/decision"],
   ["credentials", "conversation/agent-tools", "AGENT_CREDENTIAL_USE_PATH", "POST", "/api/agent/credential-use"],
   ["files", "conversation/workspace-access", "WORKSPACE_STATUS_AGENT_PATH", "POST", "/api/agent/workspace-status"],
   ["account", "workspace-access-ingress", "workspaceConnectPage", "GET POST", "/connect/workspace/:key/:turn"],
@@ -86,6 +89,7 @@ const groups: Group[] = [
 // Only freeze discriminators, never full handler bodies. Changes to methods,
 // path assembly, binding constants or matching grammar require a new review.
 const dependencies = [
+  "agent-credential-consent",
   "index", "fetch-router", "conversation", "slack-workspace-commands", "slack-commands", "conversation/slack-adapter", "branch-status-app", "mcp", "branch-mcp", "request-middleware", "workspace-access", "ticket-intake", "harness-feedback-contract", "work-run-transfer", "agent-github-contract", "agent-preferences",
   "conversation/workspace-project-setup-routes", "workspace-project-setup-report", "workspace-offline-setup-report", "workspace-review",
   "workspace-review-changes", "workspace-source-checkpoint", "workspace-check-request", "workspace-github-ci",

@@ -1,7 +1,7 @@
 {
   "basis": "4a10bf70a1f788ccd73ad7c59ccd9500f4312130",
   "routing": {
-    "src/conversation/agent-tools.ts": "30663cb30e9ac4575022886b",
+    "src/conversation/agent-tools.ts": "bebb0ee11ae98c3ee5a9b9a8",
     "src/conversation/workspace-access.ts": "488163d4089bfe19c7b5f16c",
     "src/workspace-access-ingress.ts": "f39c1f02c6451046a2866081",
     "src/harness-feedback-routes.ts": "c4432a9297ea31832f28bc7c",
@@ -21,11 +21,11 @@
     "src/api-key-routes.ts": "2a661562deee926df63ed33b",
     "src/work-run-transfer-route.ts": "e46f5a7d81933984dc511abe",
     "src/workspace-team-route.ts": "8e1824e49eb49573d5f6f830",
-    "src/browser-work-scope.ts": "64f388069b9e03712b377554",
+    "src/browser-work-scope.ts": "6102878e8a9b968bd6956f17",
     "src/api-key-http.ts": "b43d6392f53d0300b9beb305",
     "src/agent-provider-route.ts": "2871d060578931316f73f647",
     "src/provider-channel/keys.ts": "4755aca9234d8e7fb7008413",
-    "src/agent-github.ts": "69b475aac6f475389ff6c565",
+    "src/agent-github.ts": "bec8013a099cbd5867181f47",
     "src/objective-route.ts": "c32772020676c68f926f9ddb",
     "src/slack-ingress.ts": "8ab67154d10ac4d5fba3c7e0",
     "src/index-messages.ts": "f47c191bf162e7a36db91ebe",
@@ -42,7 +42,7 @@
     "src/conversation/source-checkpoint.ts": "a55804bbe34cf2bfe2290d7c",
     "src/workspace-check-collector.ts": "29d61f78ccbb1c028deb7073",
     "src/workspace-project-setup-ingress.ts": "77ac1aa93fa9803746e7d884",
-    "src/index.ts": "4ecdf3252ea524b823d7e670",
+    "src/index.ts": "52a0fdc8b6d13b29bef5eb2e",
     "src/fetch-router.ts": "858da80a44398feb19d71849",
     "src/conversation.ts": "559b8d421a153bcff91e974f",
     "src/slack-workspace-commands.ts": "74684d0303c2fd1137de64b6",
@@ -74,11 +74,13 @@
     "src/workspace-features.ts": "3ce9a47fab0f449ec622379f",
     "src/worker-routes.ts": "0a650780383a3798a9d06762",
     "src/agent-name-route.ts": "95066d55a3a35591094b1b9f",
-    "src/agent-tool-route.ts": "088f06c0d35b045fe468a58b",
+    "src/agent-tool-route.ts": "2f72226d8ab3a8175a7f619f",
     "src/provider-channel/routes.ts": "dbaff096e657386d80748f70",
     "src/provider-channel/modes.ts": "832326dc884cf6dca075731c",
     "src/conversation/workspace-github-ci.ts": "c28540d659e39d240e7f648e",
-    "src/conversation/workspace-check-dispatcher.ts": "d2365166e4b50e6596fdb540"
+    "src/conversation/workspace-check-dispatcher.ts": "d2365166e4b50e6596fdb540",
+    "src/agent-credential-consent-route.ts": "e05eb210a2b2cb0612cc6844",
+    "src/agent-credential-consent.ts": "04314955e4c707008fe8a06e"
   },
   "obligations": {
     "delegate": "bc112e53174dca8b369c069f",
@@ -132,6 +134,6 @@
     "files": "15be740e6819c7a1929de372",
     "native": "a69a2fa59c41d1df1a9aa9ea",
     "agent": "5c159c9be9244bed2db4cbac",
-    "credentials": "1802bf54e122c2245e8d7d63"
+    "credentials": "e57a4028cfdb23f232315ba1"
   }
 }
