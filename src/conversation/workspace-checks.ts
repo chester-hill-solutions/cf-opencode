@@ -609,9 +609,10 @@ export class ConversationWorkspaceChecks {
     const customMetadata = await this.sourceMetadata(intent, digest, { sourceFormat: WORKSPACE_CHECK_STREAM_FORMAT, sourceBytes: String(bytes) })
     const fixed = this.options.fixedLengthStream(encryptedLength(bytes))
     const abort = new AbortController()
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)])
+    // A completed export must not keep the object alive until the upload deadline.
+    const timer = setTimeout(() => abort.abort(), WORKSPACE_CHECK_EXPORT_TIMEOUT_MS)
     try {
-      const piping = body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal })
+      const piping = body.pipeThrough(verified).pipeThrough(encryptTransform(key)).pipeTo(fixed.writable, { signal: abort.signal })
       const storing = this.options.bucket.put(this.sourceKey(intent.requestID), fixed.readable, { customMetadata, onlyIf: { etagDoesNotMatch: "*" } })
         .then(result => { if (!result) throw new Error("source already exists") })
       await Promise.all([piping, storing])
@@ -620,7 +621,7 @@ export class ConversationWorkspaceChecks {
     } catch {
       abort.abort()
       return this.recoverUpload(intent, digest, observer)
-    }
+    } finally { clearTimeout(timer) }
   }
 
   private async recoverUpload(intent: WorkspaceCheckIntent, digest: string, observer?: WorkspaceCheckSourceObserver) {

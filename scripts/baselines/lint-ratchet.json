@@ -244,8 +244,6 @@
       "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#3",
       "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#4",
-      "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#5",
-      "test/workspace-check-dispatch.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#6",
       "test/workspace-checks.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#1",
       "test/workspace-checks.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#2",
       "test/workspace-checks.test.ts:@typescript-eslint/no-non-null-assertion:Forbidden non-null assertion.#3",

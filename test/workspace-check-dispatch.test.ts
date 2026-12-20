@@ -1,3 +1,4 @@
+import { completion, hash } from "./helpers/check-completion"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test"
 import worker from "../src/index"
@@ -7,7 +8,7 @@ import { ConversationStore } from "../src/state"
 import { WORKSPACE_BASE_CHECK_HEAD_PATH, WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } from "../src/workspace-check-snapshot"
 import { checkedSource } from "./helpers/checked-source"
 import { parseWorkspaceCheckCollectorClaim, parseWorkspaceCheckExecution, type WorkspaceCheckCollectorClaim } from "../src/workspace-check-dispatch"
-import { workspaceCheckRequestFrom, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt } from "../src/workspace-check"
+import type { WorkspaceCheckIntent } from "../src/workspace-check"
 import type { WorkspaceReview } from "../src/workspace-review"
 import { WORKSPACE_OFFLINE_SETUP_ARGV } from "../src/workspace-offline-setup"
 import { parseWorkspacePatch } from "../src/workspace-patch"
@@ -28,8 +29,6 @@ const imageID = `sha256:${"1".repeat(64)}`
 const channel = "CARFINTEST"
 const config = { CHECK_COLLECTOR_TOKEN: token, CHECK_COLLECTOR_ID: collectorID, CHECK_RUNNER_IMAGE_ID: imageID, CHECK_RUNNER_PLATFORM: "linux/amd64", CHECK_RUNNER_TIMEOUT_MS: "1000", CHECK_SLACK_CHANNEL_ID: channel }
 const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" }
-const enc = new TextEncoder()
-async function hash(value: string): Promise<string> { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(value)))].map(byte => byte.toString(16).padStart(2, "0")).join("") }
 function api(path: string, method = "GET", body?: unknown, auth = headers, extra: Partial<Env> = {}) {
   return worker.fetch(new Request(`https://harness.test/api/check-collector/${path}`, { method, headers: auth,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), { ...env, ...config, ...extra } as Env, { waitUntil() {} } as unknown as ExecutionContext)
@@ -83,19 +82,6 @@ async function claim(key: string, claimRequestID = crypto.randomUUID()): Promise
   expect(result.status).toBe(200)
   return parseWorkspaceCheckCollectorClaim((await result.json() as { claim: unknown }).claim)
 }
-async function completion(claim: WorkspaceCheckCollectorClaim, cleanup = true, machineIdentitySHA256?: string) {
-  const empty = { sha256: await hash(""), bytes: 0, capturedBytes: 0, truncated: false }
-  const intent = claim.workspaceCheck, now = Date.now()
-  const receipt: WorkspaceCheckLocalReceipt = { schemaVersion: 1, mode: "committed_only", provenance: "local_operator",
-    request: workspaceCheckRequestFrom(intent), binding: intent.binding, treeOID: intent.source!.treeOID,
-    sourceSHA256: intent.source!.sourceSHA256, platform: "linux/amd64", startedAt: now, finishedAt: now,
-    outcome: cleanup ? "passed" : "cleanup_unknown", exitCode: 0, cleanupConfirmed: cleanup, freshness: { before: "matched", after: "matched" },
-    worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: { stdout: empty, stderr: empty },
-    ...(machineIdentitySHA256 ? { machineExecution: { state: "measured" as const, startedAt: now, stoppedAt: now,
-      machineIdentitySHA256, receiptSHA256: await hash("verified QEMU result") } } : {}) }
-  return { collectorID: claim.collectorID, claimRequestID: claim.claimRequestID, attemptID: claim.attemptID, receipt, logs: { stdoutBase64: "", stderrBase64: "" } }
-}
-
 async function signedBaseRequest(thread: string, eventID: string, argv: string[]) {
   const user = "UBASEOPERATOR", replies: string[] = []
   const posted = vi.spyOn(ConversationSlackAdapter.prototype, "postChunked").mockImplementation(async (_channel, message) => {

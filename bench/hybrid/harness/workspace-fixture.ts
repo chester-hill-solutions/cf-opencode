@@ -32,7 +32,7 @@ export function expectedLedgerFiles(): Record<string, string> {
 }
 
 // The program reads its input revision and verifies the files it actually published.
-export const editWorkspaceCode = `
+export const requestWorkspaceEdit = `
   const head = JSON.parse(await tools.workspace_head({}));
   const original = JSON.parse(await tools.workspace_read_file({revisionID:head.revisionID, path:${JSON.stringify(sourcePath)}}));
   if (!original.text.startsWith(${JSON.stringify(oldBody)})) throw new Error("unexpected source revision");
@@ -42,6 +42,8 @@ export const editWorkspaceCode = `
     {path:${JSON.stringify(sourcePath)}, text:updated},
     {path:${JSON.stringify(testPath)}, text:test}
   ]}));
+`
+export const editWorkspaceCode = `${requestWorkspaceEdit}
   if (receipt.status !== "committed") throw new Error("workspace edit requires reconciliation");
   const revisionID = receipt.revisionID;
 `
