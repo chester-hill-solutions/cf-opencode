@@ -129,3 +129,28 @@ bench/hybrid/runner/supervisor.go` (3,312,574 bytes, SHA-256
 **Linux execution is pending.** Require matched Linux supervision and resource
 limits, #483/#484 adapter conformance, accounting, deployment/rollback and
 the separate #468 task and fault protocol before any selection.
+
+## #484 · replacing the Go supervisor locally
+
+```sh
+cd bench/hybrid/runner
+GOTOOLCHAIN=local GOPROXY=off GO111MODULE=off CGO_ENABLED=0 go test -v -timeout 15s supervisor.go supervisor_test.go
+```
+
+`TestReplaceSupervisor` invokes the existing Go entry point with a fixed,
+self-limiting payload in a private directory. The normal comparison uses
+in-memory pipes. For this probe only, the child inherits two exclusive files
+and bounds its own output and lifetime. The test saves offsets 513 and 37,
+kills the actual parent supervisor, permits more writes during the gap, and
+opens the same executable in read-only `resume` mode. It checks the missing
+suffixes before permitting the last writes. The child records its own PID at
+each barrier. The test requires one start, unchanged PID, exact binary output
+(49,152 stdout and 24,579 stderr bytes), and rejection of a stale generation,
+foreign operation, out-of-range offset and second launch.
+
+This proves output continuity for a cooperative local fixture. The replacement
+does not inherit parenthood, a wait status, process control or usage evidence.
+Exit remains `unknown`; no terminal receipt is written. The files are trusted
+fixture state, not a shared authenticated handle or general disk quota. Linux
+isolation, hostile output, redaction, descendant cleanup and settlement remain
+open. This probe is separate from the frozen comparison and collector restart.

@@ -29,6 +29,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Replay both streams after killing the offline Go supervisor
+        timeout-minutes: 2
+        working-directory: bench/hybrid/runner
+        run: |
+          export GOTOOLCHAIN=local GOPROXY=off GO111MODULE=off CGO_ENABLED=0
+          go version
+          go test -v -count=1 -timeout 15s supervisor.go supervisor_test.go
       - uses: actions/setup-node@v4
         with:
           node-version: 24
