@@ -1,3 +1,4 @@
+import type { WorkspaceOwnershipTurn } from "../../../scripts/standalone-workspace-ownership"
 export type File = { path: string; mode: number; data: Uint8Array }
 export type Revision = { revisionID: string; parentRevision: string | null; files: File[] }
 export type Outcome = {
@@ -11,6 +12,12 @@ export function openObjectiveReader(root: string, storeID?: string): Promise<Pic
   Awaited<ReturnType<typeof openObjectiveStow>>, "lookup" | "read" | "head" | "writes" | "close"
 >>
 export function openObjectiveStow(root: string, storeID?: string): Promise<{
+  bindEdit(turn: WorkspaceOwnershipTurn): Promise<{
+    readonly operationID: string
+    generation: number
+    publications(): number
+    edit(parent: string, files: File[], receiptCurrent?: () => boolean): Promise<Revision>
+  }>
   seed(files: File[]): Promise<Revision>
   edit(operationID: string, parentRevision: string, files: File[], receiptCurrent?: () => boolean): Promise<Revision>
   advance(): Promise<string>

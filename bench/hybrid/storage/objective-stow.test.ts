@@ -101,3 +101,20 @@ test("a retired receipt writer leaves the published edit pending and readable wi
       expect(await store.writes()).toBe(writes)
     } finally { await ledger.close() }
   }), 20_000)
+
+test("a replaced workspace turn cannot claim intent or publish through the old editor", () =>
+  fixture(async store => {
+    const base = await store.seed(files)
+    const turn = { sessionID: "ses_original", turnID: "turn_original", operationID: operation }
+    const original = await store.bindEdit(turn)
+    const next = await store.bindEdit({ ...turn, sessionID: "ses_replacement" })
+    const before = await store.writes()
+    await expect(original.edit(base.revisionID, files)).rejects.toThrow("binding differs")
+    expect(original.publications()).toBe(0)
+    await expect(store.lookup(operation)).rejects.toThrow("Missing")
+    expect(await store.writes()).toBe(before)
+    await store.restart()
+    await expect(next.edit(base.revisionID, files)).rejects.toThrow()
+    expect(next.publications()).toBe(0)
+    expect(await store.head()).toBe(base.revisionID)
+  }), 20_000)

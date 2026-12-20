@@ -1,4 +1,5 @@
 // Private, single-owner loopback rehearsal. Only the host has the Stow client.
+import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-workspace-ownership.ts"
 import { randomUUID } from "node:crypto"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -86,7 +87,9 @@ async function openStore(directory) {
 
   // Commit the identity before the first PUT. An existing intent is never
   // permission to dispatch again, even if the prior reply was lost.
-  async function edit(operationID, parentRevision, files, receiptCurrent) {
+  async function edit(operationID, parentRevision, files, receiptCurrent, bound) {
+    const origin = ledger
+    const transaction = bound ? bound.effect : run => origin.transaction(run)
     const id = key(operationID)
     const input = snapshot(files)
     const inputSHA256 = await fingerprint(input)
@@ -94,7 +97,7 @@ async function openStore(directory) {
     const paths = new Set(input.map(file => file.path))
     const removed = parent.files.filter(file => !paths.has(file.path)).map(({ path }) => ({ path, delete: true }))
     const proposed = { operationID, parentRevision, revisionID: randomUUID(), inputSHA256, status: "unknown" }
-    const existing = await ledger.transaction(async tx => {
+    const existing = await transaction(async tx => {
       const saved = await tx.get(id)
       if (saved === undefined) await tx.put(id, proposed)
       return saved
@@ -105,10 +108,13 @@ async function openStore(directory) {
       }
       return read(existing.revisionID)
     }
-    const result = await applyWorkspaceEdits(service.objects, parentRevision, [...input, ...removed], proposed.revisionID)
+    const publish = () => applyWorkspaceEdits(service.objects, parentRevision, [...input, ...removed], proposed.revisionID)
+    // Intent and external publication must stay separate commits. Recheck
+    // ownership after the intent, holding the fence across the Stow write.
+    const result = await (bound ? bound.publish(publish) : publish())
     if (result.status === "committed" || result.status === "conflict") {
       // Retirement here rolls back the terminal receipt, never the earlier intent or Stow PUT.
-      await ledger.transaction(tx => tx.put(id, { ...proposed, status: result.status }), receiptCurrent)
+      await origin.transaction(tx => tx.put(id, { ...proposed, status: result.status }), receiptCurrent, origin.fence)
     }
     return read(proposed.revisionID)
   }
@@ -139,6 +145,21 @@ async function openStore(directory) {
 
   return {
     read, head, edit, lookup,
+    async bindEdit(identity) {
+      const turn = Object.freeze({ ...identity })
+      const owner = await openStandaloneWorkspaceOwnership(ledger)
+      const { generation } = await owner.bindTurn(turn)
+      let publications = 0
+      const effect = run => owner.effect(run, turn)
+      const publish = run => effect(() => {
+        publications++
+        return run()
+      })
+      return {
+        operationID: turn.operationID, generation, publications: () => publications,
+        edit: (parent, input, current) => edit(turn.operationID, parent, input, current, { effect, publish }),
+      }
+    },
     async seed(files) {
       const result = await service.api("workspace-create", { files: snapshot(files) })
       if (result.status !== "committed") throw new Error("Objective seed did not commit")
