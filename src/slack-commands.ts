@@ -531,9 +531,8 @@ function sourceContextLines(state: Awaited<ReturnType<SlackCommandServices["getS
     lines.push(`${SOURCE_RECOVERY_TERM} blocked: ${blocked.label} Next: ${blocked.nextStep}${blocked.detail ? ` (${blocked.detail})` : ""}`)
   } else if (state.sourceCheckpoint) {
     lines.push(`Verified source checkpoint: ${slackDate(state.sourceCheckpoint.capturedAt)} \u00b7 base ${shortCommit(state.sourceCheckpoint.base) ?? "unknown"}`)
-  } else if (state.checkpointPending) {
-    lines.push("Source checkpoint: capturing\u2026")
   }
+  if (state.checkpointPending) lines.push("Full workspace checkpoint pending.")
   const sourceFailure = checkpointFailureDisplay(state.sourceCheckpointFailure)
   if (sourceFailure) lines.push(`Latest source capture: ${sourceFailure.phase} ${sourceFailure.reason} \u00b7 ${slackDate(sourceFailure.at)}`)
   const workspaceFailure = checkpointFailureDisplay(state.workspaceCheckpointFailure)

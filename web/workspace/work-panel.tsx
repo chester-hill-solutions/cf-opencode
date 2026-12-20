@@ -215,7 +215,6 @@ export function WorkSourceRecovery({ recovery, token, conversation }: RecoverySo
           <dt>Verified source checkpoint</dt>
           <dd>
             {source ? <time dateTime={new Date(source.capturedAt).toISOString()}>{dateTime(source.capturedAt)}</time>
-              : checkpointPending ? <Status tone="busy">Capturing checkpoint…</Status>
               : "Unavailable"}
           </dd>
         </div>
@@ -223,6 +222,7 @@ export function WorkSourceRecovery({ recovery, token, conversation }: RecoverySo
         {activityAfterCapture && <div><dt>Source coverage</dt><dd>Turn activity was recorded after this checkpoint.</dd></div>}
         {sourceFailure && <div><dt>Latest source capture</dt><dd>{checkpointFailureText(sourceFailure)}</dd></div>}
         {workspaceFailure && <div><dt>Full checkpoint failure</dt><dd>{checkpointFailureText(workspaceFailure)}</dd></div>}
+        {checkpointPending && <div><dt>Full workspace checkpoint</dt><dd><Status tone="busy">Pending</Status></dd></div>}
       </dl>
       <RestoreFailure failure={sourceRestoreFailureRecord} download={download} />
     </section>
