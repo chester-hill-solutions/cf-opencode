@@ -29,12 +29,12 @@ export async function providerRevision(storage: DurableObjectStorage) {
   return (await storage.get<SealedProviders>(record))?.revision
 }
 
-// Reject old writers at the authority too, even if they have the next revision.
+// Reader-first Settings must preserve the stored format, even for a different writer.
 function compatibleSnapshot(saved: SealedProviders | undefined, next: SealedProviders) {
   if (typeof next.ciphertext !== "string" || next.ciphertext.length > 100_000) return false
   try {
     const version = parseCiphertext(next.ciphertext).version
-    return !saved || parseCiphertext(saved.ciphertext).version !== "v3" || version === "v3"
+    return version === (saved ? parseCiphertext(saved.ciphertext).version : "v2")
   } catch {
     return false
   }

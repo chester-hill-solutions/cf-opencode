@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { env } from "cloudflare:test"
+import { env, runInDurableObject } from "cloudflare:test"
 import { AgentProviderStore } from "../src/agent-provider-store"
 import { AgentProviderAccount } from "../src/conversation/agent-providers"
 import { makeClient } from "../src/opencode"
@@ -53,6 +53,21 @@ describe("scoped provider custody", () => {
     expect(await store.load()).toEqual(current)
   })
 
+  it("rejects a first v3 write even from a writer with the correct revision", async () => {
+    const agent = { tenantID: "provider-tests", agentID: crypto.randomUUID() }
+    const stub = env.SETTINGS.getByName(agentSettingsName(agent))
+    const master = env.VAULT_MASTER_KEY
+    if (!master) throw new Error("Missing fixture key")
+    const key = await deriveWorkspaceKey(master, "agent-providers/" + agentVaultWorkspace(agent))
+    const snapshot = { revision: 1, credentials: [], managed: [] }
+    const ciphertext = await encrypt(JSON.stringify(snapshot), key, await keyFingerprint(master))
+    const response = await stub.fetch("https://settings/agent-providers", {
+      method: "PUT", body: JSON.stringify({ revision: 1, ciphertext }),
+    })
+    expect(response.status).toBe(409)
+    expect(await new AgentProviderStore(stub, agent, master).load()).toEqual({ ...snapshot, revision: 0 })
+  })
+
   it("preserves a v3 ciphertext on replacement and rolls back failed or stale writes", async () => {
     const { agent, stub, store, current } = await device()
     const readCiphertext = async () => {
@@ -69,7 +84,12 @@ describe("scoped provider custody", () => {
     const key = await deriveWorkspaceKey(master, "agent-providers/" + agentVaultWorkspace(agent))
     const revision = current.revision + 1
     const v3 = await encrypt(JSON.stringify({ ...current, revision }), key, await keyFingerprint(master))
-    expect((await put(revision, v3)).ok).toBe(true)
+    expect((await put(revision, v3)).status).toBe(409)
+    expect(await readCiphertext()).toBe(legacy)
+    // Simulate a v3 row that predates rollback, outside the guarded write route.
+    await runInDurableObject(stub, async (_instance, ctx) => {
+      await ctx.storage.put("agent-provider-snapshot", { revision, ciphertext: v3 })
+    })
     expect((await put(revision + 1, legacy)).status).toBe(409)
     expect(await readCiphertext()).toBe(v3)
     await store.save(await store.load(), "opencode", {
