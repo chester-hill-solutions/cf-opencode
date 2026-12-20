@@ -226,12 +226,45 @@ async function agentRequest(env: Record<string, string>, error?: string) {
   } else expect(report.text).toBe("Fixture")
 }
 
-async function exerciseProxy(root: string, session: StandaloneSessionAdmission, lost: boolean) {
+async function serverRequest(server: Awaited<ReturnType<typeof startPortableAgentHost>>["session"],
+  dispatch: NonNullable<ReturnType<StandaloneSessionAdmission["providerDispatch"]>>, lost: boolean) {
+  if (!server) throw new Error("No bound runtime")
+  await expect(server.prompt("substitution")).rejects.toThrow("Inactive or consumed prompt")
+  await server.prompt(input.text)
+  await expect(server.prompt(input.text)).rejects.toThrow("Inactive or consumed prompt")
+  const events = []
+  let retries = 0
+  for await (const event of server.log()) {
+    events.push(event)
+    if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") break
+    // Observe a real SDK retry reaching the spent grant before stopping the server.
+    if (event.type === "session.retry.scheduled" && ++retries === 2) break
+  }
+  const context = await server.context()
+  if (JSON.stringify([context, events]).includes(marker)) throw new Error("Operator credential leaked")
+  const id = "msg_" + dispatch.operationID
+  expect(events.filter(e => e.type === "session.inbox.delivered")).toMatchObject([
+    { data: { sessionID: dispatch.sessionID, inboxID: id } },
+  ])
+  expect(context.filter(m => m.type === "user").map(m => m.id)).toEqual([id])
+  const usage = events.filter(e => e.type === "session.step.ended" || e.type === "session.usage.recorded")
+  if (lost) {
+    expect(retries).toBe(2)
+    expect(usage).toHaveLength(0)
+  } else {
+    expect(events.at(-1)?.type).toBe("session.execution.succeeded")
+    expect(events.some(e => e.type === "session.step.first-token")).toBe(true)
+    expect(usage).toMatchObject([{ data: { sessionID: dispatch.sessionID, tokens: { input: 2, output: 1 } } }])
+    expect(JSON.stringify(context)).toContain("Fixture")
+  }
+}
+
+async function exerciseProxy(root: string, session: StandaloneSessionAdmission, lost: boolean, mode: "server" | "client") {
   const dispatch = session.providerDispatch()
   if (!dispatch) throw new Error("Missing provider dispatch")
   const saved = globalThis.fetch
   const upstream = "https://provider.example.test/v1/chat/completions"
-  let attempts = 0, accepted = 0
+  let attempts = 0, accepted = 0, streamed = false
   const destination = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -239,6 +272,7 @@ async function exerciseProxy(root: string, session: StandaloneSessionAdmission, 
       if (request.headers.get("authorization") !== "Bearer " + marker || body.model !== "portable") {
         return new Response(null, { status: 403 })
       }
+      streamed = body.stream === true
       accepted++
       return serializeProviderReply({
         kind: "chat", id: "chatcmpl-fixture", created: 1, alias: "portable",
@@ -248,7 +282,9 @@ async function exerciseProxy(root: string, session: StandaloneSessionAdmission, 
     },
   })
   // Replace only the final HTTPS transport. Never resolve an external host.
-  globalThis.fetch = (async (request: Request) => {
+  globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
+    if (new URL(request.url).hostname === "127.0.0.1") return saved(request)
     attempts++
     if (request.url !== upstream) throw new Error("Unexpected upstream")
     const response = await saved(`http://127.0.0.1:${destination.port}/v1/chat/completions`, {
@@ -293,7 +329,10 @@ async function exerciseProxy(root: string, session: StandaloneSessionAdmission, 
       expect(attempts).toBe(0)
       expect(JSON.stringify(proxy.env).includes(marker)).toBe(false)
       expect((await readFile(proxy.configPath, "utf8")).includes(marker)).toBe(false)
-      await agentRequest(proxy.env, lost ? "provider unavailable" : undefined)
+      if (mode === "server") {
+        await serverRequest(proxy.session, dispatch, lost)
+        expect(streamed).toBe(true)
+      } else await agentRequest(proxy.env, lost ? "provider unavailable" : undefined)
       expect((await send()).ok).toBe(false)
       expect([attempts, accepted]).toEqual([1, 1])
     } finally { await proxy.close() }
@@ -311,7 +350,7 @@ async function exerciseProxy(root: string, session: StandaloneSessionAdmission, 
   return dispatch
 }
 
-test("standalone final allocation survives UTC rollover and replacement of the mutable workspace", async () => {
+test.each(["client", "server"] as const)("standalone final allocation survives UTC rollover and replacement of the mutable workspace (%s)", async mode => {
   const root = await mkdtemp(join(tmpdir(), "accounting-rollover-"))
   const stores = new Set<StandaloneConversationStorage>()
   const host = controller(root)
@@ -344,11 +383,11 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     expect((await independent.message(input)).status).toBe(200)
     const peerRows = await peer.rows()
     qualificationLedger(peerRows, host.held(peerID), "held")
-    const original = await exerciseProxy(host.workspaceDirectory, winner.session, true)
+    const original = await exerciseProxy(host.workspaceDirectory, winner.session, true, mode)
     expect(original.operationID).toBe(owner.reservationID)
     expect(original.reservationDate).toBe(owner.date)
     expect(loser.session.providerDispatch()).toBeUndefined()
-    await exerciseProxy(host.workspaceDirectory, independent, false)
+    await exerciseProxy(host.workspaceDirectory, independent, false, mode)
     assertNoAccountingWrite(peerRows, await peer.rows())
     const held = await authority.rows()
     qualificationLedger(held, owner, "held")
@@ -410,5 +449,6 @@ test("standalone final allocation survives UTC rollover and replacement of the m
     for (const store of stores) await store.close()
     await rm(root, { recursive: true, force: true })
   }
-  console.log("Scoped provider: denied sends 0; accepted before lost reply 1; recovered usage sources 1; duplicate writes 0")
+  if (mode === "server") console.log("Pinned OpenCode broker: streamed 2+1 tokens; lost ACK accepted once; original hold; one reconciled source; zero resends")
+  else console.log("Scoped provider: denied sends 0; accepted before lost reply 1; recovered usage sources 1; duplicate writes 0")
 }, 60_000)

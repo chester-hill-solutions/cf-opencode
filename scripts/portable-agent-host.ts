@@ -1,3 +1,4 @@
+import { makeClient } from "../src/opencode"
 import type { StandaloneProviderDispatch } from "./standalone-session-recovery"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { once } from "node:events"
@@ -23,7 +24,25 @@ export interface PortableAgentRuntimeContext {
   gitRepository?: string
 }
 
+// This port stays with the trusted launcher. Only the original session and
+// message can run; the runtime password and general SDK never leave it.
+function scopedSession(client: ReturnType<typeof makeClient>, root: string, alias: string, owner: StandaloneProviderDispatch) {
+  const { sessionID } = owner
+  return {
+    async prompt(text: string) {
+      if (!owner.beginPrompt(text)) throw new Error("Inactive or consumed prompt")
+      const session = await client.session.create({ id: sessionID, location: { directory: root }, title: "Scoped task",
+        model: { providerID: "aboiteau-proxy", id: alias } })
+      if (session.id !== sessionID || !owner.active()) throw new Error("Invalid prompt owner")
+      await client.session.prompt({ sessionID, text, delivery: "queue", id: `msg_${owner.operationID}` })
+    },
+    context: () => client.session.context({ sessionID }),
+    log: () => client.experimental.session.log({ sessionID, after: 0, follow: true }),
+  }
+}
+
 export interface PortableAgentRuntimeHandle {
+  session?: ReturnType<typeof scopedSession>
   close(): Promise<void>
   finished?: Promise<unknown>
 }
@@ -41,6 +60,7 @@ export interface PortableAgentHostOptions {
 }
 
 export interface PortableAgentHost {
+  session?: ReturnType<typeof scopedSession>
   model: string
   config: ProviderProxyConfig
   configPath: string
@@ -121,7 +141,7 @@ async function waitForReady(stdout: ReadableStream<Uint8Array>, kill: () => void
   }
 }
 
-async function defaultRuntime(context: PortableAgentRuntimeContext): Promise<PortableAgentRuntimeHandle> {
+async function defaultRuntime(context: PortableAgentRuntimeContext, owner?: StandaloneProviderDispatch): Promise<PortableAgentRuntimeHandle> {
   const home = mkdtempSync(join(tmpdir(), "aboiteau-agent-runtime-"))
   const entrypoint = process.env.ABOITEAU_AGENT_RUNTIME_ENTRYPOINT ?? join(import.meta.dir, "../runtime/opencode/server.ts")
   let child: ReturnType<typeof Bun.spawn> | undefined
@@ -159,7 +179,16 @@ async function defaultRuntime(context: PortableAgentRuntimeContext): Promise<Por
     if (!spawned.stdout || typeof spawned.stdout === "number") throw new Error("Portable runtime stdout unavailable")
     child = spawned
     await waitForReady(spawned.stdout, () => { child?.kill("SIGKILL") })
-    return { close, finished: spawned.exited }
+    if (!owner) return { close, finished: spawned.exited }
+    const client = makeClient((input, init) => {
+      if (closing || spawned.exitCode !== null || !owner.active()) throw new Error("Inactive prompt owner")
+      const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init)
+      const url = new URL(request.url)
+      url.host = `127.0.0.1:${port}`
+      return fetch(url, { method: request.method, headers: request.headers, body: request.body,
+        redirect: "error", signal: AbortSignal.timeout(20_000) })
+    }, password)
+    return { close, finished: spawned.exited, session: scopedSession(client, context.root, context.providerAlias, owner) }
   } catch (error) {
     await close()
     throw error
@@ -255,13 +284,14 @@ export async function startPortableAgentHost(root: string, options: PortableAgen
       gitBase: git.base, gitToken: gitGrant.token, gitOperation,
       ...(gitRepository ? { gitRepository } : {}),
     }
-    const runtime = await (options.runtime ?? defaultRuntime)(context)
+    const runtime = options.runtime ? await options.runtime(context) : await defaultRuntime(context, options.providerDispatch)
     const close = createHostClose({ runtime, provider, git, configPath, tempDirectory })
     return {
       model: config.model, config, configPath, env,
       providerBase: provider.base, providerAlias: provider.alias,
       gitBase: git.base, gitToken: gitGrant.token, gitOperation,
       ...(gitRepository ? { gitRepository } : {}),
+      ...(runtime.session ? { session: runtime.session } : {}),
       ...(runtime.finished ? { finished: runtime.finished } : {}),
       close,
     }
