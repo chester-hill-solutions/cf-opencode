@@ -191,7 +191,7 @@ async function verifyRead(page: Page, f: ReturnType<typeof fixture>, id: string,
   ])
   assert.equal(request.method(), "GET")
   const response = await request.response()
-  assert(response?.ok())
+  assert(response && response.ok())
   assert.deepEqual(await response.json(), { questions: [{ ...inspection, id }] })
 }
 
