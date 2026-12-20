@@ -49,9 +49,12 @@ export function execute(step: string, program: string, args: string[], options: 
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
     throw Error(step + " timed out. Inspect runner load and storage availability.")
   }
+  if (step === "inspect" && result.stderr) {
+    throw Error("Unexpected stderr during installed inspection.")
+  }
   if (result.status === 125) throw Error(step + " could not enforce socket denial. Use a Linux runner with seccomp.")
   if (result.status !== expectedExit) {
-    if (step === "write" || step === "reopen") {
+    if (["write", "reopen"].includes(step)) {
       throw Error(step + " failed. Check the staged executable, available storage capacity and directory permissions.")
     }
     throw Error(step + " failed. Check Linux build tools and staged dependencies.")
