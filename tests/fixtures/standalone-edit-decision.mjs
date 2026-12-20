@@ -62,6 +62,37 @@ const options = {
     providerRepairPending: pending, workspacePending: pending, upgradePending: pending },
   settings: { fetch() { throw new Error("No reservation expected") } },
 }
+// Exercise the actual private result route and admission wait against an
+// existing failed receipt. A cancelled caller cannot receive even cached data.
+const requestID = crypto.randomUUID()
+const result = { status: "finished", nativeOutcome: "failed", requestID, inputRevision: base.revisionID }
+const key = "nativeWriterJob:v1:" + requestID
+const row = { job: { requestID, owner: { sessionID, turnID, operationID } }, result }
+await conversation.storage.put(key, row)
+let cancel = false
+const reader = await openStandaloneSessionAdmission({ ...options, nativeWriter: {
+  createHost: () => ({ connect() {} }),
+  async afterWait() {
+    if (cancel) await conversation.storage.put("state", { ...state, turns: [{ ...turn, cancellation: { requested: true } }] })
+  },
+} })
+await reader.startup
+const readResult = standaloneSessionRoutes({
+  conversationID: "conversation", apiToken: "developer", toolPeer: "fixture-peer",
+  waitNativeWriter: input => reader.waitNativeWriter(input),
+})
+const lookup = () => readResult(new Request("http://localhost/private/session/native-writer/result", {
+  method: "POST", headers: { authorization: "Bearer fixture-peer" },
+  body: JSON.stringify({ requestID, sessionID, call: { sessionID, messageID: "assistant", callID: "result" } }),
+}))
+assert.deepEqual(await (await lookup()).json(), result)
+cancel = true
+const refused = await lookup()
+assert.equal(refused.status, 409)
+assert.deepEqual(await refused.json(), { ok: false, error: "native writer request was refused" })
+assert.deepEqual(await conversation.storage.get(key), row)
+await reader.close()
+await conversation.storage.put("state", state)
 let active = await openStandaloneSessionAdmission(options)
 await active.startup
 const activeToolOwner = call => active.activeToolOwner(call)

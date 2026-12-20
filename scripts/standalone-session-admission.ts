@@ -249,12 +249,12 @@ function nativeWaitInput(value: unknown): { requestID: string; sessionID: string
   return call ? { requestID: value.requestID, sessionID: value.sessionID, call } : undefined
 }
 
-function activeDispatchedOwner(
-  state: ConversationState,
-  sessionID: string,
-  reservationID: string | undefined,
-  turn: TurnRecord | undefined,
-): boolean {
+function sameNativeToolOwner(current: StandaloneToolOwner | undefined, original: StandaloneToolOwner) {
+  return current?.turnID === original.turnID && current.sessionID === original.sessionID && current.operationID === original.operationID
+}
+
+function activeDispatchedOwner(state: ConversationState, sessionID: string,
+  reservationID: string | undefined, turn: TurnRecord | undefined): boolean {
   if (!state.turnID || state.sessionID !== sessionID) return false
   return activePhase(state.phase) && matchesReservation(state.budgetReservation, reservationID) &&
     matchesActiveTurn(turn, state.turnID, sessionID, reservationID)
@@ -753,6 +753,8 @@ async function createSessionHost(
       await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
       const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
       await config.afterWait?.(parsed.requestID, result)
+      const current = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
+      if (state.closed || !sameNativeToolOwner(current, owner)) throw new Error("Native writer result owner changed")
       return result
     },
     observe,

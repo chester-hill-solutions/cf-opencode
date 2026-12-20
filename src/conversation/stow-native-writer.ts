@@ -315,7 +315,12 @@ export class StowNativeWriterHost implements EmbeddedNativeWriter {
     if (!row.decision) return { status: "stopped", outcome: row.outcome }
     const proof = await readNativeWriterProof(this.options.storage, job.requestID, row.proof)
     const seen = await inspectNativeWriterSettlement({ job, proof, decision: row.decision, post: this.options.post })
-    return complete(seen) ? this.finish(row, seen) : seen
+    if (complete(seen)) return this.finish(row, seen)
+    // Once the decision is durable, a stopped receipt is not evidence that its
+    // publication/abort did not happen. Preserve uncertainty so reconciliation
+    // cannot choose and dispatch a second disposition; exact late receipts above
+    // still settle the row.
+    return seen.status === "stopped" ? { status: "unknown" } : seen
   }
 
   async settle(job: NativeWriterJob, decision: Decision): Promise<NativeWriterObservation> {
