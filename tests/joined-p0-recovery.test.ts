@@ -18,6 +18,13 @@ test("joins approved turn, Stow selection, Git check, fencing, conflict/discard 
   // #695: independent Git/Stow check, original identity recovery, substitution refusal.
   expect(proof.check).toMatchObject({ pass: true, signed: true })
   expect(proof.check.tree).toBe(proof.review.selectedTree)
+  // WP-08/09: decide independently from the exact signed coding receipt
+  // recovered from the cold retained operation, not a detached fixture.
+  expect(proof.codingDecision).toMatchObject({
+    verdict: "accept", reviewer: "fixture-independent-verifier", grantsAuthority: false,
+    changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
+    historicalRevision: true, historicalVerdict: "accept",
+  })
   expect(proof.recovery).toMatchObject({
     status: "committed", recoveryWrites: 0, repeatedStable: true, freshProcess: true,
   })

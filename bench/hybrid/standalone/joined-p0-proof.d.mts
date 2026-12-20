@@ -5,6 +5,10 @@ export interface JoinedP0Proof {
   selection: { operationID: string; parentRevision: string; revisionID: string }
   headAfterAdvance: string
   check: { checker: string; pass: boolean; signed: boolean; tree: string; workspace: string; patch: string }
+  codingDecision: {
+    verdict: string; reviewer: string; grantsAuthority: false; changedCriteriaRefused: true
+    changedBytesRefused: true; revokedVerifierRefused: true; historicalRevision: true; historicalVerdict: string
+  }
   recovery: {
     status: string; recoveryWrites: number; repeatedStable: boolean; refused: string[]
     settlement: { operationID: string; costUSD: number; date: string; sourceID: string }

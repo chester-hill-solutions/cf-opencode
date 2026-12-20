@@ -39,6 +39,8 @@ import {
 } from "./fencing-reference.mjs"
 
 import { createUsageAdapter } from "./fencing-reference-adapters.mjs"
+import { reviewCodingEvidence } from "../authority/coding-decision.ts"
+import { witness } from "../authority/reader.ts"
 import { verifyCheck } from "../../../src/provider-channel/repository-result-proof.ts"
 
 const now = Date.parse("2026-12-18T12:00:00.000Z")
@@ -135,6 +137,31 @@ async function readJoinedReceipt(authority, identity, binding, pin) {
   for (const field of ["input", "output", "costUSD"]) assert.equal(observed.result[field], effect.lookup[field])
   assert.equal(adapter.counters().dispatches, 0)
   return { operation, selection, check, source: { snapshot, captured: Buffer.from(patch, "base64") }, costUSD: observed.result.costUSD }
+}
+
+async function reviewRecoveredPatch(read, selection, captured) {
+  let current = selection.reviewer
+  const decide = reviewCodingEvidence(selection, () => current)
+  const evidence = async () => {
+    const { operation, source, check, costUSD } = await read()
+    const { identity, pin } = operation.effects[0].result
+    assert.equal(identity.key, selection.scope)
+    return {
+      witness: witness(source.snapshot, pin.checker, pin.publicKey),
+      revision: source.snapshot.objectiveRevision, criteria: check.criteria, executor: identity.agentID,
+      patch: check.patch, passed: check.completed && check.pass,
+      reportedUsage: Number.isFinite(costUSD) ? "priced" : "unknown",
+    }
+  }
+  const decision = await decide(captured, evidence)
+  const changed = Buffer.from(captured)
+  changed[0] ^= 1
+  await assert.rejects(decide(changed, evidence), /Evidence changed/)
+  const different = reviewCodingEvidence({ ...selection, criteria: digest("changed criteria") }, () => current)
+  await assert.rejects(different(captured, evidence), /Evidence changed/)
+  current = undefined
+  await assert.rejects(decide(captured, evidence), /Reviewer denied/)
+  return decision
 }
 
 async function admitJoinedStore(controller, identity, receipt) {
@@ -378,6 +405,10 @@ export async function runJoinedP0Proof() {
       }), /Lost joined result acknowledgement/)
       return trusted
     })()
+    const reviewSelection = {
+      witness: witness(launch.snapshot, pin.checker, pin.publicKey), scope: identity.key,
+      revision: plan.objectiveRevision, criteria: plan.criteria, reviewer: "fixture-independent-verifier", executor: identity.agentID,
+    }
     launch = undefined
     const backup = await continuity.backup(randomUUID())
     const later = await continuity.advance()
@@ -406,6 +437,11 @@ export async function runJoinedP0Proof() {
     assert.notEqual(later, selection.revisionID)
     const associationsBefore = await admitted.client.associations()
     const recovery = await verifyRecovery(controller, admitted, identity, receipt, source, selection, later, check)
+    const decision = await reviewRecoveredPatch(read, reviewSelection, source.captured)
+    assert.equal(decision.patch, check.patch)
+    const verdictPath = join(scratch, "review-decision.json")
+    const record = { ...decision, operationID, revisionID: selection.revisionID }
+    await writeFile(verdictPath, JSON.stringify(record), { flag: "wx", mode: 0o600 })
     await verifyAssociationChange(resolver, identity, receipt, source, selection)
     const identityRefused = await verifyIdentityRefusals(controller, admitted, identity, receipt)
     assert.deepEqual(await admitted.client.associations(), associationsBefore)
@@ -648,6 +684,9 @@ export async function runJoinedP0Proof() {
     }, { get: async () => { throw new Error("No retained check execution") } })
     assert.equal(matchesReviewHead(restoredReview.head, { base: receipt.baseCommit, ...restoredSnapshot }), true)
 
+    const history = JSON.parse(await readFile(verdictPath, "utf8"))
+    assert.deepEqual(history, record)
+    assert.notEqual(history.revisionID, pendingCandidate)
     const intents = await ownerStore.transaction(tx => tx.list({ prefix: "workspace-tool:v1:" }))
     assert.equal(intents.size, 2)
     const rows = [...intents.values()]
@@ -664,6 +703,10 @@ export async function runJoinedP0Proof() {
         bindingSHA256: digest(JSON.stringify(receipt)), target: "contract", permission: plan.approval.permission, limit: plan.limit,
       },
       selection, headAfterAdvance: later,
+      codingDecision: {
+        ...decision, changedCriteriaRefused: true, changedBytesRefused: true, revokedVerifierRefused: true,
+        historicalRevision: history.revisionID !== pendingCandidate, historicalVerdict: history.verdict,
+      },
       check: { checker: check.checker, pass: check.pass, signed: true, tree: check.tree,
         workspace: check.workspace, patch: check.patch },
       recovery: { ...recovery, identityRefusals: identityRefused,
