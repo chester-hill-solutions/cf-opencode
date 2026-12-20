@@ -36,6 +36,7 @@ type ToolCall = ReturnType<typeof openCodeToolIdentity>
 interface JobPort {
   start(revisionID: string, call: ToolCall): Promise<unknown>
   wait(requestID: string, sessionID: string, call: ToolCall): Promise<unknown>
+  inspect?(requestID: string, sessionID: string, call: ToolCall): Promise<unknown>
 }
 
 /** Expose only the server-granted command and an operation-scoped receipt handle to CodeMode. */
@@ -64,8 +65,17 @@ function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promi
         ? "Request the authorized native job for this immutable revision. Only the operator-granted paths may change."
         : "Request the granted check for this immutable workspace revision.",
         (id, call) => port().start(id, call)))
-      tools.add(tool(prefix + "_result", "requestID", "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
+      tools.add(tool(prefix + "_result", "requestID", writer
+        ? "Reconcile this turn's writer request. If unknown, use native_writer_inspect for a read-only summary when available."
+        : "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
         (id, call) => port().wait(id, call.sessionID, call)))
+      if (writer) tools.add(tool("native_writer_inspect", "requestID",
+        "Read a bounded, explicitly unverified summary of this original request's unresolved candidate. Does not publish, settle, retry or discard.",
+        (id, call) => {
+          const selected = port()
+          if (!selected.inspect) throw new Error("Native writer inspection is unavailable")
+          return selected.inspect(id, call.sessionID, call)
+        }))
     })
   } }
 }

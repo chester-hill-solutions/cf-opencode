@@ -14,6 +14,7 @@ import {
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 import { createWakeScheduler, type WakeScheduler, type WakeScan } from "./standalone-session-wake-scheduler"
+import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
 import { createNativeStoragePorts } from "./standalone-native-storage"
 import type { HarnessSettings } from "../src/settings"
@@ -113,7 +114,7 @@ export interface StandaloneSessionAdmission {
   discoverNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["discoverNativeCreate"]
   /** Serialize an authorized native start against terminal settlement. */
   startNativeWriter(input: { revisionID: string; call: unknown }): Promise<unknown>
-  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown }): Promise<unknown>
+  waitNativeWriter(input: { requestID: string; sessionID: string; call: unknown; inspect?: true }): Promise<unknown>
   /** Reconcile and settle the currently persisted dispatched turn. */
   observe(): Promise<boolean>
   /** Run the earliest due durable wake, if any. The host calls this on a timer. */
@@ -232,25 +233,16 @@ function activeAssistantMessage(messages: unknown[], baselineID: string | undefi
   return messages.slice(userIndex + 1, end).some(message => record(message) && message.type === "assistant" && message.id === assistantID)
 }
 
-function toolIdentity(value: unknown): { sessionID: string; messageID: string; callID: string } | undefined {
-  if (!record(value) || Object.keys(value).sort().join(",") !== "callID,messageID,sessionID") return undefined
-  const { sessionID, messageID, callID } = value
-  const valid = (part: unknown): part is string => typeof part === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(part)
-  return valid(sessionID) && valid(messageID) && valid(callID) ? { sessionID, messageID, callID } : undefined
+function nativeResultRequest(value: unknown) {
+  const input = nativeResultInput(value)
+  if (!input || !CHECK_UUID.test(input.requestID)) throw new StandaloneCapabilityUnsupportedError("native-writer")
+  return input
 }
 
-function nativeStartInput(value: unknown): { revisionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
+function nativeStartInput(value: unknown): { revisionID: string; call: StandaloneToolCall } | undefined {
   if (!record(value) || Object.keys(value).sort().join(",") !== "call,revisionID" ||
     typeof value.revisionID !== "string" || !CHECK_UUID.test(value.revisionID)) return undefined
-  const call = toolIdentity(value.call)
-  return call ? { revisionID: value.revisionID, call } : undefined
-}
-
-function nativeWaitInput(value: unknown): { requestID: string; sessionID: string; call: NonNullable<ReturnType<typeof toolIdentity>> } | undefined {
-  if (!record(value) || Object.keys(value).sort().join(",") !== "call,requestID,sessionID" ||
-    typeof value.requestID !== "string" || !CHECK_UUID.test(value.requestID) || typeof value.sessionID !== "string") return undefined
-  const call = toolIdentity(value.call)
-  return call ? { requestID: value.requestID, sessionID: value.sessionID, call } : undefined
+  return validToolCall(value.call) ? { revisionID: value.revisionID, call: value.call } : undefined
 }
 
 function activeDispatchedOwner(state: ConversationState, sessionID: string,
@@ -301,10 +293,9 @@ async function lookupActiveToolOwner(
   storage: ConversationTransactionStorage,
   store: ConversationStore,
   openCode: StandaloneOpenCodeAdmissionPort,
-  call: unknown,
+  identity: unknown,
 ): Promise<StandaloneToolOwner | undefined> {
-  const identity = toolIdentity(call)
-  if (!identity) return undefined
+  if (!validToolCall(identity)) return undefined
   try {
     const before = await activeOwnerSnapshot(storage, store, identity)
     if (!before) return undefined
@@ -749,13 +740,20 @@ async function createSessionHost(
     async waitNativeWriter(input) {
       const jobs = nativeJobs
       const config = options.nativeWriter
-      const parsed = nativeWaitInput(input)
-      if (!jobs || !config || !parsed) throw new StandaloneCapabilityUnsupportedError("native-writer")
+      const parsed = nativeResultRequest(input)
+      if (!jobs || !config) throw new StandaloneCapabilityUnsupportedError("native-writer")
       const owner = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
       if (!owner || owner.sessionID !== parsed.sessionID) throw new Error("native writer result has no verified active tool owner")
-      await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
-      const result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
-      await config.afterWait?.(parsed.requestID, result)
+      let result: unknown
+      if (parsed.inspect) {
+        await ownership.assertBound(owner)
+        result = await jobs.writer.inspect(parsed.requestID, parsed.sessionID)
+        await ownership.assertBound(owner)
+      } else {
+        await ownership.bind({ sessionID: owner.sessionID, turnID: owner.turnID, operationID: owner.operationID })
+        result = await jobs.writer.wait(parsed.requestID, parsed.sessionID)
+        await config.afterWait?.(parsed.requestID, result)
+      }
       const current = await lookupActiveToolOwner(storage, store, options.openCode, parsed.call)
       if (state.closed || !current || !ownership.sameTurn(current, owner)) throw new Error("Native writer result owner changed")
       return result

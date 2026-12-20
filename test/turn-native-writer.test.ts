@@ -24,6 +24,7 @@ async function fixture(storage: DurableObjectStorage, hostOverride?: EmbeddedNat
     async start() { machine.attempts++; if (machine.loseEnqueue) throw new Error("lost enqueue reply") },
     async cancelUnissued() { machine.cancellations++; return false },
     async observe() { return seen },
+    async inspect() { throw new Error("No staged candidate") },
     async settle(job, decision) {
       if (decision === "publish") { machine.publish++; seen = { status: "published", revisionID: job.candidateRevision } }
       else { machine.discard++; seen = { status: "discarded" } }

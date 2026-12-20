@@ -345,6 +345,7 @@ export function discover(load: Read = read) {
   scan("src/conversation/native-check-tools.ts", (node, add) => {
     if (ts.isCallExpression(node) && node.expression.getText() === "tool") {
       const argument = node.arguments[0]
+      if (argument && ts.isStringLiteral(argument)) return add("tool:" + argument.text, node)
       if (!argument || !ts.isBinaryExpression(argument) || argument.left.getText() !== "prefix") throw new Error("Unmapped native tool")
       for (const prefix of nativePrefixes) add("tool:" + prefix + literal(argument.right), node)
     }

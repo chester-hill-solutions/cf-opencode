@@ -282,6 +282,7 @@ export async function openStandaloneWorkspaceOwnership(
 }
 
 export type StandaloneWorkspaceOwnershipGate = {
+  assertBound(turn: WorkspaceOwnershipTurn): Promise<void>
   sameTurn: typeof sameTurn
   acquire(): Promise<StandaloneWorkspaceOwnership>
   bind(turn: WorkspaceOwnershipTurn): Promise<WorkspaceOwnershipBinding>
@@ -319,6 +320,12 @@ export function createStandaloneWorkspaceOwnershipGate(
   return {
     acquire,
     sameTurn,
+    async assertBound(turn) {
+      const admission = await active?.readAdmission()
+      if (admission?.state !== "active" || !admission.turn || !sameTurn(admission.turn, turn)) {
+        throw new WorkspaceOwnershipBindingError()
+      }
+    },
     async bind(turn) { return (await acquire()).bindTurn(turn) },
     async dispose() {
       const pending = opening
