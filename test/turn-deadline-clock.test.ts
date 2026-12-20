@@ -743,6 +743,8 @@ it("Work refuses foreign sessions, stale selection, forged scope, CSRF failure a
   expect((await post("grant", {}, { headers: { "x-csrf-token": "bad" } })).status).toBe(403)
   expect((await post("grant", {}, { headers: { "x-aboiteau-agent-scope": "old" } })).ok).toBe(false)
   await matrixDb().prepare("UPDATE tenants SET owner_user_id = NULL WHERE id = ?1").bind(A1.tenantID).run()
+  const revoked = await browserRequest(host, new Request(path, { headers: await owner.headers(forged) }))
+  expect(await revoked.text()).not.toContain("turn-time-")
   expect((await post("grant", {}, { headers: forged })).ok).toBe(false)
   expect(await snapshot()).toEqual(before)
 })
