@@ -13,7 +13,8 @@ import {
   recoverObservation, retryAdmission, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
-import { checkpointRetryHost, type CheckpointRetryBinding, type CheckpointRetryControl } from "./standalone-checkpoint-retry"
+import type { CheckpointRetryBinding, CheckpointRetryControl } from "./standalone-checkpoint-binding"
+import { checkpointRetryHost } from "./standalone-checkpoint-retry"
 import { sessionWakeLoop } from "./standalone-session-wake-scheduler"
 import { nativeResultInput, validToolCall, type StandaloneToolCall } from "./standalone-session-routes"
 import { openStandaloneConversationStorage } from "./standalone-conversation-storage"

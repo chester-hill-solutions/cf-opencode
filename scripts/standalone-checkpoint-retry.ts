@@ -1,3 +1,4 @@
+import { identity, operation, type Operation, type CheckpointRetryBinding, type CheckpointRetryControl } from "./standalone-checkpoint-binding"
 import { z } from "zod"
 import { CHECKPOINT_RETRY_LIMIT, CHECKPOINT_RETRY_MS, prepareLifecycleJob } from "../src/conversation/lifecycle-handlers"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
@@ -9,31 +10,6 @@ import { resumeWorkspaceBinding, type StandaloneWorkspaceOwnershipGate } from ".
 
 const kind = "checkpoint:retry"
 const epochKey = "conversationJobEpoch"
-const pin = z.strictObject({ workspaceID: z.uuid(), revisionID: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
-const ownerID = z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/)
-const identity = z.strictObject({
-  requestID: z.uuid().lowercase(),
-  turn: z.strictObject({ sessionID: ownerID, turnID: ownerID, operationID: ownerID }),
-  checkpoint: pin,
-})
-const operation = z.strictObject({
-  identity, token: z.uuid(), epoch: z.int().positive(), attempts: z.int().min(0).max(CHECKPOINT_RETRY_LIMIT),
-  status: z.enum(["pending", "cancelled", "exhausted", "verified"]),
-  receipt: z.strictObject({ checkpoint: pin, key: z.string(), size: z.int().positive(), version: z.string() }).optional(),
-})
-type Operation = z.infer<typeof operation>
-
-/** Host-only authority for one original request. Never reconstructed from a wake or archive. */
-export type CheckpointRetryBinding = Pick<Capture, "source" | "archive" | "key" | "turn" | "checkpoint"> & {
-  conversationID: string
-  requestID: string
-}
-
-export interface CheckpointRetryControl {
-  schedule(at?: number): Promise<Operation>
-  cancel(): Promise<Operation | undefined>
-  status(): Promise<Operation | undefined>
-}
 
 type Host = {
   handle: Capture["handle"]
