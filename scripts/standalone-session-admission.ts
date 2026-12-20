@@ -379,7 +379,7 @@ interface SessionActivationState { closed: boolean }
 async function activate(options: StandaloneSessionAdmissionOptions) {
   const handle = await openStandaloneConversationStorage(options.stateDirectory, options.conversationID)
   const state: SessionActivationState = { closed: false }
-  const activation = createSettingsActivation(() => !state.closed)
+  const activation = createSettingsActivation(options.conversationID, () => !state.closed)
   try {
     return await createSessionHost(options, handle, state, activation)
   } catch (error) {
@@ -405,7 +405,7 @@ async function createSessionHost(
   const ownership = createStandaloneWorkspaceOwnershipGate({
     get fence() { return handle.fence },
     transaction: (run, current, expectedFence) => handle.transaction(tx => run(tx), current, expectedFence),
-  }, { disconnect: () => { state.closed = true } })
+  }, { closed: () => state.closed, disconnect: () => { state.closed = true } })
   const settings: SettingsHandle = {
     async fetch(input, init) {
       if (state.closed) throw new Error("Standalone conversation is closed")
@@ -560,6 +560,8 @@ async function createSessionHost(
     if (!observer) throw new StandaloneCapabilityUnsupportedError("turn-observation")
     if (admissions.active || options.recovery.pumping()) return false
     if (!await hasPersistedObservationOwner(storage, store)) return false
+    // Startup observation can precede the first message after workspace replacement.
+    if (await (await ownership.acquire()).status() !== "active" || state.closed) return false
     return observer.pumpOnce()
   }
   // A due wake is durable; the timer only decides when to look. A pump that
