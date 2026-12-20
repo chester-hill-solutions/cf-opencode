@@ -8,7 +8,7 @@ import { normalizeProviderRequest, serializeProviderReply } from "./protocol"
 import { denied, envelopeUSD, repositoryAuthority, type RepositoryHost } from "./repository-broker-authority"
 import { beginCall, brokerState, readSession, requireHold, settleCall, stopRepositoryBroker, update, type Session } from "./repository-broker-calls"
 import { requireCheckPin } from "./repository-result-proof"
-import { activeRepositorySession } from "./repository-turn"
+import { activeRepositorySession, claimRepositoryEffect } from "./repository-turn"
 import { channelModel, type ProviderInput } from "./types"
 
 const label = "repository-broker"
@@ -89,6 +89,10 @@ async function dispatch(host: RepositoryHost, session: Session, input: ProviderI
   let attempted = false
   const beforeSend = async () => {
     await verify(host, session, hold)
+    if (!session.generation || !await claimRepositoryEffect(host.storage, {
+      turnID: session.allocation.turnID, sessionID: session.sessionID,
+      generation: session.generation, callID: hold.reservationID,
+    })) throw denied()
     attempted = true
     return true
   }

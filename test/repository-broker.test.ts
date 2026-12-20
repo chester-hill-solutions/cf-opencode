@@ -352,3 +352,22 @@ it("refuses a running Work turn with no persisted coding admission", () =>
     await expect(prepared.then(() => true)).rejects.toThrow()
     expect(fetch).not.toHaveBeenCalled()
   }))
+
+it("does not send when the durable stop wins after verification but before the dispatch claim", () =>
+  exercise(async ({ host, start, current, stub }) => {
+    const { confirm, call } = await start()
+    await confirm()
+    const transaction = host.storage.transaction
+    let stopped = false
+    host.storage.transaction = async task => {
+      if (!stopped && (await readSession(host)).calls.at(-1)?.phase === "uncertain") {
+        stopped = await runInDurableObject(stub(), (_, ctx) =>
+          new ConversationStore(ctx.storage).markTurnStopRequested(current.turnID))
+      }
+      return transaction(task)
+    }
+    expect((await call()).status).toBe(502)
+    expect(stopped).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await (await settings.fetch("https://settings/usage/today")).json()).toMatchObject({ reservedUSD: 0 })
+  }))
