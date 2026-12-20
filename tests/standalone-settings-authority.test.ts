@@ -448,6 +448,12 @@ async function rejectedWrites(current: ReturnType<typeof accountingTap>, report:
   }
 }
 
+function assertReconciliation(current: ReturnType<typeof accountingTap>, report: { body: string }, owner: ReleaseUsageInput) {
+  expect(current.posts.map(row => new URL(row.url).pathname)).toEqual(["/usage", "/usage/release"])
+  expect(current.posts[0]?.body).toEqual(report.body)
+  expect(JSON.parse(current.posts[1]?.body ?? "null")).toEqual(owner)
+}
+
 test("workspace replacement preserves an unacknowledged charge and fences settlement by restored owner", async () => {
   const root = await mkdtemp(join(tmpdir(), "restore-accounting-"))
   const workspace = join(root, "workspace")
@@ -521,9 +527,7 @@ test("workspace replacement preserves an unacknowledged charge and fences settle
     expect(await (await session.replay(input)).json()).toMatchObject({ replayed: true,
       turn: { state: "completed", accounting: { state: "settled" } } })
     expect(prompts).toEqual(["msg_" + owner.reservationID])
-    expect(current.posts.map(row => new URL(row.url).pathname)).toEqual(["/usage", "/usage/release"])
-    expect(current.posts[0]?.body).toEqual(report.body)
-    expect(JSON.parse(current.posts[1]?.body ?? "null")).toEqual(owner)
+    assertReconciliation(current, report, owner)
     const settled = new Map(await rows(ledger))
     const peerKey = "reservation:" + scope + ":chan:peer"
     expect(settled.get(peerKey)).toEqual(expect.objectContaining({ conversationID: scope + ":chan:peer" }))
