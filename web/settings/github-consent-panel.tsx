@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useReducer, useRef, useState } from "react"
 import { Button, Status } from "@aboiteau/ui"
 import { githubConsentDecisionPath, githubConsentPath, type GithubConsentView } from "../../src/agent-credential-consent"
 import { ApiError } from "../shared/api"
@@ -115,8 +115,25 @@ type ApprovalList =
   | { phase: "loading" | "failed"; items?: GithubConsentView[] }
   | { phase: "ready"; items: GithubConsentView[] }
 
+type ApprovalEvent =
+  | { type: "refresh" }
+  | { type: "loaded"; items: GithubConsentView[] }
+  | { type: "rejected"; cause: unknown }
+
+function reduceApprovals(list: ApprovalList, event: ApprovalEvent): ApprovalList {
+  switch (event.type) {
+    case "refresh":
+      return list.phase === "ready" ? { phase: "loading", items: list.items } : { phase: "loading" }
+    case "loaded":
+      return { phase: "ready", items: event.items }
+    case "rejected":
+      return event.cause instanceof ApiError && event.cause.status === 404
+        ? { phase: "unavailable" } : { phase: "failed" }
+  }
+}
+
 export function GithubConsentPanel({ disabled, name }: Props) {
-  const [list, setList] = useState<ApprovalList>({ phase: "loading" })
+  const [list, dispatch] = useReducer(reduceApprovals, { phase: "loading" })
   const [pending, setPending] = useState<string>()
   const [confirmRevoke, setConfirmRevoke] = useState<string>()
   const [error, setError] = useState("")
@@ -126,17 +143,13 @@ export function GithubConsentPanel({ disabled, name }: Props) {
   const load = useCallback(async () => {
     if (lock.current) return
     lock.current = true
-    setList(previous => ({ phase: "loading", items: previous.phase === "unavailable" ? undefined : previous.items }))
+    dispatch({ type: "refresh" })
     setError("")
     try {
       const items = parseGithubConsentList(await agentApi<unknown>(githubConsentPath))
-      setList({ phase: "ready", items })
+      dispatch({ type: "loaded", items })
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 404) {
-        setList({ phase: "unavailable" })
-      } else {
-        setList({ phase: "failed" })
-      }
+      dispatch({ type: "rejected", cause })
     } finally {
       lock.current = false
     }
