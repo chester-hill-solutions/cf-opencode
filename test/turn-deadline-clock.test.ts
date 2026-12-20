@@ -221,6 +221,27 @@ it.each([true, false])("keeps the clock private across eviction and passive read
   })
 })
 
+it("resumes sequential wait observations after eviction and refuses a missing event without repairing history", async () => {
+  const first = await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const { binding, sample } = await start(instance, storage)
+    const opened = sample(1, 10, 1)
+    const clock = await advance(storage, binding, opened)
+    expect(clock?.waiting).toEqual({ kind: "question", sinceMs: opened.atMs })
+    return { binding, opened, clock, close: sample(2, 20), skipped: sample(3, 30) }
+  })
+  await expect(runInDurableObject(fresh(), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_instance, { storage }) => {
+    const { binding, opened, clock, close, skipped } = first
+    expect(await load(storage, binding)).toEqual(clock)
+    expect(await advance(storage, binding, opened)).toEqual(clock)
+    await expect(advance(storage, binding, skipped)).rejects.toThrow(RangeError)
+    expect(await storage.get(key)).toEqual(clock)
+    expect(await advance(storage, binding, close)).toMatchObject({
+      version: 2, previousNowMs: close.atMs, completedWaitMs: 10,
+    })
+  })
+})
+
 it("projects read-only status previews with pauses, remaining time and stop reason without private fields", async () => {
   await runInDurableObject(fixture(), async (instance, { storage }) => {
     const store = new ConversationStore(storage)

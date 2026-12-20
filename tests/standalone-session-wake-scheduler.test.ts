@@ -90,3 +90,25 @@ test("a failed sweep re-arms and a failed startup reports one startup error", as
     scheduler.stop()
   }
 })
+
+test("closing during a failed recovery sweep suppresses retry", async () => {
+  const pending = Promise.withResolvers<boolean>()
+  let closed = false
+  let calls = 0
+  const scheduler = createWakeScheduler(async () => {
+    calls++
+    return pending.promise
+  }, {
+    intervalMs: 15, aborted: () => false, closed: () => closed, onStartupError: () => {},
+  })
+  try {
+    const sweep = scheduler.scanWakes("sweep")
+    closed = true
+    pending.reject(new Error("closed during recovery"))
+    expect(await sweep).toBe(false)
+    await Bun.sleep(40)
+    expect(calls).toBe(1)
+  } finally {
+    scheduler.stop()
+  }
+})
