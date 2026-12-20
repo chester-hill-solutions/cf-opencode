@@ -730,27 +730,32 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
   const { inputRevision, collectorID } = fixture
   await runInDurableObject(stub, (_, { storage }) => activate(fixture, connect(storage, fixture)))
   const tools = await registeredTools(nativeCheckTools(() => ({
-    start: (revision, identity) => runInDurableObject(stub, (instance, { storage }) =>
-      checkHost(instance, storage, fixture).port.start(revision, identity)),
+    async start(revision, identity) {
+      await runInDurableObject(stub, (instance, { storage }) =>
+        checkHost(instance, storage, fixture).port.start(revision, identity))
+      throw new Error("Lost check acknowledgement")
+    },
     async wait() { throw new Error("No automatic retry") },
   })))
-  const code = `return JSON.parse(await tools.native_check_start({revisionID:"${inputRevision}"}))`
+  const code = `try { return await tools.native_check_start({revisionID:"${inputRevision}"}) } catch { return "no receipt" }`
   const { calls, value } = await scopedProgram(code, tools, call)
-  expect(value).toMatchObject({ status: "queued", inputRevision })
+  expect(value).toBe("no receipt")
   const [issued] = calls
   if (!issued) throw new Error("Missing check")
-  // The test observes the server response but delivers only the saved request to the retry.
-  await evictDurableObject(stub)
+  // Regression: the completed export's 90s timer used to keep the object
+  // alive past the eviction deadline. A recreated tool alone cannot prove this.
+  await expect(evictDurableObject(stub)).resolves.toBeUndefined()
   const claimRequest = { collectorID, imageID: machine.imageID, claimRequestID: crypto.randomUUID() }
   const claimed = await runInDurableObject(stub, async (instance, { storage }) => {
     const { port, collector } = checkHost(instance, storage, fixture)
-    expect((await collector("pending", {})).pending).toHaveLength(1)
+    const queued = (await collector("pending", {})).pending
+    expect(queued).toHaveLength(1)
     const start = (await registeredTools(nativeCheckTools(() => port))).get(issued.name)
     if (!start) throw new Error("Missing check tool")
     const replay = JSON.parse((await start.execute(issued.input, issued.context)).content)
     await expect(start.execute({ revisionID: crypto.randomUUID() }, issued.context)).rejects.toThrow("unavailable")
     const result = parseWorkspaceCheckCollectorClaim((await collector("claim", claimRequest)).claim)
-    expect(replay).toEqual(value)
+    expect(queued).toMatchObject([{ requestID: replay.requestID, status: "queued" }])
     expect(replay).toEqual({ requestID: result.workspaceCheck.requestID, inputRevision, status: "queued" })
     return result
   })
