@@ -4,7 +4,7 @@
     "owner": "Worker adapter",
     "policy": "worker",
     "entry": "src/index.ts",
-    "lockSha256": "8b0599774097bb4d8fa6aba8623e1b7254815b6153711b98bcf63d6cfbbb95bd",
+    "lockSha256": "6d262d3bda54199c44c4c2d0c9c2ecd15661edfb12a49124ffee9c3781323098",
     "allowed": {
       "@aboiteau/ui": "0.1.0",
       "@better-auth/drizzle-adapter": "1.7.30",
@@ -26,6 +26,7 @@
       "jose": "6.2.17",
       "react": "19.3.1",
       "react-dom": "19.3.1",
+      "temml": "0.14.1",
       "zod": "4.6.7"
     },
     "assets": {}

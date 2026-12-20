@@ -1,18 +1,18 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import {
-  Alert, AlertDescription, Bubble, Button, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
-  LinkButton, Logo, Message, MessageScroller, Spinner, Status, Typography, type MessageScrollerHandle,
+  Alert, AlertDescription, Button, Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
+  LinkButton, Logo, Message, MessageScroller, Status, Typography, type MessageScrollerHandle,
 } from "@aboiteau/ui"
 import { workProgressLabel } from "../../src/work-progress"
 import { useChatQuestions } from "./questions"
 import { WorkComposer } from "../workspace/work-composer"
-import { dateTime, readTurn, type ListedTurn } from "../workspace/work-data"
+import { dateTime, type ListedTurn } from "../workspace/work-data"
 import { useWork } from "../workspace/work-panel"
 import type { WorkSubmission } from "../workspace/work-submissions"
 import { WorkTurnControls, type TurnControlContext } from "../workspace/work-turn-controls"
 import { useWorkReply } from "../workspace/work-turn-reply"
 import { turnNotice } from "../workspace/work-turns"
-import { ChatMessage } from "./message"
+import { ChatMessage, Loading, Prompt } from "./message"
 
 interface ThreadProps {
   conversation: string
@@ -25,44 +25,6 @@ interface ThreadProps {
   onAccepted(): void
   onDirty(value: boolean): void
   remember(text: string): void
-}
-
-function Prompt({ conversation, id, title, sent }: {
-  conversation: string; id: string; title?(value: string): void; sent?: string
-}) {
-  const [result, setResult] = useState<string | null | undefined>(sent)
-  const [revision, retry] = useState(0)
-  /**
-   * @effect Resolve an explicitly retained goal for the visible turn.
-   * @effect-deps conversation, id, title, revision, sent
-   * @effect-side-effects Abort the turn read when the message leaves view.
-   * @effect-why-not-loader The user can reveal older messages within a conversation.
-   */
-  useEffect(() => {
-    if (sent) return
-    const controller = new AbortController()
-    readTurn("", conversation, id, controller.signal).then(({ turn }) => {
-      if (controller.signal.aborted || turn.id !== id) return
-      const goal = turn.workOrder?.goal
-      if (goal) title?.(goal)
-      setResult(goal ?? "")
-    }).catch(() => {
-      if (!controller.signal.aborted) setResult(null)
-    })
-    return () => controller.abort()
-  }, [conversation, id, title, revision, sent])
-  if (result === undefined) return <Loading text="Loading message…" />
-  if (result === null) return <Button variant="ghost" size="xs" onPress={() => retry(value => value + 1)}>Load message</Button>
-  if (!result) return <p className="chat-muted">Original message not retained.</p>
-  return (
-    <Message author="You" align="end">
-      <Bubble variant="muted" align="end" className="chat-user">{result}</Bubble>
-    </Message>
-  )
-}
-
-function Loading({ text }: { text: string }) {
-  return <Status tone="busy" role="status"><Spinner aria-hidden="true" />{text}</Status>
 }
 
 function uncertainOutput(reason: ListedTurn["failureReason"]) {

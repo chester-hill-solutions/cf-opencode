@@ -99,7 +99,7 @@ async function openReply(page: Page, apiToken: string, turnID: string) {
   await page.getByRole("button", { name: `Open conversation ${WORK_REPLY_QUALIFICATION_KEY}`, exact: true }).click()
   const row = page.locator("li.work-turn").filter({ hasText: turnID })
   await row.getByText("Read reply", { exact: true }).click()
-  return row.locator(".work-reply pre")
+  return row.locator(".work-reply .chat-message > p")
 }
 
 async function runtimeGeneration(client: Client) {

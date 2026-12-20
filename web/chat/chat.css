@@ -213,6 +213,12 @@
   color: var(--muted-foreground);
   font-size: .8125rem;
 }
+.chat-equation {
+  display: block;
+  overflow-x: auto;
+  padding-block: 0.5rem;
+}
+
 .chat-message {
   min-inline-size: 0;
   display: grid;

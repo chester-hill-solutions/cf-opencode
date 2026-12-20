@@ -162,13 +162,9 @@ function submissionFixture(replies: Reply[]) {
 
 type Fixture = ReturnType<typeof submissionFixture>
 
-function composer(page: Page) {
-  return page.getByRole("textbox", { name: "Request (required)" })
-}
+const composer = (page: Page) => page.getByRole("textbox", { name: "Request (required)" })
 
-function action(page: Page, name: string) {
-  return page.getByRole("button", { name, exact: true })
-}
+const action = (page: Page, name: string) => page.getByRole("button", { name, exact: true })
 
 async function submit(page: Page, text: string, name = "Send request") {
   await composer(page).fill(text)
@@ -196,7 +192,7 @@ async function dropped(page: Page) {
 }
 
 function selectedTurn(page: Page, id: string) {
-  return page.getByRole("listitem", { name: "Selected run turn" }).getByText(id, { exact: true })
+  return page.getByRole("listitem", { name: "Selected run turn" }).filter({ has: page.getByText(id, { exact: true }) })
 }
 
 function firstCall(fixture: Fixture) {
@@ -287,6 +283,7 @@ async function afterReload(page: Page, fixture: Fixture) {
   assert.equal(await page.getByText(first.conversation, { exact: true }).count(), 0)
   await signIn(page)
   const panel = page.getByRole("region", { name: "Conversation", exact: true })
+  await panel.getByText("Workspace inspection and diagnostics").press("Enter")
   await panel.getByText(first.conversation, { exact: true }).waitFor()
   await action(page, "Check receipt").waitFor()
   assert.equal(fixture.calls.length, 1, "Reload must only read, even for an unpublished conversation.")
@@ -575,7 +572,7 @@ async function abandonedReply(page: Page, fixture: Fixture) {
     if (label === "abandoned-reload") await page.reload()
     await unavailable.waitFor()
     const previous = page.locator(".work-turn").filter({ has: page.getByText(partial.id, { exact: true }) })
-    await previous.locator("summary").press("Enter")
+    await previous.getByText("Read reply", { exact: true }).press("Enter")
     await previous.getByText(text, { exact: true }).waitFor()
     await capture(page, label)
     const running = page.locator(".work-turn").filter({ has: page.getByText(next.id, { exact: true }) })
@@ -589,7 +586,7 @@ async function abandonedReply(page: Page, fixture: Fixture) {
       assert.match(body, /Reservation closed\. Cost unknown\. Interruption unconfirmed\./)
       assert.doesNotMatch(body, /interruption confirmed|Stop confirmed|Usage settled|billed|Resume work|operator_abandoned|No reply was recorded/i)
     }
-    assert.equal(await previous.locator("pre").innerText(), text)
+    assert.equal(await previous.locator(".work-reply .chat-message").innerText(), text)
     assert.equal(await row.getByText(text).count(), 0)
   }
   const refresh = row.getByRole("button", { name: "Refresh reply" })
@@ -617,7 +614,7 @@ async function settlingReply(page: Page, fixture: Fixture) {
   await row.getByText("No reply is currently retained.", { exact: true }).waitFor()
   assert(await row.getByText("Usage hold active").isVisible())
   assert.equal(await row.locator(".connection-note").count(), 0)
-  await row.locator("summary").focus()
+  await row.getByText("Read reply", { exact: true }).focus()
   await page.keyboard.press("Tab")
   const refresh = row.getByRole("button", { name: "Refresh reply" })
   const focused = await refresh.evaluateHandle(node => {
@@ -679,7 +676,7 @@ async function failedReplies(page: Page, fixture: Fixture) {
   const reason = "The run ended with an error."
   assert(await first.getByText("Failed", { exact: true }).isVisible())
   assert.equal(await first.locator(".connection-note").innerText(), reason)
-  await first.locator("summary").focus()
+  await first.getByText("Read reply", { exact: true }).focus()
   await page.keyboard.press("Tab")
   assert(await first.getByRole("button", { name: "Refresh reply" }).evaluate(node => node === document.activeElement))
   const replyPath = "/turns/failed-a/reply"
@@ -688,13 +685,13 @@ async function failedReplies(page: Page, fixture: Fixture) {
   for (const [id, text] of [
     ["partial-c", partial], ["timeout", "No reply was recorded."], ["expired", "No reply is currently retained."],
     ["legacy", "No reply is currently retained."], ["uncertain", "No reply is currently retained."],
-    ["running-b", "No reply recorded yet."],
+    ["running-b", "Waiting for the first reply. Updates appear here automatically."],
   ] as const) {
-    await row(id).locator("summary").press("Enter")
+    await row(id).getByText("Read reply", { exact: true }).press("Enter")
     await row(id).getByText(text, { exact: true }).waitFor()
   }
   assert(await row("partial-c").getByText("Failed", { exact: true }).isVisible())
-  assert.equal(await row("partial-c").locator("pre").innerText(), partial)
+  assert.equal(await row("partial-c").locator(".work-reply .chat-message").innerText(), partial)
   assert.equal(await row("timeout").locator(".connection-note").innerText(), "The run timed out.")
   assert(await row("running-b").getByText("Running", { exact: true }).isVisible())
   assert.equal(await row("running-b").getByText(reason).count(), 0)
@@ -721,7 +718,8 @@ async function linkedTurn(browser: Browser) {
       if (url.pathname.startsWith(turnRoute)) assert.equal(request.headers()["x-aboiteau-session-id"], "fresh-session")
       if (url.pathname === turnRoute) return route.fulfill({ json: { turn: turn(turnID) } })
       if (url.pathname === `${turnRoute}/reply`) {
-        return route.fulfill({ json: { available: true, replay: "retained", reply: "The linked turn's reply." } })
+        const reply = "The linked turn's reply.\n\n\\[\\delta=a-\\lambda\\eta\\in K_f\\]\n\n`\\(literal\\)`"
+        return route.fulfill({ json: { available: true, replay: "retained", reply } })
       }
       if (url.pathname === turnRoute.replace(turnID, "fixture-missing")) {
         return route.fulfill({ status: 404, json: { error: "unknown_turn" } })
@@ -737,6 +735,8 @@ async function linkedTurn(browser: Browser) {
     await signIn(page)
     await selectedTurn(page, turnID).waitFor()
     await page.getByText("The linked turn's reply.", { exact: true }).waitFor()
+    await page.locator(".work-reply math msub").waitFor()
+    await page.locator(".work-reply code").filter({ hasText: "\\(literal\\)" }).waitFor()
     assert(requests.some(({ path }) => path === turnRoute), "The linked turn must be read by ID when absent from the recent list.")
 
     await page.goto(`${origin}${workTurnPath(conversation, "fixture-missing")}`)

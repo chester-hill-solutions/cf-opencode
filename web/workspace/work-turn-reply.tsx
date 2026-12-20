@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react"
 import { Button } from "@aboiteau/ui"
 import { isTerminalTurn, type TurnState } from "../../src/turn-policy"
+import { CopyReply, MessageBody } from "../chat/message"
+import { RefreshCw } from "lucide-react"
 import { ApiError } from "../shared/api"
 import { errorMessage, type ListedTurn } from "./work-data"
 import { readWorkReply, streamWorkReply, type WorkReply, type WorkReplySource } from "./work-reply-stream"
@@ -99,17 +101,23 @@ export function WorkTurnReply({ source, state, failureReason }: {
   const view = useWorkReply(source, liveStates.includes(state), revision, failureReason)
   return (
     <div className="work-reply">
-      <p role="alert" className="field-error">{view.error}</p>
+      {view.error && <p role="alert" className="field-error">{view.error}</p>}
       {view.reconnecting && <p role="status">Reconnecting to the reply…</p>}
       <ReplyBody view={view} state={state} />
-      <Button size="sm" variant="outline" onPress={() => setRevision(current => current + 1)}>Refresh reply</Button>
+      <div className="work-actions" role="group" aria-label="Reply actions">
+        {view.reply?.available && !liveStates.includes(state) && <CopyReply text={view.reply.reply} />}
+        <Button size="sm" variant="ghost" onPress={() => setRevision(current => current + 1)}>
+          <RefreshCw size={14} aria-hidden="true" />Refresh reply
+        </Button>
+      </div>
     </div>
   )
 }
 
 function ReplyBody({ view: { reply, error, reconnecting }, state }: { view: ReplyView; state: TurnState }) {
-  if (reply?.available) return <pre>{reply.reply}</pre>
-  if (reply && liveStates.includes(state)) return <p>No reply recorded yet.</p>
+  if (reply?.available) return <div className="chat-message"><MessageBody text={reply.reply} /></div>
+  if (error || reconnecting) return null
+  if (reply && liveStates.includes(state)) return <p role="status">Waiting for the first reply. Updates appear here automatically.</p>
   if (reply) return <p>{isTerminalTurn(state) && reply.replay === "none" ? "No reply was recorded." : "No reply is currently retained."}</p>
-  return error || reconnecting ? null : <p>Reading reply…</p>
+  return <p>Reading reply…</p>
 }
