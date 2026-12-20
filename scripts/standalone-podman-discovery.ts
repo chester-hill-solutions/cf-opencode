@@ -54,7 +54,7 @@ const mapping = z.strictObject({
   container_id: z.int().nonnegative(), host_id: z.int().positive().lt(0xffffffff), size: z.int().positive(),
 })
 function mappedAgent(value: unknown, caller: number) {
-  const rows = z.array(mapping).length(2).safeParse(value)
+  const rows = z.tuple([mapping, mapping]).safeParse(value)
   if (!rows.success) return
   const [root, subordinate] = rows.data.sort((a, b) => a.container_id - b.container_id)
   if (root.container_id !== 0 || root.host_id !== caller || root.size !== 1) return
