@@ -173,7 +173,9 @@ export async function buildLegacyVaultFixture(options = {}) {
   const issuedAt = options.issuedAt ?? KEY_FIXTURE_TIMES.lineageIssuedAt
   const expiresAt = options.expiresAt ?? KEY_FIXTURE_TIMES.expiresAt
   const storage = options.storage ?? memoryVaultStorage()
-  const vault = new Vault(createKeyValueVaultStore(storage), legacyMaster)
+  // Model a reader-first rollout: a newly-created legacy fixture stays v2 until
+  // every reader has been upgraded. This store is serialized by the fixture.
+  const vault = new Vault(createKeyValueVaultStore(storage, undefined, "serialized"), legacyMaster, "reader-first")
   await vault.setSecret(workspaceID, secretKey, secret)
   const tupleKey = JSON.stringify(["vault:", workspaceID, secretKey])
   const stored = storage.entries.get(tupleKey)
@@ -190,6 +192,9 @@ export async function buildLegacyVaultFixture(options = {}) {
     layout = "legacy-colon"
   }
   const ciphertext = stored.encryptedValue
+  if (!ciphertext.startsWith("v2:")) {
+    throw new Error("synthetic reader-first Vault fixture did not preserve v2 encoding")
+  }
   const ciphertextDigest = bytesDigest(new TextEncoder().encode(ciphertext))
   const keyRef = await keyFingerprint(legacyMaster)
   const lineage = await authority.registerRootLineage({

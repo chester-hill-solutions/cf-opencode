@@ -17,6 +17,8 @@ const limits: readonly [RegExp, number][] = [
   [/^\/api\/agent\/preferences$/, 512 * 1024],
   [/^\/api\/agent\/integrations(?:\/|$)/, 12_288],
   [/^\/api\/agent\/commit$/, 32 * 1024],
+  [/^\/api\/agent\/credential-consent$/, 8192],
+  [/^\/api\/agent\/credential-consents\/decision$/, 2048],
   [/^\/api\/agent\/credential-use$/, 300 * 1024],
   [/^\/api\/work-run-transfers(?:\/|$)/, 4096],
   [/^\/api\/session\/agent$/, 1024],

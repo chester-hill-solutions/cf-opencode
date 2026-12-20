@@ -28,7 +28,7 @@ import {
   type AuthEnv,
 } from "./auth"
 import { asApiKeysDatabase, authenticateApiKey, parseApiKeyToken, type ApiKeyPrincipal, type ApiKeyRecord } from "./api-keys"
-import { bearerAuthorized, bytesToHex, constantTimeEqual } from "./control-auth"
+import { bearerAuthorized, constantTimeEqual, hmacSha256Hex } from "./control-auth"
 import type { Env } from "./env"
 import { parseObjectJson } from "./http-json"
 import { parseConversationKey, validTenantID, type AgentRef, type TenancyDatabase } from "./tenancy"
@@ -467,21 +467,9 @@ export function sessionWindowIssue(
 
 // ── CSRF ──────────────────────────────────────────────────────────
 
-async function hmacHex(secret: string, message: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  )
-  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message))
-  return bytesToHex(new Uint8Array(signature))
-}
-
 /** Session-derived CSRF token: HMAC-SHA256(secret, "csrf:" + session id). */
 export function sessionCSRFToken(secret: string, sessionID: string, scope = "initial"): Promise<string> {
-  return hmacHex(secret, scope === "initial" ? `csrf:${sessionID}` : "csrf-agent:" + JSON.stringify([sessionID, scope]))
+  return hmacSha256Hex(secret, scope === "initial" ? `csrf:${sessionID}` : "csrf-agent:" + JSON.stringify([sessionID, scope]))
 }
 
 /** CSRF token for a configured environment; throws without a secret. */
