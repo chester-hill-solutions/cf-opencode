@@ -185,3 +185,17 @@ test("cold reader requires an independently supplied active verifier and preserv
   })
   expect(decision).toMatchObject({ verdict: "accept", revision: rows.head.revision, grantsAuthority: false })
 })
+
+test("coding review rechecks the original verifier pin after asynchronous inspection", async () => {
+  const selected = await retained(1000)
+  for (const changed of [
+    { ...selected.verifier, status: "revoked" as const },
+    { ...selected.verifier, checker: digest("replacement verifier") },
+    { ...selected.verifier, publicKey: digest("replacement public key") },
+  ]) {
+    const grant = assignment(selected)
+    const pending = codingReview(grant, () => grant.reviewer)(selected)
+    grant.verifier = changed
+    await expect(pending).rejects.toThrow(changed.status === "revoked" ? "Verifier revoked" : "Verifier substitution")
+  }
+})

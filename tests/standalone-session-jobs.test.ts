@@ -6,7 +6,8 @@ import { openStandaloneConversationStorage, provisionStandaloneConversationStora
 import { conversationJobDescriptor, type ConversationJobKind } from "../src/conversation/job-descriptors"
 import { DEFAULT_UNKNOWN_OBSERVATION_MAX_RETRIES } from "../src/conversation/dispatcher"
 import { sessionJobCapabilities, sessionJobPolicies, standaloneSessionJobs } from "../scripts/standalone-session-jobs"
-import { OBSERVE_RETRY_MS, prepareObservation, retryAdmission } from "../scripts/standalone-session-recovery"
+import { conversationKey } from "../src/tenancy"
+import { OBSERVE_RETRY_MS, prepareObservation, providerDispatch, retryAdmission } from "../scripts/standalone-session-recovery"
 import { SESSION_OWNER_KEY, verifySessionOwner } from "../src/conversation/session-owner"
 import { newTurn } from "../src/turns"
 import { ConversationStore } from "../src/state"
@@ -308,6 +309,23 @@ async function withDispatch(check: (dispatch: Dispatch, directory: string) => Pr
     await rm(directory, { recursive: true, force: true })
   }
 }
+
+test("the one-shot provider grant refuses a redated hold even when the operation is unchanged", () =>
+  withDispatch(async ({ opened, store, hold, receipt }) => {
+    const principal = { tenantID: "first", agentID: "default" }
+    const conversationID = conversationKey(principal, "first")
+    const provider = providerDispatch(conversationID, 1, () => true,
+      (read, active) => opened.transaction(read, active))
+    provider.issued(receipt.sessionID, hold.reservationID, hold.date)
+    const grant = provider.current()
+    if (!grant) throw new Error("Missing grant")
+    const scope = { principal, conversationID, operationID: hold.reservationID, revision: 1,
+      audience: "provider" as const, model: "portable" }
+    await store.patch({ budgetReservation: { ...hold, date: "2026-12-18" } })
+    expect(await grant.claim(scope)).toBe(false)
+    await store.patch({ budgetReservation: hold })
+    expect(await grant.claim(scope)).toBe(false)
+  }))
 
 const races: Record<string, (dispatch: Dispatch) => Promise<unknown>> = {
   generation: ({ store, turn }) => store.transitionTurn(turn.id, { runtimeGeneration: "next" }),
