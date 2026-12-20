@@ -298,20 +298,14 @@ describe("Conversation Lifecycle startup recovery", () => {
           } else await driveLegacyBootstrap(instance, storage)
           expect(intercept).toHaveBeenCalledTimes(1)
         } finally { intercept.mockRestore() }
-        const pending = capability.getPayload("legacy:bootstrap")
-        if (fault === "invalid" || fault === "marker") {
-          expect(pending).toBeUndefined()
-          expect((await storage.get<ConversationState>("state"))?.lifecycleJobError?.kind).toBe(row.id)
-        }
-        if (fault === "early") expect(pending?.dueAt).toBe(dueAt)
-        if (fault === "replace") expect(pending?.reason).toBe("replacement")
+        await checkBootstrapRow(fault, capability, storage, dueAt)
         if (fault !== "lost reply") {
           expect(await storage.get(key)).toEqual(before)
           expect(capability.has("admission:retry")).toBe(false)
           return
         }
         expect(await storage.get(key)).toEqual({ ...marker, scheduled: false, consumed: true })
-        expect(pending).toBeUndefined()
+        expect(capability.has("legacy:bootstrap")).toBe(false)
         expect((await storage.get<ConversationState>("state"))?.lifecycleJobError).toBeUndefined()
         expect(capability.getPayload("admission:retry")).toMatchObject({ queueID: "original", dueAt: dueAt + 90_000 })
       })
@@ -584,3 +578,15 @@ describe("Conversation Lifecycle startup recovery", () => {
     expect(result.afterFirst).toBeDefined()
   }, 20_000)
 })
+
+async function checkBootstrapRow(
+  fault: string, capability: ConversationScheduler["capability"], storage: DurableObjectStorage, dueAt: number,
+) {
+  const pending = capability.getPayload("legacy:bootstrap")
+  if (fault === "invalid" || fault === "marker") {
+    expect(pending).toBeUndefined()
+    expect((await storage.get<ConversationState>("state"))?.lifecycleJobError?.kind).toBe("legacy:bootstrap")
+  }
+  if (fault === "early") expect(pending?.dueAt).toBe(dueAt)
+  if (fault === "replace") expect(pending?.reason).toBe("replacement")
+}
