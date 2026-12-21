@@ -74,6 +74,9 @@ jobs:
           ABOITEAU_PODMAN_READ_ONLY=1 ABOITEAU_PODMAN_FIXTURE=1 bun --no-env-file --no-install test tests/standalone-native-lifecycle.test.ts -t "rootless Podman:"
       - name: Compare scoped edit recovery in local workerd and Bun
         run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
+      - name: Compare queued cancellation and one-time approval across local Fetch hosts
+        timeout-minutes: 4
+        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun --version
