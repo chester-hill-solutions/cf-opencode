@@ -124,7 +124,7 @@ describe("HTTP delivery modes", () => {
         storage: runtime.storage, store, withLock: task => task(),
         unavailable: async () => false, runtimeAvailable: () => true, admitting: () => false, queueLimit: 10,
         steer: async () => { externalCalls++ }, interrupt: async () => { externalCalls++ },
-        schedule: async () => { throw new Error("scheduler write failed") }, event: async () => {},
+        schedule: async () => { throw new Error("scheduler write failed") }, cancelAdmission: async () => {}, event: async () => {},
       })
       expect(await controls.stop("follow-up", { replaceQueue: true })).toMatchObject({ ok: false, status: 503 })
       expect((await store.get()).queue).toEqual([])

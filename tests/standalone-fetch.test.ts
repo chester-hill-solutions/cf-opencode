@@ -183,10 +183,10 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
 test("a lost once-only permission reply stays fenced through restart", async () => {
   const request = { id: "req_pending", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
   let replies = 0
-  let changed = true
+  let live = { ...request, action: "other" }
   const host = await fixture("cancel-only", pending, path => {
     if (path.endsWith("/permission")) return Response.json({ data: [request] })
-    if (path.endsWith("/req_pending")) return Response.json({ data: changed ? { ...request, action: "other" } : request })
+    if (path.endsWith("/req_pending")) return Response.json({ data: live })
     if (path.endsWith("/req_pending/reply")) replies++
     throw new Error("Lost acknowledgement")
   })
@@ -202,7 +202,12 @@ test("a lost once-only permission reply stays fenced through restart", async () 
     expect((await decide("once-only", "always")).status).toBe(400)
     expect((await decide()).status).toBe(409)
     expect(replies).toBe(0)
-    changed = false
+    for (const mismatch of [{ resources: ["different"] }, { sessionID: "ses_other" }, { id: "req_other" }]) {
+      live = { ...request, ...mismatch }
+      expect((await decide()).status).toBe(409)
+    }
+    expect(replies).toBe(0)
+    live = request
     expect((await decide()).status).toBe(503)
     expect(replies).toBe(1)
     await host.restart()

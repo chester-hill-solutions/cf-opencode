@@ -308,7 +308,7 @@ it.each([true, false])("rolls back a failed deferred stop but retains an ambiguo
         storage: ctx.storage, store, withLock: task => task(), runtimeAvailable: () => warm,
         admitting: () => false, unavailable: async () => false, queueLimit: 10, steer: async () => {},
         interrupt: async () => { throw new Error("lost acknowledgement") },
-        schedule: async () => { throw new Error("alarm unavailable") }, event: async () => {},
+        schedule: async () => { throw new Error("alarm unavailable") }, cancelAdmission: async () => {}, event: async () => {},
       })
       const cancel = () => cancelTurn(controls, current.turnID)
       expect((await cancel()).status).toBe(warm ? 502 : 503)

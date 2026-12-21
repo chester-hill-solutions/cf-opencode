@@ -14,11 +14,11 @@ const limits = {
 }
 
 type Inventory = ReturnType<typeof inventory>
-function requireEntry(entries: Inventory["registrations"], id: string) {
+function requireEntry(entries: Inventory["registrations"], id: string, workflow = "files") {
   const matches = entries.filter(entry => entry.id === id)
   const [first] = matches
-  if (matches.length !== 1 || first?.workflow !== "files" || first.status !== "current") {
-    throw Error("Unmapped or disabled #482 edit registration")
+  if (matches.length !== 1 || first?.workflow !== workflow || first.status !== "current") {
+    throw Error("Unmapped or disabled #482 registration")
   }
 }
 
@@ -37,6 +37,18 @@ export function coverage(source: Inventory) {
     proposed: source.workflows.filter(item => item.status === "proposed").map(item => item.id),
     otherWorkflows: source.workflows.length - 1,
   }
+}
+
+export function workflowCoverage(source: Inventory) {
+  const routes = { submit: "messages", cancel: "turns/:id/cancel", approval: "permissions/:id" }
+  const registrations = Object.entries(routes).map(([workflow, suffix]) => {
+    const id = "POST:/api/conversations/:key/" + suffix
+    const row = source.workflows.find(entry => entry.id === workflow)
+    if (row?.status !== "current" || !row.entries.includes(id)) throw Error("Missing #482 binding for " + id)
+    requireEntry(source.registrations, id, workflow)
+    return id
+  })
+  return { registrations, cases: ["queued cancellation", "one-time approval and settled usage"], restart: true }
 }
 
 const commands = {
@@ -81,7 +93,7 @@ async function invoke(host: Host, run: Run, workflows: boolean) {
 
 export async function paired(workflows = false) {
   const source = inventory()
-  const scope = workflows ? { cases: ["queued cancellation", "one-time approval and settled usage"], restart: true } : coverage(source)
+  const scope = workflows ? workflowCoverage(source) : coverage(source)
   const matched = await evidenceMatrix(source)
   const matchedEvidenceAdmission = {
     protocol: matched.protocol,

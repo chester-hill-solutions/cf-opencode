@@ -223,8 +223,7 @@ export class Conversation extends DurableObject<Env> {
     this.recoveryActions = this.createRecoveryActions()
     this.controlPlane = new ConversationControlPlane({
       conversationID: ctx.id.toString(),
-      storage: ctx.storage,
-      store: this.store,
+      storage: ctx.storage, store: this.store,
       withClient: this.host.use,
       withWarmClient: this.host.warm,
       withAdmissionLock: (task) => this.admissions.withLock(task),

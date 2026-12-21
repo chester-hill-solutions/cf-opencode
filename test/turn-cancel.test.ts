@@ -24,6 +24,7 @@ function delivery(runtime: DurableObjectState, turns: ConversationStore, overrid
     steer: async () => {},
     interrupt: async () => {},
     schedule: async () => {},
+    cancelAdmission: async () => {},
     event: async () => {},
     ...overrides,
   })
@@ -66,6 +67,25 @@ describe("turn cancellation", () => {
     expect(result.state?.queue?.map((entry) => entry.id)).toEqual(["q2"])
     expect(result.state?.turns?.[0]?.state).toBe("cancelled")
     expect(result.scheduled).toBe("q2")
+  })
+
+  it("cancels the admission wake when the last queued turn is removed", async () => {
+    const stub = env.CONVERSATION.getByName("cancel:last-queued")
+    const result = await runInDurableObject(stub, async (_instance, runtime) => {
+      const turns = store(runtime)
+      const turn = newTurn({ delivery: "queue", digest: "d", state: "queued" })
+      await turns.beginTurn({ ...turn, queueID: "q-last" })
+      await runtime.storage.put("state", {
+        ...(await runtime.storage.get<ConversationState>("state")),
+        phase: "queued",
+        queue: [{ id: "q-last", enqueuedAt: 1, source: "http", text: "last", turnID: turn.id, attempts: 0 }],
+      })
+      let cancelled = false
+      const controls = delivery(runtime, turns, { cancelAdmission: async () => { cancelled = true } })
+      const response = await cancelTurn(controls, turn.id)
+      return { status: response.status, cancelled, queue: (await turns.get()).queue }
+    })
+    expect(result).toEqual({ status: 202, cancelled: true, queue: [] })
   })
 
   it("stops the active turn and preserves the waiting queue", async () => {

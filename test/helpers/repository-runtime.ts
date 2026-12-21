@@ -102,7 +102,7 @@ export async function boot(granted: Awaited<ReturnType<typeof grant>>, storage: 
     runtimeAvailable: () => false, admitting: () => false, queueLimit: 1,
     steer: async () => { throw new Error("Unexpected steer") },
     interrupt: async () => { throw new Error("Sender disconnected") },
-    schedule: async () => {}, event: async () => {},
+    schedule: async () => {}, cancelAdmission: async () => {}, event: async () => {},
   })
   const cancel = async () => {
     const reply = await cancelTurn(controls, current.turnID)

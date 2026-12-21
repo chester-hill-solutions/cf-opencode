@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { inventory } from "../bench/hybrid/workflows/check"
 import { read } from "../bench/hybrid/workflows/discover"
 import { evidenceMatrix } from "../bench/hybrid/workflows/matrix"
-import { coverage } from "../bench/hybrid/conformance/run"
+import { coverage, workflowCoverage } from "../bench/hybrid/conformance/run"
 import { challenge, corpus, expected, fresh, marker, validate } from "../bench/hybrid/conformance/contract"
 
 test("the smoke consumes the registered #482 scoped edit pair and rejects gaps or disabled paths", () => {
@@ -16,6 +16,18 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
     const entry = matrix.registrations.find(row => row.id === id)
     if (!entry) throw Error("Missing #482 registration")
     expect(() => coverage({ ...matrix, registrations: [...registrations, { ...entry, status: "disabled" }] })).toThrow("registration")
+  }
+})
+
+test("the private Fetch profile requires current submission, approval and cancellation registrations", () => {
+  const matrix = inventory()
+  const { registrations } = workflowCoverage(matrix)
+  expect(registrations).toHaveLength(3)
+  for (const id of registrations) {
+    const remaining = matrix.registrations.filter(row => row.id !== id)
+    expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
+    const workflows = matrix.workflows.filter(row => !row.entries.includes(id))
+    expect(() => workflowCoverage({ ...matrix, workflows })).toThrow("binding")
   }
 })
 

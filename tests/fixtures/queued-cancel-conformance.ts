@@ -35,7 +35,8 @@ export async function exerciseQueuedCancellation(host: QueuedCancelHost) {
 
   for (const token of [host.developerToken, host.readerToken]) {
     const denied = await host.cancel(turnID, token)
-    assert.notEqual(denied.status, 202, "developer and reader credentials must not imply control")
+    await denied.body?.cancel()
+    assert.ok([403, 404].includes(denied.status), "developer and reader credentials must not imply control")
     assert.deepEqual(await host.inspect(turnID), queued, "unauthorized cancellation must have no durable effect")
   }
 
@@ -51,6 +52,9 @@ export async function exerciseQueuedCancellation(host: QueuedCancelHost) {
   assert.deepEqual(await host.inspect(turnID), cancelled, "cancellation must clear only queued work and create no spend")
 
   await host.restart()
+  const retry = await host.cancel(turnID, host.controlToken)
+  await retry.body?.cancel()
+  assert.equal(retry.status, 409, "retry after a lost cancellation acknowledgement must find a terminal turn")
   assert.deepEqual(await host.inspect(turnID), cancelled, "terminal cancellation and no-spend outcome must survive restart")
   return Object.freeze({
     version: 1,
