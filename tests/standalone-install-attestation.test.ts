@@ -1,12 +1,15 @@
 import { afterEach, expect, test } from "bun:test"
 import { createHash, verify as cryptoVerify } from "node:crypto"
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { exportPKCS8, exportSPKI, generateKeyPair } from "jose"
 import { openStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { offlineCapabilities } from "../scripts/standalone-install/diagnostics"
-import { captureSelection, captureState, expectSelected, hash, seedState } from "./fixtures/standalone-install-state"
+import {
+  captureSelection, captureState, expectInstalled, expectRefusal, expectSelected, fixtureVersion as version,
+  hash, releaseCli, seedState, stageInstaller,
+} from "./fixtures/standalone-install-state"
 import {
   assertOutsideBundle, spkiKeyId, signReleaseAttestation, validateReleaseSignature, validateReleaseTrust,
   verifyReleaseSignature,
@@ -22,7 +25,6 @@ const arch: "arm64" | "x64" = process.arch === "arm64" ? "arm64" : "x64"
 const target = { os: "linux" as const, arch }
 const data = { min: 1, max: 1 }
 const defaultCapabilities = { enabled: ["health"], disabled: ["browser", "email"] }
-const version = "0.1.0"
 const directories: string[] = []
 
 function iso(time: number) {
@@ -134,17 +136,6 @@ async function attestationCli(args: string[], stdin = "", env: Record<string, st
   const child = Bun.spawn([process.execPath, "--no-env-file", "scripts/standalone-install/attest.ts", ...args], {
     cwd: join(import.meta.dir, ".."), stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe", env,
   })
-  const [exit, out, err] = await Promise.all([
-    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
-  ])
-  return { exit, out, err }
-}
-
-async function releaseCli(args: string[], executable = process.execPath, installVersion = version) {
-  const child = Bun.spawn([
-    executable, "--no-env-file", "--define", "INSTALL_VERSION:" + JSON.stringify(installVersion),
-    "scripts/standalone-install/cli.ts", ...args,
-  ], { cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", env: {} })
   const [exit, out, err] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ])
@@ -600,40 +591,6 @@ test("five-argument CLI install verifies attestation and refuses before any stat
   await expect(lstat(join(root, ".release-lock"))).rejects.toThrow()
 }, 30000)
 
-type FixtureBundle = Awaited<ReturnType<typeof makeBundle>>
-type CliResult = Awaited<ReturnType<typeof releaseCli>>
-
-async function stageInstaller(root: string, bundle: FixtureBundle, trust: string) {
-  const signature = join(dirname(root), bundle.signature.subjectDigest + ".sig.json")
-  await writeFile(signature, JSON.stringify(bundle.signature), { mode: 0o600 })
-  const args = [bundle.dir, signature, trust]
-  const executable = join(bundle.dir, "bin/aboiteau")
-  const releaseVersion = bundle.manifest.version
-  return {
-    async verify(keyId: string) {
-      const verified = await releaseCli(["verify", ...args], executable, releaseVersion)
-      expect(verified).toMatchObject({ exit: 0, err: "" })
-      expect(JSON.parse(verified.out)).toMatchObject({
-        ok: true, version: releaseVersion, keyId, subjectDigest: hash(bundle.manifestText),
-        payloadDigest: bundle.provenance.integrity.payload.digest, notesSha256: hash(bundle.notes),
-      })
-    },
-    install: () => releaseCli(["install", root, ...args], executable, releaseVersion),
-  }
-}
-
-function expectInstalled(result: CliResult, installedVersion: string, changed: boolean) {
-  expect(result).toMatchObject({ exit: 0, err: "" })
-  expect(JSON.parse(result.out)).toMatchObject({ ok: true, version: installedVersion, changed })
-}
-
-function expectRefusal(result: CliResult, reason: string) {
-  expect(result).toMatchObject({ exit: 1, out: "" })
-  expect(JSON.parse(result.err)).toEqual({
-    ok: false, error: "Check command arguments, verified bundle, private state and listener availability.", reason,
-  })
-}
-
 test("attested CLI refuses different signed contents under an installed version and accepts the original retry", async () => {
   const binaryBytes = await readFile(process.execPath)
   const original = await makeBundle({ binaryBytes, humanNotes: "Original fixture release." })
@@ -715,8 +672,8 @@ test("attested CLI upgrades during signer overlap and refuses a newer release fr
   await expectStateUnchanged()
 }, 60000)
 
-test("CLI rollback and reversal preserve shared state after two attested installs", async () => {
-  const { root, trust, original, upgrade, first, second } = await stageUpgrade(await readFile(process.execPath))
+async function installTrustedUpgrade(binaryBytes: Uint8Array) {
+  const { root, trust, original, upgrade, first, second } = await stageUpgrade(binaryBytes)
   const keys = [...original.trust.keys, ...upgrade.trust.keys]
   await writeFile(trust, JSON.stringify({ schemaVersion: 1, keys }), { mode: 0o600 })
   await first.verify(issuerKeyId)
@@ -727,7 +684,11 @@ test("CLI rollback and reversal preserve shared state after two attested install
   await expectSelected(root, "current", upgrade)
   await expectSelected(root, "previous", original)
   await expectStateUnchanged()
+  return { root, trust, original, upgrade, expectStateUnchanged }
+}
 
+test("CLI rollback and reversal preserve shared state after two attested installs", async () => {
+  const { root, original, upgrade, expectStateUnchanged } = await installTrustedUpgrade(await readFile(process.execPath))
   const executable = join(root, "current/bin/aboiteau")
   for (const [from, to] of [[upgrade, original], [original, upgrade]] as const) {
     const result = await releaseCli(["rollback", root], executable, from.manifest.version)
@@ -738,6 +699,39 @@ test("CLI rollback and reversal preserve shared state after two attested install
     await expectStateUnchanged()
   }
   const reopened = await openStandaloneConversationStorage(join(root, "state"), "fixture")
+  try { expect(await reopened.storage.get("cursor")).toBe(17) } finally { await reopened.close() }
+}, 60000)
+
+test("attested CLI refuses a newer release with an existing writer lock and preserves staged evidence", async () => {
+  const binaryBytes = await readFile(process.execPath)
+  const { root, trust, original, upgrade } = await installTrustedUpgrade(binaryBytes)
+  const candidate = await makeBundle({ binaryBytes, version: "0.3.0", signer: "issuer" })
+  const installer = await stageInstaller(root, candidate, trust)
+  await installer.verify(issuerKeyId)
+  const expectSelectionUnchanged = await captureSelection(root, upgrade, original)
+  const state = join(root, "state")
+  const database = join(state, "workspace-tools.sqlite")
+  const before = await readFile(database)
+  const lock = join(root, ".release-lock")
+  const staged = join(lock, "staged")
+  const file = join(staged, "manifest.json")
+  const partial = Buffer.from('{"partial":"CANARY_STAGED_RELEASE')
+  await mkdir(staged, { recursive: true, mode: 0o700 })
+  await writeFile(file, partial, { mode: 0o600 })
+  const inodes = () => Promise.all([lock, staged, file, database].map(async path => (await lstat(path)).ino))
+  const identities = await inodes()
+
+  expectRefusal(await installer.install(), "Release writer active or interrupted; inspect the release lock")
+  expect(await inodes()).toEqual(identities)
+  expect(await readdir(lock)).toEqual(["staged"])
+  expect(await readdir(staged)).toEqual(["manifest.json"])
+  expect(await readFile(file)).toEqual(partial)
+  await expect(lstat(join(root, "releases/0.3.0"))).rejects.toHaveProperty("code", "ENOENT")
+  await expectSelectionUnchanged()
+  expect((await readFile(database)).equals(before)).toBe(true)
+  expect(await readFile(join(state, "data-version"), "utf8")).toBe("1\n")
+  await expect(lstat(join(state, "serve.lock"))).rejects.toHaveProperty("code", "ENOENT")
+  const reopened = await openStandaloneConversationStorage(state, "fixture")
   try { expect(await reopened.storage.get("cursor")).toBe(17) } finally { await reopened.close() }
 }, 60000)
 
