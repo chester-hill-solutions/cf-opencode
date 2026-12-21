@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  openStandaloneConversationStorage, provisionStandaloneConversationStorage, type StandaloneConversationStorage,
+} from "../scripts/standalone-conversation-storage"
+import { exportAccountabilityBundle } from "../src/accountability/export"
+import {
+  PERMISSION_DECISION_PREFIX, PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision,
+} from "../src/accountability/permission-receipts"
+import type { AccountabilityGap } from "../src/accountability/schema"
+import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
+import { verifyAccountabilityBundle } from "../src/accountability/verify"
+import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
+
+const now = ACCOUNTABILITY_T0 + 1000
+const page = { prefix: PERMISSION_DECISION_PREFIX, limit: 1000 }
+let directory: string
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), "accountability-receipts-"))
+  await provisionStandaloneConversationStorage(directory)
+})
+afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
+
+async function withStore<T>(run: (store: StandaloneConversationStorage) => Promise<T>) {
+  const store = await openStandaloneConversationStorage(directory, ACCOUNTABILITY_ID)
+  try { return await run(store) } finally { await store.close() }
+}
+
+function fixtureReceipt() {
+  const receipt = accountabilityFixture().conversation.decisionReceipts?.[0]
+  if (!receipt) throw new Error("Missing fixture permission receipt")
+  return receipt
+}
+
+async function snapshot(store: StandaloneConversationStorage) {
+  const database = join(directory, "workspace-tools.sqlite")
+  const before = await readFile(database)
+  const { state } = accountabilityFixture().conversation
+  const result = await store.transaction(tx => readConversationAccountabilitySource(tx, state, {
+    now, accountingConversationID: ACCOUNTABILITY_ID,
+  }))
+  expect((await readFile(database)).equals(before)).toBe(true)
+  return result
+}
+
+async function verifiedDecisions(conversation: AccountabilityConversationSnapshot, gap?: Pick<AccountabilityGap, "kind" | "reasonCode">) {
+  const envelope = await exportAccountabilityBundle({ ...accountabilityFixture(), conversation })
+  const source = envelope.bundle.sources.find(entry => entry.source === "conversation")
+  expect(source?.status).toBe(gap ? "partial" : "ok")
+  expect(source?.gapCodes).toEqual(gap ? [gap.reasonCode] : [])
+  expect(envelope.bundle.complete).toBe(!gap)
+  expect(envelope.bundle.gaps).toEqual(gap ? [{ ...gap, source: "conversation", from: null, to: null }] : [])
+  expect((await verifyAccountabilityBundle(envelope)).ok).toBe(true)
+  return envelope.records.filter(record => record.kind === "decision.permission")
+}
+
+test("a successful empty SQLite receipt scan is complete", async () => {
+  const conversation = await withStore(snapshot)
+  expect(conversation.decisionReceipts).toEqual([])
+  expect(await verifiedDecisions(conversation)).toEqual([])
+})
+
+test("a retained permission decision survives SQLite close and reopen and verifies offline", async () => {
+  const receipt = await withStore(store => recordPermissionDecision({
+    ...store.storage, transaction: store.transaction,
+    list<T>(options?: { prefix?: string; limit?: number }) {
+      return store.transaction(tx => tx.list<T>(options))
+    },
+  }, fixtureReceipt(), { now: ACCOUNTABILITY_T0 }))
+  await withStore(async store => {
+    const before = await store.transaction(tx => tx.list(page))
+    expect([...before.values()]).toEqual([receipt])
+    const conversation = await snapshot(store)
+    expect(conversation.decisionReceipts).toEqual([receipt])
+    const decisions = await verifiedDecisions(conversation)
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]?.payload).toMatchObject({
+      receiptID: receipt.receiptID, requestID: receipt.requestID, decision: "allow_once", outcome: "sent",
+    })
+    expect(await store.transaction(tx => tx.list(page))).toEqual(before)
+  })
+})
+
+// Seed physical rows directly so the normal writer's retention policy cannot prune the boundary fixture.
+async function seedRows(store: StandaloneConversationStorage, count: number, expired = 0) {
+  const template = fixtureReceipt()
+  const rows = Array.from({ length: count }, (_, index) => ({
+    ...template, receiptID: "pd_" + index.toString(16).padStart(32, "0"), requestID: "request-" + index,
+    decidedAt: ACCOUNTABILITY_T0 + index - (index < expired ? PERMISSION_DECISION_RECEIPT_RETENTION_MS : 0),
+  }))
+  await store.transaction(async tx => {
+    for (const row of rows) {
+      const key = PERMISSION_DECISION_PREFIX + String(row.decidedAt).padStart(16, "0") + ":" + row.receiptID
+      await tx.put(key, row)
+    }
+  })
+  return rows
+}
+
+test("the SQLite snapshot retains all 999 eligible decisions below the physical scan limit", async () => {
+  await withStore(async store => {
+    const rows = await seedRows(store, 999)
+    const conversation = await snapshot(store)
+    expect(conversation.decisionReceipts).toEqual(rows)
+    expect(conversation.invalidRecords).toBeUndefined()
+    expect(conversation.unavailable).toBeUndefined()
+    expect(conversation.truncated).toBeUndefined()
+  })
+})
+
+test("a full SQLite page reports truncation even when only one decision is unexpired", async () => {
+  await withStore(async store => {
+    const rows = await seedRows(store, 1000, 999)
+    const conversation = await snapshot(store)
+    expect(conversation.decisionReceipts).toEqual(rows.slice(-1))
+    expect(conversation.truncated).toEqual(["permission_receipts_truncated"])
+    const decisions = await verifiedDecisions(conversation, { kind: "truncated", reasonCode: "permission_receipts_truncated" })
+    expect(decisions.map(record => record.payload.receiptID)).toEqual(rows.slice(-1).map(row => row.receiptID))
+  })
+})
+
+test("SQLite rejects an overflowing list and the snapshot reports unavailable receipts", async () => {
+  await withStore(async store => {
+    await seedRows(store, 1001, 1000)
+    await expect(store.transaction(tx => tx.list(page))).rejects.toThrow("Standalone conversation list cap exceeded (1000)")
+    const conversation = await snapshot(store)
+    expect(conversation.decisionReceipts).toEqual([])
+    expect(conversation.unavailable).toEqual([{ source: "conversation", reasonCode: "permission_receipts_unavailable" }])
+    const decisions = await verifiedDecisions(conversation, { kind: "source_unavailable", reasonCode: "permission_receipts_unavailable" })
+    expect(decisions).toEqual([])
+  })
+})
+
+test("the SQLite reader counts malformed and out-of-scope receipts without losing a valid decision", async () => {
+  await withStore(async store => {
+    const valid = await seedRows(store, 1)
+    await store.transaction(async tx => {
+      await tx.put(PERMISSION_DECISION_PREFIX + "malformed", { schemaVersion: 1 })
+      await tx.put(PERMISSION_DECISION_PREFIX + "other", { ...fixtureReceipt(), conversationID: "other-conversation" })
+    })
+    const conversation = await snapshot(store)
+    expect(conversation.invalidRecords).toBe(2)
+    expect(conversation.decisionReceipts).toEqual(valid)
+    const decisions = await verifiedDecisions(conversation, { kind: "invalid_source_record", reasonCode: "conversation_source_record_invalid" })
+    expect(decisions.map(record => record.payload.receiptID)).toEqual([valid[0]?.receiptID])
+  })
+})
