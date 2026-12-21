@@ -113,10 +113,14 @@ jobs:
           bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
             "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --product "$image"
           set -o pipefail
-          for scenario in passed failed timeout cancelled; do
+          for scenario in passed failed timeout cancelled ambiguous-stop; do
             WORK_CHECK_IMAGE="$image" WORK_CHECK_CASE="$scenario" bun run test:workers test/hybrid-native-recovery.test.ts -t 'Code Mode check reuses' \
               --reporter=verbose 2>&1 | tee "$RUNNER_TEMP/work-check.log"
             if [[ "$scenario" == passed ]]; then grep -F 'Linux command matrix' "$RUNNER_TEMP/work-check.log"; fi
+            if [[ "$scenario" == ambiguous-stop ]]; then
+              grep -F 'Linux Work fence' "$RUNNER_TEMP/work-check.log"
+              scenario=cleanup_unknown
+            fi
             grep -F 'Linux Work receipt' "$RUNNER_TEMP/work-check.log" | grep -F "\"outcome\":\"$scenario\""
           done
       - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
