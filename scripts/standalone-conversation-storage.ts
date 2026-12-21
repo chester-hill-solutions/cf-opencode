@@ -106,8 +106,12 @@ export async function openStandaloneConversationStorageOwner(
       if (closed) throw new Error("Standalone conversation storage owner is closed")
       const keyPrefix = checkedScope(scopeID)
       const hash = conversationScopeHash(scopeID)
+      let retired = false
       const transaction: StandaloneConversationStorage["transaction"] = (callback, current, expectedFence) =>
-        ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix, hash, ledger.fence)), current, expectedFence)
+        ledger.transaction(raw => {
+          if (retired) throw new Error("Standalone scope is retired")
+          return callback(scopedTransaction(raw, keyPrefix, hash, ledger.fence))
+        }, () => !retired && (!current || current()), expectedFence)
       const storage: KeyValueStorage = {
         get: key => transaction(tx => tx.get(key)),
         put: (key, value) => transaction(tx => tx.put(key, value)),
@@ -118,7 +122,7 @@ export async function openStandaloneConversationStorageOwner(
         fence: ledger.fence,
         storage,
         transaction,
-        close: async () => {},
+        close: async () => { retired = true },
       }
       return scoped
     },

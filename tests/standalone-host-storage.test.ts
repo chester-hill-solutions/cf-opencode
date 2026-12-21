@@ -29,6 +29,12 @@ test("disposable host scopes share one fenced transaction owner and remain isola
     expect(await conversation.storage.get("state")).toEqual({ turnID: "turn-original" })
     expect(await peer.storage.get("state")).toEqual({ turnID: "peer" })
 
+    await expect(peer.transaction(async tx => {
+      await tx.put("state", "late")
+      await peer.close()
+    })).rejects.toThrow()
+    await expect(peer.storage.put("state", "retired")).rejects.toThrow("retired")
+    expect(await host.conversation("conversation:two").storage.get("state")).toEqual({ turnID: "peer" })
     await host.close()
     await expect(conversation.storage.put("after-close", true)).rejects.toThrow()
     const next = await openStandaloneHostStorage(directory)
