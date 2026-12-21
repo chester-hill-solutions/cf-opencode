@@ -148,15 +148,22 @@ async function scanRaw(
  */
 export async function scanPermissionDecisionReceipts(
   storage: PermissionDecisionListStorage,
-  options: PermissionReceiptRetention & { maxScanRows?: number } = {},
+  options: PermissionReceiptRetention & {
+    maxScanRows?: number
+    onExpired?: (conversationID: string, decidedAt: number) => void
+  } = {},
 ): Promise<PermissionReceiptScan> {
   const resolved = retentionOptions(options)
   const scan = await scanRaw(storage, resolved, options.maxScanRows)
   const cutoff = resolved.now - resolved.retentionMs
-  const unexpired = scan.valid.filter((row) => row.receipt.decidedAt >= cutoff)
+  const unexpired: PermissionDecisionReceipt[] = []
+  for (const { receipt } of scan.valid) {
+    if (receipt.decidedAt >= cutoff) unexpired.push(receipt)
+    else if (receipt.decidedAt < cutoff) options.onExpired?.(receipt.conversationID, receipt.decidedAt)
+  }
   const excess = Math.max(0, unexpired.length - resolved.limit)
   return {
-    receipts: unexpired.slice(-resolved.limit).map((row) => row.receipt),
+    receipts: unexpired.slice(-resolved.limit),
     invalid: scan.malformed.length,
     truncated: scan.truncated + excess,
   }
