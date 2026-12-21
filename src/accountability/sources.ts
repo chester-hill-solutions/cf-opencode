@@ -137,7 +137,9 @@ async function readPermissionReceipts(input: {
   expectedConversationID?: string
 }): Promise<PermissionDecisionReceipt[]> {
   try {
-    const scan = await scanPermissionDecisionReceipts(input.storage, { now: input.now, limit: 1000 })
+    const scan = await scanPermissionDecisionReceipts(input.storage, {
+      now: input.now, limit: SNAPSHOT_LIMIT, maxScanRows: SNAPSHOT_LIMIT,
+    })
     input.invalid.count += scan.invalid
     if (scan.truncated > 0) markTruncated(input.truncated, "permission_receipts_truncated")
     if (!input.expectedConversationID) return scan.receipts

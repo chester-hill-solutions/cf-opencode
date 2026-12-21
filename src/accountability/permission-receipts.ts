@@ -121,8 +121,9 @@ interface RawScan {
 async function scanRaw(
   storage: PermissionDecisionListStorage,
   resolved: Required<PermissionReceiptRetention>,
+  maxScanRows = Infinity,
 ): Promise<RawScan> {
-  const scanLimit = resolved.limit + 64
+  const scanLimit = Math.min(resolved.limit + 64, maxScanRows)
   const rows = await storage.list<unknown>({ prefix: PERMISSION_DECISION_PREFIX, limit: scanLimit })
   const malformed: string[] = []
   const valid: StoredReceipt[] = []
@@ -140,13 +141,17 @@ async function scanRaw(
   }
 }
 
-/** Read the bounded, unexpired receipt list and report malformed or truncated rows. */
+/**
+ * Read the bounded, unexpired receipt list and report malformed or truncated rows.
+ * Set maxScanRows to keep the 64 extra scan rows within the store's list limit.
+ * A full page may hide later receipts even if filtering removes some rows.
+ */
 export async function scanPermissionDecisionReceipts(
   storage: PermissionDecisionListStorage,
-  options: PermissionReceiptRetention = {},
+  options: PermissionReceiptRetention & { maxScanRows?: number } = {},
 ): Promise<PermissionReceiptScan> {
   const resolved = retentionOptions(options)
-  const scan = await scanRaw(storage, resolved)
+  const scan = await scanRaw(storage, resolved, options.maxScanRows)
   const cutoff = resolved.now - resolved.retentionMs
   const unexpired = scan.valid.filter((row) => row.receipt.decidedAt >= cutoff)
   const excess = Math.max(0, unexpired.length - resolved.limit)
