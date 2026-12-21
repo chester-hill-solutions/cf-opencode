@@ -1,4 +1,4 @@
-import { exerciseNoteTransactions } from "./fixtures/memory-transactions"
+import { exerciseNotePolicy, exerciseNoteTransactions } from "./fixtures/memory-transactions"
 import { expect, test } from "bun:test"
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -138,6 +138,11 @@ test("the loopback listener refuses untrusted authority, foreign origins and bad
     expect(missing.status).toBe(404)
     await missing.body?.cancel()
   } finally { await listener.close() }
+})
+
+test("the disposable host applies the shared cold note policy", async () => {
+  const listener = await fixtureListener()
+  try { await exerciseNotePolicy(listener.memory) } finally { await listener.close() }
 })
 
 test("an authorized reader streams SSE, disconnecting and restarting retain accepted work", async () => {

@@ -1,4 +1,4 @@
-import { exerciseNoteTransactions } from "../tests/fixtures/memory-transactions"
+import { exerciseNotePolicy, exerciseNoteTransactions } from "../tests/fixtures/memory-transactions"
 import { describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { memoryServices, renderMemoryContext, scopedMemoryContext } from "../src/conversation/memory-port"
@@ -229,6 +229,11 @@ describe("memory through the Settings DO", () => {
     expect((await memory.context("U2")).user).toMatchObject([{ text: "other" }])
     expect(await memory.forget(own, "U1")).toEqual({ ok: true, entry: personal })
     expect(await memory.context("U1")).toEqual({ team: [b, c], user: [] })
+  })
+
+  it("applies the shared cold note policy in Worker Settings", async () => {
+    const settings = env.SETTINGS.getByName("memory-shared-policy")
+    await exerciseNotePolicy(memoryServices(() => settings))
   })
 
   it("preserves concurrent notes and rejects a stale displayed position on the shared port", async () => {
