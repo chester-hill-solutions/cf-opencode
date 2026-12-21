@@ -86,10 +86,20 @@ export async function exportWithUnavailableReceipts(storage: PermissionDecisionS
 }
 
 export async function verifyReceiptRecovery(
-  storage: ConversationReadStorage, prior: Awaited<ReturnType<typeof exportWithUnavailableReceipts>>,
+  storage: ConversationReadStorage & PermissionDecisionStorage,
+  prior: Awaited<ReturnType<typeof exportWithUnavailableReceipts>>,
 ) {
   assert.deepEqual(await evidence(storage), prior.rows)
   await checkedExport(storage, [prior.receipt])
+  const conflictingReplay = await recordPermissionDecision(storage, {
+    ...prior.receipt,
+    decision: "deny",
+    outcome: "failed",
+    reasonCode: "CANARY_CONFLICTING_REPLAY",
+    action: "CANARY_CHANGED_ACTION",
+  }, { now: prior.receipt.decidedAt + 1 })
+  assert.deepEqual(conflictingReplay, prior.receipt)
   assert.deepEqual(await evidence(storage), prior.rows)
+  await checkedExport(storage, [prior.receipt])
   assert.equal(canonicalJson(prior.partial), prior.original)
 }

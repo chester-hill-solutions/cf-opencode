@@ -82,7 +82,7 @@ test("SQLite exports the default retained decisions across reopen and the 30-day
 
 test("a fresh export recovers an unavailable receipt after SQLite close and reopen", async () => {
   const prior = await withStore(store => exportWithUnavailableReceipts(receiptStorage(store)))
-  await withStore(store => store.transaction(tx => verifyReceiptRecovery(tx, prior)))
+  await withStore(store => verifyReceiptRecovery(receiptStorage(store), prior))
 })
 
 test("a retained permission decision survives SQLite close and reopen and verifies offline", async () => {

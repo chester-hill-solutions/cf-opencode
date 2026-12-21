@@ -66,10 +66,14 @@ it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK �
     const inventory = await rows()
     const peer = await send("messages/replay", other)
     expect([403, 404]).toContain(peer.status)
+    const events = await SELF.fetch(sessionRequest(tenant, token, "events", {
+      headers: { "last-event-id": "0" },
+    }))
     await qualifyReconnect({
       queued, current, owner, prompts: sdk.prompts, phase, inventory, peer,
       replay: await send("messages/replay"), retry: await send("messages"),
       status: await SELF.fetch(sessionRequest(tenant, token, "turns/" + turn.id)),
+      events,
     })
     assertNoAccountingWrite(inventory, await rows())
   }

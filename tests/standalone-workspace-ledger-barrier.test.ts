@@ -630,6 +630,56 @@ for (const code of faultCodes) {
   }
 }
 
+test("a reopened ledger accepts a fresh transaction after an uncertain EIO commit and preserves both outcomes", async () => {
+  const directory = await privateDirectory()
+  try {
+    const opened = await provisionAndOpen(directory)
+    const failure = codedFault("EIO", "injected post-commit directory EIO")
+    setStandaloneLedgerBarrierHooksForTests({
+      directorySync(context, sync) {
+        if (context.phase === "transaction") throw failure
+        sync()
+      },
+    })
+    try {
+      await expect(opened.transaction(async transaction => {
+        await transaction.put("uncertain/receipt", { id: "original", state: "committed" })
+        await transaction.put("uncertain/wake", { id: "original" })
+      })).rejects.toMatchObject({ code: "STANDALONE_LEDGER_COMMIT_UNCERTAIN" })
+    } finally {
+      setStandaloneLedgerBarrierHooksForTests(undefined)
+      await opened.close()
+    }
+
+    const recovered = await openStandaloneWorkspaceLedger(directory)
+    try {
+      await recovered.transaction(async transaction => {
+        await transaction.put("after-reopen", { id: "fresh", state: "committed" })
+      })
+    } finally {
+      await recovered.close()
+    }
+
+    const verified = await openStandaloneWorkspaceLedger(directory)
+    try {
+      expect(await verified.transaction(async transaction => ({
+        receipt: await transaction.get("uncertain/receipt"),
+        wake: await transaction.get("uncertain/wake"),
+        fresh: await transaction.get("after-reopen"),
+      }))).toEqual({
+        receipt: { id: "original", state: "committed" },
+        wake: { id: "original" },
+        fresh: { id: "fresh", state: "committed" },
+      })
+    } finally {
+      await verified.close()
+    }
+  } finally {
+    setStandaloneLedgerBarrierHooksForTests(undefined)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 function interruptedCommitChildSource(directory: string, readyPath: string, ackPath: string): string {
   const moduleURL = pathToFileURL(join(import.meta.dir, "../scripts/standalone-workspace-ledger.ts")).href
   return `
