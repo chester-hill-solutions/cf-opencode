@@ -330,11 +330,11 @@ function consistentHistory(clock: TurnDeadlineClock, state: ConversationState) {
   // not a legacy sample-only clock. Keep that distinction across eviction.
   if (!history) return clock.waitHistoryVersion === undefined
   const { changes } = history
-  const counts = replayWaits(clock, state, changes)
-  return counts.completedWaitMs === clock.completedWaitMs && counts.waiting?.sinceMs === clock.waiting?.sinceMs &&
-    history.sessionID === state.sessionID && changes.length === clock.version &&
-    (changes[0]?.atMs ?? -1) >= clock.runStartedAt && changes.at(-1)?.atMs === clock.previousNowMs &&
-    counts.openQuestions === clock.openQuestions && counts.openApprovals === clock.openApprovals
+  const rebuilt = replayWaits(clock, state, changes)
+  return history.sessionID === state.sessionID && rebuilt.version === clock.version &&
+    rebuilt.previousNowMs === clock.previousNowMs && rebuilt.completedWaitMs === clock.completedWaitMs &&
+    rebuilt.waiting?.sinceMs === clock.waiting?.sinceMs &&
+    rebuilt.openQuestions === clock.openQuestions && rebuilt.openApprovals === clock.openApprovals
 }
 
 function nextHistory(clock: TurnDeadlineClock, receipt: z.infer<typeof waitReceipt>) {
