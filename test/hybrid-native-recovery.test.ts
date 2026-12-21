@@ -1,5 +1,5 @@
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
-import { checkerImage, checkerFiles, timeoutCheck, checkCompletion, verifyWorkReceipt } from "./helpers/work-check-receipt"
+import { checkerImage, checkerFiles, timeoutCheck, ambiguousStopCheck, checkCompletion, workCollector, verifyAmbiguousWorkFence, verifyWorkReceipt } from "./helpers/work-check-receipt"
 import { workspace, type Workspace } from "./helpers/hybrid-workspace"
 import type { Conversation } from "../src/conversation"
 import { TurnNativeChecks } from "../src/conversation/turn-native-check"
@@ -682,7 +682,7 @@ function checkHost(instance: Conversation, storage: DurableObjectStorage, fixtur
     if (!response.ok) throw new Error(await response.text())
     return response.json<Record<string, unknown>>()
   }
-  return { store, dispatcher, port, collector, grants }
+  return { store, dispatcher, port, collector, grants, usage }
 }
 
 async function checkProgram(fault: "lost acknowledgement" | "revoke") {
@@ -723,7 +723,7 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
   // alive past the eviction deadline. A recreated tool alone cannot prove this.
   await expect(evictDurableObject(stub)).resolves.toBeUndefined()
   const claimRequest = { collectorID, imageID: checkerImage || machine.imageID, claimRequestID: crypto.randomUUID() }
-  const { claim: claimed, source } = await runInDurableObject(stub, async (instance, { storage }) => {
+  const queuedID = await runInDurableObject(stub, async (instance, { storage }) => {
     const { port, collector } = checkHost(instance, storage, fixture)
     const queued = (await collector("pending", {})).pending
     expect(queued).toHaveLength(1)
@@ -731,35 +731,55 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     if (!start) throw new Error("Missing check tool")
     const replay = JSON.parse((await start.execute(issued.input, issued.context)).content)
     await expect(start.execute({ revisionID: crypto.randomUUID() }, issued.context)).rejects.toThrow("unavailable")
-    const result = parseWorkspaceCheckCollectorClaim((await collector("claim", claimRequest)).claim)
     expect(queued).toMatchObject([{ requestID: replay.requestID, status: "queued" }])
-    expect(replay).toEqual({ requestID: result.workspaceCheck.requestID, inputRevision, status: "queued" })
-    const route = "attempts/" + result.attemptID
+    expect(replay).toEqual({ requestID: expect.any(String), inputRevision, status: "queued" })
+    return replay.requestID
+  })
+  const post = workCollector(fixture.conversationID, claimRequest)
+  const claimed = parseWorkspaceCheckCollectorClaim((await post("claim", claimRequest)).claim)
+  const { requestID } = claimed.workspaceCheck
+  expect(requestID).toBe(queuedID)
+  const source = await runInDurableObject(stub, async (instance, { storage }) => {
+    const { collector } = checkHost(instance, storage, fixture)
+    const route = `attempts/${claimed.attemptID}`
     expect(await collector(route + "/freshness", undefined)).toMatchObject({ status: "current" })
-    return { claim: result, source: await collector(route + "/source", undefined) }
+    return collector(route + "/source", undefined)
   })
   // Evict with the durable claim outstanding, before a long external check
   // can let workerd retire the idle actor on its own.
   await evictDurableObject(stub)
   const complete = await checkCompletion(claimed, source)
-  const successor = await runInDurableObject(stub, async (instance, { storage }) => {
-    const { collector, port, store, dispatcher } = checkHost(instance, storage, fixture)
+  const next = await runInDurableObject(stub, async (instance, { storage }) => {
+    const { store, collector, dispatcher } = checkHost(instance, storage, fixture)
     expect((await collector("claim", claimRequest)).claim).toEqual(claimed)
     const before = await replaceTurn(store)
     expect(await dispatcher.observation(claimed.workspaceCheck.requestID)).toBeUndefined()
-    const path = `attempts/${claimed.attemptID}/complete`
-    const accepted = await collector(path, complete)
-    expect(await collector(path, complete)).toEqual(accepted)
-    const { requestID } = claimed.workspaceCheck
+    return before
+  })
+  const deliver = () => post(`attempts/${claimed.attemptID}/complete`, complete)
+  const accepted = await deliver()
+  expect(await deliver()).toEqual(accepted)
+  const verifyOwner = (held: boolean) => runInDurableObject(stub, async (instance, { storage }) => {
+    const { port, store, dispatcher, collector, usage } = checkHost(instance, storage, fixture)
     expect(await dispatcher.get(requestID)).toMatchObject({ status: "completed", attempt: { attemptID: claimed.attemptID } })
     await expect(port.wait(requestID, call.sessionID)).rejects.toThrow("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
-    expect(await store.get()).toEqual(before)
-    expect((await collector("pending", {})).pending).toEqual([])
-    return before.turnID
+    expect(await store.get()).toEqual(next)
+    expect((await collector("pending", {})).pending).toEqual(held ? [expect.objectContaining({ requestID, attemptID: claimed.attemptID })] : [])
+    expect(await usage.get(next.turnID)).toBeUndefined()
+    expect(await usage.charge(turnID)).toEqual({ turnID, charge: { kind: "unknown", reason: "machine_pending" } })
+    return usage.get(turnID)
   })
+  const before = await verifyOwner(ambiguousStopCheck)
+  if (ambiguousStopCheck) {
+    const proof = await verifyAmbiguousWorkFence(claimed, complete, accepted.execution, post)
+    expect(await verifyOwner(false)).toEqual(before)
+    console.log("Linux Work fence", JSON.stringify({ ...proof, original: turnID, successor: next.turnID,
+      busyBeforeCleanup: true, releasedAfterCleanup: true, oldCompletionReplayPreservedSuccessor: true,
+      oldReconcileReplayPreservedSuccessor: true, usage: "pending", charge: "unknown", exitCode: null }))
+  }
   await evictDurableObject(stub)
   await runInDurableObject(stub, (instance, { storage }) => { checkHost(instance, storage, fixture) })
-  await verifyWorkReceipt(stub, turnID, successor, complete)
+  await verifyWorkReceipt(stub, turnID, next.turnID, complete)
 }, 120000)
 
 it("denies escalation and interrupts a registered native result wait on operator revocation", async () => {
