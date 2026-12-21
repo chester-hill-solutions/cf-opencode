@@ -1,9 +1,9 @@
 import { EventReplay } from "../src/conversation/event-replay"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
-import { turnStatusReceipt } from "../src/conversation/turn-replies"
+import { cancelTurn, turnStatusReceipt } from "../src/conversation/turn-replies"
 import type { ConversationEvent } from "../src/events"
 import { ConversationStore } from "../src/state"
-import { openStandaloneConversationStorage } from "./standalone-conversation-storage"
+import { openHostScope } from "./standalone-host-storage"
 import { openStandaloneSessionAdmission, type StandaloneSessionAdmissionOptions } from "./standalone-session-admission"
 
 export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversationID" | "delivery" | "settings" | "nativeWriter"> &
@@ -15,7 +15,7 @@ export const sseHeartbeatIntervalMs = 15_000
 /** Only the admission owner dispatches. The reader shares its SQLite scope, never a second wake loop. */
 export async function openFetchHost(binding: SessionBinding, conversationID: string,
   settings: StandaloneSessionAdmissionOptions["settings"]) {
-  const handle = await openStandaloneConversationStorage(binding.stateDirectory, conversationID)
+  const handle = await openHostScope(binding.stateDirectory, conversationID, binding.hostStorage)
   const store = new ConversationStore(handle.storage)
   let timer: ReturnType<typeof setInterval> | undefined
   let closed = false
@@ -77,6 +77,7 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     startup: owner.startup,
     message: owner.message,
     replay: owner.replay,
+    cancel: (id: string) => cancelTurn(owner, id),
     status: (id: string) => read(() => handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id))),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),
     event,

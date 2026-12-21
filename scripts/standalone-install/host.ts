@@ -7,7 +7,7 @@ import type { makeClient } from "../../src/opencode"
 import { enforceRateLimit, RATE_LIMIT_MAX } from "../../src/rate-limit"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { openStandaloneConversationStorage } from "../standalone-conversation-storage"
-import { standaloneSettingsHandle } from "../standalone-settings-authority"
+import { openStandaloneHostStorage } from "../standalone-host-storage"
 import { openStandaloneFetch, principalLimit } from "../standalone-fetch"
 import { sseHeartbeatIntervalMs } from "../standalone-fetch-host"
 import {
@@ -161,8 +161,8 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
   const { trace, address = authority } = options
   const directory = resolve(state)
   const name = agentSettingsName(fixtureAgent)
-  const ledger = await openStandaloneConversationStorage(directory, name)
-  const settings = new Map<string, SettingsHandle>([[name, standaloneSettingsHandle(ledger, {})]])
+  const ledger = await openStandaloneHostStorage(directory)
+  const settings = new Map<string, SettingsHandle>([[name, ledger.settings(name)]])
   let host: Awaited<ReturnType<typeof openStandaloneFetch>>
   try {
     host = await openStandaloneFetch({
@@ -170,7 +170,7 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
       bindings: [{
         agent: fixtureAgent, localName: fixtureLocalName,
         developerToken: profile.developerToken, readerToken: profile.readerToken,
-        session: fixtureSession(directory),
+        session: { ...fixtureSession(directory), hostStorage: ledger },
       }],
     })
   } catch (error) {

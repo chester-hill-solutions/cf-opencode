@@ -22,7 +22,7 @@ const writer = (tenant: string) => "developer-" + tenant
 const reader = (tenant: string) => "reader-" + tenant
 const pending = async () => false
 
-async function fixture() {
+async function fixture(controlToken?: string, maintenance = pending) {
   const directory = await mkdtemp(join(tmpdir(), "fetch-session-"))
   await provisionStandaloneConversationStorage(directory)
   const settings = new Map<string, SettingsHandle>()
@@ -46,6 +46,7 @@ async function fixture() {
   }
   const finished = new Set<string>()
   const bindings = tenants.map(tenant => ({
+    controlToken: tenant === "default" ? controlToken : undefined,
     agent: agent(tenant), localName, developerToken: writer(tenant), readerToken: reader(tenant),
     session: {
       stateDirectory: directory, workspaceDirectory: directory,
@@ -76,7 +77,7 @@ async function fixture() {
         },
       },
       async beforeDispatch() {},
-      recovery: { active: () => false, pumping: () => false, pendingUpgrade: pending,
+      recovery: { pendingMaintenance: maintenance, active: () => false, pumping: () => false, pendingUpgrade: pending,
         providerRepairPending: pending, workspacePending: pending, upgradePending: pending },
     },
   }))
@@ -174,6 +175,64 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
       expect((await new ConversationStore(handle.storage).get()).turns?.map(item => item.id)).toEqual([turn])
     }))
     expect(host.prompts.sort()).toEqual(before.map(entry => "msg_" + entry.reservation).sort())
+  } finally { await host.close() }
+})
+
+test("a scoped queue control can remove only the waiting turn, preserving the active hold across restart", async () => {
+  const host = await fixture("queue-only")
+  try {
+    const send = (action: string, token: string, body?: unknown) => host.fetch(sessionRequest("default", token, action, { body }))
+    const submit = async (body: typeof input) => (await (await send("messages", writer("default"), body)).json() as { turn: { id: string } }).turn.id
+    const running = await submit(input)
+    const queued = await submit({ ...input, idempotencyKey: "waiting" })
+    const cancel = (id: string, token = "queue-only") => send("turns/" + id + "/cancel", token, {})
+    const store = new ConversationStore(host.store(address("default")).storage)
+    const before = await store.get()
+    expect(before.budgetReservation?.dispatched).toBe(true)
+    expect((await cancel(running)).status).toBe(409)
+    expect((await cancel(queued, writer("default"))).ok).toBe(false)
+    expect((await cancel(queued, reader("default"))).ok).toBe(false)
+    expect((await cancel(queued, writer("second"))).status).toBe(401)
+    expect((await send("messages", "queue-only", input)).status).toBe(403)
+    expect((await send("turns/" + running, "queue-only")).status).toBe(403)
+    expect(await store.get()).toEqual(before)
+    const results = await Promise.all([cancel(queued), cancel(queued)])
+    expect(results.map(result => result.status).sort()).toEqual([202, 409])
+    expect(await results.find(result => result.ok)?.json()).toEqual({
+      ok: true, cancellation: { requested: true, queuedCleared: true, observedStop: false, settled: true },
+    })
+    await host.restart()
+    expect(await store.getTurn(queued)).toMatchObject({ state: "cancelled" })
+    expect(await store.get()).toMatchObject({ queue: [], turnID: running, budgetReservation: before.budgetReservation })
+    expect((await cancel(queued)).status).toBe(409)
+    expect(host.prompts).toHaveLength(1)
+  } finally { await host.close() }
+})
+
+test("cancelled admission wakes follow the next queued owner and disappear with the final entry", async () => {
+  let initial = true
+  const host = await fixture("queue-only", async () => {
+    const blocked = initial
+    initial = false
+    return blocked
+  })
+  try {
+    const submit = async (idempotencyKey: string) => {
+      const response = await host.fetch(sessionRequest("default", writer("default"), "messages", { body: { ...input, idempotencyKey } }))
+      expect(response.status).toBe(202)
+      return await response.json() as { turn: { id: string }; queue: { id: string } }
+    }
+    const cancel = (id: string) => host.fetch(sessionRequest("default", "queue-only", "turns/" + id + "/cancel", { body: {} }))
+    const first = await submit("first")
+    const next = await submit("second")
+    const handle = host.store(address("default"))
+    const pending = () => handle.transaction(tx => standaloneSessionJobs(tx).pending())
+    expect((await cancel(first.turn.id)).status).toBe(202)
+    expect(await pending()).toMatchObject([{ kind: "admission:retry", payload: { queueID: next.queue.id } }])
+    expect((await cancel(next.turn.id)).status).toBe(202)
+    await host.restart()
+    expect(await pending()).toEqual([])
+    expect(host.prompts).toEqual([])
   } finally { await host.close() }
 })
 

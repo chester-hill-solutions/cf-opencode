@@ -10,7 +10,8 @@ import type { ConversationTransactionStorage } from "../src/conversation/mutatio
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
 import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState, type KeyValueStorage } from "../src/state"
-import { turnByID } from "../src/turns"
+import type { TurnCancellationResult } from "../src/conversation/delivery-controls"
+import { isTerminalTurn, turnByID, waitingTarget } from "../src/turns"
 import { standaloneSessionJobs, type ScopedJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
 
 export const OBSERVE_RETRY_MS = DEFAULT_UNKNOWN_OBSERVATION_RETRY_MS
@@ -114,6 +115,44 @@ async function receiptFence(tx: KeyValueStorage) {
 
 async function embeddedOwner(tx: KeyValueStorage) {
   return isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await tx.get(SESSION_OWNER_KEY)) && !await tx.get("lifecycleJobsSealed")
+}
+
+function cancellableEntry(state: ConversationState, id: string) {
+  const target = waitingTarget(state, id)
+  if (!target || target.claimed || state.lifecycleJobsSealed) return
+  const entry = state.queue?.[target.index]
+  return entry && supportedHead(entry) ? entry : undefined
+}
+
+/** Caller holds the admission lock and the activation's fenced transaction.
+ * Only a waiting HTTP entry may be removed. No runtime or Settings effect. */
+export async function cancelWaiting(tx: KeyValueStorage, id: string): Promise<TurnCancellationResult> {
+  if (!await embeddedOwner(tx)) return { ok: false, status: 404, error: "unknown_turn" }
+  const store = new ConversationStore(tx)
+  const state = await store.recoveryState()
+  const turn = turnByID(state, id)
+  if (!turn) return { ok: false, status: 404, error: "unknown_turn" }
+  if (isTerminalTurn(turn.state)) return { ok: false, status: 409, error: "already_terminal" }
+  const entry = cancellableEntry(state, id)
+  if (!entry) {
+    return { ok: false, status: 409, error: "cannot_target" }
+  }
+  const removed = await store.cancelQueuedTurn(id)
+  if (removed === "not_queued") return { ok: false, status: 409, error: "cannot_target" }
+  if (removed === "removed_head") await replaceAdmissionWake(tx, entry.id)
+  return { ok: true, queuedCleared: true }
+}
+
+async function replaceAdmissionWake(tx: KeyValueStorage, removed: string) {
+  const jobs = standaloneSessionJobs(tx)
+  const retry = (await jobs.pending()).find(job => job.kind === "admission:retry")
+  if (retry && retry.payload.queueID !== removed) throw Error("Admission wake owner changed")
+  if (retry) await jobs.cancelQueuedAdmission(retry.token)
+  const state = await new ConversationStore(tx).recoveryState()
+  const next = state.queue?.[0]
+  if (next && state.phase === "queued" && supportedHead(next) && waitingRetryOwner(state, next.id)) {
+    await jobs.schedule("admission:retry", Math.max(Date.now(), next.nextAttemptAt ?? 0), { queueID: next.id })
+  }
 }
 
 function guardedDispatch(storage: ConversationTransactionStorage, retry: StandaloneSessionWake, claim: ReservedClaim) {

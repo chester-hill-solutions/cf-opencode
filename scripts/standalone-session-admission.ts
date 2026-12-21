@@ -9,7 +9,7 @@ import { ConversationMessagePipeline } from "../src/conversation/message-pipelin
 import { type MessageRequest } from "../src/conversation/requests"
 import type { ConversationTransactionStorage } from "../src/conversation/mutation"
 import {
-  AdmissionStore, providerDispatch, type StandaloneProviderDispatch, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
+  AdmissionStore, cancelWaiting, providerDispatch, type StandaloneProviderDispatch, OBSERVE_RETRY_MS, prepareObservation, prepareReservedDispatch,
   recoverObservation, retryAdmission, unresolvedDispatch, type ReservedDispatch,
 } from "./standalone-session-recovery"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "./standalone-session-jobs"
@@ -61,6 +61,7 @@ export interface StandaloneOpenCodeAdmissionPort {
 export interface StandaloneSessionAdmissionOptions {
   /** Dedicated private directory for this conversation's SQLite state. */
   stateDirectory: string
+  hostStorage?: object
   /** One trusted ID scopes both local state and Settings reservation ownership. */
   conversationID: string
   workspaceDirectory: string
@@ -117,6 +118,7 @@ export interface StandaloneSessionAdmission {
   message(input: unknown): Promise<Response>
   /** Never claims an unowned store or admits a missing request. */
   replay(input: unknown): Promise<Response>
+  cancel: ConversationDeliveryControls["cancel"]
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
   recordNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["recordNativeCreate"]
@@ -140,11 +142,9 @@ type NativeWriterConfig = NonNullable<StandaloneSessionAdmissionOptions["nativeW
 type NativeJobs = { grants: OperatorNativeCheckGrants; writer: TurnNativeWriter; host: StowNativeWriterHost }
 
 async function hasNativeRecoveryBlocker(options: StandaloneSessionAdmissionOptions): Promise<boolean> {
-  if (options.recovery.active() || options.recovery.pumping()) return true
-  if (await options.recovery.pendingUpgrade()) return true
-  if (await options.recovery.pendingMaintenance?.()) return true
-  if (await options.recovery.workspacePending()) return true
-  return options.recovery.providerRepairPending()
+  const { recovery } = options
+  return recovery.active() || recovery.pumping() || await recovery.pendingUpgrade() ||
+    await recovery.pendingMaintenance?.() || await recovery.workspacePending() || recovery.providerRepairPending()
 }
 
 async function assertNativeTurnOwner(options: StandaloneSessionAdmissionOptions, store: ConversationStore,
@@ -345,7 +345,7 @@ type Activation = {
 const activations = new Map<string, Activation>()
 
 function sameBindings(a: StandaloneSessionAdmissionOptions, b: StandaloneSessionAdmissionOptions) {
-  return (["idleProbe", "leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
+  return (["hostStorage", "idleProbe", "leaseRenewal", "checkpointRetry", "workspaceDirectory", "openCode", "settings", "observation", "beforeDispatch",
     "recovery", "delivery", "queueLimit", "nativeWriter", "authorizePodman"] as const).every(key => a[key] === b[key])
 }
 
@@ -385,7 +385,7 @@ export async function openStandaloneSessionAdmission(
 interface SessionActivationState { closed: boolean }
 
 async function activate(options: StandaloneSessionAdmissionOptions) {
-  const handle = await openAdmissionStorage(options.stateDirectory, options.conversationID)
+  const handle = await openAdmissionStorage(options.stateDirectory, options.conversationID, options.hostStorage)
   const state: SessionActivationState = { closed: false }
   const activation = createSettingsActivation(options.conversationID, () => !state.closed)
   try {
@@ -600,9 +600,7 @@ async function createSessionHost(
     async withClient() { throw new Error("Reservation recovery is ledger-only") },
   })
   async function reservedDispatchBlocked() {
-    const recovery = options.recovery
-    return state.closed || shutdown.signal.aborted || recovery.active() || recovery.pumping() ||
-      await recovery.pendingMaintenance?.() || await recovery.pendingUpgrade() || await recovery.providerRepairPending() || recovery.workspacePending()
+    return state.closed || shutdown.signal.aborted || hasNativeRecoveryBlocker(options)
   }
   async function resumeReserved(dispatch: ReservedDispatch) {
     if (await reservedDispatchBlocked()) return false
@@ -686,6 +684,8 @@ async function createSessionHost(
     providerDispatch: provider.current,
     recordNativeCreate: nativeLifecycle.recordNativeCreate,
     discoverNativeCreate: nativeLifecycle.discoverNativeCreate,
+    cancel: id => admissions.withLock(() => handle.transaction(tx => cancelWaiting(tx, id), () => !state.closed, fence))
+      .finally(() => { if (!state.closed) void scanWakes("sweep").catch(() => {}) }),
     async replay(input) {
       if (state.closed || !isEmbeddedSessionOwnerMetadata(SESSION_OWNER_KEY, await storage.get(SESSION_OWNER_KEY))) {
         return badRequest("conversation unavailable", 404)

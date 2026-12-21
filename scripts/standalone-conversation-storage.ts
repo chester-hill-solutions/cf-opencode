@@ -32,6 +32,13 @@ export interface StandaloneConversationStorage {
   close(): Promise<void>
 }
 
+/** One checked-ledger owner can serve multiple scoped adapters without opening competing SQLite handles. */
+export interface StandaloneConversationStorageOwner {
+  readonly fence: StandaloneLedgerFence
+  scope(scopeID: string): StandaloneConversationStorage
+  close(): Promise<void>
+}
+
 function checkedScope(scopeID: string): string {
   if (typeof scopeID !== "string" || scopeID.length < 1 || scopeID.length > 256 || scopeID.includes("\0")) {
     throw new TypeError("Standalone conversation scope must be a non-empty ID of at most 256 characters")
@@ -86,26 +93,54 @@ export function provisionStandaloneConversationStorage(stateDirectory: string): 
   return provisionStandaloneWorkspaceLedger(stateDirectory)
 }
 
+/** Open the checked ledger once and derive conversation/Settings scopes from that same transaction owner. */
+export async function openStandaloneConversationStorageOwner(
+  stateDirectory: string,
+): Promise<StandaloneConversationStorageOwner> {
+  const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
+  let closed = false
+
+  return {
+    fence: ledger.fence,
+    scope(scopeID) {
+      if (closed) throw new Error("Standalone conversation storage owner is closed")
+      const keyPrefix = checkedScope(scopeID)
+      const hash = conversationScopeHash(scopeID)
+      let retired = false
+      const transaction: StandaloneConversationStorage["transaction"] = (callback, current, expectedFence) =>
+        ledger.transaction(raw => {
+          if (retired) throw new Error("Standalone scope is retired")
+          return callback(scopedTransaction(raw, keyPrefix, hash, ledger.fence))
+        }, () => !retired && (!current || current()), expectedFence)
+      const storage: KeyValueStorage = {
+        get: key => transaction(tx => tx.get(key)),
+        put: (key, value) => transaction(tx => tx.put(key, value)),
+        delete: key => transaction(tx => tx.delete(key)),
+      }
+      const scoped: StandaloneConversationStorage = {
+        scopeID,
+        fence: ledger.fence,
+        storage,
+        transaction,
+        close: async () => { retired = true },
+      }
+      return scoped
+    },
+    async close() {
+      if (closed) return
+      closed = true
+      await ledger.close()
+    },
+  }
+}
+
 /** Open existing conversation state and expose a key prefix isolated to one conversation. */
 export async function openStandaloneConversationStorage(
   stateDirectory: string,
   scopeID: string,
 ): Promise<StandaloneConversationStorage> {
-  const keyPrefix = checkedScope(scopeID)
-  const hash = conversationScopeHash(scopeID)
-  const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
-  const transaction: StandaloneConversationStorage["transaction"] = (callback, current, expectedFence) =>
-    ledger.transaction(raw => callback(scopedTransaction(raw, keyPrefix, hash, ledger.fence)), current, expectedFence)
-  const storage: KeyValueStorage = {
-    get<T>(key: string): Promise<T | undefined> {
-      return transaction(tx => tx.get<T>(key))
-    },
-    put(key: string, value: unknown): Promise<void> {
-      return transaction(tx => tx.put(key, value))
-    },
-    delete(key: string): Promise<boolean> {
-      return transaction(tx => tx.delete(key))
-    },
-  }
-  return { get scopeID() { return scopeID }, fence: ledger.fence, storage, transaction, close: () => ledger.close() }
+  checkedScope(scopeID)
+  const owner = await openStandaloneConversationStorageOwner(stateDirectory)
+  const scoped = owner.scope(scopeID)
+  return { ...scoped, close: () => owner.close() }
 }

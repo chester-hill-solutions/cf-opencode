@@ -113,7 +113,7 @@ export function fenceSettingsRequest(
   return { input, init: { ...init, headers: fencedHeaders(new Headers(init?.headers), token, activation) } }
 }
 
-function toRequest(input: Request | string | URL, init: RequestInit | undefined): Request {
+export function toRequest(input: Request | string | URL, init: RequestInit | undefined): Request {
   if (input instanceof Request) return init === undefined ? input : new Request(input, init)
   return new Request(input instanceof URL ? input.href : input, init)
 }
