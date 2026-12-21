@@ -34,7 +34,6 @@ const productMode = mode === "--product" || nativeWriterMode || lockedProductMod
 const eventMode = binaryPath === "--event-contract"
 if (productMode || eventMode) console.log = (...args) => console.error(...args)
 const contract = eventMode ? await import("./event-contract.mjs") : undefined
-if (eventMode && process.argv.length !== 3) throw new Error("Usage: portable-opencode-verify.mjs --event-contract")
 const versions = contract?.preflight()
 const binarySHA256 = eventMode ? undefined : await verifyBinary()
 
@@ -85,6 +84,7 @@ const baseEnvironment = {
   PORTABLE_ADMISSION: admissionPath,
   PORTABLE_NATIVE_WRITER: nativeWriterMode ? "1" : "",
   ...(eventMode ? { PORTABLE_EVENT_STATE: providerState } : {}),
+  ...(contract?.questionFormGapMode ? { PORTABLE_EVENT_QUESTION: "1" } : {}),
   PORTABLE_ENV_REPORT: environmentReportPath,
   PORTABLE_ALLOWED_ENV_KEYS: "[]",
 }
