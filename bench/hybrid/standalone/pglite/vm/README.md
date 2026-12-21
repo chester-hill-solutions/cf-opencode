@@ -242,7 +242,7 @@ kernel block-device EIO is exercised without any errno mock.
 
 `python3 -B boot.py --sysroot "$stage/sys" --engine ledger-eio` drives the
 production [standalone ledger](../../../../../scripts/standalone-workspace-ledger.ts)
-across five abrupt QEMU resets on one fresh 32 MiB ext4 disk
+across seven abrupt QEMU resets on one fresh 32 MiB ext4 disk
 (`mkfs.ext4 -m 0`, `cache=writeback`). The guest loads `dm-mod.ko`,
 `dm-flakey.ko` and the SHA-256-pinned Debian `dmsetup` 1.02.205-2 with
 its ldd libraries, maps `/dev/vda` through device-mapper and mounts the
@@ -278,6 +278,9 @@ with kernel EIO while reads continue. No simulated errno is used, and
 5. `read-barrier`: a fresh kernel reopens the ledger and requires exact
    `op-1`, `op-3` either as a complete receipt/wake pair or completely
    absent (never half), no queued/later keys, and no-duplicate replay.
+6. `fresh`: reopen, commit a new `op-4` receipt and wake, and reset on ACK.
+   The host compares the pre-write state with the previous observation.
+7. `read-fresh`: require that exact state plus both new records before replay.
 
 The final JSON row records the exact checks and whether the uncertain
 post-commit pair was present or absent. The hook only isolates the

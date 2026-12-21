@@ -273,7 +273,7 @@ jobs:
           import json, sys
           rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
           phases = [row.get("phase") for row in rows if "phase" in row]
-          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier"], rows
+          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier", "fresh", "read-fresh"], rows
           assert [row["acknowledged"] for row in rows
                   if row.get("phase") in {"precommit", "barrier"}] == [False, False], rows
           results = [row for row in rows if "status" in row]
@@ -282,7 +282,7 @@ jobs:
           assert observed["barrier"] in {"present", "absent"}, rows
           assert observed["checks"] == {
             "seed": True, "precommit": True, "readPrecommit": True,
-            "barrier": True, "readBarrier": True}, rows
+            "barrier": True, "readBarrier": True, "fresh": True, "readFresh": True}, rows
           ' "$evidence/ledger-eio.jsonl"
           set +e
           python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine sqlite-full \
@@ -362,7 +362,7 @@ jobs:
           import json, sys
           rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
           phases = [row.get("phase") for row in rows if "phase" in row]
-          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier"], rows
+          assert phases == ["seed", "precommit", "read-precommit", "barrier", "read-barrier", "fresh", "read-fresh"], rows
           assert [row["acknowledged"] for row in rows
                   if row.get("phase") in {"precommit", "barrier"}] == [False, False], rows
           results = [row for row in rows if "status" in row]
@@ -371,7 +371,7 @@ jobs:
           assert observed["barrier"] in {"present", "absent"}, rows
           assert observed["checks"] == {
             "seed": True, "precommit": True, "readPrecommit": True,
-            "barrier": True, "readBarrier": True}, rows
+            "barrier": True, "readBarrier": True, "fresh": True, "readFresh": True}, rows
           ' "$evidence/ledger-eio.jsonl"
           set +e
           python3 -B bench/hybrid/standalone/pglite/vm/boot.py --sysroot "$stage/sys" --engine sqlite-full \

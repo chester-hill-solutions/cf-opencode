@@ -24,13 +24,14 @@ FAULT_KINDS = {
 }
 EIO_KINDS = {
     "seed": "ACK", "precommit": "FAULT", "read-precommit": "READ",
-    "barrier": "POISON", "read-barrier": "READ",
+    "barrier": "POISON", "read-barrier": "READ", "fresh": "ACK", "read-fresh": "READ",
 }
 EVENT_KINDS = {**FAULT_KINDS, **EIO_KINDS}
 BASELINE = {"receipt/op-1": "receipt-1", "wake/op-1": "wake-1"}
 KILL_PAIR = {"receipt/op-3": "receipt-3", "wake/op-3": "wake-3"}
 POISON_PAIR = {"receipt/op-4": "receipt-4", "wake/op-4": "wake-4"}
 EIO_PAIR = {"receipt/op-3": "receipt-3", "wake/op-3": "wake-3"}
+FRESH_PAIR = {"receipt/op-4": "receipt-4", "wake/op-4": "wake-4"}
 EIO_SQLITE_CODES = {
     "SQLITE_IOERR", "SQLITE_IOERR_READ", "SQLITE_IOERR_SHORT_READ", "SQLITE_IOERR_WRITE",
     "SQLITE_IOERR_FSYNC", "SQLITE_IOERR_DIR_FSYNC", "SQLITE_IOERR_TRUNCATE", "SQLITE_IOERR_FSTAT",
@@ -480,19 +481,26 @@ def eio_trial(sysroot, work, engine):
         read_barrier = boot(sysroot, run, engine, "read-barrier", token)
         print(json.dumps(dict(engine=engine, phase="read-barrier", observed=read_barrier,
                               signal="SIGKILL")), flush=True)
+        if not eio_read_barrier(read_barrier):
+            raise UnexpectedEvent("Invalid state before fresh write")
+        fresh = boot(sysroot, run, engine, "fresh", token)
+        print(json.dumps(dict(engine=engine, phase="fresh", ack=fresh, signal="SIGKILL")), flush=True)
+        read_fresh = boot(sysroot, run, engine, "read-fresh", token)
+        print(json.dumps(dict(engine=engine, phase="read-fresh", observed=read_fresh,
+                              signal="SIGKILL")), flush=True)
     except UnexpectedEvent as error:
         print(json.dumps(dict(engine=engine, status="FAIL", error=str(error))), flush=True)
         return False
-    barrier_read_ok = eio_read_barrier(read_barrier)
-    barrier_state = "invalid"
-    if barrier_read_ok:
-        barrier_state = "present" if "receipt/op-3" in read_barrier["state"] else "absent"
+    before = read_barrier["state"]
+    barrier_state = "present" if "receipt/op-3" in before else "absent"
     checks = dict(
         seed=fault_seed_ack(seed),
         precommit=eio_precommit(precommit),
         readPrecommit=eio_read_precommit(read_precommit),
         barrier=eio_barrier(barrier),
-        readBarrier=barrier_read_ok,
+        readBarrier=True,
+        fresh=fresh == {"operation": "op-4", "before": before, "pair": FRESH_PAIR},
+        readFresh=read_fresh == {"operation": "read-fresh", "state": before | FRESH_PAIR},
     )
     status = "PASS" if all(checks.values()) else "FAIL"
     print(json.dumps(dict(engine=engine, observed=dict(barrier=barrier_state, checks=checks),

@@ -336,7 +336,7 @@ class Oracle(unittest.TestCase):
         self.assertEqual(boot.EIOS, ("ledger-eio",))
         self.assertEqual(boot.EIO_KINDS, {
             "seed": "ACK", "precommit": "FAULT", "read-precommit": "READ",
-            "barrier": "POISON", "read-barrier": "READ"})
+            "barrier": "POISON", "read-barrier": "READ", "fresh": "ACK", "read-fresh": "READ"})
 
     def test_eio_stage_uses_small_empty_ext4(self):
         with tempfile.TemporaryDirectory() as name, patch("boot.sp.run") as run:
@@ -458,7 +458,7 @@ class Oracle(unittest.TestCase):
             self.assertFalse(boot.eio_read_barrier(data))
         self.assertFalse(boot.eio_read_barrier(absent | {"extra": 1}))
 
-    def test_eio_trial_runs_five_boots_and_requires_every_oracle(self):
+    def test_eio_trial_runs_seven_boots_and_requires_every_oracle(self):
         seed = {"operation": "op-1", "receipt": "receipt-1", "wake": "wake-1"}
         precommit = {
             "operation": "op-2", "acknowledged": False,
@@ -484,7 +484,11 @@ class Oracle(unittest.TestCase):
         }
         read_barrier = {"operation": "read-barrier", "state": dict(boot.BASELINE),
                         "replay": dict(boot.BASELINE), "stateAfter": dict(boot.BASELINE)}
-        events = [seed, precommit, read_precommit, barrier, read_barrier]
+        def fresh(state):
+            return [{"operation": "op-4", "before": state, "pair": boot.FRESH_PAIR},
+                    {"operation": "read-fresh", "state": state | boot.FRESH_PAIR}]
+
+        events = [seed, precommit, read_precommit, barrier, read_barrier, *fresh(boot.BASELINE)]
         with tempfile.TemporaryDirectory() as name, patch("boot.stage") as stage, \
                 patch("boot.boot", side_effect=events) as run:
             output = StringIO()
@@ -492,23 +496,32 @@ class Oracle(unittest.TestCase):
                 self.assertTrue(boot.eio_trial(None, Path(name), "ledger-eio"))
             self.assertEqual(stage.call_args.args[-1], "ledger-eio")
             self.assertEqual([call.args[3] for call in run.call_args_list],
-                             ["seed", "precommit", "read-precommit", "barrier", "read-barrier"])
+                             ["seed", "precommit", "read-precommit", "barrier", "read-barrier", "fresh", "read-fresh"])
             self.assertEqual(len({call.args[4] for call in run.call_args_list}), 1)
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
             self.assertEqual(rows[-1]["status"], "PASS")
             self.assertEqual(rows[-1]["observed"], {"barrier": "absent", "checks": {
                 "seed": True, "precommit": True, "readPrecommit": True,
-                "barrier": True, "readBarrier": True}})
+                "barrier": True, "readBarrier": True, "fresh": True, "readFresh": True}})
         present_state = dict(boot.BASELINE) | dict(boot.EIO_PAIR)
         present_events = [seed, precommit, read_precommit, barrier,
                           {"operation": "read-barrier", "state": present_state,
-                           "replay": present_state, "stateAfter": present_state}]
+                           "replay": present_state, "stateAfter": present_state}, *fresh(present_state)]
         with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
                 patch("boot.boot", side_effect=present_events):
             output = StringIO()
             with redirect_stdout(output):
                 self.assertTrue(boot.eio_trial(None, Path(name), "ledger-eio"))
             self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["observed"]["barrier"], "present")
+        for invalid in [
+            events[:-2] + fresh(present_state),
+            events[:-2] + [events[-2] | {"operation": "op-3"}, events[-1]],
+            events[:-1] + [{"operation": "read-fresh", "state": boot.BASELINE | {"receipt/op-4": "receipt-4"}}],
+            present_events[:-1] + events[-1:],
+        ]:
+            with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
+                    patch("boot.boot", side_effect=invalid), redirect_stdout(StringIO()):
+                self.assertFalse(boot.eio_trial(None, Path(name), "ledger-eio"))
         with tempfile.TemporaryDirectory() as name, patch("boot.stage"), \
                 patch("boot.boot", side_effect=[seed, precommit | {"errorCode": "SQLITE_FULL"},
                                                 *events[2:]]):
