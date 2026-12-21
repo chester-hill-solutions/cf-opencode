@@ -32,12 +32,8 @@ const nativeInterruptionMode = mode === "--native-interruption"
 const nativeWriterMode = mode === "--native-writer" || nativeInterruptionMode
 const productMode = mode === "--product" || nativeWriterMode || lockedProductMode
 const eventMode = binaryPath === "--event-contract"
-const questionFormGapMode = eventMode && expectedBinarySHA256 === "--question-form-gap"
 if (productMode || eventMode) console.log = (...args) => console.error(...args)
 const contract = eventMode ? await import("./event-contract.mjs") : undefined
-if (eventMode && process.argv.length !== (questionFormGapMode ? 4 : 3)) {
-  throw new Error("Usage: portable-opencode-verify.mjs --event-contract [--question-form-gap]")
-}
 const versions = contract?.preflight()
 const binarySHA256 = eventMode ? undefined : await verifyBinary()
 
@@ -88,7 +84,7 @@ const baseEnvironment = {
   PORTABLE_ADMISSION: admissionPath,
   PORTABLE_NATIVE_WRITER: nativeWriterMode ? "1" : "",
   ...(eventMode ? { PORTABLE_EVENT_STATE: providerState } : {}),
-  ...(questionFormGapMode ? { PORTABLE_EVENT_QUESTION: "1" } : {}),
+  ...(contract?.questionFormGapMode ? { PORTABLE_EVENT_QUESTION: "1" } : {}),
   PORTABLE_ENV_REPORT: environmentReportPath,
   PORTABLE_ALLOWED_ENV_KEYS: "[]",
 }
@@ -142,9 +138,7 @@ try {
   const pluginEntrypoints = resolvePluginHost({ directory: pluginDirectory })
   assert.ok(pluginEntrypoints.server, "pinned OpenCode plugin host resolved the fixture entrypoint")
   if (eventMode) {
-    const evidence = await contract.episode({
-      startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState, questionFormGapMode,
-    })
+    const evidence = await contract.episode({ startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState })
     assert.equal(JSON.parse(await readFile(environmentReportPath, "utf8")).clean, true)
     assert.deepEqual(await sourceManifest(), initialManifest, "event contract sources changed during run")
     process.stdout.write(JSON.stringify({ versions, sourceManifest: initialManifest, ...evidence }, null, 2) + "\n")

@@ -16,7 +16,12 @@ const promptID = "msg_fixture463replay"
 
 // #480 checks the locks and direct dependencies. Also check the client imported
 // from the server tree and the transitive packages used by the benchmark SDK.
+export const questionFormGapMode = process.argv[3] === "--question-form-gap"
+
 export function preflight() {
+  if (process.argv[2] === "--event-contract" && process.argv.length !== (questionFormGapMode ? 4 : 3)) {
+    throw new Error("Usage: portable-opencode-verify.mjs --event-contract [--question-form-gap]")
+  }
   const mismatch = structuredClone(graphs)
   mismatch.find(row => row.root === harness).allowed["@opencode/sdk"] = "2.6.5"
   assert.throws(() => verifyMatrix(mismatch), /@opencode\/sdk expected 2\.6\.4, found 2\.6\.5/)
@@ -303,7 +308,7 @@ async function questionFormGap({ startServer, stopServer, waitForFixtureModel, w
 }
 
 export async function episode({
-  startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState, questionFormGapMode = false,
+  startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState,
 }) {
   if (questionFormGapMode) {
     return { schemaVersion: 1, compatibility: "blocked", native: { questionFormGap: await questionFormGap({
