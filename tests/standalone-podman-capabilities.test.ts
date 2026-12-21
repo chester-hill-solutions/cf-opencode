@@ -1,7 +1,7 @@
 import { podmanContainmentLayout } from "../scripts/workspace-check-containment"
 import { expect, test } from "bun:test"
 import { podmanCapabilities, readPodmanCapabilities } from "../scripts/standalone-podman-discovery"
-import { observeLimits, verifyLimits } from "./standalone-podman-fixture"
+import { confirmProbeExit, observeLimits, verifyLimits } from "./standalone-podman-fixture"
 
 test("Podman containment binds the exact scope ID and the crun container leaf", () => {
   const id = "a".repeat(64)
@@ -12,6 +12,21 @@ test("Podman containment binds the exact scope ID and the crun container leaf", 
     scope.replace(id, "b".repeat(64)) + "/container", "/.." + scope, "/docker-" + id + ".scope"]) {
     expect(podmanContainmentLayout(path, id)).toBeUndefined()
   }
+})
+
+test("limit probe requires the same incarnation to reach exited:0 after attach", async () => {
+  const id = "a".repeat(64)
+  const read = (...states: string[]) => async (args: string[]) => {
+    expect(args.slice(0, 3)).toEqual(["container", "inspect", "--format"])
+    expect(args.at(-1)).toBe(id)
+    return states.shift() ?? "unexpected read"
+  }
+  await confirmProbeExit(id, read("exited:0:start"))
+  await confirmProbeExit(id, read("stopped:0:start", "exited:0:start"))
+  for (const state of ["running:0:start", "stopped:1:start", "exited:1:start", "exited:0:other", ""]) {
+    await expect(confirmProbeExit(id, read("stopped:0:start", state, "exited:0:start"))).rejects.toThrow("Podman limit probe")
+  }
+  await expect(confirmProbeExit(id, async () => "stopped:0:start")).rejects.toThrow("stopped:0")
 })
 
 const caller = { uid: 1000, gid: 2000 }
