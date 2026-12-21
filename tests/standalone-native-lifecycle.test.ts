@@ -13,7 +13,7 @@ import { openStandaloneConversationStorage, provisionStandaloneConversationStora
 import { createNativeStoragePorts } from "../scripts/standalone-native-storage"
 import { AmbiguousPodmanInventory, podmanObservation, readRootlessPodman, singlePodmanID } from "../scripts/standalone-podman-discovery"
 import { expect, test } from "bun:test"
-import { createStandaloneNativeLifecycle, PODMAN_CREATE_INTENT } from "../scripts/standalone-native-lifecycle"
+import { createStandaloneNativeLifecycle, PODMAN_CREATE_INTENT, type PodmanInventory } from "../scripts/standalone-native-lifecycle"
 
 function deferred() {
   let resolve!: () => void
@@ -260,12 +260,19 @@ async function stoppedFixture(witness: z.infer<typeof killedCreator>) {
 }
 
 async function verifyRecovery(root: string, pinned: ReturnType<typeof pinnedPlan>, revision: Revision,
-  fixture?: Awaited<ReturnType<typeof stoppedFixture>>) {
+  fixture: Awaited<ReturnType<typeof stoppedFixture>> | undefined,
+  previous?: { snapshot: Map<string, unknown>; ownerNonce: string }) {
   const reopened = await openStandaloneConversationStorage(join(root, "controller"), pinned.stowWorkspaceID)
   try {
+    // Read-only recovery does not persist a new owner row, so each clean open
+    // still derives generation 2 from the creator's durable generation 1.
     expect(reopened.fence.generation).toBe(2)
     const { storage } = createNativeStoragePorts(reopened)
     const before = await reopened.transaction(tx => tx.list())
+    if (previous) {
+      expect(reopened.fence.ownerNonce).not.toBe(previous.ownerNonce)
+      expect(before).toEqual(previous.snapshot)
+    }
     expect(before.get(PODMAN_CREATE_INTENT)).toEqual(pinned)
     expect(before.get("state")).toMatchObject(owner)
     expect(before.get(WORKSPACE_OWNERSHIP_BINDING_KEY)).toMatchObject({ generation: 1, operationID: pinned.operationID })
@@ -283,14 +290,30 @@ async function verifyRecovery(root: string, pinned: ReturnType<typeof pinnedPlan
         expect(await reader.read(pinned.stowRevision)).toEqual(revision)
       }
       await checkBinding()
-      const inventory = fixture ? readRootlessPodman : async () => []
+      const inventory: PodmanInventory = fixture ? readRootlessPodman : async () => []
       const inspect = () => lifecycle.discoverNativeCreate(inventory)
       const expected = fixture ? { status: "observed" as const, containerID: fixture.containerID } : { status: "quarantined" as const }
-      expect(await inspect()).toEqual(expected)
-      expect(await inspect()).toEqual(expected)
+      if (!previous) {
+        let capturedInventory: unknown
+        let capturedExecutionID: string | undefined
+        const lost = await lifecycle.discoverNativeCreate(async executionID => {
+          capturedExecutionID = executionID
+          capturedInventory = await inventory(executionID)
+          throw new Error("discovery result lost after inventory read")
+        })
+        expect(lost).toEqual({ status: "quarantined" })
+        expect(capturedExecutionID).toBe(pinned.executionID)
+        expect(capturedInventory).toEqual(fixture ? [{
+          containerID: fixture.containerID, executionID: pinned.executionID,
+          generation: pinned.generation, imageDigest: pinned.imageDigest,
+        }] : [])
+      } else {
+        for (let observation = 0; observation < 2; observation++) expect(await inspect()).toEqual(expected)
+      }
       await checkBinding()
       expect(await reader.writes()).toBe(0)
       expect(await reopened.transaction(tx => tx.list())).toEqual(before)
+      return { snapshot: before, ownerNonce: reopened.fence.ownerNonce }
     } finally { await reader.close() }
   } finally { await reopened.close() }
 }
@@ -312,8 +335,10 @@ async function recoverKilledCreator(stopped: boolean) {
     const fixture = stopped ? await stoppedFixture(witness) : undefined
     try {
       await fixture?.assertStopped()
-      await verifyRecovery(root, pinned, revision, fixture)
+      const lostReadSnapshot = await verifyRecovery(root, pinned, revision, fixture)
+      await verifyRecovery(root, pinned, revision, fixture, lostReadSnapshot)
       await fixture?.assertStopped()
+      if (fixture) console.log("Linux same-Stow lost-read recovery: original full ID and content rediscovered after controller/Stow reopen; hold unchanged; no adoption")
     } finally { await fixture?.remove() }
   } finally { await rm(root, { recursive: true, force: true }) }
 }
