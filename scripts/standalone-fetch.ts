@@ -71,16 +71,22 @@ function bind(binding: Binding, settings: Host["settings"]) {
     key, developerToken, readerToken, controlToken, permissionToken,
     async open() {
       const actor = await openFetchHost(binding.session, key, authority)
+      function control(request: Request, suffix: string[], bearer: string | null) {
+        if (permissionToken && bearerAuthorized(bearer, permissionToken)) {
+          return permissionRequest(request, suffix, actor.approveOnce, permissionLimit)
+        }
+        if (controlToken && bearerAuthorized(bearer, controlToken)) {
+          return controlLimit() ? cancelRequest(request, suffix, actor.cancel) : rateLimitExceeded()
+        }
+      }
       return {
         startup: actor.startup,
         close: actor.close,
         event: actor.event,
         async dispatch(request: Request, suffix: string[]) {
           const bearer = request.headers.get("authorization")
-          if (permissionToken && bearerAuthorized(bearer, permissionToken)) return permissionRequest(request, suffix, actor.approveOnce, permissionLimit)
-          if (controlToken && bearerAuthorized(bearer, controlToken)) {
-            return controlLimit() ? cancelRequest(request, suffix, actor.cancel) : rateLimitExceeded()
-          }
+          const result = control(request, suffix, bearer)
+          if (result) return result
           const developer = bearerAuthorized(bearer, developerToken)
           if (!developer && !(readerToken && bearerAuthorized(bearer, readerToken))) return denied(401)
           if (!(developer ? developerLimit : readerLimit)()) return rateLimitExceeded()
@@ -104,8 +110,12 @@ async function permissionRequest(request: Request, suffix: string[], approve: (i
   const bounded = await boundApiRequest(request)
   if (bounded instanceof Response) return bounded
   const body = await parseObjectJson(bounded)
-  if (!body.ok || body.value.decision !== "once" || Object.keys(body.value).length !== 1) return denied(400)
+  if (!body.ok || !onceOnly(body.value)) return denied(400)
   return approve(id)
+}
+
+function onceOnly(input: Record<string, unknown>) {
+  return input.decision === "once" && Object.keys(input).length === 1
 }
 
 function cancelRequest(request: Request, suffix: string[], cancel: (id: string) => Promise<Response>) {

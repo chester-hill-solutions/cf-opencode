@@ -682,7 +682,7 @@ async function createSessionHost(
     providerDispatch: provider.current,
     recordNativeCreate: nativeLifecycle.recordNativeCreate,
     discoverNativeCreate: nativeLifecycle.discoverNativeCreate,
-    approveOnce: id => admissions.withLock(() => approveOnce(handle, options, id, () => !state.closed, reservedDispatchBlocked)),
+    approveOnce: id => admissions.withLock(() => approveOnce(handle, options, id, { active: () => !state.closed, blocked: reservedDispatchBlocked })),
     cancel: id => admissions.withLock(() => handle.transaction(tx => cancelWaiting(tx, id), () => !state.closed, fence))
       .finally(() => { if (!state.closed) void scanWakes("sweep").catch(() => {}) }),
     async replay(input) {
