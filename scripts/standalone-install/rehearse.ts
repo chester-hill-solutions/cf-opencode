@@ -81,7 +81,7 @@ async function terminate(child: Child, expected: number) {
   assert.equal(code, expected)
 }
 
-async function loopback(trial: Trial, profile: FixtureProfile, service: boolean) {
+async function loopback(trial: Trial, profile: FixtureProfile, service: boolean, originalTurnID?: string) {
   const { root, state, stage, guards } = trial
   const binary = executable(join(root, "current"))
   const database = join(state, "workspace-tools.sqlite")
@@ -93,7 +93,12 @@ async function loopback(trial: Trial, profile: FixtureProfile, service: boolean)
     assert.equal(startup.recovered, true)
     assert.equal(startup.fixture, true)
     const { path, reader, developer } = await refusals(profile)
-    const turnID = await submit(path, developer)
+    // Check the initial receipt with the authenticated reader before replaying
+    // the idempotency key against any reinstalled or restarted service.
+    if (originalTurnID !== undefined) await retained(path, reader, originalTurnID)
+    const replayedTurnID = await submit(path, developer, originalTurnID)
+    const turnID = originalTurnID ?? replayedTurnID
+    assert.ok(replayedTurnID === turnID, "Idempotent replay returned a different turn")
     await stream(path, reader)
     await retained(path, reader, turnID)
     assert.deepEqual(await health({ origin: loopbackOrigin }), { status: 200, body: "ok" })
@@ -105,13 +110,16 @@ async function loopback(trial: Trial, profile: FixtureProfile, service: boolean)
       assert.equal(again.recovered, true)
       assert.equal(again.fixture, true)
       await retained(path, reader, turnID)
+      assert.ok((await submit(path, developer, turnID)) === turnID, "Restart replay returned a different turn")
+      await retained(path, reader, turnID)
       await stream(path, reader)
       assert.equal(lstatSync(database).ino, inode)
       await terminate(restarted.child, 0)
       await portClosed()
     } finally { restarted.child.kill("SIGKILL") }
-    console.log(JSON.stringify({ listener: { bind: loopbackAddress, refusals: "403/401/404", sse: "connected", retained: turnID, restart: "state-preserved" } }))
+    console.log(JSON.stringify({ listener: { bind: loopbackAddress, refusals: "403/401/404", sse: "connected", retained: "original-turn-preserved", replay: "same-turn", restart: "state-preserved" } }))
     if (service) await lifecycle(trial, profile, turnID)
+    return turnID
   } finally {
     first.child.kill("SIGKILL")
     await first.child.exited
@@ -221,6 +229,7 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
   const seeded = await maintenanceState(state, Date.now() - 4 * day)
   const path = "/api/conversations/" + encodeURIComponent(fixtureConversationKey())
   const reader = { authorization: "Bearer " + profile.readerToken }
+  const developer = { authorization: "Bearer " + profile.developerToken, "content-type": "application/json" }
   const home = mkdtempSync(join(stage, "local-"))
   const options = { binary: plan.executable, cwd: plan.workingDirectory, state, guard: guards.loopback, home, umask: plan.umask }
   const firstStart = Date.now()
@@ -231,6 +240,8 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
     assert.equal(startup.fixture, true)
     assert.equal(startup.recovered, true)
     assert.deepEqual(await health({ origin: loopbackOrigin }), { status: 200, body: "ok" })
+    await retained(path, reader, turnID)
+    assert.ok((await submit(path, developer, turnID)) === turnID, "Service replay returned a different turn")
     await retained(path, reader, turnID)
     await stream(path, reader)
     const beforeDuplicate = stateSnapshot(state)
@@ -249,6 +260,8 @@ async function lifecycle(trial: Trial, profile: FixtureProfile, turnID: string) 
       secondMaintenance = again.maintenance
       assert.equal(again.recovered, true)
       assert.equal(lstatSync(database).ino, inode)
+      await retained(path, reader, turnID)
+      assert.ok((await submit(path, developer, turnID)) === turnID, "Restart replay returned a different turn")
       await retained(path, reader, turnID)
       await stream(path, reader)
       await terminate(restarted.child, 0)
@@ -316,6 +329,7 @@ async function rehearse(first: string, next: string, sockets: boolean) {
       assert.deepEqual(unitFindings(service.unit, {
         executable: executable(join(root, "current")), workingDirectory: state, statePath: state,
       }), [])
+      let originalTurnID: string | undefined
       async function check(version: string, digest: string, recovered: boolean) {
         const result = invoke(current, digest, "check")
         assert.equal(result.version, version)
@@ -324,7 +338,11 @@ async function rehearse(first: string, next: string, sockets: boolean) {
         assert.equal(result.syntheticLimit, 429)
         assert.equal(result.database, "private")
         assert.equal(lstatSync(database).ino, inode)
-        if (sockets && profile) await loopback({ root, state, stage, guards }, profile, !recovered)
+        if (sockets && profile) {
+          const observedTurnID = await loopback({ root, state, stage, guards }, profile, !recovered, originalTurnID)
+          if (originalTurnID === undefined) originalTurnID = observedTurnID
+          else assert.ok(observedTurnID === originalTurnID, "Release rehearsal changed the original turn")
+        }
         console.log(JSON.stringify({ trial, version, digest, recovered, sockets, maintenance: result.maintenance }))
       }
       await check(old.version, before, false)

@@ -141,7 +141,7 @@ export async function refusals(profile: FixtureProfile) {
   return { path, reader, developer }
 }
 
-export async function submit(path: string, developer: Record<string, string>) {
+export async function submit(path: string, developer: Record<string, string>, expectedTurnID?: string) {
   const probe = await send(path + "/messages", {
     method: "POST", headers: developer,
     body: JSON.stringify({ text: "synthetic prompt", idempotencyKey: "fixture" }),
@@ -150,6 +150,7 @@ export async function submit(path: string, developer: Record<string, string>) {
   const receipt = JSON.parse(await collect(probe.response)) as { ok: boolean; turn: { id: string; state: string } }
   assert.equal(receipt.ok, true)
   assert.equal(receipt.turn.state, "running")
+  if (expectedTurnID !== undefined) assert.ok(receipt.turn.id === expectedTurnID, "Idempotent replay returned a different turn")
   return receipt.turn.id
 }
 
@@ -167,6 +168,6 @@ export async function retained(path: string, reader: Record<string, string>, tur
   const probe = await send(path + "/turns/" + encodeURIComponent(turnID), { headers: reader })
   assert.equal(probe.status, 200)
   const body = JSON.parse(await collect(probe.response)) as { turn: { id: string; state: string } }
-  assert.equal(body.turn.id, turnID)
+  assert.ok(body.turn.id === turnID, "Original turn was not retained")
   assert.equal(body.turn.state, "running")
 }
