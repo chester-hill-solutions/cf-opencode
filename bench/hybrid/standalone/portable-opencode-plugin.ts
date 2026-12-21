@@ -10,6 +10,7 @@ import { openStandaloneWorkspaceOwnership } from "../../../scripts/standalone-wo
 import { nativeWriterTools, openCodeToolIdentity, toolSignal, type NativeToolCall, type ScopedTool, type ScopedToolPlugin } from "../../../src/conversation/native-check-tools.ts"
 
 const eventState = process.env.PORTABLE_EVENT_STATE
+const questionFormGap = process.env.PORTABLE_EVENT_QUESTION === "1"
 const providerID = Provider.ID.make("portable-opencode-fixture")
 const modelID = Model.ID.make("bounded-workspace")
 const usage = {
@@ -53,12 +54,14 @@ function textParts(text: string) {
   ]
 }
 
-function isCodeMode(prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>) {
+type FixturePrompt = Array<{ role: string; content: Array<Record<string, unknown>> }>
+
+function isCodeMode(prompt: FixturePrompt) {
   return prompt.some(message => message.role === "user" && message.content.some(part =>
     part.type === "text" && typeof part.text === "string" && part.text.includes("CodeMode")))
 }
 
-function priorResult(prompt: Array<{ role: string; content: Array<Record<string, unknown>> }>) {
+function priorResult(prompt: FixturePrompt) {
   const last = prompt.at(-1)
   if (last?.role !== "tool") return undefined
   return last.content.find(part => part.type === "tool-result" && part.toolName === "execute")
@@ -84,6 +87,23 @@ function answer(result: Record<string, unknown>) {
   return textParts(output.value)
 }
 
+function questionParts(tools?: Array<{ type: string; name: string }>) {
+  if (!tools?.some(tool => tool.type === "function" && tool.name === "question")) {
+    throw new Error("OpenCode did not advertise its built-in question tool")
+  }
+  return [{ type: "tool-call", toolCallId: "portable-question-gap", toolName: "question",
+    input: JSON.stringify({ questions: [{ header: "Choice", question: "Choose the fixture answer.",
+      options: [{ label: "continue", description: "Continue the local fixture." }], multiple: false }] }) }]
+}
+
+function codeParts(codeMode: boolean, tools?: Array<{ type: string; name: string }>) {
+  if (!codeMode) throw new Error("portable fixture accepts only the bounded CodeMode prompt")
+  if (!tools?.some(tool => tool.type === "function" && tool.name === "execute")) {
+    throw new Error("OpenCode did not advertise its CodeMode execute tool")
+  }
+  return [{ type: "tool-call", toolCallId: "portable-codemode-call", toolName: "execute", input: JSON.stringify({ code: program }) }]
+}
+
 const model = {
   specificationVersion: "v3",
   provider: providerID,
@@ -101,15 +121,10 @@ const model = {
     recordInvocation(Boolean(result))
     const codeMode = isCodeMode(prompt)
     if (result) parts = answer(result)
+    else if (questionFormGap) parts = questionParts(tools)
     else if (eventState && !codeMode) parts = await heldAnswer(eventState, abortSignal)
-    else {
-      if (!codeMode) throw new Error("portable fixture accepts only the bounded CodeMode prompt")
-      if (!tools?.some(tool => tool.type === "function" && tool.name === "execute")) {
-        throw new Error("OpenCode did not advertise its CodeMode execute tool")
-      }
-      parts = [{ type: "tool-call", toolCallId: "portable-codemode-call", toolName: "execute", input: JSON.stringify({ code: program }) }]
-    }
-    const finished = Boolean(result) || !codeMode
+    else parts = codeParts(codeMode, tools)
+    const finished = Boolean(result) || !(codeMode || questionFormGap)
     const stream = new ReadableStream({ start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] })
       for (const part of parts) controller.enqueue(part)
@@ -128,7 +143,11 @@ function fixtureProvider() {
       models: [{ ...Model.Info.default(providerID, modelID), package: packageName, limit: { context: 8192, output: 512 } }],
     }))
     await ctx.aisdk.hook("sdk", event => { event.sdk = { languageModel: () => model } }, { providerID })
-    await ctx.tool.transform(tools => { for (const tool of tools.list()) tools.remove(tool.id) })
+    await ctx.tool.transform(tools => {
+      for (const tool of tools.list()) {
+        if (!questionFormGap || tool.name !== "question") tools.remove(tool.id)
+      }
+    })
   } })
 }
 

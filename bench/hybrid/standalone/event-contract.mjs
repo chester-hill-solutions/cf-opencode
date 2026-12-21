@@ -241,7 +241,75 @@ async function permissionCase(client, location, scenario, calls, mode = "") {
   return { ...await evidence(), reason: "user", lateCallback: true, compatibility: "blocked" }
 }
 
-export async function episode({ startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState }) {
+async function questionFormGap({ startServer, stopServer, waitForFixtureModel, workspaceRoot }) {
+  const location = { directory: workspaceRoot }
+  const client = await startServer()
+  await waitForFixtureModel(client, location)
+  const types = ["form.created", "form.replied", "form.cancelled"]
+  const controller = new AbortController()
+  const events = client.event.subscribe({
+    types, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+  })[Symbol.asyncIterator]()
+  let pendingPrompt
+  try {
+    assert.equal((await events.next()).value.type, "server.connected")
+    const sessionID = (await client.session.create({
+      location, title: "Offline built-in question replay gap",
+      model: { providerID: "portable-opencode-fixture", id: "bounded-workspace" },
+    })).id
+    pendingPrompt = client.session.prompt({
+      sessionID, id: "msg_fixture439formgap", text: "QuestionGap",
+      delivery: "queue",
+    }).catch(() => undefined)
+    const form = await until(async () => (await client.session.form.list({ sessionID }))[0])
+    const created = (await events.next()).value
+    assert.equal(created.type, "form.created")
+    assert.equal(created.data.form.id, form.id)
+    assert.equal(created.data.form.sessionID, sessionID)
+    assert.ok(!created.durable, "the built-in form-created event must remain ephemeral in this probe")
+    assert.equal((await client.session.form.get({ sessionID, formID: form.id })).state.status, "pending")
+
+    const openRows = await snapshot(client, sessionID)
+    const marker = openRows.at(-1)
+    assert.equal(marker.type, "log.synced")
+    const cursor = marker.seq
+    assert.equal(cursor, start.length + tool.length)
+    assert.equal(marker.aggregateID, sessionID)
+
+    // Restart the actual pinned server while the built-in question is still open.
+    await stopServer()
+    const reopened = await startServer()
+    await waitForFixtureModel(reopened, location)
+    assert.deepEqual(await reopened.session.form.list({ sessionID }), [], "form cache unexpectedly survived cold restart")
+    const full = await snapshot(reopened, sessionID)
+    const suffix = await snapshot(reopened, sessionID, cursor)
+    checkLog(full, { sessionID, id: "msg_fixture439formgap", scenario: "cancel" })
+    assert.deepEqual(openRows.slice(0, -1), full.slice(0, cursor))
+    assert.deepEqual(suffix, full.slice(cursor))
+    return {
+      case: "builtin-question-form-cold-restart-gap",
+      runtime: "pinned OpenCode 2.6.4, direct loopback server, deterministic local provider",
+      sessionID, promptID: "msg_fixture439formgap", formID: form.id, formCreatedLive: true,
+      formPendingBeforeRestart: true, formListAfterRestart: 0, cursor,
+      fullReplayRows: full.map(row => row.type), suffixReplayRows: suffix.map(row => row.type),
+      missingDurableFormTransitions: true, executionInterruptedAfterRestart: true,
+      interruptionTerminalObserved: "session.execution.interrupted",
+    }
+  } finally {
+    controller.abort()
+    await events.return?.()
+    void pendingPrompt
+  }
+}
+
+export async function episode({
+  startServer, stopServer, waitForFixtureModel, workspaceRoot, providerState, questionFormGapMode = false,
+}) {
+  if (questionFormGapMode) {
+    return { schemaVersion: 1, compatibility: "blocked", native: { questionFormGap: await questionFormGap({
+      startServer, stopServer, waitForFixtureModel, workspaceRoot,
+    }) } }
+  }
   const location = { directory: workspaceRoot }
   const client = await startServer()
   await waitForFixtureModel(client, location)

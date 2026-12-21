@@ -117,6 +117,33 @@ Only ordered receipts may advance it. There is no production producer wired
 to that ingress. Do not infer a pause from tool duration, permission lists or
 live events. Sessionless sample clocks remain supported; enforcement stays off.
 
+## Built-in question lost across server restart (#439)
+
+Run this opt-in case from the repository root with the pinned runtime and
+harness dependencies installed:
+
+```sh
+bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs --event-contract --question-form-gap
+```
+
+Expected for a replayable wait: the original dispatch has ordered, durable
+form-open and resolution or interruption records with a stable form ID.
+An observer must be able to reconstruct them after missing the live events.
+
+Observed on OpenCode 2.6.4: the local provider invoked the built-in question
+tool. The live `form.created` matched the pending form at cursor 10. After
+server restart with the same private state, the pending list was empty.
+Full replay preserved the original prompt and prefix. The suffix contained
+`session.tool.failed`, `session.step.failed`, `session.execution.interrupted`
+and the sync marker. Neither replay contained a form transition.
+
+The probe reports `compatibility: blocked` when it reproduces this omission.
+The server receives SIGTERM before any answer. This exercises process
+restart, not machine loss. A host observer can miss a transition between the
+core mutation and a plugin callback. Core must persist both permission and
+form transitions atomically with the wait state, including cancellations,
+and expose ordered replay tied to dispatch and wait IDs. Enforcement stays off.
+
 ## Minimal upstream case: a late permission reply resumes a cancelled callback
 
 1. Register a synthetic CodeMode tool that awaits `ctx.permission.assert`
