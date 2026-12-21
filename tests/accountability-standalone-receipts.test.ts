@@ -145,6 +145,6 @@ test("the SQLite reader counts malformed and out-of-scope receipts without losin
     expect(conversation.invalidRecords).toBe(2)
     expect(conversation.decisionReceipts).toEqual(valid)
     const decisions = await verifiedDecisions(conversation, { kind: "invalid_source_record", reasonCode: "conversation_source_record_invalid" })
-    expect(decisions.map(record => record.payload.receiptID)).toEqual([valid[0]?.receiptID])
+    expect(decisions.map(record => record.payload.receiptID)).toEqual(valid.map(row => row.receiptID))
   })
 })
