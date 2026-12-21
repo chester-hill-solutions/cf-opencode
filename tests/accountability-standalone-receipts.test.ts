@@ -15,6 +15,7 @@ import { readConversationAccountabilitySource, type AccountabilityConversationSn
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
+import { verifyReceiptRetention, writeRetentionReceipts } from "./accountability-receipt-retention"
 
 const now = ACCOUNTABILITY_T0 + 1000
 const page = { prefix: PERMISSION_DECISION_PREFIX, limit: 1000 }
@@ -73,6 +74,11 @@ function receiptStorage(store: StandaloneConversationStorage): PermissionDecisio
     },
   }
 }
+
+test("SQLite exports the default retained decisions across reopen and the 30-day cutoff", async () => {
+  const rows = await withStore(store => writeRetentionReceipts(receiptStorage(store)))
+  await withStore(store => store.transaction(tx => verifyReceiptRetention(tx, rows)))
+})
 
 test("a fresh export recovers an unavailable receipt after SQLite close and reopen", async () => {
   const prior = await withStore(store => exportWithUnavailableReceipts(receiptStorage(store)))
