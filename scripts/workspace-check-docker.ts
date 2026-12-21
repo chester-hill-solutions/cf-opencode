@@ -3,8 +3,8 @@ import { createHash } from "node:crypto"
 import { constants as fsConstants } from "node:fs"
 import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
-import { parseWorkspaceCheckLocalReceipt, parseWorkspaceCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
-import { WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
+import { parseWorkspaceCheckLocalReceipt, parseLocalCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
+import { workspaceCheckStdin, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_PROFILE } from "../src/workspace-offline-setup"
 
 export const CHECK_PROFILE = "committed-offline-v1"
@@ -14,6 +14,7 @@ const OBSERVED_LIMIT = 1024 * 1024
 export type Freshness = "matched" | "stale" | "unknown"
 export interface DockerResult {
   exitCode: number | null
+  cancelled?: boolean
   timedOut: boolean
   outputExceeded: boolean
   stdout: Uint8Array
@@ -26,6 +27,7 @@ export interface DockerOptions {
   input?: string
   inputStream?: ReadableStream<Uint8Array>
   retainedOutput?: string
+  signal?: AbortSignal
 }
 export type DockerRunner = (args: string[], options: DockerOptions) => Promise<DockerResult>
 const sha256 = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
@@ -70,6 +72,7 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
     for (const key of ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION"]) {
       if (process.env[key]) env[key] = process.env[key]!
     }
+    options.signal?.throwIfAborted()
     const child = Bun.spawn([...command, ...args], { env, detached: true, stdin: dockerInput(options), stdout: "pipe", stderr: "pipe" })
     let timedOut = false, outputExceeded = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -99,7 +102,14 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
         }
       } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); await file?.close() }
     }
-    const result = (exitCode: number | null): DockerResult => ({ exitCode, timedOut, outputExceeded, stdout: new Uint8Array(Buffer.concat(stdout.chunks)), stderr: new Uint8Array(Buffer.concat(stderr.chunks)), stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes })
+    let cancelled = false
+    const abort = () => {
+      if (child.exitCode !== null || timedOut || outputExceeded) return
+      cancelled = true
+      killClient()
+    }
+    options.signal?.addEventListener("abort", abort, { once: true })
+    const result = (exitCode: number | null): DockerResult => ({ exitCode, ...(cancelled ? { cancelled } : {}), timedOut, outputExceeded, stdout: new Uint8Array(Buffer.concat(stdout.chunks)), stderr: new Uint8Array(Buffer.concat(stderr.chunks)), stdoutBytes: stdout.bytes, stderrBytes: stderr.bytes })
     try {
       const complete = Promise.all([child.exited, collect(child.stdout, stdout), collect(child.stderr, stderr),
         sendDockerInput(child.stdin, options.inputStream)]).then(([exitCode]) => result(exitCode))
@@ -107,6 +117,7 @@ export function boundedDockerRunner(command: readonly string[] = ["docker"]): Do
         timer = setTimeout(() => { timedOut = true; killClient(); resolve(result(null)) }, options.timeoutMs)
       })])
     } finally {
+      options.signal?.removeEventListener("abort", abort)
       if (timer) clearTimeout(timer)
       killClient()
       for (const reader of readers) { try { void reader.cancel().catch(() => {}) } catch {} }
@@ -161,8 +172,8 @@ async function inspectPinnedChecker(docker: DockerRunner, imageID: string, offli
 }
 
 export function checkerCreateArgs(request: WorkspaceCheckRequest, collectorID: string): string[] {
-  parseWorkspaceCheckRequest(request)
-  parseWorkspaceCheckRequest({ ...request, requestID: collectorID })
+  parseLocalCheckRequest(request)
+  parseLocalCheckRequest({ ...request, requestID: collectorID })
   return ["create", "--pull=never", "--name", "aboiteau-check-" + collectorID,
     "--label", "org.aboiteau.check.request=" + request.requestID, "--label", "org.aboiteau.check.profile=" + CHECK_PROFILE,
     "--label", "org.aboiteau.check.collector=" + collectorID,
@@ -231,12 +242,12 @@ export async function readLocalCheck(directory: string): Promise<{ receipt?: Wor
   }
   const raw = await read("journal.json")
   if (raw === undefined) return {}
-  const journal = object(raw), request = parseWorkspaceCheckRequest(journal.request)
+  const journal = object(raw), request = parseLocalCheckRequest(journal.request)
   if (!validJournalKeys(journal) || journal.schemaVersion !== 1 || journal.provenance !== "local_operator" || typeof journal.collectorID !== "string" ||
     journal.containerName !== "aboiteau-check-" + journal.collectorID ||
     typeof journal.sourceSHA256 !== "string" || !/^[0-9a-f]{64}$/.test(journal.sourceSHA256) ||
     !["prepared", "create_requested", "start_requested", "settled"].includes(String(journal.phase))) throw new Error("Journal invalid")
-  parseWorkspaceCheckRequest({ ...request, requestID: journal.collectorID })
+  parseLocalCheckRequest({ ...request, requestID: journal.collectorID })
   return { journal: { schemaVersion: 1, provenance: "local_operator", request, collectorID: journal.collectorID, sourceSHA256: journal.sourceSHA256, containerName: journal.containerName,
     ...journalContainer(journal), phase: journal.phase as CheckJournal["phase"] } }
 }
@@ -392,6 +403,8 @@ export interface CollectCheckOptions {
   before: Freshness
   after: () => Promise<Freshness>
   docker?: DockerRunner
+  /** Cancels this invocation only. No lookup or stop-by-name capability. */
+  signal?: AbortSignal
   /** Reserved for the explicit local operator setup flow. */
   allowOfflineSetup?: true
 }
@@ -399,6 +412,10 @@ export interface CollectCheckOptions {
 async function checkCollectionProfile(options: CollectCheckOptions): Promise<boolean> {
   const setup = isWorkspaceOfflineSetup(options.request.argv)
   if (setup !== (options.allowOfflineSetup === true)) throw new Error("Offline setup requires explicit local operator approval")
+  if (options.request.stdinPath !== undefined) {
+    if (setup) throw new Error("Setup does not accept stdin")
+    workspaceCheckStdin(options.snapshot, options.request.stdinPath)
+  }
   if (setup) await workspaceOfflineSetupInputs(options.snapshot)
   return setup
 }
@@ -407,8 +424,21 @@ async function checkCollectionProfile(options: CollectCheckOptions): Promise<boo
 function removalOwner(journal: CheckJournal) {
   return journal.containerID ? { collectorID: journal.collectorID, containerID: journal.containerID, enforceDeadline: true as const } : journal.collectorID
 }
+function terminalState(state: Record<string, unknown>) {
+  const exitCode = Number(state.ExitCode)
+  if (state.Running !== false || state.Status !== "exited" || typeof state.OOMKilled !== "boolean" ||
+    !Number.isInteger(state.ExitCode) || exitCode < 0 || exitCode > 255) throw new Error("Container exit unavailable")
+  const outcome = state.OOMKilled ? "oom" : exitCode === 125 ? "collector_error" : exitCode === 0 ? "passed" : "failed"
+  return { outcome, exitCode } as const
+}
+
+function collectionFailure(options: CollectCheckOptions, phase: CheckJournal["phase"], execution?: DockerResult) {
+  if (options.before !== "matched" || (options.signal?.aborted && !execution && phase !== "start_requested")) return "not_run"
+  return execution?.timedOut ? "timeout" : "collector_error"
+}
+
 export async function collectWorkspaceCheck(options: CollectCheckOptions): Promise<WorkspaceCheckLocalReceipt> {
-  const { directory, snapshot } = options, request = parseWorkspaceCheckRequest(options.request)
+  const { directory, snapshot } = options, request = parseLocalCheckRequest(options.request)
   if (snapshot.commit !== request.commitOID || snapshot.workspaceRepository.bindingID !== request.expectedBindingID) throw new Error("Source identity mismatch")
   const setup = await checkCollectionProfile(options)
   const existing = await readLocalCheck(directory)
@@ -420,11 +450,14 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
   let platform = "unknown/unknown", attempted = false, cleanupConfirmed = true
   let outcome: WorkspaceCheckLocalReceipt["outcome"] = "not_run", exitCode: number | null = null
   let execution: DockerResult | undefined
+  let cancelledEmpty: (() => Promise<boolean>) | undefined
   let after: Freshness = "unknown"
   try {
+    options.signal?.throwIfAborted()
     if (options.before !== "matched") throw new Error("Committed HEAD not current")
     platform = await inspectPinnedChecker(docker, request.imageID, setup)
     if (!await absent(docker, name)) throw new Error("Existing container requires review")
+    options.signal?.throwIfAborted()
     journal.phase = "create_requested"; await atomicJSON(directory, "journal.json", journal)
     attempted = true; cleanupConfirmed = false
     const created = await docker(checkerCreateArgs(request, collectorID), { timeoutMs: 10000 })
@@ -437,24 +470,29 @@ export async function collectWorkspaceCheck(options: CollectCheckOptions): Promi
     const handle: WorkspaceCheckHandle = { schemaVersion: 1, requestID: request.requestID, collectorID, containerID: createdID, sourceSHA256: snapshot.snapshotSHA256 }
     await atomicJSON(directory, "handle.json", handle)
     journal.phase = "start_requested"; await atomicJSON(directory, "journal.json", journal)
+    options.signal?.throwIfAborted()
+    const stdin = request.stdinPath ? `,"stdinPath":${JSON.stringify(request.stdinPath)}` : ""
     execution = await docker(["start", "--attach", "--interactive", createdID], { timeoutMs: request.timeoutMs,
-      input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}}`,
+      input: `{"argv":${JSON.stringify(request.argv)},"snapshot":${snapshot.canonicalJSON}${stdin}}`, signal: options.signal,
       retainedOutput: directory })
     const inspection = json(await docker(["inspect", createdID], { timeoutMs: 10000 }))
     const state = object(inspected(inspection, createdID).State)
-    if (execution.timedOut) outcome = "timeout"
+    if (execution.cancelled && options.signal?.aborted && state.Running === true) {
+      // Abort interrupts only the local attach client. Retain the exact handle
+      // before native cleanup; a lost stop reply cannot synthesize cancellation.
+      await durableCreate(directory, join(directory, "cancel-requested.json"), JSON.stringify(handle))
+      cancelledEmpty = await observeCheckContainment(createdID, Number(state.Pid))
+      outcome = "cancelled"
+    } else if (execution.timedOut) outcome = "timeout"
     else if (execution.outputExceeded) outcome = "collector_error"
-    else if (state.Running !== false || state.Status !== "exited" || typeof state.OOMKilled !== "boolean" || !Number.isInteger(state.ExitCode) || Number(state.ExitCode) < 0 || Number(state.ExitCode) > 255) throw new Error("Container exit unavailable")
-    else {
-      exitCode = Number(state.ExitCode)
-      outcome = state.OOMKilled ? "oom" : exitCode === 125 ? "collector_error" : exitCode === 0 ? "passed" : "failed"
-    }
+    else ({ outcome, exitCode } = terminalState(state))
   } catch {
-    if (options.before === "matched") outcome = execution?.timedOut ? "timeout" : "collector_error"
+    outcome = collectionFailure(options, journal.phase, execution)
   } finally {
     if (attempted) {
       try { cleanupConfirmed = await removeOwned(docker, name, request.requestID, removalOwner(journal)) } catch { cleanupConfirmed = false }
     }
+    if (cancelledEmpty && cleanupConfirmed) cleanupConfirmed = await cancelledEmpty().catch(() => false)
     try { after = await options.after() } catch { after = "unknown" }
   }
   if (!cleanupConfirmed) outcome = "cleanup_unknown"
