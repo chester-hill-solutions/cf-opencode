@@ -1,3 +1,4 @@
+import { exerciseNoteTransactions } from "./fixtures/memory-transactions"
 import { expect, test } from "bun:test"
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -75,6 +76,7 @@ async function fixtureListener() {
   const conversation = origin + "/api/conversations/" + encodeURIComponent(fixtureConversationKey())
   return {
     origin, address, profile, conversation,
+    get memory() { return host.memory },
     async restart() {
       await server.stop(true)
       await host.close()
@@ -158,9 +160,16 @@ test("an authorized reader streams SSE, disconnecting and restarting retain acce
     expect(status.status).toBe(200)
     const beforeRestart = await status.json()
     expect(beforeRestart).toMatchObject({ turn: { id: receipt.turn.id, state: "running" } })
+    const previous = listener.memory
+    const notes = await exerciseNoteTransactions(previous)
+    const refused = await fetch(listener.conversation + "/memory", { headers: developer })
+    expect(refused.status).toBe(404)
+    await refused.body?.cancel()
     // Let the observation wake become due so restart exercises the fixture observer client.
     await new Promise(resolve => setTimeout(resolve, 2200))
     await listener.restart()
+    await expect(previous.remember("team", "late")).rejects.toThrow()
+    expect(await listener.memory.context("U1")).toEqual(notes)
     const retained = await fetch(listener.conversation + "/turns/" + receipt.turn.id, { headers: reader })
     expect(retained.status).toBe(200)
     expect(await retained.json()).toEqual(beforeRestart)

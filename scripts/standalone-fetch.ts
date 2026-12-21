@@ -78,6 +78,7 @@ function bind(binding: Binding, settings: Host["settings"]) {
         if (controlToken && bearerAuthorized(bearer, controlToken)) {
           return controlLimit() ? cancelRequest(request, suffix, actor.cancel) : rateLimitExceeded()
         }
+        return undefined
       }
       return {
         startup: actor.startup,

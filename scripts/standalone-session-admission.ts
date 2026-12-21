@@ -1,4 +1,4 @@
-import { approveOnce } from "./standalone-session-permission"
+import { approveOnce, recoverPermissionIntent } from "./standalone-session-permission"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, resolve } from "node:path"
 import { ConversationUsage } from "../src/conversation/usage"
@@ -391,6 +391,7 @@ async function activate(options: StandaloneSessionAdmissionOptions) {
   const state: SessionActivationState = { closed: false }
   const activation = createSettingsActivation(options.conversationID, () => !state.closed)
   try {
+    await recoverPermissionIntent(handle)
     return await createSessionHost(options, handle, state, activation)
   } catch (error) {
     activation.retire()
