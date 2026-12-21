@@ -584,6 +584,7 @@ describe("isolated evented container image selection", () => {
     ["existing session", "session"],
     ["unresolved hold", "hold"],
     ["saved snapshot", "snapshot"],
+    ["unreviewed SDK schema", "schema"],
   ] as const)("keeps a fresh-routing candidate on base when it has %s", async (_label, evidence) => {
     const stub = env.CONVERSATION.getByName(`image-selection-fresh-existing-${evidence}`)
     const result = await runInDurableObject(stub, async (instance, runtime) => {
@@ -597,6 +598,7 @@ describe("isolated evented container image selection", () => {
         if (evidence === "hold") await runtime.storage.put("state", {
           phase: "idle", budgetReservation: { reservationID: "hold-existing", dispatched: true }, seen: [], pending: {},
         })
+        if (evidence === "schema") await runtime.storage.put("cf_agents:schema_versions", { "": 1, unknown: 1 })
         if (evidence === "snapshot") await runtime.storage.put("snapshot", { id: "legacy-snapshot", size: 9 })
         const before = await runtime.storage.list()
         await (instance as unknown as Internal).startBoundContainer(container)
