@@ -147,8 +147,12 @@ export async function inspectCoding(input: unknown, expected: string, scope: str
   if (!matchesApproval(rows, scope)) throw new Error("Different approval or scope")
   const headRevision = rows.head.revision
   if (headRevision < seal.objectiveRevision) throw new Error("Objective head predates approved revision")
-  if (!matchesSource(rows, expected) || !matchesAssignment(rows) ||
-    !await signedObservation(rows) || !accounting(rows)) throw new Error("Inconsistent coding evidence")
+  if (!matchesSource(rows, expected) || !matchesAssignment(rows)) throw new Error("Inconsistent coding evidence")
+  const signatureValid = await signedObservation(rows)
+  // The verifier can be revoked or replaced while WebCrypto checks the
+  // retained signature. Revalidate the caller-supplied identity before result.
+  requireVerifier(rows.pin, verifierInput)
+  if (!signatureValid || !accounting(rows)) throw new Error("Inconsistent coding evidence")
   return {
     source: "private loopback retained rows", revision: seal.objectiveRevision,
     headRevision, historicalRevision: headRevision > seal.objectiveRevision, approval: "claimed creator-owner binding",

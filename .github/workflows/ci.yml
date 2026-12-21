@@ -58,6 +58,8 @@ jobs:
       - name: Confirm owned rootless disposable exit over a private channel
         timeout-minutes: 4
         run: ABOITEAU_PODMAN_SUPERVISOR=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
+      - name: Recheck the independent verifier input across asynchronous recovery
+        run: bun --no-env-file --no-install test bench/hybrid/authority/reader.test.ts tests/joined-p0-recovery.test.ts
       - name: Cold-start standalone SQLite storage without network access
         run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check rootless discovery with stopped offline fixtures when supported

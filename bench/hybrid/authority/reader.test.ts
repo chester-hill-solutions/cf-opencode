@@ -186,6 +186,20 @@ test("cold reader requires an independently supplied active verifier and preserv
   expect(decision).toMatchObject({ verdict: "accept", revision: rows.head.revision, grantsAuthority: false })
 })
 
+test("direct cold reader rechecks verifier revocation and substitution during asynchronous signature verification", async () => {
+  const { rows, expected, scope, verifier } = await retained(1000)
+  for (const changed of [
+    { ...verifier, status: "revoked" as const },
+    { ...verifier, checker: digest("replacement verifier") },
+    { ...verifier, publicKey: digest("replacement public key") },
+  ]) {
+    const live = { ...verifier }
+    const pending = inspectCoding(rows, expected, scope, live)
+    Object.assign(live, changed)
+    await expect(pending).rejects.toThrow(changed.status === "revoked" ? "Verifier revoked" : "Verifier substitution")
+  }
+})
+
 test("coding review rechecks the original verifier pin after asynchronous inspection", async () => {
   const selected = await retained(1000)
   for (const changed of [
