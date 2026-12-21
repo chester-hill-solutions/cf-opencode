@@ -77,21 +77,19 @@ function interrupted(instance: Conversation, fault: "rollback" | "lost-ack") {
   const options = Reflect.get(reservations(instance), "options") as ConversationBudgetReservationsOptions
   const original = options.storage
   let staged: unknown
-  const budget = new ConversationBudgetReservations({
-    ...options,
-    storage: {
-      get: k => original.get(k), put: (k, v) => original.put(k, v), delete: k => original.delete(k),
-      async transaction(run) {
-        await original.transaction(async txn => {
-          await run(txn)
-          staged = await txn.get(key)
-          if (fault === "rollback") throw new Error("synthetic rollback")
-        })
-        throw new Error("synthetic lost acknowledgement")
-      },
+  const storage: ConversationBudgetReservationsOptions["storage"] = {
+    get: k => original.get(k), put: (k, v) => original.put(k, v), delete: k => original.delete(k),
+    async transaction(run) {
+      await original.transaction(async txn => {
+        await run(txn)
+        staged = await txn.get(key)
+        if (fault === "rollback") throw new Error("synthetic rollback")
+      })
+      throw new Error("synthetic lost acknowledgement")
     },
-  })
-  return { budget, staged: () => staged }
+  }
+  const budget = new ConversationBudgetReservations({ ...options, storage })
+  return { budget, storage, staged: () => staged }
 }
 
 it("accepts only plain trusted dispatch policy fields before binding", () => {
@@ -495,6 +493,8 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     await storage.put(key, { ...before, history: { sessionID: event.sessionID, changes: before?.history?.changes.slice(1) } })
     expect(await load(storage, event.dispatch)).toBeUndefined()
     expect(await recordTurnWait(storage, close)).toBeUndefined()
+    await storage.put(key, { ...before, waiting: { ...before?.waiting, sinceMs: question.atMs } })
+    expect(await load(storage, event.dispatch)).toBeUndefined()
     await storage.put(key, before)
     expect(await recordTurnWait(storage, event)).toEqual(before)
     for (const bad of [{ sequence: 4 }, { sequence: 2 }, { action: "open" }, { requestID: "missing" },
@@ -510,6 +510,11 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     expect(await recordTurnWait(storage, finish)).toEqual(done)
     await expect(recordTurnWait(storage, { ...event, sequence: 5, atMs: finish.atMs })).rejects.toThrow()
 
+    for (const completedWaitMs of [8, 10]) {
+      await storage.put(key, { ...done, completedWaitMs })
+      expect(await load(storage, event.dispatch)).toBeUndefined()
+      expect(await recordTurnWait(storage, finish)).toBeUndefined()
+    }
     const { history: _lost, ...incomplete } = done
     await storage.put(key, incomplete)
     expect(await load(storage, event.dispatch)).toBeUndefined()
@@ -519,6 +524,37 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     })).toBeUndefined()
     expect(await recordTurnWait(storage, { ...finish, sequence: 5, atMs: finish.atMs + 1 })).toBeUndefined()
     expect(await storage.get(key)).toEqual(incomplete)
+  })
+})
+
+it("keeps ordered wait receipts atomic across rollback and replays a lost acknowledgement after restart", async () => {
+  const { binding, sessionID } = await runInDurableObject(fixture(), async (instance, { storage }) => {
+    const started = await start(instance, storage)
+    await started.store.patch({ sessionID: "session-atomic-wait" })
+    return { binding: started.binding, sessionID: "session-atomic-wait" }
+  })
+  const firstReceipt = {
+    dispatch: binding, sessionID, sequence: 1, atMs: binding.runStartedAt + 5,
+    requestID: "approval-atomic", kind: "approval", action: "open",
+  } as const
+  await runInDurableObject(fresh(), async (instance, { storage }) => {
+    const before = await load(storage, binding)
+    const rollback = interrupted(instance, "rollback")
+    await expect(recordTurnWait(rollback.storage, firstReceipt)).rejects.toThrow("synthetic rollback")
+    expect(rollback.staged()).toMatchObject({ version: 1, openApprovals: 1 })
+    expect(await load(storage, binding)).toEqual(before)
+    await expect(recordTurnWait(interrupted(instance, "lost-ack").storage, firstReceipt)).rejects.toThrow("lost acknowledgement")
+  })
+
+  await expect(runInDurableObject(fresh(), (_instance, state) => state.abort())).rejects.toThrow(/called abort/i)
+  await runInDurableObject(fresh(), async (_, { storage }) => {
+    const committed = await load(storage, binding)
+    expect(committed).toMatchObject({
+      version: 1, openApprovals: 1, waiting: { kind: "approval", sinceMs: firstReceipt.atMs },
+      history: { sessionID, changes: [{ requestID: "approval-atomic", kind: "approval", action: "open", atMs: firstReceipt.atMs }] },
+    })
+    expect(await recordTurnWait(storage, firstReceipt)).toEqual(committed)
+    expect(await load(storage, binding)).toEqual(committed)
   })
 })
 
