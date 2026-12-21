@@ -8,11 +8,13 @@ import {
 import { exportAccountabilityBundle } from "../src/accountability/export"
 import {
   PERMISSION_DECISION_PREFIX, PERMISSION_DECISION_RECEIPT_RETENTION_MS, recordPermissionDecision,
+  type PermissionDecisionStorage,
 } from "../src/accountability/permission-receipts"
 import type { AccountabilityGap } from "../src/accountability/schema"
 import { readConversationAccountabilitySource, type AccountabilityConversationSnapshot } from "../src/accountability/sources"
 import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import { accountabilityFixture, ACCOUNTABILITY_ID, ACCOUNTABILITY_T0 } from "./accountability-fixture"
+import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "./accountability-receipt-recovery"
 
 const now = ACCOUNTABILITY_T0 + 1000
 const page = { prefix: PERMISSION_DECISION_PREFIX, limit: 1000 }
@@ -63,13 +65,22 @@ test("a successful empty SQLite receipt scan is complete", async () => {
   expect(await verifiedDecisions(conversation)).toEqual([])
 })
 
-test("a retained permission decision survives SQLite close and reopen and verifies offline", async () => {
-  const receipt = await withStore(store => recordPermissionDecision({
+function receiptStorage(store: StandaloneConversationStorage): PermissionDecisionStorage {
+  return {
     ...store.storage, transaction: store.transaction,
     list<T>(options?: { prefix?: string; limit?: number }) {
       return store.transaction(tx => tx.list<T>(options))
     },
-  }, fixtureReceipt(), { now: ACCOUNTABILITY_T0 }))
+  }
+}
+
+test("a fresh export recovers an unavailable receipt after SQLite close and reopen", async () => {
+  const prior = await withStore(store => exportWithUnavailableReceipts(receiptStorage(store)))
+  await withStore(store => store.transaction(tx => verifyReceiptRecovery(tx, prior)))
+})
+
+test("a retained permission decision survives SQLite close and reopen and verifies offline", async () => {
+  const receipt = await withStore(store => recordPermissionDecision(receiptStorage(store), fixtureReceipt(), { now: ACCOUNTABILITY_T0 }))
   await withStore(async store => {
     const before = await store.transaction(tx => tx.list(page))
     expect([...before.values()]).toEqual([receipt])
