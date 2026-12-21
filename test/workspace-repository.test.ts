@@ -214,6 +214,25 @@ describe("opt-in workspace repository API", () => {
     })
   })
 
+  it("accepts only the exact Agents root schema marker before repository selection", async () => {
+    const key = "cf_agents:schema_versions"
+    const cases: [Record<string, unknown>, number][] = [
+      [{ [key]: { "": 1 } }, 201],
+      [{ [key]: { "": 2 } }, 409],
+      [{ [key]: { "": "1" } }, 409],
+      [{ [key]: { "": 1, other: 1 } }, 409],
+      [{ [key + ":other"]: { "": 1 } }, 409],
+      [{ [key]: { "": 1 }, snapshot: "history" }, 409],
+    ]
+    for (const [metadata, status] of cases) {
+      await runInDurableObject(env.CONVERSATION.getByName(crypto.randomUUID()), async (instance, state) => {
+        await state.storage.put(metadata)
+        expect((await put(instance)).status).toBe(status)
+        if (key in metadata) expect(await state.storage.get(key)).toEqual(metadata[key])
+      })
+    }
+  })
+
   it("refuses legacy work, checkpoints, runtime history and running native execution before binding", async () => {
     const cases: Array<{ state?: Partial<ConversationState>; key?: string; running?: boolean }> = [
       { state: { sessionID: "ses_legacy" } }, { state: { phase: "admitting", admissionID: "claim" } },

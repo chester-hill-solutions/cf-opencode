@@ -4,7 +4,7 @@
     "owner": "Worker adapter",
     "policy": "worker",
     "entry": "src/index.ts",
-    "lockSha256": "6d262d3bda54199c44c4c2d0c9c2ecd15661edfb12a49124ffee9c3781323098",
+    "lockSha256": "a8ae69965c9eb4bd1e150681c5c28baacb20e0fb9e83a387a6318508738e71c6",
     "allowed": {
       "@aboiteau/ui": "0.1.0",
       "@better-auth/drizzle-adapter": "1.7.30",
@@ -19,7 +19,7 @@
       "@modelcontextprotocol/sdk": "1.32.2",
       "@modelcontextprotocol/server": "2.4.0",
       "@opencode/client": "2.6.4",
-      "agents": "0.34.1",
+      "agents": "0.37.1",
       "better-auth": "1.7.30",
       "cookie": "1.1.1",
       "drizzle-orm": "0.45.4",
@@ -54,13 +54,13 @@
     "owner": "Harness adapter",
     "policy": "worker",
     "entry": "bench/hybrid/harness/worker.ts",
-    "lockSha256": "0f287e78df72593a21e8c51ce55bce5e08d100bb65c6a47451a49e5f1f8e02dc",
+    "lockSha256": "1772d8a63bd2ac21d88b3805a391e80a42326e224163c03f30d9e4850ec2bd4d",
     "allowed": {
       "@modelcontextprotocol/sdk": "1.32.2",
       "@modelcontextprotocol/server": "2.4.0",
       "@opencode/plugin": "2.6.4",
       "@opencode/sdk": "2.6.4",
-      "agents": "0.34.1"
+      "agents": "0.37.1"
     },
     "assets": {}
   },
