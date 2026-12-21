@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { constants as fsConstants } from "node:fs"
 import { lstat, open, readFile, rename } from "node:fs/promises"
 import { join } from "node:path"
-import { parseWorkspaceCheckLocalReceipt, parseLocalCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
+import { sameWorkspaceCheckRequest, parseWorkspaceCheckLocalReceipt, parseLocalCheckRequest, type WorkspaceCheckLocalReceipt, type WorkspaceCheckLog, type WorkspaceCheckRequest } from "../src/workspace-check"
 import { workspaceCheckStdin, WORKSPACE_CHECK_SNAPSHOT_LIMITS, type VerifiedWorkspaceCheckSnapshot } from "../src/workspace-check-snapshot"
 import { isWorkspaceOfflineSetup, workspaceOfflineSetupInputs, WORKSPACE_OFFLINE_SETUP_PROFILE } from "../src/workspace-offline-setup"
 
@@ -241,15 +241,18 @@ export async function readLocalCheck(directory: string): Promise<{ receipt?: Wor
     return { receipt }
   }
   const raw = await read("journal.json")
-  if (raw === undefined) return {}
+  return raw === undefined ? {} : { journal: parseJournal(raw) }
+}
+
+function parseJournal(raw: unknown): CheckJournal {
   const journal = object(raw), request = parseLocalCheckRequest(journal.request)
   if (!validJournalKeys(journal) || journal.schemaVersion !== 1 || journal.provenance !== "local_operator" || typeof journal.collectorID !== "string" ||
     journal.containerName !== "aboiteau-check-" + journal.collectorID ||
     typeof journal.sourceSHA256 !== "string" || !/^[0-9a-f]{64}$/.test(journal.sourceSHA256) ||
     !["prepared", "create_requested", "start_requested", "settled"].includes(String(journal.phase))) throw new Error("Journal invalid")
   parseLocalCheckRequest({ ...request, requestID: journal.collectorID })
-  return { journal: { schemaVersion: 1, provenance: "local_operator", request, collectorID: journal.collectorID, sourceSHA256: journal.sourceSHA256, containerName: journal.containerName,
-    ...journalContainer(journal), phase: journal.phase as CheckJournal["phase"] } }
+  return { schemaVersion: 1, provenance: "local_operator", request, collectorID: journal.collectorID, sourceSHA256: journal.sourceSHA256, containerName: journal.containerName,
+    ...journalContainer(journal), phase: journal.phase as CheckJournal["phase"] }
 }
 
 async function absent(docker: DockerRunner, name: string): Promise<boolean> {
@@ -331,9 +334,22 @@ export function sameHandle(a: WorkspaceCheckHandle, b: WorkspaceCheckHandle | Re
     a.containerID === b.containerID && a.sourceSHA256 === b.sourceSHA256
 }
 
+// A receipt settles the command result, but an unresolved removal still
+// needs the original handle. Never infer cleanup from a missing container.
+async function cleanupJournal(directory: string, receipt: WorkspaceCheckLocalReceipt) {
+  if (receipt.cleanupConfirmed || receipt.outcome !== "cleanup_unknown") return
+  const journal = parseJournal(JSON.parse(text(await privateBytes(join(directory, "journal.json"), 32768))))
+  if (journal.phase !== "settled" && journal.phase !== "start_requested") return
+  if (!sameWorkspaceCheckRequest(receipt.request, journal.request) || receipt.sourceSHA256 !== journal.sourceSHA256) {
+    throw new Error("Cleanup journal identity mismatch")
+  }
+  return journal
+}
+
 export async function readWorkspaceCheckHandle(directory: string): Promise<WorkspaceCheckHandle> {
-  const { journal } = await readLocalCheck(directory)
-  if (!journal?.containerID || journal.phase !== "start_requested") throw new Error("Retained output handle unavailable")
+  const saved = await readLocalCheck(directory)
+  const journal = saved.receipt ? await cleanupJournal(directory, saved.receipt) : saved.journal
+  if (!journal?.containerID || (!saved.receipt && journal.phase !== "start_requested")) throw new Error("Retained output handle unavailable")
   const expected = { schemaVersion: 1 as const, requestID: journal.request.requestID, collectorID: journal.collectorID,
     containerID: journal.containerID, sourceSHA256: journal.sourceSHA256 }
   const handle = JSON.parse(text(await privateBytes(join(directory, "handle.json"), 4096)))

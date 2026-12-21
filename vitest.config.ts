@@ -1,10 +1,31 @@
-import { execFileSync } from "node:child_process"
+import { spawn } from "node:child_process"
+import { createInterface } from "node:readline"
+import { once } from "node:events"
 import { Response } from "miniflare"
 import { defineConfig } from "vitest/config"
 import { cloudflareTest } from "@cloudflare/vitest-plugin"
 
 const image = process.env.WORK_CHECK_IMAGE
-let collected = false
+// Keep the live cgroup witness in the same collector across both messages.
+function workCheck(image: string) {
+  const child = spawn("bun", ["--no-env-file", "--no-install", "bench/hybrid/standalone/work-check-receipt.ts"], {
+    timeout: 90000, stdio: ["pipe", "pipe", "inherit"],
+    env: { PATH: process.env.PATH, WORK_CHECK_IMAGE: image, WORK_CHECK_CASE: process.env.WORK_CHECK_CASE },
+  })
+  const closed = once(child, "close")
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  return async (body: string, final: boolean) => {
+    child.stdin.write(body + "\n")
+    if (final) child.stdin.end()
+    const line = await lines.next()
+    if (line.done) throw new Error("Missing check response")
+    if (final && (!(await lines.next()).done || (await closed)[0] !== 0)) throw new Error("Collector failed")
+    return new Response(line.value)
+  }
+}
+
+let collector: ReturnType<typeof workCheck> | undefined
+let phase = "/collect"
 
 export default defineConfig({
   plugins: [
@@ -13,12 +34,13 @@ export default defineConfig({
       miniflare: {
         serviceBindings: image ? {
           async WORK_CHECK(request) {
-            if (collected) throw new Error("Second check dispatch")
-            collected = true
-            const body = execFileSync("bun", ["--no-env-file", "--no-install", "bench/hybrid/standalone/work-check-receipt.ts"], {
-              input: await request.text(), timeout: 90000, env: { PATH: process.env.PATH, WORK_CHECK_IMAGE: image, WORK_CHECK_CASE: process.env.WORK_CHECK_CASE },
-            })
-            return new Response(body.toString())
+            if (new URL(request.url).pathname !== phase || !phase) throw new Error("Unexpected check dispatch")
+            const hold = phase === "/collect" && process.env.WORK_CHECK_CASE === "ambiguous-stop"
+            phase = ""
+            collector ??= workCheck(image)
+            const response = await collector(await request.text(), !hold)
+            if (hold) phase = "/cleanup"
+            return response
           },
         } : {},
         bindings: {

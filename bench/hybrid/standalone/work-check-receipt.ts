@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises"
+import { createInterface } from "node:readline"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { workspaceCheckRequestFrom, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../../../src/workspace-check"
@@ -8,7 +9,7 @@ import { parseWorkspaceCheckCollectorClaim } from "../../../src/workspace-check-
 import { verifyWorkspaceCheckSnapshot, type VerifiedWorkspaceCheckSnapshot } from "../../../src/workspace-check-snapshot"
 import { processes } from "./selected-check.mjs"
 import { observeCheckContainment } from "../../../scripts/workspace-check-containment"
-import { readWorkspaceCheckHandle, collectWorkspaceCheck, readLocalCheck, runDocker, type DockerRunner } from "../../../scripts/workspace-check-docker"
+import { readWorkspaceCheckHandle, stopWorkspaceCheck, collectWorkspaceCheck, readLocalCheck, runDocker, sameHandle, type DockerRunner } from "../../../scripts/workspace-check-docker"
 import { consumeWorkspaceCheckOutput, assertSnapshotIdentity, retainedCompletion } from "../../../scripts/workspace-check-runner"
 
 const digest = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
@@ -162,8 +163,12 @@ async function runCommandMatrix(root: string, snapshot: VerifiedWorkspaceCheckSn
   console.error("Linux command matrix", JSON.stringify(evidence))
 }
 
-// One test-only Miniflare service call. Never accept a caller-selected image or command.
-const input = await Bun.stdin.json()
+// The second message can only confirm cleanup for the original attempt.
+const channel = createInterface({ input: process.stdin })
+const messages = channel[Symbol.asyncIterator]()
+const first = await messages.next()
+assert.ok(!first.done)
+const input = JSON.parse(first.value)
 const claim = parseWorkspaceCheckCollectorClaim(input.claim)
 const request = workspaceCheckRequestFrom(claim.workspaceCheck)
 assert.equal(request.imageID, process.env.WORK_CHECK_IMAGE)
@@ -173,23 +178,31 @@ assertSnapshotIdentity(snapshot, claim.workspaceCheck)
 const root = await mkdtemp(join(tmpdir(), "work-receipt-"))
 const directory = join(root, "work")
 await mkdir(directory, { mode: 0o700 })
+let needsRemoval = false
 try {
   const scenario = process.env.WORK_CHECK_CASE ?? "passed"
-  const interrupted = scenario === "timeout" || scenario === "cancelled"
+  const ambiguousStop = scenario === "ambiguous-stop"
+  const interrupted = scenario === "timeout" || scenario === "cancelled" || ambiguousStop
   const controller = new AbortController()
   let starts = 0
   let empty: (() => Promise<boolean>) | undefined
   const receipt = await collectWorkspaceCheck({
     directory, request, snapshot, before: "matched", after: async () => "unknown",
-    ...(scenario === "cancelled" ? { signal: controller.signal } : {}),
+    ...(scenario === "cancelled" || ambiguousStop ? { signal: controller.signal } : {}),
     async docker(args, options) {
+      // Lose the first removal request before Docker handles it. Keep the
+      // running job available for observation until Work confirms its hold.
+      if (ambiguousStop && args[0] === "rm") {
+        needsRemoval = true
+        throw new Error("Injected removal transport failure")
+      }
       if (args[0] !== "start") return runDocker(args, options)
       assert.equal(++starts, 1)
       if (!interrupted) return runDocker(args, options)
       const execution = runDocker(args, options)
       const reader = slowReader(directory, request.requestID).then(witness => {
         empty = witness
-        if (scenario === "cancelled") controller.abort()
+        if (scenario === "cancelled" || ambiguousStop) controller.abort()
       })
       const [result, read] = await Promise.allSettled([execution, reader])
       if (read.status === "rejected") throw read.reason
@@ -200,24 +213,18 @@ try {
   assert.deepEqual((await readLocalCheck(directory)).receipt, receipt)
   assert.equal(starts, 1)
   assert.equal(receipt.request.requestID, request.requestID)
-  assert.equal(receipt.cleanupConfirmed, true)
+  assert.equal(receipt.cleanupConfirmed, !ambiguousStop)
   const expectedByScenario: Record<string, { outcome: WorkspaceCheckLocalReceipt["outcome"]; exitCode: number | null }> = {
     passed: { outcome: "passed", exitCode: 0 },
     failed: { outcome: "failed", exitCode: 1 },
     timeout: { outcome: "timeout", exitCode: null },
     cancelled: { outcome: "cancelled", exitCode: null },
+    "ambiguous-stop": { outcome: "cleanup_unknown", exitCode: null },
   }
   const expected = expectedByScenario[scenario]
   assert.ok(expected)
   assert.equal(receipt.outcome, expected.outcome)
   assert.equal(receipt.exitCode, expected.exitCode)
-  if (interrupted) {
-    assert.equal(await empty?.(), true)
-    console.error("Linux Work containment", JSON.stringify({
-      requestID: request.requestID, starts, outcome: receipt.outcome, exitCode: receipt.exitCode,
-      saved: { stdout: 5, stderr: 9 }, foreignRejected: true, emptyCgroup: true,
-    }))
-  }
   if (scenario === "passed") await runCommandMatrix(root, snapshot, request)
   const complete = await retainedCompletion(directory, claim, receipt)
   for (const stream of ["stdout", "stderr"] as const) {
@@ -225,7 +232,36 @@ try {
     assert.equal(receipt.logs[stream].truncated, true)
     assert.ok(Buffer.from(complete.logs[`${stream}Base64`], "base64").includes(Buffer.from("private-check-marker")))
   }
-  process.stdout.write(JSON.stringify(complete))
+  const identity = { requestID: request.requestID, attemptID: claim.attemptID }
+  if (ambiguousStop) {
+    const handle = await readWorkspaceCheckHandle(directory)
+    assert.ok(needsRemoval && empty)
+    assert.equal(await empty(), false)
+    console.log(JSON.stringify({ completion: complete }))
+    const deadline = setTimeout(() => channel.close(), 20000)
+    try {
+      const command = await messages.next()
+      assert.ok(!command.done)
+      assert.deepEqual(JSON.parse(command.value), identity)
+    } finally { clearTimeout(deadline) }
+    assert.equal(await empty(), false)
+    needsRemoval = false
+    assert.equal(await stopWorkspaceCheck(directory, handle), true)
+    assert.ok(sameHandle(handle, JSON.parse(await readFile(join(directory, "removed.json"), "utf8"))))
+  }
+  if (interrupted) {
+    assert.equal(await empty?.(), true)
+    console.error("Linux Work containment", JSON.stringify({
+      ...identity, starts, outcome: receipt.outcome, exitCode: receipt.exitCode,
+      saved: { stdout: 5, stderr: 9 }, foreignRejected: true, emptyCgroup: true,
+    }))
+  }
+  console.log(JSON.stringify(ambiguousStop
+    ? { ...identity, starts, sameHandle: true, removed: true, emptyCgroup: true }
+    : { completion: complete }))
 } finally {
+  channel.close()
+  // A failed assertion or disconnected test must still clean up its own fixture.
+  if (needsRemoval) assert.ok(await stopWorkspaceCheck(directory, await readWorkspaceCheckHandle(directory)))
   await rm(root, { recursive: true, force: true })
 }
