@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { env, runInDurableObject } from "cloudflare:test"
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
 import type { makeClient } from "../src/opencode"
@@ -11,6 +11,7 @@ import {
 } from "../src/conversation/approval-context"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "../tests/accountability-receipt-recovery"
 import {
   ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS,
 } from "../src/repository-inspection"
@@ -135,6 +136,13 @@ async function seedPending(runtime: DurableObjectState) {
 }
 
 describe("permission decision receipts", () => {
+  it("recovers an unavailable receipt on a fresh export after Durable Object eviction", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-receipt-recovery")
+    const prior = await runInDurableObject(stub, (_instance, runtime) => exportWithUnavailableReceipts(runtime.storage))
+    await evictDurableObject(stub)
+    await runInDurableObject(stub, (_instance, runtime) => verifyReceiptRecovery(runtime.storage, prior))
+  })
+
   it("records a real browser answer once and preserves unknown HTTP or Slack context", async () => {
     const stub = env.CONVERSATION.getByName("C1:accountability-receipts")
     const result = await runInDurableObject(stub, async (_instance, runtime) => {
