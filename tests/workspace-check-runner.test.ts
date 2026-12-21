@@ -24,10 +24,10 @@ async function runnerSource(boundBase: boolean) {
   }
 }
 
-async function fixture(options: { lostClaim?: boolean; lostCompletion?: boolean; badSource?: boolean; stale?: boolean; unknown?: boolean; failExit?: number; badAck?: boolean; cleanupFails?: boolean; boundBase?: boolean; omitFreshnessTarget?: boolean } = {}) {
+async function fixture(options: { lostClaim?: boolean; lostCompletion?: boolean; badSource?: boolean; stale?: boolean; unknown?: boolean; failExit?: number; badAck?: boolean; boundBase?: boolean; omitFreshnessTarget?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "aboiteau-runner-test-")); directories.push(directory)
   const { request, snapshot } = await runnerSource(options.boundBase === true)
-  const docker = fakeCheckDocker({ exitCode: options.failExit, cleanupFails: options.cleanupFails })
+  const docker = fakeCheckDocker({ exitCode: options.failExit })
   const intent = { ...request, schemaVersion: 1, mode: "committed_only", binding: snapshot.workspaceRepository, status: "exported", checksNotRun: true, createdAt: 1, source: { treeOID: snapshot.tree, sourceSHA256: snapshot.snapshotSHA256 }, worktreeChanges: "unverified" }
   const calls: { url: string }[] = [], claims: unknown[] = [], completions: unknown[] = []
   let completeCount = 0, claimCount = 0
@@ -71,6 +71,7 @@ test("journal precedes claim; fixed host image and collector authority produce o
   expect(await Bun.file(join(f.directory, "active.json")).exists()).toBe(false)
   const claimID = parseWorkspaceCheckCollectorClaimRequest(f.claims[0]).claimRequestID
   expect(JSON.parse(await readFile(join(f.directory, claimID, "completed.json"), "utf8")).phase).toBe("completed")
+  await expect(readWorkspaceCheckHandle(join(f.directory, claimID, "evidence"))).rejects.toThrow("unavailable")
   const completion = parseWorkspaceCheckCollectorCompletion(f.completions[0])
   expect(completion.attemptID).toBe(attemptID)
   expect(completion.receipt.sourceSHA256).toBe(f.snapshot.snapshotSHA256)
@@ -225,9 +226,10 @@ test("a replacement consumes both retained prefixes once and needs owned removal
   expect(f.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
 })
 
-test("cleanup unknown retains journal and ownership even after container disappearance", async () => {
-  const f = await fixture({ cleanupFails: true })
-  expect(await runWorkspaceCheckRunner(f.options)).toEqual({ status: "blocked", attemptID, outcome: "cleanup_unknown", executionRetried: false })
+test("cleanup unknown retains ownership until the original handle proves removal", async () => {
+  const f = await fixture()
+  const interrupt: DockerRunner = (args, options) => args[0] === "rm" ? Promise.resolve(dockerResult("", 1)) : f.docker.runner(args, options)
+  expect(await runWorkspaceCheckRunner({ ...f.options, docker: interrupt })).toEqual({ status: "blocked", attemptID, outcome: "cleanup_unknown", executionRetried: false })
   const previousCalls = f.docker.calls.length
   expect((await runWorkspaceCheckRunner(f.options)).status).toBe("blocked")
   expect(f.docker.calls).toHaveLength(previousCalls)
@@ -240,6 +242,20 @@ test("cleanup unknown retains journal and ownership even after container disappe
   expect(parseWorkspaceCheckCollectorCompletion(f.completions[0]).receipt.outcome).toBe("cleanup_unknown")
   expect(f.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
   expect(await Bun.file(join(f.directory, "active.json")).exists()).toBe(true)
+
+  const evidence = join(f.directory, parseWorkspaceCheckCollectorClaimRequest(f.claims[0]).claimRequestID, "evidence")
+  const handle = await readWorkspaceCheckHandle(evidence)
+  const path = join(evidence, "journal.json")
+  const journal = await readFile(path, "utf8")
+  for (const mismatch of [journal.replace(handle.requestID, crypto.randomUUID()), journal.replace(handle.sourceSHA256, "0".repeat(64))]) {
+    await writeFile(path, mismatch)
+    await expect(readWorkspaceCheckHandle(evidence)).rejects.toThrow("identity mismatch")
+  }
+  await writeFile(path, journal)
+  expect(await stopWorkspaceCheck(evidence, handle, f.docker.runner)).toBe(true)
+  expect((await runWorkspaceCheckRunner({ ...f.options, reconcile: true })).status).toBe("reconciled")
+  expect(f.completions).toHaveLength(1)
+  expect(f.docker.calls.filter(args => args[0] === "start")).toHaveLength(1)
 })
 
 test("lost host journal reuses server claim but absence alone cannot release it", async () => {
