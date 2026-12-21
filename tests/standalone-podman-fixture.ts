@@ -116,10 +116,7 @@ export async function confirmProbeExit(id: string, inspect = podman) {
     const state = await inspect(["container", "inspect", "--format", format, id], 2000)
     const match = /^(stopped|exited):0:(.+)$/.exec(state)
     if (!match || (startedAt && startedAt !== match[2])) throw new Error(`Podman limit probe unexpected state: ${state}`)
-    if (match[1] === "exited") {
-      if (startedAt) console.log("Podman limit probe: observed stopped:0 then exited:0 on the same incarnation")
-      return
-    }
+    if (match[1] === "exited") return
     startedAt = match[2]
   }
   throw new Error("Podman limit probe remained stopped:0 without exited:0")
