@@ -1,6 +1,6 @@
 // This is one scoped corpus. Adding or removing a case requires an oracle review.
 export const corpus = Object.freeze({
-  version: 1, id: "edit-ack-loss-v1", path: "answer.txt", text: "verified answer: 42\n",
+  version: 2, id: "edit-delayed-ack-reconnect-v2", path: "answer.txt", text: "verified answer: 42\n",
   edit: "tool:workspace_edit_files", inspect: "tool:workspace_edit_result",
 })
 export const marker = "ABOITEAU_EDIT_REPORT="
@@ -31,8 +31,24 @@ export function inputDigest(run: Run) {
 export async function expected(run: Run, host: Host) {
   return {
     version: corpus.version, case: corpus.id, backend: backends[host], input: await inputDigest(run),
-    initial: "unknown", terminal: "committed", edits: 1, headPublications: 1, recoveryWrites: 0,
+    initial: host === "bun" ? "closed-handle" : "unknown", terminal: "committed", edits: 1, headPublications: 1, recoveryWrites: 0,
     content: await digest(corpus.text), receipts: 1, replay: true, changedRejected: true, foreignOperationRejected: true, foreignSessionRejected: true,
+    faults: {
+      editAcknowledgementLostAfterCommit: true,
+      callbackReleasedAfterRestart: true,
+      duplicateRequestReplayed: true,
+      reconnectRecoveredSameReceipt: true,
+      inspectionAcknowledgementLost: true,
+    },
+    trace: [
+      "edit-committed",
+      "callback-held",
+      "host-restarted-before-callback",
+      "callback-released-and-ack-dropped",
+      "inspection-ack-dropped",
+      "same-request-replayed",
+      "receipt-reconnected-after-restart",
+    ],
   }
 }
 

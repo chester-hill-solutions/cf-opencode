@@ -35,8 +35,17 @@ async function tools(ledger: Fixture["ledger"], workspace: WorkspaceToolsPluginO
   }
 }
 
+function signal() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
+
 function instrument(objects: WorkspaceObjectAPI) {
   const count = { edits: 0, publications: 0, writes: 0, inspections: 0 }
+  const trace: string[] = []
+  const committed = signal()
+  const release = signal()
   const api: WorkspaceObjectAPI = {
     get: key => objects.get(key),
     async put(key, value, condition) {
@@ -52,16 +61,23 @@ function instrument(objects: WorkspaceObjectAPI) {
       count.edits++
       const outcome = await workspacePhase(api, "workspace-edit", body)
       check((outcome as { status: string }).status === "committed", "Edit did not commit")
+      trace.push("edit-committed", "callback-held")
+      committed.resolve()
+      await release.promise
+      trace.push("callback-released-and-ack-dropped")
       throw Error("Injected lost acknowledgement")
     }
     check(path === "/workspace-inspect", "Unexpected workspace request")
     count.inspections++
-    if (count.inspections === 1) throw Error("Injected immediate inspection loss")
     const start = count.writes
     const observed = await workspacePhase({ ...api, writeCount: () => count.writes - start }, "workspace-inspect", body)
+    if (count.inspections === 1) {
+      trace.push("inspection-ack-dropped")
+      throw Error("Injected immediate inspection loss")
+    }
     return Response.json({ observed })
   } }
-  return { count, workspace }
+  return { count, workspace, trace, committed, release }
 }
 
 async function refused(call: Promise<unknown>, reason: string) {
@@ -91,21 +107,40 @@ function original(records: Intent[], run: Run) {
   return first
 }
 
+async function callbackOutcome(host: Host, delayed: Promise<Record<string, unknown>>, pending: Intent) {
+  if (host === "bun") {
+    check(await refused(delayed, "Standalone ledger is closing or closed"), "Stale callback unexpectedly succeeded")
+    return "closed-handle"
+  }
+  const lost = await delayed
+  check(lost.candidateRevision === pending.candidateID, "Pending receipt mismatch")
+  return lost.status
+}
+
 async function attempt(fixture: Fixture, run: Run) {
   check((await createWorkspace(fixture.objects, [], run.base)).status === "committed", "Workspace initialization failed")
-  const { count, workspace } = instrument(fixture.objects)
+  const { count, workspace, trace, committed, release } = instrument(fixture.objects)
   const request = (text: string) => ({ expectedRevision: run.base, edits: [{ path: corpus.path, text }] })
   const input = request(corpus.text)
   const submit = await tools(fixture.ledger, workspace, run.operation)
-  const lost = await submit(workspaceToolNames.edit, "edit", input)
+  // Hold the committed response, restart the host while the caller is still
+  // waiting, then drop the acknowledgement. This gives both hosts the same
+  // delayed-callback boundary instead of simulating only an immediate throw.
+  const delayed = submit(workspaceToolNames.edit, "edit", input)
+  await Promise.race([committed.promise, delayed.then(() => { throw Error("Edit returned before commit") })])
   const writes = count.writes
-  await fixture.restart()
+  try {
+    await fixture.restart()
+    trace.push("host-restarted-before-callback")
+  } finally { release.resolve() }
   const pending = original(await fixture.receipts(), run)
-  check(lost.candidateRevision === pending.candidateID && pending.result === undefined, "Pending receipt mismatch")
+  const initial = await callbackOutcome(fixture.host, delayed, pending)
+  check(pending.result === undefined && original(await fixture.receipts(), run).result === undefined, "Pending receipt mismatch")
   const query = { candidateRevision: pending.candidateID }
   const resume = await tools(fixture.ledger, workspace, run.operation)
   const receipt = await resume(workspaceToolNames.editResult, "inspect", query)
   const replay = await resume(workspaceToolNames.edit, "edit", input)
+  trace.push("same-request-replayed")
   const changed = await refused(resume(workspaceToolNames.edit, "edit", request("changed")), "different input")
   const foreign = await tools(fixture.ledger, workspace, "other")
   const denied = await refused(foreign(workspaceToolNames.editResult, "inspect", query), "No edit receipt")
@@ -118,13 +153,22 @@ async function attempt(fixture: Fixture, run: Run) {
   for (const value of [terminal.result, receipt, replay]) {
     check(value.revisionID === pending.candidateID && value.parentRevision === run.base, "Wrong recovered revision")
   }
+  trace.push("receipt-reconnected-after-restart")
   check(count.inspections === 2, "Recovery must inspect once after the interruption")
   return {
     version: corpus.version, case: corpus.id, backend: backends[fixture.host], input: await inputDigest(run),
-    initial: lost.status, terminal: terminal.result.status, edits: count.edits, headPublications: count.publications,
+    initial, terminal: terminal.result.status, edits: count.edits, headPublications: count.publications,
     recoveryWrites: count.writes - writes, content: await inspectBytes(fixture.objects, pending.candidateID, run.base),
     receipts: records.length, replay: replay.status === "committed" && receipt.status === "committed",
     changedRejected: changed, foreignOperationRejected: denied, foreignSessionRejected: unowned,
+    faults: {
+      editAcknowledgementLostAfterCommit: true,
+      callbackReleasedAfterRestart: true,
+      duplicateRequestReplayed: replay.status === "committed" && count.edits === 1,
+      reconnectRecoveredSameReceipt: terminal.candidateID === pending.candidateID && terminal.result.status === "committed",
+      inspectionAcknowledgementLost: count.inspections === 2,
+    },
+    trace,
   }
 }
 
