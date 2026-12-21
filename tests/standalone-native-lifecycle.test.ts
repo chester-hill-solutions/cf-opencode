@@ -259,9 +259,10 @@ async function stoppedFixture(witness: z.infer<typeof killedCreator>) {
   }
 }
 
-async function verifyRecovery(root: string, pinned: ReturnType<typeof pinnedPlan>, revision: Revision,
-  fixture: Awaited<ReturnType<typeof stoppedFixture>> | undefined,
-  previous?: { snapshot: Map<string, unknown>; ownerNonce: string }) {
+async function verifyRecovery(context: {
+  root: string; pinned: ReturnType<typeof pinnedPlan>; revision: Revision; fixture: Awaited<ReturnType<typeof stoppedFixture>> | undefined
+}, previous?: { snapshot: Map<string, unknown>; ownerNonce: string }) {
+  const { root, pinned, revision, fixture } = context
   const reopened = await openStandaloneConversationStorage(join(root, "controller"), pinned.stowWorkspaceID)
   try {
     // Read-only recovery does not persist a new owner row, so each clean open
@@ -275,7 +276,9 @@ async function verifyRecovery(root: string, pinned: ReturnType<typeof pinnedPlan
     }
     expect(before.get(PODMAN_CREATE_INTENT)).toEqual(pinned)
     expect(before.get("state")).toMatchObject(owner)
-    expect(before.get(WORKSPACE_OWNERSHIP_BINDING_KEY)).toMatchObject({ generation: 1, operationID: pinned.operationID })
+    const binding = before.get(WORKSPACE_OWNERSHIP_BINDING_KEY)
+    expect(binding).toMatchObject({ generation: 1, operationID: pinned.operationID })
+    expect(z.object({ ownerNonce: z.uuid() }).parse(binding).ownerNonce).not.toBe(reopened.fence.ownerNonce)
     const competitor = pinnedPlan(pinned.stowWorkspaceID, pinned.stowRevision, {
       executionID: crypto.randomUUID(), generation: String(reopened.fence.generation), imageDigest: pinned.imageDigest,
     })
@@ -308,7 +311,8 @@ async function verifyRecovery(root: string, pinned: ReturnType<typeof pinnedPlan
           generation: pinned.generation, imageDigest: pinned.imageDigest,
         }] : [])
       } else {
-        for (let observation = 0; observation < 2; observation++) expect(await inspect()).toEqual(expected)
+        expect(await inspect()).toEqual(expected)
+        expect(await inspect()).toEqual(expected)
       }
       await checkBinding()
       expect(await reader.writes()).toBe(0)
@@ -335,8 +339,9 @@ async function recoverKilledCreator(stopped: boolean) {
     const fixture = stopped ? await stoppedFixture(witness) : undefined
     try {
       await fixture?.assertStopped()
-      const lostReadSnapshot = await verifyRecovery(root, pinned, revision, fixture)
-      await verifyRecovery(root, pinned, revision, fixture, lostReadSnapshot)
+      const context = { root, pinned, revision, fixture }
+      const lostReadSnapshot = await verifyRecovery(context)
+      await verifyRecovery(context, lostReadSnapshot)
       await fixture?.assertStopped()
       if (fixture) console.log("Linux same-Stow lost-read recovery: original full ID and content rediscovered after controller/Stow reopen; hold unchanged; no adoption")
     } finally { await fixture?.remove() }
