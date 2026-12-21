@@ -10,9 +10,9 @@ import { observeCheckContainment } from "../scripts/workspace-check-containment"
 
 const execFile = promisify(execFileCallback)
 
-async function podman(args: string[]) {
+async function podman(args: string[], timeout = 10_000) {
   const { stdout } = await execFile("/usr/bin/podman", ["--remote=false", ...args], {
-    timeout: 10_000,
+    timeout,
     killSignal: "SIGKILL",
     maxBuffer: 256 * 1024,
     encoding: "utf8",
@@ -106,6 +106,25 @@ export function verifyLimits(executionID: string, output: string) {
   return actual.replaceAll("\n", "; ")
 }
 
+// Attach can finish before Podman releases the runtime. Only observe the
+// original container; a stopped process alone never proves cleanup.
+export async function confirmProbeExit(id: string, inspect = podman) {
+  const format = "{{.State.Status}}:{{.State.ExitCode}}:{{.State.StartedAt}}"
+  let startedAt: string | undefined
+  for (const delay of [0, 25, 50, 100, 200, 400]) {
+    if (delay) await Bun.sleep(delay)
+    const state = await inspect(["container", "inspect", "--format", format, id], 2000)
+    const match = /^(stopped|exited):0:(.+)$/.exec(state)
+    if (!match || (startedAt && startedAt !== match[2])) throw new Error(`Podman limit probe unexpected state: ${state}`)
+    if (match[1] === "exited") {
+      if (startedAt) console.log("Podman limit probe: observed stopped:0 then exited:0 on the same incarnation")
+      return
+    }
+    startedAt = match[2]
+  }
+  throw new Error("Podman limit probe remained stopped:0 without exited:0")
+}
+
 // The probe lives in a separate image from the stopped discovery fixtures.
 export async function observeLimits(storage?: (root: string, marker: string, run: () => Promise<void>) => Promise<void>) {
   if (!!storage !== (process.env.ABOITEAU_PODMAN_STORAGE === "1")) throw new Error("Storage probe configuration mismatch")
@@ -132,8 +151,7 @@ export async function observeLimits(storage?: (root: string, marker: string, run
           mount.Destination !== workspaceRoot || mount.RW !== true) throw new Error("Expected only the checkout mount")
       }
       const output = await podman(["start", "--attach", id])
-      const state = await podman(["container", "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", id])
-      if (state !== "exited:0") throw new Error(`Podman limit probe did not exit cleanly: ${state}`)
+      await confirmProbeExit(id)
       readback = verifyLimits(executionID, output)
     }
     if (storage) await storage(root, executionID, run)
