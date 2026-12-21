@@ -1,3 +1,4 @@
+import { approveOnce } from "./standalone-session-permission"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, resolve } from "node:path"
 import { ConversationUsage } from "../src/conversation/usage"
@@ -119,6 +120,7 @@ export interface StandaloneSessionAdmission {
   /** Never claims an unowned store or admits a missing request. */
   replay(input: unknown): Promise<Response>
   cancel: ConversationDeliveryControls["cancel"]
+  approveOnce(id: string): Promise<Response>
   /** Authorizes only tool calls inside the assistant response to the active dispatched prompt. */
   activeToolOwner(call: unknown): Promise<StandaloneToolOwner | undefined>
   recordNativeCreate: ReturnType<typeof createStandaloneNativeLifecycle>["recordNativeCreate"]
@@ -477,18 +479,14 @@ async function createSessionHost(
 
   const budgetOptions = {
     conversationID: options.conversationID,
-    storage,
-    store,
-    settings: () => settings,
+    storage, store, settings: () => settings,
     jobs,
     beforeDispatch: options.beforeDispatch,
   }
   const budgetReservations = new ConversationBudgetReservations(budgetOptions)
   const observer = options.observation ? createStandaloneSessionObserver({
     conversationID: options.conversationID,
-    storage,
-    store,
-    settings,
+    storage, store, settings,
     client: options.observation.client,
     verifyWorkspace: options.observation.verifyWorkspace,
     guards: {
@@ -684,6 +682,7 @@ async function createSessionHost(
     providerDispatch: provider.current,
     recordNativeCreate: nativeLifecycle.recordNativeCreate,
     discoverNativeCreate: nativeLifecycle.discoverNativeCreate,
+    approveOnce: id => admissions.withLock(() => approveOnce(handle, options, id, () => !state.closed, reservedDispatchBlocked)),
     cancel: id => admissions.withLock(() => handle.transaction(tx => cancelWaiting(tx, id), () => !state.closed, fence))
       .finally(() => { if (!state.closed) void scanWakes("sweep").catch(() => {}) }),
     async replay(input) {

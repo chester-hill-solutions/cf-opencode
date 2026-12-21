@@ -11,6 +11,70 @@ import { ConversationStore } from "../src/state"
 import type { TurnRecord } from "../src/turns"
 import { input, sessionRequest } from "./fixtures/fetch-session"
 import { accepted, launch, token } from "./fixtures/port-host"
+import { exerciseQueuedCancellation } from "./fixtures/queued-cancel-conformance"
+
+test("private Fetch: control-only queued cancellation survives restart without dispatch or spend", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "submit")
+    let scope = host.scopes[0]
+    if (!scope) throw new Error("Missing cancellation fixture scope")
+    const tenant = scope.tenant
+    const conversationID = scope.address
+    const developerToken = token(tenant)
+    const readerToken = scope.binding.readerToken ?? ""
+    const controlToken = scope.binding.controlToken ?? ""
+    const activeHost = () => {
+      if (!host) throw new Error("Cancellation fixture is closed")
+      return host
+    }
+    const activeScope = () => {
+      const current = activeHost().scopes.find(item => item.tenant === tenant)
+      if (!current) throw new Error("Missing reopened cancellation scope")
+      return current
+    }
+    const result = await exerciseQueuedCancellation({
+      identity: { host: "bun", tenant, conversationID },
+      developerToken, readerToken, controlToken,
+      submit: () => activeHost().fetch(sessionRequest(tenant, developerToken, "messages", { body: input })),
+      cancel: (turnID, credential) => activeHost().fetch(sessionRequest(tenant, credential,
+        `turns/${turnID}/cancel`, { body: {} })),
+      inspect: async turnID => {
+        const current = activeScope()
+        scope = current
+        const state = await new ConversationStore(current.actor.storage).get()
+        const jobs = await current.actor.transaction(tx => standaloneSessionJobs(tx).pending())
+        const inventory = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+        const accountingRows = [...inventory].filter(([key, value]) => {
+          if (!/^(usage|reservation)(:|-)/.test(key)) return false
+          if (value && typeof value === "object" && "conversationID" in value) {
+            return value.conversationID === current.address
+          }
+          return key.includes(current.address)
+        }).length
+        const prompts = await Bun.file(accepted(directory, current.tenant)).exists()
+          ? (await readFile(accepted(directory, current.tenant), "utf8")).trim().split("\n").filter(Boolean).length : 0
+        return {
+          turnState: state.turns?.find(turn => turn.id === turnID)?.state,
+          queueTurnIDs: (state.queue ?? []).flatMap(entry => entry.turnID ? [entry.turnID] : []),
+          admissionWake: jobs.some(job => job.kind === "admission:retry"),
+          accountingRows,
+          providerPrompts: prompts,
+        }
+      },
+      async restart() {
+        await activeHost().close()
+        host = await launch(directory, "submit")
+      },
+    })
+    expect(result.identity).toEqual({ host: "bun", tenant, conversationID })
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 async function interrupt(directory: string, mode: "submit" | "interrupt") {
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install",

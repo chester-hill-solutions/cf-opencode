@@ -90,7 +90,13 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
         }),
       },
     }
-    return { tenant, actor, address, ledger, binding: { agent, localName, developerToken: token(tenant), session } }
+    return {
+      tenant, actor, address, ledger,
+      binding: {
+        agent, localName, developerToken: token(tenant), readerToken: crypto.randomUUID(),
+        controlToken: crypto.randomUUID(), session,
+      },
+    }
   }))
   const host = await openStandaloneFetch({ origin, settings, bindings: scopes.map(scope => scope.binding) })
   return {

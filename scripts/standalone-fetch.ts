@@ -16,6 +16,8 @@ interface Binding {
   readerToken?: string
   /** Optional queue-only credential. Submission and read tokens never imply control. */
   controlToken?: string
+  /** Separate opt-in credential for a single live permission decision. */
+  permissionToken?: string
   session: SessionBinding
 }
 
@@ -53,7 +55,7 @@ async function message(request: Request, send: (input: unknown) => Promise<Respo
 }
 
 function bind(binding: Binding, settings: Host["settings"]) {
-  const { agent, localName, developerToken, readerToken, controlToken } = binding
+  const { agent, localName, developerToken, readerToken, controlToken, permissionToken } = binding
   const key = conversationKey(agent, localName)
   const authority = settings.get(agentSettingsName(agent))
   if (!authority || !localName || !KEY_PATTERN.test(key) || isBranchConversation(key)) throw new Error("Invalid conversation binding")
@@ -64,8 +66,9 @@ function bind(binding: Binding, settings: Host["settings"]) {
   const developerLimit = principalLimit()
   const readerLimit = principalLimit()
   const controlLimit = principalLimit()
+  const permissionLimit = principalLimit()
   return {
-    key, developerToken, readerToken, controlToken,
+    key, developerToken, readerToken, controlToken, permissionToken,
     async open() {
       const actor = await openFetchHost(binding.session, key, authority)
       return {
@@ -74,6 +77,7 @@ function bind(binding: Binding, settings: Host["settings"]) {
         event: actor.event,
         async dispatch(request: Request, suffix: string[]) {
           const bearer = request.headers.get("authorization")
+          if (permissionToken && bearerAuthorized(bearer, permissionToken)) return permissionRequest(request, suffix, actor.approveOnce, permissionLimit)
           if (controlToken && bearerAuthorized(bearer, controlToken)) {
             return controlLimit() ? cancelRequest(request, suffix, actor.cancel) : rateLimitExceeded()
           }
@@ -92,6 +96,18 @@ function bind(binding: Binding, settings: Host["settings"]) {
   }
 }
 
+async function permissionRequest(request: Request, suffix: string[], approve: (id: string) => Promise<Response>, limit: () => boolean) {
+  if (!limit()) return rateLimitExceeded()
+  if (request.method !== "POST" || suffix.length !== 2 || suffix[0] !== "permissions") return denied(403)
+  const id = safeDecode(suffix[1] ?? "")
+  if (!id) return denied(404)
+  const bounded = await boundApiRequest(request)
+  if (bounded instanceof Response) return bounded
+  const body = await parseObjectJson(bounded)
+  if (!body.ok || body.value.decision !== "once" || Object.keys(body.value).length !== 1) return denied(400)
+  return approve(id)
+}
+
 function cancelRequest(request: Request, suffix: string[], cancel: (id: string) => Promise<Response>) {
   if (request.method !== "POST" || suffix.length !== 3 || suffix[0] !== "turns" || suffix[2] !== "cancel") return denied(403)
   const id = safeDecode(suffix[1] ?? "")
@@ -101,12 +117,13 @@ function cancelRequest(request: Request, suffix: string[], cancel: (id: string) 
 function validate(bindings: ReturnType<typeof bind>[]) {
   const tokens = new Set<string>()
   const keys = new Set<string>()
-  for (const { key, developerToken, readerToken, controlToken } of bindings) {
+  for (const { key, developerToken, readerToken, controlToken, permissionToken } of bindings) {
     if (keys.has(key)) throw new Error("Duplicate conversation")
     keys.add(key)
     const credentials = [developerToken]
     if (readerToken !== undefined) credentials.push(readerToken)
     if (controlToken !== undefined) credentials.push(controlToken)
+    if (permissionToken !== undefined) credentials.push(permissionToken)
     for (const token of credentials) {
       if (!token || tokens.has(token)) throw new Error("Missing or duplicate credential")
       tokens.add(token)

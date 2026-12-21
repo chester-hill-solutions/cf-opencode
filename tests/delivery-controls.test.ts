@@ -69,6 +69,7 @@ function harness(options: {
       calls.push(["schedule"])
       if (options.scheduleError) throw new Error("durable schedule unavailable")
     },
+    cancelAdmission: async () => { calls.push(["cancel-admission"]) },
     event: async (event) => { calls.push(["event", event]) },
   })
   const setup = async () => {
@@ -202,6 +203,7 @@ describe("ConversationDeliveryControls", () => {
       steer: async () => {},
       interrupt: async () => { h.calls.push(["interrupt-again"]) },
       schedule: async () => {},
+      cancelAdmission: async () => {},
       event: async () => {},
     })
     const repeated = await recreated.stop()

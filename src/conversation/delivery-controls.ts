@@ -40,6 +40,8 @@ export interface ConversationDeliveryControlsOptions {
   steer(sessionID: string, text: string, messageID?: string): Promise<void>
   interrupt(sessionID: string): Promise<void>
   schedule(): Promise<void>
+  /** Remove an admission wake when cancellation empties the queue. */
+  cancelAdmission(): Promise<void>
   event(event: ConversationEvent): Promise<void>
 }
 
@@ -217,8 +219,9 @@ export class ConversationDeliveryControls {
       return await this.options.storage.transaction(async () => {
         const removed = await this.options.store.cancelQueuedTurn(turnID)
         if (removed === "not_queued") return { ok: false, status: 409, error: "cannot_target" }
-        if (removed === "removed_head" && (await this.options.store.get()).queue?.length) {
-          await this.options.schedule()
+        if (removed === "removed_head") {
+          if ((await this.options.store.get()).queue?.length) await this.options.schedule()
+          else await this.options.cancelAdmission()
         }
         return { ok: true, queuedCleared: true }
       })
