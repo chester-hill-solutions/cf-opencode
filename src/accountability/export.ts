@@ -1,6 +1,7 @@
 import { bundleDigest, canonicalJson, compareCodeUnits, recordsByteLength, recordsDigest, utf8ByteLength } from "./canonical"
 import { AccountabilityExportError } from "./errors"
-import { isComplete, deriveUnknowns, expectedSourceStatus } from "./redact"
+import { isComplete, deriveUnknowns, expectedSourceStatus, isoFromMs } from "./redact"
+import { permissionDecisionReceiptSchema } from "./permission-receipts"
 import {
   projectCheck, projectObjectiveLinks, projectPermissionDecisions, projectPublication,
   projectRepositoryBinding, projectReviewEvidence, projectTurns,
@@ -146,6 +147,24 @@ function missingSettings(input: AccountabilityExportInput, range: TimeRange): Ac
   return gaps
 }
 
+const expiredDecisionTime = permissionDecisionReceiptSchema.pick({ conversationID: true, decidedAt: true })
+
+function observedExpiry(input: AccountabilityExportInput, range: TimeRange) {
+  if (range.from === null || range.to === null) return { matched: false, invalid: false }
+  const times = snapshotCollection(input.conversation.expiredDecisionTimes)
+  let invalid = times.invalid
+  let matched = false
+  for (const time of times.items) {
+    const parsed = expiredDecisionTime.safeParse(time)
+    const at = parsed.success && isoFromMs(parsed.data.decidedAt)
+    if (!parsed.success || !at) invalid = true
+    else if (parsed.data.conversationID === input.scope.accountingConversationID && withinBounds(at, range.from, range.to)) {
+      matched = true
+    }
+  }
+  return { matched, invalid }
+}
+
 function buildGaps(
   input: AccountabilityExportInput,
   range: TimeRange,
@@ -155,6 +174,10 @@ function buildGaps(
   const gaps = missingSettings(input, range)
   gaps.push(...missingConversationEvidence(input, range))
   gaps.push(...filteredEvidence(records, range))
+  const expiry = observedExpiry(input, range)
+  if (expiry.matched) {
+    gaps.push({ source: "conversation", kind: "not_recorded", reasonCode: "permission_receipts_expired", ...range })
+  }
   const conversationUnavailable = Array.isArray(input.conversation.unavailable) ? input.conversation.unavailable : []
   const settingsUnavailable = Array.isArray(input.settings.unavailable) ? input.settings.unavailable : []
   const conversationTruncated = Array.isArray(input.conversation.truncated) ? input.conversation.truncated : []
@@ -165,7 +188,14 @@ function buildGaps(
   pushGapList({ gaps, source: "settings", kind: "source_unavailable", reasonCodes: settingsUnavailable.map((entry) => entry.reasonCode), range })
   pushGapList({ gaps, source: "conversation", kind: "truncated", reasonCodes: conversationTruncated, range })
   pushGapList({ gaps, source: "settings", kind: "truncated", reasonCodes: settingsTruncated, range })
-  if (counts.conversation > 0) {
+  gaps.push(...invalidSourceGaps(counts, expiry.invalid, range))
+  if (gaps.length > 64) throw new AccountabilityExportError("bounds_exceeded")
+  return gaps
+}
+
+function invalidSourceGaps(counts: InvalidCounts, invalidExpiry: boolean, range: TimeRange): AccountabilityGap[] {
+  const gaps: AccountabilityGap[] = []
+  if (counts.conversation > 0 || invalidExpiry) {
     gaps.push({ source: "conversation", kind: "invalid_source_record", reasonCode: "conversation_source_record_invalid", from: range.from, to: range.to })
   }
   if (counts.settings > 0) {
@@ -174,7 +204,6 @@ function buildGaps(
   if (counts.objective > 0) {
     gaps.push({ source: "objective", kind: "invalid_source_record", reasonCode: "objective_source_record_invalid", from: range.from, to: range.to })
   }
-  if (gaps.length > 64) throw new AccountabilityExportError("bounds_exceeded")
   return gaps
 }
 
