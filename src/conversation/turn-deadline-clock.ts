@@ -188,7 +188,7 @@ export async function currentClock(tx: KeyValueStorage, binding: TurnDeadlineBin
   if (!state || !parsed.success || !ownsClock(state, parsed.data, binding)) return undefined
   const clock = parsed.data
   try {
-    if (!consistentHistory(clock, state.sessionID)) return undefined
+    if (!consistentHistory(clock, state)) return undefined
     // Validate the persisted effective thresholds without consulting current settings or adding defaults.
     const { stopAfterMs: maxActiveMs, wallAfterMs: maxWallMs } = clock.policy
     const policy = resolveTurnDeadline({ enabled: true, maxActiveMs, maxWallMs }, clock.policy)
@@ -298,7 +298,11 @@ export async function advanceTurnDeadlineClock(
 
 // Rebuild the union from the complete dispatch-local prefix. Retain closed IDs
 // too: a repeated opening at a later sequence must not earn a second pause.
-function waitCounts(changes: z.infer<typeof waitChange>[]) {
+function replayWaits(clock: TurnDeadlineClock, state: ConversationState, changes: z.infer<typeof waitChange>[]) {
+  let replayed: TurnDeadlineClock = {
+    ...clock, waiting: undefined, version: 0, previousNowMs: clock.runStartedAt,
+    completedWaitMs: 0, openQuestions: 0, openApprovals: 0,
+  }
   const requests = new Map<string, "approval" | "question" | "closed">()
   let previous = 0
   let openQuestions = 0
@@ -311,20 +315,26 @@ function waitCounts(changes: z.infer<typeof waitChange>[]) {
     requests.set(requestID, opening ? kind : "closed")
     if (kind === "question") openQuestions += opening ? 1 : -1
     else openApprovals += opening ? 1 : -1
+    const preview = previewTurnDeadline(state, atMs, replayed)
+    if (!preview) throw new RangeError("Invalid wait dispatch")
+    replayed = nextClock(replayed, {
+      complete: true, version: replayed.version + 1, atMs, openQuestions, openApprovals,
+    }, preview.due === "stop")
   }
-  return { openQuestions, openApprovals }
+  return replayed
 }
 
-function consistentHistory(clock: TurnDeadlineClock, sessionID?: string) {
+function consistentHistory(clock: TurnDeadlineClock, state: ConversationState) {
   const { history } = clock
   // Once lifecycle receipts have been used, their absence is evidence loss,
   // not a legacy sample-only clock. Keep that distinction across eviction.
   if (!history) return clock.waitHistoryVersion === undefined
   const { changes } = history
-  const counts = waitCounts(changes)
-  return history.sessionID === sessionID && changes.length === clock.version &&
-    (changes[0]?.atMs ?? -1) >= clock.runStartedAt && changes.at(-1)?.atMs === clock.previousNowMs &&
-    counts.openQuestions === clock.openQuestions && counts.openApprovals === clock.openApprovals
+  const rebuilt = replayWaits(clock, state, changes)
+  return history.sessionID === state.sessionID && rebuilt.version === clock.version &&
+    rebuilt.previousNowMs === clock.previousNowMs && rebuilt.completedWaitMs === clock.completedWaitMs &&
+    rebuilt.waiting?.sinceMs === clock.waiting?.sinceMs &&
+    rebuilt.openQuestions === clock.openQuestions && rebuilt.openApprovals === clock.openApprovals
 }
 
 function nextHistory(clock: TurnDeadlineClock, receipt: z.infer<typeof waitReceipt>) {
@@ -347,10 +357,7 @@ export async function recordTurnWait(storage: ConversationTransactionStorage, in
     const { clock, state } = current
     const history = nextHistory(clock, receipt)
     if (!history) return clock
-    const preview = previewTurnDeadline(state, receipt.atMs, clock)
-    if (!preview) return undefined
-    const sample = { complete: true as const, version: receipt.sequence, atMs: receipt.atMs, ...waitCounts(history.changes) }
-    const next = { ...nextClock(clock, sample, preview.due === "stop"), waitHistoryVersion: 1 as const, history }
+    const next = { ...replayWaits(clock, state, history.changes), waitHistoryVersion: 1 as const, history }
     await tx.put(TURN_DEADLINE_CLOCK_KEY, next)
     return next
   })

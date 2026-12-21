@@ -10,7 +10,7 @@ import { A1, B1, AUTH_ORIGIN, browserEnv, browserLogin, conversation, matrixDb, 
 import { env, runInDurableObject } from "cloudflare:test"
 import { afterEach, expect, it } from "vitest"
 import type { Conversation } from "../src/conversation"
-import { ConversationBudgetReservations, type ConversationBudgetReservationsOptions } from "../src/conversation/budget-reservations"
+import { interrupted, reservations } from "./helpers/deadline-interruption"
 import type { ConversationScheduler } from "../src/conversation/scheduler"
 import {
   advanceTurnDeadlineClock as advance, bindTurnDeadlineClock as bind, loadTurnDeadlineClock as load,
@@ -30,7 +30,6 @@ const deadlinePolicy = {
 const expectedPolicy = { warnAfterMs: null, steerAfterMs: 60, stopAfterMs: 80, wallAfterMs: 150 }
 const fresh = () => env.CONVERSATION.getByName(name)
 const scheduler = (instance: Conversation) => Reflect.get(instance, "scheduler") as ConversationScheduler
-const reservations = (instance: Conversation) => Reflect.get(instance, "budgetReservations") as ConversationBudgetReservations
 let name: string
 
 afterEach(async () => {
@@ -73,27 +72,6 @@ function jobs(storage: DurableObjectStorage) {
 }
 
 // Faults bracket the real transaction. Keep the fixture's scheduler and storage intact.
-function interrupted(instance: Conversation, fault: "rollback" | "lost-ack") {
-  const options = Reflect.get(reservations(instance), "options") as ConversationBudgetReservationsOptions
-  const original = options.storage
-  let staged: unknown
-  const budget = new ConversationBudgetReservations({
-    ...options,
-    storage: {
-      get: k => original.get(k), put: (k, v) => original.put(k, v), delete: k => original.delete(k),
-      async transaction(run) {
-        await original.transaction(async txn => {
-          await run(txn)
-          staged = await txn.get(key)
-          if (fault === "rollback") throw new Error("synthetic rollback")
-        })
-        throw new Error("synthetic lost acknowledgement")
-      },
-    },
-  })
-  return { budget, staged: () => staged }
-}
-
 it("accepts only plain trusted dispatch policy fields before binding", () => {
   expect(resolveDispatchDeadline()).toBeNull()
   expect(resolveDispatchDeadline({ admin: { enabled: false } })).toBeNull()
@@ -482,9 +460,14 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     }
     expect(await recordTurnWait(storage, { ...event, sessionID: "session-b" })).toBeUndefined()
     expect(await recordTurnWait(storage, { ...event, dispatch: { ...binding, reservationID: "old" } })).toBeUndefined()
+    const original = await load(storage, binding)
+    const rollback = interrupted(instance, "rollback")
+    await expect(recordTurnWait(rollback.storage, event)).rejects.toThrow("synthetic rollback")
+    expect(rollback.staged()).toMatchObject({ version: 1, openApprovals: 1 })
+    expect(await load(storage, binding)).toEqual(original)
     expect(await recordTurnWait(storage, event)).toMatchObject({ version: 1, openApprovals: 1 })
     const question = { ...event, requestID: "form", kind: "question", sequence: 2, atMs: event.atMs + 2 }
-    expect(await recordTurnWait(storage, question)).toMatchObject({ version: 2, openQuestions: 1 })
+    await expect(recordTurnWait(interrupted(instance, "lost-ack").storage, question)).rejects.toThrow("lost acknowledgement")
     return { event, question }
   })
   await expect(runInDurableObject(fresh(), (_, state) => state.abort())).rejects.toThrow(/called abort/i)
@@ -492,9 +475,13 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     const { event, question } = first
     const close = { ...event, sequence: 3, action: "close", atMs: event.atMs + 4 }
     const before = await load(storage, event.dispatch)
+    expect(before).toMatchObject({ version: 2, openQuestions: 1 })
+    expect(await recordTurnWait(storage, question)).toEqual(before)
     await storage.put(key, { ...before, history: { sessionID: event.sessionID, changes: before?.history?.changes.slice(1) } })
     expect(await load(storage, event.dispatch)).toBeUndefined()
     expect(await recordTurnWait(storage, close)).toBeUndefined()
+    await storage.put(key, { ...before, waiting: { ...before?.waiting, sinceMs: question.atMs } })
+    expect(await load(storage, event.dispatch)).toBeUndefined()
     await storage.put(key, before)
     expect(await recordTurnWait(storage, event)).toEqual(before)
     for (const bad of [{ sequence: 4 }, { sequence: 2 }, { action: "open" }, { requestID: "missing" },
@@ -510,6 +497,11 @@ it("records only ordered dispatch receipts and recovers overlapping waits after 
     expect(await recordTurnWait(storage, finish)).toEqual(done)
     await expect(recordTurnWait(storage, { ...event, sequence: 5, atMs: finish.atMs })).rejects.toThrow()
 
+    for (const completedWaitMs of [8, 10]) {
+      await storage.put(key, { ...done, completedWaitMs })
+      expect(await load(storage, event.dispatch)).toBeUndefined()
+      expect(await recordTurnWait(storage, finish)).toBeUndefined()
+    }
     const { history: _lost, ...incomplete } = done
     await storage.put(key, incomplete)
     expect(await load(storage, event.dispatch)).toBeUndefined()
