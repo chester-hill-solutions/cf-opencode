@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { evidenceMatrix } from "../workflows/matrix"
 import { inventory } from "../workflows/check"
 import { corpus, fresh, validate, type Host, type Run } from "./contract"
 
@@ -69,22 +70,38 @@ async function invoke(host: Host, run: Run) {
 }
 
 export async function paired() {
-  const scope = coverage(inventory())
+  const source = inventory()
+  const scope = coverage(source)
+  const matched = await evidenceMatrix(source)
+  const matchedEvidenceAdmission = {
+    protocol: matched.protocol,
+    status: matched.matched.status,
+    reason: matched.matched.reason,
+    independentNativeQualification: matched.matched.independentNativeQualification,
+  }
   const run = fresh()
   const hosts = []
   for (const host of ["worker", "bun"] as const) {
     const start = performance.now()
     const outcome = await invoke(host, run)
-    hosts.push({ ...outcome, elapsedMs: Math.ceil(performance.now() - start) })
+    hosts.push({
+      ...outcome,
+      elapsedMs: Math.ceil(performance.now() - start),
+      elapsedBoundary: "child launch through receipt validation; includes host startup",
+      resourceBoundary: "child process maxRSS from Bun spawnSync; excludes descendants; null when unavailable",
+    })
   }
-  return { scope, hosts, scopedPass: hosts.length === 2 && hosts.every(item => item.passed) }
+  return { scope, hosts, scopedPass: hosts.length === 2 && hosts.every(item => item.passed), matchedEvidenceAdmission }
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  const header = { schema: "scoped-conformance/v1", profile: "scoped-edit-pr-smoke", command, ...limits }
+  const header = {
+    schema: "scoped-conformance/v2", profile: "scoped-edit-pr-smoke", command, ...limits,
+  }
   if (args.length === 1 && args[0] === "--qualify") {
-    console.log(JSON.stringify({ ...header, profile: "full", command: command + " --qualify", status: "blocked",
+    const matched = await evidenceMatrix(inventory())
+    console.log(JSON.stringify({ ...header, matchedEvidenceAdmission: matched.matched, profile: "full", command: command + " --qualify", status: "blocked",
       blocker: "Requires #475, #469 and full #482 coverage. The scoped edit smoke cannot qualify either host." }))
     process.exit(1)
   }

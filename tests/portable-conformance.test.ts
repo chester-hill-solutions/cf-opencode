@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import { inventory } from "../bench/hybrid/workflows/check"
+import { read } from "../bench/hybrid/workflows/discover"
+import { evidenceMatrix } from "../bench/hybrid/workflows/matrix"
 import { coverage } from "../bench/hybrid/conformance/run"
 import { challenge, corpus, expected, fresh, marker, validate } from "../bench/hybrid/conformance/contract"
 
@@ -41,6 +43,21 @@ test("correct input still fails when the effect, durable bytes or access checks 
   }
 })
 
+test("a host receipt cannot omit or alter the paired fault trace", async () => {
+  const run = fresh()
+  const receipt = await expected(run, "worker")
+  for (const faults of [
+    undefined,
+    { ...receipt.faults, callbackReleasedAfterRestart: false },
+    { ...receipt.faults, duplicateRequestReplayed: false },
+  ]) {
+    await expect(validate(run, "worker", marker + JSON.stringify({ ...receipt, faults })))
+      .rejects.toThrow("host receipt")
+  }
+  await expect(validate(run, "worker", marker + JSON.stringify({ ...receipt, trace: receipt.trace.slice(1) })))
+    .rejects.toThrow("host receipt")
+})
+
 test("qualification stays blocked and unsupported CLI modes never run the default profile", () => {
   const invoke = (arg: string) => Bun.spawnSync({
     cmd: [process.execPath, "--no-env-file", "--no-install", "bench/hybrid/conformance/run.ts", arg],
@@ -55,4 +72,19 @@ test("qualification stays blocked and unsupported CLI modes never run the defaul
   const typo = invoke("--qualfy")
   expect(typo.exitCode).toBe(2)
   expect(typo.stderr.toString()).toContain("Usage:")
+})
+
+test("the actual frozen #468 protocol and digest keep local conformance out of matched evidence", async () => {
+  const matrix = await evidenceMatrix(inventory())
+  expect(matrix.protocol).toMatchObject({ status: "not-measured", executionEligible: false })
+  expect(matrix.matched).toMatchObject({
+    status: "blocked",
+    allNative: "blocked",
+    hybrid: "blocked",
+    independentNativeQualification: "not-assessed",
+  })
+  expect(matrix.matched.schedule.every(row => row.matchedRows === 0 && row.status === "blocked")).toBe(true)
+  await expect(evidenceMatrix(inventory(), path =>
+    path === "bench/hybrid/acceptance.json" ? "{}" : read(path),
+  )).rejects.toThrow("Review changed #468 acceptance protocol")
 })

@@ -8,39 +8,53 @@ bun --no-env-file --no-install bench/hybrid/conformance/run.ts
 bun test tests/portable-conformance.test.ts
 ```
 
-The first command emits one JSON report and exits successfully only if both hosts pass.
+The first command emits a `scoped-conformance/v2` JSON report and exits
+successfully only if both hosts pass. V2 is not interchangeable with the
+earlier immediate-ack-loss receipt.
 The second checks the evidence parser, workflow bindings and CLI refusals.
 To isolate a Worker failure, run `bun run test:workers test/portable-conformance.test.ts`.
 That creates a fresh case without emitting a paired receipt. For Bun failures check
 SQLite availability and writable temporary storage. Fix the failure and rerun both hosts.
 Each launcher has a temporary home, a restricted environment and a 90 second timeout.
 The scenario rejects global fetch calls. This does not provide network isolation.
-The report omits child logs and raw inputs. Per-host elapsed time includes startup.
-`peakRSSBytes` reports Bun's child resource measurement when available, not a
-simultaneous total for the process tree.
+The report omits child logs and raw inputs. Per-host elapsed time includes
+startup and ends at receipt validation. `peakRSSBytes` is Bun's child-process
+maxRSS measurement when available; it excludes descendants and is not a
+simultaneous total for the process tree. Treat both as bounded local fixture
+observations, not #468 matched performance measurements.
 
 ## What a pass proves
 
 The #482 inventory must map both `tool:workspace_edit_files` and
 `tool:workspace_edit_result` to the current scoped files workflow. The report
 lists disabled and proposed workflows and counts other workflows outside this case.
-Each run hashes the frozen `edit-ack-loss-v1` input with fresh, independent
+Each run hashes the versioned `edit-delayed-ack-reconnect-v2` input with fresh, independent
 operation and base revision IDs. The pairing command requires exactly one receipt
 from each designated backend matching that run and the expected outcome.
 
-Both hosts register the workspace tools plugin, issue one synthetic edit through
-the Stow workspace functions, then lose the committed response and the immediate
-inspection. Recovery must find one pending intent after restart, inspect the
-original candidate, and replay the original result without publishing another
-head or writing another object. Changing the input must fail. Changing only
-the operation or only the session must deny receipt access. A second restart
-checks the durable receipt, revision parent, head and SHA-256 of the stored bytes.
+Both hosts register the workspace tools plugin and commit one synthetic edit.
+The callback is held across a host restart and its acknowledgement is then
+dropped. The immediate inspection acknowledgement is also dropped. The stale Bun handle must refuse the save after close. The Worker stub reopens and returns `unknown`. Both paths must preserve the original pending receipt. Recovery
+must find one pending intent, inspect the original candidate and replay the
+same result without another edit, head publication or recovery write. Changing
+the input must fail. Changing only the operation or only the session must deny
+receipt access. A second restart checks the durable receipt, revision parent,
+head and SHA-256 of the stored bytes. The paired receipt requires an explicit
+trace for delayed callback, restart, duplicate replay, reconnect and inspection
+acknowledgement loss on each host.
 
 * Local workerd uses Durable Object storage with eviction and local R2 objects.
 * A separate Bun process closes and reopens the standalone SQLite ledger and a
   second file-backed SQLite object **fixture** with conditional writes.
 
 ## Qualification is blocked
+
+The report reads the existing #468 evidence matrix and frozen protocol digest.
+That matrix rejects a changed/stale protocol source, keeps the all-native and
+hybrid profiles separate from this workerd/Bun conformance pair, and retains
+zero matched rows while the protocol says `not-measured` and
+`executionEligible: false`. It does not treat this smoke as a matched
+measurement.
 
 `bun --no-env-file --no-install bench/hybrid/conformance/run.ts --qualify`
 exits 1 until #475, #469 and full #482 coverage are available. Unknown options
