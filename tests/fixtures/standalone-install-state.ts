@@ -1,14 +1,68 @@
 import { expect } from "bun:test"
 import { createHash } from "node:crypto"
-import { lstat, readFile, readlink } from "node:fs/promises"
-import { join } from "node:path"
+import { lstat, readFile, readlink, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { openStandaloneConversationStorage } from "../../scripts/standalone-conversation-storage"
+import type { ReleaseSignature } from "../../scripts/standalone-install/attestation"
 import { verifyBundle, type BundleManifest } from "../../scripts/standalone-install/manifest"
+import type { ReleaseProvenance } from "../../scripts/standalone-install/release-documents"
 
 type FixtureBundle = { manifest: BundleManifest; manifestText: string }
 
 export function hash(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex")
+}
+
+export const fixtureVersion = "0.1.0"
+
+export async function releaseCli(args: string[], executable = process.execPath, installVersion = fixtureVersion) {
+  const child = Bun.spawn([
+    executable, "--no-env-file", "--define", "INSTALL_VERSION:" + JSON.stringify(installVersion),
+    "scripts/standalone-install/cli.ts", ...args,
+  ], { cwd: join(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe", env: {} })
+  const [exit, out, err] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ])
+  return { exit, out, err }
+}
+
+type SignedFixture = FixtureBundle & {
+  dir: string
+  signature: ReleaseSignature
+  provenance: ReleaseProvenance
+  notes: string
+}
+type CliResult = Awaited<ReturnType<typeof releaseCli>>
+
+export async function stageInstaller(root: string, bundle: SignedFixture, trust: string) {
+  const signature = join(dirname(root), bundle.signature.subjectDigest + ".sig.json")
+  await writeFile(signature, JSON.stringify(bundle.signature), { mode: 0o600 })
+  const args = [bundle.dir, signature, trust]
+  const executable = join(bundle.dir, "bin/aboiteau")
+  const releaseVersion = bundle.manifest.version
+  return {
+    async verify(keyId: string) {
+      const verified = await releaseCli(["verify", ...args], executable, releaseVersion)
+      expect(verified).toMatchObject({ exit: 0, err: "" })
+      expect(JSON.parse(verified.out)).toMatchObject({
+        ok: true, version: releaseVersion, keyId, subjectDigest: hash(bundle.manifestText),
+        payloadDigest: bundle.provenance.integrity.payload.digest, notesSha256: hash(bundle.notes),
+      })
+    },
+    install: () => releaseCli(["install", root, ...args], executable, releaseVersion),
+  }
+}
+
+export function expectInstalled(result: CliResult, installedVersion: string, changed: boolean) {
+  expect(result).toMatchObject({ exit: 0, err: "" })
+  expect(JSON.parse(result.out)).toMatchObject({ ok: true, version: installedVersion, changed })
+}
+
+export function expectRefusal(result: CliResult, reason: string) {
+  expect(result).toMatchObject({ exit: 1, out: "" })
+  expect(JSON.parse(result.err)).toEqual({
+    ok: false, error: "Check command arguments, verified bundle, private state and listener availability.", reason,
+  })
 }
 
 export async function seedState(root: string) {
