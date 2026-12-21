@@ -103,7 +103,7 @@ export function qualificationLedger(
 // Compare private witnesses in memory. A failed comparison must not dump a
 // bearer, conversation key, prompt, response body or Settings inventory.
 export async function qualifyReconnect({
-  queued, current, owner, prompts, phase, inventory, peer, replay, retry, status,
+  queued, current, owner, prompts, phase, inventory, peer, replay, retry, status, events,
 }: {
   queued: TurnRecord
   current: TurnRecord | undefined
@@ -115,6 +115,7 @@ export async function qualifyReconnect({
   replay: Response
   retry: Response
   status: Response
+  events: Response
 }) {
   if (!current?.sessionID) throw new Error("Missing dispatched session")
   await verifyQueuedIdentity(queued, current, owner, prompts)
@@ -122,7 +123,28 @@ export async function qualifyReconnect({
   if (![401, 403, 404].includes(peer.status)) throw new Error("Peer read was not denied")
   await verifyReplayedReceipts(queued.id, replay, retry)
   await verifyPublicStatus(queued.id, phase, status)
+  const reconnectText = await verifyReconnect(events)
   qualificationLedger(inventory, owner, phase, current.sessionID)
+  return reconnectText
+}
+
+async function verifyReconnect(events: Response) {
+  if (!events.ok || events.headers.get("content-type") !== "text/event-stream" || !events.body) {
+    throw new Error("Authenticated event reconnect failed")
+  }
+  const reader = events.body.getReader()
+  let text = ""
+  try {
+    for (let index = 0; index < 16; index++) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      text += new TextDecoder().decode(chunk.value)
+      if (text.includes(": connected")) return text
+    }
+    throw new Error("Authenticated event stream did not reconnect")
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
 }
 
 async function verifyPublicStatus(id: string, phase: Phase, status: Response) {

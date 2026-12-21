@@ -9,7 +9,7 @@ import { assertNoAccountingWrite, qualifyReconnect } from "../test/helpers/quali
 import type { ReleaseUsageInput } from "../src/settings-reservations"
 import { ConversationStore } from "../src/state"
 import type { TurnRecord } from "../src/turns"
-import { input, responseReader, sessionRequest } from "./fixtures/fetch-session"
+import { input, sessionRequest } from "./fixtures/fetch-session"
 import { accepted, launch, token } from "./fixtures/port-host"
 
 async function interrupt(directory: string, mode: "submit" | "interrupt") {
@@ -20,19 +20,6 @@ async function interrupt(directory: string, mode: "submit" | "interrupt") {
     await child.exited
     expect(child.signalCode).toBe("SIGKILL")
   } finally { clearTimeout(timeout) }
-}
-
-async function reconnect(events: Response) {
-  const stream = responseReader(events)
-  let text = ""
-  try {
-    while (!text.includes(": connected")) {
-      const chunk = await stream.read()
-      if (chunk.done) throw new Error("Missing reconnect")
-      text += new TextDecoder().decode(chunk.value)
-    }
-  } finally { await stream.cancel() }
-  return text
 }
 
 type Scope = Awaited<ReturnType<typeof launch>>["scopes"][number]
@@ -110,13 +97,13 @@ for (const mode of ["settle", "unknown"] as const) {
         })
         const [replay, retry, events] = await Promise.all([send("messages/replay", input), send("messages", input), send("events"), late])
         const prompts = (await readFile(accepted(directory, tenant), "utf8")).trim().split("\n")
-        await qualifyReconnect({
+        const text = await qualifyReconnect({
           queued: turn, current: currentTurn, owner, prompts, phase, inventory, peer, replay, retry,
           status: await send("turns/" + turn.id),
+          events,
         })
         expect(await delayed).toBe("stale")
         assertNoAccountingWrite(inventory, await rows())
-        const text = await reconnect(events)
         expect(text).not.toContain(other + " final")
         if (mode === "settle") {
           expect(text.match(/event: settled/g)).toHaveLength(1)
