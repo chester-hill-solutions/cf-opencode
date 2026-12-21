@@ -2,8 +2,34 @@ import { expect } from "bun:test"
 import { RuntimeUseGate } from "../../src/conversation/runtime-gate"
 import { disposableSupervisor } from "../../scripts/standalone-disposable-supervisor"
 import { readPodmanCapabilities, readRootlessWorkload } from "../../scripts/standalone-podman-discovery"
-import { verifyLimits, withOfflineImage } from "../standalone-podman-fixture"
+import { observeRootlessPodmanContainment, verifyLimits, withOfflineImage } from "../standalone-podman-fixture"
 import { fixture, health, turn } from "./standalone-idle"
+
+type PodmanOutputReader = { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> }
+
+async function readLine(reader: PodmanOutputReader, label: string, timeoutMs = 2500) {
+  let output = ""
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      (async () => {
+        const decoder = new TextDecoder()
+        while (!output.endsWith("\n")) {
+          const chunk = await reader.read()
+          if (chunk.done || !chunk.value || output.length + chunk.value.length > 256) throw new Error(`Missing ${label}`)
+          output += decoder.decode(chunk.value)
+        }
+        return output
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting for ${label}`))
+          void reader.cancel().catch(() => {})
+        }, timeoutMs)
+      }),
+    ])
+  } finally { if (timer) clearTimeout(timer) }
+}
 
 export async function observeOwnedExit() {
   const host = await readPodmanCapabilities()
@@ -29,6 +55,13 @@ export async function observeOwnedExit() {
         output += decoder.decode(chunk.value)
       }
       verifyLimits(executionID, output.trim())
+      // No descendant is created until the exact original limit readback passes.
+      child.stdin.write(`spawn:${executionID}\n`)
+      await child.stdin.flush()
+      const descendant = /^descendant:([1-9][0-9]*):1\n$/.exec(await readLine(reader, "synthetic descendant confirmation"))
+      if (!descendant || Number(descendant[1]) <= 1) throw new Error("Missing direct descendant in the private PID namespace")
+      const containmentEmpty = await observeRootlessPodmanContainment(containerID)
+      if (await containmentEmpty()) throw new Error("Podman cgroup unexpectedly empty while both members are live")
       const [running] = await inspect()
       if (!running || running.status !== "running") throw new Error("Missing running workload")
       const identity = { executionID, imageDigest, generation, containerID, startedAt: running.startedAt }
@@ -38,17 +71,23 @@ export async function observeOwnedExit() {
         current: () => true, quiescent: () => child.exitCode === null && requests === 0,
         workload: {
           disposable: true, identity, inspect,
-          exited: child.exited.then(code => { if (code !== 0) throw new Error("Attach failed") }),
+          exited: (async () => {
+            const code = await child.exited
+            if (code !== 0) throw new Error("Attach failed")
+            // Podman reporting PID 1 exited is insufficient: the original host
+            // cgroup must independently be empty or removed before this resolves.
+            const deadline = performance.now() + 2000
+            while (performance.now() < deadline) {
+              if (await containmentEmpty()) return
+              await Bun.sleep(20)
+            }
+            throw new Error("Podman cgroup remained populated after creator exit")
+          })(),
           async requestExit() {
             requests++
             child.stdin.write(`exit:${executionID}\n`)
             await child.stdin.flush()
-            let ack = ""
-            while (!ack.endsWith("\n")) {
-              const chunk = await reader.read()
-              if (chunk.done || ack.length > 128) throw new Error("Missing exit acknowledgement")
-              ack += decoder.decode(chunk.value)
-            }
+            const ack = await readLine(reader, "exit acknowledgement")
             if (ack !== `accepted:${executionID}\n`) throw new Error("Wrong exit acknowledgement")
           },
         },
