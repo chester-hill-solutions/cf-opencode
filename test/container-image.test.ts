@@ -609,9 +609,7 @@ describe("isolated evented container image selection", () => {
           after: [...after.entries()],
           binding: await runtime.storage.get("containerImageVariant"),
         }
-      } finally {
-        restore()
-      }
+      } finally { restore() }
     })
 
     expect(result.binding).toBeUndefined()
