@@ -10,9 +10,8 @@ import {
   type WorkspaceRepositoryBinding,
   type WorkspaceRepositorySelection,
 } from "../workspace-repository"
-import { LEGACY_ALARM_MIGRATION_KEY, isFreshLegacyAlarmMigration } from "./job-state"
+import { LEGACY_ALARM_MIGRATION_KEY, isFreshLifecycleMetadata, isFreshLegacyAlarmMigration } from "./job-state"
 import {
-  isWorkspaceLifecycleMetadata,
   parseWorkspaceDiscardRecord,
   parseWorkspaceProfile,
   WORKSPACE_DISCARD_ALIAS_PREFIX,
@@ -117,7 +116,7 @@ function isTombstoneKey(key: string): boolean {
 }
 
 function isAllowedStorageMetadata(key: string, value: unknown): boolean {
-  return key === "state" || isEmbeddedSessionOwnerMetadata(key, value) || isWorkspaceLifecycleMetadata(key, value) || isRetainedPublicationMetadata(key, value) ||
+  return key === "state" || isFreshLifecycleMetadata(key, value) || isEmbeddedSessionOwnerMetadata(key, value) || isRetainedPublicationMetadata(key, value) ||
     (key === "conversationJobEpoch" && Number.isSafeInteger(value) && (value as number) > 0) ||
     (key === LEGACY_ALARM_MIGRATION_KEY && isFreshLegacyAlarmMigration(value))
 }
