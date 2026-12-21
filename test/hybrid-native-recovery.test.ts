@@ -1,5 +1,5 @@
 import type { ConversationWorkspaceCheckDispatcher } from "../src/conversation/workspace-check-dispatcher"
-import { checkerImage, checkerFiles, timeoutCheck, ambiguousStopCheck, checkCompletion, workCollector, verifyAmbiguousWorkFence, verifyWorkReceipt } from "./helpers/work-check-receipt"
+import { collectorLoss, checkerImage, checkerFiles, timeoutCheck, ambiguousStopCheck, checkCompletion, workCollector, verifyWorkFence, verifyWorkReceipt } from "./helpers/work-check-receipt"
 import { workspace, type Workspace } from "./helpers/hybrid-workspace"
 import type { Conversation } from "../src/conversation"
 import { TurnNativeChecks } from "../src/conversation/turn-native-check"
@@ -711,7 +711,7 @@ async function checkProgram(fault: "lost acknowledgement" | "revoke") {
   return { tools, stub, fixture, turnID }
 }
 
-it("Code Mode check reuses one collector attempt after eviction and a late completion cannot settle its successor", async () => {
+it.each(checkerImage ? [collectorLoss] : [false, true])("Code Mode check reuses one attempt after eviction and protects its successor (lost collector: %s)", async lost => {
   const { tools, stub, fixture, turnID } = await checkProgram("lost acknowledgement")
   const { inputRevision, collectorID } = fixture
   const code = `try { return await tools.native_check_start({revisionID:"${inputRevision}"}) } catch { return "no receipt" }`
@@ -748,7 +748,7 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
   // Evict with the durable claim outstanding, before a long external check
   // can let workerd retire the idle actor on its own.
   await evictDurableObject(stub)
-  const complete = await checkCompletion(claimed, source)
+  const complete = await checkCompletion(claimed, source, lost)
   const next = await runInDurableObject(stub, async (instance, { storage }) => {
     const { store, collector, dispatcher } = checkHost(instance, storage, fixture)
     expect((await collector("claim", claimRequest)).claim).toEqual(claimed)
@@ -757,11 +757,13 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     return before
   })
   const deliver = () => post(`attempts/${claimed.attemptID}/complete`, complete)
-  const accepted = await deliver()
-  expect(await deliver()).toEqual(accepted)
+  const accepted = complete ? (await deliver()).execution : await runInDurableObject(stub, (instance, { storage }) =>
+    checkHost(instance, storage, fixture).dispatcher.get(requestID))
+  if (complete) expect((await deliver()).execution).toEqual(accepted)
+  else expect(accepted).toMatchObject({ status: "claimed", receipt: null, cleanupReconciledAt: null })
   const verifyOwner = (held: boolean) => runInDurableObject(stub, async (instance, { storage }) => {
     const { port, store, dispatcher, collector, usage } = checkHost(instance, storage, fixture)
-    expect(await dispatcher.get(requestID)).toMatchObject({ status: "completed", attempt: { attemptID: claimed.attemptID } })
+    expect(await dispatcher.get(requestID)).toMatchObject({ status: lost ? "claimed" : "completed", attempt: { attemptID: claimed.attemptID } })
     await expect(port.wait(requestID, call.sessionID)).rejects.toThrow("WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT")
     expect(await store.get()).toEqual(next)
     expect((await collector("pending", {})).pending).toEqual(held ? [expect.objectContaining({ requestID, attemptID: claimed.attemptID })] : [])
@@ -769,17 +771,17 @@ it("Code Mode check reuses one collector attempt after eviction and a late compl
     expect(await usage.charge(turnID)).toEqual({ turnID, charge: { kind: "unknown", reason: "machine_pending" } })
     return usage.get(turnID)
   })
-  const before = await verifyOwner(ambiguousStopCheck)
-  if (ambiguousStopCheck) {
-    const proof = await verifyAmbiguousWorkFence(claimed, complete, accepted.execution, post)
+  const before = await verifyOwner(ambiguousStopCheck || lost)
+  if (ambiguousStopCheck || lost) {
+    const proof = await verifyWorkFence(claimed, complete, accepted, post)
     expect(await verifyOwner(false)).toEqual(before)
-    console.log("Linux Work fence", JSON.stringify({ ...proof, original: turnID, successor: next.turnID,
-      busyBeforeCleanup: true, releasedAfterCleanup: true, oldCompletionReplayPreservedSuccessor: true,
+    if (proof) console.log("Linux Work fence", JSON.stringify({ ...proof, original: turnID, successor: next.turnID,
+      busyBeforeCleanup: true, releasedAfterCleanup: true, oldCompletionReplayPreservedSuccessor: lost ? null : true,
       oldReconcileReplayPreservedSuccessor: true, usage: "pending", charge: "unknown", exitCode: null }))
   }
   await evictDurableObject(stub)
   await runInDurableObject(stub, (instance, { storage }) => { checkHost(instance, storage, fixture) })
-  await verifyWorkReceipt(stub, turnID, next.turnID, complete)
+  await verifyWorkReceipt(stub, { original: turnID, successor: next.turnID }, claimed, complete)
 }, 120000)
 
 it("denies escalation and interrupts a registered native result wait on operator revocation", async () => {

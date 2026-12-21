@@ -13,7 +13,8 @@ export const timeoutCheck = services.WORK_CHECK_CASE === "timeout" || services.W
 export const failedCheck = services.WORK_CHECK_CASE === "failed"
 export const cancelledCheck = services.WORK_CHECK_CASE === "cancelled"
 export const ambiguousStopCheck = services.WORK_CHECK_CASE === "ambiguous-stop"
-const interruptedCheck = timeoutCheck || cancelledCheck || ambiguousStopCheck
+export const collectorLoss = services.WORK_CHECK_CASE === "collector-loss"
+const interruptedCheck = timeoutCheck || cancelledCheck || collectorLoss
 export const checkerFiles: { path: string; data: string }[] = [
   { path: "receipt.test.ts", data: `import { test, expect } from "bun:test"
 test("selected revision", async () => {
@@ -29,7 +30,8 @@ test("selected revision", async () => {
   { path: "build-entry.js", data: 'export const commandMatrixBuild = "build-ok"\n' },
 ]
 
-export async function checkCompletion(claim: WorkspaceCheckCollectorClaim, source: unknown) {
+export async function checkCompletion(claim: WorkspaceCheckCollectorClaim, source: unknown, lost: boolean) {
+  if (!checkerImage && lost) return null
   if (!checkerImage) return completion(claim)
   if (!services.WORK_CHECK) throw new Error("Linux collector unavailable")
   const response = await services.WORK_CHECK.fetch("https://fixture/collect", {
@@ -37,11 +39,15 @@ export async function checkCompletion(claim: WorkspaceCheckCollectorClaim, sourc
   })
   if (!response.ok) throw new Error("Linux collection failed")
   const result = await response.json() as { completion: unknown }
+  if (lost) {
+    expect(result).toEqual({ requestID: claim.workspaceCheck.requestID, attemptID: claim.attemptID, lost: true })
+    return null
+  }
   return parseWorkspaceCheckCollectorCompletion(result.completion)
 }
 
 async function cleanupWorkReceipt(requestID: string, attemptID: string) {
-  if (!checkerImage || !ambiguousStopCheck || !services.WORK_CHECK) throw new Error("Linux ambiguous-stop cleanup is unavailable")
+  if (!checkerImage || (!ambiguousStopCheck && !collectorLoss) || !services.WORK_CHECK) throw new Error("Linux ambiguous-stop cleanup is unavailable")
   const response = await services.WORK_CHECK.fetch("https://fixture/cleanup", {
     method: "POST", body: JSON.stringify({ requestID, attemptID }),
   })
@@ -67,11 +73,11 @@ export function workCollector(conversationID: string, claim: { collectorID: stri
   }
 }
 
-export async function verifyAmbiguousWorkFence(claim: WorkspaceCheckCollectorClaim, complete: WorkspaceCheckCollectorCompletion,
+export async function verifyWorkFence(claim: WorkspaceCheckCollectorClaim, complete: WorkspaceCheckCollectorCompletion | null,
   accepted: unknown, post: ReturnType<typeof workCollector>) {
   const { conversationKey, collectorID, claimRequestID, imageID, attemptID } = claim
   const { requestID } = claim.workspaceCheck
-  expect(complete.receipt).toMatchObject({ outcome: "cleanup_unknown", cleanupConfirmed: false, exitCode: null })
+  if (complete) expect(complete.receipt).toMatchObject({ outcome: "cleanup_unknown", cleanupConfirmed: false, exitCode: null })
   const settings = env.SETTINGS.getByName("global")
   const url = "https://settings/check-collector-owner"
   const owner = async () => (await settings.fetch(url)).json<{ owner: unknown }>()
@@ -82,7 +88,7 @@ export async function verifyAmbiguousWorkFence(claim: WorkspaceCheckCollectorCla
   expect((await acquire()).status).toBe(409)
   expect(await owner()).toEqual(held)
 
-  const proof = await cleanupWorkReceipt(requestID, attemptID)
+  const proof = checkerImage ? await cleanupWorkReceipt(requestID, attemptID) : undefined
   expect(await owner()).toEqual(held)
   const route = `attempts/${attemptID}`
   const reconcile = () => post(route + "/reconcile", { collectorID, claimRequestID, attemptID, cleanupConfirmed: true })
@@ -92,27 +98,33 @@ export async function verifyAmbiguousWorkFence(claim: WorkspaceCheckCollectorCla
 
   // A late original callback cannot release the next claim in the same conversation.
   expect((await acquire()).status).toBe(200)
-  expect(await post(route + "/complete", complete)).toEqual(reconciled)
-  expect(await owner()).toEqual({ owner: successor })
+  if (complete) {
+    expect(await post(route + "/complete", complete)).toEqual(reconciled)
+    expect(await owner()).toEqual({ owner: successor })
+  }
   expect(await reconcile()).toEqual(reconciled)
   expect(await owner()).toEqual({ owner: successor })
   return proof
 }
 
-export async function verifyWorkReceipt(stub: DurableObjectStub, original: string, successor: string,
-  complete: WorkspaceCheckCollectorCompletion) {
+export async function verifyWorkReceipt(stub: DurableObjectStub, { original, successor }: { original: string; successor: string },
+  claim: WorkspaceCheckCollectorClaim, complete: WorkspaceCheckCollectorCompletion | null) {
   const read = async (id: string) => {
     const response = await stub.fetch(`https://fixture/turns/${id}`)
     expect(response.status).toBe(200)
     return (await response.json<{ turn: { workspaceCheck?: unknown } }>()).turn
   }
   const turn = await read(original)
-  const observed = workspaceCheckObservation(complete.receipt)
+  const { requestID, expectedBindingID, commitOID, target } = claim.workspaceCheck
+  const observed = complete ? workspaceCheckObservation(complete.receipt) : {
+    request: { requestID, bindingID: expectedBindingID, commitOID, ...(target ? { target } : {}) },
+    outcome: "unknown", exitCode: null, cleanup: "confirmed", streams: null, argv: "withheld", output: "redacted",
+  }
   expect(turn.workspaceCheck).toEqual(observed)
   expect(turn).toMatchObject({ accounting: { nativeExecution: { state: "pending" } } })
   expect(JSON.stringify(turn)).not.toContain("private-check-marker")
   expect((await read(successor)).workspaceCheck).toBeUndefined()
-  if (checkerImage) console.log("Linux Work receipt", JSON.stringify({ original, successor, attemptID: complete.attemptID,
+  if (checkerImage) console.log("Linux Work receipt", JSON.stringify({ original, successor, attemptID: claim.attemptID,
     requestID: observed.request.requestID, streams: observed.streams, outcome: observed.outcome, cleanup: observed.cleanup,
     exitCode: observed.exitCode, output: observed.output, nativeUsage: "pending" }))
 }

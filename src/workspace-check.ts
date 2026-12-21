@@ -63,8 +63,8 @@ export interface WorkspaceCheckLocalReceipt {
   machineExecution?: WorkspaceCheckMachineExecution
 }
 
-/** Safe Work-facing summary. Never includes argv, paths, raw logs, or digests. */
-export interface WorkspaceCheckObservation {
+/** Safe receipt-backed Work summary. Never includes argv, paths, raw logs, or digests. */
+export interface WorkspaceCheckReceiptObservation {
   request: { requestID: string; bindingID: string; commitOID: string; target?: "bound_base" }
   outcome: WorkspaceCheckLocalReceipt["outcome"]
   exitCode: number | null
@@ -74,16 +74,26 @@ export interface WorkspaceCheckObservation {
   output: "redacted"
 }
 
+/** A reconciled claimed attempt has cleanup proof but no receipt or result. */
+export interface WorkspaceCheckUnknownObservation extends Pick<WorkspaceCheckReceiptObservation, "request" | "argv" | "output"> {
+  outcome: "unknown"
+  exitCode: null
+  cleanup: "confirmed"
+  streams: null
+}
+
+/** Discriminated safe Work observation; receipt projections keep their shape. */
+export type WorkspaceCheckObservation = WorkspaceCheckReceiptObservation | WorkspaceCheckUnknownObservation
+
+function observedRequest({ requestID, expectedBindingID, commitOID, target }: WorkspaceCheckRequest) {
+  return { requestID, bindingID: expectedBindingID, commitOID, ...(target ? { target } : {}) }
+}
+
 /** Project an untrusted receipt to an explicit, allowlisted Work observation. */
-export function workspaceCheckObservation(value: unknown): WorkspaceCheckObservation {
+export function workspaceCheckObservation(value: unknown): WorkspaceCheckReceiptObservation {
   const receipt = parseWorkspaceCheckLocalReceipt(value)
   return {
-    request: {
-      requestID: receipt.request.requestID,
-      bindingID: receipt.request.expectedBindingID,
-      commitOID: receipt.request.commitOID,
-      ...(receipt.request.target ? { target: receipt.request.target } : {}),
-    },
+    request: observedRequest(receipt.request),
     outcome: receipt.outcome,
     exitCode: receipt.exitCode,
     cleanup: receipt.cleanupConfirmed ? "confirmed" : "unknown",
@@ -91,6 +101,21 @@ export function workspaceCheckObservation(value: unknown): WorkspaceCheckObserva
       stdout: { bytes: receipt.logs.stdout.bytes, capturedBytes: receipt.logs.stdout.capturedBytes, truncated: receipt.logs.stdout.truncated },
       stderr: { bytes: receipt.logs.stderr.bytes, capturedBytes: receipt.logs.stderr.capturedBytes, truncated: receipt.logs.stderr.truncated },
     },
+    argv: "withheld",
+    output: "redacted",
+  }
+}
+
+/** Project only a validated, exported intent; this is not a receipt or execution claim. */
+export function workspaceCheckUnknownObservation(value: unknown): WorkspaceCheckUnknownObservation {
+  const intent = parseWorkspaceCheckIntent(value)
+  if (intent.status !== "exported" || !intent.source) return invalid()
+  return {
+    request: observedRequest(intent),
+    outcome: "unknown",
+    exitCode: null,
+    cleanup: "confirmed",
+    streams: null,
     argv: "withheld",
     output: "redacted",
   }

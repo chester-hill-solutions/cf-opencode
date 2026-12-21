@@ -299,6 +299,20 @@ describe("operator-controlled evented runtime upgrade", () => {
     expect(runtime.calls.some((entry) => entry.includes("/api/session") && entry.endsWith("/prompt"))).toBe(false)
   })
 
+  it("refuses a stale expectedPlanID before checkpointing an unchanged target", async () => {
+    const key = "C1:runtime-upgrade-stale-plan"
+    const { runtime } = await setup(key)
+    const preview = await (await call(key, "GET")).json() as { planID: string }
+    const expectedPlanID = (preview.planID.startsWith("0") ? "1" : "0") + preview.planID.slice(1)
+    const response = await call(key, "POST", { expectedPlanID })
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ error: "runtime upgrade plan changed; review a fresh preview" })
+    expect(runtime.calls.some((entry) => entry.includes("/checkpoint"))).toBe(false)
+    expect(runtime.destroys).toBe(0)
+    expect(runtime.starts).toBe(0)
+    expect((await storedState(key)).pending).toBeUndefined()
+  })
+
   it("does not destroy the old runtime when the configured target drifts after preview", async () => {
     const key = "C1:runtime-upgrade-target-drift"
     const { runtime } = await setup(key)
