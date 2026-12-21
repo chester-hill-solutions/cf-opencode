@@ -1,5 +1,6 @@
+import { openHostScope } from "./standalone-host-storage"
 import {
-  openStandaloneConversationStorage, type StandaloneConversationStorage, type StandaloneConversationTransaction,
+  type StandaloneConversationStorage, type StandaloneConversationTransaction,
 } from "./standalone-conversation-storage"
 
 // A disposable scope is terminal even after a clean exit. A lost reply or
@@ -19,8 +20,8 @@ export function admissionActive({ fence, scopeID }: StandaloneConversationStorag
   return admissions.get(fence)?.has(scopeID) === true
 }
 
-export async function openAdmissionStorage(directory: string, scope: string): Promise<StandaloneConversationStorage> {
-  const handle = await openStandaloneConversationStorage(directory, scope)
+export async function openAdmissionStorage(directory: string, scope: string, owner?: object): Promise<StandaloneConversationStorage> {
+  const handle = await openHostScope(directory, scope, owner)
   const scopes = admissions.get(handle.fence) ?? new Set<string>()
   if (scopes.has(scope)) {
     await handle.close()

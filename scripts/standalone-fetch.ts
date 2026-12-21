@@ -14,6 +14,8 @@ interface Binding {
   localName: string
   developerToken: string
   readerToken?: string
+  /** Optional queue-only credential. Submission and read tokens never imply control. */
+  controlToken?: string
   session: SessionBinding
 }
 
@@ -51,7 +53,7 @@ async function message(request: Request, send: (input: unknown) => Promise<Respo
 }
 
 function bind(binding: Binding, settings: Host["settings"]) {
-  const { agent, localName, developerToken, readerToken } = binding
+  const { agent, localName, developerToken, readerToken, controlToken } = binding
   const key = conversationKey(agent, localName)
   const authority = settings.get(agentSettingsName(agent))
   if (!authority || !localName || !KEY_PATTERN.test(key) || isBranchConversation(key)) throw new Error("Invalid conversation binding")
@@ -61,8 +63,9 @@ function bind(binding: Binding, settings: Host["settings"]) {
   }
   const developerLimit = principalLimit()
   const readerLimit = principalLimit()
+  const controlLimit = principalLimit()
   return {
-    key, developerToken, readerToken,
+    key, developerToken, readerToken, controlToken,
     async open() {
       const actor = await openFetchHost(binding.session, key, authority)
       return {
@@ -71,6 +74,9 @@ function bind(binding: Binding, settings: Host["settings"]) {
         event: actor.event,
         async dispatch(request: Request, suffix: string[]) {
           const bearer = request.headers.get("authorization")
+          if (controlToken && bearerAuthorized(bearer, controlToken)) {
+            return controlLimit() ? cancelRequest(request, suffix, actor.cancel) : rateLimitExceeded()
+          }
           const developer = bearerAuthorized(bearer, developerToken)
           if (!developer && !(readerToken && bearerAuthorized(bearer, readerToken))) return denied(401)
           if (!(developer ? developerLimit : readerLimit)()) return rateLimitExceeded()
@@ -86,13 +92,22 @@ function bind(binding: Binding, settings: Host["settings"]) {
   }
 }
 
+function cancelRequest(request: Request, suffix: string[], cancel: (id: string) => Promise<Response>) {
+  if (request.method !== "POST" || suffix.length !== 3 || suffix[0] !== "turns" || suffix[2] !== "cancel") return denied(403)
+  const id = safeDecode(suffix[1] ?? "")
+  return id ? cancel(id) : denied(404)
+}
+
 function validate(bindings: ReturnType<typeof bind>[]) {
   const tokens = new Set<string>()
   const keys = new Set<string>()
-  for (const { key, developerToken, readerToken } of bindings) {
+  for (const { key, developerToken, readerToken, controlToken } of bindings) {
     if (keys.has(key)) throw new Error("Duplicate conversation")
     keys.add(key)
-    for (const token of readerToken === undefined ? [developerToken] : [developerToken, readerToken]) {
+    const credentials = [developerToken]
+    if (readerToken !== undefined) credentials.push(readerToken)
+    if (controlToken !== undefined) credentials.push(controlToken)
+    for (const token of credentials) {
       if (!token || tokens.has(token)) throw new Error("Missing or duplicate credential")
       tokens.add(token)
     }

@@ -145,7 +145,7 @@ export function queueAcceptedReceipt(
 
 /** Cancel exactly one waiting entry or request interruption of a running turn. */
 export async function cancelTurn(
-  delivery: ConversationDeliveryControls,
+  delivery: Pick<ConversationDeliveryControls, "cancel">,
   turnID: string,
   options: { storage?: KeyValueStorage; caller?: TrustedCaller } = {},
 ): Promise<Response> {
