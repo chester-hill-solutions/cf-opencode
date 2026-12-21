@@ -12,6 +12,7 @@ import {
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "../tests/accountability-receipt-recovery"
+import { verifyReceiptRetention, writeRetentionReceipts } from "../tests/accountability-receipt-retention"
 import {
   ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS,
 } from "../src/repository-inspection"
@@ -136,6 +137,13 @@ async function seedPending(runtime: DurableObjectState) {
 }
 
 describe("permission decision receipts", () => {
+  it("exports the default retained decisions across eviction and the 30-day cutoff", async () => {
+    const stub = env.CONVERSATION.getByName("C1:accountability-receipt-retention")
+    const rows = await runInDurableObject(stub, (_instance, runtime) => writeRetentionReceipts(runtime.storage))
+    await evictDurableObject(stub)
+    await runInDurableObject(stub, (_instance, runtime) => verifyReceiptRetention(runtime.storage, rows))
+  })
+
   it("recovers an unavailable receipt on a fresh export after Durable Object eviction", async () => {
     const stub = env.CONVERSATION.getByName("C1:accountability-receipt-recovery")
     const prior = await runInDurableObject(stub, (_instance, runtime) => exportWithUnavailableReceipts(runtime.storage))
