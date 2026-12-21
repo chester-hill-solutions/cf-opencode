@@ -13,7 +13,7 @@ type Ledger = Awaited<ReturnType<typeof openStandaloneWorkspaceLedger>>
 
 const engine = 'ledger-eio'
 if (process.pid !== 1 || process.cwd() !== '/work' || Bun.version !== '1.4.5') throw new Error('Guest only')
-const match = /\boracle=(ledger-eio),(seed|precommit|read-precommit|barrier|read-barrier),([a-f0-9]{32})\b/.exec(readFileSync('/proc/cmdline', 'utf8'))
+const match = /\boracle=(ledger-eio),(seed|precommit|read-precommit|barrier|read-barrier|fresh|read-fresh),([a-f0-9]{32})\b/.exec(readFileSync('/proc/cmdline', 'utf8'))
 if (!match) throw new Error('Missing ledger EIO oracle')
 const [, profile, phase, token] = match
 if (profile !== engine) throw new Error('Wrong ledger EIO profile')
@@ -274,9 +274,27 @@ async function readBarrier() {
   report('READ', { operation: 'read-barrier', state, replay, stateAfter })
 }
 
+// A fresh operation after reopening must survive its own reset. Preserve
+// whichever complete state the outside observer saw for the uncertain pair.
+async function fresh() {
+  prepareMachine()
+  const ledger = await openStandaloneWorkspaceLedger(root)
+  if (phase === 'read-fresh') report('READ', { operation: phase, state: await snapshot(ledger) })
+  const before = await snapshot(ledger)
+  if (!isDeepStrictEqual(before, baseline) && !isDeepStrictEqual(before, { ...baseline, ...barrierPair })) {
+    throw new Error('Unexpected ledger contents before fresh write')
+  }
+  const pair = { 'receipt/op-4': 'receipt-4', 'wake/op-4': 'wake-4' }
+  await ledger.transaction(async transaction => {
+    for (const [key, value] of Object.entries(pair)) await transaction.put(key, value)
+  })
+  report('ACK', { operation: 'op-4', before, pair })
+}
+
 if (phase === 'seed') await seed()
 else if (phase === 'precommit') await precommit()
 else if (phase === 'read-precommit') await readPrecommit()
 else if (phase === 'barrier') await barrier()
 else if (phase === 'read-barrier') await readBarrier()
+else if (phase === 'fresh' || phase === 'read-fresh') await fresh()
 else throw new Error('Unknown ledger EIO phase')
