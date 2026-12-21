@@ -45,10 +45,11 @@ async function retainedExport(storage: PermissionDecisionTransactionStorage, now
   assert.deepEqual(conversation.decisionReceipts, expected)
   const fixture = accountabilityFixture()
   const scope = { ...fixture.scope, contentMode: "metadata" as const }
-  const envelope = await exportAccountabilityBundle({
+  const input = {
     scope, conversation, now, exportID: ACCOUNTABILITY_EXPORT_ID,
     settings: { policy: fixture.settings.policy, usageRows: [], usageSources: [], retirements: [], reconciliations: [] },
-  })
+  }
+  const envelope = await exportAccountabilityBundle(input)
   const verified = await verifyAccountabilityBundle(envelope, { expected: scope, canaries: [action] })
   assert(verified.ok)
   assert.equal(verified.manifest.filters.from, null)
@@ -67,7 +68,7 @@ async function retainedExport(storage: PermissionDecisionTransactionStorage, now
     assert.equal(payload.action, null)
     assert.deepEqual(redactions?.map(entry => entry.field), ["payload.action"])
   }
-  return envelope
+  return { input, envelope }
 }
 
 export async function verifyReceiptRetention(
@@ -75,12 +76,24 @@ export async function verifyReceiptRetention(
 ) {
   assert.deepEqual(await storedRows(storage), rows)
   const retained = rows.map(([, row]) => row)
-  const initial = await retainedExport(storage, decidedAt(65), retained)
+  const { envelope: initial } = await retainedExport(storage, decidedAt(65), retained)
   const original = canonicalJson(initial)
   // Read-only snapshots filter by age without pruning the physical rows.
   const cutoff = decidedAt(65) + 30 * 86_400_000
   await retainedExport(storage, cutoff - 1, retained.slice(-1))
-  await retainedExport(storage, cutoff, retained.slice(-1))
+  const { input, envelope } = await retainedExport(storage, cutoff, retained.slice(-1))
+  // Reuse the same read, including the policy timestamp and every observed decision in the range.
+  const range = { from: new Date(ACCOUNTABILITY_T0).toISOString(), to: new Date(decidedAt(65)).toISOString() }
+  const scope = { ...input.scope, ...range }
+  const ranged = await exportAccountabilityBundle({ ...input, scope })
+  const verified = await verifyAccountabilityBundle(ranged, { expected: scope, canaries: [action] })
+  assert(verified.ok)
+  assert.equal(verified.manifest.complete, false)
+  assert.deepEqual(verified.manifest.gaps, [{
+    source: "conversation", kind: "not_recorded", reasonCode: "permission_receipts_expired", ...range,
+  }])
+  assert.equal(ranged.bundle.sources.find(entry => entry.source === "conversation")?.status, "partial")
+  assert.deepEqual(ranged.records, envelope.records)
   await retainedExport(storage, cutoff + 1, [])
   assert.equal(canonicalJson(initial), original)
   assert.deepEqual(await storedRows(storage), rows)

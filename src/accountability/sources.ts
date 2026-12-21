@@ -42,9 +42,13 @@ export interface AccountabilityCheckSource {
   execution?: WorkspaceCheckExecution
 }
 
+type ExpiredDecisionTime = Pick<PermissionDecisionReceipt, "conversationID" | "decidedAt">
+
 export interface AccountabilityConversationSnapshot {
   state: ConversationState
   decisionReceipts?: PermissionDecisionReceipt[]
+  /** Observed at read time for later range checks. Never projected as records. */
+  expiredDecisionTimes?: ExpiredDecisionTime[]
   checks?: AccountabilityCheckSource[]
   publications?: PublicationReceipt[]
   reviewEvidence?: ReviewEvidenceRecord[]
@@ -134,21 +138,29 @@ async function readPermissionReceipts(input: {
   unavailable: Array<{ source: "conversation" | "objective"; reasonCode: string }>
   invalid: { count: number }
   truncated: string[]
-  expectedConversationID?: string
-}): Promise<PermissionDecisionReceipt[]> {
+  expectedConversationID: string | undefined
+}): Promise<Pick<AccountabilityConversationSnapshot, "decisionReceipts" | "expiredDecisionTimes">> {
   try {
+    const expiredDecisionTimes: ExpiredDecisionTime[] = []
+    const { expectedConversationID } = input
     const scan = await scanPermissionDecisionReceipts(input.storage, {
       now: input.now, limit: SNAPSHOT_LIMIT, maxScanRows: SNAPSHOT_LIMIT,
+      onExpired(conversationID, decidedAt) {
+        if (expectedConversationID === undefined || conversationID === expectedConversationID) {
+          expiredDecisionTimes.push({ conversationID, decidedAt })
+        }
+      },
     })
     input.invalid.count += scan.invalid
     if (scan.truncated > 0) markTruncated(input.truncated, "permission_receipts_truncated")
-    if (!input.expectedConversationID) return scan.receipts
-    const matched = scan.receipts.filter((receipt) => receipt.conversationID === input.expectedConversationID)
-    input.invalid.count += scan.receipts.length - matched.length
-    return matched
+    const decisionReceipts = expectedConversationID
+      ? scan.receipts.filter(receipt => receipt.conversationID === expectedConversationID)
+      : scan.receipts
+    input.invalid.count += scan.receipts.length - decisionReceipts.length
+    return { decisionReceipts, ...(expiredDecisionTimes.length ? { expiredDecisionTimes } : {}) }
   } catch {
     input.unavailable.push({ source: "conversation", reasonCode: "permission_receipts_unavailable" })
-    return []
+    return { decisionReceipts: [] }
   }
 }
 
@@ -311,14 +323,14 @@ export async function readConversationAccountabilitySource(
   const invalid = { count: 0 }
   const truncated: string[] = []
   const context: ConversationReaderContext = { storage, unavailable, invalid, truncated }
-  const [decisionReceipts, checks, publications, reviewEvidence] = await Promise.all([
-    readPermissionReceipts({ storage, now, unavailable, invalid, truncated, ...(options.accountingConversationID ? { expectedConversationID: options.accountingConversationID } : {}) }),
+  const [decisions, checks, publications, reviewEvidence] = await Promise.all([
+    readPermissionReceipts({ storage, now, unavailable, invalid, truncated, expectedConversationID: options.accountingConversationID }),
     readCheckSources(context),
     readPublications(context),
     readReviewEvidence(context),
   ])
   return {
-    state, decisionReceipts, checks, publications, reviewEvidence,
+    state, ...decisions, checks, publications, reviewEvidence,
     ...(options.readAt ? { readAt: options.readAt } : {}),
     ...(unavailable.length ? { unavailable } : {}),
     ...(invalid.count ? { invalidRecords: invalid.count } : {}),
