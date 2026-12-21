@@ -77,6 +77,7 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     startup: owner.startup,
     message: owner.message,
     replay: owner.replay,
+    approveOnce: owner.approveOnce,
     cancel: (id: string) => cancelTurn(owner, id),
     status: (id: string) => read(() => handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id))),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),

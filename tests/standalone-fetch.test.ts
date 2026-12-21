@@ -22,7 +22,7 @@ const writer = (tenant: string) => "developer-" + tenant
 const reader = (tenant: string) => "reader-" + tenant
 const pending = async () => false
 
-async function fixture(controlToken?: string, maintenance = pending) {
+async function fixture(controlToken?: string, maintenance = pending, permission?: (path: string) => Response | Promise<Response>) {
   const directory = await mkdtemp(join(tmpdir(), "fetch-session-"))
   await provisionStandaloneConversationStorage(directory)
   const settings = new Map<string, SettingsHandle>()
@@ -46,6 +46,7 @@ async function fixture(controlToken?: string, maintenance = pending) {
   }
   const finished = new Set<string>()
   const bindings = tenants.map(tenant => ({
+    permissionToken: permission && tenant === "default" ? "once-only" : undefined,
     controlToken: tenant === "default" ? controlToken : undefined,
     agent: agent(tenant), localName, developerToken: writer(tenant), readerToken: reader(tenant),
     session: {
@@ -53,6 +54,7 @@ async function fixture(controlToken?: string, maintenance = pending) {
       observation: {
         client: () => makeClient(async url => {
           const path = new URL(url instanceof Request ? url.url : url).pathname
+          if (permission && path.includes("/permission")) return permission(path)
           if (path.endsWith("/permission")) return Response.json({ data: [] })
           const done = finished.has(tenant)
           const messages = [
@@ -176,6 +178,81 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
     }))
     expect(host.prompts.sort()).toEqual(before.map(entry => "msg_" + entry.reservation).sort())
   } finally { await host.close() }
+})
+
+test("a lost once-only permission reply stays fenced through restart", async () => {
+  const request = { id: "req_pending", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
+  let replies = 0
+  let live = { ...request, action: "other" }
+  const host = await fixture("cancel-only", pending, path => {
+    if (path.endsWith("/permission")) return Response.json({ data: [request] })
+    if (path.endsWith("/req_pending")) return Response.json({ data: live })
+    if (path.endsWith("/req_pending/reply")) replies++
+    throw new Error("Lost acknowledgement")
+  })
+  try {
+    const decide = (token = "once-only", decision = "once") => host.fetch(sessionRequest("default", token,
+      "permissions/req_pending", { body: { decision } }))
+    expect((await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))).ok).toBe(true)
+    const handle = host.store(address("default"))
+    await observeOnRestart(host)
+    const store = new ConversationStore(handle.storage)
+    expect(await store.peekPermission(request.id)).toBe(request.sessionID)
+    for (const token of [writer("default"), reader("default"), "cancel-only"]) expect((await decide(token)).ok).toBe(false)
+    expect((await decide("once-only", "always")).status).toBe(400)
+    expect((await decide()).status).toBe(409)
+    expect(replies).toBe(0)
+    for (const mismatch of [{ resources: ["different"] }, { sessionID: "ses_other" }, { id: "req_other" }]) {
+      live = { ...request, ...mismatch }
+      expect((await decide()).status).toBe(409)
+    }
+    expect(replies).toBe(0)
+    live = request
+    expect((await decide()).status).toBe(503)
+    expect(replies).toBe(1)
+    await host.restart()
+    expect((await decide()).status).toBe(503)
+    expect(replies).toBe(1)
+    const receipts = await handle.transaction(tx => tx.list({ prefix: "permissionDecision:" }))
+    expect([...receipts.values()]).toMatchObject([{ requestID: request.id, outcome: "unknown", decision: "allow_once" }])
+  } finally { await host.close() }
+})
+
+test("restart while permission delivery is unresolved reconstructs one unknown receipt and refuses late success", async () => {
+  const request = { id: "req_interrupted", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
+  const started = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  let replies = 0
+  const host = await fixture(undefined, pending, path => {
+    if (path.endsWith("/permission")) return Response.json({ data: [request] })
+    if (path.endsWith("/req_interrupted")) return Response.json({ data: request })
+    if (!path.endsWith("/req_interrupted/reply")) throw new Error("Unexpected permission request")
+    replies++
+    started.resolve()
+    return response.promise
+  })
+  try {
+    const decide = () => host.fetch(sessionRequest("default", "once-only", "permissions/req_interrupted", { body: { decision: "once" } }))
+    expect((await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))).ok).toBe(true)
+    await observeOnRestart(host)
+    const original = decide()
+    await Promise.race([started.promise, original.then(() => { throw new Error("Reply never dispatched") })])
+    const handle = host.store(address("default"))
+    const receipts = () => handle.transaction(tx => tx.list({ prefix: "permissionDecision:" }))
+    expect((await receipts()).size).toBe(0)
+    await host.restart()
+    const recovered = await receipts()
+    expect([...recovered.values()]).toMatchObject([{ requestID: request.id, outcome: "unknown", decision: "allow_once" }])
+    response.resolve(new Response(null, { status: 204 }))
+    expect((await original).status).toBe(503)
+    expect((await decide()).status).toBe(503)
+    await host.restart()
+    expect(await receipts()).toEqual(recovered)
+    expect(replies).toBe(1)
+  } finally {
+    response.resolve(new Response(null, { status: 204 }))
+    await host.close()
+  }
 })
 
 test("a scoped queue control can remove only the waiting turn, preserving the active hold across restart", async () => {

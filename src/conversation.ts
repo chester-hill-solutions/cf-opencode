@@ -223,8 +223,7 @@ export class Conversation extends DurableObject<Env> {
     this.recoveryActions = this.createRecoveryActions()
     this.controlPlane = new ConversationControlPlane({
       conversationID: ctx.id.toString(),
-      storage: ctx.storage,
-      store: this.store,
+      storage: ctx.storage, store: this.store,
       withClient: this.host.use,
       withWarmClient: this.host.warm,
       withAdmissionLock: (task) => this.admissions.withLock(task),
@@ -475,6 +474,7 @@ export class Conversation extends DurableObject<Env> {
         await this.host.warm(client => client.session.interrupt({ sessionID, resume: false }, { signal: AbortSignal.timeout(15_000) }))
       },
       schedule: async () => scheduleDeliveryJobs(await this.store.get(), this.scheduler, POLL_MS),
+      cancelAdmission: () => this.scheduler.cancel("admission:retry"),
       event: (event) => this.deliver(event, { slack: false }),
     })
     this.memoryShadow = memoryShadowFor(ctx.storage, env, { conversationID: ctx.id.toString() + ":memory-shadow", settings: { fetch: (input, init) => this.settingsDO.fetch(input, init) } })

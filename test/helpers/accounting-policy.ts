@@ -19,8 +19,58 @@ export const accountingPolicyConfig = [
   },
 ]
 
-export function accountingRuntime(messages: (promptID: string) => UsageLogMessage[], fault?: "lose-reply" | "refuse-session") {
+type FixturePermission = {
+  id: string
+  sessionID: string
+  action: string
+  resources: string[]
+  approved: () => boolean
+  onReply: (decision: unknown) => void
+}
+
+function permissionRoute(route: string, request: Request, permission: FixturePermission | undefined, action: (kind: "get" | "reply") => void) {
+  if (route === "/api/session/ses_1/permission") {
+    return Response.json({ data: permission && !permission.approved() ? [{
+      id: permission.id, action: permission.action, resources: permission.resources,
+    }] : [] })
+  }
+  if (!permission || !route.startsWith(`/api/session/ses_1/permission/${permission.id}`)) return undefined
+  if (route.endsWith("/reply")) return request.json<{ decision?: unknown }>().then(({ decision }) => {
+    action("reply")
+    permission.onReply(decision)
+    return new Response(null, { status: 204 })
+  })
+  if (route === `/api/session/ses_1/permission/${permission.id}`) {
+    action("get")
+    return Response.json({ data: permission })
+  }
+  return undefined
+}
+
+function runtimeResponse(route: string, request: Request, fixture: {
+  context: () => UsageLogMessage[]
+  fault?: "lose-reply" | "refuse-session"
+  prompts: string[]
+}) {
+  const { context, fault, prompts } = fixture
+  switch (route) {
+    case "/checkpoint":
+    case "/api/session/ses_1/model": return new Response(null, { status: 204 })
+    case "/api/session/ses_1/prompt": return request.json<{ id: string }>().then(({ id }) => {
+      prompts.push(id)
+      if (fault === "lose-reply") throw new Error("Lost prompt acknowledgement")
+      return Response.json({ data: {} })
+    })
+    case "/api/session/ses_1/context": return Response.json({ data: context() })
+    case "/api/experimental/session/ses_1/log": return usageLogResponse(request, "ses_1", context())
+    default: return Response.json({ data: [] })
+  }
+}
+
+export function accountingRuntime(messages: (promptID: string) => UsageLogMessage[], fault?: "lose-reply" | "refuse-session", permission?: FixturePermission) {
   const prompts: string[] = []
+  let liveGets = 0
+  let replies = 0
   const context = () => prompts[0] ? messages(prompts[0]) : []
   const fixed = new Map<string, unknown>([
     ["/status", { initialized: true }], ["/start", accountingPolicyStart], ["/configure", { ok: true }],
@@ -32,17 +82,12 @@ export function accountingRuntime(messages: (promptID: string) => UsageLogMessag
     const route = new URL(req.url).pathname
     if (fault === "refuse-session" && route === "/api/session") throw new Error("offline runtime unavailable")
     if (fixed.has(route)) return Response.json(fixed.get(route))
-    switch (route) {
-      case "/checkpoint":
-      case "/api/session/ses_1/model": return new Response(null, { status: 204 })
-      case "/api/session/ses_1/prompt":
-        prompts.push((await req.json<{ id: string }>()).id)
-        if (fault === "lose-reply") throw new Error("Lost prompt acknowledgement")
-        return Response.json({ data: {} })
-      case "/api/session/ses_1/context": return Response.json({ data: context() })
-      case "/api/experimental/session/ses_1/log": return usageLogResponse(request, "ses_1", context())
-      default: return Response.json({ data: [] })
-    }
+    const permissionResponse = await permissionRoute(route, req, permission, kind => {
+      if (kind === "reply") replies++
+      else liveGets++
+    })
+    if (permissionResponse) return permissionResponse
+    return runtimeResponse(route, req, { context, fault, prompts })
   } })
-  return { transport, prompts, count: () => prompts.length }
+  return { transport, prompts, count: () => prompts.length, liveGets: () => liveGets, replies: () => replies }
 }

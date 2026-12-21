@@ -72,21 +72,31 @@ export async function rejectionRefusal(
 
 /** Caller holds the same admission lock as stop. A lost reply is not proof
  * of non-dispatch, even if the runtime still presents the permission. */
-async function dispatchFenced(
+async function claimDispatch(
   storage: KeyValueStorage, target: Target,
   refusal: () => Promise<"unknown" | "blocked" | undefined>,
-  send: () => Promise<unknown>,
-): Promise<"sent" | "blocked" | "unknown"> {
+): Promise<{ key: string } | "blocked" | "unknown"> {
   const refused = await refusal()
   if (refused) return refused
   const key = approvalKey(target.sessionID, target.requestID)
   await storage.put(key, "dispatching")
+  return { key }
+}
+
+export function claimApproval(storage: KeyValueStorage, state: ConversationState, target: Target) {
+  return claimDispatch(storage, target, () => approvalRefusal(storage, state, target))
+}
+
+async function dispatchFenced(storage: KeyValueStorage, pending: ReturnType<typeof claimDispatch>,
+  send: () => Promise<unknown>): Promise<"sent" | "blocked" | "unknown"> {
+  const claim = await pending
+  if (typeof claim === "string") return claim
   try {
     await send()
   } catch {
     return "unknown"
   }
-  await storage.delete(key)
+  await storage.delete(claim.key)
   return "sent"
 }
 
@@ -94,7 +104,7 @@ export function dispatchApproval(
   storage: KeyValueStorage, state: ConversationState, target: Target,
   send: () => Promise<unknown>,
 ): Promise<"sent" | "blocked" | "unknown"> {
-  return dispatchFenced(storage, target, () => approvalRefusal(storage, state, target), send)
+  return dispatchFenced(storage, claimApproval(storage, state, target), send)
 }
 
 /** Durable reject dispatch that may clear a stopped (non-effectful) request.
@@ -103,5 +113,5 @@ export function dispatchRejection(
   storage: KeyValueStorage, state: ConversationState, target: Target,
   send: () => Promise<unknown>,
 ): Promise<"sent" | "blocked" | "unknown"> {
-  return dispatchFenced(storage, target, () => rejectionRefusal(storage, state, target), send)
+  return dispatchFenced(storage, claimDispatch(storage, target, () => rejectionRefusal(storage, state, target)), send)
 }

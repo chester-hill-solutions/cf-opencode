@@ -1,5 +1,6 @@
+import { workflowLine } from "../bench/hybrid/conformance/workflow-report"
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
-import { expect, it, vi } from "vitest"
+import { expect, inject, it, vi } from "vitest"
 import type { ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationStore } from "../src/state"
 import { conversationKey } from "../src/tenancy"
@@ -7,8 +8,10 @@ import { agentSettingsName } from "../src/vault"
 import { input, localName, sessionMessages, sessionRequest } from "../tests/fixtures/fetch-session"
 import { accountingRuntime } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
-import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect } from "./helpers/qualification-ledger"
+import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect, scopedAccountingRows, approvalLedger, verifyPublicStatus } from "./helpers/qualification-ledger"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { exerciseQueuedCancellation } from "../tests/fixtures/queued-cancel-conformance"
+import { exercisePermissionOnce } from "../tests/fixtures/permission-once-conformance"
 
 it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
   const tenant = "default"
@@ -79,6 +82,132 @@ it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK �
   }
 })
 
+it("Worker Fetch: shared black-box control-only cancellation survives eviction without dispatch or spend", async () => {
+  const tenant = "default"
+  const name = localName + ":shared-cancel"
+  const agent = { tenantID: tenant, agentID: "default" }
+  const stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+  const conversationID = stub.id.toString()
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const readerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"])
+  const controlToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:control"])
+  const sdk = accountingRuntime(() => [], "refuse-session")
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await runInDurableObject(stub, instance => {
+    instance.transport = sdk.transport
+    const options: ConversationAdmissionsOptions = Reflect.get(Reflect.get(instance, "admissions"), "options")
+    vi.spyOn(options.recovery, "pendingMaintenance").mockResolvedValueOnce(true)
+  })
+  const result = await exerciseQueuedCancellation({
+    identity: { host: "worker", tenant, conversationID: stub.id.toString() },
+    developerToken, readerToken, controlToken,
+    submit: () => SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name })),
+    cancel: (turnID, credential) => SELF.fetch(sessionRequest(tenant, credential,
+      `turns/${turnID}/cancel`, { body: {}, name })),
+    inspect: async turnID => {
+      const state = await runInDurableObject(stub, async (_, { storage }) => {
+        const saved = await new ConversationStore(storage).get()
+        const admissionWake = storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = 'admission:retry'").toArray().length > 0
+        return { saved, admissionWake }
+      })
+      const rows = await runInDurableObject(settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+      return {
+        turnState: state.saved.turns?.find(turn => turn.id === turnID)?.state,
+        queueTurnIDs: (state.saved.queue ?? []).flatMap(entry => entry.turnID ? [entry.turnID] : []),
+        admissionWake: state.admissionWake,
+        accountingRows: scopedAccountingRows(rows, conversationID).size,
+        providerPrompts: sdk.count(),
+      }
+    },
+    restart: () => evictDurableObject(stub),
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, result))
+  expect(result.identity).toEqual({ host: "worker", tenant, conversationID })
+})
+
+it("Worker Fetch: shared public one-time permission approval uses the SDK poll and settles after restart", async () => {
+  const tenant = "default"
+  const name = localName + ":permission-once"
+  const agent = { tenantID: tenant, agentID: "default" }
+  let stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const permission = { id: "req_once", sessionID: "ses_1", action: "fixture.read", resources: [input.text] }
+  let approved = false
+  const sdk = accountingRuntime(promptID => approved ? sessionMessages(tenant, promptID) : [
+    { id: promptID, type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "tool-step", type: "assistant", finish: "tool-calls", cost: 0,
+      tokens: { input: 1, output: 1 }, content: [{ type: "text", text: "waiting for approval" }] },
+  ], undefined, { ...permission, approved: () => approved, onReply: decision => { approved = decision === "once" } })
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const approvalToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:control"])
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
+  let turnID = ""
+  const observe = () => runInDurableObject(stub, async (instance, { storage }) => {
+    instance.transport = sdk.transport
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    return new ConversationStore(storage).get()
+  })
+  const inspect = async () => {
+    const state = await runInDurableObject(stub, (_, { storage }) => new ConversationStore(storage).get())
+    const turn = state.turns?.find(item => item.id === turnID)
+    const rows = await runInDurableObject(settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+    const receipts = await runInDurableObject(stub, (_, { storage }) => storage.list({ prefix: "permissionDecision:", limit: 1000 }))
+    expect([...receipts.values()]).toMatchObject([{
+      turnID, requestID: permission.id, sessionID: permission.sessionID, decision: "allow_once", outcome: "sent",
+    }])
+    return {
+      turnState: turn?.state ?? "missing", ...approvalLedger(rows, stub.id.toString(), turn),
+      decisionReceipts: receipts.size, providerPrompts: sdk.count(), replies: sdk.replies(), liveGets: sdk.liveGets(),
+    }
+  }
+  const scenario = await exercisePermissionOnce({
+    identity: { host: "worker", tenant, conversationID: stub.id.toString() },
+    developerToken, approvalToken,
+    submit: async () => {
+      const response = await SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name }))
+      const receipt = await response.clone().json() as { turn?: { id?: string } }
+      turnID = receipt.turn?.id ?? ""
+      return response
+    },
+    async waitForSdkPolledPermission() {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const state = await observe()
+        if (state.pending?.[permission.id] === permission.sessionID) return permission
+      }
+      throw new Error("SDK permission polling did not persist the live request")
+    },
+    approve: (id, token, body) => SELF.fetch(sessionRequest(tenant, token,
+      `permissions/${id}`, { body, name })),
+    async waitForSettledUsage() {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const state = await observe()
+        if (state.turns?.find(turn => turn.id === turnID)?.state === "completed") return inspect()
+      }
+      throw new Error("Original turn did not settle")
+    },
+    async restart() {
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+      stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+    },
+    async inspectAfterRestart() {
+      await verifyPublicStatus(turnID, "settled", await SELF.fetch(sessionRequest(tenant, developerToken, "turns/" + turnID, { name })))
+      return inspect()
+    },
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, scenario))
+  expect(scenario.identity.conversationID).toBe(stub.id.toString())
+})
+
 it("Worker Fetch: queued receipt survives eviction, five offline failures or cancellation without dispatch", async () => {
   const name = localName + ":replace"
   const body = { ...input, replaceQueue: true }
@@ -138,6 +267,13 @@ it("Worker Fetch: queued receipt survives eviction, five offline failures or can
       }
       try { await exhaust() } finally { vi.useRealTimers() }
     } else {
+      const reader = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"])
+      for (const credential of [token, reader]) {
+        const refused = await SELF.fetch(sessionRequest(tenant, credential,
+          `turns/${turn.id}/cancel`, { body: {}, name }))
+        expect(refused.status).not.toBe(202)
+        expect((await snapshot()).turns).toMatchObject([{ id: turn.id, state: "queued" }])
+      }
       const control = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:control"])
       const cancelled = await SELF.fetch(sessionRequest(tenant, control, `turns/${turn.id}/cancel`, { body: {}, name }))
       expect(cancelled.status).toBe(202)

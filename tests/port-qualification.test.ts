@@ -1,3 +1,4 @@
+import { workflowLine } from "../bench/hybrid/conformance/workflow-report"
 import { expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
@@ -5,12 +6,160 @@ import { tmpdir } from "node:os"
 import { provisionStandaloneConversationStorage } from "../scripts/standalone-conversation-storage"
 import { standaloneSessionJobs, type StandaloneSessionWake } from "../scripts/standalone-session-jobs"
 import { prepareObservation, unresolvedDispatch } from "../scripts/standalone-session-recovery"
-import { assertNoAccountingWrite, qualifyReconnect } from "../test/helpers/qualification-ledger"
+import { assertNoAccountingWrite, qualifyReconnect, scopedAccountingRows, approvalLedger, verifyPublicStatus } from "../test/helpers/qualification-ledger"
 import type { ReleaseUsageInput } from "../src/settings-reservations"
 import { ConversationStore } from "../src/state"
 import type { TurnRecord } from "../src/turns"
 import { input, sessionRequest } from "./fixtures/fetch-session"
-import { accepted, launch, token } from "./fixtures/port-host"
+import { accepted, launch, permissionProvider, token } from "./fixtures/port-host"
+import { exerciseQueuedCancellation } from "./fixtures/queued-cancel-conformance"
+import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
+
+test("private Fetch: shared control-only queued cancellation survives restart without dispatch or spend", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "submit")
+    let scope = host.scopes[0]
+    if (!scope) throw new Error("Missing cancellation fixture scope")
+    const tenant = scope.tenant
+    const conversationID = scope.address
+    const developerToken = token(tenant)
+    const readerToken = scope.binding.readerToken ?? ""
+    const activeHost = () => {
+      if (!host) throw new Error("Cancellation fixture is closed")
+      return host
+    }
+    const activeScope = () => {
+      const current = activeHost().scopes.find(item => item.tenant === tenant)
+      if (!current) throw new Error("Missing reopened cancellation scope")
+      return current
+    }
+    const result = await exerciseQueuedCancellation({
+      identity: { host: "bun", tenant, conversationID },
+      developerToken, readerToken,
+      get controlToken() { return activeScope().binding.controlToken ?? "" },
+      submit: () => activeHost().fetch(sessionRequest(tenant, developerToken, "messages", { body: input })),
+      cancel: (turnID, credential) => activeHost().fetch(sessionRequest(tenant, credential,
+        `turns/${turnID}/cancel`, { body: {} })),
+      inspect: async turnID => {
+        const current = activeScope()
+        scope = current
+        const state = await new ConversationStore(current.actor.storage).get()
+        const jobs = await current.actor.transaction(tx => standaloneSessionJobs(tx).pending())
+        const inventory = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+        const accountingRows = scopedAccountingRows(inventory, current.address).size
+        const prompts = await Bun.file(accepted(directory, current.tenant)).exists()
+          ? (await readFile(accepted(directory, current.tenant), "utf8")).trim().split("\n").filter(Boolean).length : 0
+        return {
+          turnState: state.turns?.find(turn => turn.id === turnID)?.state,
+          queueTurnIDs: (state.queue ?? []).flatMap(entry => entry.turnID ? [entry.turnID] : []),
+          admissionWake: jobs.some(job => job.kind === "admission:retry"),
+          accountingRows,
+          providerPrompts: prompts,
+        }
+      },
+      async restart() {
+        await activeHost().close()
+        host = await launch(directory, "submit")
+      },
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual({ host: "bun", tenant, conversationID })
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("private Fetch: shared public one-time approval uses SDK polling and settles original prompt after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-permission-once-"))
+  const provider = permissionProvider()
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  let turnID = ""
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "approval", provider)
+    const scope = host.scopes.find(item => item.tenant === "default")
+    if (!scope) throw new Error("Missing approval fixture scope")
+    const developerToken = scope.binding.developerToken
+    const approvalToken = scope.binding.permissionToken
+    if (!approvalToken) throw new Error("Missing separately bound permission token")
+    const currentScope = () => {
+      const found = host?.scopes.find(item => item.tenant === "default")
+      if (!found) throw new Error("Missing reopened approval fixture scope")
+      return found
+    }
+    const hostRef = () => {
+      if (!host) throw new Error("Approval fixture is closed")
+      return host
+    }
+    const inspect = async () => {
+      const current = currentScope()
+      const state = await new ConversationStore(current.actor.storage).get()
+      const ledger = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+      const receipts = await current.actor.transaction(tx => tx.list({ prefix: "permissionDecision:", limit: 1000 }))
+      const turn = state.turns?.find(item => item.id === turnID)
+      if (turn?.state !== "completed") return
+      expect([...receipts.values()]).toMatchObject([{
+        turnID, requestID: "req_once", sessionID: "ses_default", decision: "allow_once", outcome: "sent",
+      }])
+      return {
+        turnState: turn.state, ...approvalLedger(ledger, current.address, turn),
+        decisionReceipts: receipts.size,
+        providerPrompts: provider.prompts, replies: provider.replies, liveGets: provider.liveGets,
+      }
+    }
+    const evidence = await exercisePermissionOnce({
+      identity: { host: "bun", tenant: scope.tenant, conversationID: scope.address },
+      developerToken, approvalToken,
+      submit: async () => {
+        const response = await hostRef().fetch(sessionRequest(scope.tenant, developerToken, "messages", { body: input }))
+        const receipt = await response.clone().json() as { turn?: { id?: string } }
+        turnID = receipt.turn?.id ?? ""
+        return response
+      },
+      async waitForSdkPolledPermission() {
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const state = await new ConversationStore(currentScope().actor.storage).get()
+          if (state.pending?.req_once === "ses_default") return {
+            id: "req_once", sessionID: "ses_default", action: "fixture.read", resources: [input.text],
+          }
+          await Bun.sleep(50)
+        }
+        throw new Error("SDK permission polling did not persist the live request")
+      },
+      approve: (id, credential, body) => hostRef().fetch(sessionRequest(scope.tenant, credential,
+        `permissions/${id}`, { body })),
+      async waitForSettledUsage() {
+        for (let attempt = 0; attempt < 300; attempt++) {
+          const result = await inspect()
+          if (result) return result
+          await Bun.sleep(50)
+        }
+        throw new Error("Approved original prompt did not settle")
+      },
+      async restart() {
+        await hostRef().close()
+        host = await launch(directory, "approval", provider)
+      },
+      async inspectAfterRestart() {
+        await verifyPublicStatus(turnID, "settled", await hostRef().fetch(sessionRequest(scope.tenant, developerToken, "turns/" + turnID)))
+        const recovered = await inspect()
+        if (!recovered) throw new Error("Missing completed turn after restart")
+        return recovered
+      },
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, evidence))
+    expect(evidence.identity).toEqual({ host: "bun", tenant: scope.tenant, conversationID: scope.address })
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
 
 async function interrupt(directory: string, mode: "submit" | "interrupt") {
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install",

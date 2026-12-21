@@ -249,7 +249,7 @@ describe("POST /questions/:id", () => {
         storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
         runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
         interrupt: async () => { throw new Error("lost interrupt acknowledgement") },
-        schedule: async () => {}, event: async () => {}, steer: async () => {},
+        schedule: async () => {}, cancelAdmission: async () => {}, event: async () => {}, steer: async () => {},
       })
       expect(await delivery.cancel(turn.id)).toMatchObject({ ok: false, status: 502 })
       // The first click comes only on the next turn, after pruning and eviction.
@@ -459,7 +459,7 @@ describe("POST /questions/:id", () => {
       const delivery = new ConversationDeliveryControls({
         storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
         runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
-        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, event: async () => {},
+        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, cancelAdmission: async () => {}, event: async () => {},
       })
       expect(await delivery.stop()).toMatchObject({ ok: true, delivery: "interrupt", stopRequested: true })
       const replies: string[] = []
@@ -498,7 +498,7 @@ describe("POST /questions/:id", () => {
       const delivery = new ConversationDeliveryControls({
         storage: runtime.storage, store, withLock: task => task(), unavailable: async () => false,
         runtimeAvailable: () => true, admitting: () => false, queueLimit: 1,
-        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, event: async () => {},
+        steer: async () => {}, interrupt: async () => {}, schedule: async () => {}, cancelAdmission: async () => {}, event: async () => {},
       })
       expect(await delivery.stop()).toMatchObject({ ok: true, delivery: "interrupt", stopRequested: true })
     })

@@ -1,4 +1,28 @@
-# Recover a scoped edit after a lost reply
+# Compare scoped host workflows
+
+## Queue cancellation and one-time permission
+
+```sh
+bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
+```
+
+This CI profile runs the shared Fetch cases in separate local workerd and
+Bun processes. Each receives a fresh run identity. The parent requires one
+matching receipt per case and backend. It rejects missing, stale, duplicate
+or changed results. The report contains the transport, checked effects,
+elapsed time and child peak RSS. It omits credentials and conversation IDs.
+
+- Cancellation before admission must leave no prompt, charge or retry wake
+  after reopening. The submitter and reader cannot cancel.
+- A deterministic provider waits for a one-time reply to an observed permission.
+  The submitted turn must finish, settle usage once and retain its result after
+  eviction or restart.
+
+These fixtures exercise the Worker and private checked-SQLite adapters. They
+do not qualify PGlite, production providers, independent identity, active
+interruption or matched performance. Full qualification remains blocked.
+
+## Recover a scoped edit after a lost reply
 
 Run from the repository root on Linux with the frozen dependencies installed.
 Local workerd needs loopback access. Neither host needs provider keys or hosted services.

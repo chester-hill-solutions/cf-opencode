@@ -1,3 +1,4 @@
+import { validateWorkflows } from "./workflow-report"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,11 +14,11 @@ const limits = {
 }
 
 type Inventory = ReturnType<typeof inventory>
-function requireEntry(entries: Inventory["registrations"], id: string) {
+function requireEntry(entries: Inventory["registrations"], id: string, workflow = "files") {
   const matches = entries.filter(entry => entry.id === id)
   const [first] = matches
-  if (matches.length !== 1 || first?.workflow !== "files" || first.status !== "current") {
-    throw Error("Unmapped or disabled #482 edit registration")
+  if (matches.length !== 1 || first?.workflow !== workflow || first.status !== "current") {
+    throw Error("Unmapped or disabled #482 registration")
   }
 }
 
@@ -38,19 +39,39 @@ export function coverage(source: Inventory) {
   }
 }
 
+export function workflowCoverage(source: Inventory) {
+  const routes = { submit: "messages", cancel: "turns/:id/cancel", approval: "permissions/:id" }
+  const registrations = Object.entries(routes).map(([workflow, suffix]) => {
+    const id = "POST:/api/conversations/:key/" + suffix
+    const row = source.workflows.find(entry => entry.id === workflow)
+    if (row?.status !== "current" || !row.entries.includes(id)) throw Error("Missing #482 binding for " + id)
+    requireEntry(source.registrations, id, workflow)
+    return id
+  })
+  return { registrations, cases: ["queued cancellation", "one-time approval and settled usage"], restart: true }
+}
+
 const commands = {
   bun: [process.execPath, "--no-env-file", "--no-install", "bench/hybrid/conformance/bun-host.ts"],
   worker: ["node_modules/.bin/vitest", "run", "--config", "bench/hybrid/conformance/vitest.config.ts",
     "--maxWorkers=1", "--reporter=verbose", "--no-color", "test/portable-conformance.test.ts"],
 }
 
-async function invoke(host: Host, run: Run) {
+function hostCommand(host: Host, workflows: boolean) {
+  if (!workflows) return commands[host]
+  const entry = host === "worker" ? "test/port-qualification.test.ts" : "tests/port-qualification.test.ts"
+  const prefix = commands[host].slice(0, -1)
+  if (host === "bun") prefix.push("test")
+  return [...prefix, entry, "-t", "shared"]
+}
+
+async function invoke(host: Host, run: Run, workflows: boolean) {
   let home: string | undefined
   let peakRSSBytes: number | null = null
   try {
     home = mkdtempSync(join(tmpdir(), "scoped-host-"))
     const child = Bun.spawnSync({
-      cmd: commands[host], timeout: 90_000, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe", stdin: "ignore",
+      cmd: hostCommand(host, workflows), timeout: 90_000, killSignal: "SIGKILL", stdout: "pipe", stderr: "pipe", stdin: "ignore",
       env: { PATH: process.env.PATH, HOME: home, CONFORMANCE_RUN: JSON.stringify(run), NO_COLOR: "1",
         WRANGLER_SEND_METRICS: "false", npm_config_offline: "true" },
     })
@@ -60,7 +81,8 @@ async function invoke(host: Host, run: Run) {
       const fix = host === "worker" ? "Check local workerd installation and loopback access." : "Check Bun and SQLite storage."
       return { host, passed: false, blocker: reason + ". " + fix, peakRSSBytes }
     }
-    const evidence = await validate(run, host, child.stdout.toString())
+    const output = child.stdout.toString()
+    const evidence = workflows ? validateWorkflows(run, host, output) : await validate(run, host, output)
     return { host, passed: true, evidence, peakRSSBytes }
   } catch {
     return { host, passed: false, blocker: "Missing backend or invalid evidence. Check frozen inputs and rerun.", peakRSSBytes }
@@ -69,9 +91,9 @@ async function invoke(host: Host, run: Run) {
   }
 }
 
-export async function paired() {
+export async function paired(workflows = false) {
   const source = inventory()
-  const scope = coverage(source)
+  const scope = workflows ? workflowCoverage(source) : coverage(source)
   const matched = await evidenceMatrix(source)
   const matchedEvidenceAdmission = {
     protocol: matched.protocol,
@@ -83,7 +105,7 @@ export async function paired() {
   const hosts = []
   for (const host of ["worker", "bun"] as const) {
     const start = performance.now()
-    const outcome = await invoke(host, run)
+    const outcome = await invoke(host, run, workflows)
     hosts.push({
       ...outcome,
       elapsedMs: Math.ceil(performance.now() - start),
@@ -96,21 +118,22 @@ export async function paired() {
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  const header = {
-    schema: "scoped-conformance/v2", profile: "scoped-edit-pr-smoke", command, ...limits,
-  }
+  const workflows = args.length === 1 && args[0] === "--workflows"
+  const header = workflows
+    ? { schema: "scoped-workflows/v1", profile: "private-fetch-pr-smoke", command: command + " --workflows", ...limits }
+    : { schema: "scoped-conformance/v2", profile: "scoped-edit-pr-smoke", command, ...limits }
   if (args.length === 1 && args[0] === "--qualify") {
     const matched = await evidenceMatrix(inventory())
     console.log(JSON.stringify({ ...header, matchedEvidenceAdmission: matched.matched, profile: "full", command: command + " --qualify", status: "blocked",
       blocker: "Requires #475, #469 and full #482 coverage. The scoped edit smoke cannot qualify either host." }))
     process.exit(1)
   }
-  if (args.length) {
-    console.error("Usage: " + command + " [--qualify]")
+  if (args.length && !workflows) {
+    console.error("Usage: " + command + " [--workflows | --qualify]")
     process.exit(2)
   }
   try {
-    const report = await paired()
+    const report = await paired(workflows)
     console.log(JSON.stringify({ ...header, ...report }))
     if (!report.scopedPass) process.exitCode = 1
   } catch {

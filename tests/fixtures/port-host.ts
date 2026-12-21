@@ -10,16 +10,57 @@ import { ConversationStore } from "../../src/state"
 import { conversationKey } from "../../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { qualificationLedger } from "../../test/helpers/qualification-ledger"
-import { usageLogResponse } from "../../test/helpers/usage-log"
+import { usageLogResponse, type UsageLogMessage } from "../../test/helpers/usage-log"
 import { input, localName, origin, sessionMessages, sessionRequest } from "./fetch-session"
 
 const pending = async () => false
+export type PortProviderState = { approved: boolean; prompts: number; replies: number; liveGets: number; permissionToken: string }
+export const permissionProvider = (): PortProviderState => ({
+  approved: false, prompts: 0, replies: 0, liveGets: 0, permissionToken: crypto.randomUUID(),
+})
 export const token = (tenant: string) => "fixture-" + tenant
 export const accepted = (directory: string, tenant: string) => join(directory, tenant + ".accepted")
 
+async function approvalPermissionRequest(request: Request, path: string, sessionID: string, provider: PortProviderState) {
+  if (path.endsWith("/permission") && request.method !== "POST") return Response.json({ data: provider.approved ? [] : [{
+    id: "req_once", action: "fixture.read", resources: [input.text],
+  }] })
+  if (path.endsWith("/permission/req_once") && request.method !== "POST") {
+    provider.liveGets++
+    return Response.json({ data: { id: "req_once", sessionID, action: "fixture.read", resources: [input.text] } })
+  }
+  if (!path.endsWith("/permission/req_once/reply")) return undefined
+  const body = await request.json() as { decision?: unknown }
+  provider.replies++
+  provider.approved = body.decision === "once"
+  return new Response(null, { status: 204 })
+}
+
+async function approvalObservation(request: Request, options: {
+  tenant: string
+  sessionID: string
+  directory: string
+  provider: PortProviderState
+}): Promise<Response | undefined> {
+  const { tenant, sessionID, directory, provider } = options
+  if (tenant !== "default") return undefined
+  const path = new URL(request.url).pathname
+  const permissionResponse = await approvalPermissionRequest(request, path, sessionID, provider)
+  if (permissionResponse) return permissionResponse
+  const promptID = readFileSync(accepted(directory, tenant), "utf8").trim()
+  const messages: UsageLogMessage[] = provider.approved ? sessionMessages(tenant, promptID) : [
+    { id: promptID, type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "tool-step", type: "assistant", finish: "tool-calls", cost: 0,
+      tokens: { input: 1, output: 1 }, content: [{ type: "text", text: "waiting for approval" }] },
+  ]
+  if (path.endsWith("/log")) return usageLogResponse(request, sessionID, messages)
+  if (path.endsWith("/context")) return Response.json({ data: messages })
+  throw new Error("Unexpected approval fixture request")
+}
+
 // Same deployment inventory at every boot. No receipt, queue key, deadline
 // or selected actor is passed back to the scheduler.
-export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown") {
+export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown" | "approval", provider = permissionProvider()) {
   let interrupted = 0
   const settings = new Map<string, SettingsHandle>()
   const scopes = await Promise.all(["default", "second"].map(async tenant => {
@@ -28,7 +69,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     const name = agentSettingsName(agent)
     const ledger = await openStandaloneConversationStorage(directory, name)
     const actor = await openStandaloneConversationStorage(directory, address)
-    if (mode === "submit") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+    if (mode === "submit" || mode === "approval") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
     settings.set(name, {
       async fetch(url, init) {
         const request = new Request(String(url), init)
@@ -70,6 +111,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
           assert(observation && options.id === "msg_" + observation.payload.reservationID)
           appendFileSync(join(directory, tenant + ".observation"), JSON.stringify(observation))
           appendFileSync(accepted(directory, tenant), options.id + "\n")
+          if (mode === "approval" && tenant === "default") provider.prompts++
           if (mode === "interrupt" && import.meta.main) {
             if (++interrupted === 2) process.kill(process.pid, "SIGKILL")
             await new Promise<never>(() => {})
@@ -79,9 +121,11 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
       },
       observation: {
         verifyWorkspace: async () => true,
-        client: () => makeClient(async url => {
-          if (mode !== "settle") throw new Error("No external receipt")
+        client: () => makeClient(async (url, init) => {
           const path = new URL(url instanceof Request ? url.url : url).pathname
+          if (mode === "approval") return await approvalObservation(url instanceof Request ? new Request(url, init) : new Request(String(url), init), { tenant, sessionID, directory, provider })
+            ?? Response.json({ data: [] })
+          if (mode !== "settle") throw new Error("No external receipt")
           if (path.endsWith("/permission")) return Response.json({ data: [] })
           const messages = sessionMessages(tenant, readFileSync(accepted(directory, tenant), "utf8").trim())
           if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
@@ -90,7 +134,15 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
         }),
       },
     }
-    return { tenant, actor, address, ledger, binding: { agent, localName, developerToken: token(tenant), session } }
+    return {
+      tenant, actor, address, ledger,
+      binding: {
+        agent, localName, developerToken: token(tenant), readerToken: crypto.randomUUID(),
+        controlToken: crypto.randomUUID(),
+        ...(mode === "approval" && tenant === "default" ? { permissionToken: provider.permissionToken } : {}),
+        session,
+      },
+    }
   }))
   const host = await openStandaloneFetch({ origin, settings, bindings: scopes.map(scope => scope.binding) })
   return {

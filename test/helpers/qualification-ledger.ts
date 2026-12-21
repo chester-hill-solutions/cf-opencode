@@ -17,6 +17,29 @@ function accountingRows(rows: ReadonlyMap<string, unknown>) {
   return new Map([...rows].filter(([key]) => /^(usage|reservation|operator)[:-]/.test(key)))
 }
 
+/** Return only Settings accounting owned by one conversation, without exposing row data. */
+export function scopedAccountingRows(rows: ReadonlyMap<string, unknown>, conversationID: string) {
+  if (rows.size >= 1000) throw new Error("Incomplete Settings inventory")
+  return new Map([...accountingRows(rows)].filter(([key, value]) => {
+    if (value && typeof value === "object" && "conversationID" in value) {
+      return value.conversationID === conversationID
+    }
+    return key.endsWith(`:${conversationID}`) || key.startsWith(`usage-source:[${JSON.stringify(conversationID)},`)
+  }))
+}
+
+export function approvalLedger(rows: ReadonlyMap<string, unknown>, conversationID: string, turn?: TurnRecord) {
+  const scoped = scopedAccountingRows(rows, conversationID)
+  const reservationID = turn?.reservationID
+  if (!reservationID || !turn.sessionID) throw new Error("Missing original dispatch")
+  const retired = scoped.get(reservationRetirementKey(conversationID, reservationID))
+  if (!retired || typeof retired !== "object" || !("date" in retired) || typeof retired.date !== "string") {
+    throw new Error("Missing dated release")
+  }
+  qualificationLedger(scoped, { conversationID, reservationID, date: retired.date }, "settled", turn.sessionID)
+  return { usageRows: 1, settledReservations: 1 }
+}
+
 // A rejected stale completion must not even refresh a timestamp.
 export function assertNoAccountingWrite(before: ReadonlyMap<string, unknown>, after: ReadonlyMap<string, unknown>) {
   if (!accountingRows(before).size || before.size >= 1000 || after.size >= 1000 ||
@@ -147,7 +170,7 @@ async function verifyReconnect(events: Response) {
   }
 }
 
-async function verifyPublicStatus(id: string, phase: Phase, status: Response) {
+export async function verifyPublicStatus(id: string, phase: Phase, status: Response) {
   const view = await status.json() as { turn?: { id?: string; accounting?: { state?: string } } }
   if (!status.ok || view.turn?.id !== id || view.turn.accounting?.state !== phase) throw new Error("Public accounting mismatch")
 }

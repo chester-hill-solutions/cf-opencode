@@ -1,8 +1,9 @@
+import { workflowLine, validateWorkflows } from "../bench/hybrid/conformance/workflow-report"
 import { expect, test } from "bun:test"
 import { inventory } from "../bench/hybrid/workflows/check"
 import { read } from "../bench/hybrid/workflows/discover"
 import { evidenceMatrix } from "../bench/hybrid/workflows/matrix"
-import { coverage } from "../bench/hybrid/conformance/run"
+import { coverage, workflowCoverage } from "../bench/hybrid/conformance/run"
 import { challenge, corpus, expected, fresh, marker, validate } from "../bench/hybrid/conformance/contract"
 
 test("the smoke consumes the registered #482 scoped edit pair and rejects gaps or disabled paths", () => {
@@ -15,6 +16,18 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
     const entry = matrix.registrations.find(row => row.id === id)
     if (!entry) throw Error("Missing #482 registration")
     expect(() => coverage({ ...matrix, registrations: [...registrations, { ...entry, status: "disabled" }] })).toThrow("registration")
+  }
+})
+
+test("the private Fetch profile requires current submission, approval and cancellation registrations", () => {
+  const matrix = inventory()
+  const { registrations } = workflowCoverage(matrix)
+  expect(registrations).toHaveLength(3)
+  for (const id of registrations) {
+    const remaining = matrix.registrations.filter(row => row.id !== id)
+    expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
+    const workflows = matrix.workflows.filter(row => !row.entries.includes(id))
+    expect(() => workflowCoverage({ ...matrix, workflows })).toThrow("binding")
   }
 })
 
@@ -87,4 +100,26 @@ test("the actual frozen #468 protocol and digest keep local conformance out of m
   await expect(evidenceMatrix(inventory(), path =>
     path === "bench/hybrid/acceptance.json" ? "{}" : read(path),
   )).rejects.toThrow("Review changed #468 acceptance protocol")
+})
+
+test("the Fetch pair requires both current receipts from the expected transport", () => {
+  const run = fresh()
+  const identity = { host: "worker", tenant: "default", conversationID: "a".repeat(64) } as const
+  const cancel = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "queued-cancel-before-claim-v1", status: 202,
+    turnState: "cancelled", queueCount: 0, admissionWake: false, accountingRows: 0, providerPrompts: 0,
+  })
+  const approval = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "public-permission-once-v1",
+    turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1,
+  })
+  const output = cancel + "\n" + approval
+  expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
+  expect(output).not.toContain(identity.conversationID)
+  for (const invalid of ["", cancel, approval, output + "\n" + cancel,
+    output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {
+    expect(() => validateWorkflows(run, "worker", invalid)).toThrow()
+  }
+  expect(() => validateWorkflows(fresh(), "worker", output)).toThrow()
+  expect(() => validateWorkflows(run, "bun", output)).toThrow()
 })

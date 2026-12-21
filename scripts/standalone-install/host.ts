@@ -1,3 +1,4 @@
+import { standaloneMemory } from "../standalone-memory"
 import { acquireStateLock, lockHolderAlive } from "../standalone-state-lock"
 import { resolve } from "node:path"
 import { planDailySchedule } from "../../src/automation-schedule"
@@ -179,6 +180,8 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
   }
   return {
     ...host,
+    // Trusted cold commands share Settings. No HTTP route or audience inference.
+    memory: standaloneMemory(ledger, fixtureAgent),
     async close() {
       try { await host.close() } finally { await ledger.close() }
     },
