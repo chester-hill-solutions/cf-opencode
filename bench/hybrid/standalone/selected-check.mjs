@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, readFile } from "node:fs/promises"
+import { mkdir, readFile, appendFile } from "node:fs/promises"
 import { join } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { startNativeWorkspaceStore } from "../storage/native-service.mjs"
@@ -34,7 +34,7 @@ const command = verifyFiles + `process.stdout.write("O".repeat(131072));process.
   `const writer=Bun.spawn(["/bin/sh","-c",${JSON.stringify(writer)}],{stdout:"inherit",stderr:"inherit"});` +
   `await Promise.all([child.exited,writer.exited])`
 
-async function replay(directory, handle) {
+async function replay(directory, handle, hashes) {
   const wrong = { ...handle, collectorID: randomUUID() }
   let exposed = false
   await assert.rejects(consumeWorkspaceCheckOutput(directory, wrong, async segment => {
@@ -45,26 +45,40 @@ async function replay(directory, handle) {
   const end = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
     for (const key of ["stdout", "stderr"]) {
       assert.deepEqual(segment.streams[key], { truncation: "proven", eof: false })
-      assert.equal(Buffer.from(segment[key]).toString(), output[key].slice(offsets[key]))
+      const suffix = Buffer.from(segment[key])
+      if (hashes) assert.equal(createHash("sha256").update(suffix).digest("hex"), hashes[key])
+      else assert.equal(suffix.toString(), output[key].slice(offsets[key]))
     }
     return segment.cursors
   })
   assert.deepEqual(end, { stdout: output.stdout.length, stderr: output.stderr.length })
 }
 
-async function savePrefixes(directory, handle) {
+async function savePrefixes(directory, handle, work) {
+  let delayed = false
+  const hashes = {}
   const deadline = performance.now() + 5000
   for (;;) {
     const saved = await consumeWorkspaceCheckOutput(directory, handle, async segment => {
+      if (work && !delayed && segment.stdout.length >= offsets.stdout && segment.stderr.length >= offsets.stderr) {
+        delayed = true
+        await Bun.sleep(1500)
+        return { stdout: 0, stderr: 0 }
+      }
       if (segment.streams.stdout.truncation !== "proven" || segment.streams.stderr.truncation !== "proven" ||
           segment.stdout.length < output.stdout.length || segment.stderr.length < output.stderr.length) {
         return { stdout: 0, stderr: 0 }
       }
-      assert.equal(Buffer.from(segment.stdout).toString(), output.stdout)
-      assert.equal(Buffer.from(segment.stderr).toString(), output.stderr)
+      for (const key of ["stdout", "stderr"]) {
+        const bytes = Buffer.from(segment[key])
+        if (work) {
+          assert.ok(bytes.includes(Buffer.from("private-check-marker")))
+          hashes[key] = createHash("sha256").update(bytes.subarray(offsets[key])).digest("hex")
+        } else assert.equal(bytes.toString(), output[key])
+      }
       return offsets
     })
-    if (saved.stdout) return
+    if (saved.stdout) return work ? hashes : undefined
     assert.ok(performance.now() < deadline, "checker output not retained")
     await Bun.sleep(25)
   }
@@ -72,13 +86,18 @@ async function savePrefixes(directory, handle) {
 
 
 if (import.meta.main) {
-  const { directory, request, raw, handle } = await Bun.stdin.json()
+  const { directory, request, raw, handle, hashes } = await Bun.stdin.json()
   if (handle) {
-    await replay(directory, handle)
+    await replay(directory, handle, hashes)
     process.exit(0)
   }
   const snapshot = await verifyWorkspaceCheckSnapshot(raw)
-  await collectWorkspaceCheck({ directory, request, snapshot, before: "matched", after: async () => "unknown" })
+  await collectWorkspaceCheck({ directory, request, snapshot, before: "matched", after: async () => "unknown",
+    async docker(args, options) {
+      if (args[0] === "start") await appendFile(join(directory, "starts"), args.at(-1) + "\n")
+      return runDocker(args, options)
+    },
+  })
   throw new Error("Collector exited before interruption")
 }
 
@@ -94,7 +113,7 @@ export async function processes(name) {
   })
 }
 
-async function waitForChild(directory, collector) {
+async function waitForChild(directory, collector, work) {
   const deadline = performance.now() + 30_000
   while (performance.now() < deadline && collector.exitCode === null) {
     const { journal } = await readLocalCheck(directory)
@@ -102,6 +121,7 @@ async function waitForChild(directory, collector) {
       const rows = await processes(journal.containerName)
       const writer = rows.find(row => row.comm === "sh" && rows.some(child => child.parent === row.pid && child.comm === "sleep"))
       const sleeper = rows.find(row => row.comm === "sleep" && rows.some(parent => parent.pid === row.parent && parent.comm === "bun"))
+      if (work && sleeper) return { journal, rows }
       if (writer && sleeper && writer.parent === sleeper.parent) return { journal, rows: rows.filter(row => row.parent !== writer.pid) }
     }
     await Bun.sleep(100)
@@ -125,16 +145,17 @@ async function witnessLateWrites(handle, stable) {
   throw new Error("No successful write pair observed after collector loss")
 }
 
-async function interrupt(directory, snapshot, imageID) {
+/** @param {{request: import("../../../src/workspace-check").WorkspaceCheckRequest, beforeRemoval: () => Promise<void>}} [work] */
+export async function interrupt(directory, snapshot, imageID, work) {
   await mkdir(directory, { mode: 0o700 })
-  const request = { requestID: randomUUID(), expectedBindingID: snapshot.workspaceRepository.bindingID,
+  const request = work?.request ?? { requestID: randomUUID(), expectedBindingID: snapshot.workspaceRepository.bindingID,
     commitOID: snapshot.commit, imageID, timeoutMs: 60_000, argv: ["bun", "-e", command] }
   const input = JSON.stringify({ directory, request, raw: JSON.parse(snapshot.canonicalJSON) })
   const collector = Bun.spawn([process.execPath, "--no-env-file", "--no-install", import.meta.path], {
     stdin: new Blob([input]), stdout: "ignore", stderr: "inherit", env: { PATH: process.env.PATH },
   })
   try {
-    const { journal, rows } = await waitForChild(directory, collector)
+    const { journal, rows } = await waitForChild(directory, collector, work)
     assert.deepEqual(journal.request, request)
     assert.equal(journal.sourceSHA256, snapshot.snapshotSHA256)
     for (const { pid } of rows) await readFile(`/proc/${pid}/stat`)
@@ -145,17 +166,18 @@ async function interrupt(directory, snapshot, imageID) {
     const mask = /^SigIgn:\s+([0-9a-f]+)$/mi.exec(await readFile(`/proc/${sleeper.pid}/status`, "utf8"))
     assert.ok(mask && (BigInt("0x" + mask[1]) & (1n << 14n)), "descendant must ignore SIGTERM")
     const empty = await observeCheckContainment(handle.containerID, Number(sleeper.pid))
-    await savePrefixes(directory, handle)
+    const hashes = await savePrefixes(directory, handle, work)
     collector.kill("SIGKILL")
     await collector.exited
     assert.equal(collector.signalCode, "SIGKILL")
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "running", requestID: request.requestID, executionRetried: false })
-    const witnessed = await witnessLateWrites(handle, rows)
+    const witnessed = work ? rows : await witnessLateWrites(handle, rows)
     const reader = Bun.spawn([process.execPath, "--no-env-file", "--no-install", import.meta.path], {
-      stdin: new Blob([JSON.stringify({ directory, handle })]), stdout: "ignore", stderr: "inherit",
+      stdin: new Blob([JSON.stringify({ directory, handle, hashes })]), stdout: "ignore", stderr: "inherit",
       env: { PATH: process.env.PATH }, timeout: 10000,
     })
     assert.equal(await reader.exited, 0)
+    if (work) await work.beforeRemoval()
     const finalRows = await processes(handle.containerID)
     for (const row of rows) assert.ok(finalRows.some(current => isDeepStrictEqual(current, row)))
     assert.equal(await empty(), false)
@@ -165,6 +187,8 @@ async function interrupt(directory, snapshot, imageID) {
     for (const { pid } of [...witnessed, ...finalRows]) await assert.rejects(readFile(`/proc/${pid}/stat`), { code: "ENOENT" })
     assert.deepEqual(await observeWorkspaceCheck(directory), { status: "unknown", requestID: request.requestID, executionRetried: false })
     assert.deepEqual((await readLocalCheck(directory)).journal, journal)
+    assert.equal(await readFile(join(directory, "starts"), "utf8"), handle.containerID + "\n")
+    if (work) return { requestID: request.requestID, starts: 1, sameHandle: true, removed: true, emptyCgroup: true }
     return { requestID: request.requestID, imageID, reconnected: "running", lateWritesObserved: true, truncation: "both", eof: false, removedProcesses: finalRows.length, emptyCgroup: true, saved: offsets, retainedPerStream: 65536, replayed: true, outcome: "unknown" }
   } finally {
     if (collector.exitCode === null && !collector.signalCode) collector.kill("SIGKILL")

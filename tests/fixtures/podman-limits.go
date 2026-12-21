@@ -23,10 +23,15 @@ func read(path string) string {
 func checkStorage(marker string) {
 	// Only the disposable checkout is mounted. Probe synthetic markers, never database contents.
 	paths := strings.Split(read("controller-paths"), "\n")
-	if len(paths) != 4 || read("workspace-input") != marker {
+	if len(paths) != 8 || read("workspace-input") != marker {
 		os.Exit(3)
 	}
-	for _, dir := range paths {
+	for _, path := range append(paths[4:], "/run/podman/podman.sock", "/var/run/docker.sock", "/run/user/1001/podman/podman.sock") {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			os.Exit(10)
+		}
+	}
+	for _, dir := range paths[:4] {
 		if _, err := os.ReadDir(dir); !os.IsNotExist(err) {
 			os.Exit(4)
 		}

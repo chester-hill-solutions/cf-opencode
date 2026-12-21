@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { workspaceCheckRequestFrom, type WorkspaceCheckLocalReceipt, type WorkspaceCheckRequest } from "../../../src/workspace-check"
 import { parseWorkspaceCheckCollectorClaim } from "../../../src/workspace-check-dispatch"
 import { verifyWorkspaceCheckSnapshot, type VerifiedWorkspaceCheckSnapshot } from "../../../src/workspace-check-snapshot"
-import { processes } from "./selected-check.mjs"
+import { interrupt, processes } from "./selected-check.mjs"
 import { observeCheckContainment } from "../../../scripts/workspace-check-containment"
 import { readWorkspaceCheckHandle, stopWorkspaceCheck, collectWorkspaceCheck, readLocalCheck, runDocker, sameHandle, type DockerRunner } from "../../../scripts/workspace-check-docker"
 import { consumeWorkspaceCheckOutput, assertSnapshotIdentity, retainedCompletion } from "../../../scripts/workspace-check-runner"
@@ -177,12 +177,42 @@ const snapshot = await verifyWorkspaceCheckSnapshot(input.source)
 assertSnapshotIdentity(snapshot, claim.workspaceCheck)
 const root = await mkdtemp(join(tmpdir(), "work-receipt-"))
 const directory = join(root, "work")
-await mkdir(directory, { mode: 0o700 })
+const identity = { requestID: request.requestID, attemptID: claim.attemptID }
+async function awaitCleanup() {
+  const deadline = setTimeout(() => channel.close(), 20000)
+  try {
+    const command = await messages.next()
+    assert.ok(!command.done)
+    assert.deepEqual(JSON.parse(command.value), identity)
+  } finally { clearTimeout(deadline) }
+}
 let needsRemoval = false
 try {
   const scenario = process.env.WORK_CHECK_CASE ?? "passed"
+  if (scenario === "collector-loss") {
+    const proof = await interrupt(directory, snapshot, request.imageID, {
+      request, async beforeRemoval() {
+        console.log(JSON.stringify({ ...identity, lost: true }))
+        await awaitCleanup()
+      },
+    })
+    assert.deepEqual(proof, { requestID: identity.requestID, starts: 1, sameHandle: true, removed: true, emptyCgroup: true })
+    console.error("Linux Work reconnect", JSON.stringify({
+      ...identity, ...proof, signal: "SIGKILL", saved: { stdout: 5, stderr: 9 }, retainedPerStream: 65536,
+      foreignRejected: true, eof: false, outcome: "unknown",
+    }))
+    console.log(JSON.stringify({ ...proof, attemptID: identity.attemptID }))
+  } else await collect(scenario)
+} finally {
+  channel.close()
+  if (needsRemoval) assert.ok(await stopWorkspaceCheck(directory, await readWorkspaceCheckHandle(directory)))
+  await rm(root, { recursive: true, force: true })
+}
+
+async function collect(scenario: string) {
+  await mkdir(directory, { mode: 0o700 })
   const ambiguousStop = scenario === "ambiguous-stop"
-  const interrupted = scenario === "timeout" || scenario === "cancelled" || ambiguousStop
+  const interrupted = ["timeout", "cancelled", "ambiguous-stop"].includes(scenario)
   const controller = new AbortController()
   let starts = 0
   let empty: (() => Promise<boolean>) | undefined
@@ -232,18 +262,12 @@ try {
     assert.equal(receipt.logs[stream].truncated, true)
     assert.ok(Buffer.from(complete.logs[`${stream}Base64`], "base64").includes(Buffer.from("private-check-marker")))
   }
-  const identity = { requestID: request.requestID, attemptID: claim.attemptID }
   if (ambiguousStop) {
     const handle = await readWorkspaceCheckHandle(directory)
     assert.ok(needsRemoval && empty)
     assert.equal(await empty(), false)
     console.log(JSON.stringify({ completion: complete }))
-    const deadline = setTimeout(() => channel.close(), 20000)
-    try {
-      const command = await messages.next()
-      assert.ok(!command.done)
-      assert.deepEqual(JSON.parse(command.value), identity)
-    } finally { clearTimeout(deadline) }
+    await awaitCleanup()
     assert.equal(await empty(), false)
     needsRemoval = false
     assert.equal(await stopWorkspaceCheck(directory, handle), true)
@@ -259,9 +283,4 @@ try {
   console.log(JSON.stringify(ambiguousStop
     ? { ...identity, starts, sameHandle: true, removed: true, emptyCgroup: true }
     : { completion: complete }))
-} finally {
-  channel.close()
-  // A failed assertion or disconnected test must still clean up its own fixture.
-  if (needsRemoval) assert.ok(await stopWorkspaceCheck(directory, await readWorkspaceCheckHandle(directory)))
-  await rm(root, { recursive: true, force: true })
 }

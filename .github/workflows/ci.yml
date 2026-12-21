@@ -113,13 +113,16 @@ jobs:
           bun --no-env-file --no-install bench/hybrid/standalone/portable-opencode-verify.mjs \
             "$stow" ccc15dd2718b2f1fedb9ab8883d83e0356860af82dea9f8aa85b8f7847bc0212 --product "$image"
           set -o pipefail
-          for scenario in passed failed timeout cancelled ambiguous-stop; do
+          for scenario in passed failed timeout cancelled ambiguous-stop collector-loss; do
             WORK_CHECK_IMAGE="$image" WORK_CHECK_CASE="$scenario" bun run test:workers test/hybrid-native-recovery.test.ts -t 'Code Mode check reuses' \
               --reporter=verbose 2>&1 | tee "$RUNNER_TEMP/work-check.log"
             if [[ "$scenario" == passed ]]; then grep -F 'Linux command matrix' "$RUNNER_TEMP/work-check.log"; fi
             if [[ "$scenario" == ambiguous-stop ]]; then
               grep -F 'Linux Work fence' "$RUNNER_TEMP/work-check.log"
               scenario=cleanup_unknown
+            elif [[ "$scenario" == collector-loss ]]; then
+              grep -F 'Linux Work reconnect' "$RUNNER_TEMP/work-check.log"
+              scenario=unknown
             fi
             grep -F 'Linux Work receipt' "$RUNNER_TEMP/work-check.log" | grep -F "\"outcome\":\"$scenario\""
           done
@@ -199,7 +202,7 @@ jobs:
         run: |
           bun install --frozen-lockfile --ignore-scripts
           bun --no-env-file --no-install test ./probe.test.ts ./owner.test.ts
-          ABOITEAU_PODMAN_LIMITS=1 ABOITEAU_PODMAN_STORAGE=1 bun --no-env-file --no-install test ./isolation.test.ts
+          ABOITEAU_PODMAN_SUPERVISOR=1 ABOITEAU_PODMAN_LIMITS=1 ABOITEAU_PODMAN_STORAGE=1 bun --no-env-file --no-install test ./isolation.test.ts
       - name: Build, audit and rehearse the packaged Linux installer
         run: |
           set -euo pipefail

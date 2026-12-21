@@ -6,7 +6,7 @@ import { OperatorNativeCheckGrantDenied } from "./native-check-grants"
 import { archiveMetadata } from "../archive-metadata"
 import { encryptBytes } from "../archive-crypto"
 import { sameOwner, type NativeExecutionSample, type NativeExecutionUsage } from "./native-execution-usage"
-import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckObservation, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckObservation, type WorkspaceCheckRequest } from "../workspace-check"
+import { parseWorkspaceCheckArgv, parseWorkspaceCheckRequest, sameWorkspaceCheckRequest, workspaceCheckObservation, workspaceCheckUnknownObservation, workspaceCheckRequestFrom, WorkspaceCheckValidationError, type WorkspaceCheckIntent, type WorkspaceCheckLocalReceipt, type WorkspaceCheckObservation, type WorkspaceCheckRequest } from "../workspace-check"
 import type { BrowserWorkspaceCheckRequest } from "../workspace-check-request"
 import { CheckError } from "./workspace-check-source"
 import { WorkspaceRepositoryValidationError } from "../workspace-repository"
@@ -137,11 +137,15 @@ export class ConversationWorkspaceCheckDispatcher {
     if (!owner || !sameOwner(owner, binding.owner)) return undefined
     return this.observation(binding.requestID)
   }
-  /** Read the dispatcher-retained completion by its bound request ID; no scans or recovery. */
+  /** Read only validated executions. Reconciliation proves cleanup, never an exit. */
   async observation(requestID: string): Promise<WorkspaceCheckObservation | undefined> {
     const row = await this.get(requestID)
-    if (!row || row.status !== "completed" || !row.receipt || row.receipt.request.requestID !== requestID) return undefined
-    try { return workspaceCheckObservation(row.receipt) } catch { return undefined }
+    if (!row) return undefined
+    if (row.receipt) return workspaceCheckObservation(row.receipt)
+    if (row.status !== "claimed" || row.cleanupReconciledAt === null) return undefined
+    const intent = await this.options.checks.get(requestID)
+    if (intent?.requestID !== requestID || intent.status !== "exported") return undefined
+    return workspaceCheckUnknownObservation(intent)
   }
   async hasUnresolved(): Promise<boolean> { return (await this.rows()).some(row => row.status === "queued" || unresolved(row) || row.notification.status === "pending") }
 

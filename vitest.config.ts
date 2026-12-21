@@ -35,7 +35,7 @@ export default defineConfig({
         serviceBindings: image ? {
           async WORK_CHECK(request) {
             if (new URL(request.url).pathname !== phase || !phase) throw new Error("Unexpected check dispatch")
-            const hold = phase === "/collect" && process.env.WORK_CHECK_CASE === "ambiguous-stop"
+            const hold = phase === "/collect" && ["ambiguous-stop", "collector-loss"].includes(process.env.WORK_CHECK_CASE ?? "")
             phase = ""
             collector ??= workCheck(image)
             const response = await collector(await request.text(), !hold)
