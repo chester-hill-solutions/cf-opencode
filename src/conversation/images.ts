@@ -2,12 +2,11 @@ import { isBrokerTurn } from "../provider-channel/broker-key"
 import { logEvent } from "../log"
 import { withSpan } from "../telemetry"
 import type { ConversationRuntime } from "./runtime"
-import { LEGACY_ALARM_MIGRATION_KEY, isFreshLegacyAlarmMigration } from "./job-state"
+import { LEGACY_ALARM_MIGRATION_KEY, isFreshLifecycleMetadata, isFreshLegacyAlarmMigration } from "./job-state"
 import { STATE_METADATA_FIELDS } from "../conversation-state"
 import type { ConversationState } from "../state"
 import { hasBenignSlackControlHistory } from "../state"
 import { isFreshTurnState } from "../turns"
-import { isWorkspaceLifecycleMetadata } from "../workspace-profile"
 import { parseWorkspaceRepositoryBinding } from "../workspace-repository"
 
 type RuntimeContainer = NonNullable<DurableObjectState["container"]>
@@ -122,7 +121,7 @@ export class ConversationImages {
     if (container.running) return false
     const stored = await this.options.storage.list()
     for (const [key, value] of stored) {
-      if (isWorkspaceLifecycleMetadata(key, value)) continue
+      if (isFreshLifecycleMetadata(key, value)) continue
       if (key === "state") continue
       if (key === "conversationJobEpoch") {
         const epoch = await this.options.storage.get<number>(key)
@@ -211,7 +210,7 @@ export class ConversationImages {
   private async assertFreshEventedCanary(): Promise<void> {
     const keys = await this.options.storage.list()
     for (const [key, value] of keys) {
-      if (isWorkspaceLifecycleMetadata(key, value)) continue
+      if (isFreshLifecycleMetadata(key, value)) continue
       if (key === "state") continue
       if (key === "conversationJobEpoch") {
         const epoch = await this.options.storage.get<number>(key)
