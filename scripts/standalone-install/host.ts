@@ -1,4 +1,4 @@
-import { standaloneMemory } from "../standalone-memory"
+import { importLegacySettingsMemory, standaloneMemory } from "../standalone-memory"
 import { acquireStateLock, lockHolderAlive } from "../standalone-state-lock"
 import { resolve } from "node:path"
 import { planDailySchedule } from "../../src/automation-schedule"
@@ -155,7 +155,12 @@ function fixtureSession(directory: string) {
   }
 }
 
-export interface FixtureHostOptions { trace?(entry: RequestTrace): void; address?: string }
+export interface FixtureHostOptions {
+  trace?(entry: RequestTrace): void
+  address?: string
+  /** Serialized legacy Settings key; accepted only by the trusted disposable fixture host. */
+  legacyMemory?: string
+}
 
 /** Rehearsal-only synthetic binding inside the private state root. Never used for a real identity or provider. */
 export async function openFixtureHost(state: string, profile: FixtureProfile, options: FixtureHostOptions = {}) {
@@ -163,6 +168,10 @@ export async function openFixtureHost(state: string, profile: FixtureProfile, op
   const directory = resolve(state)
   const name = agentSettingsName(fixtureAgent)
   const ledger = await openStandaloneHostStorage(directory)
+  if (options.legacyMemory !== undefined) {
+    try { await importLegacySettingsMemory(ledger, fixtureAgent, options.legacyMemory) }
+    catch (error) { await ledger.close(); throw error }
+  }
   const settings = new Map<string, SettingsHandle>([[name, ledger.settings(name)]])
   let host: Awaited<ReturnType<typeof openStandaloneFetch>>
   try {
