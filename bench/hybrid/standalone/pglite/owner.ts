@@ -111,15 +111,21 @@ async function child() {
       if (performance.now() >= deadline) process.exit(2)
       await Bun.sleep(1)
     }
-  } else if (stage !== "migrate") process.exit(2)
+  } else if (stage !== "migrate" && stage !== "migrate-committed") process.exit(2)
 
-  await locked(process.cwd(), marker, stage === "race" || stage === "ambiguous", async db => {
+  const bootstrap = stage === "race" || stage === "ambiguous" || stage === "migrate-committed"
+  await locked(process.cwd(), marker, bootstrap, async db => {
     if (stage === "migrate") {
       await migrate(db, () => pause({ staged: true }))
       throw new Error("Expected a pending migration")
     }
     await initializePair(db)
     await db.exec("CREATE TABLE revisions(version int PRIMARY KEY); INSERT INTO revisions VALUES (1)")
+    if (stage === "migrate-committed") {
+      if (!await migrate(db)) throw new Error("Expected a fresh migration")
+      // COMMIT returned, but the owner dies before acknowledging the upgrade.
+      pause({ committed: true, pid: process.pid })
+    }
     const { rows: [{ generation }] } = await db.query<{ generation: number }>(
       "SELECT generation FROM owners WHERE scope=$1", [scope])
     const result = await admission(db)({
