@@ -149,6 +149,14 @@ test("the 1000-mill pass belongs only to the approved revision, even if later in
   for (const { objectiveRevision: headRevision } of [edited, reverted]) {
     expect(await at(headRevision)).toEqual({ ...report, headRevision, historicalRevision: true })
   }
+  // A new independent review cannot reuse the retained pass after the pinned
+  // criterion changed, even when a later revision restores the original text.
+  const changedCriteria = codingReview({
+    ...assignment({ expected, scope, rows, verifier }),
+    revision: edited.objectiveRevision,
+    criteria: edited.criteriaSHA256,
+  }, () => "fixture-reviewer")
+  await expect(changedCriteria({ rows, captured: new Uint8Array() })).rejects.toThrow("Evidence changed")
   await expect(at(1)).rejects.toThrow("predates")
   const head = { ...rows.head, creatorHash: digest("other owner") }
   await expect(inspectCoding({ ...rows, head }, expected, scope, verifier)).rejects.toThrow("approval or scope")
