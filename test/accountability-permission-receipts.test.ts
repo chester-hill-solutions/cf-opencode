@@ -347,8 +347,12 @@ describe("permission decision receipts", () => {
     expect(receipt).toMatchObject({ route, actor: { kind: actor, id: null }, decision: "allow_once", outcome: "sent" })
   })
 
-  it("exports an API permission decision linked to the still-held dispatch after abrupt Conversation restart", async () => {
-    const key = "C1:accountability-permission-export"
+  it.each([
+    { outcome: "sent", reasonCode: "operator_allow_once" },
+    { outcome: "unknown", reasonCode: "dispatch_unknown" },
+  ])("exports API approval outcome $outcome with its active hold after abrupt Conversation restart", async ({ outcome, reasonCode }) => {
+    const lost = outcome === "unknown"
+    const key = lost ? "C1:accountability-permission-lost-ack" : "C1:accountability-permission-export"
     let stub = env.CONVERSATION.getByName(key)
     const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
     const conversationID = stub.id.toString()
@@ -362,7 +366,8 @@ describe("permission decision receipts", () => {
     const permission = { id: "req_export", sessionID: "ses_1", action: "CANARY_ACTION", resources: ["CANARY_PRIVATE_PATH"] }
     let approved = false
     const sdk = accountingRuntime(id => [{ id, type: "user", content: [{ type: "text", text }] }], undefined, {
-      ...permission, approved: () => approved, onReply: decision => { approved = decision === "once" },
+      ...permission, approved: () => approved, expired: () => lost && approved,
+      onReply: decision => { approved = decision === "once" }, loseReply: () => lost,
     })
     const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
       scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
@@ -380,14 +385,27 @@ describe("permission decision receipts", () => {
         await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
         const store = new ConversationStore(runtime.storage)
         expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
-        const response = await instance.fetch(new Request("https://conversation/permission", {
+        const approve = () => instance.fetch(new Request("https://conversation/permission", {
           method: "POST", headers: API_APPROVAL_HEADERS, body: JSON.stringify({ requestID: permission.id, decision: "once" }),
         }))
-        expect(response.status).toBe(200)
-        expect(await response.json()).toEqual({ ok: true })
+        const response = await approve()
+        expect(response.status).toBe(lost ? 503 : 200)
+        expect(await response.json()).toEqual(lost ? { error: "permission_dispatch_unknown" } : { ok: true })
+        expect(approved).toBe(true)
         const receipts = await storedReceipts(runtime)
         expect(receipts).toHaveLength(1)
         const receipt = receipts[0]
+        if (lost) {
+          expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
+          expect(receipt).toMatchObject({ decision: "allow_once", outcome, reasonCode })
+          expect(sdk.liveGets()).toBe(1)
+          expect(sdk.replies()).toBe(1)
+          const duplicate = await approve()
+          expect(duplicate.status).toBe(409)
+          expect(await duplicate.json()).toEqual({ error: "not_pending" })
+          expect((await store.get()).pending).toEqual({})
+          expect(await storedReceipts(runtime)).toEqual(receipts)
+        }
         const reservation = (await store.get()).budgetReservation
         if (!receipt || !reservation?.dispatched) throw new Error("Missing decision or dispatched hold")
         return { receipt, reservation, turnID: turn.id }
@@ -395,10 +413,9 @@ describe("permission decision receipts", () => {
       const actor = { kind: "api_key", id: null }
       const decision = {
         requestID: permission.id, turnID, sessionID: permission.sessionID, route: "api",
-        decision: "allow_once", outcome: "sent", reasonCode: "operator_allow_once",
+        decision: "allow_once", outcome, reasonCode,
         policyRevision: { settingsVersion: policy.version, policyDigest: null },
       }
-      expect(approved).toBe(true)
       expect(receipt).toMatchObject({ ...decision, actor, conversationID, action: permission.action, decidedAt: now })
       const { reservationID, date } = reservation
       if (!date) throw new Error("Missing hold date")
@@ -424,7 +441,9 @@ describe("permission decision receipts", () => {
       const envelope = await exportAccountabilityBundle({
         scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
       })
-      const verified = await verifyAccountabilityBundle(envelope, { expected: scope, canaries: ["CANARY_"] })
+      const verified = await verifyAccountabilityBundle(envelope, {
+        expected: scope, canaries: ["CANARY_", "Lost permission acknowledgement"],
+      })
       expect(verified.ok).toBe(true)
       expect(envelope.bundle.complete).toBe(true)
       expect(envelope.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 1, unreconciledFlag: false })
@@ -446,7 +465,7 @@ describe("permission decision receipts", () => {
         expect((await new ConversationStore(runtime.storage).get()).budgetReservation).toEqual(reservation)
       })
       expect(sdk.prompts).toEqual(["msg_" + reservationID])
-      expect(sdk.liveGets()).toBe(1)
+      expect(sdk.liveGets()).toBe(lost ? 2 : 1)
       expect(sdk.replies()).toBe(1)
       expect(unexpectedRuntime).not.toHaveBeenCalled()
       expect(outbound.mock.calls.length).toBe(0)
