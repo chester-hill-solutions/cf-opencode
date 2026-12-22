@@ -3,14 +3,20 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationStore } from "../src/state"
 import type { makeClient } from "../src/opencode"
+import { defaultSettings } from "../src/settings"
+import { exportAccountabilityBundle } from "../src/accountability/export"
+import { readConversationAccountabilitySource, readSettingsAccountabilitySource } from "../src/accountability/sources"
+import { verifyAccountabilityBundle } from "../src/accountability/verify"
 import {
   permissionDecisionReceiptSchema, recordPermissionDecision, type PermissionDecisionReceipt,
 } from "../src/accountability/permission-receipts"
 import {
   API_APPROVAL_HEADERS, APPROVAL_ACTOR_HEADER, APPROVAL_ROUTE_HEADER, SLACK_APPROVAL_HEADERS,
 } from "../src/conversation/approval-context"
-import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
+import { accountingPolicyConfig, accountingPolicyStart, accountingRuntime } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
+import { assertNoAccountingWrite, qualificationLedger, scopedAccountingRows } from "./helpers/qualification-ledger"
+import { ACCOUNTABILITY_EXPORT_ID } from "../tests/accountability-fixture"
 import { exportWithUnavailableReceipts, verifyReceiptRecovery } from "../tests/accountability-receipt-recovery"
 import { verifyReceiptRetention, writeRetentionReceipts } from "../tests/accountability-receipt-retention"
 import {
@@ -339,6 +345,115 @@ describe("permission decision receipts", () => {
       return receipts[0]
     })
     expect(receipt).toMatchObject({ route, actor: { kind: actor, id: null }, decision: "allow_once", outcome: "sent" })
+  })
+
+  it("exports an API permission decision linked to the still-held dispatch after abrupt Conversation restart", async () => {
+    const key = "C1:accountability-permission-export"
+    let stub = env.CONVERSATION.getByName(key)
+    const settings = () => env.SETTINGS.getByName("tenant:default:agent:default")
+    const conversationID = stub.id.toString()
+    const scope = { tenantID: "default", agentID: "default", conversationKey: key, accountingConversationID: conversationID,
+      contentMode: "metadata" as const }
+    // Keep native alarms ahead of the host clock across restart. Drive only turn:observe.
+    const now = vi.getRealSystemTime() + 3_600_000
+    const timestamp = new Date(now).toISOString()
+    const policy = { ...defaultSettings({}), streaming: false, version: 7, updatedAt: now }
+    const text = "CANARY_PRIVATE_PROMPT"
+    const permission = { id: "req_export", sessionID: "ses_1", action: "CANARY_ACTION", resources: ["CANARY_PRIVATE_PATH"] }
+    let approved = false
+    const sdk = accountingRuntime(id => [{ id, type: "user", content: [{ type: "text", text }] }], undefined, {
+      ...permission, approved: () => approved, onReply: decision => { approved = decision === "once" },
+    })
+    const ledger = () => runInDurableObject(settings(), async (_, { storage }) =>
+      scopedAccountingRows(await storage.list({ limit: 1000 }), conversationID))
+    const outbound = vi.spyOn(globalThis, "fetch").mockImplementation(() => { throw new Error("Unexpected outbound request") })
+    vi.setSystemTime(now)
+    try {
+      await runInDurableObject(settings(), (_, { storage }) => storage.put("settings", policy))
+      const { receipt, reservation, turnID } = await runInDurableObject(stub, async (instance, runtime) => {
+        instance.transport = sdk.transport
+        const sent = await instance.fetch(new Request("https://conversation/message", {
+          method: "POST", body: JSON.stringify({ text }),
+        }))
+        expect(sent.status).toBe(200)
+        const { turn } = await sent.json<{ turn: { id: string } }>()
+        await driveConversationJobs(instance, runtime.storage, ["turn:observe"])
+        const store = new ConversationStore(runtime.storage)
+        expect((await store.get()).pending[permission.id]).toBe(permission.sessionID)
+        const response = await instance.fetch(new Request("https://conversation/permission", {
+          method: "POST", headers: API_APPROVAL_HEADERS, body: JSON.stringify({ requestID: permission.id, decision: "once" }),
+        }))
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ ok: true })
+        const receipts = await storedReceipts(runtime)
+        expect(receipts).toHaveLength(1)
+        const receipt = receipts[0]
+        const reservation = (await store.get()).budgetReservation
+        if (!receipt || !reservation?.dispatched) throw new Error("Missing decision or dispatched hold")
+        return { receipt, reservation, turnID: turn.id }
+      })
+      const actor = { kind: "api_key", id: null }
+      const decision = {
+        requestID: permission.id, turnID, sessionID: permission.sessionID, route: "api",
+        decision: "allow_once", outcome: "sent", reasonCode: "operator_allow_once",
+        policyRevision: { settingsVersion: policy.version, policyDigest: null },
+      }
+      expect(approved).toBe(true)
+      expect(receipt).toMatchObject({ ...decision, actor, conversationID, action: permission.action, decidedAt: now })
+      const { reservationID, date } = reservation
+      if (!date) throw new Error("Missing hold date")
+      expect(date).toBe(timestamp.slice(0, 10))
+      const before = await ledger()
+      qualificationLedger(before, { conversationID, reservationID, date }, "held")
+
+      // Restart the active Conversation without waiting for the turn to settle.
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+      stub = env.CONVERSATION.getByName(key)
+      await evictDurableObject(settings())
+      const unexpectedRuntime = vi.fn(() => { throw new Error("Unexpected runtime access during export") })
+      const conversation = await runInDurableObject(stub, async (instance, { storage }) => {
+        instance.transport = unexpectedRuntime
+        const state = await new ConversationStore(storage).get()
+        expect(state.budgetReservation).toEqual(reservation)
+        expect(state.pending).toEqual({})
+        return readConversationAccountabilitySource(storage, state, { accountingConversationID: conversationID, now })
+      })
+      expect(conversation.decisionReceipts).toEqual([receipt])
+      const central = await runInDurableObject(settings(), (_, { storage }) => storage.transaction(tx =>
+        readSettingsAccountabilitySource(tx, { conversationID, now })))
+      const envelope = await exportAccountabilityBundle({
+        scope, conversation, settings: central, now, exportID: ACCOUNTABILITY_EXPORT_ID,
+      })
+      const verified = await verifyAccountabilityBundle(envelope, { expected: scope, canaries: ["CANARY_"] })
+      expect(verified.ok).toBe(true)
+      expect(envelope.bundle.complete).toBe(true)
+      expect(envelope.bundle.unknowns).toEqual({ unknownCostCount: 0, unresolvedHoldCount: 1, unreconciledFlag: false })
+      const records = (kind: string) => envelope.records.filter(record => record.kind === kind)
+      expect(records("decision.permission")).toMatchObject([{
+        actor, occurredAt: timestamp, payload: { ...decision, receiptID: receipt.receiptID, action: null },
+        redactions: [{ field: "payload.action", class: "decision", omitted: true, rule: "mode_metadata_omits_decision_fields" }],
+      }])
+      expect(records("policy.snapshot")).toMatchObject([{ payload: { settingsVersion: policy.version, updatedAt: timestamp } }])
+      expect(records("turn.lifecycle")).toMatchObject([{ payload: { turnID, sessionID: permission.sessionID, reservationID, state: "running" } }])
+      expect(records("usage.settlement")).toMatchObject([{
+        payload: { turnID, sessionID: permission.sessionID, reservationID, state: "hold", holdActive: true, holdDispatched: true },
+      }])
+      expect(records("usage.hold")).toMatchObject([{ payload: { conversationID, reservationID, date, state: "held", costUSD: 0.1 } }])
+      expect(records("usage.retirement")).toEqual([])
+      assertNoAccountingWrite(before, await ledger())
+      await runInDurableObject(stub, async (_, runtime) => {
+        expect(await storedReceipts(runtime)).toEqual([receipt])
+        expect((await new ConversationStore(runtime.storage).get()).budgetReservation).toEqual(reservation)
+      })
+      expect(sdk.prompts).toEqual(["msg_" + reservationID])
+      expect(sdk.liveGets()).toBe(1)
+      expect(sdk.replies()).toBe(1)
+      expect(unexpectedRuntime).not.toHaveBeenCalled()
+      expect(outbound.mock.calls.length).toBe(0)
+    } finally {
+      vi.useRealTimers()
+      outbound.mockRestore()
+    }
   })
 
   it.each(["reset", "delete"] as const)("clears source-owned receipts on %s", async (action) => {
