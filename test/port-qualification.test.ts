@@ -233,6 +233,7 @@ it("Worker Fetch: shared authenticated read-only turn list survives restart with
     restart: async () => {
       await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
       stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+      await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
     },
     prompts: sdk.count,
   })
