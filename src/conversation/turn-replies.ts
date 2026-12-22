@@ -16,6 +16,7 @@ import { projectDelegationHandle, publicDelegationSummary } from "../delegation-
 import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
 import type { WorkspaceCheckObservation } from "../workspace-check"
 import type { TurnDeadlinePreview } from "../turn-deadline"
+import { ANSWER_IDEMPOTENCY_KEY_PATTERN } from "../questions"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -182,6 +183,27 @@ function replyTarget(pathname: string): string | undefined {
   return decodeURIComponent(pathname.slice("/turns/".length, -"/reply".length))
 }
 
+/** `POST /turns/:id/continue`, or undefined for any other request. */
+function continuationTarget(request: Request, pathname: string): string | undefined {
+  if (request.method !== "POST" || !pathname.startsWith("/turns/") || !pathname.endsWith("/continue")) {
+    return undefined
+  }
+  return decodeURIComponent(pathname.slice("/turns/".length, -"/continue".length))
+}
+
+async function continuationRoute(request: Request, pathname: string, control: TurnControl): Promise<Response | undefined> {
+  const turnID = continuationTarget(request, pathname)
+  if (turnID === undefined) return undefined
+  if (!turnID) return Response.json({ ok: false, error: "invalid turn id" }, { status: 400 })
+  const body = await request.json().catch(() => undefined) as { idempotencyKey?: unknown } | undefined
+  const key = body?.idempotencyKey
+  if (typeof key !== "string" || !ANSWER_IDEMPOTENCY_KEY_PATTERN.test(key)) {
+    return Response.json({ ok: false, error: "invalid idempotencyKey" }, { status: 400 })
+  }
+  if (!control.continue) return Response.json({ ok: false, error: "continuation unavailable" }, { status: 503 })
+  return control.continue(turnID, key)
+}
+
 /** `POST /turns/:id/cancel`, or undefined for any other request. */
 function cancelTarget(request: Request, pathname: string): string | undefined {
   if (request.method !== "POST" || !pathname.startsWith("/turns/") || !pathname.endsWith("/cancel")) {
@@ -198,6 +220,8 @@ export interface TurnControl {
   nativeUsage?: UsageReader
   /** Read-only, non-enforcing deadline preview from the stored clock. */
   deadline?(): Promise<TurnDeadlinePreview | undefined>
+  /** Re-arm one exhausted retry at the caller's request; never creates a reservation. */
+  continue?(turnID: string, key: string): Promise<Response>
   turnCheckObservation?(turnID: string): Promise<WorkspaceCheckObservation | undefined>
   storage?: KeyValueStorage
   recent?(): Promise<Response>
@@ -213,6 +237,8 @@ export async function passiveReadRoute(
 ): Promise<Response | undefined> {
   const pathname = new URL(request.url).pathname
   if (pathname === "/recent-requests") return control.recent?.()
+  const continuation = await continuationRoute(request, pathname, control)
+  if (continuation) return continuation
   const cancelID = cancelTarget(request, pathname)
   if (cancelID !== undefined) {
     return cancelID ? control.cancel(cancelID, callerFromRequest(request)) : Response.json({ error: "invalid turn id" }, { status: 400 })

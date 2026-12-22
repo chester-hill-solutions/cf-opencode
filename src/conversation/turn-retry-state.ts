@@ -247,6 +247,79 @@ export function scheduleTurnRetry(store: RetryStateStorage, input: ScheduleTurnR
   return store.update<ScheduleTurnRetryResult>((state) => scheduleTransition(state, input))
 }
 
+export interface CallerContinuationInput {
+  turnID: string
+  key: string
+  now: number
+}
+
+export type CallerContinuationResult =
+  | { kind: "scheduled" | "replayed"; attempt: number; nextAttemptAt: number }
+  | { kind: "exists" | "unavailable" | "hold_settled" | "delivery_pending" | "stopped" | "foreign" }
+
+/**
+ * Re-arm one exhausted automatic retry at the caller's request. It never creates
+ * a reservation, clears a delivery fence or supersedes steering: only a held,
+ * un-fenced, current turn with an exhausted retry can continue.
+ */
+export function scheduleCallerContinuation(
+  store: RetryStateStorage,
+  input: CallerContinuationInput,
+): Promise<CallerContinuationResult> {
+  return store.update<CallerContinuationResult>((state) => continuationTransition(state, input))
+}
+
+function existingContinuation(
+  state: ConversationState,
+  input: CallerContinuationInput,
+): CallerContinuationResult | undefined {
+  const prior = state.turnContinuation?.turnID === input.turnID ? state.turnContinuation : undefined
+  if (!prior) return undefined
+  return prior.key === input.key
+    ? { kind: "replayed", attempt: prior.attempt, nextAttemptAt: prior.nextAttemptAt }
+    : { kind: "exists" }
+}
+
+function continuationRefusal(
+  state: ConversationState,
+  retry: NonNullable<ConversationState["turnRetry"]>,
+): CallerContinuationResult | undefined {
+  if (deliveryPending(retry)) return { kind: "delivery_pending" }
+  if (!state.budgetReservation) return { kind: "hold_settled" }
+  if (turnStopped(turnByID(state, retry.turnID))) return { kind: "stopped" }
+  if (retry.attempts < TURN_RETRY_LIMIT || retry.supersededAt !== undefined) return { kind: "unavailable" }
+  return undefined
+}
+
+function continuationTransition(
+  state: ConversationState,
+  input: CallerContinuationInput,
+): { next?: ConversationState; result: CallerContinuationResult } {
+  if (state.turnID !== input.turnID) return { result: { kind: "foreign" } }
+  const retry = activeRetry(state, input.turnID)
+  if (!retry) return { result: { kind: "unavailable" } }
+  const existing = existingContinuation(state, input)
+  if (existing) return { result: existing }
+  const refusal = continuationRefusal(state, retry)
+  if (refusal) return { result: refusal }
+  const continuation = { turnID: input.turnID, key: input.key, attempt: retry.attempts, at: input.now, nextAttemptAt: input.now }
+  // The exhausted record still names the previous failure and its sent prompt.
+  // Rebind to the terminal assistant message and open a fresh delivery fence.
+  const completion = state.turnCompletion?.turnID === input.turnID ? state.turnCompletion : undefined
+  const afterMessageID = completion?.assistantMessageID ?? retry.afterMessageID
+  return {
+    next: {
+      ...state,
+      turnRetry: {
+        ...retry, afterMessageID, nextAttemptAt: input.now,
+        promptedAt: undefined, promptFailures: undefined, delivery: undefined,
+      },
+      turnContinuation: continuation,
+    },
+    result: { kind: "scheduled", attempt: continuation.attempt, nextAttemptAt: continuation.nextAttemptAt },
+  }
+}
+
 function openTurnForPromptFailure(state: ConversationState, input: { turnID: string }) {
   if (state.phase !== "running" || state.turnID !== input.turnID) return undefined
   const turn = turnByID(state, input.turnID)

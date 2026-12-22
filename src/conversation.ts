@@ -37,8 +37,9 @@ import { HARNESS_FEEDBACK_INTAKE_KEY, HARNESS_FEEDBACK_INTAKE_PATH } from "./har
 import { ConversationMemoryShadow, memoryShadowFor } from "./conversation/memory-shadow"
 import { memoryServices } from "./conversation/memory-port"
 import { cancelTurn, passiveReadRoute } from "./conversation/turn-replies"
+import { continueTurn, turnObservation } from "./conversation/caller-continuation"
 import { queueCapacity, queueRetryDelay } from "./queue"
-import { projectSlackObservation, projectStoredTurnObservation } from "./conversation/turn-deadline-observation"
+import { projectSlackObservation } from "./conversation/turn-deadline-observation"
 import { settingsDispatchDeadline, type DispatchDeadlinePolicy } from "./conversation/turn-deadline-clock"
 import { ConversationAdmissions } from "./conversation/admissions"
 import { ConversationRuntimeUpgrades } from "./conversation/runtime-upgrades"
@@ -667,8 +668,9 @@ export class Conversation extends DurableObject<Env> {
     if (isSourceCheckpointPath(path)) return this.checkpoints.source.request(request, () => this.admissions.withLock(() => this.runtimeAccess.useWarm(() => this.checkpoints.captureSourceWhenQuiescent(async () => this.runtime.warmControlPort(this.controlPlane.cachedToken ?? "")))))
     const workspace = this.passiveWorkspaceRoute(request, path)
     if (workspace) return workspace
-    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: async () => (await this.turnObservation()).deadlinePreview, turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
-      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }) })
+    const passive = await passiveReadRoute(request, this.store, { nativeUsage: this.nativeUsage, storage: this.ctx.storage, deadline: async () => (await turnObservation(this.store, this.ctx.storage)).deadlinePreview, turnCheckObservation: id => this.checkDispatcher.turnObservation(id, this.nativeUsage), ...this.controlPlane.questionHandlers(request),
+      recent: () => recentProjection(request, this.key, this.store, this.ctx.storage), cancel: (id, caller) => cancelTurn(this.deliveryControls, id, { storage: this.ctx.storage, caller }),
+      continue: (id, key) => continueTurn(this.store, this.scheduler, id, key) })
     if (passive) return passive
     await this.scheduler.captureLegacyAlarmMigration(false)
     return this.lifecycle.fetch(request)
@@ -775,7 +777,7 @@ export class Conversation extends DurableObject<Env> {
       if (!recovery) return Response.json({ error: "action and SHA-256 expectedSnapshotID are required" }, { status: 400 })
       return this.recoveryActions.act(recovery.action, recovery.expectedSnapshotID)
     }
-    if (url.pathname === "/state") return Response.json({ ...withoutCreators(await this.store.get()), turnObservation: await this.turnObservation(), stop: await readStopObservation(this.ctx.storage, this.store) })
+    if (url.pathname === "/state") return Response.json({ ...withoutCreators(await this.store.get()), turnObservation: await turnObservation(this.store, this.ctx.storage), stop: await readStopObservation(this.ctx.storage, this.store) })
     if (url.pathname === "/health") return Response.json({ ok: true })
     if (url.pathname === "/provider-credentials") return this.providerOnboarding.providerCredentials(request)
     if (url.pathname === "/provider-status") return this.providerOnboarding.providerStatus(request)
@@ -784,7 +786,7 @@ export class Conversation extends DurableObject<Env> {
     if (url.pathname === "/recycle" && request.method === "POST") return this.onRecycle(url.searchParams.get("restart") === "1")
     if (url.pathname === "/debug" && request.method === "GET") {
       return Response.json({
-        turnObservation: await this.turnObservation(),
+        turnObservation: await turnObservation(this.store, this.ctx.storage),
         stop: await readStopObservation(this.ctx.storage, this.store),
         streamState: this.turnExecution.currentStreamState,
         streaming: this.turnExecution.isStreaming,
@@ -939,9 +941,6 @@ export class Conversation extends DurableObject<Env> {
     })
   }
 
-  private async turnObservation() {
-    return projectStoredTurnObservation(this.store, this.ctx.storage, Date.now())
-  }
   private get settingsDO() { return conversationSettings(this.env, this.key ?? this.ctx.id.name) }
   private settings(): Promise<HarnessSettings> { return workspaceSettings(this.settingsDO) }
 

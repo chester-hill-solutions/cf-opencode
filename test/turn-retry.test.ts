@@ -527,6 +527,44 @@ describe("turn retries", () => {
     expect(result.current.turnRetry).toBeUndefined()
     expect(result.current.turns?.[0]).toMatchObject({ state: "failed" })
   })
+
+  it("re-arms one exhausted retry through the caller continuation route and replays its receipt", async () => {
+    const stub = await prepare("C1:retry-continue")
+    const result = await runInDurableObject(stub, async (instance, runtime) => {
+      const counters = { prompts: 0 }
+      instance.transport = fakeContainer({ beforePrompt: [user("u0", "start")], afterPrompt: () => [user("u0", "start")], counters })
+      await admit(instance)
+      const saved = await runtime.storage.get<ConversationState>("state")
+      const turnID = String(saved?.turnID)
+      await runtime.storage.put("state", {
+        ...saved,
+        turnRetry: {
+          turnID, attempts: 3, afterMessageID: "a_old", nextAttemptAt: Date.now() + 60_000,
+          promptedAt: Date.now(), reason: "Service unavailable",
+        },
+        turnCompletion: { turnID, at: Date.now(), outcome: "failed", assistantMessageID: "a_terminal" },
+      })
+      const call = (key: string) => instance.fetch(new Request("https://conversation/turns/" + turnID + "/continue", {
+        method: "POST", body: JSON.stringify({ idempotencyKey: key }),
+      }))
+      const first = await call("caller-1")
+      const replay = await call("caller-1")
+      const conflict = await call("caller-2")
+      const after = await runtime.storage.get<ConversationState>("state")
+      return {
+        statuses: [first.status, replay.status, conflict.status],
+        first: await first.json(), replay: await replay.json(), conflict: await conflict.json(),
+        retry: after?.turnRetry, continuation: after?.turnContinuation, hold: after?.budgetReservation,
+      }
+    })
+    expect(result.statuses).toEqual([202, 200, 409])
+    expect(result.replay).toEqual(result.first)
+    expect(result.conflict).toEqual({ ok: false, error: "exists" })
+    expect(result.retry).toMatchObject({ afterMessageID: "a_terminal" })
+    expect(result.retry?.promptedAt).toBeUndefined()
+    expect(result.continuation).toMatchObject({ key: "caller-1", attempt: 3 })
+    expect(result.hold).toBeDefined()
+  })
 })
 
 // Pair with scripts/smoke-turn-loss.sh. A cold image can recover the exact
