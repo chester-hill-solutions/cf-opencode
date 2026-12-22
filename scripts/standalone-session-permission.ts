@@ -1,4 +1,3 @@
-import { isPermissionNotFoundError } from "@opencode/client"
 import { recordPermissionDecision, PERMISSION_DECISION_RECEIPT_RETENTION_MS } from "../src/accountability/permission-receipts"
 import { actionLabel, bounded } from "../src/accountability/redact"
 import { approvalRefusal, claimApproval } from "../src/conversation/permission-dispatch"
@@ -7,6 +6,10 @@ import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState } from "../src/state"
 import type { StandaloneConversationStorage, StandaloneConversationTransaction } from "./standalone-conversation-storage"
 import type { StandaloneSessionAdmissionOptions } from "./standalone-session-admission"
+
+function isPermissionNotFound(error: unknown): error is { requestID: string } {
+  return typeof error === "object" && error !== null && "_tag" in error && error._tag === "PermissionNotFoundError"
+}
 
 const conflict = () => Response.json({ error: "not_pending" }, { status: 409 })
 const unknown = () => Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
@@ -144,7 +147,7 @@ export async function approveOnce(handle: StandaloneConversationStorage, options
   const before = await handle.transaction(tx => pending(tx, requestID), active, handle.fence)
   if (!before) return conflict()
   const permission = await lookup(observation, before, requestID).catch(error => {
-    if (isPermissionNotFoundError(error) && error.requestID === requestID) return "expired" as const
+    if (isPermissionNotFound(error) && error.requestID === requestID) return "expired" as const
     throw error
   })
   if (!permission || await blocked()) return conflict()
