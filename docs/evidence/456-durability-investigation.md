@@ -5,6 +5,16 @@
 defaults, schema or production data were changed. Current spending, approvals
 and durable jobs remain on the existing store. #457 stays gated.
 
+## Store decision · 2026-12-22
+
+The product owner selected the checked SQLite journal with explicit directory
+sync as the standalone authoritative store, adopting option 1 from the
+recommendation below. This is a store choice, not an authority transfer: #456
+remains negative until acknowledged state/wake pairs survive physical disk loss
+and an independent restore on matched target hardware. PGlite remains a
+fixture and negative control; PostgreSQL stays deferred unless SQLite fails
+qualification.
+
 ## Scope and host
 
 - Host: macOS 27.2.1 arm64 (Darwin 27.2.0), Bun 1.4.4, SQLite 3.54.0,

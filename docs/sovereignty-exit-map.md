@@ -103,7 +103,7 @@ open.
 
 | Order | Slice | Depends on | Hard gate and required evidence | Unblocks |
 | --- | --- | --- | --- | --- |
-| **1** | **Durability authority — #456** | Current negative fixture and store decision | Choose and qualify the authoritative store (SQLite journal with explicit directory sync, or supported PostgreSQL behind the same transaction boundary). Prove acknowledged state+wake pairs survive process kill, reset, disk loss and restore; **#456 remains negative until then** (PGlite NodeFS and plain SQLite DELETE/FULL lost acknowledged pairs). No migration of jobs, spending or approvals before this. | Authority for #452/#459/#458/#481, #455 restore and any cutover. |
+| **1** | **Durability authority — #456** | Store decided 2026-12-22: checked SQLite journal with explicit directory sync (owner); current negative fixture | Qualify the selected authoritative store: **checked SQLite journal with explicit directory sync**, chosen by the owner on 2026-12-22 (supported PostgreSQL stays an alternative only if SQLite fails qualification). Prove acknowledged state+wake pairs survive process kill, reset, disk loss and restore; **#456 remains negative until then** (PGlite NodeFS and plain SQLite DELETE/FULL lost acknowledged pairs). No migration of jobs, spending or approvals before this. | Authority for #452/#459/#458/#481, #455 restore and any cutover. |
 | **2** | **Fencing, atomic wake and accounting — #452, #458, #459** | #456 authority; #457 owner/ledger parity | Durable owner/generation fence across process death; atomic state + wake + reservation; retired readers and late acknowledgements refused; unknown costs stay held; Worker process-loss, no-traffic and ambiguity parity [port-452 qualification](evidence/port-452-qualification.md) currently records blocked. | Cross-process standalone admission, ledger parity and safe ownership handoff. |
 | **3** | **Lifecycle parity — #481, #487** | #452/#458 atomic wake and durable jobs; #456 authority | Implement or explicitly refuse each of the ten unsupported standalone job kinds; seal lifecycle markers with acknowledgement in one transaction; trusted standalone bootstrap and checkpoint-retry producer. Current standalone supports 3/13 kinds; #487 records six more handlers open. | Full standalone controller (automation, reply, workspace sync, checks, idle/lease, GitHub review, feedback). |
 | **4** | **Independent custody and restore — #455, #476, #478** | #456 authoritative store; Stow archive/metadata contract | Independent encrypted archive store outside agent reach, separately held keys, trusted namespace/freshness floor, paired-host/offline operator restore, deletion/receipt bounds, tenant mapping; current #476/#478 fixtures are local only and #455 independent custody is unproved. | Restore, backup RPO/RTO and export/import for PORT-10/11. |
@@ -114,9 +114,12 @@ open.
 
 ### Hard-gate notes
 
-- **#456 is the first authority gate.** The current PGlite/plain-SQLite
-  reset counterexample is negative; a passing clean reopen, synthetic process
-  recovery or CI job does not overturn it.
+- **#456 is the first authority gate.** The PGlite/plain-SQLite reset
+  counterexample is negative. On 2026-12-22 the owner selected the checked
+  SQLite journal with explicit directory sync as the standalone store; a
+  passing clean reopen, synthetic process recovery or CI job still does not
+  overturn #456, and disk-loss plus independent-restore proof remains required
+  before authority moves.
 - **#455 is a custody gate, not just a backup test.** Same-host copies and
   synthetic second operators do not prove host-loss recovery, tenant freshness
   or separately held keys.
