@@ -12,6 +12,11 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "tools/vendor"
+# The maintained OpenCode fork is consumed as a local tarball, not a CHS public
+# source. Pin its exact bytes so the exception cannot authorize another archive.
+FORK_CORE = "runtime/opencode/vendor/opencode-core-2.6.4-aboiteau.tgz"
+FORK_CORE_SPEC = "@opencode/core@./vendor/opencode-core-2.6.4-aboiteau.tgz"
+FORK_CORE_SHA256 = "ed3b86d860f6660e6216093ffe407649783891f9ce5c9a178f8fb539c72f92d2"
 PINS = VENDOR / "sources.json"
 DOC = VENDOR / "PROVENANCE.md"
 ORG = "chester-hill-solutions"
@@ -148,7 +153,7 @@ def public_locks(env, expected):
     require("bun.lock" in locks, "Missing root lock")
     sandbox = Path(env["HOME"]) / "install"
     for path in tracked:
-        if Path(path).name in ("bun.lock", "package.json") or path.startswith("tools/vendor/") and path.endswith(".tgz"):
+        if Path(path).name in ("bun.lock", "package.json") or path == FORK_CORE or path.startswith("tools/vendor/") and path.endswith(".tgz"):
             dest = sandbox / path
             dest.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / path, dest)
@@ -165,6 +170,10 @@ def public_locks(env, expected):
             if registry and re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+[-+.\w]*", spec):
                 continue
             if path == "bun.lock" and spec == "@aboiteau/ui@workspace:packages/ui":
+                continue
+            if path == "runtime/opencode/bun.lock" and spec == FORK_CORE_SPEC:
+                require(hashlib.sha256((ROOT / FORK_CORE).read_bytes()).hexdigest() == FORK_CORE_SHA256,
+                        "Fork core archive digest mismatch")
                 continue
             require(path == "bun.lock" and spec in expected, f"{path}: unverified dependency {spec}")
             local.add(spec)

@@ -17,6 +17,7 @@
     "effect": "4.1.0"
   },
   "overrides": {
+    "@opencode/core": "file:./vendor/opencode-core-2.6.4-aboiteau.tgz",
     "@effect/platform-node": "4.1.0",
     "@effect/platform-node-shared": "4.1.0",
     "effect": "4.1.0"

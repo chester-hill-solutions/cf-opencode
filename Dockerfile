@@ -23,6 +23,8 @@ FROM --platform=$BUILDPLATFORM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3
 ARG TARGETARCH
 WORKDIR /app/runtime/opencode
 COPY runtime/opencode/package.json runtime/opencode/bun.lock ./
+# The runtime pins the maintained OpenCode core from this vendored tarball.
+COPY runtime/opencode/vendor ./vendor
 # Only the headless simulation backend is used. Keep the release parser,
 # runtime JS and the glibc binaries for the target, outside Bun's cache.
 RUN set -eu; \
