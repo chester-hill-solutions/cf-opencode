@@ -4,6 +4,8 @@ import { cancelTurn, turnListReceipt, turnReplyReceipt, turnStatusReceipt } from
 import type { ConversationEvent } from "../src/events"
 import { ConversationStore } from "../src/state"
 import { openHostScope } from "./standalone-host-storage"
+import { previewTurnDeadline } from "../src/turn-deadline"
+import { currentClock, stateBinding } from "../src/conversation/turn-deadline-clock"
 import { openStandaloneSessionAdmission, type StandaloneSessionAdmissionOptions } from "./standalone-session-admission"
 
 export type SessionBinding = Omit<StandaloneSessionAdmissionOptions, "conversationID" | "delivery" | "settings" | "nativeWriter"> &
@@ -17,6 +19,16 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
   settings: StandaloneSessionAdmissionOptions["settings"]) {
   const handle = await openHostScope(binding.stateDirectory, conversationID, binding.hostStorage)
   const store = new ConversationStore(handle.storage)
+  /** The same bounded, non-enforcing preview as the Worker; never the private clock. */
+  async function deadline() {
+    return handle.transaction(async tx => {
+      const state = await new ConversationStore(tx).get()
+      const binding = stateBinding(state)
+      if (!binding) return undefined
+      const current = await currentClock(tx, binding)
+      return current ? previewTurnDeadline(current.state, Date.now(), current.clock) : undefined
+    }).catch(() => undefined)
+  }
   let timer: ReturnType<typeof setInterval> | undefined
   let closed = false
   function stop() {
@@ -79,9 +91,15 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     replay: owner.replay,
     approveOnce: owner.approveOnce,
     cancel: (id: string) => cancelTurn(owner, id),
-    turns: () => read(() => handle.transaction(tx => turnListReceipt(new ConversationStore(tx)))),
+    turns: () => read(async () => {
+      const preview = await deadline()
+      return handle.transaction(tx => turnListReceipt(new ConversationStore(tx), undefined, preview))
+    }),
     reply: (id: string) => read(() => handle.transaction(tx => turnReplyReceipt(new ConversationStore(tx), id))),
-    status: (id: string) => read(() => handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id))),
+    status: (id: string) => read(async () => {
+      const preview = await deadline()
+      return handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id, { deadline: async () => preview }))
+    }),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),
     event,
     async close(failedStartup = false) {

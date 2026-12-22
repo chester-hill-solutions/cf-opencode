@@ -15,6 +15,7 @@ import { appendDelegationEvent, readIssuedDelegation, readDelegationRecord, type
 import { projectDelegationHandle, publicDelegationSummary } from "../delegation-handle"
 import { callerFromRequest, UNKNOWN_CALLER, type TrustedCaller } from "../caller-context"
 import type { WorkspaceCheckObservation } from "../workspace-check"
+import type { TurnDeadlinePreview } from "../turn-deadline"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
 
@@ -195,6 +196,8 @@ function cancelTarget(request: Request, pathname: string): string | undefined {
  */
 export interface TurnControl {
   nativeUsage?: UsageReader
+  /** Read-only, non-enforcing deadline preview from the stored clock. */
+  deadline?(): Promise<TurnDeadlinePreview | undefined>
   turnCheckObservation?(turnID: string): Promise<WorkspaceCheckObservation | undefined>
   storage?: KeyValueStorage
   recent?(): Promise<Response>
@@ -223,8 +226,8 @@ export async function passiveReadRoute(
   return passiveGetRoute(pathname, store, control)
 }
 
-export async function turnListReceipt(store: ConversationStore, nativeUsage?: UsageReader) {
-  const list = turnList(await store.get())
+export async function turnListReceipt(store: ConversationStore, nativeUsage?: UsageReader, deadline?: TurnDeadlinePreview) {
+  const list = turnList(await store.get(), deadline)
   const usage = await nativeUsage?.getMany(list.turns.map(turn => turn.id))
   for (const turn of list.turns) {
     turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
@@ -242,7 +245,7 @@ async function passiveGetRoute(pathname: string, store: ConversationStore, contr
   }
   const directRoute = directRoutes[pathname]
   if (directRoute) return directRoute()
-  if (pathname === "/turns") return turnListReceipt(store, control.nativeUsage)
+  if (pathname === "/turns") return turnListReceipt(store, control.nativeUsage, await control.deadline?.())
   const replyID = replyTarget(pathname)
   if (replyID !== undefined) return turnReplyReceipt(store, replyID, control.storage)
   if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control)
@@ -283,17 +286,30 @@ function decodedTurnID(rawID: string) {
 }
 
 export async function turnStatusReceipt(store: ConversationStore, rawID: string,
-  { nativeUsage, storage, turnCheckObservation }: Pick<TurnControl, "nativeUsage" | "storage" | "turnCheckObservation"> = {}): Promise<Response> {
+  control: Pick<TurnControl, "nativeUsage" | "storage" | "turnCheckObservation" | "deadline"> = {}): Promise<Response> {
   const id = decodedTurnID(rawID)
   if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
   const snapshot = await store.readTurnOutput(id, true)
-  if (!snapshot) return missingTurnResponse(id, storage)
-  const { state, turn: stored, output, workOrder } = snapshot
+  if (!snapshot) return missingTurnResponse(id, control.storage)
+  return Response.json(await turnStatusBody(snapshot, control))
+}
+
+/** Attach the bounded preview without widening the receipt when no clock applies. */
+function withDeadline<T extends object>(receipt: T, deadline?: TurnDeadlinePreview): T | (T & { deadline: TurnDeadlinePreview }) {
+  return deadline ? { ...receipt, deadline } : receipt
+}
+
+type TurnSnapshot = NonNullable<Awaited<ReturnType<ConversationStore["readTurnOutput"]>>>
+
+async function turnStatusBody(
+  { state, turn: stored, output, workOrder }: TurnSnapshot,
+  { nativeUsage, storage, turnCheckObservation, deadline }: Pick<TurnControl, "nativeUsage" | "storage" | "turnCheckObservation" | "deadline">,
+) {
   const turn = reconcileLostQueueTurn(state, stored)
-  const [nativeExecution, workspaceCheck, delegation] = await Promise.all([
-    nativeUsage?.get(turn.id), turnCheckObservation?.(turn.id), delegationFields(id, turn, state, storage),
+  const [nativeExecution, workspaceCheck, delegation, deadlinePreview] = await Promise.all([
+    nativeUsage?.get(turn.id), turnCheckObservation?.(turn.id), delegationFields(turn.id, turn, state, storage), deadline?.(),
   ])
-  return Response.json({
+  return withDeadline({
     turn: {
       ...publicTurn(turn, {
         activeReservationID: state.budgetReservation?.reservationID,
@@ -309,7 +325,7 @@ export async function turnStatusReceipt(store: ConversationStore, rawID: string,
       output,
     },
     ...delegation,
-  })
+  }, deadlinePreview)
 }
 
 /** Completion evidence belongs only to the turn it names. */
