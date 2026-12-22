@@ -1,6 +1,6 @@
 # Compare scoped host workflows
 
-## Queue cancellation, lost acknowledgement, one-time and expired permission and turn history
+## Authenticated conversation workflows
 
 ```sh
 bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
@@ -11,6 +11,11 @@ Bun processes. Each receives a fresh run identity. The parent requires one
 matching receipt per case and backend. It rejects missing, stale, duplicate
 or changed results. The report contains the transport, checked effects,
 elapsed time and child peak RSS. It omits credentials and conversation IDs.
+
+- Two conversations submit concurrently with the same key against one agent’s
+  final $0.10. One receives a turn and dispatches once against the only hold.
+  The other receives an agent budget refusal (429) without a turn, queued work
+  or a prompt. This case checks admission while the winning hold is active.
 
 - Cancellation before admission must leave no prompt, charge or retry wake
   after reopening. The submitter and reader cannot cancel.

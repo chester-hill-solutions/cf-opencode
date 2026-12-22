@@ -11,7 +11,7 @@ import type { ReleaseUsageInput } from "../src/settings-reservations"
 import { ConversationStore } from "../src/state"
 import type { TurnRecord } from "../src/turns"
 import { input, sessionRequest } from "./fixtures/fetch-session"
-import { accepted, launch, permissionProvider, token } from "./fixtures/port-host"
+import { accepted, launch, launchBudgetRace, permissionProvider, token } from "./fixtures/port-host"
 import { exerciseQueuedCancellation } from "./fixtures/queued-cancel-conformance"
 import { exerciseExpiredPermission } from "./fixtures/permission-expired-conformance"
 import { exerciseLostAckPermission } from "./fixtures/permission-lost-ack-conformance"
@@ -19,6 +19,23 @@ import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
 import { exerciseTurnList } from "./fixtures/turn-list-conformance"
 import { exerciseEventReconnect } from "./fixtures/event-reconnect-conformance"
 import { exerciseQueueRestartDrain } from "./fixtures/queue-restart-drain-conformance"
+import { exerciseBudgetRace } from "./fixtures/budget-race-conformance"
+
+test("private Fetch: shared Settings budget admits one concurrent conversation and refuses the other", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-budget-race-"))
+  let host: Awaited<ReturnType<typeof launchBudgetRace>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launchBudgetRace(directory)
+    const result = await exerciseBudgetRace(host)
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual(host.identity)
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 test("private Fetch: shared control-only queued cancellation survives restart without dispatch or spend", async () => {
   const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))

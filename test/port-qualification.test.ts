@@ -19,6 +19,51 @@ import { exercisePermissionOnce } from "../tests/fixtures/permission-once-confor
 import { exerciseTurnList } from "../tests/fixtures/turn-list-conformance"
 import { exerciseEventReconnect } from "../tests/fixtures/event-reconnect-conformance"
 import { exerciseQueueRestartDrain } from "../tests/fixtures/queue-restart-drain-conformance"
+import { exerciseBudgetRace } from "../tests/fixtures/budget-race-conformance"
+
+it("Worker Fetch: shared daily budget admits one concurrent conversation and refuses the other", async () => {
+  const tenant = "default"
+  const agent = { tenantID: tenant, agentID: "budget-race" }
+  const names = [localName + ":budget-race:0", localName + ":budget-race:1"] as const
+  const scopes = names.map(name => {
+    const stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+    return { name, stub, sdk: accountingRuntime(() => []) }
+  })
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant, agent.agentID), ["conversations:submit"])
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 0.1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await Promise.all(scopes.map(({ stub, sdk }) =>
+    runInDurableObject(stub, instance => { instance.transport = sdk.transport })))
+
+  const first = scopes[0]
+  if (!first) throw new Error("Missing budget contender")
+  const result = await exerciseBudgetRace({
+    identity: { host: "worker", tenant, conversationID: first.stub.id.toString() },
+    submit: index => {
+      const scope = scopes[index]
+      if (!scope) throw new RangeError("Unknown budget-race conversation")
+      return SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name: scope.name, agentID: agent.agentID }))
+    },
+    inspect: async index => {
+      const scope = scopes[index]
+      if (!scope) throw new RangeError("Unknown budget-race conversation")
+      const state = await runInDurableObject(scope.stub, (_, { storage }) => new ConversationStore(storage).get())
+      const rows = await runInDurableObject(settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+      return {
+        conversationID: scope.stub.id.toString(),
+        promptIDs: [...scope.sdk.prompts],
+        state,
+        rows,
+      }
+    },
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, result))
+  expect(result.identity).toEqual({ host: "worker", tenant, conversationID: first.stub.id.toString() })
+})
 
 it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
   const tenant = "default"

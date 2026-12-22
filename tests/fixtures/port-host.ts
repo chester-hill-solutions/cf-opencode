@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import assert from "node:assert/strict"
 import { openStandaloneConversationStorage } from "../../scripts/standalone-conversation-storage"
+import { standaloneSettingsHandle } from "../../scripts/standalone-settings-authority"
 import { openStandaloneFetch } from "../../scripts/standalone-fetch"
 import { standaloneSessionJobs } from "../../scripts/standalone-session-jobs"
 import { makeClient } from "../../src/opencode"
@@ -82,17 +83,27 @@ async function approvalObservation(request: Request, options: {
 
 // Same deployment inventory at every boot. No receipt, queue key, deadline
 // or selected actor is passed back to the scheduler.
-export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown" | "approval" | "queue-capacity" | "queue-drain", provider = permissionProvider()) {
+export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown" | "approval" | "queue-capacity" | "queue-drain" | "budget-race", provider = permissionProvider()) {
   let interrupted = 0
   const settings = new Map<string, SettingsHandle>()
-  const scopes = await Promise.all(["default", "second"].map(async tenant => {
+  const sharedName = agentSettingsName({ tenantID: "default", agentID: "default" })
+  const shared = mode === "budget-race"
+    ? await openStandaloneConversationStorage(directory, sharedName)
+    : undefined
+  if (shared) {
+    await shared.storage.put("settings", { dailyBudgetUSD: 0.1 })
+    settings.set(sharedName, standaloneSettingsHandle(shared))
+  }
+  const scopes = await Promise.all(["default", "second"].map(async suffix => {
+    const tenant = shared ? "default" : suffix
+    const scopeName = shared ? localName + ":" + suffix : localName
     const agent = { tenantID: tenant, agentID: "default" }
-    const address = conversationKey(agent, localName)
+    const address = conversationKey(agent, scopeName)
     const name = agentSettingsName(agent)
-    const ledger = await openStandaloneConversationStorage(directory, name)
+    const ledger = shared ?? await openStandaloneConversationStorage(directory, name)
     const actor = await openStandaloneConversationStorage(directory, address)
-    if (mode === "submit" || mode === "approval" || mode === "queue-capacity") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
-    settings.set(name, {
+    if (["submit", "approval", "queue-capacity"].includes(mode)) await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+    if (!shared) settings.set(name, {
       async fetch(url, init) {
         const request = new Request(String(url), init)
         const response = await handleSettingsAccountingRequest(request, {
@@ -109,7 +120,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     })
     // Maintenance clears between immediate claim and the queue fallback.
     let maintenance = mode === "submit"
-    const sessionID = "ses_" + tenant
+    const sessionID = "ses_" + suffix
     const session = {
       stateDirectory: directory, workspaceDirectory: directory,
       recovery: {
@@ -134,8 +145,8 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
           assert.equal(text, input.text)
           const observation = await actor.transaction(async tx => (await standaloneSessionJobs(tx).pending()).find(job => job.kind === "turn:observe"))
           assert(observation && options.id === "msg_" + observation.payload.reservationID)
-          appendFileSync(join(directory, tenant + ".observation"), JSON.stringify(observation))
-          appendFileSync(accepted(directory, tenant), options.id + "\n")
+          appendFileSync(join(directory, suffix + ".observation"), JSON.stringify(observation))
+          appendFileSync(accepted(directory, suffix), options.id + "\n")
           if (mode === "approval" && tenant === "default") provider.prompts++
           if (mode === "interrupt" && import.meta.main) {
             if (++interrupted === 2) process.kill(process.pid, "SIGKILL")
@@ -160,9 +171,9 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
       },
     }
     return {
-      tenant, actor, address, ledger,
+      tenant, actor, address, ledger, suffix,
       binding: {
-        agent, localName, developerToken: token(tenant), readerToken: tenant === "default" ? provider.readerToken : crypto.randomUUID(),
+        agent, localName: scopeName, developerToken: token(suffix), readerToken: suffix === "default" ? provider.readerToken : crypto.randomUUID(),
         controlToken: crypto.randomUUID(),
         ...(mode === "approval" && tenant === "default" ? { permissionToken: provider.permissionToken } : {}),
         session,
@@ -181,8 +192,38 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     },
     async close() {
       await host.close()
-      await Promise.all(scopes.flatMap(scope => [scope.actor.close(), scope.ledger.close()]))
+      await Promise.all(scopes.map(scope => scope.actor.close()))
+      await Promise.all([...new Set(scopes.map(scope => scope.ledger))].map(ledger => ledger.close()))
     },
+  }
+}
+
+export async function launchBudgetRace(directory: string) {
+  const host = await launch(directory, "budget-race")
+  const scopes = host.scopes
+  const scopeAt = (index: number) => {
+    const scope = scopes[index]
+    if (!scope) throw new RangeError("Unknown budget-race conversation")
+    return scope
+  }
+  return {
+    identity: { host: "bun" as const, tenant: "default" as const, conversationID: scopeAt(0).address },
+    async submit(index: number) {
+      const scope = scopeAt(index)
+      return host.fetch(sessionRequest("default", scope.binding.developerToken, "messages", {
+        name: scope.binding.localName, body: input,
+      }))
+    },
+    async inspect(index: number) {
+      const scope = scopeAt(index)
+      const state = await new ConversationStore(scope.actor.storage).get()
+      const rows = await scope.ledger.transaction(tx => tx.list({ limit: 1000 }))
+      const path = accepted(directory, scope.suffix)
+      const promptIDs = await Bun.file(path).exists()
+        ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean) : []
+      return { conversationID: scope.address, promptIDs, state, rows }
+    },
+    close: () => host.close(),
   }
 }
 
