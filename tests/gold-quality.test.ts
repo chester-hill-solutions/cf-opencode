@@ -36,6 +36,12 @@ const workflow = Bun.YAML.parse(readFileSync(new URL('../.github/workflows/ci.ym
   jobs: Record<string, Job>;
 };
 
+function job(name: string) {
+  const value = workflow.jobs[name];
+  if (!value) throw new Error(`Missing CI job: ${name}`);
+  return value;
+}
+
 test('hosted gates cover the ordered local commands and every Worker shard', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const commands: string[] = manifest.scripts['ci:local'].split(' && ');
@@ -45,18 +51,19 @@ test('hosted gates cover the ordered local commands and every Worker shard', () 
     expect(commands).toContain(`bun run ${command}`);
   }
   expect(commands.indexOf('bun run build:ui')).toBeLessThan(commands.indexOf('bun run check:client-bundle'));
-  const core = workflow.jobs.core?.steps ?? [];
+  const core = job('core').steps;
   const gate = core.find(step => step.env?.QUALITY_BASE_REF);
+  if (!gate) throw new Error('Missing local gate');
   expect(core[0]?.uses).toBe('actions/checkout@v4');
   expect(core[0]?.with?.['fetch-depth']).toBe(0);
-  expect(gate?.env?.QUALITY_BASE_REF).toBe('${{ github.event.pull_request.base.sha || github.event.before || github.sha }}');
-  expect(gate?.if).toBeUndefined();
-  expect(gate?.['continue-on-error']).toBeUndefined();
-  expect(gate?.run?.trim().split(/\s*&&\s*/)).toEqual(commands.filter(command => command !== 'bun run test:workers'));
+  expect(gate.env?.QUALITY_BASE_REF).toBe('${{ github.event.pull_request.base.sha || github.event.before || github.sha }}');
+  expect(gate.if).toBeUndefined();
+  expect(gate['continue-on-error']).toBeUndefined();
+  expect(gate.run?.trim().split(/\s*&&\s*/)).toEqual(commands.filter(command => command !== 'bun run test:workers'));
 
-  const workers = workflow.jobs.workers;
-  expect(workers?.strategy).toEqual({ 'fail-fast': false, matrix: { shard: [1, 2] } });
-  const steps = workers?.steps ?? [];
+  const workers = job('workers');
+  expect(workers.strategy).toEqual({ 'fail-fast': false, matrix: { shard: [1, 2] } });
+  const steps = workers.steps;
   const shard = 'bun run test:workers --shard=${{ matrix.shard }}/2';
   expect(steps.at(-1)?.run).toBe(shard);
   expect(steps.some(step => step.run === 'bun run build:ui')).toBe(true);
@@ -67,22 +74,23 @@ test('hosted gates cover the ordered local commands and every Worker shard', () 
 });
 
 test('check requires every mandatory job and only permits an unrequested handoff to skip', () => {
-  const { check, ...jobs } = workflow.jobs;
+  const check = job('check');
   const required = ['core', 'workers', 'linux-probes', 'ui-objectives', 'linux-pinned',
     'container-smoke', 'guest-reset', 'guest-reset-arm64'];
-  const dependencies = Array.isArray(check?.needs) ? [...check.needs].sort() : [];
-  expect(check?.if).toBe('${{ always() }}');
+  const dependencies = Array.isArray(check.needs) ? [...check.needs].sort() : [];
+  expect(check.if).toBe('${{ always() }}');
   expect(dependencies).toEqual([...required, 'container-handoff'].sort());
-  expect(Object.keys(jobs).sort()).toEqual(dependencies);
+  expect(Object.keys(workflow.jobs).filter(name => name !== 'check').sort()).toEqual(dependencies);
   for (const name of required) {
-    expect(jobs[name]?.if).toBeUndefined();
-    expect(jobs[name]?.needs).toBeUndefined();
-    expect(jobs[name]?.['continue-on-error']).toBeUndefined();
+    expect(job(name).if).toBeUndefined();
+    expect(job(name).needs).toBeUndefined();
+    expect(job(name)['continue-on-error']).toBeUndefined();
   }
-  expect(jobs['container-handoff']?.if).toBe('inputs.native_handoff');
-  expect(jobs['container-handoff']?.needs).toBe('container-smoke');
-  expect(check?.steps).toHaveLength(1);
-  const step = check?.steps[0];
+  expect(job('container-handoff').if).toBe('inputs.native_handoff');
+  expect(job('container-handoff').needs).toBe('container-smoke');
+  expect(check['continue-on-error']).toBeUndefined();
+  expect(check.steps).toHaveLength(1);
+  const step = check.steps[0];
   expect(step?.shell).toBe('bash');
   expect(step?.if).toBeUndefined();
   expect(step?.['continue-on-error']).toBeUndefined();
