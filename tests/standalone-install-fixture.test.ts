@@ -1,4 +1,5 @@
-import { exerciseNoteTransactions } from "./fixtures/memory-transactions"
+import { duplicateActorLegacyMemory, legacyMemoryStore, serializeLegacyMemory } from "./fixtures/legacy-memory"
+import { exerciseNotePolicy, exerciseNoteTransactions } from "./fixtures/memory-transactions"
 import { expect, test } from "bun:test"
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -138,6 +139,32 @@ test("the loopback listener refuses untrusted authority, foreign origins and bad
     expect(missing.status).toBe(404)
     await missing.body?.cancel()
   } finally { await listener.close() }
+})
+
+test("the disposable host replays the same import without restoring forgotten notes", async () => {
+  const directory = await state()
+  const profile = writeFixtureProfile(directory)
+  const options = { legacyMemory: serializeLegacyMemory() }
+  try {
+    await expect(openFixtureHost(directory, profile, { legacyMemory: duplicateActorLegacyMemory })).rejects.toThrow()
+    const first = await openFixtureHost(directory, profile, options)
+    const { team, users } = legacyMemoryStore
+    try {
+      expect(await first.memory.context("ULEGACY1")).toEqual({ team, user: users.ULEGACY1 })
+      const entry = users.ULEGACY1?.[0]
+      if (!entry) throw new Error("Missing private fixture note")
+      expect(await first.memory.forget({ scope: "user", index: 1, expectedId: entry.id }, "ULEGACY1"))
+        .toEqual({ ok: true, entry })
+    } finally { await first.close() }
+    const reopened = await openFixtureHost(directory, profile, options)
+    try { expect(await reopened.memory.context("ULEGACY1")).toEqual({ team, user: [] }) }
+    finally { await reopened.close() }
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test("the disposable host applies the shared cold note policy", async () => {
+  const listener = await fixtureListener()
+  try { await exerciseNotePolicy(listener.memory) } finally { await listener.close() }
 })
 
 test("an authorized reader streams SSE, disconnecting and restarting retain accepted work", async () => {

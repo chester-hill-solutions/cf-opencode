@@ -16,6 +16,10 @@ export const proofs = {
     file: "test/memory.test.ts", test: "keeps team and per-user notes apart",
     scope: "Local store separation only. No proof of Slack identity, retrieval quality or erasure.",
   },
+  memoryAudience: {
+    file: "test/slack-commands.test.ts", test: "keeps private note commands scoped to the original DM actor without starting a runtime",
+    scope: "Synthetic Worker DM commands deny another actor and missing actor access. No Slack identity remapping or live intake.",
+  },
   recent: {
     file: "test/helpers/my-recent-requests.ts", suite: "test/auth-foundation.test.ts",
     test: "recovers a lost admission on a fresh sign-in after restart with one dispatch and one settled charge",
@@ -271,7 +275,7 @@ export const flows: Flow[] = [
   flow("memory", "List, remember or forget a personal or team note", "slack", "state",
     "slack:remember slack:memory slack:forget", "read or update an explicit memory scope",
     "Inspect the scoped list before retrying a position-based deletion", "A personal note must not appear in another user's list",
-    { current: "memory", inputs: "note, scope or list position", budget: "No new inference", approval: "verified Slack context", gaps: [474] }),
+    { current: "memory", denial: "memoryAudience", inputs: "note, scope or list position", budget: "No new inference", approval: "verified Slack context", gaps: [469, 474] }),
   flow("attachments", "Send a model-supported attachment", "slack", "mixed",
     "slack:image", "media admission", "Choose a supported model or remove the image", "Deny unknown vision capability before downloading or reserving",
     { inputs: "image and optional caption", budget: held, current: "caption", denial: "unsupported" }),

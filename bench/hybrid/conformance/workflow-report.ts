@@ -5,6 +5,7 @@ const transport = { worker: "workerd-self-fetch", bun: "bun-private-fetch-sqlite
 const cases = {
   "queued-cancel-before-claim-v1": { status: 202, turnState: "cancelled", queueCount: 0, admissionWake: false, accountingRows: 0, providerPrompts: 0 },
   "public-permission-once-v1": { turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1 },
+  "authenticated-turn-list-v1": { originalTurnVisible: true, stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1 },
 } as const
 
 type Result = {

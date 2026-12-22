@@ -14,9 +14,9 @@ import { usageLogResponse, type UsageLogMessage } from "../../test/helpers/usage
 import { input, localName, origin, sessionMessages, sessionRequest } from "./fetch-session"
 
 const pending = async () => false
-export type PortProviderState = { approved: boolean; prompts: number; replies: number; liveGets: number; permissionToken: string }
+export type PortProviderState = { approved: boolean; prompts: number; replies: number; liveGets: number; readerToken: string; permissionToken: string }
 export const permissionProvider = (): PortProviderState => ({
-  approved: false, prompts: 0, replies: 0, liveGets: 0, permissionToken: crypto.randomUUID(),
+  approved: false, prompts: 0, replies: 0, liveGets: 0, readerToken: crypto.randomUUID(), permissionToken: crypto.randomUUID(),
 })
 export const token = (tenant: string) => "fixture-" + tenant
 export const accepted = (directory: string, tenant: string) => join(directory, tenant + ".accepted")
@@ -137,7 +137,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     return {
       tenant, actor, address, ledger,
       binding: {
-        agent, localName, developerToken: token(tenant), readerToken: crypto.randomUUID(),
+        agent, localName, developerToken: token(tenant), readerToken: tenant === "default" ? provider.readerToken : crypto.randomUUID(),
         controlToken: crypto.randomUUID(),
         ...(mode === "approval" && tenant === "default" ? { permissionToken: provider.permissionToken } : {}),
         session,

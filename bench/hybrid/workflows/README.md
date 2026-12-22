@@ -14,14 +14,14 @@ The first two commands check the source inventory. The tests change registration
 
 ## Frozen coverage before optimization
 
-At source base `4a10bf7`, the prior inventory counted 245 entries, 41 workflows and 15 check references. The [reviewed baseline](baseline.json) covers **409 registrations and guards, 52 required workflows, 23 scoped check references and 18 documented method/path pairs**. The 42 current, five proposed and five disabled workflows are all required. Counts are not counts of callable endpoints. Current means registered in source subject to the stated conditions, not enabled on any deployment.
+At source base `4a10bf7`, the prior inventory counted 245 entries, 41 workflows and 15 check references. The [reviewed baseline](baseline.json) covers **418 registrations and guards, 53 required workflows, 24 scoped check references and 18 documented method/path pairs**. The 43 current, five proposed and five disabled workflows are all required. Counts are not counts of callable endpoints. Current means registered in source subject to the stated conditions, not enabled on any deployment.
 
 | Profile | Partial synthetic | Missing | Blocked | Evidence still needed |
 | --- | ---: | ---: | ---: | --- |
-| Current Workers | 13 | 39 | 52 | Per-path positive and negative outcomes, durable effects and recovery under #477 |
-| Standalone Bun/PGlite | 4 | 48 | 52 | Same corpus under #477, independent durability under #456 and portable scheduling under #458/#487 where applicable |
+| Current Workers | 13 | 40 | 53 | Per-path positive and negative outcomes, durable effects and recovery under #477 |
+| Standalone Bun/PGlite | 4 | 49 | 53 | Same corpus under #477, independent durability under #456 and portable scheduling under #458/#487 where applicable |
 
-A denial-only witness does not earn a positive result. The cleanup fixture proves a 409 preserves state during uncertain accounting. Successful deletion is missing on both hosts. For mixed checks, `operation` identifies the additional assertion or helper call required alongside `assertion`. The [#477 consumer](../conformance/README.md) exercises one edit and inspection pair on local workerd and Bun with a SQLite object fixture. Its lost-reply smoke does not cover the other 51 workflows, customer identity, full restart or PGlite.
+A denial-only witness does not earn a positive result. The cleanup fixture proves a 409 preserves state during uncertain accounting. Successful deletion is missing on both hosts. For mixed checks, `operation` identifies the additional assertion or helper call required alongside `assertion`. The [#477 consumer](../conformance/README.md) exercises one edit and inspection pair on local workerd and Bun with a SQLite object fixture. Its lost-reply smoke covers the file workflow only. The separate Fetch profile checks scoped effects on disposable hosts. The memory denial test exercises cold Worker commands with a second or absent actor and checks the original notes after rejected deletion. Identity remapping remains open under #469.
 
 ## Read the matrix
 

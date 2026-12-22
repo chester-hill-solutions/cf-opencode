@@ -13,6 +13,7 @@ const required = {
   preferences: ["keyPreferences", "current", 'expect(await denied.json()).toMatchObject({ code: "insufficient_capability", capability: "settings:write" })', 'expect(written.status).toBe(200)'],
   retired: ["agentPublish", "denial", "expect(effects).toBe(0)"],
   memory: ["memory", "current", 'expect(store.users.U1?.map((entry) => entry.text)).toEqual(["I prefer terse replies"])'],
+  memoryAudience: ["memory", "denial", 'expect(await command("!memory", "peer", "U2")).not.toContain("purple ink")', 'expect(await memory.context("U1")).toEqual(original)'],
   recent: ["lookup", "current", "expect(await ledger()).toEqual(paid)", 'await list(fresh, view, expected)'],
   isolation: ["lookup", "denial", "await peerIsolation(environment(), await login(), await login(), await login())"],
   authority: ["steer", "denial", 'expect(() => inspectRetained({ submission, control: { ...control, director: "invented" } }, selected)).toThrow("invalid")'],

@@ -1,3 +1,5 @@
+import { personalMemoryUser } from "../src/conversation/memory-port"
+import type { SlackEventRequest } from "../src/conversation/requests"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import worker from "../src/index"
 import type { Env } from "../src/env"
@@ -137,6 +139,23 @@ describe("signed Slack event routing", () => {
       const { response, calls } = await sendEvent(event, `ignored-${index}`)
       expect(response.status).toBe(200)
       expect(calls).toEqual([])
+    }
+  })
+
+  it("preserves the signed note actor and grants a personal audience only for DM intake", async () => {
+    const cases = [
+      { type: "message", channel: "D469", channel_type: "im", key: "D469:dm", audience: "U1" },
+      { type: "app_mention", channel: "C469", channel_type: "channel", key: "C469:10", audience: undefined },
+    ]
+    for (const { key, audience, ...route } of cases) {
+      const event = { ...route, ts: "10", user: "U1", text: "!memory" }
+      const { calls } = await sendEvent(event, "note-" + route.channel, eyes(route.channel, event.ts))
+      expect(calls).toMatchObject([{
+        path: "/slack/intake",
+        body: { key: "tenant:tenant-a:agent:agent-a:" + key, teamID: "T1", dispatch: { event } },
+      }])
+      const dispatch = calls[0]?.body.dispatch as SlackEventRequest
+      expect(personalMemoryUser(dispatch.event, route.channel)).toBe(audience)
     }
   })
 

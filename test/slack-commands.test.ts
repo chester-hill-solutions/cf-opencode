@@ -1,3 +1,6 @@
+import { conversationKey } from "../src/tenancy"
+import { conversationSettings } from "../src/vault"
+import { memoryServices } from "../src/conversation/memory-port"
 import { beforeEach, describe, expect, it } from "vitest"
 import { env, runInDurableObject } from "cloudflare:test"
 import { accountingPolicyConfig, accountingPolicyStart } from "./helpers/accounting-policy"
@@ -75,7 +78,7 @@ async function seed(stub: ReturnType<typeof env.CONVERSATION.getByName>, state: 
 }
 
 async function send(stub: ReturnType<typeof env.CONVERSATION.getByName>, text: string, options: {
-  type?: string; channelType?: string; threadTs?: string; eventID?: string; replyTs?: string
+  type?: string; channel?: string; user?: string; channelType?: string; threadTs?: string; eventID?: string; replyTs?: string
 } = {}) {
   return runInDurableObject(stub, async (instance) => {
     const posts: Array<{ method: string; body: Record<string, unknown> }> = []
@@ -87,7 +90,7 @@ async function send(stub: ReturnType<typeof env.CONVERSATION.getByName>, text: s
       body: JSON.stringify({
         ...(options.eventID ? { eventID: options.eventID } : {}),
         ...(options.replyTs ? { replyTs: options.replyTs } : {}),
-        event: { type: options.type ?? "message", channel: "C_TEST", channel_type: options.channelType ?? "im", ts: `ts-${text}`, ...(options.threadTs ? { thread_ts: options.threadTs } : {}), text },
+        event: { type: options.type ?? "message", channel: options.channel ?? "C_TEST", user: options.user, channel_type: options.channelType ?? "im", ts: `ts-${text}`, ...(options.threadTs ? { thread_ts: options.threadTs } : {}), text },
       }),
     }))
     return { response, posts }
@@ -95,6 +98,33 @@ async function send(stub: ReturnType<typeof env.CONVERSATION.getByName>, text: s
 }
 
 describe("Slack commands in the Conversation DO", () => {
+  it("keeps private note commands scoped to the original DM actor without starting a runtime", async () => {
+    const key = conversationKey({ tenantID: "north", agentID: "one" }, "D469:dm")
+    const stub = env.CONVERSATION.getByName(key)
+    const memory = memoryServices(() => conversationSettings(env, key))
+    const calls: Call[] = []
+    await runInDurableObject(stub, instance => { instance.transport = fakeContainer(calls) })
+    const command = async (text: string, eventID: string, user?: string) => {
+      const { posts, response } = await send(stub, text, { eventID, user, channel: "D469" })
+      expect(response.ok).toBe(true)
+      expect(posts).toHaveLength(1)
+      return String(posts[0]?.body.text)
+    }
+    await command("!remember purple ink", "add", "U1")
+    const original = await memory.context("U1")
+    const entry = original.user[0]
+    if (!entry) throw new Error("Missing original private note")
+    expect(entry.text).toBe("purple ink")
+    expect(await command("!memory", "own", "U1")).toContain("purple ink")
+    expect(await command("!memory", "peer", "U2")).not.toContain("purple ink")
+    expect(await command("!memory", "missing")).not.toContain("purple ink")
+    const confirm = "!forget 1 confirm " + entry.id
+    expect(await command(confirm, "foreign", "U2")).toContain("!memory")
+    expect(await command(confirm, "anonymous")).toContain("one-to-one DM")
+    expect(await memory.context("U1")).toEqual(original)
+    expect(calls).toHaveLength(0)
+  })
+
   it("consumes help and unknown bang commands while busy with a retained hold, without prompt admission", async () => {
     const stub = env.CONVERSATION.getByName("slack-command-bypass-test")
     await seed(stub, { phase: "running", sessionID: "ses_1", budgetReservation: { reservationID: "held", dispatched: true } })
