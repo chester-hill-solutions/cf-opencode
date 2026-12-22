@@ -4,7 +4,7 @@
     "owner": "Worker adapter",
     "policy": "worker",
     "entry": "src/index.ts",
-    "lockSha256": "a8ae69965c9eb4bd1e150681c5c28baacb20e0fb9e83a387a6318508738e71c6",
+    "lockSha256": "37061988ab104266c2d7aea62366ed1e237ce407f2ae68710f6f91ef167dfc6e",
     "allowed": {
       "@aboiteau/ui": "0.1.0",
       "@better-auth/drizzle-adapter": "1.7.30",

@@ -15,7 +15,7 @@
     "build:ui": "bun scripts/build-ui.ts",
     "dev:ui": "bun scripts/dev-ui.ts",
     "deploy": "wrangler deploy",
-    "typecheck": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && tsc --noEmit && tsc -p tsconfig.tests.json && tsc -p tsconfig.worker-tests.json && tsc -p tsconfig.ui.json && tsc -p scripts/native-storage-qualification/tsconfig.json && tsc -p scripts/provider-egress-qualification/tsconfig.json && tsc -p scripts/g1-qualification/tsconfig.json && bun run --cwd runtime/opencode typecheck",
+    "typecheck": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && tsrs --noEmit && tsrs -p tsconfig.tests.json && tsrs -p tsconfig.worker-tests.json && tsrs -p tsconfig.ui.json && tsrs -p scripts/native-storage-qualification/tsconfig.json && tsrs -p scripts/provider-egress-qualification/tsconfig.json && tsrs -p scripts/g1-qualification/tsconfig.json && bun run --cwd runtime/opencode typecheck",
     "check:config": "bun scripts/check-config.mjs",
     "accountability:verify": "bun scripts/verify-accountability.ts",
     "test": "bun scripts/native-storage-qualification/build-probe.ts && bun scripts/provider-egress-qualification/build-probe.ts && bun test tests scripts/native-storage-qualification/*.test.ts scripts/provider-egress-qualification/*.test.ts scripts/g1-qualification/*.test.ts && bun run --cwd runtime/opencode test",
@@ -101,6 +101,7 @@
     "playwright": "^1.65.1",
     "recharts": "^3.11.2",
     "tailwindcss": "^4.3.5",
+    "tsrs": "7.1.0",
     "typescript": "^5.9.0",
     "vitest": "^4.1.0",
     "wrangler": "^4.169.0"
