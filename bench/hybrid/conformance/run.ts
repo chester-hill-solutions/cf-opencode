@@ -52,7 +52,7 @@ export function workflowCoverage(source: Inventory) {
     requireEntry(source.registrations, id, workflow)
     return id
   })
-  return { registrations, cases: ["queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "authenticated read-only turn list"], restart: true }
+  return { registrations, cases: ["queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "lost approval acknowledgement typed-missing cleanup and unknown retry parity", "authenticated read-only turn list"], restart: true }
 }
 
 const commands = {

@@ -26,6 +26,7 @@ type FixturePermission = {
   resources: string[]
   approved: () => boolean
   expired?: () => boolean
+  loseReply?: () => boolean
   onReply: (decision: unknown) => void
 }
 
@@ -48,6 +49,7 @@ function permissionRoute(route: string, request: Request, permission: FixturePer
     const gone = expiredPermission(permission)
     if (gone) return gone
     permission.onReply(decision)
+    if (permission.loseReply?.()) throw new Error("Lost permission acknowledgement")
     return new Response(null, { status: 204 })
   })
   if (route === `/api/session/ses_1/permission/${permission.id}`) {

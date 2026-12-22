@@ -1,6 +1,6 @@
 # Compare scoped host workflows
 
-## Queue cancellation, one-time and expired permission and turn history
+## Queue cancellation, lost acknowledgement, one-time and expired permission and turn history
 
 ```sh
 bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
@@ -24,6 +24,7 @@ elapsed time and child peak RSS. It omits credentials and conversation IDs.
   sends no provider reply or settlement. Retry after restart, duplicate and
   never-existing requests return `404 unknown request`; auth, body and
   cross-tenant refusals leave pending, receipts, prompts and accounting unchanged.
+- A lost acknowledgement on the first one-time approval returns `503 permission_dispatch_unknown`, retains pending and persists one unknown dispatch receipt. A delayed duplicate whose trusted provider reports the exact typed missing request clears pending, returns `409 not_pending` and keeps the original single unknown receipt without another reply, usage row or settlement. Retry after restart and never-existing requests return `404 unknown request`; auth, body and cross-tenant refusals remain unchanged.
 - An authorized reader must find the submitted turn before and after restart.
   Invalid credentials, a foreign reader and a missing turn must fail.
   The provider must receive exactly one prompt across all reads.
