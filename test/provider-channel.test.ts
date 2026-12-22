@@ -1,3 +1,4 @@
+import { waitForProviderPoll } from "../src/provider-channel/routes"
 import { ephemeralChat } from "../src/provider-channel/ephemeral"
 import { Settings } from "../src/settings-do"
 import { Conversation } from "../src/conversation"
@@ -496,4 +497,39 @@ it("does not dispatch private calls when spending is refused or credentials chan
   expect(res.status).toBe(403)
   expect(fetch).not.toHaveBeenCalled()
   expect(await retainedMetadata()).toMatchObject({ reservedUSD: 0 })
+})
+
+it("polls once early, then each second, and stops at the foreground deadline or abort", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+  try {
+    const controller = new AbortController()
+    const wait = { signal: controller.signal, deadline: Date.now() + 120_000 }
+    const first = waitForProviderPoll(wait)
+    await vi.advanceTimersByTimeAsync(99)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(await first).toBe(true)
+
+    const repeat = { ...wait, polled: true }
+    const next = waitForProviderPoll(repeat)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await next).toBe(true)
+
+    vi.setSystemTime(wait.deadline - 50)
+    const last = waitForProviderPoll(repeat)
+    await vi.advanceTimersByTimeAsync(50)
+    expect(await last).toBe(false)
+    expect(await waitForProviderPoll(repeat)).toBe(false)
+
+    const cancelled = waitForProviderPoll({ ...wait, deadline: Date.now() + 5000 })
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(await cancelled).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
 })
