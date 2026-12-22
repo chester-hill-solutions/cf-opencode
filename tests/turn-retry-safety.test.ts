@@ -5,8 +5,10 @@ import { ConversationTurnRetry, type TurnRetryOptions } from "../src/conversatio
 import {
   recordAcceptedSteering,
   recordTurnRetryPromptFailure,
+  scheduleCallerContinuation,
   scheduleTurnRetry,
 } from "../src/conversation/turn-retry-state"
+import { TURN_RETRY_LIMIT } from "../src/conversation/failure-policy"
 import { conversationProgress, turnProgress } from "../src/work-progress"
 import type { makeClient } from "../src/opencode"
 import type { ConversationEvent } from "../src/events"
@@ -99,7 +101,55 @@ function harness(options: {
   return { storage, store, retry, prompts, events, starts, jobs, setup }
 }
 
+function retryOf(state: ConversationState) {
+  if (!state.turnRetry) throw new Error("fixture retry missing")
+  return state.turnRetry
+}
+
 describe("same-turn retry delivery safety", () => {
+  test("a caller continuation re-arms one exhausted retry, replays its receipt and keeps the hold", async () => {
+    const h = harness()
+    const turnID = await h.setup()
+    const state = await h.store.get()
+    const now = Date.now()
+    await h.store.patch({
+      turnRetry: { ...retryOf(state), attempts: TURN_RETRY_LIMIT, promptedAt: now - 1 },
+      turnCompletion: { turnID, at: now - 2, outcome: "failed", assistantMessageID: "a_terminal" },
+    })
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "caller-1", now }))
+      .toEqual({ kind: "scheduled", attempt: TURN_RETRY_LIMIT, nextAttemptAt: now })
+    const armed = await h.store.get()
+    expect(armed.turnRetry).toMatchObject({ nextAttemptAt: now, afterMessageID: "a_terminal" })
+    expect(armed.turnRetry?.promptedAt).toBeUndefined()
+    expect(armed.budgetReservation).toEqual(state.budgetReservation)
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "caller-1", now: now + 1 }))
+      .toEqual({ kind: "replayed", attempt: TURN_RETRY_LIMIT, nextAttemptAt: now })
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "caller-2", now }))
+      .toEqual({ kind: "exists" })
+    expect(await h.retry.resume(await h.store.get())).toEqual({ baseline: "a_terminal" })
+    expect(h.prompts).toHaveLength(1)
+  })
+
+  test("a caller continuation refuses a settled hold, pending delivery, a live retry and a foreign turn", async () => {
+    const h = harness()
+    const turnID = await h.setup()
+    expect(await scheduleCallerContinuation(h.store, { turnID: "turn_other", key: "k", now: 1 }))
+      .toEqual({ kind: "foreign" })
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "k", now: 1 }))
+      .toEqual({ kind: "unavailable" })
+    const state = await h.store.get()
+    await h.store.patch({
+      turnRetry: { ...retryOf(state), attempts: TURN_RETRY_LIMIT, delivery: { token: "t", at: 1, state: "unknown" } },
+    })
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "k", now: 1 }))
+      .toEqual({ kind: "delivery_pending" })
+    await h.store.patch({
+      turnRetry: { ...retryOf(state), attempts: TURN_RETRY_LIMIT }, budgetReservation: undefined,
+    })
+    expect(await scheduleCallerContinuation(h.store, { turnID, key: "k", now: 1 }))
+      .toEqual({ kind: "hold_settled" })
+  })
+
   test("stop recorded while the runtime is prepared prevents the continuation prompt", async () => {
     const h = harness({ withClient: async (store) => { await store.markTurnStopRequested((await store.get()).turnID) } })
     const turnID = await h.setup()

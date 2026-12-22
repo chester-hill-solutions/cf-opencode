@@ -111,6 +111,15 @@ const CANCELLATION = z.object({
     settled: z.boolean(),
   }).passthrough(),
 }).passthrough()
+const CONTINUATION = z.object({
+  ok: z.boolean(),
+  continuation: z.object({
+    turnID: z.string(),
+    attempt: z.number().int(),
+    nextAttemptAt: z.number().int(),
+  }).passthrough().optional(),
+  error: z.string().optional(),
+}).passthrough()
 const QUESTION_LIST = z.object({
   questions: z.array(z.object({ id: z.string(), kind: z.enum(["permission", "question"]) }).passthrough()),
 })
@@ -285,6 +294,16 @@ function server(env: Env, actor: Extract<AuthActor, { kind: "apiKey" }>, request
     inputSchema: z.object({ conversation, turn }),
     outputSchema: CANCELLATION,
   }, async (input) => structured(await call(session, { tool: "cancel", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}/cancel`, body: {} })))
+
+  mcp.registerTool("continue", {
+    title: "Continue a turn",
+    description: "Re-arm one exhausted automatic retry on the same turn while its reservation is still held. An idempotency key is required; replaying it returns the same receipt.",
+    inputSchema: z.object({ conversation, turn, idempotencyKey: answerKey }),
+    outputSchema: CONTINUATION,
+  }, async (input) => structured(await call(session, {
+    tool: "continue", key: input.conversation, path: `/turns/${encodeURIComponent(input.turn)}/continue`,
+    body: { idempotencyKey: input.idempotencyKey },
+  })))
 
   mcp.registerTool("questions", {
     title: "Pending questions",

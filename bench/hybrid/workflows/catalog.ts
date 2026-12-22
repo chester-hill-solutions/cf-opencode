@@ -64,6 +64,10 @@ export const proofs = {
     file: "tests/delivery-controls.test.ts", test: "retains ambiguous stop intent and does not retry after service recreation",
     scope: "One interrupt request and retained ambiguous intent; no observed stop",
   },
+  resume: {
+    file: "test/turn-retry.test.ts", test: "re-arms one exhausted retry through the caller continuation route and replays its receipt",
+    scope: "Worker route reuses the held reservation, replays one receipt and refuses a conflicting key. No real interruption or hosted caller.",
+  },
   submit: {
     file: "test/cli-conformance.test.ts", test: "submit returns a turn, status and questions answer from it",
     scope: "CLI client against local Worker",
@@ -244,6 +248,9 @@ export const flows: Flow[] = [
     "delivery:http:interrupt delivery:mcp:interrupt POST:@/turns/:id/cancel browser:POST:turns/:id/cancel mcp:cancel cli:cancel slack:stop",
     "request stop. Slack may clear an idle queue or replace it with an explicit follow-up", "Inspect the queue and verify observed stop separately from settlement", "No duplicate interrupt or effect on successor",
     { current: "stop", budget: held, parent: "target turn and control request", gaps: [502] }),
+  flow("continue", "Resume one exhausted retry on the original turn", "work", "mixed",
+    "mcp:continue", "re-arm the held turn without a new reservation", "Replay the same key and refuse a conflicting one", "No second reservation, permission write or prompt when delivery is unknown",
+    { current: "resume", budget: held, parent: "exhausted retry and original reservation", inputs: "idempotency key", gaps: [502] }),
   flow("questions", "Inspect the pending question", "work", "state",
     "GET:@/questions browser:GET:questions cli:questions mcp:questions",
     "read pending permissions", "Verify the target before answering", "Unavailable must differ from no pending questions", read),

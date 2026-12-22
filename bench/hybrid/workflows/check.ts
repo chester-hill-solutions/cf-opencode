@@ -24,6 +24,7 @@ const required = {
   replay: ["replay", "current", "expect(runtimeBorrows).toBe(0)", 'expect(retained.status).toBe(200)'],
   steering: ["steer", "current", 'expect(await storage.list()).toEqual(before)', 'await expectAmbiguous(await send(instance, input, true), "steer", { ...original, replayed: true })'],
   stop: ["cancel", "current", 'expect(repeated).toMatchObject({ ok: false, status: 409, error: "interrupt_pending" })', 'expect(h.calls.filter(([name]) => String(name).startsWith("interrupt"))).toHaveLength(1)'],
+  resume: ["continue", "current", "expect(result.statuses).toEqual([202, 200, 409])", "expect(result.replay).toEqual(result.first)"],
   submit: ["submit", "current", "expect(status.turn.id).toBe(submitted.turn.id)"],
   restart: ["resume", "current", "assert.equal(fixture.prompts.length, 1)"],
   automation: ["trigger", "current", 'await expect(f.wake(expectedRuleID, 1)).rejects.toThrow("synthetic wake failure")', 'expect((await f.stored()).runs[0]?.runID).toBe(run.runID)'],
@@ -132,7 +133,7 @@ function keyCapability(id: string) {
   if (id === "PUT:/api/agent/preferences") return "settings:write"
   if (id === "GET:/api/conversations") return "conversations:read"
   if (["GET:/api/usage", "GET:/api/limits"].includes(id)) return "usage:read"
-  if (["mcp:cancel", "mcp:answer"].includes(id)) return "conversations:control"
+  if (["mcp:cancel", "mcp:answer", "mcp:continue"].includes(id)) return "conversations:control"
   if (/^mcp:(status|read|wait|questions|preview_github_review)$/.test(id)) return "conversations:read"
   return conversationKeyCapability(id)
 }

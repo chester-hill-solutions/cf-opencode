@@ -282,6 +282,17 @@ export interface ConversationState {
     supersededAt?: number
     reason: string
   }
+  /**
+   * One caller-requested continuation for this turn. It records the idempotency
+   * key and receipt; the retry fence carries the actual delivery.
+   */
+  turnContinuation?: {
+    turnID: string
+    key: string
+    attempt: number
+    at: number
+    nextAttemptAt: number
+  }
   /** Most recent accepted steering action, fencing pre-steer failures. */
   turnSteering?: {
     turnID: string
