@@ -231,7 +231,7 @@ it("Worker Fetch: shared authenticated read-only turn list survives restart with
     list: credential => SELF.fetch(sessionRequest(tenant, credential, "turns", { name })),
     missing: () => SELF.fetch(sessionRequest(tenant, readerToken, "turns/not-a-turn", { name })),
     restart: async () => {
-      await evictDurableObject(stub)
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
       stub = env.CONVERSATION.getByName(conversationKey(agent, name))
     },
     prompts: sdk.count,

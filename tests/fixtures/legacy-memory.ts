@@ -1,12 +1,12 @@
 import { MEMORY_KEY, type MemoryStore, type SerializedLegacyMemoryKey } from "../../src/memory"
 
 /** Stable redacted values shared by standalone and SQLite/PGlite parity tests. */
-export const legacyMemoryStore: MemoryStore = {
+export const legacyMemoryStore = {
   team: [{ id: "legacy-team-id", text: "Builds use the checked local toolchain.", at: 1_700_000_001_234, by: "UOWNER1" }],
   users: {
     ULEGACY1: [{ id: "legacy-user-id", text: "Prefers concise summaries.", at: 1_700_000_005_678, by: "UAUTHOR1" }],
   },
-}
+} satisfies MemoryStore
 
 export function serializeLegacyMemory(value: unknown = legacyMemoryStore): string {
   const source: SerializedLegacyMemoryKey = {

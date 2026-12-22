@@ -103,11 +103,13 @@ export async function importSerializedLegacyMemoryInTransaction(
   const owner = { tenantID: target.tenantID, agentID: target.agentID }
   const imported = parseSerializedLegacyKey(serializedKey)
   const entries = imported.team.length + Object.values(imported.users).reduce((total, list) => total + list.length, 0)
+  const [sourceDigest, marker] = await Promise.all([
+    sha256Hex(serializedKey), transaction.get<LegacyImportMarker>(LEGACY_MEMORY_IMPORT_KEY),
+  ])
   const expected: LegacyImportMarker = {
     schemaVersion: 1, sourceSettingsName: LEGACY_SETTINGS_NAME, sourceKey: MEMORY_KEY,
-    sourceDigest: await sha256Hex(serializedKey), target: owner, entries,
+    sourceDigest, target: owner, entries,
   }
-  const marker = await transaction.get<LegacyImportMarker>(LEGACY_MEMORY_IMPORT_KEY)
   if (marker !== undefined) {
     if (isMatchingImportMarker(marker, expected)) {
       return { kind: "already_imported", entries }
