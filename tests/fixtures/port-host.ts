@@ -14,24 +14,26 @@ import { usageLogResponse, type UsageLogMessage } from "../../test/helpers/usage
 import { input, localName, origin, sessionMessages, sessionRequest } from "./fetch-session"
 
 const pending = async () => false
-export type PortProviderState = { approved: boolean; prompts: number; replies: number; liveGets: number; readerToken: string; permissionToken: string }
+export type PortProviderState = { approved: boolean; expired: boolean; prompts: number; replies: number; liveGets: number; readerToken: string; permissionToken: string }
 export const permissionProvider = (): PortProviderState => ({
-  approved: false, prompts: 0, replies: 0, liveGets: 0, readerToken: crypto.randomUUID(), permissionToken: crypto.randomUUID(),
+  approved: false, expired: false, prompts: 0, replies: 0, liveGets: 0, readerToken: crypto.randomUUID(), permissionToken: crypto.randomUUID(),
 })
 export const token = (tenant: string) => "fixture-" + tenant
 export const accepted = (directory: string, tenant: string) => join(directory, tenant + ".accepted")
 
 async function approvalPermissionRequest(request: Request, path: string, sessionID: string, provider: PortProviderState) {
-  if (path.endsWith("/permission") && request.method !== "POST") return Response.json({ data: provider.approved ? [] : [{
+  if (path.endsWith("/permission") && request.method !== "POST") return Response.json({ data: provider.approved || provider.expired ? [] : [{
     id: "req_once", action: "fixture.read", resources: [input.text],
   }] })
   if (path.endsWith("/permission/req_once") && request.method !== "POST") {
     provider.liveGets++
+    if (provider.expired) return Response.json({ _tag: "PermissionNotFoundError", requestID: "req_once", message: "gone" }, { status: 404 })
     return Response.json({ data: { id: "req_once", sessionID, action: "fixture.read", resources: [input.text] } })
   }
   if (!path.endsWith("/permission/req_once/reply")) return undefined
   const body = await request.json() as { decision?: unknown }
   provider.replies++
+  if (provider.expired) return Response.json({ _tag: "PermissionNotFoundError", requestID: "req_once", message: "gone" }, { status: 404 })
   provider.approved = body.decision === "once"
   return new Response(null, { status: 204 })
 }

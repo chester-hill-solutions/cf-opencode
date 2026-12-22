@@ -25,24 +25,34 @@ type FixturePermission = {
   action: string
   resources: string[]
   approved: () => boolean
+  expired?: () => boolean
   onReply: (decision: unknown) => void
 }
 
+function permissionList(permission: FixturePermission | undefined) {
+  return Response.json({ data: permission && !permission.approved() && !permission.expired?.() ? [{
+    id: permission.id, action: permission.action, resources: permission.resources,
+  }] : [] })
+}
+
+function expiredPermission(permission: FixturePermission) {
+  if (!permission.expired?.()) return undefined
+  return Response.json({ _tag: "PermissionNotFoundError", requestID: permission.id, message: "gone" }, { status: 404 })
+}
+
 function permissionRoute(route: string, request: Request, permission: FixturePermission | undefined, action: (kind: "get" | "reply") => void) {
-  if (route === "/api/session/ses_1/permission") {
-    return Response.json({ data: permission && !permission.approved() ? [{
-      id: permission.id, action: permission.action, resources: permission.resources,
-    }] : [] })
-  }
+  if (route === "/api/session/ses_1/permission") return permissionList(permission)
   if (!permission || !route.startsWith(`/api/session/ses_1/permission/${permission.id}`)) return undefined
   if (route.endsWith("/reply")) return request.json<{ decision?: unknown }>().then(({ decision }) => {
     action("reply")
+    const gone = expiredPermission(permission)
+    if (gone) return gone
     permission.onReply(decision)
     return new Response(null, { status: 204 })
   })
   if (route === `/api/session/ses_1/permission/${permission.id}`) {
     action("get")
-    return Response.json({ data: permission })
+    return expiredPermission(permission) ?? Response.json({ data: permission })
   }
   return undefined
 }

@@ -12,6 +12,7 @@ function isPermissionNotFound(error: unknown): error is { requestID: string } {
 }
 
 const conflict = () => Response.json({ error: "not_pending" }, { status: 409 })
+const notFound = () => Response.json({ ok: false, error: "unknown request" }, { status: 404 })
 const unknown = () => Response.json({ error: "permission_dispatch_unknown" }, { status: 503 })
 
 function refused(reason: "blocked" | "unknown") {
@@ -145,7 +146,7 @@ export async function approveOnce(handle: StandaloneConversationStorage, options
   const observation = options.observation
   if (!observation || await unavailable(requestID, blocked)) return conflict()
   const before = await handle.transaction(tx => pending(tx, requestID), active, handle.fence)
-  if (!before) return conflict()
+  if (!before) return notFound()
   const permission = await lookup(observation, before, requestID).catch(error => {
     if (isPermissionNotFound(error) && error.requestID === requestID) return "expired" as const
     throw error
