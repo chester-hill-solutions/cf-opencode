@@ -53,7 +53,7 @@ export function workflowCoverage(source: Inventory) {
     requireEntry(source.registrations, id, workflow)
     return id
   })
-  return { registrations, cases: ["queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "lost approval acknowledgement typed-missing cleanup and unknown retry parity", "authenticated read-only turn list", "SSE reconnect exact replay, retention reset and read isolation", "keyed queue drain from durable wakes after restart with one settled turn per tenant"], restart: true }
+  return { registrations, cases: ["two conversations competing for one agent's last allocation", "queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "lost approval acknowledgement typed-missing cleanup and unknown retry parity", "authenticated read-only turn list", "SSE reconnect exact replay, retention reset and read isolation", "keyed queue drain from durable wakes after restart with one settled turn per tenant"], restart: true }
 }
 
 const commands = {

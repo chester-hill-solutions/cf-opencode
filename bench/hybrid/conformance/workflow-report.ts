@@ -3,6 +3,7 @@ import { challenge, type Host, type Run } from "./contract"
 const marker = "ABOITEAU_WORKFLOW_REPORT="
 const transport = { worker: "workerd-self-fetch", bun: "bun-private-fetch-sqlite" } as const
 const cases = {
+  "last-budget-race-v1": { acceptedStatus: 200, deniedStatus: 429, heldUSD: 0.1, winnerPrompts: 1, deniedPrompts: 0 },
   "queued-cancel-before-claim-v1": { status: 202, turnState: "cancelled", queueCount: 0, admissionWake: false, accountingRows: 0, providerPrompts: 0 },
   "public-permission-once-v2": { retainedReply: true, foreignReplyDenied: true, turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1 },
   "public-permission-expired-v1": { firstStatus: 409, firstError: "not_pending", pendingCleared: true, decisionReceipts: 1, blockedNotPendingReceipts: 1, providerPrompts: 1, providerReplies: 0, usageRows: 0, settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request", restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404, missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true },

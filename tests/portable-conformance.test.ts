@@ -146,8 +146,12 @@ test("the Fetch pair requires all current receipts from the expected transport",
     unknownHolds: 0, replayExact: true, readParity: true, foreignDenied: true,
     promptsAfterReplay: 2, promptsAfterRestart: 2, accountingUnchangedAfterRestart: true,
   })
+  const budget = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "last-budget-race-v1",
+    acceptedStatus: 200, deniedStatus: 429, heldUSD: 0.1, winnerPrompts: 1, deniedPrompts: 0,
+  })
   const withoutReconnect = cancel + "\n" + approval + "\n" + expired + "\n" + lostAck + "\n" + turnList
-  const output = withoutReconnect + "\n" + eventReconnect + "\n" + queueRestart
+  const output = withoutReconnect + "\n" + eventReconnect + "\n" + queueRestart + "\n" + budget
   const withoutQueue = output.replace("\n" + queueRestart, "")
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
@@ -156,6 +160,11 @@ test("the Fetch pair requires all current receipts from the expected transport",
     cancel + "\n" + approval + "\n" + expired + "\n" + turnList, withoutReconnect,
     output + "\n" + cancel, output + "\n" + expired, output + "\n" + lostAck, output + "\n" + eventReconnect,
     output + "\n" + queueRestart, withoutQueue,
+    output.replace(budget, ""), output + "\n" + budget,
+    output.replace('"deniedStatus":429', '"deniedStatus":503'),
+    output.replace('"deniedPrompts":0', '"deniedPrompts":1'),
+    output.replace('"winnerPrompts":1', '"winnerPrompts":2'),
+    output.replace('"heldUSD":0.1', '"heldUSD":0.2'),
     output.replace('"retainedReply":true', '"retainedReply":false'),
     output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
     output.replace("public-permission-once-v2", "public-permission-once-v1"),
