@@ -36,7 +36,7 @@
     "owner": "Isolated executor",
     "policy": "guest",
     "entry": "runtime/opencode/server.ts",
-    "lockSha256": "63809b63fef0b4a4a300ca1f767626425d21d93a7ea7d4ae0146bf447fbf8833",
+    "lockSha256": "681100b24c9242c94c0ff4c962100e8793634c990905a77d2a5d75172a9f18ca",
     "allowed": {
       "@effect/platform-node": "4.1.0",
       "@effect/platform-node-shared": "4.1.0",
