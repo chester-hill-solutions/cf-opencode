@@ -41,9 +41,10 @@ export function coverage(source: Inventory) {
 
 export function workflowCoverage(source: Inventory) {
   const routes = [
-    ["submit", "POST", "messages"], ["cancel", "POST", "turns/:id/cancel"],
-    ["approval", "POST", "permissions/:id"], ["observe", "GET", "events"],
-    ["observe", "GET", "turns"], ["observe", "GET", "turns/:id/reply"],
+    ["submit", "POST", "messages"], ["replay", "POST", "messages/replay"],
+    ["cancel", "POST", "turns/:id/cancel"], ["approval", "POST", "permissions/:id"],
+    ["observe", "GET", "events"], ["observe", "GET", "turns"],
+    ["observe", "GET", "turns/:id"], ["observe", "GET", "turns/:id/reply"],
   ] as const
   const registrations = routes.map(([workflow, method, suffix]) => {
     const id = method + ":/api/conversations/:key/" + suffix
@@ -52,7 +53,7 @@ export function workflowCoverage(source: Inventory) {
     requireEntry(source.registrations, id, workflow)
     return id
   })
-  return { registrations, cases: ["queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "lost approval acknowledgement typed-missing cleanup and unknown retry parity", "authenticated read-only turn list", "SSE reconnect exact replay, retention reset and read isolation"], restart: true }
+  return { registrations, cases: ["queued cancellation", "one-time approval, settled usage and retained reply", "expired approval cleanup and unknown retry parity", "lost approval acknowledgement typed-missing cleanup and unknown retry parity", "authenticated read-only turn list", "SSE reconnect exact replay, retention reset and read isolation", "keyed queue drain from durable wakes after restart with one settled turn per tenant"], restart: true }
 }
 
 const commands = {

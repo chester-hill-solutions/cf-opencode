@@ -1,5 +1,5 @@
 import { workflowLine } from "../bench/hybrid/conformance/workflow-report"
-import { expect, test } from "bun:test"
+import { expect, setSystemTime, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -18,6 +18,7 @@ import { exerciseLostAckPermission } from "./fixtures/permission-lost-ack-confor
 import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
 import { exerciseTurnList } from "./fixtures/turn-list-conformance"
 import { exerciseEventReconnect } from "./fixtures/event-reconnect-conformance"
+import { exerciseQueueRestartDrain } from "./fixtures/queue-restart-drain-conformance"
 
 test("private Fetch: shared control-only queued cancellation survives restart without dispatch or spend", async () => {
   const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))
@@ -77,6 +78,97 @@ test("private Fetch: shared control-only queued cancellation survives restart wi
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test("private Fetch: shared keyed queue drains from durable wake after reopen once per tenant", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-queue-drain-"))
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "queue-capacity")
+    const tenants = ["default", "second"] as const
+    const hostRef = () => {
+      if (!host) throw new Error("Queue drain fixture is closed")
+      return host
+    }
+    const scope = (tenant: string) => {
+      const found = hostRef().scopes.find(item => item.tenant === tenant)
+      if (!found) throw new Error("Missing queue drain scope")
+      return found
+    }
+    const inspect = async (tenant: string, turnID: string) => {
+      const current = scope(tenant)
+      const state = await new ConversationStore(current.actor.storage).get()
+      const turn = state.turns?.find(item => item.id === turnID)
+      const jobs = await current.actor.transaction(tx => standaloneSessionJobs(tx).pending())
+      const rows = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+      const path = accepted(directory, tenant)
+      const promptIDs = await Bun.file(path).exists()
+        ? (await readFile(path, "utf8")).trim().split("\n").filter(Boolean) : []
+      return {
+        turn: turn ? {
+          id: turn.id, state: turn.state, digest: turn.digest, queueID: turn.queueID,
+          reservationID: turn.reservationID, sessionID: turn.sessionID,
+        } : undefined,
+        queueTurnIDs: (state.queue ?? []).flatMap(entry => entry.turnID ? [entry.turnID] : []),
+        admissionWake: jobs.some(job => job.kind === "admission:retry"),
+        promptIDs,
+        rows,
+      }
+    }
+    const drained = async () => {
+      for (const tenant of tenants) {
+        const current = scope(tenant)
+        const state = await new ConversationStore(current.actor.storage).get()
+        const jobs = await current.actor.transaction(tx => standaloneSessionJobs(tx).pending())
+        if ((state.queue?.length ?? 0) > 0 || state.turns?.[0]?.state !== "completed") return false
+        if (jobs.some(job => job.kind === "admission:retry" || job.kind === "turn:observe")) return false
+      }
+      return true
+    }
+    const result = await exerciseQueueRestartDrain({
+      identity: { host: "bun", tenant: "default", conversationID: scope("default").address },
+      tenants,
+      conversationID: tenant => scope(tenant).address,
+      credentials: tenant => ({
+        developer: scope(tenant).binding.developerToken,
+        reader: scope(tenant).binding.readerToken ?? "",
+        foreign: scope(tenant === "default" ? "second" : "default").binding.developerToken,
+      }),
+      submit: (tenant, body) => hostRef().fetch(sessionRequest(tenant,
+        scope(tenant).binding.developerToken, "messages", { body })),
+      inspect,
+      turn: (tenant, turnID, credential) => hostRef().fetch(sessionRequest(tenant, credential,
+        "turns/" + encodeURIComponent(turnID))),
+      replay: (tenant, credential, body) => hostRef().fetch(sessionRequest(tenant, credential,
+        "messages/replay", { body })),
+      retry: (tenant, credential, body) => hostRef().fetch(sessionRequest(tenant, credential,
+        "messages", { body })),
+      events: (tenant, credential) => hostRef().fetch(sessionRequest(tenant, credential,
+        "events", { headers: { "last-event-id": "0" } })),
+      async restart() {
+        await hostRef().close()
+        setSystemTime(new Date(Date.now() + 6000))
+        host = await launch(directory, "queue-drain")
+      },
+      async drive() {
+        setSystemTime(new Date(Date.now() + 6000))
+        const deadline = performance.now() + 6000
+        while (performance.now() < deadline) {
+          if (await drained()) return
+          await Bun.sleep(25)
+        }
+        throw new Error("Bun durable wake loop did not drain queued work")
+      },
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual({ host: "bun", tenant: "default", conversationID: scope("default").address })
+  } finally {
+    if (host) await host.close()
+    setSystemTime()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("private Fetch: shared public one-time approval uses SDK polling and settles original prompt after restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "port-permission-once-"))

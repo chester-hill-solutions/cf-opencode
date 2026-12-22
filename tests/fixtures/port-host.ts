@@ -82,7 +82,7 @@ async function approvalObservation(request: Request, options: {
 
 // Same deployment inventory at every boot. No receipt, queue key, deadline
 // or selected actor is passed back to the scheduler.
-export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown" | "approval", provider = permissionProvider()) {
+export async function launch(directory: string, mode: "submit" | "interrupt" | "settle" | "unknown" | "approval" | "queue-capacity" | "queue-drain", provider = permissionProvider()) {
   let interrupted = 0
   const settings = new Map<string, SettingsHandle>()
   const scopes = await Promise.all(["default", "second"].map(async tenant => {
@@ -91,7 +91,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
     const name = agentSettingsName(agent)
     const ledger = await openStandaloneConversationStorage(directory, name)
     const actor = await openStandaloneConversationStorage(directory, address)
-    if (mode === "submit" || mode === "approval") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
+    if (mode === "submit" || mode === "approval" || mode === "queue-capacity") await ledger.storage.put("settings", { dailyBudgetUSD: 1 })
     settings.set(name, {
       async fetch(url, init) {
         const request = new Request(String(url), init)
@@ -123,7 +123,10 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
       },
       async beforeDispatch() {},
       openCode: {
-        async createSession() { return { id: sessionID } },
+        async createSession() {
+          if (mode === "queue-capacity") throw new Error("container capacity reached")
+          return { id: sessionID }
+        },
         async getSession(id: string) { return { id } },
         async context() { return [] },
         async prompt(id: string, text: string, options: { id: string }) {
@@ -147,7 +150,7 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
           const path = new URL(url instanceof Request ? url.url : url).pathname
           if (mode === "approval") return await approvalObservation(url instanceof Request ? new Request(url, init) : new Request(String(url), init), { tenant, sessionID, directory, provider })
             ?? Response.json({ data: [] })
-          if (mode !== "settle") throw new Error("No external receipt")
+          if (mode !== "settle" && mode !== "queue-drain") throw new Error("No external receipt")
           if (path.endsWith("/permission")) return Response.json({ data: [] })
           const messages = sessionMessages(tenant, readFileSync(accepted(directory, tenant), "utf8").trim())
           if (path.endsWith("/log")) return usageLogResponse(url, sessionID, messages)
