@@ -1,10 +1,12 @@
 import type { SettingsDefaults } from "../src/settings"
 import type { SettingsHandle } from "../src/vault"
 import {
-  openStandaloneConversationStorage, openStandaloneConversationStorageOwner,
+  conversationStorageOwner, openStandaloneConversationStorage, openStandaloneConversationStorageOwner,
   type StandaloneConversationStorage,
   type StandaloneConversationStorageOwner,
 } from "./standalone-conversation-storage"
+import { isDigest } from "./standalone-ledger-schema"
+import { openStandaloneWorkspaceLedger, type StandaloneLegacyImportResult } from "./standalone-workspace-ledger"
 import { standaloneSettingsHandle } from "./standalone-settings-authority"
 
 // Keep SQLite types out of the portable admission and Fetch declarations.
@@ -25,7 +27,30 @@ export interface StandaloneHostStorage {
  * loss or authorize replacing the current authority.
  */
 export async function openStandaloneHostStorage(stateDirectory: string): Promise<StandaloneHostStorage> {
-  const owner = await openStandaloneConversationStorageOwner(stateDirectory)
+  return composeHost(stateDirectory, await openStandaloneConversationStorageOwner(stateDirectory))
+}
+
+/** Explicit disposable recovery only. Preserve raw keys; never schedule imported work. */
+export async function recoverStandaloneHostStorage(
+  stateDirectory: string,
+  { sourcePath, fixtureVersion, expectedDigest }: {
+    readonly sourcePath: string
+    readonly fixtureVersion: 1
+    readonly expectedDigest: string
+  },
+): Promise<{ host: StandaloneHostStorage; receipt: StandaloneLegacyImportResult }> {
+  if (!isDigest(expectedDigest)) throw new TypeError("Standalone recovery requires a pinned fixture digest")
+  const ledger = await openStandaloneWorkspaceLedger(stateDirectory, { recovery: true })
+  try {
+    const receipt = await ledger.importLegacyFixture({ sourcePath, fixtureVersion, expectedDigest, expectedFence: ledger.fence })
+    return { host: composeHost(stateDirectory, conversationStorageOwner(ledger)), receipt }
+  } catch (error) {
+    await ledger.close()
+    throw error
+  }
+}
+
+function composeHost(stateDirectory: string, owner: StandaloneConversationStorageOwner): StandaloneHostStorage {
   const host: StandaloneHostStorage = {
     stateDirectory, fence: owner.fence,
     conversation: scopeID => owner.scope(scopeID),

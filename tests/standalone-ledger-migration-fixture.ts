@@ -1,5 +1,4 @@
 import { Database } from "bun:sqlite"
-import { expect } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -149,6 +148,7 @@ export async function seededLedger(parent: string, name: string): Promise<{ dire
 }
 
 export async function expectOpenRejectsUnchanged(directory: string, databasePath: string, pattern: RegExp): Promise<void> {
+  const { expect } = await import("bun:test")
   const before = await readFile(databasePath)
   const modeBefore = (await lstat(databasePath)).mode
   await expect(openStandaloneWorkspaceLedger(directory)).rejects.toThrow(pattern)
@@ -164,6 +164,7 @@ export async function expectImportRejected(
   const databasePath = join(directory, LEDGER_NAME)
   const opened = await openStandaloneWorkspaceLedger(directory)
   try {
+    const { expect } = await import("bun:test")
     const before = await readFile(databasePath)
     await expect(opened.importLegacyFixture({ sourcePath, fixtureVersion })).rejects.toThrow(pattern)
     expect((await readFile(databasePath)).equals(before)).toBe(true)

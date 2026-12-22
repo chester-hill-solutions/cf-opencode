@@ -246,6 +246,7 @@ test("the transaction queue refuses bounded overload without poisoning the handl
       return "held"
     })
     await entered.promise
+    const first = opened.queueWait()
     let callbacks = 0
     const attempts = Array.from({ length: STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS + 20 }, (_, index) =>
       opened.transaction(async transaction => {
@@ -253,8 +254,19 @@ test("the transaction queue refuses bounded overload without poisoning the handl
         await transaction.put("queued/" + index, index)
         return index
       }))
+    const whileHeld = opened.queueWait()
+    const queuedSince = performance.now()
+    const outcomesPromise = Promise.allSettled([held, ...attempts])
+    const minimumWait = performance.now() - queuedSince
     release.resolve()
-    const outcomes = await Promise.allSettled([held, ...attempts])
+    const outcomes = await outcomesPromise
+    expect(first.started).toBe(1)
+    expect(whileHeld).toEqual(first)
+    const drained = opened.queueWait()
+    expect(drained.started).toBe(STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS)
+    expect(drained.lastMs).toBeGreaterThanOrEqual(minimumWait)
+    expect(drained.lastMs).toBeGreaterThan(0)
+    expect(drained.maxMs).toBeGreaterThanOrEqual(drained.lastMs)
     expect(outcomes[0]).toEqual({ status: "fulfilled", value: "held" })
     const rejected = outcomes.slice(1).filter(result => result.status === "rejected")
     const fulfilled = outcomes.slice(1).filter(result => result.status === "fulfilled")

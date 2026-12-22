@@ -19,10 +19,10 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
   }
 })
 
-test("the private Fetch profile requires current submission, approval, cancellation and turn list registrations", () => {
+test("the private Fetch profile requires current submission, approval, cancellation turn list and reply registrations", () => {
   const matrix = inventory()
   const { registrations } = workflowCoverage(matrix)
-  expect(registrations).toHaveLength(4)
+  expect(registrations).toHaveLength(5)
   for (const id of registrations) {
     const remaining = matrix.registrations.filter(row => row.id !== id)
     expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
@@ -110,7 +110,7 @@ test("the Fetch pair requires all current receipts from the expected transport",
     turnState: "cancelled", queueCount: 0, admissionWake: false, accountingRows: 0, providerPrompts: 0,
   })
   const approval = workflowLine(JSON.stringify(run), {
-    version: 1, identity, scenario: "public-permission-once-v1",
+    version: 1, identity, scenario: "public-permission-once-v2", retainedReply: true, foreignReplyDenied: true,
     turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1,
   })
   const turnList = workflowLine(JSON.stringify(run), {
@@ -121,6 +121,9 @@ test("the Fetch pair requires all current receipts from the expected transport",
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
   for (const invalid of ["", cancel, approval, turnList, cancel + "\n" + approval, output + "\n" + cancel,
+    output.replace('"retainedReply":true', '"retainedReply":false'),
+    output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
+    output.replace("public-permission-once-v2", "public-permission-once-v1"),
     output.replace('"stableAfterRestart":true', '"stableAfterRestart":false'),
     output.replace('"foreignRejected":true', '"foreignRejected":false'),
     output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {

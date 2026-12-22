@@ -1,3 +1,4 @@
+import { WORK_REPLY_CURSOR_HEADER } from "../../src/events"
 import assert from "node:assert/strict"
 
 export type OncePermission = Readonly<{
@@ -21,6 +22,9 @@ export type OncePermissionHost = Readonly<{
   identity: Readonly<{ host: "worker" | "bun"; tenant: string; conversationID: string }>
   developerToken: string
   approvalToken: string
+  readerToken: string
+  foreignToken: string
+  reply(token: string): Promise<Response>
   submit(): Promise<Response>
   waitForSdkPolledPermission(): Promise<OncePermission>
   approve(id: string, token: string, body: unknown): Promise<Response>
@@ -28,6 +32,20 @@ export type OncePermissionHost = Readonly<{
   restart(): Promise<void>
   inspectAfterRestart(): Promise<Settlement>
 }>
+
+async function retainedReply(host: OncePermissionHost) {
+  const response = await host.reply(host.readerToken)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get("cache-control"), "no-store")
+  const cursor = response.headers.get(WORK_REPLY_CURSOR_HEADER)
+  assert.ok(cursor && /^\d+$/.test(cursor), "retained reply needs a replay cursor")
+  const body = await response.json() as { reply?: string }
+  assert.equal(body.reply, host.identity.tenant + " final", "original assistant reply must be retained")
+  const denied = await host.reply(host.foreignToken)
+  assert.ok([401, 403, 404].includes(denied.status), "another tenant cannot read the original reply")
+  assert.ok(!(await denied.text()).includes(host.identity.tenant + " final"))
+  return Number(cursor)
+}
 
 /** Shared public-route one-time approval contract for deterministic hosts. */
 export async function exercisePermissionOnce(host: OncePermissionHost) {
@@ -56,8 +74,10 @@ export async function exercisePermissionOnce(host: OncePermissionHost) {
   assert.equal(settled.providerPrompts, 1, "the original prompt must be dispatched exactly once")
   assert.equal(settled.replies, 1, "the provider must receive exactly one approval reply")
   assert.equal(settled.liveGets, 1, "approval must validate the live SDK permission request")
+  const cursor = await retainedReply(host)
   await host.restart()
+  assert.ok(await retainedReply(host) >= cursor, "reply cursor regressed after restart")
   const recovered = await host.inspectAfterRestart()
   assert.deepEqual(recovered, settled, "terminal usage and one-time approval must survive restart")
-  return Object.freeze({ version: 1, scenario: "public-permission-once-v1", identity: host.identity, ...recovered })
+  return Object.freeze({ version: 1, scenario: "public-permission-once-v2", retainedReply: true, foreignReplyDenied: true, identity: host.identity, ...recovered })
 }

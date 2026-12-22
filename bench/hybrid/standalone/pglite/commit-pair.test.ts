@@ -1,13 +1,14 @@
 import "./owner.test"
+import "./import-crash.test"
+import { copy } from "./import-fixture"
 import { memoryServices } from "../../../../src/conversation/memory-port"
 import { legacyMemoryStore, serializeLegacyMemory } from "../../../../tests/fixtures/legacy-memory"
 import { importSerializedLegacyMemoryInTransaction, LEGACY_MEMORY_IMPORT_KEY, MEMORY_KEY, memoryRoute } from "../../../../src/memory"
 import { toRequest } from "../../../../scripts/standalone-settings-authority"
 import { exerciseNotePolicy, exerciseNoteTransactions } from "../../../../tests/fixtures/memory-transactions"
-import { deferForeignKeyFailure, attemptPair, checkOwner, initializePair, other, scope, stateOf, type Snapshot, type State, type Transition } from "./pair-store"
+import { attemptPair, checkOwner, initializePair, other, scope, stateOf, type Snapshot, type State, type Transition } from "./pair-store"
 import { expect, test } from "bun:test"
-import { isDeepStrictEqual } from "node:util"
-import { fixtureIn, privateDirectory, SOURCE_DIGEST, sourceRows } from "../../../../tests/standalone-ledger-migration-fixture"
+import { fixtureIn, privateDirectory, sourceRows } from "../../../../tests/standalone-ledger-migration-fixture"
 import { readLegacyFixture } from "../../../../scripts/standalone-ledger-migration"
 import { Database } from "bun:sqlite"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -250,49 +251,29 @@ for (const [name, open, failure] of [
 test("legacy SQLite v1 fixture: atomic PGlite copy, rollback, cold replay and divergence refusal", async () => {
   const root = await privateDirectory()
   const path = join(root, "db")
-  const expected = new Map(sourceRows.map(([key, value]) => [key, JSON.parse(value) as unknown] as const))
-  const marker = "fixture-import-v1"
   try {
     const source = await fixtureIn(root, "source", sourceRows)
     const changed = await fixtureIn(root, "changed", sourceRows.slice(1))
-    const copy = async (db: PGlite, input: string, rejectCommit = false) => {
-      const { rows, digest } = await readLegacyFixture(input, 1, path)
-      if (digest !== SOURCE_DIGEST) throw Error("Unexpected fixture digest")
-      return db.transaction(async tx => {
-        const owner = await tx.query<{ generation: number }>("SELECT generation FROM owners WHERE scope=$1 FOR UPDATE", [scope])
-        checkOwner(owner.rows[0]?.generation, 1)
-        const kv = postgresKV(tx, scope)
-        const current = await kv.list()
-        if (current.size) {
-          if (!isDeepStrictEqual(current, new Map([...expected, [marker, digest]]))) throw Error("Destination differs")
-          return "replayed"
-        }
-        for (const { key, value } of rows) await kv.put(key, JSON.parse(value))
-        await kv.put(marker, digest)
-        if (rejectCommit) await deferForeignKeyFailure(tx)
-        return "copied"
-      })
-    }
     const db = await PGlite.create(path, { relaxedDurability: false })
     try {
       await initializePair(db)
       await expect(readLegacyFixture(source, 2, path)).rejects.toThrow("unsupported")
-      await expect(copy(db, changed)).rejects.toThrow("Unexpected fixture digest")
-      await expect(copy(db, source, true)).rejects.toMatchObject({ code: "23503" })
+      await expect(copy(db, path, changed, { generation: 1 })).rejects.toThrow("Unexpected fixture digest")
+      await expect(copy(db, path, source, { generation: 1, rejectCommit: true })).rejects.toMatchObject({ code: "23503" })
     } finally { await db.close() }
     const reopened = await PGlite.create(path, { relaxedDurability: false })
     try {
       expect((await reopened.query("SELECT * FROM kv")).rows).toEqual([])
-      expect(await copy(reopened, source)).toBe("copied")
+      expect(await copy(reopened, path, source, { generation: 1 })).toBe("copied")
     } finally { await reopened.close() }
     const recovered = await PGlite.create(path, { relaxedDurability: false })
     try {
-      expect(await copy(recovered, source)).toBe("replayed")
+      expect(await copy(recovered, path, source, { generation: 1 })).toBe("replayed")
       await recovered.transaction(async tx => {
         expect((await postgresKV(tx, other).list()).size).toBe(0)
         await postgresKV(tx, scope).delete("wake")
       })
-      await expect(copy(recovered, source)).rejects.toThrow("Destination differs")
+      await expect(copy(recovered, path, source, { generation: 1 })).rejects.toThrow("Destination differs")
       expect(await recovered.transaction(tx => postgresKV(tx, scope).get("wake"))).toBeUndefined()
     } finally { await recovered.close() }
   } finally { await rm(root, { recursive: true, force: true }) }

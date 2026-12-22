@@ -171,6 +171,9 @@ it("Worker Fetch: shared public one-time permission approval uses the SDK poll a
     }
   }
   const scenario = await exercisePermissionOnce({
+    readerToken: await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"]),
+    foreignToken: await issueTestTenantKey(env, tenantKeyScope("second"), ["conversations:read"]),
+    reply: token => SELF.fetch(sessionRequest(tenant, token, "turns/" + encodeURIComponent(turnID) + "/reply", { name })),
     identity: { host: "worker", tenant, conversationID: stub.id.toString() },
     developerToken, approvalToken,
     submit: async () => {
@@ -198,6 +201,7 @@ it("Worker Fetch: shared public one-time permission approval uses the SDK poll a
     async restart() {
       await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
       stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+      await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
     },
     async inspectAfterRestart() {
       await verifyPublicStatus(turnID, "settled", await SELF.fetch(sessionRequest(tenant, developerToken, "turns/" + turnID, { name })))

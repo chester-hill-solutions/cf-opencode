@@ -97,7 +97,11 @@ export function provisionStandaloneConversationStorage(stateDirectory: string): 
 export async function openStandaloneConversationStorageOwner(
   stateDirectory: string,
 ): Promise<StandaloneConversationStorageOwner> {
-  const ledger: StandaloneWorkspaceLedger = await openStandaloneWorkspaceLedger(stateDirectory)
+  return conversationStorageOwner(await openStandaloneWorkspaceLedger(stateDirectory))
+}
+
+/** Take ownership of an already checked ledger, retaining its lease and fence. */
+export function conversationStorageOwner(ledger: StandaloneWorkspaceLedger): StandaloneConversationStorageOwner {
   let closed = false
 
   return {

@@ -114,6 +114,8 @@ test("private Fetch: shared public one-time approval uses SDK polling and settle
       }
     }
     const evidence = await exercisePermissionOnce({
+      readerToken: provider.readerToken, foreignToken: token("second"),
+      reply: credential => hostRef().fetch(sessionRequest(scope.tenant, credential, "turns/" + encodeURIComponent(turnID) + "/reply")),
       identity: { host: "bun", tenant: scope.tenant, conversationID: scope.address },
       developerToken, approvalToken,
       submit: async () => {

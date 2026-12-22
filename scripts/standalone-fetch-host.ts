@@ -1,6 +1,6 @@
 import { EventReplay } from "../src/conversation/event-replay"
 import { isEmbeddedSessionOwnerMetadata, SESSION_OWNER_KEY } from "../src/conversation/session-owner"
-import { cancelTurn, turnListReceipt, turnStatusReceipt } from "../src/conversation/turn-replies"
+import { cancelTurn, turnListReceipt, turnReplyReceipt, turnStatusReceipt } from "../src/conversation/turn-replies"
 import type { ConversationEvent } from "../src/events"
 import { ConversationStore } from "../src/state"
 import { openHostScope } from "./standalone-host-storage"
@@ -80,6 +80,7 @@ export async function openFetchHost(binding: SessionBinding, conversationID: str
     approveOnce: owner.approveOnce,
     cancel: (id: string) => cancelTurn(owner, id),
     turns: () => read(() => handle.transaction(tx => turnListReceipt(new ConversationStore(tx)))),
+    reply: (id: string) => read(() => handle.transaction(tx => turnReplyReceipt(new ConversationStore(tx), id))),
     status: (id: string) => read(() => handle.transaction(tx => turnStatusReceipt(new ConversationStore(tx), id))),
     events: (headers: Headers) => serial(() => read(() => stream.open(new Request("http://localhost/events", { headers })))),
     event,
