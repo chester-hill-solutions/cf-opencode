@@ -1,6 +1,6 @@
 import { recordPermissionDecision, PERMISSION_DECISION_RECEIPT_RETENTION_MS } from "../src/accountability/permission-receipts"
 import { actionLabel, bounded } from "../src/accountability/redact"
-import { approvalRefusal, claimApproval } from "../src/conversation/permission-dispatch"
+import { claimApproval } from "../src/conversation/permission-dispatch"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata } from "../src/conversation/session-owner"
 import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -111,8 +111,6 @@ async function expire(tx: StandaloneConversationTransaction, conversationID: str
     recoveryOwner(current.state) !== recoveryOwner(before.state) ||
     !matches({ ...before, id: requestID }, current, requestID)) return conflict()
   const { sessionID, turnID } = current
-  const reason = await approvalRefusal(tx, current.state, { sessionID, requestID })
-  if (reason) return refused(reason)
   await new ConversationStore(tx).clearPermission(requestID, sessionID)
   await recordPermissionDecision({ ...tx, transaction: task => task(tx) }, {
     conversationID, requestID, sessionID, turnID, decision: "allow_once",

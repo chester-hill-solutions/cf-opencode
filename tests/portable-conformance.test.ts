@@ -121,23 +121,42 @@ test("the Fetch pair requires all current receipts from the expected transport",
     restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404,
     missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true,
   })
+  const lostAck = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "public-permission-lost-ack-v1",
+    firstStatus: 503, firstError: "permission_dispatch_unknown", pendingRetainedAfterLost: true,
+    unknownDispatchReceipts: 1, duplicateStatus: 409, duplicateError: "not_pending", pendingCleared: true,
+    decisionReceipts: 1, blockedNotPendingReceipts: 0, providerPrompts: 1, providerReplies: 1,
+    usageRows: 0, settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request",
+    restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404,
+    missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true,
+  })
   const turnList = workflowLine(JSON.stringify(run), {
     version: 1, identity, scenario: "authenticated-turn-list-v1", originalTurnVisible: true,
     stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1,
   })
-  const output = cancel + "\n" + approval + "\n" + expired + "\n" + turnList
+  const output = cancel + "\n" + approval + "\n" + expired + "\n" + lostAck + "\n" + turnList
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
-  for (const invalid of ["", cancel, approval, expired, turnList, cancel + "\n" + approval,
-    cancel + "\n" + approval + "\n" + turnList, output + "\n" + cancel, output + "\n" + expired,
+  for (const invalid of ["", cancel, approval, expired, lostAck, turnList, cancel + "\n" + approval,
+    cancel + "\n" + approval + "\n" + turnList,
+    cancel + "\n" + approval + "\n" + expired + "\n" + turnList,
+    output + "\n" + cancel, output + "\n" + expired, output + "\n" + lostAck,
     output.replace('"retainedReply":true', '"retainedReply":false'),
     output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
     output.replace("public-permission-once-v2", "public-permission-once-v1"),
     output.replace("public-permission-expired-v1", "public-permission-expired-v2"),
+    output.replace("public-permission-lost-ack-v1", "public-permission-lost-ack-v2"),
     output.replace('"firstStatus":409', '"firstStatus":404'),
+    output.replace('"firstStatus":503', '"firstStatus":409'),
+    output.replace('"pendingRetainedAfterLost":true', '"pendingRetainedAfterLost":false'),
+    output.replace('"unknownDispatchReceipts":1', '"unknownDispatchReceipts":0'),
+    output.replace('"duplicateStatus":409', '"duplicateStatus":503'),
+    output.replace('"duplicateError":"not_pending"', '"duplicateError":"permission_dispatch_unknown"'),
     output.replace('"retryStatus":404', '"retryStatus":409'),
     output.replace('"providerReplies":0', '"providerReplies":1'),
+    output.replace('"providerReplies":1', '"providerReplies":2'),
     output.replace('"blockedNotPendingReceipts":1', '"blockedNotPendingReceipts":0'),
+    output.replace('"blockedNotPendingReceipts":0', '"blockedNotPendingReceipts":1'),
     output.replace('"bodyRefused":true', '"bodyRefused":false'),
     output.replace('"stableAfterRestart":true', '"stableAfterRestart":false'),
     output.replace('"foreignRejected":true', '"foreignRejected":false'),
