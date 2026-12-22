@@ -180,6 +180,38 @@ test("one lost receipt per tenant survives reopen on the same actor as the wake 
   } finally { await host.close() }
 })
 
+test("only a matching expired permission clears pending state through restart", async () => {
+  const request = { id: "req_pending", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
+  let missing = ""
+  let replies = 0
+  const host = await fixture("cancel-only", pending, path => {
+    if (path.endsWith("/permission")) return Response.json({ data: missing === request.id ? [] : [request] })
+    if (path.endsWith("/reply")) replies++
+    if (!missing) throw Error("Transient lookup failure")
+    return Response.json({ _tag: "PermissionNotFoundError", requestID: missing, message: "gone" }, { status: 404 })
+  })
+  try {
+    const decide = () => host.fetch(sessionRequest("default", "once-only", "permissions/req_pending", { body: { decision: "once" } }))
+    expect((await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))).ok).toBe(true)
+    await observeOnRestart(host)
+    const handle = host.store(address("default"))
+    const store = new ConversationStore(handle.storage)
+    for (const id of ["", "req_other"]) {
+      missing = id
+      expect((await decide()).status).toBe(503)
+      expect(await store.peekPermission(request.id)).toBe(request.sessionID)
+    }
+    missing = request.id
+    expect((await decide()).status).toBe(409)
+    await host.restart()
+    expect(await store.peekPermission(request.id)).toBeUndefined()
+    expect((await decide()).status).toBe(409)
+    expect(replies).toBe(0)
+    const receipts = await handle.transaction(tx => tx.list({ prefix: "permissionDecision:" }))
+    expect([...receipts.values()]).toMatchObject([{ outcome: "blocked", reasonCode: "not_pending" }])
+  } finally { await host.close() }
+})
+
 test("a lost once-only permission reply stays fenced through restart", async () => {
   const request = { id: "req_pending", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
   let replies = 0

@@ -1,6 +1,7 @@
+import { isPermissionNotFoundError } from "@opencode/client"
 import { recordPermissionDecision, PERMISSION_DECISION_RECEIPT_RETENTION_MS } from "../src/accountability/permission-receipts"
 import { actionLabel, bounded } from "../src/accountability/redact"
-import { claimApproval } from "../src/conversation/permission-dispatch"
+import { approvalRefusal, claimApproval } from "../src/conversation/permission-dispatch"
 import { SESSION_OWNER_KEY, isEmbeddedSessionOwnerMetadata } from "../src/conversation/session-owner"
 import { consistentOwner, recoveryOwner } from "../src/recovery"
 import { ConversationStore, type ConversationState } from "../src/state"
@@ -99,6 +100,25 @@ async function claimOnce(tx: StandaloneConversationTransaction, before: Pending,
   return intent
 }
 
+async function expire(tx: StandaloneConversationTransaction, conversationID: string, before: Pending, requestID: string) {
+  if (await tx.get(intentKey) !== undefined) return unknown()
+  const current = await pending(tx, requestID)
+  if (!current || current.turnID !== before.turnID || current.sessionID !== before.sessionID ||
+    recoveryOwner(current.state) !== recoveryOwner(before.state) ||
+    !matches({ ...before, id: requestID }, current, requestID)) return conflict()
+  const { sessionID, turnID } = current
+  const reason = await approvalRefusal(tx, current.state, { sessionID, requestID })
+  if (reason) return refused(reason)
+  await new ConversationStore(tx).clearPermission(requestID, sessionID)
+  await recordPermissionDecision({ ...tx, transaction: task => task(tx) }, {
+    conversationID, requestID, sessionID, turnID, decision: "allow_once",
+    action: null, outcome: "blocked", reasonCode: "not_pending",
+    actor: { kind: "api_key", id: null }, route: "api",
+    policyRevision: { settingsVersion: null, policyDigest: null },
+  })
+  return conflict()
+}
+
 type Observation = NonNullable<StandaloneSessionAdmissionOptions["observation"]>
 
 async function lookup(observation: Observation, before: Pending, requestID: string) {
@@ -112,15 +132,26 @@ async function lookup(observation: Observation, before: Pending, requestID: stri
   }
 }
 
+function unavailable(requestID: string, blocked: () => Promise<boolean>) {
+  return !bounded(requestID) || blocked()
+}
+
 /** Under the admission lock. Never hold SQLite open across a runtime call. */
 export async function approveOnce(handle: StandaloneConversationStorage, options: StandaloneSessionAdmissionOptions,
   requestID: string, { active, blocked }: { active(): boolean; blocked(): Promise<boolean> }) {
-  if (!bounded(requestID) || !options.observation || await blocked()) return conflict()
+  const observation = options.observation
+  if (!observation || await unavailable(requestID, blocked)) return conflict()
   const before = await handle.transaction(tx => pending(tx, requestID), active, handle.fence)
   if (!before) return conflict()
-  const permission = await lookup(options.observation, before, requestID)
+  const permission = await lookup(observation, before, requestID).catch(error => {
+    if (isPermissionNotFoundError(error) && error.requestID === requestID) return "expired" as const
+    throw error
+  })
   if (!permission || await blocked()) return conflict()
 
+  if (permission === "expired") {
+    return handle.transaction(tx => expire(tx, handle.scopeID, before, requestID), active, handle.fence)
+  }
   const claim = await handle.transaction(tx => claimOnce(tx, before, permission.live, requestID), active, handle.fence)
   if (typeof claim === "string") return refused(claim)
   if (!active()) return unknown()

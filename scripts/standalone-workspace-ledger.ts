@@ -7,8 +7,9 @@ import type { WorkspaceToolsPluginOptions } from "../src/conversation/workspace-
 import {
   acquireLease, acquireLedgerLock, assertTransactionOwner, currentUID, isPrivate, normalizeExpectedFence,
   OWNER_PREFIX, ownershipMode, persistOwnerOnMutation, readOwnerRow, releaseLease,
-  verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError,
-  type StandaloneLedgerFence, type StandaloneLedgerOpenOptions, type StateDirectory,
+  verifyOpenedDirectory, verifyStateDirectory, StandaloneLedgerOwnedError,
+  StandaloneLedgerStaleGenerationError, StandaloneLedgerTransactionRetiredError,
+  type LedgerLease, type StandaloneLedgerFence, type StandaloneLedgerOpenOptions, type StateDirectory,
 } from "./standalone-ledger-owner"
 import {
   STANDALONE_LEGACY_FIXTURE_VERSION,
@@ -83,6 +84,9 @@ export interface StandaloneLedgerTransaction extends LedgerTransaction {
 const DATABASE_NAME = "workspace-tools.sqlite"
 export const STANDALONE_LEDGER_MAX_PENDING_TRANSACTIONS = 64
 const transactionTails = new Map<string, Promise<unknown>>()
+// Reserve before awaiting the process lease. Ordinary opens can share one
+// generation; a recovering host needs the directory to itself through close.
+const directoryUsers = new Map<string, number | "recovery">()
 const pendingTransactions = new Map<string, number>()
 // All exclusive handles for this directory share the same frozen fence. A
 // submission invalidates a quiet interval immediately, even if it later rolls
@@ -100,6 +104,8 @@ export interface StandaloneWorkspaceLedger {
   ledger: WorkspaceLedger
   /** The durable generation this process lease owns. Advance only by reopening after the last handle closes. */
   readonly fence: StandaloneLedgerFence
+  /** Per-handle monotonic admission-to-start times; excludes refused submissions. */
+  queueWait(): Readonly<{ started: number; lastMs: number; maxMs: number }>
   transaction<T>(
     callback: (transaction: StandaloneLedgerTransaction) => Promise<T>,
     current?: () => boolean,
@@ -465,10 +471,18 @@ export async function provisionStandaloneWorkspaceLedger(stateDirectory: string,
   }
 }
 
+function reserveDirectory(ledgerKey: string, recovery: boolean) {
+  const users = directoryUsers.get(ledgerKey) ?? 0
+  if (users === "recovery" || (recovery && users > 0)) {
+    throw new StandaloneLedgerOwnedError("Standalone ledger already has an active owner")
+  }
+  directoryUsers.set(ledgerKey, recovery ? "recovery" : users + 1)
+}
+
 /** Open an existing private SQLite receipt ledger without creating or repairing files. */
 export async function openStandaloneWorkspaceLedger(
   stateDirectory: string,
-  options: StandaloneLedgerOpenOptions = {},
+  options: StandaloneLedgerOpenOptions & { readonly recovery?: true } = {},
 ): Promise<StandaloneWorkspaceLedger> {
   const ownership = ownershipMode(options)
   const root = await verifyStateDirectory(stateDirectory)
@@ -478,18 +492,32 @@ export async function openStandaloneWorkspaceLedger(
   await verifyPrivateDatabase(databasePath)
   await verifySidecars(databasePath)
 
-  const lease = ownership === "exclusive" ? await acquireLease(root, databasePath, validateOpenedDatabase) : undefined
-  const fence: StandaloneLedgerFence = lease?.fence ?? Object.freeze({ generation: 0, ownerNonce: "unmanaged" })
-  const previousGeneration = lease?.previousGeneration ?? 0
+  const recovery = options.recovery === true
+  if (recovery && ownership !== "exclusive") throw new Error("Recovery requires exclusive ownership")
+  reserveDirectory(ledgerKey, recovery)
+  let lease: LedgerLease | undefined
+  async function releaseOwner() {
+    try {
+      if (lease) await releaseLease(lease)
+    } finally {
+      const remaining = directoryUsers.get(ledgerKey)
+      if (typeof remaining === "number" && remaining > 1) directoryUsers.set(ledgerKey, remaining - 1)
+      else directoryUsers.delete(ledgerKey)
+    }
+  }
   let db: Database
   try {
+    if (ownership === "exclusive") lease = await acquireLease(root, databasePath, validateOpenedDatabase)
     // SQLite may need to roll back a hot journal before it can read the schema.
     db = new Database(databasePath, { create: false, readwrite: true })
     validateStandaloneDatabase(db)
   } catch (error) {
-    if (lease) await releaseLease(lease)
+    await releaseOwner()
     throw error
   }
+  const fence: StandaloneLedgerFence = lease?.fence ?? Object.freeze({ generation: 0, ownerNonce: "unmanaged" })
+  const previousGeneration = lease?.previousGeneration ?? 0
+  const wait = { started: 0, lastMs: 0, maxMs: 0 }
 
   let tail: Promise<unknown> = Promise.resolve()
   let closing: Promise<void> | undefined
@@ -620,7 +648,13 @@ export async function openStandaloneWorkspaceLedger(
     quietIntervals.delete(fence)
     adjustPendingTransactions(ledgerKey, 1)
     const previous = tail
-    const run = () => runTransaction(callback, current, expectedFence)
+    const admitted = performance.now()
+    const run = () => {
+      wait.started++
+      wait.lastMs = performance.now() - admitted
+      wait.maxMs = Math.max(wait.maxMs, wait.lastMs)
+      return runTransaction(callback, current, expectedFence)
+    }
     let result: Promise<T>
     try {
       result = enqueueDatabaseTransaction(ledgerKey, () => previous.then(run, run))
@@ -707,6 +741,7 @@ export async function openStandaloneWorkspaceLedger(
   return {
     ledger,
     fence,
+    queueWait: () => ({ ...wait }),
     transaction: schedule,
     migrate,
     importLegacyFixture,
@@ -721,7 +756,7 @@ export async function openStandaloneWorkspaceLedger(
           try {
             closeDatabase()
           } finally {
-            if (lease) await releaseLease(lease)
+            await releaseOwner()
           }
         }
       })()

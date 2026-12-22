@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
 import { chmod, link, mkdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { openStandaloneHostStorage, recoverStandaloneHostStorage } from "../scripts/standalone-host-storage"
 import { OWNER_PREFIX } from "../scripts/standalone-ledger-owner"
 import {
   STANDALONE_LEGACY_MAX_KEY_LENGTH,
@@ -15,6 +16,8 @@ import {
   openStandaloneWorkspaceLedger,
   setStandaloneLedgerBarrierHooksForTests,
   StandaloneLedgerCommitUncertainError,
+  StandaloneLedgerOwnedError,
+  StandaloneLedgerStaleGenerationError,
   legacyFixtureDigest,
   type LegacyFixtureRow,
 } from "../scripts/standalone-workspace-ledger"
@@ -41,6 +44,92 @@ afterEach(() => {
   setStandaloneLedgerBarrierHooksForTests(undefined)
   setLegacyFixtureOpenHookForTests(undefined)
 })
+
+test("disposable recovery keeps one owner through import, cold replay and fenced scope access", async () => {
+  const parent = await privateDirectory()
+  try {
+    const { directory, databasePath } = await provisionedLedger(parent, "destination")
+    const sourcePath = await fixtureIn(parent, "source", sourceRows)
+    const fixture = { sourcePath, fixtureVersion: 1, expectedDigest: SOURCE_DIGEST } as const
+    const active = await openStandaloneHostStorage(directory)
+    try {
+      await expect(recoverStandaloneHostStorage(directory, fixture)).rejects.toBeInstanceOf(StandaloneLedgerOwnedError)
+      expect(await userRows(databasePath)).toEqual([])
+    } finally {
+      await active.close()
+    }
+
+    let attemptedOpen = false
+    setLegacyFixtureOpenHookForTests(async () => {
+      attemptedOpen = true
+      await expect(openStandaloneHostStorage(directory + "/.")).rejects.toBeInstanceOf(StandaloneLedgerOwnedError)
+    })
+    const first = await recoverStandaloneHostStorage(directory, fixture)
+    setLegacyFixtureOpenHookForTests(undefined)
+    try {
+      expect(attemptedOpen).toBe(true)
+      expect(first.receipt.fence).toBe(first.host.fence)
+      expect(first.receipt).toMatchObject({ imported: sourceRows.length, skipped: false, digest: SOURCE_DIGEST })
+      await expect(recoverStandaloneHostStorage(directory, fixture)).rejects.toBeInstanceOf(StandaloneLedgerOwnedError)
+      expect(await first.host.conversation("synthetic").transaction(tx => tx.list())).toEqual(new Map())
+      expect(await userRows(databasePath)).toEqual(await userRows(sourcePath))
+    } finally {
+      await first.host.close()
+    }
+
+    const replay = await recoverStandaloneHostStorage(directory, fixture)
+    try {
+      expect(replay.receipt).toMatchObject({ skipped: true, imported: 0, digest: SOURCE_DIGEST })
+      expect(replay.host.fence.generation).toBe(first.host.fence.generation + 1)
+      const scope = replay.host.conversation("synthetic")
+      await expect(scope.transaction(tx => tx.put("state", "late"), undefined, first.host.fence))
+        .rejects.toBeInstanceOf(StandaloneLedgerStaleGenerationError)
+      expect(await scope.storage.get("state")).toBeUndefined()
+      expect(await userRows(databasePath)).toEqual(await userRows(sourcePath))
+    } finally {
+      await replay.host.close()
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("recovery refuses unpinned, conflicting and partial imports and releases failed owners", async () => {
+  const parent = await privateDirectory()
+  try {
+    const { directory, databasePath } = await provisionedLedger(parent, "destination")
+    const sourcePath = await fixtureIn(parent, "source", sourceRows)
+    const fixture = { sourcePath, fixtureVersion: 1, expectedDigest: SOURCE_DIGEST } as const
+    // @ts-expect-error Untyped callers cannot omit the pin.
+    await expect(recoverStandaloneHostStorage(directory, { sourcePath, fixtureVersion: 1 })).rejects.toThrow(/pinned/)
+    // @ts-expect-error Reject unsupported formats at runtime too.
+    await expect(recoverStandaloneHostStorage(directory, { ...fixture, fixtureVersion: 2 })).rejects.toThrow(/unsupported/)
+    await expect(recoverStandaloneHostStorage(directory, { ...fixture, sourcePath: "relative" })).rejects.toThrow(/absolute/)
+    await expect(recoverStandaloneHostStorage(directory, { ...fixture, expectedDigest: DIGEST_B })).rejects.toThrow(/digest mismatch/)
+    setStandaloneLedgerBarrierHooksForTests({ beforeCommit() { throw new Error("stop before import commit") } })
+    await expect(recoverStandaloneHostStorage(directory, fixture)).rejects.toThrow("stop before import commit")
+    setStandaloneLedgerBarrierHooksForTests(undefined)
+    expect(await userRows(databasePath)).toEqual([])
+    expect(metadataMap(await metadataRows(databasePath)).has(STANDALONE_LEDGER_IMPORT_KEY)).toBe(false)
+
+    const { host } = await recoverStandaloneHostStorage(directory, fixture)
+    await host.close()
+    const other = await fixtureIn(parent, "other", [["state", "null"]])
+    await expect(recoverStandaloneHostStorage(directory, {
+      ...fixture, sourcePath: other, expectedDigest: legacyFixtureDigest([{ key: "state", value: "null" }]),
+    })).rejects.toThrow(/different legacy import/)
+    await rawExec(databasePath, "DELETE FROM kv WHERE key = ?", "wake")
+    const partial = await userRows(databasePath)
+    await expect(recoverStandaloneHostStorage(directory, fixture)).rejects.toThrow(/destination does not match/)
+    expect(await userRows(databasePath)).toEqual(partial)
+    const occupied = await seededLedger(parent, "occupied")
+    await expect(recoverStandaloneHostStorage(occupied.directory, fixture)).rejects.toThrow(/empty destination/)
+    const reopened = await openStandaloneHostStorage(directory)
+    await reopened.close()
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+}, 30_000)
 
 async function openReorderedImport(parent: string, sourcePath: string) {
   const destination = await provisionedLedger(parent, "reordered-destination")
