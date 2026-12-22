@@ -8,6 +8,7 @@ const cases = {
   "public-permission-expired-v1": { firstStatus: 409, firstError: "not_pending", pendingCleared: true, decisionReceipts: 1, blockedNotPendingReceipts: 1, providerPrompts: 1, providerReplies: 0, usageRows: 0, settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request", restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404, missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true },
   "public-permission-lost-ack-v1": { firstStatus: 503, firstError: "permission_dispatch_unknown", pendingRetainedAfterLost: true, unknownDispatchReceipts: 1, duplicateStatus: 409, duplicateError: "not_pending", pendingCleared: true, decisionReceipts: 1, blockedNotPendingReceipts: 0, providerPrompts: 1, providerReplies: 1, usageRows: 0, settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request", restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404, missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true },
   "authenticated-turn-list-v1": { originalTurnVisible: true, stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1 },
+  "sse-reconnect-parity-v1": { replayExact: true, liveExactlyOnce: true, monotonicSeq: true, turnIDPreserved: true, expiredCursorReset: true, retainedReplayCount: 200, invalidRejected: true, foreignRejected: true, noPromptOrAccountingEffect: true },
 } as const
 
 type Result = {

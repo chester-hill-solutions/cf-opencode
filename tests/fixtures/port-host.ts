@@ -7,6 +7,7 @@ import { standaloneSessionJobs } from "../../scripts/standalone-session-jobs"
 import { makeClient } from "../../src/opencode"
 import { handleSettingsAccountingRequest } from "../../src/settings-usage-ledger"
 import { ConversationStore } from "../../src/state"
+import type { ConversationEvent } from "../../src/events"
 import { conversationKey } from "../../src/tenancy"
 import { agentSettingsName, type SettingsHandle } from "../../src/vault"
 import { qualificationLedger } from "../../test/helpers/qualification-ledger"
@@ -168,6 +169,13 @@ export async function launch(directory: string, mode: "submit" | "interrupt" | "
   const host = await openStandaloneFetch({ origin, settings, bindings: scopes.map(scope => scope.binding) })
   return {
     scopes, fetch: host.fetch,
+    emit(tenant: string, event: ConversationEvent) {
+      const scope = scopes.find(item => item.tenant === tenant)
+      if (!scope) throw new Error("Missing event fixture scope")
+      const deliver = host.delivery(scope.address)
+      if (!deliver) throw new Error("Missing event fixture delivery")
+      return deliver(event)
+    },
     async close() {
       await host.close()
       await Promise.all(scopes.flatMap(scope => [scope.actor.close(), scope.ledger.close()]))

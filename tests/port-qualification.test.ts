@@ -17,6 +17,7 @@ import { exerciseExpiredPermission } from "./fixtures/permission-expired-conform
 import { exerciseLostAckPermission } from "./fixtures/permission-lost-ack-conformance"
 import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
 import { exerciseTurnList } from "./fixtures/turn-list-conformance"
+import { exerciseEventReconnect } from "./fixtures/event-reconnect-conformance"
 
 test("private Fetch: shared control-only queued cancellation survives restart without dispatch or spend", async () => {
   const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))
@@ -314,6 +315,56 @@ test("private Fetch: shared lost approval acknowledgement clears pending on type
     const run = process.env.CONFORMANCE_RUN
     if (run) console.log(workflowLine(run, result))
     expect(result.identity).toEqual({ host: "bun", tenant: scope.tenant, conversationID: scope.address })
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("private Fetch: shared SSE reconnect preserves exact replay, retention reset and read isolation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-event-reconnect-"))
+  const provider = permissionProvider()
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "approval", provider)
+    const scope = host.scopes.find(item => item.tenant === "default")
+    if (!scope) throw new Error("Missing event reconnect fixture scope")
+    const identity = { host: "bun" as const, tenant: scope.tenant, conversationID: scope.address }
+    const active = () => {
+      if (!host) throw new Error("Event reconnect fixture is closed")
+      return host
+    }
+    const result = await exerciseEventReconnect({
+      identity,
+      developerToken: token(scope.tenant),
+      readerToken: scope.binding.readerToken ?? "",
+      foreignToken: token("second"),
+      submit: () => active().fetch(sessionRequest(scope.tenant, token(scope.tenant), "messages", { body: input })),
+      emit: async events => {
+        for (const event of events) await active().emit(scope.tenant, event)
+      },
+      events: (credential, cursor) => active().fetch(sessionRequest(scope.tenant, credential, "events", {
+        headers: cursor === undefined ? undefined : { "last-event-id": cursor },
+      })),
+      async restart() {
+        await active().close()
+        host = await launch(directory, "approval", provider)
+      },
+      inspect: async () => {
+        const current = active().scopes.find(item => item.tenant === scope.tenant)
+        if (!current) throw new Error("Missing reopened event reconnect scope")
+        const ledger = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+        const scoped = scopedAccountingRows(ledger, current.address)
+        return {
+          providerPrompts: provider.prompts,
+          accounting: JSON.stringify([...scoped.entries()].sort(([left], [right]) => left.localeCompare(right))),
+        }
+      },
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual(identity)
   } finally {
     if (host) await host.close()
     await rm(directory, { recursive: true, force: true })

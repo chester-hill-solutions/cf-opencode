@@ -19,10 +19,10 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
   }
 })
 
-test("the private Fetch profile requires current submission, approval, cancellation turn list and reply registrations", () => {
+test("the private Fetch profile requires current submission, approval, cancellation, events, turn list and reply registrations", () => {
   const matrix = inventory()
   const { registrations } = workflowCoverage(matrix)
-  expect(registrations).toHaveLength(5)
+  expect(registrations).toHaveLength(6)
   for (const id of registrations) {
     const remaining = matrix.registrations.filter(row => row.id !== id)
     expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
@@ -134,13 +134,19 @@ test("the Fetch pair requires all current receipts from the expected transport",
     version: 1, identity, scenario: "authenticated-turn-list-v1", originalTurnVisible: true,
     stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1,
   })
-  const output = cancel + "\n" + approval + "\n" + expired + "\n" + lostAck + "\n" + turnList
+  const eventReconnect = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "sse-reconnect-parity-v1", replayExact: true,
+    liveExactlyOnce: true, monotonicSeq: true, turnIDPreserved: true, expiredCursorReset: true,
+    retainedReplayCount: 200, invalidRejected: true, foreignRejected: true, noPromptOrAccountingEffect: true,
+  })
+  const withoutReconnect = cancel + "\n" + approval + "\n" + expired + "\n" + lostAck + "\n" + turnList
+  const output = withoutReconnect + "\n" + eventReconnect
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
-  for (const invalid of ["", cancel, approval, expired, lostAck, turnList, cancel + "\n" + approval,
+  for (const invalid of ["", cancel, approval, expired, lostAck, turnList, eventReconnect, cancel + "\n" + approval,
     cancel + "\n" + approval + "\n" + turnList,
-    cancel + "\n" + approval + "\n" + expired + "\n" + turnList,
-    output + "\n" + cancel, output + "\n" + expired, output + "\n" + lostAck,
+    cancel + "\n" + approval + "\n" + expired + "\n" + turnList, withoutReconnect,
+    output + "\n" + cancel, output + "\n" + expired, output + "\n" + lostAck, output + "\n" + eventReconnect,
     output.replace('"retainedReply":true', '"retainedReply":false'),
     output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
     output.replace("public-permission-once-v2", "public-permission-once-v1"),
@@ -160,6 +166,16 @@ test("the Fetch pair requires all current receipts from the expected transport",
     output.replace('"bodyRefused":true', '"bodyRefused":false'),
     output.replace('"stableAfterRestart":true', '"stableAfterRestart":false'),
     output.replace('"foreignRejected":true', '"foreignRejected":false'),
+    output.replace("sse-reconnect-parity-v1", "sse-reconnect-parity-v2"),
+    output.replace('"replayExact":true', '"replayExact":false'),
+    output.replace('"liveExactlyOnce":true', '"liveExactlyOnce":false'),
+    output.replace('"monotonicSeq":true', '"monotonicSeq":false'),
+    output.replace('"turnIDPreserved":true', '"turnIDPreserved":false'),
+    output.replace('"expiredCursorReset":true', '"expiredCursorReset":false'),
+    output.replace('"retainedReplayCount":200', '"retainedReplayCount":199'),
+    output.replace('"invalidRejected":true', '"invalidRejected":false'),
+    output.replace(eventReconnect, eventReconnect.replace('"foreignRejected":true', '"foreignRejected":false')),
+    output.replace('"noPromptOrAccountingEffect":true', '"noPromptOrAccountingEffect":false'),
     output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {
     expect(() => validateWorkflows(run, "worker", invalid)).toThrow()
   }

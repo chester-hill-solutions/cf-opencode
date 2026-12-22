@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest"
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test"
 import { defaultConversationKey, defaultTenantKey } from "./helpers/tenant-api-key"
 import { ConversationStore } from "../src/state"
+import type { Conversation } from "../src/conversation"
+import type { ConversationEventStream } from "../src/conversation/event-stream"
+import type { ConversationSlackAdapter } from "../src/conversation/slack-adapter"
 import { input, localName, responseReader, sessionRequest } from "../tests/fixtures/fetch-session"
 import type { ConversationEvent, StoredEvent } from "../src/events"
 
@@ -166,5 +169,164 @@ it("uses the Worker Fetch boundary for lost acknowledgement, status and cursor a
     const saved = await new ConversationStore(state.storage).get()
     expect(saved.turns?.map(item => item.id)).toEqual([turn.id])
     expect(saved.queue?.map(item => item.turnID)).toEqual([turn.id])
+  })
+})
+
+type ConversationTestInternals = {
+  store: ConversationStore
+  eventStream: ConversationEventStream
+  deliver: (event: ConversationEvent, options?: { slack?: boolean }) => Promise<void>
+  routeRequest: (request: Request) => Promise<Response>
+  slackAdapter: ConversationSlackAdapter
+}
+
+function conversationInternals(instance: Conversation): ConversationTestInternals {
+  const store = Reflect.get(instance, "store") as ConversationStore
+  const eventStream = Reflect.get(instance, "eventStream") as ConversationEventStream
+  const deliver = Reflect.get(instance, "deliver") as ConversationTestInternals["deliver"]
+  const routeRequest = Reflect.get(instance, "routeRequest") as ConversationTestInternals["routeRequest"]
+  const slackAdapter = Reflect.get(instance, "slackAdapter") as ConversationSlackAdapter
+  return { store, eventStream, deliver: deliver.bind(instance), routeRequest: routeRequest.bind(instance), slackAdapter }
+}
+
+function deferred() {
+  let resolve: () => void = () => {}
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve: () => resolve() }
+}
+
+async function flushMicrotasks() {
+  for (let index = 0; index < 20; index++) await Promise.resolve()
+}
+
+function frameIDs(text: string) {
+  return [...text.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1]))
+}
+
+describe("Conversation SSE reconnect serialization", () => {
+  it("keeps a committed frame on the replay side once for a nonzero cursor reconnect", async () => {
+    const stub = env.CONVERSATION.getByName("C1:sse-serial-replay")
+    await runInDurableObject(stub, async instance => {
+      const { store, eventStream, deliver, routeRequest } = conversationInternals(instance)
+      await store.patch({ phase: "idle", sessionID: "ses_sse_replay", turnID: "turn_replay" })
+      await store.appendEvent({ type: "assistant", text: "before", turnID: "turn_replay" })
+      const originalAppend = store.appendEvent.bind(store)
+      const committed = deferred()
+      const release = deferred()
+      store.appendEvent = async (event: ConversationEvent) => {
+        const seq = await originalAppend(event)
+        if (event.type === "assistant" && event.text === "held-replay") {
+          committed.resolve()
+          await release.promise
+        }
+        return seq
+      }
+      const originalOpen = eventStream.open.bind(eventStream)
+      let openEntered = false
+      eventStream.open = request => { openEntered = true; return originalOpen(request) }
+      const delivering = deliver({ type: "assistant", text: "held-replay" })
+      await committed.promise
+      const opening = routeRequest(new Request("https://conversation/events", { headers: { "last-event-id": "1" } }))
+      await flushMicrotasks()
+      expect(openEntered).toBe(false)
+      release.resolve()
+      await delivering
+      const response = await opening
+      expect(openEntered).toBe(true)
+      expect(response.status).toBe(200)
+      expect(response.headers.get("content-type")).toBe("text/event-stream")
+      const reader = responseReader(response)
+      let text = await readText(reader, ": connected\n\n")
+      const extra = await Promise.race([
+        reader.read().then(result => result.done ? undefined : new TextDecoder().decode(result.value)),
+        new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 50)),
+      ])
+      if (extra) text += extra
+      await reader.cancel()
+      expect(frameIDs(text)).toEqual([2])
+      expect(text).toContain('id: 2\nevent: assistant\ndata: {"type":"assistant","text":"held-replay","turnID":"turn_replay"}')
+      const stored = await store.eventsAfter(0)
+      expect(stored.map(entry => entry.seq)).toEqual([1, 2])
+      expect(stored[1]?.event).toEqual({ type: "assistant", text: "held-replay", turnID: "turn_replay" })
+    })
+  })
+
+  it("keeps a frame on the live side once when reconnect snapshots before commit", async () => {
+    const stub = env.CONVERSATION.getByName("C1:sse-serial-live")
+    await runInDurableObject(stub, async instance => {
+      const { store, deliver, routeRequest } = conversationInternals(instance)
+      await store.patch({ phase: "idle", sessionID: "ses_sse_live", turnID: "turn_live" })
+      await store.appendEvent({ type: "assistant", text: "before", turnID: "turn_live" })
+      const originalEventsAfter = store.eventsAfter.bind(store)
+      const snapshot = deferred()
+      const releaseSnapshot = deferred()
+      let paused = false
+      store.eventsAfter = async lastID => {
+        const entries = await originalEventsAfter(lastID)
+        if (!paused) {
+          paused = true
+          snapshot.resolve()
+          await releaseSnapshot.promise
+        }
+        return entries
+      }
+      let appended = false
+      const originalAppend = store.appendEvent.bind(store)
+      store.appendEvent = async (event: ConversationEvent) => {
+        const seq = await originalAppend(event)
+        appended = true
+        return seq
+      }
+      const opening = routeRequest(new Request("https://conversation/events", { headers: { "last-event-id": "1" } }))
+      await snapshot.promise
+      const delivering = deliver({ type: "assistant", text: "held-live" })
+      await flushMicrotasks()
+      expect(appended).toBe(false)
+      releaseSnapshot.resolve()
+      const [response] = await Promise.all([opening, delivering])
+      expect(response.status).toBe(200)
+      const reader = responseReader(response)
+      const text = await readText(reader, "held-live")
+      await reader.cancel()
+      expect(text).toContain(": connected\n\n")
+      expect(frameIDs(text)).toEqual([2])
+      expect(text).toContain('id: 2\nevent: assistant\ndata: {"type":"assistant","text":"held-live","turnID":"turn_live"}')
+      expect((await store.eventsAfter(0)).map(entry => entry.seq)).toEqual([1, 2])
+    })
+  })
+
+  it("propagates publish errors without poisoning the next serialized delivery or Slack order", async () => {
+    const stub = env.CONVERSATION.getByName("C1:sse-serial-errors")
+    await runInDurableObject(stub, async instance => {
+      const { store, eventStream, deliver, routeRequest, slackAdapter } = conversationInternals(instance)
+      await store.patch({ phase: "idle", sessionID: "ses_sse_errors", turnID: "turn_errors" })
+      const originalPublish = eventStream.publish.bind(eventStream)
+      const published = deferred()
+      const releasePublish = deferred()
+      let fail = true
+      eventStream.publish = async (event, seq) => {
+        if (fail) throw new Error("synthetic publish failure")
+        published.resolve()
+        await releasePublish.promise
+        await originalPublish(event, seq)
+      }
+      await expect(deliver({ type: "assistant", text: "failed-publish", turnID: "turn_errors" }, { slack: false }))
+        .rejects.toThrow("synthetic publish failure")
+      fail = false
+      let slackSeen = false
+      slackAdapter.deliverToSlack = async () => { slackSeen = true }
+      const delivering = deliver({ type: "assistant", text: "slack-after", turnID: "turn_errors" })
+      await published.promise
+      expect(slackSeen).toBe(false)
+      releasePublish.resolve()
+      await delivering
+      expect(slackSeen).toBe(true)
+      const response = await routeRequest(new Request("https://conversation/events", { headers: { "last-event-id": "1" } }))
+      const reader = responseReader(response)
+      const text = await readText(reader, ": connected\n\n")
+      await reader.cancel()
+      expect(frameIDs(text)).toEqual([2])
+      expect((await store.eventsAfter(0)).map(entry => entry.seq)).toEqual([1, 2])
+    })
   })
 })
