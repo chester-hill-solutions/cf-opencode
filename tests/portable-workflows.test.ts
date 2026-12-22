@@ -309,7 +309,7 @@ test("preference routes distinguish the live API key from the browser selection"
 
 test("refusals cannot supply positive host evidence", () => {
   const { workflows } = inventory()
-  const denials: (keyof typeof proofs)[] = ["authority", "browserReplay", "cleanup", "isolation", "retired", "unsupported"]
+  const denials: (keyof typeof proofs)[] = ["authority", "browserReplay", "cleanup", "isolation", "memoryAudience", "retired", "unsupported"]
   expect(workflows.flatMap(row => row.denial ?? []).sort()).toEqual(denials)
   for (const row of workflows) {
     expect(denials).not.toContain(row.current)
@@ -321,6 +321,13 @@ test("refusals cannot supply positive host evidence", () => {
   for (const host of ["current", "candidate"]) {
     const rows = flows.map(row => row.id === "delete" ? { ...row, [host]: "cleanup" } : row)
     expect(() => inventory(rows)).toThrow("Misassigned proof delete")
+  }
+})
+
+test("private notes require a foreign audience refusal and unchanged original storage", () => {
+  for (const check of ['expect(await command("!memory", "peer", "U2")).not.toContain("purple ink")',
+    'expect(await memory.context("U1")).toEqual(original)']) {
+    expect(() => inventory(flows, change(proofs.memoryAudience.file, check, ""))).toThrow("Stale proof memoryAudience")
   }
 })
 
