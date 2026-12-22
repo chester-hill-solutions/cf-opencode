@@ -19,10 +19,10 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
   }
 })
 
-test("the private Fetch profile requires current submission, approval, cancellation, events, turn list and reply registrations", () => {
+test("the private Fetch profile requires current submission, replay, approval, cancellation, events, turn list and reply registrations", () => {
   const matrix = inventory()
   const { registrations } = workflowCoverage(matrix)
-  expect(registrations).toHaveLength(6)
+  expect(registrations).toHaveLength(8)
   for (const id of registrations) {
     const remaining = matrix.registrations.filter(row => row.id !== id)
     expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
@@ -139,14 +139,23 @@ test("the Fetch pair requires all current receipts from the expected transport",
     liveExactlyOnce: true, monotonicSeq: true, turnIDPreserved: true, expiredCursorReset: true,
     retainedReplayCount: 200, invalidRejected: true, foreignRejected: true, noPromptOrAccountingEffect: true,
   })
+  const queueRestart = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "queue-restart-drain-v1",
+    initialStatus: 202, initialQueuedTurns: 2, initialAdmissionWakes: 2, initialPrompts: 0,
+    initialAccountingRows: 0, drainedPrompts: 2, settledUsageRows: 2, settledReservations: 2,
+    unknownHolds: 0, replayExact: true, readParity: true, foreignDenied: true,
+    promptsAfterReplay: 2, promptsAfterRestart: 2, accountingUnchangedAfterRestart: true,
+  })
   const withoutReconnect = cancel + "\n" + approval + "\n" + expired + "\n" + lostAck + "\n" + turnList
-  const output = withoutReconnect + "\n" + eventReconnect
+  const output = withoutReconnect + "\n" + eventReconnect + "\n" + queueRestart
+  const withoutQueue = output.replace("\n" + queueRestart, "")
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
   for (const invalid of ["", cancel, approval, expired, lostAck, turnList, eventReconnect, cancel + "\n" + approval,
     cancel + "\n" + approval + "\n" + turnList,
     cancel + "\n" + approval + "\n" + expired + "\n" + turnList, withoutReconnect,
     output + "\n" + cancel, output + "\n" + expired, output + "\n" + lostAck, output + "\n" + eventReconnect,
+    output + "\n" + queueRestart, withoutQueue,
     output.replace('"retainedReply":true', '"retainedReply":false'),
     output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
     output.replace("public-permission-once-v2", "public-permission-once-v1"),
@@ -176,7 +185,23 @@ test("the Fetch pair requires all current receipts from the expected transport",
     output.replace('"invalidRejected":true', '"invalidRejected":false'),
     output.replace(eventReconnect, eventReconnect.replace('"foreignRejected":true', '"foreignRejected":false')),
     output.replace('"noPromptOrAccountingEffect":true', '"noPromptOrAccountingEffect":false'),
-    output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {
+    output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true'),
+    output.replace("queue-restart-drain-v1", "queue-restart-drain-v2"),
+    output.replace('"initialStatus":202', '"initialStatus":503'),
+    output.replace('"initialQueuedTurns":2', '"initialQueuedTurns":1'),
+    output.replace('"initialAdmissionWakes":2', '"initialAdmissionWakes":1'),
+    output.replace('"initialPrompts":0', '"initialPrompts":1'),
+    output.replace('"initialAccountingRows":0', '"initialAccountingRows":1'),
+    output.replace('"drainedPrompts":2', '"drainedPrompts":1'),
+    output.replace('"settledUsageRows":2', '"settledUsageRows":1'),
+    output.replace('"settledReservations":2', '"settledReservations":1'),
+    output.replace('"unknownHolds":0', '"unknownHolds":1'),
+    output.replace(queueRestart, queueRestart.replace('"replayExact":true', '"replayExact":false')),
+    output.replace('"readParity":true', '"readParity":false'),
+    output.replace('"foreignDenied":true', '"foreignDenied":false'),
+    output.replace('"promptsAfterReplay":2', '"promptsAfterReplay":1'),
+    output.replace('"promptsAfterRestart":2', '"promptsAfterRestart":3'),
+    output.replace('"accountingUnchangedAfterRestart":true', '"accountingUnchangedAfterRestart":false')]) {
     expect(() => validateWorkflows(run, "worker", invalid)).toThrow()
   }
   expect(() => validateWorkflows(fresh(), "worker", output)).toThrow()

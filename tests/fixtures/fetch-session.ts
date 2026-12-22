@@ -4,8 +4,8 @@ export const localName = "portable:session"
 export const input = { text: "synthetic prompt", idempotencyKey: "original-key" }
 export const origin = "https://harness.test"
 
-export function sessionRequest(tenantID: string, token: string, action: string, { body, headers, name = localName }: { name?: string; body?: unknown; headers?: Record<string, string> } = {}) {
-  const key = conversationKey({ tenantID, agentID: "default" }, name)
+export function sessionRequest(tenantID: string, token: string, action: string, { body, headers, name = localName, agentID = "default" }: { name?: string; body?: unknown; headers?: Record<string, string>; agentID?: string } = {}) {
+  const key = conversationKey({ tenantID, agentID }, name)
   return new Request(origin + "/api/conversations/" + encodeURIComponent(key) + "/" + action, {
     method: body === undefined ? "GET" : "POST",
     headers: { authorization: "Bearer " + token, "content-type": "application/json", "x-request-id": "caller", ...headers },

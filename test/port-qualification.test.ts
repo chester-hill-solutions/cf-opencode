@@ -11,12 +11,14 @@ import { accountingRuntime } from "./helpers/accounting-policy"
 import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect, scopedAccountingRows, approvalLedger, verifyPublicStatus } from "./helpers/qualification-ledger"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
+import { seedTenantBinding } from "./helpers/tenancy-fixtures"
 import { exerciseQueuedCancellation } from "../tests/fixtures/queued-cancel-conformance"
 import { exerciseExpiredPermission } from "../tests/fixtures/permission-expired-conformance"
 import { exerciseLostAckPermission } from "../tests/fixtures/permission-lost-ack-conformance"
 import { exercisePermissionOnce } from "../tests/fixtures/permission-once-conformance"
 import { exerciseTurnList } from "../tests/fixtures/turn-list-conformance"
 import { exerciseEventReconnect } from "../tests/fixtures/event-reconnect-conformance"
+import { exerciseQueueRestartDrain } from "../tests/fixtures/queue-restart-drain-conformance"
 
 it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
   const tenant = "default"
@@ -87,6 +89,105 @@ it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK �
   }
 })
 
+it("Worker Fetch: shared keyed queue drains from durable alarm after eviction once per tenant", async () => {
+  const tenants = ["default", "second"] as const
+  const name = localName + ":queue-drain"
+  const secondAgent = { tenantID: "second", agentID: "queue-drain" }
+  const agentFor = (tenant: string) => tenant === "default" ? { tenantID: tenant, agentID: "default" } : secondAgent
+  await seedTenantBinding(env, { teamID: "TQUEUE", channelID: "CQUEUE", agent: secondAgent, tenantName: "Queue drain" })
+  const scopes = await Promise.all(tenants.map(async tenant => {
+    const agent = agentFor(tenant)
+    const key = conversationKey(agent, name)
+    const scope = {
+      tenant, key,
+      stub: env.CONVERSATION.getByName(key),
+      settings: env.SETTINGS.getByName(agentSettingsName(agent)),
+      developerToken: await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"]),
+      readerToken: await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"]),
+      sdk: accountingRuntime(() => [], "capacity"),
+    }
+    const configured = await scope.settings.fetch("https://settings/put", {
+      method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+    })
+    expect(configured.ok).toBe(true)
+    await runInDurableObject(scope.stub, instance => { instance.transport = scope.sdk.transport })
+    return scope
+  }))
+  const scope = (tenant: string) => {
+    const found = scopes.find(item => item.tenant === tenant)
+    if (!found) throw new Error("Missing queue drain scope")
+    return found
+  }
+  const result = await exerciseQueueRestartDrain({
+    identity: { host: "worker", tenant: "default", conversationID: scope("default").stub.id.toString() },
+    tenants,
+    conversationID: tenant => scope(tenant).stub.id.toString(),
+    credentials: tenant => ({
+      developer: scope(tenant).developerToken,
+      reader: scope(tenant).readerToken,
+      foreign: scope(tenant === "default" ? "second" : "default").developerToken,
+    }),
+    submit: (tenant, body) => SELF.fetch(sessionRequest(tenant, scope(tenant).developerToken, "messages", {
+      body, name, agentID: agentFor(tenant).agentID,
+    })),
+    inspect: async (tenant, turnID) => {
+      const current = scope(tenant)
+      const state = await runInDurableObject(current.stub, async (_, { storage }) => {
+        const saved = await new ConversationStore(storage).get()
+        const admissionWake = storage.sql.exec("SELECT id FROM cf_agents_jobs WHERE id = 'admission:retry'").toArray().length > 0
+        return { saved, admissionWake }
+      })
+      const turn = state.saved.turns?.find(item => item.id === turnID)
+      const rows = await runInDurableObject(current.settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+      return {
+        turn: turn ? {
+          id: turn.id, state: turn.state, digest: turn.digest, queueID: turn.queueID,
+          reservationID: turn.reservationID, sessionID: turn.sessionID,
+        } : undefined,
+        queueTurnIDs: (state.saved.queue ?? []).flatMap(entry => entry.turnID ? [entry.turnID] : []),
+        admissionWake: state.admissionWake,
+        promptIDs: [...current.sdk.prompts],
+        rows,
+      }
+    },
+    turn: (tenant, turnID, credential) => SELF.fetch(sessionRequest(tenant, credential,
+      "turns/" + encodeURIComponent(turnID), { name, agentID: agentFor(tenant).agentID })),
+    replay: (tenant, credential, body) => SELF.fetch(sessionRequest(tenant, credential,
+      "messages/replay", { body, name, agentID: agentFor(tenant).agentID })),
+    retry: (tenant, credential, body) => SELF.fetch(sessionRequest(tenant, credential,
+      "messages", { body, name, agentID: agentFor(tenant).agentID })),
+    events: (tenant, credential) => SELF.fetch(sessionRequest(tenant, credential,
+      "events", { name, agentID: agentFor(tenant).agentID, headers: { "last-event-id": "0" } })),
+    async restart() {
+      for (const current of scopes) {
+        await expect(runInDurableObject(current.stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+        current.stub = env.CONVERSATION.getByName(current.key)
+        const next = accountingRuntime(promptID => sessionMessages(current.tenant, promptID))
+        next.prompts.push(...current.sdk.prompts)
+        current.sdk = next
+        await runInDurableObject(current.stub, instance => { instance.transport = next.transport })
+      }
+    },
+    async drive() {
+      for (const current of scopes) {
+        await runInDurableObject(current.stub, async (instance, { storage }) => {
+          instance.transport = current.sdk.transport
+          for (let attempt = 0; attempt < 6; attempt++) {
+            const pending = storage.sql.exec<{ id: string }>(
+              "SELECT id FROM cf_agents_jobs WHERE capability = 'conversation-jobs' AND id IN ('admission:retry', 'turn:observe')",
+            ).toArray().map(row => row.id)
+            const ids = [...new Set(pending)] as Array<"admission:retry" | "turn:observe">
+            if (!ids.length) break
+            await driveConversationJobs(instance, storage, ids, { queued: true })
+          }
+        })
+      }
+    },
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, result))
+  expect(result.identity).toEqual({ host: "worker", tenant: "default", conversationID: scope("default").stub.id.toString() })
+}, 20_000)
 it("Worker Fetch: shared black-box control-only cancellation survives eviction without dispatch or spend", async () => {
   const tenant = "default"
   const name = localName + ":shared-cancel"

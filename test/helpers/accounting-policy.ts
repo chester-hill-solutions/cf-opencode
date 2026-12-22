@@ -61,7 +61,7 @@ function permissionRoute(route: string, request: Request, permission: FixturePer
 
 function runtimeResponse(route: string, request: Request, fixture: {
   context: () => UsageLogMessage[]
-  fault?: "lose-reply" | "refuse-session"
+  fault?: "lose-reply" | "refuse-session" | "capacity"
   prompts: string[]
 }) {
   const { context, fault, prompts } = fixture
@@ -79,7 +79,7 @@ function runtimeResponse(route: string, request: Request, fixture: {
   }
 }
 
-export function accountingRuntime(messages: (promptID: string) => UsageLogMessage[], fault?: "lose-reply" | "refuse-session", permission?: FixturePermission) {
+export function accountingRuntime(messages: (promptID: string) => UsageLogMessage[], fault?: "lose-reply" | "refuse-session" | "capacity", permission?: FixturePermission) {
   const prompts: string[] = []
   let liveGets = 0
   let replies = 0
@@ -93,6 +93,7 @@ export function accountingRuntime(messages: (promptID: string) => UsageLogMessag
     const req = new Request(request)
     const route = new URL(req.url).pathname
     if (fault === "refuse-session" && route === "/api/session") throw new Error("offline runtime unavailable")
+    if (fault === "capacity" && route === "/api/session") throw new Error("container capacity reached")
     if (fixed.has(route)) return Response.json(fixed.get(route))
     const permissionResponse = await permissionRoute(route, req, permission, kind => {
       if (kind === "reply") replies++

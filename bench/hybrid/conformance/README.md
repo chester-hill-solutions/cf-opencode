@@ -14,6 +14,13 @@ elapsed time and child peak RSS. It omits credentials and conversation IDs.
 
 - Cancellation before admission must leave no prompt, charge or retry wake
   after reopening. The submitter and reader cannot cancel.
+- A keyed ordinary queue turn submitted while runtime capacity is occupied
+  must stay queued with its admission retry wake and no prompt, usage, hold or
+  settlement. After eviction or reopening, only the durable wake/alarm may
+  drain it: each tenant receives one prompt using the original turn ID, digest
+  and reservation, with one settled usage and reservation. Replay, retry,
+  authenticated turn/events reads and a restart after settlement must not
+  dispatch or charge again, and foreign credentials must be denied.
 - A deterministic provider waits for a one-time reply to an observed permission.
   The submitted turn must finish, settle usage once and retain its result after
   eviction or restart. Before and after restart, a reader retrieves the same

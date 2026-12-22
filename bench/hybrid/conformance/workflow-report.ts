@@ -9,6 +9,7 @@ const cases = {
   "public-permission-lost-ack-v1": { firstStatus: 503, firstError: "permission_dispatch_unknown", pendingRetainedAfterLost: true, unknownDispatchReceipts: 1, duplicateStatus: 409, duplicateError: "not_pending", pendingCleared: true, decisionReceipts: 1, blockedNotPendingReceipts: 0, providerPrompts: 1, providerReplies: 1, usageRows: 0, settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request", restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404, missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true },
   "authenticated-turn-list-v1": { originalTurnVisible: true, stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1 },
   "sse-reconnect-parity-v1": { replayExact: true, liveExactlyOnce: true, monotonicSeq: true, turnIDPreserved: true, expiredCursorReset: true, retainedReplayCount: 200, invalidRejected: true, foreignRejected: true, noPromptOrAccountingEffect: true },
+  "queue-restart-drain-v1": { initialStatus: 202, initialQueuedTurns: 2, initialAdmissionWakes: 2, initialPrompts: 0, initialAccountingRows: 0, drainedPrompts: 2, settledUsageRows: 2, settledReservations: 2, unknownHolds: 0, replayExact: true, readParity: true, foreignDenied: true, promptsAfterReplay: 2, promptsAfterRestart: 2, accountingUnchangedAfterRestart: true },
 } as const
 
 type Result = {
