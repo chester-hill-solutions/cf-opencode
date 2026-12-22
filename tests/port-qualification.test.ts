@@ -14,6 +14,7 @@ import { input, sessionRequest } from "./fixtures/fetch-session"
 import { accepted, launch, permissionProvider, token } from "./fixtures/port-host"
 import { exerciseQueuedCancellation } from "./fixtures/queued-cancel-conformance"
 import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
+import { exerciseTurnList } from "./fixtures/turn-list-conformance"
 
 test("private Fetch: shared control-only queued cancellation survives restart without dispatch or spend", async () => {
   const directory = await mkdtemp(join(tmpdir(), "port-cancel-"))
@@ -160,6 +161,44 @@ test("private Fetch: shared public one-time approval uses SDK polling and settle
     await rm(directory, { recursive: true, force: true })
   }
 }, 30_000)
+
+test("private Fetch: shared authenticated read-only turn list survives restart without dispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-turn-list-"))
+  const provider = permissionProvider()
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "approval", provider)
+    const scope = host.scopes.find(item => item.tenant === "default")
+    if (!scope) throw new Error("Missing turn-list fixture scope")
+    const identity = { host: "bun" as const, tenant: scope.tenant, conversationID: scope.address }
+    const result = await exerciseTurnList({
+      identity,
+      developerToken: token(scope.tenant),
+      readerToken: scope.binding.readerToken ?? "",
+      foreignToken: token("second"),
+      submit: () => active().fetch(sessionRequest(scope.tenant, token(scope.tenant), "messages", { body: input })),
+      list: credential => active().fetch(sessionRequest(scope.tenant, credential, "turns")),
+      missing: () => active().fetch(sessionRequest(scope.tenant, scope.binding.readerToken ?? "", "turns/not-a-turn")),
+      async restart() {
+        await active().close()
+        host = await launch(directory, "approval", provider)
+      },
+      prompts: () => provider.prompts,
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual(identity)
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+
+  function active() {
+    if (!host) throw new Error("Turn-list fixture is closed")
+    return host
+  }
+})
 
 async function interrupt(directory: string, mode: "submit" | "interrupt") {
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install",

@@ -1,6 +1,6 @@
 # Compare scoped host workflows
 
-## Queue cancellation and one-time permission
+## Queue cancellation, one-time permission and turn history
 
 ```sh
 bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
@@ -17,6 +17,9 @@ elapsed time and child peak RSS. It omits credentials and conversation IDs.
 - A deterministic provider waits for a one-time reply to an observed permission.
   The submitted turn must finish, settle usage once and retain its result after
   eviction or restart.
+- An authorized reader must find the submitted turn before and after restart.
+  Invalid credentials, a foreign reader and a missing turn must fail.
+  The provider must receive exactly one prompt across all reads.
 
 These fixtures exercise the Worker and private checked-SQLite adapters. They
 do not qualify PGlite, production providers, independent identity, active

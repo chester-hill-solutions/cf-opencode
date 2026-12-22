@@ -95,7 +95,9 @@ function bind(binding: Binding, settings: Host["settings"]) {
             submit: async () => developer ? message(request, actor.message) : denied(403),
             replay: () => message(request, actor.replay),
             events: actor.events,
-            turns: path => path.length === 2 && path[0] === "turns" && path[1] ? actor.status(path[1]) : undefined,
+            turns: path => path.length === 1 && path[0] === "turns"
+              ? actor.turns()
+              : path.length === 2 && path[0] === "turns" && path[1] ? actor.status(path[1]) : undefined,
           }) ?? denied(404)
         },
       }

@@ -19,10 +19,10 @@ test("the smoke consumes the registered #482 scoped edit pair and rejects gaps o
   }
 })
 
-test("the private Fetch profile requires current submission, approval and cancellation registrations", () => {
+test("the private Fetch profile requires current submission, approval, cancellation and turn list registrations", () => {
   const matrix = inventory()
   const { registrations } = workflowCoverage(matrix)
-  expect(registrations).toHaveLength(3)
+  expect(registrations).toHaveLength(4)
   for (const id of registrations) {
     const remaining = matrix.registrations.filter(row => row.id !== id)
     expect(() => workflowCoverage({ ...matrix, registrations: remaining })).toThrow("registration")
@@ -102,7 +102,7 @@ test("the actual frozen #468 protocol and digest keep local conformance out of m
   )).rejects.toThrow("Review changed #468 acceptance protocol")
 })
 
-test("the Fetch pair requires both current receipts from the expected transport", () => {
+test("the Fetch pair requires all current receipts from the expected transport", () => {
   const run = fresh()
   const identity = { host: "worker", tenant: "default", conversationID: "a".repeat(64) } as const
   const cancel = workflowLine(JSON.stringify(run), {
@@ -113,10 +113,16 @@ test("the Fetch pair requires both current receipts from the expected transport"
     version: 1, identity, scenario: "public-permission-once-v1",
     turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1,
   })
-  const output = cancel + "\n" + approval
+  const turnList = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "authenticated-turn-list-v1", originalTurnVisible: true,
+    stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1,
+  })
+  const output = cancel + "\n" + approval + "\n" + turnList
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
-  for (const invalid of ["", cancel, approval, output + "\n" + cancel,
+  for (const invalid of ["", cancel, approval, turnList, cancel + "\n" + approval, output + "\n" + cancel,
+    output.replace('"stableAfterRestart":true', '"stableAfterRestart":false'),
+    output.replace('"foreignRejected":true', '"foreignRejected":false'),
     output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {
     expect(() => validateWorkflows(run, "worker", invalid)).toThrow()
   }

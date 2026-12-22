@@ -223,7 +223,7 @@ export async function passiveReadRoute(
   return passiveGetRoute(pathname, store, control)
 }
 
-async function turnListReceipt(store: ConversationStore, nativeUsage?: UsageReader) {
+export async function turnListReceipt(store: ConversationStore, nativeUsage?: UsageReader) {
   const list = turnList(await store.get())
   const usage = await nativeUsage?.getMany(list.turns.map(turn => turn.id))
   for (const turn of list.turns) {

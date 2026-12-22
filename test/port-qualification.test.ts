@@ -12,6 +12,7 @@ import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect, scopedA
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { exerciseQueuedCancellation } from "../tests/fixtures/queued-cancel-conformance"
 import { exercisePermissionOnce } from "../tests/fixtures/permission-once-conformance"
+import { exerciseTurnList } from "../tests/fixtures/turn-list-conformance"
 
 it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
   const tenant = "default"
@@ -206,6 +207,38 @@ it("Worker Fetch: shared public one-time permission approval uses the SDK poll a
   const run = inject("editRun")
   if (run) console.log(workflowLine(run, scenario))
   expect(scenario.identity.conversationID).toBe(stub.id.toString())
+})
+
+it("Worker Fetch: shared authenticated read-only turn list survives restart without dispatch", async () => {
+  const tenant = "default"
+  const name = localName + ":turn-list"
+  const agent = { tenantID: tenant, agentID: "default" }
+  let stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const readerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"])
+  const foreignToken = await issueTestTenantKey(env, tenantKeyScope("second"), ["conversations:read"])
+  const sdk = accountingRuntime(promptID => sessionMessages(tenant, promptID))
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
+  const result = await exerciseTurnList({
+    identity: { host: "worker", tenant, conversationID: stub.id.toString() },
+    developerToken, readerToken, foreignToken,
+    submit: () => SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name })),
+    list: credential => SELF.fetch(sessionRequest(tenant, credential, "turns", { name })),
+    missing: () => SELF.fetch(sessionRequest(tenant, readerToken, "turns/not-a-turn", { name })),
+    restart: async () => {
+      await evictDurableObject(stub)
+      stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+    },
+    prompts: sdk.count,
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, result))
+  expect(result.identity.conversationID).toBe(stub.id.toString())
 })
 
 it("Worker Fetch: queued receipt survives eviction, five offline failures or cancellation without dispatch", async () => {

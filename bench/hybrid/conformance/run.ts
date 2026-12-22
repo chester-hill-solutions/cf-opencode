@@ -40,15 +40,18 @@ export function coverage(source: Inventory) {
 }
 
 export function workflowCoverage(source: Inventory) {
-  const routes = { submit: "messages", cancel: "turns/:id/cancel", approval: "permissions/:id" }
-  const registrations = Object.entries(routes).map(([workflow, suffix]) => {
-    const id = "POST:/api/conversations/:key/" + suffix
+  const routes = {
+    submit: ["POST", "messages"], cancel: ["POST", "turns/:id/cancel"],
+    approval: ["POST", "permissions/:id"], observe: ["GET", "turns"],
+  } as const
+  const registrations = Object.entries(routes).map(([workflow, [method, suffix]]) => {
+    const id = method + ":/api/conversations/:key/" + suffix
     const row = source.workflows.find(entry => entry.id === workflow)
     if (row?.status !== "current" || !row.entries.includes(id)) throw Error("Missing #482 binding for " + id)
     requireEntry(source.registrations, id, workflow)
     return id
   })
-  return { registrations, cases: ["queued cancellation", "one-time approval and settled usage"], restart: true }
+  return { registrations, cases: ["queued cancellation", "one-time approval and settled usage", "authenticated read-only turn list"], restart: true }
 }
 
 const commands = {
