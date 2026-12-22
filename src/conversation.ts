@@ -147,6 +147,7 @@ export class Conversation extends DurableObject<Env> {
   private readonly githubReviews: GitHubReviewAutomation
   private consecutiveFailures = 0
   private key?: string
+  private eventTail: Promise<void> = Promise.resolve()
   constructor(ctx: DurableObjectState, env: Env, embedded?: EmbeddedSessionHost & { harness: import("agents/harness/opencode").OpenCodeHarness }) {
     super(ctx, env); ctx.blockConcurrencyWhile(() => verifySessionOwner(ctx.storage, Boolean(embedded)))
     this.key = sessionKey(ctx, embedded); this.store = new ConversationStore(ctx.storage)
@@ -651,9 +652,7 @@ export class Conversation extends DurableObject<Env> {
   /** Old native containers may predate the durable lease intent and renewal job. */
   private async scheduleLeaseAdoptionIfNeeded(): Promise<void> {
     if (!this.nativeLeaseEnabled() || !this.ctx.container?.running || await this.leases.status()) return
-    if (!this.scheduler.has("lease:renew")) {
-      await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
-    }
+    if (!this.scheduler.has("lease:renew")) await this.scheduler.schedule("lease:renew", Date.now(), { reason: "adopt-running-lease" })
   }
   async fetch(request: Request): Promise<Response> {
     const identityError = this.acceptForwardedIdentity(request)
@@ -733,7 +732,7 @@ export class Conversation extends DurableObject<Env> {
     }
     if (url.pathname === "/permission") return this.controlPlane.onPermission((await request.json()) as PermissionRequest, undefined, approvalContextFromRequest(request))
     if (url.pathname === "/form" && request.method === "POST") return this.controlPlane.onSlackForm((await request.json()) as SlackFormRequest)
-    if (url.pathname === "/events") return this.eventStream.open(request)
+    if (url.pathname === "/events") return this.serializeEvent(() => this.eventStream.open(request))
     if (url.pathname === "/context") return this.onContext()
     if (url.pathname === "/accounting/cutover" && request.method === "GET") return this.accountingCutover.preview()
     if (url.pathname === "/accounting/cutover" && request.method === "POST") {
@@ -1108,12 +1107,18 @@ export class Conversation extends DurableObject<Env> {
 
   // -------------------------------------------------------------------- SSE
 
+  /** Serialize event open against append+publish per conversation; direct append-only paths (objective-turn, github-review-journal, work-reply qualification) stay outside. */
+  private serializeEvent<T>(action: () => Promise<T>): Promise<T> {
+    const next = this.eventTail.then(action); this.eventTail = next.then(() => {}, () => {}); return next
+  }
   /** Emit to SSE and, when the conversation has a Slack target, post there too. */
   private async deliver(event: ConversationEvent, options: { slack?: boolean; slackOwner?: (state: ConversationState) => boolean } = {}): Promise<void> {
     const turnID = options.slackOwner ? event.turnID : event.turnID ?? (await this.store.get()).turnID
     const stamped = turnID ? { ...event, turnID } : event
-    const seq = await this.store.appendEvent(stamped)
-    await this.eventStream.publish(stamped, seq)
+    await this.serializeEvent(async () => {
+      const seq = await this.store.appendEvent(stamped)
+      await this.eventStream.publish(stamped, seq)
+    })
     if (options.slack === false) return
     await this.slackAdapter.deliverToSlack(stamped, options.slackOwner)
   }
@@ -1121,9 +1126,7 @@ export class Conversation extends DurableObject<Env> {
   /** Keep storage errors and authorization failures private to the host.
    * An unavailable result never authorizes a retry. */
   async readRepositoryResult(request: RecoveryRequest): Promise<RepositoryResult | null> {
-    return recoverConversationRepositoryResult({
-      env: this.env, id: this.ctx.id, storage: this.ctx.storage,
-    }, request).catch(() => null)
+    return recoverConversationRepositoryResult({ env: this.env, id: this.ctx.id, storage: this.ctx.storage }, request).catch(() => null)
   }
 
   /** Private producer handoff for an already stopped turn.
@@ -1145,11 +1148,8 @@ export class Conversation extends DurableObject<Env> {
     return await this.budgetReservations.acquire()
   }
   /** Persist dispatch ambiguity immediately before making a provider request. */
-  async markBudgetReservationDispatched(
-    reservation: BudgetReservation,
-    turnBaseline: string | undefined,
-    options: import("./turns").DispatchTurnOptions = {}, deadlinePolicy?: DispatchDeadlinePolicy,
-  ): Promise<boolean> {
+  async markBudgetReservationDispatched(reservation: BudgetReservation, turnBaseline: string | undefined,
+    options: import("./turns").DispatchTurnOptions = {}, deadlinePolicy?: DispatchDeadlinePolicy): Promise<boolean> {
     await this.scheduler.captureLegacyAlarmMigration(false)
     await this.lifecycle.start()
     const deadline = await settingsDispatchDeadline(deadlinePolicy, () => this.settings())

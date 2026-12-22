@@ -3,6 +3,7 @@ import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:te
 import { expect, inject, it, vi } from "vitest"
 import type { ConversationAdmissionsOptions } from "../src/conversation/admissions"
 import { ConversationStore } from "../src/state"
+import type { ConversationEvent } from "../src/events"
 import { conversationKey } from "../src/tenancy"
 import { agentSettingsName } from "../src/vault"
 import { input, localName, sessionMessages, sessionRequest } from "../tests/fixtures/fetch-session"
@@ -15,6 +16,7 @@ import { exerciseExpiredPermission } from "../tests/fixtures/permission-expired-
 import { exerciseLostAckPermission } from "../tests/fixtures/permission-lost-ack-conformance"
 import { exercisePermissionOnce } from "../tests/fixtures/permission-once-conformance"
 import { exerciseTurnList } from "../tests/fixtures/turn-list-conformance"
+import { exerciseEventReconnect } from "../tests/fixtures/event-reconnect-conformance"
 
 it("Worker Fetch: ordinary queue → eviction → admission alarm → lost ACK → held then settled → reconnect", async () => {
   const tenant = "default"
@@ -412,6 +414,51 @@ it("Worker Fetch: shared authenticated read-only turn list survives restart with
   if (run) console.log(workflowLine(run, result))
   expect(result.identity.conversationID).toBe(stub.id.toString())
 })
+
+it("Worker Fetch: shared SSE reconnect preserves exact replay, retention reset and read isolation", async () => {
+  const tenant = "default"
+  const name = localName + ":event-reconnect"
+  const agent = { tenantID: tenant, agentID: "default" }
+  let stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const readerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:read"])
+  const foreignToken = await issueTestTenantKey(env, tenantKeyScope("second"), ["conversations:read"])
+  const sdk = accountingRuntime(promptID => sessionMessages(tenant, promptID))
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
+  const result = await exerciseEventReconnect({
+    identity: { host: "worker", tenant, conversationID: stub.id.toString() },
+    developerToken, readerToken, foreignToken,
+    submit: () => SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name })),
+    emit: events => runInDurableObject(stub, async instance => {
+      const deliver = Reflect.get(instance, "deliver") as (event: ConversationEvent) => Promise<void>
+      for (const event of events) await deliver.call(instance, event)
+    }),
+    events: (credential, cursor) => SELF.fetch(sessionRequest(tenant, credential, "events", {
+      name, headers: cursor === undefined ? undefined : { "last-event-id": cursor },
+    })),
+    restart: async () => {
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+      stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+      await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
+    },
+    inspect: async () => {
+      const rows = await runInDurableObject(settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+      const scoped = scopedAccountingRows(rows, stub.id.toString())
+      return {
+        providerPrompts: sdk.count(),
+        accounting: JSON.stringify([...scoped.entries()].sort(([left], [right]) => left.localeCompare(right))),
+      }
+    },
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, result))
+  expect(result.identity.conversationID).toBe(stub.id.toString())
+}, 20_000)
 
 it("Worker Fetch: queued receipt survives eviction, five offline failures or cancellation without dispatch", async () => {
   const name = localName + ":replace"
