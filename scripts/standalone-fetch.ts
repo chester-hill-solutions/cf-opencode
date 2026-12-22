@@ -95,9 +95,15 @@ function bind(binding: Binding, settings: Host["settings"]) {
             submit: async () => developer ? message(request, actor.message) : denied(403),
             replay: () => message(request, actor.replay),
             events: actor.events,
-            turns: path => path.length === 1 && path[0] === "turns"
-              ? actor.turns()
-              : path.length === 2 && path[0] === "turns" && path[1] ? actor.status(path[1]) : undefined,
+            turns(path) {
+              if (path[0] !== "turns") return
+              if (path.length === 1) return actor.turns()
+              if (!path[1]) return
+              if (path.length === 2) return actor.status(path[1])
+              if (path.length !== 3 || path[2] !== "reply") return
+              const id = safeDecode(path[1])
+              return id && !id.includes("/") ? actor.reply(id) : undefined
+            },
           }) ?? denied(404)
         },
       }

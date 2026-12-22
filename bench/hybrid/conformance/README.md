@@ -16,7 +16,9 @@ elapsed time and child peak RSS. It omits credentials and conversation IDs.
   after reopening. The submitter and reader cannot cancel.
 - A deterministic provider waits for a one-time reply to an observed permission.
   The submitted turn must finish, settle usage once and retain its result after
-  eviction or restart.
+  eviction or restart. Before and after restart, a reader retrieves the same
+  assistant text with a nondecreasing reply cursor and caching disabled.
+  A second tenant cannot read that reply. Reports omit the text and cursor.
 - An authorized reader must find the submitted turn before and after restart.
   Invalid credentials, a foreign reader and a missing turn must fail.
   The provider must receive exactly one prompt across all reads.
