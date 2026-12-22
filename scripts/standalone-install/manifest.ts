@@ -94,7 +94,7 @@ async function integrity(path: string) {
   return withFile(path, async (file, bytes) => {
     const hash = createHash("sha256")
     let count = 0
-    const buffer = Buffer.alloc(64 * 1024)
+    const buffer = Buffer.alloc(Math.min(bytes, 1024 * 1024))
     while (count < bytes) {
       const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, bytes - count), count)
       check(bytesRead > 0, "truncated file")

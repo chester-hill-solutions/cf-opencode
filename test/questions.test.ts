@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { env, runInDurableObject, SELF } from "cloudflare:test"
+import { withQuestionDeadline } from "../src/conversation/permission-dispatch"
 import { ConversationControlPlane } from "../src/conversation/control-plane"
 import { ConversationDeliveryControls } from "../src/conversation/delivery-controls"
 import { newTurn } from "../src/turns"
@@ -605,4 +606,30 @@ describe("POST /questions/:id", () => {
     expect(response.status).toBe(409)
     expect(await response.json()).toEqual({ error: "stale" })
   })
+})
+
+it("releases completed question timers and keeps a ten-second deadline on live calls", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    expect(await withQuestionDeadline(async () => "done")).toBe("done")
+    expect(vi.getTimerCount()).toBe(0)
+    await expect(withQuestionDeadline(async () => { throw Error("failed") })).rejects.toThrow("failed")
+    expect(vi.getTimerCount()).toBe(0)
+
+    const expired = vi.fn()
+    const pending = withQuestionDeadline(signal => new Promise<string>(resolve => {
+      signal.addEventListener("abort", () => {
+        expired()
+        resolve(signal.reason.name)
+      }, { once: true })
+    }))
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(expired).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await pending).toBe("TimeoutError")
+    expect(expired).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
 })

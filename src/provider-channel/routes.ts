@@ -46,14 +46,15 @@ async function deliver(env: Env, grant: ProviderGrant, record: ProviderRecord, s
 }
 
 async function waitForResult(env: Env, grant: ProviderGrant, value: ProviderRecord,
-  wait: { input: ProviderInput; signal: AbortSignal; deadline: number; keyed: boolean }): Promise<Response> {
+  wait: { input: ProviderInput; signal: AbortSignal; deadline: number; keyed: boolean; polled?: boolean }): Promise<Response> {
   if (wait.input.background || !["queued", "in_progress"].includes(value.status)) return deliver(env, grant, value, wait.input.stream)
   if (wait.signal.aborted || Date.now() >= wait.deadline) return providerError(504, "request_timeout",
     wait.keyed ? "The request may still be running. Retry with the original Idempotency-Key." :
       "The request may still be running. Retrying without an original Idempotency-Key can duplicate work.")
-  await new Promise(resolve => setTimeout(resolve, 1000))
+  // Check once early for a fast completion, then keep the one-second cadence.
+  await new Promise(resolve => setTimeout(resolve, wait.polled ? 1000 : 100))
   const updated = await command(env, value.id, { grant, action: "poll" })
-  return updated instanceof Response ? updated : waitForResult(env, grant, updated, wait)
+  return updated instanceof Response ? updated : waitForResult(env, grant, updated, { ...wait, polled: true })
 }
 
 async function parse(request: Request, kind: ProviderKind, grant: ProviderGrant) {

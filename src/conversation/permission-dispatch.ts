@@ -5,6 +5,19 @@ import { interruptTarget, sameTurn, type ControlTarget } from "./control-receipt
 
 export const INTERRUPT_INTENT_KEY = "interruptIntent"
 
+/** Workerd keeps timeout signals alive through eviction. Release the timer as
+ * soon as the runtime call settles, including any remaining parallel read. */
+export async function withQuestionDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new DOMException("Question deadline exceeded", "TimeoutError")), 10_000)
+  try {
+    return await run(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    controller.abort()
+  }
+}
+
 async function stopped(storage: Pick<KeyValueStorage, "get">, state: ConversationState) {
   const turn = state.turnID && turnByID(state, state.turnID)
   if (turn && (turn.cancellation?.requested || isTerminalTurn(turn.state))) return true

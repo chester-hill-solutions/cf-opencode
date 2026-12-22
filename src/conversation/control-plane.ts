@@ -1,4 +1,4 @@
-import { dispatchApproval, dispatchRejection } from "./permission-dispatch"
+import { dispatchApproval, dispatchRejection, withQuestionDeadline } from "./permission-dispatch"
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
@@ -11,11 +11,7 @@ import { slackConnected } from "./turn-list"
 import { browserPermission, PERMISSION_FEEDBACK_MAX, projectQuestions, validAnswerIdempotencyKey, type BrowserQuestionAccess, type PendingQuestion, type PendingInteractionSummary } from "../questions"
 import { ALLOW_REPOSITORY_INSPECTION, REPOSITORY_INSPECTION, USE_REPOSITORY_TOOLS, type RepositoryPermissionSummary } from "../repository-inspection"
 import { ConversationRepositoryInspection, type RepositoryInspectionDecision } from "./repository-inspection"
-import {
-  emitConversationTelemetry,
-  type ConversationTelemetryEventName,
-  type ConversationTelemetryResult,
-} from "./telemetry"
+import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
 import {
   recordPermissionDecision,
   type PermissionDecision,
@@ -331,13 +327,16 @@ export class ConversationControlPlane {
     if (browserBlocked(state, browser)) return slackQuestionsBlocked()
     if (!state.sessionID || !questionActive(state, browser)) return Response.json({ questions: [] })
     const sessionID = state.sessionID
-    const signal = AbortSignal.timeout(10_000)
     try {
-      const [forms, permissions] = await Promise.all([
-        this.pendingForms(sessionID, "warm", signal),
-        this.options.withWarmClient((client) => client.permission.list({ sessionID }, { signal })),
-      ])
-      if (signal.aborted) return questionsUnavailable()
+      const snapshot = await withQuestionDeadline(async signal => {
+        const pending = await Promise.all([
+          this.pendingForms(sessionID, "warm", signal),
+          this.options.withWarmClient((client) => client.permission.list({ sessionID }, { signal })),
+        ])
+        return signal.aborted ? undefined : pending
+      })
+      if (!snapshot) return questionsUnavailable()
+      const [forms, permissions] = snapshot
       // The matching state must be read after the runtime snapshot.
       const current = await this.options.store.get()
       if (current.sessionID !== sessionID || current.turnID !== state.turnID) return questionsUnavailable()
@@ -601,8 +600,7 @@ export class ConversationControlPlane {
     owner?: QuestionOwner,
   ): Promise<PermissionReplyOutcome> {
     const { requestID, decision } = input
-    const signal = AbortSignal.timeout(10_000)
-    const live = await client.permission.get({ sessionID, requestID }, { signal })
+    const live = await withQuestionDeadline(signal => client.permission.get({ sessionID, requestID }, { signal }))
     const action = actionLabel(live.action)
     if (!matchesPermission(live, sessionID, requestID)) {
       return { response: questionsUnavailable(), outcome: "failed", reasonCode: "live_permission_mismatch", action }
@@ -624,15 +622,16 @@ export class ConversationControlPlane {
     action: string | null,
   ): Promise<PermissionReplyOutcome> {
     const { requestID, decision } = input
-    const signal = AbortSignal.timeout(10_000)
-    const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
-    const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
-    const state = await this.options.store.get()
-    const outcome = decision === "reject"
-      ? await dispatchRejection(this.options.storage, state, { sessionID, requestID }, send)
-      : await dispatchApproval(this.options.storage, state, { sessionID, requestID }, send)
-    if (decision === "reject" && outcome === "sent") return { outcome: "sent", reasonCode: "operator_deny", action }
-    return this.approvalOutcome(outcome, input, action)
+    return withQuestionDeadline(async signal => {
+      const message = decision === "reject" ? denialFeedback(input.message) ?? DENIED_FEEDBACK : undefined
+      const send = () => client.permission.reply({ sessionID, requestID, decision, ...(message ? { message } : {}) }, { signal })
+      const state = await this.options.store.get()
+      const outcome = decision === "reject"
+        ? await dispatchRejection(this.options.storage, state, { sessionID, requestID }, send)
+        : await dispatchApproval(this.options.storage, state, { sessionID, requestID }, send)
+      if (decision === "reject" && outcome === "sent") return { outcome: "sent", reasonCode: "operator_deny", action }
+      return this.approvalOutcome(outcome, input, action)
+    })
   }
 
   private approvalOutcome(
