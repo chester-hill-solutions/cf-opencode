@@ -22,10 +22,11 @@ on:
         type: string
 
 jobs:
-  check:
+  core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -36,20 +37,84 @@ jobs:
           export GOTOOLCHAIN=local GOPROXY=off GO111MODULE=off CGO_ENABLED=0
           go version
           go test -v -count=1 -timeout 15s supervisor.go supervisor_test.go
-      - uses: actions/setup-node@v4
+      - &node
+        uses: actions/setup-node@v4
         with:
           node-version: 24
-      - uses: oven-sh/setup-bun@v2
+      - &bun
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - name: Check anonymous installs and rebuild vendored packages from public source
         run: |
           python3 -B scripts/test-public-source.py
           python3 -B scripts/public_source.py
-      - run: bun install --frozen-lockfile
-      - run: bun install --cwd runtime/opencode --frozen-lockfile
-      - name: Verify portable package boundaries and offline assets
+      - &root-install
+        run: bun install --frozen-lockfile
+      - &runtime-install
+        run: bun install --cwd runtime/opencode --frozen-lockfile
+      - &portable
+        name: Verify portable package boundaries and offline assets
         run: bun --no-env-file --no-install scripts/portability/check.ts --install
+      - name: Recheck the independent verifier input across asynchronous recovery
+        run: bun --no-env-file --no-install test bench/hybrid/authority/reader.test.ts tests/joined-p0-recovery.test.ts
+      - name: Cold-start standalone SQLite storage without network access
+        run: bun --no-env-file --no-install scripts/portability/offline.ts
+      - name: Compare scoped edit recovery in local workerd and Bun
+        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
+      - name: Compare queued cancellation and one-time approval across local Fetch hosts
+        timeout-minutes: 4
+        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
+      - name: Run the local CI gate except the separately sharded Worker suite
+        env:
+          QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+        run: >-
+          bun run check:config &&
+          bun run typecheck &&
+          bun scripts/provider-egress-qualification/preflight.ts &&
+          bun run build:ui &&
+          bun run check:quality &&
+          bun run check:client-bundle &&
+          bun run test &&
+          bun run test:slack-embedded
+      - name: Collect module coverage with Bun and Worker V8
+        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
+        run: bun run coverage
+      - name: Attach module coverage report
+        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-coverage
+          path: .wrangler/coverage/modules.md
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  workers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - *checkout
+      - *node
+      - *bun
+      - *root-install
+      - *runtime-install
+      - &build-ui
+        run: bun run build:ui
+      - run: bun run test:workers --shard=${{ matrix.shard }}/2
+
+  linux-probes:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *node
+      - *bun
+      - *root-install
+      - *runtime-install
+      - *portable
       - name: Observe rootless UID mapping and cgroup controllers without launching
         run: ABOITEAU_PODMAN_CAPABILITIES=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
       - name: Read effective limits in one offline rootless job when supported
@@ -58,10 +123,6 @@ jobs:
       - name: Confirm owned rootless disposable exit over a private channel
         timeout-minutes: 4
         run: ABOITEAU_PODMAN_SUPERVISOR=1 bun --no-env-file --no-install test tests/standalone-podman-capabilities.test.ts
-      - name: Recheck the independent verifier input across asynchronous recovery
-        run: bun --no-env-file --no-install test bench/hybrid/authority/reader.test.ts tests/joined-p0-recovery.test.ts
-      - name: Cold-start standalone SQLite storage without network access
-        run: bun --no-env-file --no-install scripts/portability/offline.ts
       - name: Check rootless discovery with stopped offline fixtures when supported
         run: |
           probe=$(bun --no-env-file --no-install -e 'import { rootlessPreflight } from "./scripts/standalone-podman-discovery"; console.log(await rootlessPreflight())')
@@ -72,11 +133,6 @@ jobs:
           fi
           /usr/bin/podman --version
           ABOITEAU_PODMAN_READ_ONLY=1 ABOITEAU_PODMAN_FIXTURE=1 bun --no-env-file --no-install test tests/standalone-native-lifecycle.test.ts -t "rootless Podman:"
-      - name: Compare scoped edit recovery in local workerd and Bun
-        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts
-      - name: Compare queued cancellation and one-time approval across local Fetch hosts
-        timeout-minutes: 4
-        run: bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
       - name: Verify controller ownership, restore and guest recovery checks
         run: |
           bun --version
@@ -133,22 +189,20 @@ jobs:
           done
       - name: Probe OpenCode replay on the Linux runner (cancellation blocked, not qualified)
         run: bun --no-env-file --no-install test bench/hybrid/standalone/event-contract.test.ts
-      - name: Run the local CI gate
-        env:
-          QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
-        run: bun run ci:local
-      - name: Collect module coverage with Bun and Worker V8
-        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
-        run: bun run coverage
-      - name: Attach module coverage report
-        if: github.event_name == 'workflow_dispatch' && inputs.module_coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: module-coverage
-          path: .wrangler/coverage/modules.md
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
+
+  ui-objectives:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *node
+      - *bun
+      - *root-install
+      - *runtime-install
+      # Repository rehearsal and pinned isolation each open a native Stow checkout.
+      - &storage-install
+        working-directory: bench/hybrid/storage
+        run: bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
+      - *build-ui
       - name: Verify first-run setup, agent settings and Work review
         env:
           AGENT_PREFERENCES_SCREENSHOTS: ${{ runner.temp }}/work-review
@@ -197,7 +251,16 @@ jobs:
           path: ${{ runner.temp }}/work-review/*.png
           if-no-files-found: ignore
           retention-days: 7
-      # Last in this job so the fixture pin does not change other checks.
+
+  linux-pinned:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *node
+      - *bun
+      - *root-install
+      - *runtime-install
+      - *storage-install
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -404,7 +467,6 @@ jobs:
 
   container-smoke:
     runs-on: ubuntu-latest
-    needs: check
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -529,3 +591,30 @@ jobs:
           path: ${{ runner.temp }}/handoff-evidence.json
           if-no-files-found: error
           retention-days: 14
+
+  check:
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    needs:
+      - core
+      - workers
+      - linux-probes
+      - ui-objectives
+      - linux-pinned
+      - container-smoke
+      - container-handoff
+      - guest-reset
+      - guest-reset-arm64
+    steps:
+      - name: Require every job and the requested handoff
+        shell: bash
+        run: |
+          test "${{ needs.core.result }}" = success
+          test "${{ needs.workers.result }}" = success
+          test "${{ needs.linux-probes.result }}" = success
+          test "${{ needs.ui-objectives.result }}" = success
+          test "${{ needs.linux-pinned.result }}" = success
+          test "${{ needs.container-smoke.result }}" = success
+          test "${{ needs.guest-reset.result }}" = success
+          test "${{ needs.guest-reset-arm64.result }}" = success
+          test "${{ needs.container-handoff.result }}" = "${{ inputs.native_handoff && 'success' || 'skipped' }}"
