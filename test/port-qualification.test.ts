@@ -11,6 +11,7 @@ import { driveConversationJobs } from "./helpers/conversation-jobs"
 import { assertNoAccountingWrite, qualificationLedger, qualifyReconnect, scopedAccountingRows, approvalLedger, verifyPublicStatus } from "./helpers/qualification-ledger"
 import { issueTestTenantKey, tenantKeyScope } from "./helpers/tenant-api-key"
 import { exerciseQueuedCancellation } from "../tests/fixtures/queued-cancel-conformance"
+import { exerciseExpiredPermission } from "../tests/fixtures/permission-expired-conformance"
 import { exercisePermissionOnce } from "../tests/fixtures/permission-once-conformance"
 import { exerciseTurnList } from "../tests/fixtures/turn-list-conformance"
 
@@ -206,6 +207,86 @@ it("Worker Fetch: shared public one-time permission approval uses the SDK poll a
     async inspectAfterRestart() {
       await verifyPublicStatus(turnID, "settled", await SELF.fetch(sessionRequest(tenant, developerToken, "turns/" + turnID, { name })))
       return inspect()
+    },
+  })
+  const run = inject("editRun")
+  if (run) console.log(workflowLine(run, scenario))
+  expect(scenario.identity.conversationID).toBe(stub.id.toString())
+})
+
+it("Worker Fetch: shared expired permission clears pending then returns unknown without reply or settlement", async () => {
+  const tenant = "default"
+  const name = localName + ":permission-expired"
+  const agent = { tenantID: tenant, agentID: "default" }
+  let stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+  const settings = env.SETTINGS.getByName(agentSettingsName(agent))
+  const permission = { id: "req_expired", sessionID: "ses_1", action: "fixture.read", resources: [input.text] }
+  let expired = false
+  const sdk = accountingRuntime(promptID => [
+    { id: promptID, type: "user", content: [{ type: "text", text: input.text }] },
+    { id: "tool-step", type: "assistant", finish: "tool-calls", cost: 0,
+      tokens: { input: 1, output: 1 }, content: [{ type: "text", text: "waiting for approval" }] },
+  ], undefined, { ...permission, approved: () => false, expired: () => expired, onReply: () => {} })
+  const developerToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:submit", "conversations:read"])
+  const approvalToken = await issueTestTenantKey(env, tenantKeyScope(tenant), ["conversations:control"])
+  const foreignToken = await issueTestTenantKey(env, tenantKeyScope("second"), ["conversations:control"])
+  const configured = await settings.fetch("https://settings/put", {
+    method: "POST", body: JSON.stringify({ streaming: false, dailyBudgetUSD: 1 }),
+  })
+  expect(configured.ok).toBe(true)
+  await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
+  let turnID = ""
+  const observe = () => runInDurableObject(stub, async (instance, { storage }) => {
+    instance.transport = sdk.transport
+    await driveConversationJobs(instance, storage, ["turn:observe"])
+    return new ConversationStore(storage).get()
+  })
+  const scenario = await exerciseExpiredPermission({
+    identity: { host: "worker", tenant, conversationID: stub.id.toString() },
+    developerToken, approvalToken, foreignToken,
+    submit: async () => {
+      const response = await SELF.fetch(sessionRequest(tenant, developerToken, "messages", { body: input, name }))
+      const receipt = await response.clone().json() as { turn?: { id?: string } }
+      turnID = receipt.turn?.id ?? ""
+      return response
+    },
+    async waitForSdkPolledPermission() {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const state = await observe()
+        if (state.pending?.[permission.id] === permission.sessionID) return permission
+      }
+      throw new Error("SDK permission polling did not persist the live request")
+    },
+    expireProvider: () => { expired = true },
+    approve: (id, token, body) => SELF.fetch(sessionRequest(tenant, token,
+      `permissions/${id}`, { body, name })),
+    inspect: async requestID => {
+      const state = await runInDurableObject(stub, (_, { storage }) => new ConversationStore(storage).get())
+      const rows = await runInDurableObject(settings, (_, authority) => authority.storage.list({ limit: 1000 }))
+      const scoped = scopedAccountingRows(rows, stub.id.toString())
+      const receipts = await runInDurableObject(stub, (_, { storage }) => storage.list({ prefix: "permissionDecision:", limit: 1000 }))
+      const matching = [...receipts.values()].filter(value => {
+        if (!value || typeof value !== "object" || !("requestID" in value)) return false
+        return value.requestID === requestID
+      })
+      const turn = state.turns?.find(item => item.id === turnID)
+      return {
+        pending: state.pending?.[requestID],
+        receiptsForRequest: matching.length,
+        blockedNotPendingReceipts: matching.filter(value =>
+          !!value && typeof value === "object" && "outcome" in value && value.outcome === "blocked" &&
+          "reasonCode" in value && value.reasonCode === "not_pending").length,
+        providerPrompts: sdk.count(),
+        providerReplies: sdk.replies(),
+        usageRows: [...scoped.keys()].filter(key => key.startsWith("usage:")).length,
+        settledReservations: [...scoped.keys()].filter(key => key.startsWith("reservation-retired:")).length,
+        turnSettled: turn?.state === "completed",
+      }
+    },
+    async restart() {
+      await expect(runInDurableObject(stub, (_, runtime) => runtime.abort())).rejects.toThrow(/called abort/i)
+      stub = env.CONVERSATION.getByName(conversationKey(agent, name))
+      await runInDurableObject(stub, instance => { instance.transport = sdk.transport })
     },
   })
   const run = inject("editRun")

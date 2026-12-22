@@ -13,6 +13,7 @@ import type { TurnRecord } from "../src/turns"
 import { input, sessionRequest } from "./fixtures/fetch-session"
 import { accepted, launch, permissionProvider, token } from "./fixtures/port-host"
 import { exerciseQueuedCancellation } from "./fixtures/queued-cancel-conformance"
+import { exerciseExpiredPermission } from "./fixtures/permission-expired-conformance"
 import { exercisePermissionOnce } from "./fixtures/permission-once-conformance"
 import { exerciseTurnList } from "./fixtures/turn-list-conformance"
 
@@ -158,6 +159,82 @@ test("private Fetch: shared public one-time approval uses SDK polling and settle
     const run = process.env.CONFORMANCE_RUN
     if (run) console.log(workflowLine(run, evidence))
     expect(evidence.identity).toEqual({ host: "bun", tenant: scope.tenant, conversationID: scope.address })
+  } finally {
+    if (host) await host.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("private Fetch: shared expired permission clears pending then returns unknown without reply or settlement", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "port-permission-expired-"))
+  const provider = permissionProvider()
+  let host: Awaited<ReturnType<typeof launch>> | undefined
+  try {
+    await provisionStandaloneConversationStorage(directory)
+    host = await launch(directory, "approval", provider)
+    const scope = host.scopes.find(item => item.tenant === "default")
+    if (!scope) throw new Error("Missing expired permission fixture scope")
+    const developerToken = scope.binding.developerToken
+    const approvalToken = scope.binding.permissionToken
+    if (!approvalToken) throw new Error("Missing separately bound permission token")
+    const currentScope = () => {
+      const found = host?.scopes.find(item => item.tenant === "default")
+      if (!found) throw new Error("Missing reopened expired permission fixture scope")
+      return found
+    }
+    const hostRef = () => {
+      if (!host) throw new Error("Expired permission fixture is closed")
+      return host
+    }
+    const result = await exerciseExpiredPermission({
+      identity: { host: "bun", tenant: scope.tenant, conversationID: scope.address },
+      developerToken, approvalToken,
+      foreignToken: token("second"),
+      submit: () => hostRef().fetch(sessionRequest(scope.tenant, developerToken, "messages", { body: input })),
+      async waitForSdkPolledPermission() {
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const state = await new ConversationStore(currentScope().actor.storage).get()
+          if (state.pending?.req_once === "ses_default") {
+            return { id: "req_once", sessionID: "ses_default", action: "fixture.read", resources: [input.text] }
+          }
+          await Bun.sleep(50)
+        }
+        throw new Error("SDK permission polling did not persist the live request")
+      },
+      expireProvider: () => { provider.expired = true },
+      approve: (id, credential, body) => hostRef().fetch(sessionRequest(scope.tenant, credential,
+        `permissions/${id}`, { body })),
+      async inspect(requestID) {
+        const current = currentScope()
+        const state = await new ConversationStore(current.actor.storage).get()
+        const ledger = await current.ledger.transaction(tx => tx.list({ limit: 1000 }))
+        const scoped = scopedAccountingRows(ledger, current.address)
+        const receipts = await current.actor.transaction(tx => tx.list({ prefix: "permissionDecision:", limit: 1000 }))
+        const matching = [...receipts.values()].filter(value => {
+          if (!value || typeof value !== "object" || !("requestID" in value)) return false
+          return value.requestID === requestID
+        })
+        return {
+          pending: state.pending?.[requestID],
+          receiptsForRequest: matching.length,
+          blockedNotPendingReceipts: matching.filter(value =>
+            !!value && typeof value === "object" && "outcome" in value && value.outcome === "blocked" &&
+            "reasonCode" in value && value.reasonCode === "not_pending").length,
+          providerPrompts: provider.prompts,
+          providerReplies: provider.replies,
+          usageRows: [...scoped.keys()].filter(key => key.startsWith("usage:")).length,
+          settledReservations: [...scoped.keys()].filter(key => key.startsWith("reservation-retired:")).length,
+          turnSettled: state.turns?.some(turn => turn.state === "completed") ?? false,
+        }
+      },
+      async restart() {
+        await hostRef().close()
+        host = await launch(directory, "approval", provider)
+      },
+    })
+    const run = process.env.CONFORMANCE_RUN
+    if (run) console.log(workflowLine(run, result))
+    expect(result.identity).toEqual({ host: "bun", tenant: scope.tenant, conversationID: scope.address })
   } finally {
     if (host) await host.close()
     await rm(directory, { recursive: true, force: true })

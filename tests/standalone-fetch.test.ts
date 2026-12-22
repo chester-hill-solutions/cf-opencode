@@ -191,7 +191,7 @@ test("only a matching expired permission clears pending state through restart", 
     return Response.json({ _tag: "PermissionNotFoundError", requestID: missing, message: "gone" }, { status: 404 })
   })
   try {
-    const decide = () => host.fetch(sessionRequest("default", "once-only", "permissions/req_pending", { body: { decision: "once" } }))
+    const decide = (id = request.id) => host.fetch(sessionRequest("default", "once-only", "permissions/" + id, { body: { decision: "once" } }))
     expect((await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))).ok).toBe(true)
     await observeOnRestart(host)
     const handle = host.store(address("default"))
@@ -202,13 +202,55 @@ test("only a matching expired permission clears pending state through restart", 
       expect(await store.peekPermission(request.id)).toBe(request.sessionID)
     }
     missing = request.id
-    expect((await decide()).status).toBe(409)
+    const expired = await decide()
+    expect(expired.status).toBe(409)
+    expect(await expired.json()).toEqual({ error: "not_pending" })
     await host.restart()
     expect(await store.peekPermission(request.id)).toBeUndefined()
-    expect((await decide()).status).toBe(409)
+    for (const id of [request.id, "req_never"]) {
+      const retry = await decide(id)
+      expect(retry.status).toBe(404)
+      expect(await retry.json()).toEqual({ ok: false, error: "unknown request" })
+    }
+    expect(await store.peekPermission(request.id)).toBeUndefined()
     expect(replies).toBe(0)
     const receipts = await handle.transaction(tx => tx.list({ prefix: "permissionDecision:" }))
-    expect([...receipts.values()]).toMatchObject([{ outcome: "blocked", reasonCode: "not_pending" }])
+    expect([...receipts.values()]).toMatchObject([{ requestID: request.id, outcome: "blocked", reasonCode: "not_pending" }])
+  } finally { await host.close() }
+})
+
+test("a completed once-only permission stays unknown on duplicate attempts through restart", async () => {
+  const request = { id: "req_done", sessionID: "ses_fixture", action: "fixture.read", resources: ["a"] }
+  let lookups = 0
+  let replies = 0
+  const host = await fixture("cancel-only", pending, path => {
+    if (path.endsWith("/permission")) return Response.json({ data: [request] })
+    if (path.endsWith("/req_done")) { lookups++; return Response.json({ data: request }) }
+    if (path.endsWith("/req_done/reply")) { replies++; return new Response(null, { status: 204 }) }
+    throw new Error("Unexpected permission request")
+  })
+  try {
+    const decide = () => host.fetch(sessionRequest("default", "once-only", "permissions/req_done", { body: { decision: "once" } }))
+    expect((await host.fetch(sessionRequest("default", writer("default"), "messages", { body: input }))).ok).toBe(true)
+    await observeOnRestart(host)
+    const handle = host.store(address("default"))
+    const store = new ConversationStore(handle.storage)
+    const approved = await decide()
+    expect(approved.status).toBe(200)
+    expect(await approved.json()).toEqual({ ok: true })
+    expect(await store.peekPermission(request.id)).toBeUndefined()
+    for (const restart of [false, true]) {
+      if (restart) await host.restart()
+      const duplicate = await decide()
+      expect(duplicate.status).toBe(404)
+      expect(await duplicate.json()).toEqual({ ok: false, error: "unknown request" })
+    }
+    expect(lookups).toBe(1)
+    expect(replies).toBe(1)
+    const receipts = await handle.transaction(tx => tx.list({ prefix: "permissionDecision:" }))
+    expect([...receipts.values()]).toMatchObject([
+      { requestID: request.id, decision: "allow_once", outcome: "sent", reasonCode: "operator_allow_once" },
+    ])
   } finally { await host.close() }
 })
 

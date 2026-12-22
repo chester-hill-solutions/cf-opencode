@@ -113,17 +113,32 @@ test("the Fetch pair requires all current receipts from the expected transport",
     version: 1, identity, scenario: "public-permission-once-v2", retainedReply: true, foreignReplyDenied: true,
     turnState: "completed", usageRows: 1, settledReservations: 1, decisionReceipts: 1, providerPrompts: 1, replies: 1, liveGets: 1,
   })
+  const expired = workflowLine(JSON.stringify(run), {
+    version: 1, identity, scenario: "public-permission-expired-v1",
+    firstStatus: 409, firstError: "not_pending", pendingCleared: true, decisionReceipts: 1,
+    blockedNotPendingReceipts: 1, providerPrompts: 1, providerReplies: 0, usageRows: 0,
+    settledReservations: 0, turnSettled: false, retryStatus: 404, retryError: "unknown request",
+    restartRetryStatus: 404, restartRetryError: "unknown request", missingStatus: 404,
+    missingError: "unknown request", authRefused: true, bodyRefused: true, foreignRefused: true,
+  })
   const turnList = workflowLine(JSON.stringify(run), {
     version: 1, identity, scenario: "authenticated-turn-list-v1", originalTurnVisible: true,
     stableAfterRestart: true, denied: true, foreignRejected: true, missingRejected: true, providerPrompts: 1,
   })
-  const output = cancel + "\n" + approval + "\n" + turnList
+  const output = cancel + "\n" + approval + "\n" + expired + "\n" + turnList
   expect(validateWorkflows(run, "worker", output).transport).toBe("workerd-self-fetch")
   expect(output).not.toContain(identity.conversationID)
-  for (const invalid of ["", cancel, approval, turnList, cancel + "\n" + approval, output + "\n" + cancel,
+  for (const invalid of ["", cancel, approval, expired, turnList, cancel + "\n" + approval,
+    cancel + "\n" + approval + "\n" + turnList, output + "\n" + cancel, output + "\n" + expired,
     output.replace('"retainedReply":true', '"retainedReply":false'),
     output.replace('"foreignReplyDenied":true', '"foreignReplyDenied":false'),
     output.replace("public-permission-once-v2", "public-permission-once-v1"),
+    output.replace("public-permission-expired-v1", "public-permission-expired-v2"),
+    output.replace('"firstStatus":409', '"firstStatus":404'),
+    output.replace('"retryStatus":404', '"retryStatus":409'),
+    output.replace('"providerReplies":0', '"providerReplies":1'),
+    output.replace('"blockedNotPendingReceipts":1', '"blockedNotPendingReceipts":0'),
+    output.replace('"bodyRefused":true', '"bodyRefused":false'),
     output.replace('"stableAfterRestart":true', '"stableAfterRestart":false'),
     output.replace('"foreignRejected":true', '"foreignRejected":false'),
     output.replace('"replies":1', '"replies":2'), output.replace('"admissionWake":false', '"admissionWake":true')]) {

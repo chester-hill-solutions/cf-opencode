@@ -1,6 +1,6 @@
 # Compare scoped host workflows
 
-## Queue cancellation, one-time permission and turn history
+## Queue cancellation, one-time and expired permission and turn history
 
 ```sh
 bun --no-env-file --no-install bench/hybrid/conformance/run.ts --workflows
@@ -19,6 +19,11 @@ elapsed time and child peak RSS. It omits credentials and conversation IDs.
   eviction or restart. Before and after restart, a reader retrieves the same
   assistant text with a nondecreasing reply cursor and caching disabled.
   A second tenant cannot read that reply. Reports omit the text and cursor.
+- A typed provider expiry on the first one-time approval clears local pending,
+  returns `409 not_pending`, records exactly one blocked `not_pending` receipt and
+  sends no provider reply or settlement. Retry after restart, duplicate and
+  never-existing requests return `404 unknown request`; auth, body and
+  cross-tenant refusals leave pending, receipts, prompts and accounting unchanged.
 - An authorized reader must find the submitted turn before and after restart.
   Invalid credentials, a foreign reader and a missing turn must fail.
   The provider must receive exactly one prompt across all reads.
