@@ -1,4 +1,5 @@
 import { slackDeadline } from "./helpers/slack-deadline"
+import { expectReceiptPreview } from "./helpers/deadline-receipt"
 import { browserRequest } from "./helpers/agent-switch"
 import type { WorkExtension } from "../src/questions"
 import { agentToolRoute, isAgentToolRoute } from "../src/agent-tool-route"
@@ -191,18 +192,7 @@ it.each([true, false])("keeps the clock private across eviction and passive read
       expect(response.status).toBe(200)
       const body = await response.text()
       expect(/turnDeadlineClock|warnAfterMs|steerAfterMs|stopAfterMs|wallAfterMs|completedWaitMs|openQuestions|openApprovals|previousNowMs|reservationDate|extensionMs|grantedExtensionMs/.test(body)).toBe(false)
-      if (path === "state" || path === "debug") {
-        const parsed = JSON.parse(body) as { turnObservation?: { deadlinePreview?: Record<string, unknown> } }
-        const preview = parsed.turnObservation?.deadlinePreview
-        expect(preview).toBeDefined()
-        expect(preview?.enforced).toBe(false)
-        expect(Object.keys(preview ?? {}).sort()).toEqual([
-          "activeElapsedMs", "asOfMs", "due", "enforced", "remainingActiveMs",
-          "remainingMs", "remainingWallMs", "stopReason", "wallElapsedMs",
-        ])
-      } else {
-        expect(body).not.toContain("deadlinePreview")
-      }
+      expectReceiptPreview(path, binding.turnID, body)
     }
     expect(await storage.get(key)).toEqual(clock)
   })

@@ -2,6 +2,7 @@ import type { ConversationState } from "../conversation-state"
 import { publicTurn, reconcileLostQueueTurn } from "../turns"
 import { conversationProgress } from "../work-progress"
 import { sourceCheckpointStatus } from "./source-checkpoint"
+import type { TurnDeadlinePreview } from "../turn-deadline"
 
 const RECENT_TURNS = 20
 
@@ -25,7 +26,7 @@ function listedTurns(state: ConversationState, queue: NonNullable<ConversationSt
 }
 
 /** A bounded view of work from one stored state record. */
-export function turnList(state: ConversationState) {
+export function turnList(state: ConversationState, deadline?: TurnDeadlinePreview) {
   return {
     phase: state.phase ?? "idle",
     activeTurnID: state.turnID ?? null,
@@ -36,6 +37,7 @@ export function turnList(state: ConversationState) {
     sessionID: state.sessionID ?? null,
     slackConnected: slackConnected(state),
     ...conversationProgress(state),
+    ...(deadline ? { deadline } : {}),
     turns: listedTurns(state, state.queue ?? []),
   }
 }

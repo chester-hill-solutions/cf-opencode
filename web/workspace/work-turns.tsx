@@ -134,6 +134,28 @@ function useRetainedTurn(context: TurnControlContext, selection: WorkTurnSelecti
   return { retained, loading: Boolean(turnID && !listed && !retained) }
 }
 
+function deadlineDuration(ms: number) {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  const minutes = Math.floor(seconds / 60)
+  return minutes ? minutes + "m " + (seconds % 60) + "s" : seconds + "s"
+}
+
+/** Read-only preview shared with Slack; it never steers, stops or settles a turn. */
+function DeadlinePreview({ preview }: { preview: NonNullable<TurnControlContext["work"]["deadline"]> }) {
+  const paused = Math.max(0, preview.wallElapsedMs - preview.activeElapsedMs)
+  const status = preview.stopReason
+    ? "stop deadline due (" + (preview.stopReason === "wall" ? "wall clock" : "active time") + " limit)"
+    : preview.due === "stop" ? "stop deadline due"
+    : preview.due === "steer" ? "steering threshold due"
+    : preview.due === "warn" ? "warning threshold due" : "within configured deadlines"
+  return (
+    <p className="connection-note" role="status">
+      Deadline preview (read-only; execution is not automatically stopped): {status}; active {deadlineDuration(preview.remainingActiveMs)} remaining,
+      wall {deadlineDuration(preview.remainingWallMs)} remaining{paused > 0 ? ", " + deadlineDuration(paused) + " paused" : ""}.
+    </p>
+  )
+}
+
 export function WorkTurns({ selection, ...context }: TurnControlContext & { selection: WorkTurnSelection | null }) {
   const { retained, loading } = useRetainedTurn(context, selection)
   const recent = context.work.turns
@@ -142,6 +164,7 @@ export function WorkTurns({ selection, ...context }: TurnControlContext & { sele
   const turns = selected ? [selected, ...recent.filter(turn => turn.id !== selected.id)] : recent
   return (
     <>
+      {context.work.deadline && <DeadlinePreview preview={context.work.deadline} />}
       {loading && <p role="status">Reading the selected turn…</p>}
       {retained?.error && <p role="alert" className="field-error">{retained.error}</p>}
       {turns.length ? <ul className="work-turns">

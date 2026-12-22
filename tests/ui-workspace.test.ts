@@ -672,6 +672,28 @@ test("failed turns render admission next-step guidance in Work", () => {
   expect(clean).not.toContain("Choose an available model")
 })
 
+test("Work shows the bounded deadline preview without implying enforcement", () => {
+  const deadline = {
+    enforced: false, asOfMs: 1, activeElapsedMs: 10 * 60_000, wallElapsedMs: 25 * 60_000,
+    remainingActiveMs: 20 * 60_000, remainingWallMs: 35 * 60_000, remainingMs: 20 * 60_000,
+    due: "warn", stopReason: null as "active" | "wall" | null,
+  }
+  function render(preview: typeof deadline) {
+    return renderToStaticMarkup(createElement(WorkTurns, {
+      token: "test", conversation: "work:1", readRevision: 0, onRefresh: () => 0, selection: null,
+      work: { turns: [], slackConnected: false, activeTurnID: null, phase: "running", deadline: preview },
+    }))
+  }
+  const markup = render(deadline)
+  expect(markup).toContain("Deadline preview (read-only; execution is not automatically stopped)")
+  expect(markup).toContain("warning threshold due")
+  expect(markup).toContain("active 20m 0s remaining")
+  expect(markup).toContain("wall 35m 0s remaining")
+  expect(markup).toContain("15m 0s paused")
+  expect(render({ ...deadline, due: "stop", stopReason: "wall", remainingMs: 0, remainingWallMs: 0 }))
+    .toContain("stop deadline due (wall clock limit)")
+})
+
 test("Work shows only known failure reasons on the failed turn and prefers admission guidance", () => {
   function render(failureReason: string, state = "failed", admissionFailure?: string, accounting = "settled") {
     const turn = {

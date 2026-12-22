@@ -16,6 +16,7 @@ import { SLACK_DESTINATION_VERIFY_PATH, type SlackAutomationDestination, type Sl
 import type { GitHubReviewPreviewInput, GitHubReviewPreviewResult } from "../../src/github-review-preview-contract"
 import { parseWorkspacePreflight, type WorkspacePreflight } from "../../src/workspace-preflight"
 import { api, apiAck, apiBlob, apiResponse, ApiError } from "../shared/api"
+import type { TurnDeadlinePreview } from "../../src/turn-deadline"
 
 const QUESTION_RETRY_DELAYS_MS = [1500, 3000, 5000] as const
 
@@ -49,7 +50,7 @@ export function readWork(token: string, key: string, signal: AbortSignal) {
 }
 
 export function readTurn(token: string, key: string, turnID: string, signal: AbortSignal) {
-  return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder } }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
+  return read<{ turn: Omit<ListedTurn, "queuePosition"> & { workOrder?: WorkOrder }; deadline?: TurnDeadlinePreview }>(token, `${conversationPath(key)}/turns/${encodeURIComponent(turnID)}`, signal)
 }
 
 export function automationPath(key: string) {
