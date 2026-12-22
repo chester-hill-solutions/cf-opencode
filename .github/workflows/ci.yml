@@ -198,6 +198,10 @@ jobs:
       - *bun
       - *root-install
       - *runtime-install
+      # Repository rehearsal and pinned isolation each open a native Stow checkout.
+      - &storage-install
+        working-directory: bench/hybrid/storage
+        run: bun install --frozen-lockfile --ignore-scripts --registry https://registry.npmjs.org
       - *build-ui
       - name: Verify first-run setup, agent settings and Work review
         env:
@@ -256,6 +260,7 @@ jobs:
       - *bun
       - *root-install
       - *runtime-install
+      - *storage-install
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5

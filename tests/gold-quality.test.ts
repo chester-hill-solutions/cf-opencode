@@ -18,6 +18,7 @@ for (const name of ['duplication', 'builtAssets', 'config', 'telemetry', 'worker
 
 type Step = {
   shell?: string;
+  'working-directory'?: string;
   run?: string;
   uses?: string;
   with?: Record<string, unknown>;
@@ -70,6 +71,20 @@ test('hosted gates cover the ordered local commands and every Worker shard', () 
   for (const step of steps) {
     expect(step.if).toBeUndefined();
     expect(step['continue-on-error']).toBeUndefined();
+  }
+});
+
+test('fresh repository and isolation jobs install the frozen Stow graph before use', () => {
+  for (const [name, consumer] of [
+    ['ui-objectives', 'scripts/smoke-repository-runtime.ts'],
+    ['linux-pinned', './isolation.test.ts'],
+  ] as const) {
+    const { steps } = job(name);
+    const install = steps.findIndex(step => step['working-directory'] === 'bench/hybrid/storage');
+    expect(install).toBeGreaterThanOrEqual(0);
+    expect(steps[install]?.run).toContain('bun install --frozen-lockfile --ignore-scripts');
+    expect(steps[install]?.if).toBeUndefined();
+    expect(steps.findIndex(step => step.run?.includes(consumer))).toBeGreaterThan(install);
   }
 });
 
