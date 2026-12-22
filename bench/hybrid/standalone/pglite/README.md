@@ -461,6 +461,16 @@ calls to reject within one second (one active, zero waiting). Reopen to
 check the new pair, sibling isolation, both backfilled rows and no-op
 replay. Also reject a symlink at the database path and an unknown revision.
 
+### Committed migration interruption (#457)
+
+The same Linux-only owner test adds a child stage that initializes both
+scopes and revision 1, commits the v2 DDL, two-scope backfill and revision 2,
+then pauses before acknowledging the upgrade. The parent kills it with
+`SIGKILL`. A successor reopens under the directory lock and requires
+revision 1 and 2 exactly once, both migrated rows, `migrate(db)` returning
+`false`, and the same result on a second reopen. Local macOS runs skip this
+case; Linux CI must report it passed alongside the existing owner cases.
+
 ### Misplaced cluster regression (#457)
 
 On 4d7a55d, moving a closed, valid `db` under a second private root with

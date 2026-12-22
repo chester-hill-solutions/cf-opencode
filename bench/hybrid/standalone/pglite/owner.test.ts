@@ -172,6 +172,31 @@ test.skipIf(process.platform !== "linux")("PGlite: one writer, interrupted upgra
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 90_000)
 
+test.skipIf(process.platform !== "linux")("PGlite: committed migration survives unacknowledged owner loss once", async () => {
+  const root = mkdtempSync("/tmp/port-journal-")
+  const marker = crypto.randomUUID()
+  writeFileSync(root + "/marker", marker, { flag: "wx", mode: 0o600 })
+  const child = start(root, "migrate-committed", script)
+  try {
+    expect(await child.next()).toEqual({ committed: true, pid: expect.any(Number) })
+    expect(await child.stop()).toBe("SIGKILL")
+
+    // The successor verifies revision 2 and its backfilled rows without replay.
+    const verifyCommittedMigration = async (db: PGlite) => {
+      expect((await db.query("SELECT version FROM revisions ORDER BY version")).rows)
+        .toEqual([{ version: 1 }, { version: 2 }])
+      expect((await db.query("SELECT scope FROM migrated ORDER BY scope")).rows)
+        .toEqual([{ scope }, { scope: other }])
+      expect(await migrate(db)).toBe(false)
+    }
+    await locked(root, marker, false, verifyCommittedMigration)
+    await locked(root, marker, false, verifyCommittedMigration)
+  } finally {
+    await child.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 90_000)
+
 test.skipIf(process.platform !== "linux")("PGlite: reconcile a committed but unacknowledged receipt and wake after owner loss", async () => {
   const root = mkdtempSync("/tmp/port-journal-")
   const marker = crypto.randomUUID()
