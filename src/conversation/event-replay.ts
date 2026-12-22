@@ -7,7 +7,6 @@ export interface EventReplayEntry {
 
 /** Durable replay input. Appending and sequencing remain owned by ConversationStore. */
 export interface EventReplayStore {
-  oldestSeq(): Promise<number | undefined>
   eventsAfter(lastID: number): Promise<EventReplayEntry[]>
 }
 
@@ -28,7 +27,10 @@ export class EventReplay {
   async open(request: Request): Promise<Response> {
     const cursor = Number(request.headers.get("last-event-id"))
     const lastID = Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0
-    const [oldest, replay] = await Promise.all([this.store.oldestSeq(), this.store.eventsAfter(lastID)])
+    // One snapshot decides both the reset and the replay. Reading the oldest sequence
+    // separately could observe a window that an append moved between the two reads.
+    const replay = await this.store.eventsAfter(lastID)
+    const oldest = replay[0]?.seq
     const encoder = new TextEncoder()
     let ref: ReadableStreamDefaultController<Uint8Array> | undefined
 
