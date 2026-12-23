@@ -1,0 +1,424 @@
+namespace aboiteau.backend
+
+// Bounded Slack-native Markdown segmentation (src/conversation/slack-reply-segments.ts).
+// Runs on UTF-16 code units so JavaScript string lengths, slicing, surrogate
+// boundaries and CRLF handling are identical to the original.
+
+pub const MAX_REPLY_BYTES: u64 = 262144
+pub const MAX_SEGMENT_CHARS: u64 = 3900
+pub const MAX_SEGMENTS: u64 = 96
+pub const MAX_SEGMENT_BYTES: u64 = 524288
+pub const TOO_LARGE_FALLBACK: str = "The full reply is too large for Slack. Open this turn in Work to read the retained reply."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlackSegmentsOut {
+    segments: Vec<str>
+    text: str
+}
+
+pub struct CodeFence {
+    delimiter: Vec<u16>
+    opening_line: Vec<u16>
+    newline: Vec<u16>
+}
+
+pub struct SegmentBuilder {
+    segments: Vec<str>
+    current: Vec<u16>
+    has_source: bool
+    fence: Option<CodeFence>
+}
+
+priv fn push_units(mut target: Vec<u16>, source: [u16]) {
+    for i in 0..source.len() { target.push(source[i]) }
+}
+
+priv fn copy_units(source: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..source.len() { out.push(source[i]) }
+    out
+}
+
+priv fn units_text(units: [u16]) -> str {
+    try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+        std.Malformed { .. } => std.utf16.utf16_to_utf8_lossy(units)
+    }
+}
+
+priv fn has_non_whitespace_text(text: str) -> bool {
+    for c in text.chars() {
+        if !is_js_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn line_ends_with_crlf(line: [u16]) -> bool {
+    line.len() >= 2 && line[line.len() - 2] == '\r' && line[line.len() - 1] == '\n'
+}
+
+/// Same as line.replace(/\\r?\\n$/, ""): removes one trailing newline and an optional CR.
+priv fn strip_line_ending(line: [u16]) -> Vec<u16> {
+    let end = line.len()
+    if end > 0 && line[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && line[end - 1] == '\r' { end -= 1 }
+    }
+    copy_units(line[0..end])
+}
+
+/// sourceLines(text)[0] with its line ending removed.
+priv fn first_line_content(units: [u16]) -> Vec<u16> {
+    let end: u64 = for i in 0..units.len() {
+        if units[i] == '\n' { break i }
+    } else { units.len() }
+    if end < units.len() && end > 0 && units[end - 1] == '\r' { end -= 1 }
+    copy_units(units[0..end])
+}
+
+/// Same as text.match(/[^\n]*\n|[^\n]+$/g) ?? [].
+priv fn source_lines(text: [u16]) -> Vec<Vec<u16>> {
+    let lines: Vec<Vec<u16>> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            let line: Vec<u16> = []
+            for j in start..i + 1 { line.push(text[j]) }
+            lines.push(move line)
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let line: Vec<u16> = []
+        for j in start..text.len() { line.push(text[j]) }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Same as openFence(line, newline): 0-3 spaces, 3+ backticks or tildes, optional info text.
+priv fn open_fence(line: [u16], newline: Vec<u16>) -> Option<CodeFence> {
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line[i] == ' ' { i += 1 }
+    if i >= line.len() { return .None }
+    let ch = line[i]
+    if ch != '`' && ch != '~' { return .None }
+    let run_start = i
+    while i < line.len() && line[i] == ch { i += 1 }
+    let run_len = i - run_start
+    if run_len < 3 { return .None }
+    if ch == '`' {
+        for j in i..line.len() {
+            if line[j] == '`' { return .None }
+        }
+    }
+    let delimiter: Vec<u16> = []
+    for _ in 0..run_len { delimiter.push(ch) }
+    let opening_line = copy_units(line)
+    .Some(CodeFence { delimiter, opening_line, newline: newline.clone() })
+}
+
+/// Length of a closing fence line ("   ``` " etc.), or 0 when it is not one.
+priv fn closing_fence_len(line: [u16], fence: CodeFence) -> i64 {
+    if fence.delimiter.len() == 0 { return 0 }
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line[i] == ' ' { i += 1 }
+    if i >= line.len() { return 0 }
+    let ch = line[i]
+    if ch != '`' && ch != '~' { return 0 }
+    if ch != fence.delimiter[0] { return 0 }
+    let run_start = i
+    while i < line.len() && line[i] == ch { i += 1 }
+    if i - run_start < fence.delimiter.len() { return 0 }
+    while i < line.len() {
+        if line[i] != ' ' && line[i] != '\t' { return 0 }
+        i += 1
+    }
+    line.len().to_i64()
+}
+
+priv fn prefix_len(active: Option<CodeFence>) -> u64 {
+    match active {
+        .Some(fence) => fence.opening_line.len() + fence.newline.len(),
+        .None => 0,
+    }
+}
+
+priv fn prefix_units(active: Option<CodeFence>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    match active {
+        .Some(fence) => {
+            push_units(mut out, fence.opening_line)
+            push_units(mut out, fence.newline)
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn worst_suffix(active: Option<CodeFence>) -> u64 {
+    match active {
+        .Some(fence) => fence.delimiter.len() + fence.newline.len(),
+        .None => 0,
+    }
+}
+
+priv fn available_characters(builder: SegmentBuilder) -> i64 {
+    MAX_SEGMENT_CHARS.to_i64() - builder.current.len().to_i64() - worst_suffix(builder.fence).to_i64()
+}
+
+priv fn fresh_capacity(builder: SegmentBuilder) -> i64 {
+    MAX_SEGMENT_CHARS.to_i64() - prefix_len(builder.fence).to_i64() - worst_suffix(builder.fence).to_i64()
+}
+
+priv fn should_start_fresh_line(builder: SegmentBuilder, remaining_len: u64, available: i64) -> bool {
+    builder.has_source && remaining_len.to_i64() > available && remaining_len.to_i64() <= fresh_capacity(builder)
+}
+
+priv fn flush_segment(mut builder: SegmentBuilder, reopen: bool) -> bool {
+    if !builder.has_source { return false }
+    let closed = copy_units(builder.current)
+    if builder.fence is .Some(fence) {
+        let ends_newline = closed.len() > 0 && closed[closed.len() - 1] == '\n'
+        if !ends_newline { push_units(mut closed, fence.newline) }
+        push_units(mut closed, fence.delimiter)
+    }
+    if closed.len() > MAX_SEGMENT_CHARS { return false }
+    if builder.segments.len() >= MAX_SEGMENTS { return false }
+    builder.segments.push(units_text(closed))
+    if reopen {
+        let prefix = prefix_units(builder.fence)
+        builder.current = move prefix
+    } else {
+        builder.current.clear()
+    }
+    builder.has_source = false
+    builder.current.len() <= MAX_SEGMENT_CHARS
+}
+
+priv fn control_line_fits(builder: SegmentBuilder, line: [u16], opening: Option<CodeFence>, closing: bool) -> bool {
+    let next_len: u64 = if closing {
+        0
+    } else if opening is .Some(fence) {
+        fence.delimiter.len() + fence.newline.len()
+    } else if builder.fence is .Some(fence) {
+        fence.delimiter.len() + fence.newline.len()
+    } else {
+        0
+    }
+    builder.current.len() + line.len() + next_len <= MAX_SEGMENT_CHARS
+}
+
+priv fn append_control_line(mut builder: SegmentBuilder, line: Vec<u16>, opening: Option<CodeFence>, closing: bool) -> bool {
+    if !control_line_fits(builder, line, opening, closing) && builder.has_source {
+        if !flush_segment(mut builder, true) { return false }
+    }
+    if !control_line_fits(builder, line, opening, closing) { return false }
+    push_units(mut builder.current, line)
+    builder.has_source = true
+    if opening.is_some() { builder.fence = opening.clone() }
+    if closing { builder.fence = .None }
+    true
+}
+
+/// Same as text.replace(/<(?=[@!][^<>\r\n]*>)/g, "&lt;").
+priv fn neutralize_slack_notifications(line: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if c == '<' && i + 1 < line.len() {
+            let next = line[i + 1]
+            if next == '@' || next == '!' {
+                let close: i64 = -1
+                let j: u64 = i + 2
+                let scan: u64 = j
+                while scan < line.len() {
+                    let d = line[scan]
+                    if d == '>' {
+                        close = scan.to_i64()
+                        break
+                    }
+                    if d == '<' || d == '\r' || d == '\n' { break }
+                    // scan advances below
+                    scan += 1
+                }
+                if close >= 0 {
+                    out.push('&')
+                    out.push('l')
+                    out.push('t')
+                    out.push(';')
+                    i += 1
+                    continue
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+priv fn last_index_of(units: [u16], target: u16, from: u64) -> i64 {
+    if units.len() == 0 { return -1 }
+    let start = if from >= units.len() { units.len() - 1 } else { from }
+    let i: i64 = start.to_i64()
+    while i >= 0 {
+        if units[i.to_u64()] == target { return i }
+        i -= 1
+    }
+    -1
+}
+
+priv fn safe_cut(text: [u16], cut: u64) -> u64 {
+    if cut > 0 && cut < text.len() {
+        if text[cut - 1] == '\r' && text[cut] == '\n' { return cut - 1 }
+        if std.utf16.is_high_surrogate(text[cut - 1]) && std.utf16.is_low_surrogate(text[cut]) { return cut - 1 }
+    }
+    cut
+}
+
+priv fn preferred_cut(text: [u16], maximum: u64) -> u64 {
+    let lower_bound = maximum / 2
+    let line_break = (last_index_of(text, '\n', maximum - 1) + 1).to_u64()
+    if line_break >= lower_bound { return safe_cut(text, line_break) }
+    let space = (last_index_of(text, ' ', maximum - 1) + 1).to_u64()
+    if space >= lower_bound { return safe_cut(text, space) }
+    safe_cut(text, maximum)
+}
+
+priv fn safe_continuation_cut(text: [u16], cut: u64, fence: Option<CodeFence>) -> i64 {
+    let active = match fence {
+        .Some(v) => v,
+        .None => { return cut.to_i64() }
+    }
+    if cut < 1 { return cut.to_i64() }
+    let continuation = first_line_content(text[cut..text.len()])
+    let closing = closing_fence_len(continuation, active)
+    if closing <= 0 { return cut.to_i64() }
+    let adjusted_raw: i64 = cut.to_i64() - closing
+    if adjusted_raw < 1 { return 0 }
+    let adjusted = safe_cut(text, adjusted_raw.to_u64())
+    if adjusted < 1 { return 0 }
+    let adjusted_line = first_line_content(text[adjusted..text.len()])
+    if closing_fence_len(adjusted_line, active) > 0 { return 0 }
+    adjusted.to_i64()
+}
+
+priv fn append_text(mut builder: SegmentBuilder, move source: Vec<u16>) -> bool {
+    let remaining = source
+    while remaining.len() > 0 {
+        let available = available_characters(builder)
+        if should_start_fresh_line(builder, remaining.len(), available) {
+            if !flush_segment(mut builder, true) { return false }
+            continue
+        }
+        if available <= 0 {
+            if !flush_segment(mut builder, true) { return false }
+            continue
+        }
+        if remaining.len().to_i64() <= available {
+            push_units(mut builder.current, remaining)
+            builder.has_source = true
+            return true
+        }
+        let preferred = preferred_cut(remaining, available.to_u64())
+        let cut = safe_continuation_cut(remaining, preferred, builder.fence)
+        if cut < 1 {
+            if !flush_segment(mut builder, true) { return false }
+            continue
+        }
+        push_units(mut builder.current, remaining[0..cut.to_u64()])
+        builder.has_source = true
+        if !flush_segment(mut builder, true) { return false }
+        let next: Vec<u16> = []
+        for j in cut.to_u64()..remaining.len() { next.push(remaining[j]) }
+        remaining = move next
+    }
+    true
+}
+
+priv fn append_line(mut builder: SegmentBuilder, move line: Vec<u16>) -> bool {
+    let newline: Vec<u16> = if line_ends_with_crlf(line) { std.utf16.utf8_to_utf16("\r\n") } else { std.utf16.utf8_to_utf16("\n") }
+    let content = strip_line_ending(line)
+    let opening: Option<CodeFence> = if builder.fence.is_none() {
+        open_fence(content, newline)
+    } else {
+        .None
+    }
+    let closing: bool = match builder.fence {
+        .Some(fence) => closing_fence_len(content, fence) > 0,
+        .None => false,
+    }
+    if opening.is_some() || closing {
+        return append_control_line(mut builder, line, opening, closing)
+    }
+    if builder.fence.is_some() {
+        append_text(mut builder, move line)
+    } else {
+        append_text(mut builder, move neutralize_slack_notifications(line))
+    }
+}
+
+priv fn build_segments(units: Vec<u16>) -> Option<Vec<str>> {
+    let builder = SegmentBuilder { segments: [], current: [], has_source: false, fence: .None }
+    let lines = source_lines(units)
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if !append_line(mut builder, move line) { return .None }
+    }
+    if builder.has_source {
+        if !flush_segment(mut builder, false) { return .None }
+    }
+    .Some(move builder.segments)
+}
+
+/// Prepare bounded Slack-native Markdown segments without changing Work's retained reply.
+pub fn prepare_reply_segments(input: [u8]) -> SlackSegmentsOut {
+    let fallback = SlackSegmentsOut {
+        segments: [TOO_LARGE_FALLBACK.clone()],
+        text: TOO_LARGE_FALLBACK.clone(),
+    }
+    if input.len() > MAX_REPLY_BYTES { return fallback }
+    let text = match read_text(input) {
+        .Some(v) => v,
+        .None => { return fallback }
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() == 0 {
+        return SlackSegmentsOut { segments: [], text: "" }
+    }
+    let built = match build_segments(units) {
+        .Some(v) => v,
+        .None => { return fallback }
+    }
+    if built.len() > MAX_SEGMENTS { return fallback }
+    let total_bytes: u64 = 0
+    for segment in built {
+        if utf16_length(segment) > MAX_SEGMENT_CHARS { return fallback }
+        if !has_non_whitespace_text(segment) { return fallback }
+        total_bytes += segment.len()
+    }
+    if total_bytes > MAX_SEGMENT_BYTES { return fallback }
+    SlackSegmentsOut { segments: built, text }
+}
+
+@export("slack_max_reply_bytes")
+pub fn wasm_slack_max_reply_bytes() -> f64 { MAX_REPLY_BYTES.to_f64() }
+
+@export("slack_max_segment_chars")
+pub fn wasm_slack_max_segment_chars() -> f64 { MAX_SEGMENT_CHARS.to_f64() }
+
+@export("slack_max_segments")
+pub fn wasm_slack_max_segments() -> f64 { MAX_SEGMENTS.to_f64() }
+
+@export("slack_max_segment_bytes")
+pub fn wasm_slack_max_segment_bytes() -> f64 { MAX_SEGMENT_BYTES.to_f64() }
+
+@export("slack_fallback_text")
+pub fn wasm_slack_fallback_text(mut out: [u8]) -> i32 { write_text(TOO_LARGE_FALLBACK, mut out) }
+
+@export("prepare_slack_reply_segments")
+pub fn wasm_prepare_slack_reply_segments(input: [u8], mut out: [u8]) -> i32 {
+    let result = prepare_reply_segments(input)
+    write_text(std.json.encode<SlackSegmentsOut>(result), mut out)
+}

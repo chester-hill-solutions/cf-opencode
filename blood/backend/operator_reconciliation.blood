@@ -1,0 +1,475 @@
+namespace aboiteau.backend
+
+// Closed contract for the operator-reviewed usage reconciliation path
+// (src/operator-reconciliation.ts).
+
+pub const MAX_TEXT: u64 = 256
+pub const MAX_REFERENCE: u64 = 1024
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QuiescenceOut {
+    sessionID: str
+    runtimeGeneration: str
+    contextDigest: str
+    waited: bool
+    inboxEmpty: bool
+    permissionsEmpty: bool
+    formsEmpty: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProposalOut {
+    receiptID: str
+    conversationID: str
+    sessionID: str
+    reservationID: str
+    originDate: str
+    usageDate: Option<str>
+    expectedLedgerSnapshotID: str
+    expectedLocalSnapshotID: str
+    quiescence: QuiescenceOut
+    quiescenceDigest: str
+    kind: str
+    actualCostUSD: Option<f64>
+    input: Option<f64>
+    output: Option<f64>
+    assistantMessageID: Option<str>
+    evidenceReference: str
+    evidenceSHA256: str
+    operator: str
+    approvalReference: str
+    acceptUnknownRisk: Option<bool>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ParseProposalOutput {
+    ok: bool
+    error: str
+    value: ProposalOut
+}
+
+pub const PROPOSAL_FIELDS: [str; 20] = [
+    "receiptID", "conversationID", "sessionID", "reservationID", "originDate", "usageDate",
+    "expectedLedgerSnapshotID", "expectedLocalSnapshotID", "quiescence", "quiescenceDigest",
+    "kind", "actualCostUSD", "input", "output", "assistantMessageID", "evidenceReference",
+    "evidenceSHA256", "operator", "approvalReference", "acceptUnknownRisk",
+]
+
+priv fn empty_quiescence() -> QuiescenceOut {
+    QuiescenceOut { sessionID: "", runtimeGeneration: "", contextDigest: "", waited: false,
+        inboxEmpty: false, permissionsEmpty: false, formsEmpty: false }
+}
+
+priv fn empty_proposal() -> ProposalOut {
+    ProposalOut {
+        receiptID: "", conversationID: "", sessionID: "", reservationID: "", originDate: "",
+        usageDate: .None, expectedLedgerSnapshotID: "", expectedLocalSnapshotID: "",
+        quiescence: empty_quiescence(), quiescenceDigest: "", kind: "", actualCostUSD: .None,
+        input: .None, output: .None, assistantMessageID: .None, evidenceReference: "",
+        evidenceSHA256: "", operator: "", approvalReference: "", acceptUnknownRisk: .None,
+    }
+}
+
+priv fn failed(message: str) -> ParseProposalOutput {
+    ParseProposalOutput { ok: false, error: message.clone(), value: empty_proposal() }
+}
+
+priv fn has_non_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if !is_js_whitespace(c) { return true }
+    }
+    false
+}
+
+/// boundedText(text, max): non-blank and at most max UTF-16 code units.
+pub fn bounded_text(text: str, max: u64) -> bool {
+    text.len() > 0 && utf16_length(text) <= max && has_non_whitespace(text)
+}
+
+pub fn valid_sha256_text(text: str) -> Option<str> {
+    if text.len() != 64 { return .None }
+    for i in 0..64 {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')) { return .None }
+    }
+    .Some(text.clone())
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month >= 1 && month <= 12 {
+        31
+    } else {
+        0
+    }
+}
+
+/// A real UTC calendar date in YYYY-MM-DD form.
+pub fn valid_date_text(text: str) -> Option<str> {
+    if text.len() != 10 { return .None }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    let year: i64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let digit = (c - '0').to_i64()
+        if i < 4 { year = year * 10 + digit }
+        else if i < 7 { month = month * 10 + digit }
+        else { day = day * 10 + digit }
+    }
+    if month < 1 || month > 12 { return .None }
+    if day < 1 || day > days_in_month(year, month) { return .None }
+    .Some(text.clone())
+}
+
+priv fn parse_quiescence_cursor(proof: std.json.Cursor, session_id: str) -> Option<QuiescenceOut> {
+    if (proof.kind() ?? .Null) != .Object { return .None }
+    let allowed: [str; 7] = ["sessionID", "runtimeGeneration", "contextDigest", "waited", "inboxEmpty", "permissionsEmpty", "formsEmpty"]
+    let iter: std.json.Cursor = proof
+    let count: u64 = 0
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+        let known: bool = for name in allowed {
+            if bytes_equal_text(field.key_raw, name) { break true }
+        } else { false }
+        if !known { return .None }
+    }
+    if count != 7 { return .None }
+    let proof_session = match cursor_string(proof, "sessionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if proof_session != session_id { return .None }
+    let runtime_generation = match cursor_string(proof, "runtimeGeneration") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !bounded_text(runtime_generation, MAX_TEXT) { return .None }
+    let context_digest = match cursor_string(proof, "contextDigest") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let digest = match valid_sha256_text(context_digest) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let flags: [str; 4] = ["waited", "inboxEmpty", "permissionsEmpty", "formsEmpty"]
+    for flag in flags {
+        match cursor_bool(proof, flag) {
+            .Some(value) => if !value { return .None },
+            .None => { return .None }
+        }
+    }
+    .Some(QuiescenceOut {
+        sessionID: proof_session,
+        runtimeGeneration: runtime_generation,
+        contextDigest: digest,
+        waited: true,
+        inboxEmpty: true,
+        permissionsEmpty: true,
+        formsEmpty: true,
+    })
+}
+
+priv fn valid_amount_cursor(found: Option<std.json.Cursor>) -> bool {
+    match found {
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Null => true,
+            .Number => match cursor_as_number(cursor) {
+                .Some(n) => std.f64.is_finite(n) && n >= 0.0,
+                .None => false,
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn cursor_is_null(found: Option<std.json.Cursor>) -> bool {
+    match found {
+        .Some(cursor) => (cursor.kind() ?? .Null) is .Null,
+        .None => true,
+    }
+}
+
+priv fn cursor_number_or_none(found: Option<std.json.Cursor>) -> Option<f64> {
+    match found {
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Null => .None,
+            .Number => cursor_as_number(cursor),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_proposal_text(input: [u8]) -> ParseProposalOutput {
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object {
+        return failed("reconciliation proposal must be an object")
+    }
+    if !cursor_only_fields(root, PROPOSAL_FIELDS) {
+        return failed("reconciliation proposal contains unknown fields")
+    }
+    let receipt_id = match cursor_string(root, "receiptID") { .Some(v) => v, .None => { return failed("receiptID, conversationID, sessionID, and reservationID are required") } }
+    let conversation_id = match cursor_string(root, "conversationID") { .Some(v) => v, .None => { return failed("receiptID, conversationID, sessionID, and reservationID are required") } }
+    let session_id = match cursor_string(root, "sessionID") { .Some(v) => v, .None => { return failed("receiptID, conversationID, sessionID, and reservationID are required") } }
+    let reservation_id = match cursor_string(root, "reservationID") { .Some(v) => v, .None => { return failed("receiptID, conversationID, sessionID, and reservationID are required") } }
+    if !bounded_text(receipt_id, MAX_TEXT) || !bounded_text(conversation_id, MAX_TEXT) ||
+        !bounded_text(session_id, MAX_TEXT) || !bounded_text(reservation_id, MAX_TEXT) {
+        return failed("receiptID, conversationID, sessionID, and reservationID are required")
+    }
+    let origin_text = match cursor_string(root, "originDate") { .Some(v) => v, .None => { return failed("originDate must be a valid UTC date") } }
+    let origin_date = match valid_date_text(origin_text) {
+        .Some(v) => v,
+        .None => { return failed("originDate must be a valid UTC date") }
+    }
+    let usage_field = cursor_field(root, "usageDate")
+    let usage_date: Option<str> = match usage_field {
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Null => .None,
+            .Str => {
+                let raw = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return failed("usageDate must be a valid UTC date or null") } }
+                match valid_date_text(raw) {
+                    .Some(valid) => .Some(valid),
+                    .None => { return failed("usageDate must be a valid UTC date or null") }
+                }
+            },
+            _ => { return failed("usageDate must be a valid UTC date or null") }
+        },
+        .None => { return failed("usageDate must be a valid UTC date or null") }
+    }
+    let ledger_text = match cursor_string(root, "expectedLedgerSnapshotID") { .Some(v) => v, .None => { return failed("both expected snapshots must be SHA-256 digests") } }
+    let ledger_snapshot = match valid_sha256_text(ledger_text) { .Some(v) => v, .None => { return failed("both expected snapshots must be SHA-256 digests") } }
+    let local_text = match cursor_string(root, "expectedLocalSnapshotID") { .Some(v) => v, .None => { return failed("both expected snapshots must be SHA-256 digests") } }
+    let local_snapshot = match valid_sha256_text(local_text) { .Some(v) => v, .None => { return failed("both expected snapshots must be SHA-256 digests") } }
+    let quiescence_digest_text = match cursor_string(root, "quiescenceDigest") { .Some(v) => v, .None => { return failed("quiescenceDigest must be a SHA-256 digest") } }
+    let quiescence_digest = match valid_sha256_text(quiescence_digest_text) { .Some(v) => v, .None => { return failed("quiescenceDigest must be a SHA-256 digest") } }
+    let quiescence_cursor = match cursor_field(root, "quiescence") {
+        .Some(v) => v,
+        .None => { return failed("quiescence proof must match the session and prove all four empty/wait checks") }
+    }
+    let quiescence = match parse_quiescence_cursor(quiescence_cursor, session_id) {
+        .Some(v) => v,
+        .None => { return failed("quiescence proof must match the session and prove all four empty/wait checks") }
+    }
+    let kind = match cursor_string(root, "kind") {
+        .Some(v) => v,
+        .None => { return failed("kind must be observed_actual or acknowledged_unknown") }
+    }
+    if kind != "observed_actual" && kind != "acknowledged_unknown" {
+        return failed("kind must be observed_actual or acknowledged_unknown")
+    }
+    let cost_field = cursor_field(root, "actualCostUSD")
+    let input_field = cursor_field(root, "input")
+    let output_field = cursor_field(root, "output")
+    if !valid_amount_cursor(cost_field) || !valid_amount_cursor(input_field) || !valid_amount_cursor(output_field) {
+        return failed("amount and token fields must be finite nonnegative values or null")
+    }
+    let evidence_reference = match cursor_string(root, "evidenceReference") {
+        .Some(v) => v,
+        .None => { return failed("evidence, operator, approval reference, and evidence digest are required") }
+    }
+    let evidence_sha_text = match cursor_string(root, "evidenceSHA256") {
+        .Some(v) => v,
+        .None => { return failed("evidence, operator, approval reference, and evidence digest are required") }
+    }
+    let evidence_sha = match valid_sha256_text(evidence_sha_text) {
+        .Some(v) => v,
+        .None => { return failed("evidence, operator, approval reference, and evidence digest are required") }
+    }
+    let operator = match cursor_string(root, "operator") {
+        .Some(v) => v,
+        .None => { return failed("evidence, operator, approval reference, and evidence digest are required") }
+    }
+    let approval_reference = match cursor_string(root, "approvalReference") {
+        .Some(v) => v,
+        .None => { return failed("evidence, operator, approval reference, and evidence digest are required") }
+    }
+    if !bounded_text(evidence_reference, MAX_REFERENCE) || !bounded_text(operator, MAX_TEXT) ||
+        !bounded_text(approval_reference, MAX_TEXT) {
+        return failed("evidence, operator, approval reference, and evidence digest are required")
+    }
+    let usage_is_null = usage_date.is_none()
+    let cost_is_null = cursor_is_null(cost_field)
+    let input_is_null = cursor_is_null(input_field)
+    let output_is_null = cursor_is_null(output_field)
+    let assistant_field = cursor_field(root, "assistantMessageID")
+    let assistant_option: Option<str> = match cursor_string(root, "assistantMessageID") {
+        .Some(v) => .Some(v),
+        .None => .None
+    }
+    let accept_field = cursor_field(root, "acceptUnknownRisk")
+    let accept_true = match accept_field {
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Bool => (cursor.as_bool() ?? false),
+            _ => false
+        },
+        .None => false
+    }
+    if kind == "observed_actual" {
+        if usage_is_null || cost_is_null || input_is_null || output_is_null || assistant_option.is_none() {
+            return failed("observed_actual requires measured amounts and assistantMessageID")
+        }
+        match assistant_option.clone() {
+            .Some(text) => if !bounded_text(text, MAX_TEXT) { return failed("observed_actual requires measured amounts and assistantMessageID") },
+            .None => { return failed("observed_actual requires measured amounts and assistantMessageID") }
+        }
+        if accept_field.is_some() {
+            return failed("acceptUnknownRisk is only valid for acknowledged_unknown")
+        }
+    } else {
+        if !usage_is_null || !cost_is_null || !input_is_null || !output_is_null || assistant_field.is_some() || !accept_true {
+            return failed("acknowledged_unknown requires null amounts, no assistant id, and acceptUnknownRisk true")
+        }
+    }
+    let actual_number = cursor_number_or_none(cost_field)
+    let input_number = cursor_number_or_none(input_field)
+    let output_number = cursor_number_or_none(output_field)
+    let accept_out: Option<bool> = if kind == "observed_actual" { .None } else { .Some(true) }
+    ParseProposalOutput {
+        ok: true,
+        error: "",
+        value: ProposalOut {
+            receiptID: receipt_id,
+            conversationID: conversation_id,
+            sessionID: session_id,
+            reservationID: reservation_id,
+            originDate: origin_date,
+            usageDate: usage_date,
+            expectedLedgerSnapshotID: ledger_snapshot,
+            expectedLocalSnapshotID: local_snapshot,
+            quiescence,
+            quiescenceDigest: quiescence_digest,
+            kind,
+            actualCostUSD: actual_number,
+            input: input_number,
+            output: output_number,
+            assistantMessageID: assistant_option,
+            evidenceReference: evidence_reference,
+            evidenceSHA256: evidence_sha,
+            operator,
+            approvalReference: approval_reference,
+            acceptUnknownRisk: accept_out,
+        },
+    }
+}
+
+/// Raw JSON text of one object field, or "null" when absent.
+pub fn raw_field_or_null(cursor: std.json.Cursor, key: str) -> str {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return "null" }
+    }
+    let raw: [u8] = try { found.raw()? } catch { std.json.Bad { .. } => { return "null" } }
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "null" }
+}
+
+pub fn canonical_quiescence_text(input: [u8]) -> str {
+    let cursor = std.json.Cursor.new(input)
+    let out: str = "[[\"sessionID\","
+    out.push(raw_field_or_null(cursor, "sessionID"))
+    out.push("],[\"runtimeGeneration\",")
+    out.push(raw_field_or_null(cursor, "runtimeGeneration"))
+    out.push("],[\"contextDigest\",")
+    out.push(raw_field_or_null(cursor, "contextDigest"))
+    out.push("],[\"waited\",")
+    out.push(raw_field_or_null(cursor, "waited"))
+    out.push("],[\"inboxEmpty\",")
+    out.push(raw_field_or_null(cursor, "inboxEmpty"))
+    out.push("],[\"permissionsEmpty\",")
+    out.push(raw_field_or_null(cursor, "permissionsEmpty"))
+    out.push("],[\"formsEmpty\",")
+    out.push(raw_field_or_null(cursor, "formsEmpty"))
+    out.push("]]")
+    out
+}
+
+pub fn canonical_proposal_text(input: [u8]) -> str {
+    let cursor = std.json.Cursor.new(input)
+    let out: str = "["
+    for i in 0..PROPOSAL_FIELDS.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        out.push(std.json.encode<str>(PROPOSAL_FIELDS[i]))
+        out.push(",")
+        out.push(raw_field_or_null(cursor, PROPOSAL_FIELDS[i]))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+pub fn receipt_key_text(receipt_id: str) -> str {
+    "operator-reconciliation:receipt:${receipt_id}"
+}
+
+pub fn owner_key_text(conversation_id: str, reservation_id: str) -> str {
+    "operator-reconciliation:owner:[${std.json.encode<str>(conversation_id)},${std.json.encode<str>(reservation_id)}]"
+}
+
+pub fn coverage_key_text(conversation_id: str, session_id: str, assistant_message_id: str) -> str {
+    "operator-reconciliation:coverage:[${std.json.encode<str>(conversation_id)},${std.json.encode<str>(session_id)},${std.json.encode<str>(assistant_message_id)}]"
+}
+
+pub fn overlap_key_text(conversation_id: str, session_id: str) -> str {
+    "operator-reconciliation:overlap:[${std.json.encode<str>(conversation_id)},${std.json.encode<str>(session_id)}]"
+}
+
+@export("parse_operator_reconciliation_proposal")
+pub fn wasm_parse_operator_reconciliation_proposal(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_proposal_text(input)
+    write_text(std.json.encode<ParseProposalOutput>(result), mut out)
+}
+
+@export("canonical_operator_quiescence_proof")
+pub fn wasm_canonical_operator_quiescence_proof(input: [u8], mut out: [u8]) -> i32 {
+    write_text(canonical_quiescence_text(input), mut out)
+}
+
+@export("canonical_operator_reconciliation_proposal")
+pub fn wasm_canonical_operator_reconciliation_proposal(input: [u8], mut out: [u8]) -> i32 {
+    write_text(canonical_proposal_text(input), mut out)
+}
+
+@export("operator_receipt_key")
+pub fn wasm_operator_receipt_key(receipt_id: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(receipt_id) { .Some(v) => v, .None => { return -2 } }
+    write_text(receipt_key_text(text), mut out)
+}
+
+@export("operator_owner_key")
+pub fn wasm_operator_owner_key(conversation_id: [u8], reservation_id: [u8], mut out: [u8]) -> i32 {
+    let left = match read_text(conversation_id) { .Some(v) => v, .None => { return -2 } }
+    let right = match read_text(reservation_id) { .Some(v) => v, .None => { return -2 } }
+    write_text(owner_key_text(left, right), mut out)
+}
+
+@export("operator_coverage_key")
+pub fn wasm_operator_coverage_key(conversation_id: [u8], session_id: [u8], assistant_message_id: [u8], mut out: [u8]) -> i32 {
+    let first = match read_text(conversation_id) { .Some(v) => v, .None => { return -2 } }
+    let second = match read_text(session_id) { .Some(v) => v, .None => { return -2 } }
+    let third = match read_text(assistant_message_id) { .Some(v) => v, .None => { return -2 } }
+    write_text(coverage_key_text(first, second, third), mut out)
+}
+
+@export("operator_overlap_warning_key")
+pub fn wasm_operator_overlap_warning_key(conversation_id: [u8], session_id: [u8], mut out: [u8]) -> i32 {
+    let left = match read_text(conversation_id) { .Some(v) => v, .None => { return -2 } }
+    let right = match read_text(session_id) { .Some(v) => v, .None => { return -2 } }
+    write_text(overlap_key_text(left, right), mut out)
+}

@@ -1,0 +1,99 @@
+namespace aboiteau.backend
+
+test "retryable transient failures" {
+    let messages: Vec<str> = [
+        "Step interrupted",
+        "Location plugins did not finish activating",
+        "Service unavailable",
+        "fetch failed",
+        "read ECONNRESET",
+        "upstream timed out",
+        "rate limit exceeded (429)",
+        "502 Bad Gateway",
+        "provider overloaded",
+        "stream was interrupted",
+        "container restarted",
+    ]
+    for message in messages {
+        assert is_retryable_failure(message)
+    }
+}
+
+test "terminal failures stay terminal" {
+    let messages: Vec<str> = [
+        "Insufficient balance. Top up at https://opencode.ai",
+        "401 Unauthorized",
+        "invalid api key",
+        "unknown model: foo/bar",
+        "model does not exist",
+        "content filter triggered",
+        "Invalid request",
+        "maximum context length exceeded",
+        "interrupted by user",
+        "something new happened",
+        "x401 is not a boundary token",
+        "payment required",
+    ]
+    for message in messages {
+        assert !is_retryable_failure(message)
+    }
+    assert contains_word_token("401 unauthorized", "401")
+    assert !contains_word_token("x401", "401")
+    assert !contains_word_token("4010", "401")
+    assert contains_word_token("error 401 ", "401")
+    assert contains_word_token("500", "500")
+    assert !contains_word_token("1500", "500")
+}
+
+test "backoff grows with the attempt and stops at the limit" {
+    assert turn_retry_delay(1.0) == 5_000.0
+    assert turn_retry_delay(2.0) == 15_000.0
+    assert turn_retry_delay(3.0) == 45_000.0
+    assert turn_retry_delay(4.0) == 45_000.0
+    assert turn_retry_delay(0.0) == 5_000.0
+    assert turn_retry_delay(2.5) == 45_000.0
+    assert turn_retry_delay(std.f64.from_bits(0x7ff8000000000000)) == 45_000.0
+    assert TURN_RETRY_LIMIT == 3.0
+}
+
+test "retry reason collapses whitespace and bounds to 240 units" {
+    assert turn_retry_reason("  Step   interrupted \n") == "Step interrupted"
+    assert turn_retry_reason(" \n\t ") == "transient runtime failure"
+    let long = "a".repeat(300)
+    let bounded = turn_retry_reason(long)
+    assert bounded.len() == 240
+    let emoji = "🙂".repeat(200)
+    let bounded_emoji = turn_retry_reason(emoji)
+    assert utf16_length(bounded_emoji) == 240
+}
+
+test "turn retry status projects only matching conversations" {
+    let input = TurnRetryInput {
+        turn_id: .Some("turn-1"),
+        retry: .Some(TurnRetryRecord { turn_id: .Some("turn-1"), attempts: 2.0, next_attempt_at: 5000.0, reason: "Retrying", prompted_at: .None }),
+    }
+    let status = turn_retry_status_value(input)
+    assert status.present && status.attempts == 2.0 && status.limit == 3.0
+    assert status.nextAttemptAt == 5000.0 && status.reason == "Retrying" && !status.prompted
+
+    let prompted = turn_retry_status_value(TurnRetryInput {
+        turn_id: .Some("turn-1"),
+        retry: .Some(TurnRetryRecord { turn_id: .Some("turn-1"), attempts: 1.0, next_attempt_at: 15000.0, reason: "Retrying", prompted_at: .Some(100.0) }),
+    })
+    assert prompted.present && prompted.prompted
+
+    let wrong = turn_retry_status_value(TurnRetryInput {
+        turn_id: .Some("turn-1"),
+        retry: .Some(TurnRetryRecord { turn_id: .Some("turn-2"), attempts: 1.0, next_attempt_at: 15000.0, reason: "Retrying" }),
+    })
+    assert !wrong.present
+
+    let missing_turn = turn_retry_status_value(TurnRetryInput {
+        turn_id: .None,
+        retry: .Some(TurnRetryRecord { turn_id: .Some("turn-1"), attempts: 1.0, next_attempt_at: 15000.0, reason: "Retrying" }),
+    })
+    assert !missing_turn.present
+
+    let no_retry = turn_retry_status_value(TurnRetryInput { turn_id: .Some("turn-1"), retry: .None })
+    assert !no_retry.present
+}

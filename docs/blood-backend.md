@@ -18,7 +18,9 @@ messages) live in `blood/backend/`.
 | `blood/backend/aboiteau_backend.wasm` | Built cdylib, committed so typecheck/tests/deploys work without Blood installed |
 | `scripts/build-blood.ts` | `bun run build:blood`: compiles the package and writes the committed wasm |
 | `scripts/lib/inline-wasm.ts` | Inlines the emitted wasm asset as a `data:` URL for bundlers that embed one JS string (provider-egress probe, packaged workspace host) |
-| `src/blood/backend.ts` | Typed portal: loads the wasm, owns the input/output buffers, exposes one method per Blood export |
+| `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export |
+| `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error |
+| `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -70,13 +72,17 @@ listed decisions are resolved inside Blood.
 | `src/budget.ts` | `budget.blood` | disabled cap ≤ 0, non-finite handling, ceiling at `spent >= cap`, next UTC-midnight + one-minute slack with past guard | none |
 | `src/control-auth.ts` | `control_auth.blood` | length-independent equality, bearer prefix check, lowercase hex encoding | SHA-256 via WebCrypto |
 | `src/conversation-key.ts` | `conversation_key.blood` | `tenant:…:agent:…:branch:` rule, percent decoding with strict UTF-8 validation | `KEY_PATTERN` RegExp constant (consumed by web and routes) |
+| `src/conversation/failure-policy.ts` | `failure_policy.blood` | case-insensitive terminal/retryable pattern classification, word-boundary tokens, retry-reason whitespace collapse and 240-unit bound, retry delay table, retry status projection | `TurnFailure`/`ConversationState` types |
+| `src/conversation/slack-reply-segments.ts` | `slack_reply_segments.blood` | UTF-16 code-unit Markdown segmentation: byte/char limits, line/fence detection, surrogate/CRLF-safe cuts, fence reopening, Slack notification neutralisation, bounded fallback | constants read from Blood; no JS regex or string slicing |
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
+| `src/issue-triage-report.ts` | `issue_triage_report.blood` | triage.json validation (closed keys, priorities, safe paths, line ranges, list limits, exact error messages), section verification, comment rendering, priority mutation variables | host `sources.exists`/`lineCount` lookups and result typing |
 | `src/leases.ts` | `leases.blood` | active lease count, refresh precedence, cap floor of 1, earliest expiry, grant/refusal | discriminated-union projection |
 | `src/messages.ts` | `messages.blood` | zero-allocation Cursor reads; turn start (baseline vs last user), assistant reply assembly, last turn pair, settlement check, tool-activity timestamps, failure extraction and time scoping, failure key; single-pass batched `observeTurnMessages` for the poll path | message types |
 | `src/models.ts` | `models.blood` | cursor-based recommended/first selection, lookup by ref, provider grouping order | `MODEL_CATALOG` data (catalogue JSON cached in TS) |
+| `src/operator-reconciliation.ts` | `operator_reconciliation.blood` | proposal validation (closed field set, dates, SHA-256, quiescence proof, kind rules, exact errors), canonical quiescence/proposal JSON, receipt/owner/coverage/overlap key builders | SHA-256 digests via WebCrypto and typed proposal projection |
 | `src/printable.ts` | `printable.blood` | control-character predicate allowing tab and newline | none |
 | `src/public-git-refs.ts` | `public_git_refs.blood` | pkt-line service header, packet sizes, ref/capabilities/sha grammar, target ref resolution, duplicate/zero ref refusal | HTTP request, response streaming and size cap |
 | `src/queue.ts` | `queue.blood` | capacity bounds/default, retry delay, capacity-rejection text, exported constants | JavaScript `Number()` coercion and `Error` message extraction |
@@ -134,9 +140,9 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-22 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 774090 bytes -> blood/backend/aboiteau_backend.wasm (sha256 307b969af9ecf959e1c9534e583b0017b291cb9e59518265824b2d49dc1cef8c)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=53 executed=0 passed=53 failed=0 skipped=0 refused=0 cached=53` (exit 0)
-- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 53 passed (exit 0)
+- `bun run build:blood` — `built 1062820 bytes -> blood/backend/aboiteau_backend.wasm (sha256 f98c9edc20e46188f1ab3f8044fa9cf09817b2bc750b478b0905ed311b6b0b05)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=76 executed=0 passed=76 failed=0 skipped=0 refused=0 cached=76` (exit 0)
+- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 76 passed (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
@@ -230,10 +236,33 @@ Across the optimization passes (first DOM-based port -> final):
 - 40-message poll path: 4 separate Blood helpers 166.6 us -> 1 batched Blood call 54.3 us
 - 500-message poll path: 4 separate Blood helpers 1954.4 us -> 1 batched Blood call 742.7 us
 
+### Batch of modules added after the boundary fix
+
+Same method (warmed, same process, Blood via wasm vs original TS from `HEAD`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `parseOperatorReconciliationProposal` | 1.461 us | 15.083 us | 10.3x |
+| `canonicalOperatorReconciliationProposal` | 0.731 us | 9.853 us | 13.5x |
+| `canonicalOperatorQuiescenceProof` | 0.197 us | 1.434 us | 7.3x |
+| operator key builders | 0.154 us | 1.179 us | 7.7x |
+| `parseTriage` | 1.096 us | 5.719 us | 5.2x |
+| `verifySections` | 0.142 us | 1.690 us | 11.9x |
+| `renderTriageComment` | 0.789 us | 3.378 us | 4.3x |
+| `shouldSuggest` | 0.009 us | 1.424 us | 161x |
+| `priorityVariables` | 0.055 us | 2.296 us | 42x |
+| `prepareSlackReplySegments` (small) | 0.480 us | 1.585 us | 3.3x |
+| `prepareSlackReplySegments` (fenced ~7 KB) | 14.136 us | 71.770 us | 5.1x |
+| `prepareSlackReplySegments` (wide ~12 KB) | 15.453 us | 125.872 us | 8.2x |
+| `isRetryableTurnFailure` | 0.403 us | 1.109 us | 2.8x |
+| `turnRetryReason` | 0.028 us | 0.431 us | 15.5x |
+| `turnRetryDelay` | 0.008 us | 0.013 us | 1.7x |
+| `turnRetryStatus` | 0.048 us | 1.507 us | 31.5x |
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 774,090 bytes raw, 263,317 bytes gzip.
-- Fresh-process import + instantiation: about 9–16 ms warm (about 49 ms on the
+- `blood/backend/aboiteau_backend.wasm`: 1,062,820 bytes raw, 349,665 bytes gzip.
+- Fresh-process import + instantiation: about 11–12 ms warm (about 49 ms on the
   first cold run measured).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

@@ -103,3 +103,53 @@ pub fn cursor_truthy(cursor: std.json.Cursor) -> bool {
         .Array | .Object => true,
     }
 }
+
+/// JavaScript \\s includes more than ASCII; this covers the code points RegExp treats as whitespace.
+pub fn is_js_whitespace(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// Collapse runs of JavaScript whitespace to one space and trim the ends.
+pub fn collapse_text(text: str) -> str {
+    let out: str = ""
+    let pending: bool = false
+    for c in text.chars() {
+        if is_js_whitespace(c) {
+            if out.len() > 0 { pending = true }
+            continue
+        }
+        if pending {
+            out.push(" ")
+            pending = false
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+/// Byte equality between a raw JSON key slice and text.
+pub fn bytes_equal_text(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// True when every key of the JSON object cursor is in the allowed list.
+pub fn cursor_only_fields(object: std.json.Cursor, allowed: [str]) -> bool {
+    let iter: std.json.Cursor = object
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let known: bool = for name in allowed {
+            if bytes_equal_text(field.key_raw, name) { break true }
+        } else { false }
+        if !known { return false }
+    }
+    true
+}

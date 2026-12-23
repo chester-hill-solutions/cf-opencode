@@ -1,0 +1,235 @@
+namespace aboiteau.backend
+
+// Turn retry classification from src/conversation/failure-policy.ts.
+// Only failures the next attempt can plausibly clear are retryable; credential,
+// billing, model-selection, content-policy and malformed-request failures stay
+// terminal, and an unrecognised message is terminal as well.
+
+pub const TURN_RETRY_LIMIT: f64 = 3.0
+pub const RETRY_DELAY_ONE_MS: f64 = 5_000.0
+pub const RETRY_DELAY_TWO_MS: f64 = 15_000.0
+pub const RETRY_DELAY_LAST_MS: f64 = 45_000.0
+
+@derive(std.Json)
+pub struct TurnRetryRecord {
+    @std.Json(rename: "turnID") turn_id: Option<str> = .None
+    attempts: f64 = 0.0
+    @std.Json(rename: "nextAttemptAt") next_attempt_at: f64 = 0.0
+    reason: str = ""
+    @std.Json(rename: "promptedAt") prompted_at: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct TurnRetryInput {
+    @std.Json(rename: "turnID") turn_id: Option<str> = .None
+    @std.Json(rename: "turnRetry") retry: Option<TurnRetryRecord> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnRetryStatusOut {
+    present: bool
+    attempts: f64
+    limit: f64
+    nextAttemptAt: f64
+    reason: str
+    prompted: bool
+}
+
+
+priv fn is_word_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Matches the RegExp \b<token>\b test on lowercased text.
+pub fn contains_word_token(lower: str, token: str) -> bool {
+    if token.len() == 0 { return false }
+    let from: u64 = 0
+    loop {
+        let at: Option<u64> = try { .Some(lower.find_from(token, from)?) } catch { NotFound {} => .None }
+        let index = match at {
+            .Some(v) => v,
+            .None => break
+        }
+        let before_ok = index == 0 || !is_word_char(lower.byte(index - 1))
+        let after = index + token.len()
+        let after_ok = after >= lower.len() || !is_word_char(lower.byte(after))
+        if before_ok && after_ok { return true }
+        from = index + 1
+    }
+    false
+}
+
+priv fn has_model_unavailable(lower: str) -> bool {
+    if lower.contains("unknown model") || lower.contains("no such model") { return true }
+    for line in lower.split("\n") {
+        if line.contains("model ") {
+            if line.contains("not found") || line.contains("not available") ||
+                line.contains("does not exist") || line.contains("unknown") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when the message matches any TERMINAL pattern.
+pub fn is_terminal_message(lower: str) -> bool {
+    if lower.contains("insufficient") || lower.contains("billing") ||
+        lower.contains("credit") || lower.contains("payment") || lower.contains("quota") {
+        return true
+    }
+    if lower.contains("unauthorized") || lower.contains("unauthorised") ||
+        lower.contains("forbidden") || lower.contains("invalid api key") ||
+        lower.contains("authentication") || lower.contains("credential") {
+        return true
+    }
+    if contains_word_token(lower, "401") || contains_word_token(lower, "403") { return true }
+    if lower.contains("content-filter") || lower.contains("content filter") ||
+        lower.contains("safety") || lower.contains("refus") {
+        return true
+    }
+    if lower.contains("invalid request") || contains_word_token(lower, "400") { return true }
+    if lower.contains("context length") || lower.contains("context window") ||
+        lower.contains("token limit") || lower.contains("maximum context") {
+        return true
+    }
+    if has_model_unavailable(lower) { return true }
+    if lower.contains("cancelled by user") || lower.contains("stopped by user") ||
+        lower.contains("interrupted by user") {
+        return true
+    }
+    false
+}
+
+/// True when the message matches any RETRYABLE pattern.
+pub fn is_retryable_message(lower: str) -> bool {
+    if lower.contains("step interrupted") { return true }
+    if lower.contains("plugin did not finish activating") || lower.contains("plugins did not finish activating") ||
+        lower.contains("failed to reload plugins") {
+        return true
+    }
+    if lower.contains("temporarily unavailable") || lower.contains("service unavailable") ||
+        lower.contains("try again") || lower.contains("retry") {
+        return true
+    }
+    if lower.contains("transport") || lower.contains("network") ||
+        lower.contains("fetch failed") || lower.contains("socket hang up") {
+        return true
+    }
+    if lower.contains("econnreset") || lower.contains("econnrefused") ||
+        lower.contains("etimedout") || lower.contains("epipe") {
+        return true
+    }
+    if lower.contains("timedout") || lower.contains("timeout") ||
+        lower.contains("time out") || lower.contains("timed out") {
+        return true
+    }
+    if lower.contains("ratelimit") || lower.contains("rate limit") ||
+        lower.contains("rate_limit") || lower.contains("rate-limit") ||
+        lower.contains("too many requests") || contains_word_token(lower, "429") {
+        return true
+    }
+    if contains_word_token(lower, "500") || contains_word_token(lower, "502") ||
+        contains_word_token(lower, "503") || contains_word_token(lower, "504") {
+        return true
+    }
+    if lower.contains("overloaded") || lower.contains("capacity") { return true }
+    if lower.contains("stream interrupted") || lower.contains("stream was interrupted") ||
+        lower.contains("incomplete-stream") || lower.contains("incomplete stream") ||
+        lower.contains("incompletestream") {
+        return true
+    }
+    if lower.contains("container restart") || lower.contains("container recycl") ||
+        lower.contains("container stopped") || lower.contains("runtime restarted") ||
+        lower.contains("runtime upgrade") {
+        return true
+    }
+    lower.contains("aborted")
+}
+
+/// True only when no terminal pattern matches and some retryable pattern does.
+pub fn is_retryable_failure(message: str) -> bool {
+    let lower = std.text.lower(message)
+    if is_terminal_message(lower) { return false }
+    is_retryable_message(lower)
+}
+
+/// Collapse whitespace, trim, take at most 240 UTF-16 code units, fallback if empty.
+pub fn turn_retry_reason(message: str) -> str {
+    let out: str = ""
+    let pending_space: bool = false
+    let total: u64 = 0
+    for c in message.chars() {
+        if is_js_whitespace(c) {
+            if out.len() > 0 { pending_space = true }
+            continue
+        }
+        if total >= 240 { break }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+            total += 1
+            if total >= 240 { break }
+        }
+        let units: u64 = if c > 0xFFFF { 2 } else { 1 }
+        if total + units > 240 { break }
+        out.push_scalar(c)
+        total += units
+    }
+    if out.len() == 0 { "transient runtime failure" } else { out }
+}
+
+/// Backoff: 5s, 15s, 45s, capped at the last value for every attempt.
+pub fn turn_retry_delay(attempt: f64) -> f64 {
+    let raw = attempt - 1.0
+    if raw != raw { return RETRY_DELAY_LAST_MS }
+    let clamped = if raw < 0.0 { 0.0 } else if raw > 2.0 { 2.0 } else { raw }
+    if clamped == 0.0 { RETRY_DELAY_ONE_MS }
+    else if clamped == 1.0 { RETRY_DELAY_TWO_MS }
+    else { RETRY_DELAY_LAST_MS }
+}
+
+pub fn turn_retry_status_value(input: TurnRetryInput) -> TurnRetryStatusOut {
+    let absent = TurnRetryStatusOut { present: false, attempts: 0.0, limit: TURN_RETRY_LIMIT,
+        nextAttemptAt: 0.0, reason: "", prompted: false }
+    let retry = match input.retry {
+        .Some(value) => value,
+        .None => { return absent }
+    }
+    if retry.turn_id != input.turn_id { return absent }
+    TurnRetryStatusOut {
+        present: true,
+        attempts: retry.attempts,
+        limit: TURN_RETRY_LIMIT,
+        nextAttemptAt: retry.next_attempt_at,
+        reason: retry.reason,
+        prompted: retry.prompted_at.is_some(),
+    }
+}
+
+@export("turn_retry_limit")
+pub fn wasm_turn_retry_limit() -> f64 { TURN_RETRY_LIMIT }
+
+@export("turn_retry_delay")
+pub fn wasm_turn_retry_delay(attempt: f64) -> f64 { turn_retry_delay(attempt) }
+
+@export("turn_retry_reason")
+pub fn wasm_turn_retry_reason(message: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(message) { .Some(t) => t, .None => { return -2 } }
+    write_text(turn_retry_reason(text), mut out)
+}
+
+@export("is_retryable_turn_failure")
+pub fn wasm_is_retryable_turn_failure(message: [u8]) -> bool {
+    let text = match read_text(message) { .Some(t) => t, .None => { return false } }
+    is_retryable_failure(text)
+}
+
+@export("turn_retry_status")
+pub fn wasm_turn_retry_status(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TurnRetryInput = try { std.json.decode_bytes<TurnRetryInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = turn_retry_status_value(parsed)
+    write_text(std.json.encode<TurnRetryStatusOut>(result), mut out)
+}

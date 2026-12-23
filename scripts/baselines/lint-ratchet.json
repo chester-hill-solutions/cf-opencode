@@ -477,8 +477,6 @@
       "src/index.ts:complexity:Async function 'healthCheck' has a complexity of 15. Maximum allowed is 10.#1",
       "src/onboarding.ts:complexity:Function 'isOnboardingProxyPath' has a complexity of 23. Maximum allowed is 10.#1",
       "src/opencode-key-validation.ts:complexity:Async arrow function has a complexity of 17. Maximum allowed is 10.#1",
-      "src/operator-reconciliation.ts:complexity:Function 'parseOperatorReconciliationProposal' has a complexity of 35. Maximum allowed is 10.#1",
-      "src/operator-reconciliation.ts:complexity:Function 'parseQuiescenceProof' has a complexity of 13. Maximum allowed is 10.#1",
       "src/provider-egress.ts:complexity:Async function 'proxyProviderRequest' has a complexity of 15. Maximum allowed is 10.#1",
       "src/recovery.ts:complexity:Async function 'recoverySnapshotID' has a complexity of 13. Maximum allowed is 10.#1",
       "src/recovery.ts:complexity:Function 'classifyRecovery' has a complexity of 81. Maximum allowed is 10.#1",

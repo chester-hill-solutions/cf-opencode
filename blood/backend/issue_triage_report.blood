@@ -1,0 +1,629 @@
+namespace aboiteau.backend
+
+// Pure half of the ticket-intake publisher (src/issue-triage-report.ts):
+// strict validation of triage.json, section verification, the deterministic
+// comment and the Priority mutation variables.
+
+pub const TRIAGE_MARKER: str = "<!-- issue-triage:v1 -->"
+pub const SUMMARY_LIMIT: u64 = 400
+pub const PRIORITY_REASON_LIMIT: u64 = 280
+pub const NEXT_STEP_LIMIT: u64 = 400
+pub const LIST_ITEM_LIMIT: u64 = 300
+pub const WHY_LIMIT: u64 = 240
+pub const MISSING_INFO_LIMIT: u64 = 8
+pub const QUESTIONS_LIMIT: u64 = 6
+pub const CODE_SECTIONS_LIMIT: u64 = 10
+pub const TOP_LEVEL_KEYS: [str; 8] = ["summary", "priority", "priorityConfidence", "priorityReason", "missingInfo", "questions", "codeSections", "nextStep"]
+pub const SECTION_KEYS: [str; 3] = ["path", "lines", "why"]
+pub const PRIORITIES: [str; 4] = ["Urgent", "High", "Medium", "Low"]
+pub const CONFIDENCES: [str; 3] = ["high", "medium", "low"]
+pub const MAX_TRIAGE_BYTES: u64 = 8192
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TriageSectionOut {
+    path: str
+    lines: Option<str> = .None
+    why: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TriageOut {
+    summary: str
+    priority: Option<str>
+    priorityConfidence: str
+    priorityReason: str
+    missingInfo: Vec<str>
+    questions: Vec<str>
+    codeSections: Vec<TriageSectionOut>
+    nextStep: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TriageParseOut {
+    ok: bool
+    error: str
+    triage: TriageOut
+}
+
+@derive(std.Json, Copy)
+pub struct SectionLookup {
+    exists: bool
+    lineCount: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct VerifyInput {
+    sections: Vec<TriageSectionOut>
+    lookups: Vec<SectionLookup>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VerifyOutput {
+    kept: Vec<TriageSectionOut>
+    dropped: Vec<TriageSectionOut>
+}
+
+@derive(std.Json)
+pub struct RenderInput {
+    triage: TriageOut
+    repository: str
+    ref: str
+    priorityOutcome: str = "unset"
+}
+
+@derive(std.Json)
+pub struct PriorityVariablesInput {
+    issueID: str
+    fieldID: str
+    optionID: str
+    triage: TriageOut
+    suggest: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PriorityIssueField {
+    fieldId: str
+    singleSelectOptionId: str
+    confidence: str
+    rationale: str
+    suggest: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PriorityVariablesBody {
+    issueId: str
+    issueField: PriorityIssueField
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PriorityVariablesOut {
+    input: PriorityVariablesBody
+}
+
+pub struct ReadText {
+    code: i32
+    text: str
+}
+
+priv fn empty_triage() -> TriageOut {
+    TriageOut {
+        summary: "", priority: .None, priorityConfidence: "", priorityReason: "",
+        missingInfo: [], questions: [], codeSections: [], nextStep: "",
+    }
+}
+
+priv fn triage_failed(message: str) -> TriageParseOut {
+    TriageParseOut { ok: false, error: message.clone(), triage: empty_triage() }
+}
+
+priv fn read_text_from_option(candidate: Option<str>, max: u64) -> ReadText {
+    let raw = match candidate {
+        .Some(v) => v,
+        .None => { return ReadText { code: 1, text: "" } }
+    }
+    let text = collapse_text(raw)
+    if utf16_length(text) == 0 { return ReadText { code: 2, text: "" } }
+    if utf16_length(text) > max { return ReadText { code: 3, text } }
+    ReadText { code: 0, text }
+}
+
+priv fn read_text_error(code: i32, field: str, max: u64) -> str {
+    if code == 1 { return "${field} must be a string" }
+    if code == 2 { return "${field} must not be empty" }
+    "${field} must be ${format_number(max.to_f64())} characters or fewer"
+}
+
+priv fn read_cursor_text(cursor: std.json.Cursor, key: str, max: u64) -> ReadText {
+    read_text_from_option(cursor_string(cursor, key), max)
+}
+
+/// Matches ^[A-Za-z0-9._$+-]+(?:/[A-Za-z0-9._$+-]+)*$
+priv fn safe_repo_path(path: str) -> bool {
+    if path.len() == 0 { return false }
+    let segment_start: u64 = 0
+    for i in 0..=path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i == segment_start { return false }
+            segment_start = i + 1
+        } else {
+            let c = path.byte(i)
+            let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '$' || c == '+' || c == '-'
+            if !allowed { return false }
+        }
+    }
+    true
+}
+
+priv fn is_line_range(lines: str) -> bool {
+    if lines.len() == 0 { return false }
+    let digits_seen: u64 = 0
+    let dashes: u64 = 0
+    for i in 0..lines.len() {
+        let c = lines.byte(i)
+        if c >= '0' && c <= '9' {
+            digits_seen += 1
+        } else if c == '-' {
+            if digits_seen == 0 || dashes > 0 { return false }
+            dashes += 1
+            digits_seen = 0
+        } else {
+            return false
+        }
+    }
+    digits_seen > 0
+}
+
+priv fn bytes_equal_text_local(bytes: [u8], text: str) -> bool {
+    bytes_equal_text(bytes, text)
+}
+
+pub struct SectionRead {
+    ok: bool
+    error: str
+    section: TriageSectionOut
+}
+
+priv fn read_section(item: std.json.Cursor, index: u64) -> SectionRead {
+    let label = "codeSections[${format_number(index.to_f64())}]"
+    let blank = SectionRead { ok: false, error: "", section: TriageSectionOut { path: "", lines: .None, why: "" } }
+    if (item.kind() ?? .Null) != .Object {
+        return SectionRead { ok: false, error: "${label} must be an object", section: blank.section }
+    }
+    // Unknown keys are rejected before any field is read.
+    let iter: std.json.Cursor = item
+    loop {
+        let field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let known = bytes_equal_text(field.key_raw, "path") ||
+            bytes_equal_text(field.key_raw, "lines") || bytes_equal_text(field.key_raw, "why")
+        if !known {
+            let key = try { std.text.from_utf8_slice(field.key_raw)? } catch { std.Malformed { .. } => "?" }
+            return SectionRead { ok: false, error: "${label} has unknown key \"${key}\"", section: blank.section }
+        }
+    }
+    let path_read = read_cursor_text(item, "path", 300)
+    if path_read.code != 0 {
+        return SectionRead { ok: false, error: read_text_error(path_read.code, "${label}.path", 300), section: blank.section }
+    }
+    let path = path_read.text
+    if path.starts_with("/") || path.contains("..") || !safe_repo_path(path) {
+        return SectionRead { ok: false, error: "${label}.path must be a repository-relative path", section: blank.section }
+    }
+    let lines: Option<str> = .None
+    let lines_field = cursor_field(item, "lines")
+    match lines_field {
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Null => {},
+            .Str => {
+                let text = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return SectionRead { ok: false, error: "${label}.lines must be a string", section: blank.section } } }
+                let read = read_text_from_option(.Some(text), 20)
+                if read.code != 0 {
+                    return SectionRead { ok: false, error: read_text_error(read.code, "${label}.lines", 20), section: blank.section }
+                }
+                if !is_line_range(read.text) {
+                    return SectionRead { ok: false, error: "${label}.lines must look like \"12\" or \"12-48\"", section: blank.section }
+                }
+                lines = .Some(read.text)
+            },
+            _ => { return SectionRead { ok: false, error: "${label}.lines must be a string", section: blank.section } }
+        },
+        .None => {}
+    }
+    let why_read = read_cursor_text(item, "why", WHY_LIMIT)
+    if why_read.code != 0 {
+        return SectionRead { ok: false, error: read_text_error(why_read.code, "${label}.why", WHY_LIMIT), section: blank.section }
+    }
+    SectionRead {
+        ok: true,
+        error: "",
+        section: TriageSectionOut { path, lines, why: why_read.text },
+    }
+}
+
+pub struct ListRead {
+    ok: bool
+    error: str
+    items: Vec<str>
+}
+
+priv fn read_string_list(source: std.json.Cursor, key: str, field: str, max_items: u64) -> ListRead {
+    let field_cursor = cursor_field(source, key)
+    let cursor = match field_cursor {
+        .None => { return ListRead { ok: true, error: "", items: [] } },
+        .Some(c) => {
+            if (c.kind() ?? .Null) is .Null {
+                return ListRead { ok: true, error: "", items: [] }
+            }
+            c
+        }
+    }
+    if (cursor.kind() ?? .Null) != .Array {
+        return ListRead { ok: false, error: "${field} must be an array", items: [] }
+    }
+    let count: u64 = 0
+    let counter: std.json.Cursor = cursor
+    loop {
+        let item = counter.next_elem() ?? .None
+        if item is .None { break }
+        count += 1
+    }
+    if count > max_items {
+        return ListRead { ok: false, error: "${field} must hold ${format_number(max_items.to_f64())} items or fewer", items: [] }
+    }
+    let items: Vec<str> = []
+    let iter: std.json.Cursor = cursor
+    let index: u64 = 0
+    loop {
+        let element = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let item_field = "${field}[${format_number(index.to_f64())}]"
+        let text_option: Option<str> = match element.kind() ?? .Null {
+            .Str => try { .Some(element.as_str()?) } catch { std.json.Bad { .. } => .None },
+            _ => .None
+        }
+        let read = read_text_from_option(text_option, LIST_ITEM_LIMIT)
+        if read.code != 0 {
+            return ListRead { ok: false, error: read_text_error(read.code, item_field, LIST_ITEM_LIMIT), items: [] }
+        }
+        items.push(read.text)
+        index += 1
+    }
+    ListRead { ok: true, error: "", items }
+}
+
+pub struct SectionListRead {
+    ok: bool
+    error: str
+    sections: Vec<TriageSectionOut>
+}
+
+priv fn read_code_sections(source: std.json.Cursor) -> SectionListRead {
+    let field_cursor = cursor_field(source, "codeSections")
+    let cursor = match field_cursor {
+        .None => { return SectionListRead { ok: true, error: "", sections: [] } },
+        .Some(c) => {
+            if (c.kind() ?? .Null) is .Null {
+                return SectionListRead { ok: true, error: "", sections: [] }
+            }
+            c
+        }
+    }
+    if (cursor.kind() ?? .Null) != .Array {
+        return SectionListRead { ok: false, error: "codeSections must be an array", sections: [] }
+    }
+    let count: u64 = 0
+    let counter: std.json.Cursor = cursor
+    loop {
+        let item = counter.next_elem() ?? .None
+        if item is .None { break }
+        count += 1
+    }
+    if count > CODE_SECTIONS_LIMIT {
+        return SectionListRead { ok: false, error: "codeSections must hold 10 items or fewer", sections: [] }
+    }
+    let sections: Vec<TriageSectionOut> = []
+    let iter: std.json.Cursor = cursor
+    let index: u64 = 0
+    loop {
+        let element = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let read = read_section(element, index)
+        if !read.ok {
+            return SectionListRead { ok: false, error: read.error, sections: [] }
+        }
+        sections.push(read.section)
+        index += 1
+    }
+    SectionListRead { ok: true, error: "", sections }
+}
+
+/// Parse and validate the triage JSON text. The byte limit is checked before parsing.
+pub fn parse_triage_text(text: [u8]) -> TriageParseOut {
+    if text.len() > MAX_TRIAGE_BYTES {
+        return triage_failed("issue-triage: triage.json must be 8 KB or fewer")
+    }
+    let root = std.json.Cursor.new(text)
+    let kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { std.json.Bad { .. } => .None }
+    match kind {
+        .None => { return triage_failed("issue-triage: invalid triage") },
+        .Some(actual) => {
+            if actual == .Null { return triage_failed("issue-triage: triage must be an object") }
+            if actual != .Object { return triage_failed("issue-triage: triage must be an object") }
+        }
+    }
+    if !cursor_only_fields(root, TOP_LEVEL_KEYS) {
+        return triage_failed("issue-triage: triage has an unknown key")
+    }
+    // Priority is read first, matching the original validation order.
+    let priority: Option<str> = match cursor_field(root, "priority") {
+        .None => .None,
+        .Some(cursor) => match cursor.kind() ?? .Null {
+            .Null => .None,
+            .Str => {
+                let value = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return triage_failed("priority must be one of Urgent, High, Medium, Low or null") } }
+                if value != "Urgent" && value != "High" && value != "Medium" && value != "Low" {
+                    return triage_failed("priority must be one of Urgent, High, Medium, Low or null")
+                }
+                .Some(value)
+            },
+            _ => { return triage_failed("priority must be one of Urgent, High, Medium, Low or null") }
+        }
+    }
+    let confidence = match cursor_string(root, "priorityConfidence") {
+        .Some(v) => v,
+        .None => { return triage_failed("priorityConfidence must be one of high, medium, low") }
+    }
+    if confidence != "high" && confidence != "medium" && confidence != "low" {
+        return triage_failed("priorityConfidence must be one of high, medium, low")
+    }
+    let summary_read = read_cursor_text(root, "summary", SUMMARY_LIMIT)
+    if summary_read.code != 0 {
+        return triage_failed(read_text_error(summary_read.code, "summary", SUMMARY_LIMIT))
+    }
+    let reason_read = read_cursor_text(root, "priorityReason", PRIORITY_REASON_LIMIT)
+    if reason_read.code != 0 {
+        return triage_failed(read_text_error(reason_read.code, "priorityReason", PRIORITY_REASON_LIMIT))
+    }
+    let missing_read = read_string_list(root, "missingInfo", "missingInfo", MISSING_INFO_LIMIT)
+    if !missing_read.ok { return triage_failed(missing_read.error) }
+    let questions_read = read_string_list(root, "questions", "questions", QUESTIONS_LIMIT)
+    if !questions_read.ok { return triage_failed(questions_read.error) }
+    let sections_read = read_code_sections(root)
+    if !sections_read.ok { return triage_failed(sections_read.error) }
+    let next_step_read = read_cursor_text(root, "nextStep", NEXT_STEP_LIMIT)
+    if next_step_read.code != 0 {
+        return triage_failed(read_text_error(next_step_read.code, "nextStep", NEXT_STEP_LIMIT))
+    }
+    TriageParseOut {
+        ok: true,
+        error: "",
+        triage: TriageOut {
+            summary: summary_read.text,
+            priority,
+            priorityConfidence: confidence,
+            priorityReason: reason_read.text,
+            missingInfo: missing_read.items,
+            questions: questions_read.items,
+            codeSections: sections_read.sections,
+            nextStep: next_step_read.text,
+        },
+    }
+}
+
+pub fn parse_digits_number(text: str) -> Option<f64> {
+    if text.len() == 0 { return .None }
+    let acc: f64 = 0.0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10.0 + (c - '0').to_f64()
+    }
+    .Some(acc)
+}
+
+/// True when a "start" or "start-end" range is outside 1..=total.
+pub fn invalid_range(lines: str, total: f64) -> bool {
+    let dash: i64 = -1
+    for i in 0..lines.len() {
+        if lines.byte(i) == '-' {
+            dash = i.to_i64()
+            break
+        }
+    }
+    let start_text = if dash >= 0 { lines[0..dash.to_u64()] } else { lines }
+    let start = parse_digits_number(start_text)
+    let end = if dash >= 0 {
+        parse_digits_number(lines[dash.to_u64() + 1..lines.len()])
+    } else {
+        start
+    }
+    let first = match start { .Some(v) => v, .None => { return true } }
+    let last = match end { .Some(v) => v, .None => { return true } }
+    if !std.f64.is_finite(first) || !std.f64.is_finite(last) { return true }
+    total < 1.0 || first < 1.0 || first > total || last > total || first > last
+}
+
+/// Drop a path that is not in the cited commit, and clear a range past the file end.
+pub fn verify_sections_value(input: VerifyInput) -> VerifyOutput {
+    let kept: Vec<TriageSectionOut> = []
+    let dropped: Vec<TriageSectionOut> = []
+    for i in 0..input.sections.len() {
+        let section = input.sections[i].clone()
+        let lookup = if i < input.lookups.len() { input.lookups[i] } else { SectionLookup { exists: false } }
+        if !lookup.exists {
+            dropped.push(section)
+            continue
+        }
+        let clear_lines = match section.lines {
+            .Some(lines) => match lookup.lineCount {
+                .Some(total) => invalid_range(lines, total),
+                .None => false,
+            },
+            .None => false,
+        }
+        if clear_lines {
+            kept.push(TriageSectionOut { path: section.path, lines: .None, why: section.why })
+        } else {
+            kept.push(section)
+        }
+    }
+    VerifyOutput { kept, dropped }
+}
+
+/// A low-confidence priority is stored as a suggestion, not applied silently.
+pub fn should_suggest_value(triage: TriageOut) -> bool {
+    triage.priority.is_some() && triage.priorityConfidence == "low"
+}
+
+priv fn replace_first_hyphen(lines: str) -> str {
+    for i in 0..lines.len() {
+        if lines.byte(i) == '-' {
+            return "${lines[0..i]}-L${lines[i + 1..lines.len()]}"
+        }
+    }
+    lines.clone()
+}
+
+/// Build the issue comment. Empty sections are omitted, never rendered blank.
+pub fn render_triage_comment(input: RenderInput) -> str {
+    let triage = input.triage
+    let lines: Vec<str> = []
+    lines.push(TRIAGE_MARKER.clone())
+    lines.push("## Triage")
+    lines.push("")
+    lines.push("**Summary** ${triage.summary}")
+    lines.push("")
+    match triage.priority {
+        .Some(priority) => {
+            let confidence = "(confidence: ${triage.priorityConfidence})"
+            let outcome = input.priorityOutcome
+            let verdict: str = if outcome == "failed" {
+                "**Priority** `${priority}` ${confidence} — the field write failed; apply it by hand."
+            } else if outcome == "suggested" {
+                "**Priority suggestion** `${priority}` ${confidence} — left for a human to apply."
+            } else if outcome == "set" {
+                "**Priority** `${priority}` ${confidence} — set on the Priority field."
+            } else {
+                "**Priority** `${priority}` ${confidence} — not written."
+            }
+            lines.push(verdict)
+            lines.push("")
+            lines.push(triage.priorityReason.clone())
+            lines.push("")
+        },
+        .None => {
+            lines.push("**Priority** not set — the issue does not carry enough information to judge impact.")
+            lines.push("")
+            lines.push(triage.priorityReason.clone())
+            lines.push("")
+        },
+    }
+    if triage.missingInfo.len() > 0 {
+        lines.push("### Missing information")
+        lines.push("")
+        for item in triage.missingInfo {
+            lines.push("- ${item}")
+        }
+        lines.push("")
+    }
+    if triage.questions.len() > 0 {
+        lines.push("### Questions for the reporter")
+        lines.push("")
+        for i in 0..triage.questions.len() {
+            lines.push("${format_number((i + 1).to_f64())}. ${triage.questions[i]}")
+        }
+        lines.push("")
+    }
+    if triage.codeSections.len() > 0 {
+        lines.push("### Relevant code")
+        lines.push("")
+        for section in triage.codeSections {
+            let anchor: str = match section.lines {
+                .Some(text) => "#L${replace_first_hyphen(text)}",
+                .None => ""
+            }
+            let url = "${input.repository}/blob/${input.ref}/${section.path}${anchor}"
+            let label: str = match section.lines {
+                .Some(text) => "${section.path}:${text}",
+                .None => section.path.clone()
+            }
+            lines.push("- [`${label}`](${url}) — ${section.why}")
+        }
+        lines.push("")
+    }
+    lines.push("### Suggested next step")
+    lines.push("")
+    lines.push(triage.nextStep.clone())
+    lines.push("")
+    lines.push("<sub>Automated triage. Add the <code>skip-triage</code> label to opt out of re-runs.</sub>")
+    let joined = std.text.join(lines, "\n")
+    let end = joined.len()
+    while end > 0 {
+        let c = joined.byte(end - 1)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { end -= 1 } else { break }
+    }
+    "${joined[0..end].clone()}\n"
+}
+
+/// Build the updateIssueFieldValue input the Action uses.
+pub fn priority_variables_value(input: PriorityVariablesInput) -> PriorityVariablesOut {
+    PriorityVariablesOut {
+        input: PriorityVariablesBody {
+            issueId: input.issueID.clone(),
+            issueField: PriorityIssueField {
+                fieldId: input.fieldID.clone(),
+                singleSelectOptionId: input.optionID.clone(),
+                confidence: std.text.ascii_upper_str(input.triage.priorityConfidence),
+                rationale: input.triage.priorityReason.clone(),
+                suggest: input.suggest,
+            },
+        },
+    }
+}
+
+@export("parse_triage")
+pub fn wasm_parse_triage(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_triage_text(input)
+    write_text(std.json.encode<TriageParseOut>(result), mut out)
+}
+
+@export("verify_triage_sections")
+pub fn wasm_verify_triage_sections(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: VerifyInput = try { std.json.decode_bytes<VerifyInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = verify_sections_value(parsed)
+    write_text(std.json.encode<VerifyOutput>(result), mut out)
+}
+
+@export("should_suggest")
+pub fn wasm_should_suggest(input: [u8]) -> bool {
+    let triage: TriageOut = try { std.json.decode_bytes<TriageOut>(input)? } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    should_suggest_value(triage)
+}
+
+@export("render_triage_comment")
+pub fn wasm_render_triage_comment(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: RenderInput = try { std.json.decode_bytes<RenderInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(render_triage_comment(parsed), mut out)
+}
+
+@export("priority_variables")
+pub fn wasm_priority_variables(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: PriorityVariablesInput = try { std.json.decode_bytes<PriorityVariablesInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = priority_variables_value(parsed)
+    write_text(std.json.encode<PriorityVariablesOut>(result), mut out)
+}
