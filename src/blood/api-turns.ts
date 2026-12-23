@@ -230,6 +230,23 @@ export const turnsBackend = {
   defaultPollSeconds(): number {
     return wasm.default_poll_seconds()
   },
+  defaultSettings<T>(env: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.default_settings(pointer, length, out, outLength), jsonForBlood(env))
+    return JSON.parse(raw) as T
+  },
+  defaultAllow(): string[] {
+    const raw = callOut((out, outLength) => wasm.default_allow(out, outLength))
+    return JSON.parse(raw) as string[]
+  },
+  defaultAsk(): string[] {
+    const raw = callOut((out, outLength) => wasm.default_ask(out, outLength))
+    return JSON.parse(raw) as string[]
+  },
+  defaultDeny(): string[] {
+    const raw = callOut((out, outLength) => wasm.default_deny(out, outLength))
+    return JSON.parse(raw) as string[]
+  },
   catalogSlot(operation: string): string {
     return callText((pointer, length, out, outLength) =>
       wasm.catalog_slot(pointer, length, out, outLength), operation)
@@ -700,5 +717,31 @@ export const turnsBackend = {
     const raw = callText((pointer, length, out, outLength) =>
       wasm.turn_list_view(pointer, length, now, out, outLength), jsonForBlood(state))
     return JSON.parse(raw) as T
+  },
+  sameRun(left: unknown, right: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.same_run(pointer, length, out, outLength), jsonForBlood({ left, right }))
+    return JSON.parse(raw) === true
+  },
+  branchTargets<T>(grant: unknown): { ok: boolean; error: string; value: T | null } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.branch_targets(pointer, length, out, outLength), jsonForBlood(grant))
+    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+  },
+  branchScope<T>(grant: unknown): { ok: boolean; error: string; value: T | null } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.branch_scope(pointer, length, out, outLength), jsonForBlood(grant))
+    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+  },
+  branchBearerToken(authorization: string | null): string | null {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.branch_bearer_token(pointer, length, out, outLength), jsonForBlood(authorization))
+    return (JSON.parse(raw) as { token: string | null }).token
+  },
+  branchTokenAllowed(authorization: string | null, apiToken: string | null, mcpToken: string | null): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.branch_token_allowed(pointer, length, out, outLength),
+    jsonForBlood({ authorization, apiToken, mcpToken }))
+    return JSON.parse(raw) === true
   },
 }

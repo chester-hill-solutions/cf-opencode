@@ -203,6 +203,28 @@ export interface BloodExports {
   slack_parse_command(input: number, length: number, out: number, outLength: number): number
   slack_format_session_list(input: number, length: number, out: number, outLength: number): number
   slack_resolve_session_choice(input: number, length: number, out: number, outLength: number): number
+  decode_slack_command_entities(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_command_entry(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_command_request_input(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_command_request_id(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_discard_request_id(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_publish_request_id(input: number, length: number, out: number, outLength: number): number
+  describe_workspace_profile(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_status_reply(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_retention_reply(input: number, length: number, out: number, outLength: number): number
+  parse_slack_workspace_command(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_publish_control_kind(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_discard_reply(input: number, length: number, out: number, outLength: number): number
+  parse_slack_repo_command(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_repo_reply(input: number, length: number, out: number, outLength: number): number
+  parse_slack_check_command(input: number, length: number, out: number, outLength: number): number
+  parse_slack_publication(input: number, length: number, out: number, outLength: number): number
+  describe_publication_reply(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_publish_status_reply(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_publish_preview_reply(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_publish_now_reply(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_profile_response(input: number, length: number, out: number, outLength: number): number
+  slack_workspace_message(input: number, length: number, out: number, outLength: number): number
   is_work_turn(conversation: number, conversationLength: number, turnId: number, turnIdLength: number): number
   work_turn_path(conversation: number, conversationLength: number, turnId: number, turnIdLength: number, out: number, outLength: number): number
   work_turn_protocol_valid(protocol: number, protocolLength: number): number
@@ -236,6 +258,10 @@ export interface BloodExports {
   max_permission_patterns(): number
   max_pattern_length(): number
   default_poll_seconds(): number
+  default_settings(input: number, length: number, out: number, outLength: number): number
+  default_allow(out: number, outLength: number): number
+  default_ask(out: number, outLength: number): number
+  default_deny(out: number, outLength: number): number
   catalog_slot(input: number, length: number, out: number, outLength: number): number
   attach_connections(input: number, length: number, out: number, outLength: number): number
   cache_read_allowed(input: number, length: number): number
@@ -283,6 +309,13 @@ export interface BloodExports {
   workspace_check_record(input: number, length: number, out: number, outLength: number): number
   workspace_check_string(input: number, length: number, out: number, outLength: number): number
   workspace_check_integer(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_collector_claim_request(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_collector_claim(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_collector_completion(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_execution(input: number, length: number, out: number, outLength: number): number
+  workspace_check_tree_entries(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_snapshot_header(input: number, length: number, out: number, outLength: number): number
+  verify_workspace_check_snapshot(input: number, length: number, out: number, outLength: number): number
   project_questions(input: number, length: number, out: number, outLength: number): number
   permission_options(input: number, length: number, out: number, outLength: number): number
   turn_progress(input: number, length: number, out: number, outLength: number): number
@@ -330,6 +363,32 @@ export interface BloodExports {
   without_queue_entry(input: number, length: number, out: number, outLength: number): number
   turn_list_turns(input: number, length: number, out: number, outLength: number): number
   turn_list_view(input: number, length: number, now: number, out: number, outLength: number): number
+  same_run(input: number, length: number, out: number, outLength: number): number
+  branch_targets(input: number, length: number, out: number, outLength: number): number
+  branch_scope(input: number, length: number, out: number, outLength: number): number
+  branch_bearer_token(input: number, length: number, out: number, outLength: number): number
+  branch_token_allowed(input: number, length: number, out: number, outLength: number): number
+  with_agent_bounds(input: number, length: number, out: number, outLength: number): number
+  with_operator_bounds(input: number, length: number, out: number, outLength: number): number
+  parse_owner_policy(input: number, length: number, out: number, outLength: number): number
+  changed_policy(input: number, length: number, out: number, outLength: number): number
+  workspace_project_setup_inventory(input: number, length: number, out: number, outLength: number): number
+  same_project_setup_inventory(input: number, length: number): number
+  parse_workspace_project_setup_approval(input: number, length: number, out: number, outLength: number): number
+  workspace_project_setup_approval_sha256_input(input: number, length: number, out: number, outLength: number): number
+  workspace_project_setup_argv(input: number, length: number, out: number, outLength: number): number
+  is_workspace_project_setup_argv(input: number, length: number): number
+  parse_workspace_project_setup_work_receipt(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_project_setup_report(input: number, length: number, out: number, outLength: number): number
+  workspace_project_setup_report_sha256_input(input: number, length: number, out: number, outLength: number): number
+  workspace_project_setup_review(input: number, length: number, out: number, outLength: number): number
+  workspace_offline_setup_evidence(input: number, length: number, out: number, outLength: number): number
+  is_workspace_offline_setup(input: number, length: number): number
+  parse_workspace_offline_setup_report(input: number, length: number, out: number, outLength: number): number
+  workspace_offline_setup_report_sha256_input(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_offline_setup_report_ack(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_offline_setup_record(input: number, length: number, out: number, outLength: number): number
+  workspace_offline_setup_review(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

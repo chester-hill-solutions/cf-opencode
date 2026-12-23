@@ -2,7 +2,6 @@ import type { InternetPolicy } from "./internet-policy"
 /** Harness-wide settings, stored in the singleton Settings Durable Object. */
 
 import { backend } from "./blood/backend"
-import { DENY_COMMANDS, SAFE_COMMANDS } from "./permissions"
 import type { AgentPolicy, AgentPolicyBounds } from "./agent-preferences"
 
 export interface PermissionLists {
@@ -52,45 +51,12 @@ export interface OnboardingState {
   completedAt?: number
 }
 
-export const DEFAULT_ALLOW = SAFE_COMMANDS.map((command) => `${command} *`)
+export const DEFAULT_ALLOW = backend.defaultAllow()
 
 /** Common legitimate-but-risky commands: explicit so operators can see and edit them. */
-export const DEFAULT_ASK = [
-  "git add *",
-  "git commit *",
-  "git push *",
-  "git checkout *",
-  "git switch *",
-  "git merge *",
-  "git rebase *",
-  "bun add *",
-  "bun install *",
-  "bun remove *",
-  "npm install *",
-  "npm add *",
-  "pnpm add *",
-  "yarn add *",
-  "curl *",
-  "wget *",
-  "ssh *",
-  "scp *",
-  "gh *",
-  "docker *",
-  "kubectl *",
-  "terraform *",
-  "ffmpeg *",
-  "python *",
-  "node *",
-]
+export const DEFAULT_ASK = backend.defaultAsk()
 
-export const DEFAULT_DENY = [
-  ...DENY_COMMANDS,
-  "dd *",
-  "mkfs*",
-  "shutdown *",
-  "reboot *",
-  "chown -R *",
-]
+export const DEFAULT_DENY = backend.defaultDeny()
 
 export const DEFAULT_POLL_SECONDS = backend.defaultPollSeconds()
 
@@ -102,18 +68,12 @@ export interface SettingsDefaults {
 }
 
 export function defaultSettings(env: SettingsDefaults): HarnessSettings {
-  return {
-    workspaceRepo: env.WORKSPACE_REPO ?? "",
-    workspaceBranch: env.WORKSPACE_BRANCH ?? "main",
-    model: env.OPENCODE_MODEL ?? "opencode/deepseek-v4.1-flash",
-    pollSeconds: Number(env.POLL_SECONDS ?? DEFAULT_POLL_SECONDS) || DEFAULT_POLL_SECONDS,
-    streaming: true,
-    dailyBudgetUSD: 0,
-    maxContainers: 2,
-    permissions: { allow: DEFAULT_ALLOW, ask: DEFAULT_ASK, deny: DEFAULT_DENY },
-    onboarding: {},
-    version: 1,
-  }
+  return backend.defaultSettings<HarnessSettings>({
+    WORKSPACE_REPO: env.WORKSPACE_REPO,
+    WORKSPACE_BRANCH: env.WORKSPACE_BRANCH,
+    OPENCODE_MODEL: env.OPENCODE_MODEL,
+    POLL_SECONDS: env.POLL_SECONDS,
+  })
 }
 
 /**

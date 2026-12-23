@@ -19,6 +19,7 @@ import type {
   SlackSessionSummaryJson,
   TriageParseJson,
   TurnRetryStatusJson,
+  ValueEnvelopeJson,
   VerifySectionsJson,
   WorkOrderOutputJson,
 } from "./types.js"
@@ -33,6 +34,22 @@ import {
   writeText,
   writeTriple,
 } from "./runtime.js"
+
+interface SlackPublicationJson {
+  ok: boolean
+  error: string
+  value: {
+    requestID: string | null
+    revision: {
+      bindingID: string
+      base: string
+      commit: string
+      tree: string
+      remoteHead: string | null
+    } | null
+    title: string | null
+  }
+}
 
 function finiteNumber(value: number | null | undefined): number | null {
   return value !== undefined && value !== null && Number.isFinite(value) ? value : null
@@ -62,6 +79,18 @@ function slackSessionSummaryInput(session: SlackSessionSummaryJson): SlackSessio
       : { updated: finiteNumber(session.time.updated) },
     model: session.model === undefined || session.model === null ? null : slackModelRefInput(session.model),
   }
+}
+
+function slackTextOut(raw: string): string {
+  const parsed = JSON.parse(raw) as { ok: boolean; error: string; value: string }
+  if (!parsed.ok) throw new Error(parsed.error)
+  return parsed.value
+}
+
+function slackEnvelopeValue<T>(raw: string): T {
+  const parsed = JSON.parse(raw) as { ok: boolean; error: string; value: T }
+  if (!parsed.ok) throw new Error(parsed.error)
+  return parsed.value
 }
 
 export const policyBackend = {
@@ -433,5 +462,168 @@ export const policyBackend = {
     const raw = callText((pointer, length, out, outLength) =>
       wasm.slack_resolve_session_choice(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as SessionChoiceJson
+  },
+  decodeSlackCommandEntities(text: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.decode_slack_command_entities(pointer, length, out, outLength), jsonForBlood(text))
+    return JSON.parse(raw) as string
+  },
+  slackWorkspaceCommandEntry(name: string, servicesAvailable: boolean): {
+    command: string
+    handled: boolean
+    reply: string
+  } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_command_entry(pointer, length, out, outLength),
+    jsonForBlood({ name, servicesAvailable }))
+    return slackEnvelopeValue<{ command: string; handled: boolean; reply: string }>(raw)
+  },
+  slackWorkspaceCommandRequestInput(command: string, conversationKey: string, eventID: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_command_request_input(pointer, length, out, outLength),
+    jsonForBlood({ command, conversationKey, eventID }))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceCommandRequestId(command: string, conversationKey: string, eventID: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_command_request_id(pointer, length, out, outLength),
+    jsonForBlood({ command, conversationKey, eventID }))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceDiscardRequestId(conversationKey: string, eventID: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_discard_request_id(pointer, length, out, outLength),
+    jsonForBlood({ conversationKey, eventID }))
+    return slackTextOut(raw)
+  },
+  slackWorkspacePublishRequestId(conversationKey: string, eventID: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_publish_request_id(pointer, length, out, outLength),
+    jsonForBlood({ conversationKey, eventID }))
+    return slackTextOut(raw)
+  },
+  describeWorkspaceProfile(profile: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.describe_workspace_profile(pointer, length, out, outLength), jsonForBlood(profile))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceStatusReply(profile: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_status_reply(pointer, length, out, outLength), jsonForBlood(profile))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceRetentionReply(profile: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_retention_reply(pointer, length, out, outLength), jsonForBlood(profile))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceParseCommand(rawArgs: string): {
+    kind: string
+    retention: string
+    name: string | null
+    message: string
+  } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.parse_slack_workspace_command(pointer, length, out, outLength), jsonForBlood(rawArgs))
+    return slackEnvelopeValue<{ kind: string; retention: string; name: string | null; message: string }>(raw)
+  },
+  slackWorkspacePublishControlKind(rawArgs: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_publish_control_kind(pointer, length, out, outLength), jsonForBlood(rawArgs))
+    return JSON.parse(raw) as string
+  },
+  slackWorkspaceDiscardReply(outcome: string, priorPresent: boolean, profileRetention: string | null): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_discard_reply(pointer, length, out, outLength),
+    jsonForBlood({ outcome, priorPresent, profileRetention }))
+    return slackTextOut(raw)
+  },
+  parseSlackRepoCommand(rawArgs: string): {
+    kind: string
+    repository: string
+    baseBranch: string
+    workingBranch: string
+    message: string
+  } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.parse_slack_repo_command(pointer, length, out, outLength), jsonForBlood(rawArgs))
+    return slackEnvelopeValue<{ kind: string; repository: string; baseBranch: string; workingBranch: string; message: string }>(raw)
+  },
+  slackWorkspaceRepoReply(input: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_repo_reply(pointer, length, out, outLength), jsonForBlood(input))
+    return slackTextOut(raw)
+  },
+  parseSlackCheckCommand(name: string, rawArgs: string): {
+    kind: string
+    argv: string[]
+    target: string
+    message: string
+  } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.parse_slack_check_command(pointer, length, out, outLength), jsonForBlood({ name, rawArgs }))
+    return slackEnvelopeValue<{ kind: string; argv: string[]; target: string; message: string }>(raw)
+  },
+  parseSlackPublication(args: string): SlackPublicationJson {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.parse_slack_publication(pointer, length, out, outLength), jsonForBlood(args))
+    return JSON.parse(raw) as SlackPublicationJson
+  },
+  describePublicationReply(responseOk: boolean, body: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.describe_publication_reply(pointer, length, out, outLength),
+    jsonForBlood({ ok: responseOk, body }))
+    return slackTextOut(raw)
+  },
+  slackWorkspacePublishStatusReply(statusOk: boolean, body: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_publish_status_reply(pointer, length, out, outLength),
+    jsonForBlood({ statusOk, body }))
+    return slackTextOut(raw)
+  },
+  slackWorkspacePublishPreviewReply(input: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_publish_preview_reply(pointer, length, out, outLength), jsonForBlood(input))
+    return slackTextOut(raw)
+  },
+  slackWorkspacePublishNowReply(input: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_publish_now_reply(pointer, length, out, outLength), jsonForBlood(input))
+    return slackTextOut(raw)
+  },
+  slackWorkspaceProfileResponse<T>(ok: boolean, body: unknown): {
+    ok: boolean
+    error: string
+    value: T | null
+  } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_profile_response(pointer, length, out, outLength), jsonForBlood({ ok, body }))
+    return JSON.parse(raw) as { ok: boolean; error: string; value: T | null }
+  },
+  slackWorkspaceMessage(key: string): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_workspace_message(pointer, length, out, outLength), jsonForBlood(key))
+    return slackTextOut(raw)
+  },
+  withAgentBounds<T>(settings: unknown, stored: boolean): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.with_agent_bounds(pointer, length, out, outLength), jsonForBlood({ settings, stored }))
+    return JSON.parse(raw) as T
+  },
+  withOperatorBounds<T>(next: unknown, current: unknown, body: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.with_operator_bounds(pointer, length, out, outLength), jsonForBlood({ next, current, body }))
+    return JSON.parse(raw) as T
+  },
+  parseOwnerPolicy<T>(value: unknown, bounds: unknown): ValueEnvelopeJson<T> & { field?: string } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.parse_owner_policy(pointer, length, out, outLength),
+    jsonForBlood({ value, bounds: bounds === undefined ? null : bounds }))
+    return JSON.parse(raw) as ValueEnvelopeJson<T> & { field?: string }
+  },
+  changedPolicy<T>(next: unknown, current: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.changed_policy(pointer, length, out, outLength), jsonForBlood({ next, current }))
+    return JSON.parse(raw) as T
   },
 }

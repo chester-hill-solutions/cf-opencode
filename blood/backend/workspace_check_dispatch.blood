@@ -1,0 +1,1027 @@
+namespace aboiteau.backend
+
+// Check collector claim/completion/execution validation from
+// src/workspace-check-dispatch.ts.
+//
+// ABI exports (input is UTF-8 JSON; malformed UTF-8/JSON returns -2, an
+// output buffer that is too small returns -1, otherwise bytes written):
+//   parse_workspace_check_collector_claim_request(input, out) -> JSON envelope
+//   parse_workspace_check_collector_claim(input, out) -> JSON envelope
+//   parse_workspace_check_collector_completion(input, out) -> JSON envelope
+//   parse_workspace_check_execution(input, out) -> JSON envelope
+//
+// Envelopes:
+//   success: {"ok":true,"code":"","error":"","value":<value>}
+//   dispatch failure: {"ok":false,"code":"WorkspaceCheckDispatchError",
+//     "error":"Check collector metadata is invalid."}
+//   nested workspace-check failure: {"ok":false,"code":"INVALID_WORKSPACE_CHECK",
+//     "error":"Workspace check metadata is invalid or unsupported."}
+//
+// The nested failure code/message are preserved because parseWorkspaceCheckIntent
+// and parseWorkspaceCheckLocalReceipt throw WorkspaceCheckValidationError, not
+// WorkspaceCheckDispatchError.
+
+pub const CHECK_UUID: str = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+pub const IMAGE: str = "^sha256:[0-9a-f]{64}$"
+pub const CHECK_IMAGE: str = "^sha256:[0-9a-f]{64}$"
+pub const WORKSPACE_CHECK_DISPATCH_ERROR_NAME: str = "WorkspaceCheckDispatchError"
+pub const WORKSPACE_CHECK_DISPATCH_ERROR_MESSAGE: str = "Check collector metadata is invalid."
+pub const WORKSPACE_CHECK_VALIDATION_CODE: str = "INVALID_WORKSPACE_CHECK"
+pub const WORKSPACE_CHECK_VALIDATION_MESSAGE: str = "Workspace check metadata is invalid or unsupported."
+pub const WORKSPACE_CHECK_LOGS_MAX_BASE64_LENGTH: u64 = 87384
+pub const WORKSPACE_CHECK_LOGS_MAX_BYTES: u64 = 65536
+pub const WORKSPACE_CHECK_CONVERSATION_KEY_PATTERN: str = "^[A-Za-z0-9:.\\\\_-]{1,256}$"
+
+pub struct WorkspaceCheckCollectorClaimRequestOut {
+    collectorID: str
+    claimRequestID: str
+    imageID: str
+}
+
+pub struct WorkspaceCheckCollectorClaimOut {
+    collectorID: str
+    claimRequestID: str
+    imageID: str
+    attemptID: str
+    conversationKey: str
+    workspaceCheck: CheckIntentOut
+}
+
+pub struct WorkspaceCheckCollectorLogsOut {
+    stdoutBase64: str
+    stderrBase64: str
+}
+
+pub struct WorkspaceCheckCollectorCompletionOut {
+    collectorID: str
+    claimRequestID: str
+    attemptID: str
+    receipt: CheckLocalReceiptOut
+    logs: WorkspaceCheckCollectorLogsOut
+}
+
+pub struct WorkspaceCheckTargetOut {
+    channel: str
+    replyTs: Option<str>
+}
+
+pub struct WorkspaceCheckAttemptOut {
+    attemptID: str
+    collectorID: str
+    claimRequestID: str
+    claimedAt: f64
+}
+
+pub struct WorkspaceCheckLogsOut {
+    key: str
+    sha256: str
+}
+
+pub struct WorkspaceCheckNotificationOut {
+    status: str
+    statusJSON: str
+    attempts: f64
+    nextAttemptAt: f64
+}
+
+pub struct WorkspaceCheckExecutionOut {
+    schemaVersion: f64
+    requestID: str
+    statusJSON: str
+    queuedAt: f64
+    target: Option<WorkspaceCheckTargetOut>
+    attempt: Option<WorkspaceCheckAttemptOut>
+    receipt: Option<CheckLocalReceiptOut>
+    logs: Option<WorkspaceCheckLogsOut>
+    completedAt: Option<f64>
+    completionSHA256: Option<str>
+    cleanupReconciledAt: Option<f64>
+    notification: WorkspaceCheckNotificationOut
+    machineIdentitySHA256: Option<str>
+    machinePlatform: Option<str>
+}
+
+struct WorkspaceCheckMachineProfile {
+    machineIdentitySHA256: Option<str>
+    machinePlatform: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+
+pub fn workspace_check_dispatch_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_check_dispatch_failure_json(code: str) -> str {
+    if code == WORKSPACE_CHECK_VALIDATION_CODE {
+        return "{\"ok\":false,\"code\":\"INVALID_WORKSPACE_CHECK\",\"error\":\"Workspace check metadata is invalid or unsupported.\"}"
+    }
+    "{\"ok\":false,\"code\":\"WorkspaceCheckDispatchError\",\"error\":\"Check collector metadata is invalid.\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Field and pattern helpers
+
+priv fn dispatch_uuid_text(text: str) -> bool {
+    workspace_check_uuid_text(text)
+}
+
+priv fn dispatch_image_text(text: str) -> bool {
+    workspace_check_image_text(text)
+}
+
+priv fn dispatch_id_field(root: std.json.Cursor, key: str) -> Option<str> {
+    match cursor_field(root, key) {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(text) => if dispatch_uuid_text(text) { .Some(text) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn dispatch_channel_text(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 64u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn dispatch_reply_ts_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let first_digits: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        first_digits += 1u64
+        i += 1u64
+    }
+    if first_digits == 0 || i >= text.len() || text.byte(i) != '.' { return false }
+    i += 1u64
+    let second_digits: u64 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        second_digits += 1u64
+        i += 1u64
+    }
+    second_digits > 0 && i == text.len()
+}
+
+/// /^[A-Za-z0-9:.\\_-]{1,256}$/
+pub fn workspace_check_conversation_key_text(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 256u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == ':' || c == '.' || c == '\\' ||
+            c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Exact standard padded base64, canonical trailing bits and at most 65536
+/// decoded bytes, matching the completion log validator.
+pub fn workspace_check_completion_log_base64(text: str) -> bool {
+    if utf16_length(text) > WORKSPACE_CHECK_LOGS_MAX_BASE64_LENGTH { return false }
+    if text.len() % 4u64 != 0u64 { return false }
+    let padding: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '=' {
+            padding += 1u64
+        } else {
+            if padding > 0 { return false }
+            let allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '+' || c == '/'
+            if !allowed { return false }
+        }
+    }
+    if padding > 2u64 { return false }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
+    } catch { std.Malformed { .. } => { return false } }
+    if decoded.len() > WORKSPACE_CHECK_LOGS_MAX_BYTES { return false }
+    std.enc.base64_str(decoded.view_of(), std.enc.Base64.Standard) == text
+}
+
+/// JavaScript String(value) for the JSON values used by the status fields.
+pub fn workspace_check_dispatch_js_string(cursor: std.json.Cursor) -> str {
+    match cursor.kind() ?? .Null {
+        .Null => "null",
+        .Bool => if cursor.as_bool() ?? false { "true" } else { "false" },
+        .Number => match cursor_as_number(cursor) {
+            .Some(n) => js_number_to_string(n),
+            .None => {
+                let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return "" } }
+                match read_text(raw) {
+                    .Some(t) => trim_js(t),
+                    .None => "",
+                }
+            },
+        },
+        .Str => match workspace_check_string_value(cursor) {
+            .Some(text) => text,
+            .None => "",
+        },
+        .Array => {
+            let text: str = ""
+            let iter: std.json.Cursor = cursor
+            let index: u64 = 0
+            loop {
+                let item = match (iter.next_elem() ?? .None) {
+                    .Some(value) => value,
+                    .None => break
+                }
+                if index > 0u64 { text.push(",") }
+                let kind = item.kind() ?? .Null
+                if kind != .Null {
+                    text.push(workspace_check_dispatch_js_string(item))
+                }
+                index += 1u64
+            }
+            text
+        },
+        .Object => "[object Object]",
+    }
+}
+
+priv fn dispatch_cursor_raw_json(cursor: std.json.Cursor) -> str {
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return "null" } }
+    match read_text(raw) {
+        .Some(text) => trim_js(text),
+        .None => "null",
+    }
+}
+
+priv fn dispatch_status_member(cursor: std.json.Cursor, values: [str]) -> bool {
+    let text = workspace_check_dispatch_js_string(cursor)
+    for value in values {
+        if text == value { return true }
+    }
+    false
+}
+
+priv fn dispatch_status_strict(cursor: std.json.Cursor, expected: str) -> bool {
+    match workspace_check_string_value(cursor) {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+priv fn dispatch_emit_status(cursor: std.json.Cursor) -> str {
+    match workspace_check_string_value(cursor) {
+        .Some(text) => std.json.encode<str>(text),
+        .None => dispatch_cursor_raw_json(cursor),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim request
+
+pub fn parse_workspace_check_collector_claim_request_fields(
+    root: std.json.Cursor,
+) -> Result<WorkspaceCheckCollectorClaimRequestOut, str> {
+    let collector_id = match dispatch_id_field(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let claim_request_id = match dispatch_id_field(root, "claimRequestID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let image_id = match cursor_field(root, "imageID") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(text) => if dispatch_image_text(text) { text } else { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    .Ok(WorkspaceCheckCollectorClaimRequestOut {
+        collectorID: collector_id,
+        claimRequestID: claim_request_id,
+        imageID: image_id,
+    })
+}
+
+pub fn parse_workspace_check_collector_claim_request_cursor(
+    root: std.json.Cursor,
+) -> Result<WorkspaceCheckCollectorClaimRequestOut, str> {
+    let required: [str; 3] = ["collectorID", "claimRequestID", "imageID"]
+    if !workspace_check_has_exact_fields(root, required, []) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    parse_workspace_check_collector_claim_request_fields(root)
+}
+
+// ---------------------------------------------------------------------------
+// Claim
+
+pub fn parse_workspace_check_collector_claim_cursor(
+    root: std.json.Cursor,
+) -> Result<WorkspaceCheckCollectorClaimOut, str> {
+    let required: [str; 6] = ["attemptID", "collectorID", "claimRequestID", "imageID", "conversationKey", "workspaceCheck"]
+    if !workspace_check_has_exact_fields(root, required, []) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let request = match parse_workspace_check_collector_claim_request_fields(root) {
+        .Ok(v) => v,
+        .Err(code) => { return .Err(code) }
+    }
+    let intent_cursor = match cursor_field(root, "workspaceCheck") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let workspace_check = match parse_workspace_check_intent_cursor(intent_cursor) {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_VALIDATION_CODE.clone()) }
+    }
+    if workspace_check.status != "exported" || workspace_check.request.imageID != request.imageID {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let conversation_key = match cursor_field(root, "conversationKey") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(text) => if workspace_check_conversation_key_text(text) { text } else { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let attempt_id = match dispatch_id_field(root, "attemptID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    .Ok(WorkspaceCheckCollectorClaimOut {
+        collectorID: request.collectorID,
+        claimRequestID: request.claimRequestID,
+        imageID: request.imageID,
+        attemptID: attempt_id,
+        conversationKey: conversation_key,
+        workspaceCheck: workspace_check,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Completion
+
+pub fn parse_workspace_check_collector_completion_cursor(
+    root: std.json.Cursor,
+) -> Result<WorkspaceCheckCollectorCompletionOut, str> {
+    let required: [str; 5] = ["collectorID", "claimRequestID", "attemptID", "receipt", "logs"]
+    if !workspace_check_has_exact_fields(root, required, []) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let logs_cursor = match cursor_field(root, "logs") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let log_keys: [str; 2] = ["stdoutBase64", "stderrBase64"]
+    if !workspace_check_has_exact_fields(logs_cursor, log_keys, []) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let stdout_text = match cursor_field(logs_cursor, "stdoutBase64") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(text) => {
+                if !workspace_check_completion_log_base64(text) {
+                    return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+                }
+                text
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let stderr_text = match cursor_field(logs_cursor, "stderrBase64") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(text) => {
+                if !workspace_check_completion_log_base64(text) {
+                    return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+                }
+                text
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let collector_id = match dispatch_id_field(root, "collectorID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let claim_request_id = match dispatch_id_field(root, "claimRequestID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let attempt_id = match dispatch_id_field(root, "attemptID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let receipt_cursor = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let receipt = match parse_workspace_check_local_receipt_cursor(receipt_cursor) {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_VALIDATION_CODE.clone()) }
+    }
+    .Ok(WorkspaceCheckCollectorCompletionOut {
+        collectorID: collector_id,
+        claimRequestID: claim_request_id,
+        attemptID: attempt_id,
+        receipt,
+        logs: WorkspaceCheckCollectorLogsOut {
+            stdoutBase64: stdout_text,
+            stderrBase64: stderr_text,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+
+priv fn parse_machine_profile(
+    root: std.json.Cursor,
+) -> Option<WorkspaceCheckMachineProfile> {
+    let identity: Option<str> = .None
+    match cursor_field(root, "machineIdentitySHA256") {
+        .Some(value) => {
+            if (value.kind() ?? .Null) != .Null {
+                let text = match workspace_check_string_value(value) {
+                    .Some(s) => s,
+                    .None => { return .None }
+                }
+                if !workspace_check_digest_text(text) { return .None }
+                identity = .Some(text)
+            }
+        },
+        .None => {}
+    }
+    let platform: Option<str> = .None
+    match cursor_field(root, "machinePlatform") {
+        .Some(value) => {
+            if (value.kind() ?? .Null) != .Null {
+                let text = match workspace_check_string_value(value) {
+                    .Some(s) => s,
+                    .None => { return .None }
+                }
+                if text != "linux/amd64" && text != "linux/arm64" { return .None }
+                platform = .Some(text)
+            }
+        },
+        .None => {}
+    }
+    if identity.is_some() != platform.is_some() { return .None }
+    .Some(WorkspaceCheckMachineProfile {
+        machineIdentitySHA256: identity,
+        machinePlatform: platform,
+    })
+}
+
+pub fn parse_workspace_check_execution_cursor(
+    root: std.json.Cursor,
+) -> Result<WorkspaceCheckExecutionOut, str> {
+    let required: [str; 12] = [
+        "schemaVersion", "requestID", "status", "queuedAt", "target", "attempt",
+        "receipt", "completedAt", "completionSHA256", "cleanupReconciledAt",
+        "logs", "notification",
+    ]
+    let optional: [str; 2] = ["machineIdentitySHA256", "machinePlatform"]
+    if !workspace_check_has_exact_fields(root, required, optional) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let schema_version = match cursor_field(root, "schemaVersion") {
+        .Some(value) => match cursor_as_number(value) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if schema_version != 1.0 {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let status_cursor = match cursor_field(root, "status") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let status_values: [str; 3] = ["queued", "claimed", "completed"]
+    if !dispatch_status_member(status_cursor, status_values) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let queued_at = match cursor_field(root, "queuedAt") {
+        .Some(value) => match cursor_safe_integer(value) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if queued_at < 0.0 {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+
+    let target: Option<WorkspaceCheckTargetOut> = .None
+    let target_cursor = match cursor_field(root, "target") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if (target_cursor.kind() ?? .Null) != .Null {
+        let target_required: [str; 1] = ["channel"]
+        let target_optional: [str; 1] = ["replyTs"]
+        if !workspace_check_has_exact_fields(target_cursor, target_required, target_optional) {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let channel = match cursor_field(target_cursor, "channel") {
+            .Some(value) => match workspace_check_string_value(value) {
+                .Some(text) => if dispatch_channel_text(text) { text } else { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) },
+                .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        let reply_ts: Option<str> = .None
+        match cursor_field(target_cursor, "replyTs") {
+            .Some(value) => match workspace_check_string_value(value) {
+                .Some(text) => {
+                    if !dispatch_reply_ts_text(text) {
+                        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+                    }
+                    reply_ts = .Some(text)
+                },
+                .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+            },
+            .None => {}
+        }
+        target = .Some(WorkspaceCheckTargetOut {
+            channel,
+            replyTs: reply_ts,
+        })
+    }
+
+    let attempt: Option<WorkspaceCheckAttemptOut> = .None
+    let attempt_cursor = match cursor_field(root, "attempt") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if (attempt_cursor.kind() ?? .Null) != .Null {
+        let attempt_required: [str; 4] = ["attemptID", "collectorID", "claimRequestID", "claimedAt"]
+        if !workspace_check_has_exact_fields(attempt_cursor, attempt_required, []) {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let claimed_at = match cursor_field(attempt_cursor, "claimedAt") {
+            .Some(value) => match cursor_safe_integer(value) {
+                .Some(n) => n,
+                .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if claimed_at < 0.0 {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let attempt_id = match dispatch_id_field(attempt_cursor, "attemptID") {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        let collector_id = match dispatch_id_field(attempt_cursor, "collectorID") {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        let claim_request_id = match dispatch_id_field(attempt_cursor, "claimRequestID") {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        attempt = .Some(WorkspaceCheckAttemptOut {
+            attemptID: attempt_id,
+            collectorID: collector_id,
+            claimRequestID: claim_request_id,
+            claimedAt: claimed_at,
+        })
+    }
+
+    let receipt_cursor = match cursor_field(root, "receipt") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let receipt: Option<CheckLocalReceiptOut> = .None
+    if (receipt_cursor.kind() ?? .Null) != .Null {
+        receipt = match parse_workspace_check_local_receipt_cursor(receipt_cursor) {
+            .Some(v) => .Some(v),
+            .None => { return .Err(WORKSPACE_CHECK_VALIDATION_CODE.clone()) }
+        }
+    }
+
+    let logs: Option<WorkspaceCheckLogsOut> = .None
+    let logs_cursor = match cursor_field(root, "logs") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if (logs_cursor.kind() ?? .Null) != .Null {
+        let logs_required: [str; 2] = ["key", "sha256"]
+        if !workspace_check_has_exact_fields(logs_cursor, logs_required, []) {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let key = match cursor_field(logs_cursor, "key") {
+            .Some(value) => match workspace_check_string_value(value) {
+                .Some(text) => text,
+                .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if utf16_length(key) > 512u64 {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let sha256 = match cursor_field(logs_cursor, "sha256") {
+            .Some(value) => match workspace_check_string_value(value) {
+                .Some(text) => if workspace_check_digest_text(text) { text } else { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) },
+                .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+            },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        logs = .Some(WorkspaceCheckLogsOut {
+            key,
+            sha256,
+        })
+    }
+
+    let notification_cursor = match cursor_field(root, "notification") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let notification_required: [str; 3] = ["status", "attempts", "nextAttemptAt"]
+    if !workspace_check_has_exact_fields(notification_cursor, notification_required, []) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let note_status_cursor = match cursor_field(notification_cursor, "status") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let notification_values: [str; 3] = ["not_requested", "pending", "delivered"]
+    if !dispatch_status_member(note_status_cursor, notification_values) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let note_attempts = match cursor_field(notification_cursor, "attempts") {
+        .Some(value) => match cursor_safe_integer(value) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if note_attempts < 0.0 || note_attempts > 32.0 {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let note_next = match cursor_field(notification_cursor, "nextAttemptAt") {
+        .Some(value) => match cursor_safe_integer(value) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        },
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    if note_next < 0.0 {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+
+    let completed_cursor = match cursor_field(root, "completedAt") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let completion_cursor = match cursor_field(root, "completionSHA256") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let cleanup_cursor = match cursor_field(root, "cleanupReconciledAt") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let completed_null = (completed_cursor.kind() ?? .Null) == .Null
+    let completion_null = (completion_cursor.kind() ?? .Null) == .Null
+    let cleanup_null = (cleanup_cursor.kind() ?? .Null) == .Null
+
+    let is_queued = dispatch_status_strict(status_cursor, "queued")
+    let is_claimed = dispatch_status_strict(status_cursor, "claimed")
+    let is_completed = dispatch_status_strict(status_cursor, "completed")
+    let note_is_not_requested = dispatch_status_strict(note_status_cursor, "not_requested")
+    let note_is_pending = dispatch_status_strict(note_status_cursor, "pending")
+
+    if is_queued && (attempt.is_some() || receipt.is_some() || !cleanup_null) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    if is_claimed && (!attempt.is_some() || receipt.is_some()) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    if is_completed && (!attempt.is_some() || !receipt.is_some()) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    if receipt.is_some() {
+        let request_id_cursor = match cursor_field(root, "requestID") {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        let request_id_text = match workspace_check_string_value(request_id_cursor) {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        let current_receipt = match receipt {
+            .Some(v) => v,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if current_receipt.request.requestID != request_id_text {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+    }
+    if target.is_none() && !note_is_not_requested {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    if note_is_pending && !is_completed {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    if !is_completed && (!completed_null || !completion_null || logs.is_some()) {
+        return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+    }
+    let completed_at: Option<f64> = .None
+    let completion_sha: Option<str> = .None
+    if is_completed {
+        let value = match cursor_safe_integer(completed_cursor) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if value < queued_at {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        let hash = match workspace_check_string_value(completion_cursor) {
+            .Some(text) => if workspace_check_digest_text(text) { text } else { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) },
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if logs.is_none() {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        completed_at = .Some(value)
+        completion_sha = .Some(hash)
+    }
+    let cleanup_reconciled: Option<f64> = .None
+    if !cleanup_null {
+        let value = match cursor_safe_integer(cleanup_cursor) {
+            .Some(n) => n,
+            .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+        }
+        if value < queued_at {
+            return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone())
+        }
+        cleanup_reconciled = .Some(value)
+    }
+
+    let profile = match parse_machine_profile(root) {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+    let request_id = match dispatch_id_field(root, "requestID") {
+        .Some(v) => v,
+        .None => { return .Err(WORKSPACE_CHECK_DISPATCH_ERROR_NAME.clone()) }
+    }
+
+    .Ok(WorkspaceCheckExecutionOut {
+        schemaVersion: 1.0,
+        requestID: request_id,
+        statusJSON: dispatch_emit_status(status_cursor),
+        queuedAt: queued_at,
+        target,
+        attempt,
+        receipt,
+        logs,
+        completedAt: completed_at,
+        completionSHA256: completion_sha,
+        cleanupReconciledAt: cleanup_reconciled,
+        notification: WorkspaceCheckNotificationOut {
+            status: workspace_check_dispatch_js_string(note_status_cursor),
+            statusJSON: dispatch_emit_status(note_status_cursor),
+            attempts: note_attempts,
+            nextAttemptAt: note_next,
+        },
+        machineIdentitySHA256: profile.machineIdentitySHA256,
+        machinePlatform: profile.machinePlatform,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding (exact key order of the TypeScript object literals)
+
+pub fn parse_workspace_check_collector_claim_request_json(
+    request: WorkspaceCheckCollectorClaimRequestOut,
+) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(request.collectorID.clone()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(request.claimRequestID.clone()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(request.imageID.clone()))
+    text.push("}")
+    text
+}
+
+pub fn parse_workspace_check_collector_claim_json(
+    claim: WorkspaceCheckCollectorClaimOut,
+) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(claim.collectorID.clone()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(claim.claimRequestID.clone()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(claim.imageID.clone()))
+    text.push(",\"attemptID\":")
+    text.push(std.json.encode<str>(claim.attemptID.clone()))
+    text.push(",\"conversationKey\":")
+    text.push(std.json.encode<str>(claim.conversationKey.clone()))
+    text.push(",\"workspaceCheck\":")
+    text.push(workspace_check_intent_json(claim.workspaceCheck))
+    text.push("}")
+    text
+}
+
+pub fn parse_workspace_check_collector_completion_json(
+    completion: WorkspaceCheckCollectorCompletionOut,
+) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(completion.collectorID.clone()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(completion.claimRequestID.clone()))
+    text.push(",\"attemptID\":")
+    text.push(std.json.encode<str>(completion.attemptID.clone()))
+    text.push(",\"receipt\":")
+    text.push(workspace_check_local_receipt_json(completion.receipt))
+    text.push(",\"logs\":{\"stdoutBase64\":")
+    text.push(std.json.encode<str>(completion.logs.stdoutBase64.clone()))
+    text.push(",\"stderrBase64\":")
+    text.push(std.json.encode<str>(completion.logs.stderrBase64.clone()))
+    text.push("}}")
+    text
+}
+
+pub fn parse_workspace_check_execution_json(execution: WorkspaceCheckExecutionOut) -> str {
+    let text: str = "{\"schemaVersion\":1,\"requestID\":"
+    text.push(std.json.encode<str>(execution.requestID.clone()))
+    text.push(",\"status\":")
+    text.push(execution.statusJSON)
+    text.push(",\"queuedAt\":")
+    text.push(format_number(execution.queuedAt))
+    text.push(",\"target\":")
+    match execution.target {
+        .Some(target) => {
+            text.push("{\"channel\":")
+            text.push(std.json.encode<str>(target.channel.clone()))
+            match target.replyTs {
+                .Some(reply) => {
+                    text.push(",\"replyTs\":")
+                    text.push(std.json.encode<str>(reply))
+                },
+                .None => {}
+            }
+            text.push("}")
+        },
+        .None => text.push("null")
+    }
+    text.push(",\"attempt\":")
+    match execution.attempt {
+        .Some(attempt) => {
+            text.push("{\"attemptID\":")
+            text.push(std.json.encode<str>(attempt.attemptID.clone()))
+            text.push(",\"collectorID\":")
+            text.push(std.json.encode<str>(attempt.collectorID.clone()))
+            text.push(",\"claimRequestID\":")
+            text.push(std.json.encode<str>(attempt.claimRequestID.clone()))
+            text.push(",\"claimedAt\":")
+            text.push(format_number(attempt.claimedAt))
+            text.push("}")
+        },
+        .None => text.push("null")
+    }
+    text.push(",\"receipt\":")
+    match execution.receipt {
+        .Some(receipt) => text.push(workspace_check_local_receipt_json(receipt)),
+        .None => text.push("null")
+    }
+    text.push(",\"logs\":")
+    match execution.logs {
+        .Some(logs) => {
+            text.push("{\"key\":")
+            text.push(std.json.encode<str>(logs.key.clone()))
+            text.push(",\"sha256\":")
+            text.push(std.json.encode<str>(logs.sha256.clone()))
+            text.push("}")
+        },
+        .None => text.push("null")
+    }
+    text.push(",\"completedAt\":")
+    match execution.completedAt {
+        .Some(value) => text.push(format_number(value)),
+        .None => text.push("null")
+    }
+    text.push(",\"completionSHA256\":")
+    match execution.completionSHA256 {
+        .Some(value) => text.push(std.json.encode<str>(value)),
+        .None => text.push("null")
+    }
+    text.push(",\"cleanupReconciledAt\":")
+    match execution.cleanupReconciledAt {
+        .Some(value) => text.push(format_number(value)),
+        .None => text.push("null")
+    }
+    text.push(",\"notification\":{\"status\":")
+    text.push(execution.notification.statusJSON)
+    text.push(",\"attempts\":")
+    text.push(format_number(execution.notification.attempts))
+    text.push(",\"nextAttemptAt\":")
+    text.push(format_number(execution.notification.nextAttemptAt))
+    text.push("},\"machineIdentitySHA256\":")
+    match execution.machineIdentitySHA256 {
+        .Some(value) => text.push(std.json.encode<str>(value)),
+        .None => text.push("null")
+    }
+    text.push(",\"machinePlatform\":")
+    match execution.machinePlatform {
+        .Some(value) => text.push(std.json.encode<str>(value)),
+        .None => text.push("null")
+    }
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn workspace_check_parse_claim_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match parse_workspace_check_collector_claim_request_cursor(root) {
+        .Ok(value) => write_text(
+            workspace_check_dispatch_success_json(parse_workspace_check_collector_claim_request_json(value)),
+            mut out,
+        ),
+        .Err(code) => write_text(workspace_check_dispatch_failure_json(code), mut out),
+    }
+}
+
+pub fn workspace_check_parse_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match parse_workspace_check_collector_claim_cursor(root) {
+        .Ok(value) => write_text(
+            workspace_check_dispatch_success_json(parse_workspace_check_collector_claim_json(value)),
+            mut out,
+        ),
+        .Err(code) => write_text(workspace_check_dispatch_failure_json(code), mut out),
+    }
+}
+
+pub fn workspace_check_parse_completion_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match parse_workspace_check_collector_completion_cursor(root) {
+        .Ok(value) => write_text(
+            workspace_check_dispatch_success_json(parse_workspace_check_collector_completion_json(value)),
+            mut out,
+        ),
+        .Err(code) => write_text(workspace_check_dispatch_failure_json(code), mut out),
+    }
+}
+
+pub fn workspace_check_parse_execution_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match parse_workspace_check_execution_cursor(root) {
+        .Ok(value) => write_text(
+            workspace_check_dispatch_success_json(parse_workspace_check_execution_json(value)),
+            mut out,
+        ),
+        .Err(code) => write_text(workspace_check_dispatch_failure_json(code), mut out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("parse_workspace_check_collector_claim_request")
+pub fn wasm_parse_workspace_check_collector_claim_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_claim_request_abi(input, mut out)
+}
+
+@export("parse_workspace_check_collector_claim")
+pub fn wasm_parse_workspace_check_collector_claim(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_claim_abi(input, mut out)
+}
+
+@export("parse_workspace_check_collector_completion")
+pub fn wasm_parse_workspace_check_collector_completion(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_completion_abi(input, mut out)
+}
+
+@export("parse_workspace_check_execution")
+pub fn wasm_parse_workspace_check_execution(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_execution_abi(input, mut out)
+}

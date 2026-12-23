@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
-import { CHECK_UUID } from "./workspace-check-dispatch"
-import { workspaceCheckRecord as fields, workspaceCheckString as string, workspaceCheckInteger as integer } from "./workspace-check"
-import { parseWorkspaceProjectSetupProfile, WORKSPACE_PROJECT_SETUP_LIMITS, type WorkspaceProjectSetupPackage, type WorkspaceProjectSetupProfile } from "./workspace-project-setup"
-import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
+import { backend } from "./blood/backend"
+import { WorkspaceCheckValidationError } from "./workspace-check"
+import { WorkspaceRepositoryValidationError, type WorkspaceRepositoryReceipt } from "./workspace-repository"
+import type { WorkspaceProjectSetupPackage, WorkspaceProjectSetupProfile } from "./workspace-project-setup"
 
 export const WORKSPACE_PROJECT_SETUP_INTENTS_SEGMENT = "checks/project-setup"
 export const WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT = "project-setup-receipts"
@@ -10,9 +10,6 @@ export const WORKSPACE_PROJECT_SETUP_INTENT_PATH = "/workspace/" + WORKSPACE_PRO
 export const WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH = "/workspace/check-collector/" + WORKSPACE_PROJECT_SETUP_REPORTS_SEGMENT
 export const WORKSPACE_PROJECT_SETUP_REPORT_MAX_BYTES = 16 * 1024
 export const WORKSPACE_PROJECT_SETUP_TIMEOUT_MS = 120_000
-const sourceMarker = "aboiteau-project-setup-v1"
-const digest = /^[0-9a-f]{64}$/
-const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 export interface WorkspaceProjectSetupInventory { count: number; sha256: string }
 export interface WorkspaceProjectSetupApproval {
@@ -22,10 +19,8 @@ export interface WorkspaceProjectSetupApproval {
   inventory: WorkspaceProjectSetupInventory
 }
 
-const outcomes = ["passed", "failed", "timeout", "collector_error", "not_run", "cleanup_unknown"] as const
-const freshnessChoices = ["matched", "stale", "unknown"] as const
-type Outcome = typeof outcomes[number]
-type Freshness = typeof freshnessChoices[number]
+type Outcome = "passed" | "failed" | "timeout" | "collector_error" | "not_run" | "cleanup_unknown"
+type Freshness = "matched" | "stale" | "unknown"
 type Comparison = "matches" | "different" | "unknown"
 
 export interface WorkspaceProjectSetupWorkReceipt {
@@ -56,82 +51,52 @@ export interface WorkspaceProjectSetupReview {
 const invalid = (): never => { throw new Error("Invalid Work project setup evidence.") }
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 
-function choice<T extends string>(value: unknown, choices: readonly T[]): T {
-  if (typeof value !== "string" || !choices.includes(value as T)) return invalid()
-  return value as T
+function failure(error: string): never {
+  if (error === "Workspace check metadata is invalid or unsupported.") throw new WorkspaceCheckValidationError()
+  if (error === "Workspace repository metadata is invalid or unsupported.") throw new WorkspaceRepositoryValidationError()
+  throw new Error(error)
 }
 
-function inventory(value: unknown): WorkspaceProjectSetupInventory {
-  const entry = fields(value, ["count", "sha256"])
-  const count = integer(entry.count, WORKSPACE_PROJECT_SETUP_LIMITS.packages)
-  if (!count) return invalid()
-  return { count, sha256: string(entry.sha256, digest) }
+function unwrap<T>(result: { ok: boolean; error?: string; value?: T | null }): T {
+  if (!result.ok || result.value === null || result.value === undefined) failure(result.error ?? "Invalid Work project setup evidence.")
+  return result.value as T
 }
 
 export function sameProjectSetupInventory(left: WorkspaceProjectSetupInventory | null, right: WorkspaceProjectSetupInventory): boolean {
-  return left?.count === right.count && left.sha256 === right.sha256
+  return backend.sameProjectSetupInventory(left, right)
 }
 
 export function workspaceProjectSetupInventory(packages: readonly WorkspaceProjectSetupPackage[]): WorkspaceProjectSetupInventory {
-  const rows = packages.map(({ name, version }) => ({ name, version })).sort((a, b) => compareNames(a.name, b.name))
-  if (new Set(rows.map(row => row.name)).size !== rows.length) return invalid()
-  return inventory({ count: rows.length, sha256: sha256(rows) })
+  const rows = packages.map(({ name, version }) => ({ name, version }))
+  const result = unwrap(backend.workspaceProjectSetupInventory<{ count: number; rows: Array<{ name: string; version: string }> }>(rows))
+  return { count: result.count, sha256: sha256(result.rows) }
 }
 
-function compareNames(left: string, right: string): number { return left === right ? 0 : left < right ? -1 : 1 }
-
 export function parseWorkspaceProjectSetupApproval(value: unknown): WorkspaceProjectSetupApproval {
-  const record = fields(value, ["schemaVersion", "profile", "inputs", "inventory"])
-  const profile = parseWorkspaceProjectSetupProfile(record.profile)
-  const raw = fields(record.inputs, ["manifestOID", "lockfileOID"])
-  const inputs = { manifestOID: string(raw.manifestOID, oid), lockfileOID: string(raw.lockfileOID, oid) }
-  if (record.schemaVersion !== 1 || profile.registry !== "https://registry.npmjs.org" ||
-    inputs.manifestOID.length !== profile.source.commit.length || inputs.lockfileOID.length !== profile.source.commit.length) return invalid()
-  return { schemaVersion: 1, profile, inputs, inventory: inventory(record.inventory) }
+  return unwrap(backend.parseWorkspaceProjectSetupApproval<WorkspaceProjectSetupApproval>(value))
 }
 
 export function workspaceProjectSetupApprovalSHA256(approval: WorkspaceProjectSetupApproval): string {
-  return sha256(parseWorkspaceProjectSetupApproval(approval))
+  const canonical = unwrap(backend.workspaceProjectSetupApprovalSha256Input(approval))
+  return createHash("sha256").update(canonical).digest("hex")
 }
 
 export function workspaceProjectSetupArgv(approvalSHA256: string): string[] {
-  return [sourceMarker, string(approvalSHA256, digest)]
+  return unwrap(backend.workspaceProjectSetupArgv<string[]>(approvalSHA256))
 }
 
-export function isWorkspaceProjectSetupArgv(argv: string[]): boolean { return argv[0] === sourceMarker }
-
-function readFreshness(value: unknown): WorkspaceProjectSetupWorkReceipt["freshness"] {
-  const entry = fields(value, ["before", "after"])
-  return { before: choice(entry.before, freshnessChoices), after: choice(entry.after, freshnessChoices) }
-}
-
-function readExecution(value: Record<string, unknown>) {
-  const startedAt = integer(value.startedAt), finishedAt = integer(value.finishedAt)
-  const outcome = choice(value.outcome, outcomes), exitCode = value.exitCode === null ? null : integer(value.exitCode, 255)
-  const packages = value.inventory === null ? null : inventory(value.inventory)
-  const cleanup = value.cleanupConfirmed, freshness = readFreshness(value.freshness)
-  if (startedAt > finishedAt || typeof cleanup !== "boolean" || cleanup === (outcome === "cleanup_unknown")) return invalid()
-  if (outcome === "passed" ? exitCode !== 0 || !packages || freshness.before !== "matched" : packages !== null) return invalid()
-  return { startedAt, finishedAt, outcome, exitCode, cleanupConfirmed: cleanup, freshness, inventory: packages }
+export function isWorkspaceProjectSetupArgv(argv: string[]): boolean {
+  return backend.isWorkspaceProjectSetupArgv(argv)
 }
 
 export function parseWorkspaceProjectSetupWorkReceipt(value: unknown): WorkspaceProjectSetupWorkReceipt {
-  const record = fields(value, ["requestID", "approvalSHA256", "binding", "commitOID", "treeOID", "sourceSHA256", "startedAt", "finishedAt",
-    "outcome", "exitCode", "cleanupConfirmed", "freshness", "inventory"])
-  const commitOID = string(record.commitOID, oid), treeOID = string(record.treeOID, oid)
-  if (commitOID.length !== treeOID.length) return invalid()
-  return { requestID: string(record.requestID, CHECK_UUID), approvalSHA256: string(record.approvalSHA256, digest),
-    binding: parseWorkspaceRepositoryReceipt(record.binding), commitOID, treeOID, sourceSHA256: string(record.sourceSHA256, digest), ...readExecution(record) }
+  return unwrap(backend.parseWorkspaceProjectSetupWorkReceipt<WorkspaceProjectSetupWorkReceipt>(value))
 }
 
 export function parseWorkspaceProjectSetupReport(value: unknown): WorkspaceProjectSetupReport {
-  const record = fields(value, ["schemaVersion", "collectorID", "approval", "receipt"])
-  const approval = parseWorkspaceProjectSetupApproval(record.approval), receipt = parseWorkspaceProjectSetupWorkReceipt(record.receipt)
-  const { repository, commit, tree } = approval.profile.source
-  if (record.schemaVersion !== 2 || receipt.approvalSHA256 !== workspaceProjectSetupApprovalSHA256(approval) ||
-    receipt.binding.repository !== repository || receipt.commitOID !== commit || receipt.treeOID !== tree ||
-    (receipt.outcome === "passed" && !sameProjectSetupInventory(receipt.inventory, approval.inventory))) return invalid()
-  return { schemaVersion: 2, collectorID: string(record.collectorID, CHECK_UUID), approval, receipt }
+  const report = unwrap(backend.parseWorkspaceProjectSetupReport<WorkspaceProjectSetupReport>(value))
+  if (report.receipt.approvalSHA256 !== workspaceProjectSetupApprovalSHA256(report.approval)) return invalid()
+  return report
 }
 
 export function workspaceProjectSetupReportSHA256(report: WorkspaceProjectSetupReport): string {
@@ -140,24 +105,10 @@ export function workspaceProjectSetupReportSHA256(report: WorkspaceProjectSetupR
 
 export function workspaceProjectSetupReview(report: WorkspaceProjectSetupReport, reportedAt: number,
   head: { commit: string; tree: string } | null, currentApprovalSHA256: string | undefined): WorkspaceProjectSetupReview {
-  const { approval, receipt } = report, { profile, inventory } = approval
-  const { commitOID: commit, treeOID: tree, outcome, exitCode, cleanupConfirmed, freshness } = receipt
-  const comparison = revisionComparison(head, commit, tree)
-  const approved = approvalComparison(receipt.approvalSHA256, currentApprovalSHA256)
-  return { requestID: receipt.requestID, commit, tree, imageID: profile.checker.imageID, platform: profile.checker.platform, reportedAt,
-    finishedAt: receipt.finishedAt, outcome, exitCode, cleanupConfirmed, freshness, provenance: "authenticated_collector", comparison,
-    approval: approved, verified: comparison === "matches" && approved === "matches" && outcome === "passed" && exitCode === 0 && cleanupConfirmed &&
-      freshness.before === "matched" && freshness.after === "matched",
-    profile: { repository: profile.source.repository, registry: profile.registry, tool: { name: "bun", version: profile.checker.bunVersion },
-      manifestSHA256: profile.source.manifestSHA256, lockfileSHA256: profile.source.lockfileSHA256, cache: profile.cache, inventory } }
-}
-
-function revisionComparison(head: { commit: string; tree: string } | null, commit: string, tree: string): Comparison {
-  if (!head) return "unknown"
-  return commit === head.commit && tree === head.tree ? "matches" : "different"
-}
-
-function approvalComparison(expected: string, current: string | undefined): Comparison {
-  if (!current) return "unknown"
-  return expected === current ? "matches" : "different"
+  return unwrap(backend.workspaceProjectSetupReview<WorkspaceProjectSetupReview>({
+    report,
+    reportedAt,
+    head: head ?? null,
+    currentApprovalSHA256: currentApprovalSHA256 ?? null,
+  }))
 }

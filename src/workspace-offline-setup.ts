@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
+import { backend } from "./blood/backend"
 import type { VerifiedWorkspaceCheckSnapshot } from "./workspace-check-snapshot"
 
 export const WORKSPACE_OFFLINE_SETUP_PROFILE = "bun-offline-fixture-v1" as const
@@ -43,7 +44,7 @@ const invalid = (): never => { throw new WorkspaceOfflineSetupInputError() }
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
 
 export function isWorkspaceOfflineSetup(argv: readonly string[]): boolean {
-  return argv.length === 1 && argv[0] === WORKSPACE_OFFLINE_SETUP_ARGV[0]
+  return backend.isWorkspaceOfflineSetup(argv)
 }
 
 function exactFile(snapshot: Pick<VerifiedWorkspaceCheckSnapshot, "files" | "symlinks">, path: string, expected: string): Uint8Array {

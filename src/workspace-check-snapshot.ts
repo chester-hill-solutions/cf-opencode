@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
+import { backend } from "./blood/backend"
+import type { WorkspaceRepositoryReceipt } from "./workspace-repository"
 
 export const WORKSPACE_BASE_CHECK_HEAD_PATH = "/workspace/checks/base/head"
 export const WORKSPACE_BASE_CHECK_SNAPSHOT_PATH = "/workspace/checks/base/snapshot"
@@ -38,7 +39,6 @@ export class WorkspaceCheckSnapshotError extends Error {
 function invalid(): never { throw new WorkspaceCheckSnapshotError() }
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-const hex = (bytes: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("")
 const oid = (value: unknown, length?: number): string => {
   if (typeof value !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) || (length && value.length !== length)) invalid()
   return value
@@ -66,40 +66,22 @@ function objectDigest(type: WorkspaceCheckGitObject["type"], content: Uint8Array
 type TreeMode = "40000" | WorkspaceCheckCodeFile["mode"] | "120000"
 type TreeEntry = { mode: TreeMode; name: string; oid: string }
 
-function validTreeMode(mode: string): mode is TreeMode {
-  return mode === "40000" || mode === "100644" || mode === "100755" || mode === "120000"
-}
-
 function validTreeName(name: string): boolean {
   return Boolean(name) && name !== "." && name !== ".." && !/[\x00-\x1f\x7f\\/:]/.test(name) && name.toLowerCase() !== ".git"
 }
 
-/** Raw tree framing shared by the bounded reader and complete graph verifier. */
-export function workspaceCheckTreeEntries(data: Uint8Array, oidLength: number): TreeEntry[] {
-  if (oidLength !== 40 && oidLength !== 64) invalid()
-  const result: TreeEntry[] = []
-  let offset = 0
-  while (offset < data.length) {
-    const space = data.indexOf(32, offset), end = data.indexOf(0, space + 1)
-    if (space < offset || end < space || end + 1 + oidLength / 2 > data.length) invalid()
-    const mode = decoder.decode(data.subarray(offset, space)), name = decoder.decode(data.subarray(space + 1, end))
-    if (!validTreeMode(mode) || !validTreeName(name)) invalid()
-    result.push({ mode, name, oid: hex(data.subarray(end + 1, end + 1 + oidLength / 2)) })
-    if (result.length > WORKSPACE_CHECK_SNAPSHOT_LIMITS.objects + WORKSPACE_CHECK_SNAPSHOT_LIMITS.files) invalid()
-    offset = end + 1 + oidLength / 2
-  }
-  return result
+function unwrap<T>(result: { ok: boolean; value: T | null }): T {
+  if (!result.ok || result.value === null) invalid()
+  return result.value
 }
 
-const headerKeys = ["schemaVersion", "mode", "worktreeChanges", "workspaceRepository", "commit", "tree"]
+/** Raw tree framing shared by the bounded reader and complete graph verifier. */
+export function workspaceCheckTreeEntries(data: Uint8Array, oidLength: number): TreeEntry[] {
+  return unwrap(backend.workspaceCheckTreeEntries<TreeEntry[]>(Buffer.from(data).toString("base64"), oidLength))
+}
 
 export function parseWorkspaceCheckSnapshotHeader(value: unknown): WorkspaceCheckSnapshotHeader {
-  const body = fields(value, headerKeys)
-  if (body.schemaVersion !== 1 || body.mode !== "committed_only" || body.worktreeChanges !== "unverified") invalid()
-  const workspaceRepository = parseWorkspaceRepositoryReceipt(body.workspaceRepository)
-  const commit = oid(body.commit), tree = oid(body.tree, commit.length)
-  if (workspaceRepository.baseCommit.length !== commit.length) invalid()
-  return { schemaVersion: 1, mode: "committed_only", worktreeChanges: "unverified", workspaceRepository, commit, tree }
+  return unwrap(backend.parseWorkspaceCheckSnapshotHeader<WorkspaceCheckSnapshotHeader>(value))
 }
 
 type Node = { type: "blob"; size: number; linkBytes?: Uint8Array } | { type: "commit" | "tree"; data: Uint8Array }
@@ -209,20 +191,8 @@ function treeFiles({ commit, tree }: WorkspaceCheckSnapshotHeader, graph: Map<st
  * has no way to store a link, so accepting one there would silently drop it.
  */
 export async function verifyWorkspaceCheckSnapshot(value: unknown, options: { regularFilesOnly?: boolean } = {}): Promise<VerifiedWorkspaceCheckSnapshot> {
-  const { objects: raw, ...rest } = fields(value, [...headerKeys, "objects"])
-  const header = parseWorkspaceCheckSnapshotHeader(rest)
-  if (!Array.isArray(raw) || raw.length < 2 || raw.length > WORKSPACE_CHECK_SNAPSHOT_LIMITS.objects) invalid()
-  const graph = new WorkspaceCheckGraph(header)
-  const objects = raw.map(item => graph.add(item))
-  const contents = new Map(objects.map(object => [object.oid, object.contentBase64]))
-  const staged = graph.finish()
-  if ((options.regularFilesOnly ?? true) && staged.symlinks.length) invalid()
-  const files = staged.files.map(({ path, mode, oid: id }) => ({ path, mode, contentBase64: contents.get(id) ?? invalid() }))
-  objects.sort((left, right) => left.oid < right.oid ? -1 : left.oid > right.oid ? 1 : 0)
-  files.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
-  const snapshot: WorkspaceCheckSnapshot = { ...header, objects }
-  const canonicalJSON = JSON.stringify(snapshot)
-  if (Buffer.byteLength(canonicalJSON) > WORKSPACE_CHECK_SNAPSHOT_LIMITS.wireBytes) invalid()
-  const snapshotSHA256 = createHash("sha256").update(canonicalJSON).digest("hex")
-  return { ...snapshot, files, symlinks: staged.symlinks, canonicalJSON, snapshotSHA256 }
+  return unwrap(backend.verifyWorkspaceCheckSnapshot<VerifiedWorkspaceCheckSnapshot>({
+    snapshot: value,
+    regularFilesOnly: options.regularFilesOnly ?? true,
+  }))
 }

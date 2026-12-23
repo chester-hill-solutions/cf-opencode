@@ -1,0 +1,634 @@
+namespace aboiteau.backend
+
+// Tests for blood/backend/workspace_check_dispatch.blood
+// (src/workspace-check-dispatch.ts).
+
+priv fn wcd_dispatch_failure() -> str {
+    r#"{"ok":false,"code":"WorkspaceCheckDispatchError","error":"Check collector metadata is invalid."}"#
+}
+
+priv fn wcd_validation_failure() -> str {
+    r#"{"ok":false,"code":"INVALID_WORKSPACE_CHECK","error":"Workspace check metadata is invalid or unsupported."}"#
+}
+
+priv fn wcd_success(value: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":${value}}"
+}
+
+priv fn wcd_collector() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wcd_claim_request() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn wcd_attempt() -> str { "44444444-4444-4444-8444-444444444444" }
+priv fn wcd_request_id() -> str { "55555555-5555-4555-8555-555555555555" }
+priv fn wcd_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wcd_commit() -> str { "a".repeat(40) }
+priv fn wcd_tree() -> str { "b".repeat(40) }
+priv fn wcd_digest() -> str { "c".repeat(64) }
+priv fn wcd_log_digest() -> str { "d".repeat(64) }
+priv fn wcd_image() -> str { "sha256:${"1".repeat(64)}" }
+priv fn wcd_other_image() -> str { "sha256:${"2".repeat(64)}" }
+
+priv fn wcd_binding_with(base: str) -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(wcd_binding_id()))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(base))
+    text.push("}")
+    text
+}
+
+priv fn wcd_binding() -> str { wcd_binding_with(wcd_commit()) }
+
+priv fn wcd_request_with(request_id: str, image: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(wcd_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(wcd_commit()))
+    text.push(",\"argv\":[\"bun\",\"--no-env-file\",\"--no-install\",\"check.ts\"],\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"timeoutMs\":1000}")
+    text
+}
+
+priv fn wcd_request() -> str { wcd_request_with(wcd_request_id(), wcd_image()) }
+
+priv fn wcd_intent_with(image: str, status: str, source_json: str) -> str {
+    let request = wcd_request_with(wcd_request_id(), image)
+    let end = request.len() - 1u64
+    let text: str = "{"
+    text.push(request[1..end])
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(wcd_binding())
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":10,\"source\":")
+    text.push(source_json)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn wcd_source() -> str {
+    "{\"treeOID\":${std.json.encode<str>(wcd_tree())},\"sourceSHA256\":${std.json.encode<str>(wcd_digest())}}"
+}
+
+priv fn wcd_intent() -> str {
+    wcd_intent_with(wcd_image(), "exported", wcd_source())
+}
+
+priv fn wcd_claim_request_input() -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(wcd_collector()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(wcd_claim_request()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(wcd_image()))
+    text.push("}")
+    text
+}
+
+priv fn wcd_claim_input_with(collector: str, attempt: str, conversation: str, intent: str) -> str {
+    let text: str = "{\"attemptID\":"
+    text.push(std.json.encode<str>(attempt))
+    text.push(",\"collectorID\":")
+    text.push(std.json.encode<str>(collector))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(wcd_claim_request()))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(wcd_image()))
+    text.push(",\"conversationKey\":")
+    text.push(std.json.encode<str>(conversation))
+    text.push(",\"workspaceCheck\":")
+    text.push(intent)
+    text.push("}")
+    text
+}
+
+priv fn wcd_claim_input() -> str {
+    wcd_claim_input_with(wcd_collector(), wcd_attempt(), "slack:C123:100.1", wcd_intent())
+}
+
+priv fn wcd_log() -> str {
+    "{\"sha256\":\"${wcd_log_digest()}\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}"
+}
+
+priv fn wcd_receipt_with(request_id: str, image: str) -> str {
+    let request = wcd_request_with(request_id, image)
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(request)
+    text.push(",\"binding\":")
+    text.push(wcd_binding())
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(wcd_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(wcd_digest()))
+    text.push(",\"platform\":\"linux/amd64\",\"startedAt\":10,\"finishedAt\":20,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(wcd_log())
+    text.push(",\"stderr\":")
+    text.push(wcd_log())
+    text.push("}}")
+    text
+}
+
+priv fn wcd_receipt() -> str {
+    wcd_receipt_with(wcd_request_id(), wcd_image())
+}
+
+priv fn wcd_completion_with(stdout_text: str, stderr_text: str, receipt: str) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(wcd_collector()))
+    text.push(",\"claimRequestID\":")
+    text.push(std.json.encode<str>(wcd_claim_request()))
+    text.push(",\"attemptID\":")
+    text.push(std.json.encode<str>(wcd_attempt()))
+    text.push(",\"receipt\":")
+    text.push(receipt)
+    text.push(",\"logs\":{\"stdoutBase64\":")
+    text.push(std.json.encode<str>(stdout_text))
+    text.push(",\"stderrBase64\":")
+    text.push(std.json.encode<str>(stderr_text))
+    text.push("}}")
+    text
+}
+
+priv fn wcd_completion() -> str {
+    wcd_completion_with("aGVsbG8=", "", wcd_receipt())
+}
+
+priv fn wcd_attempt_json() -> str {
+    "{\"attemptID\":\"${wcd_attempt()}\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"claimedAt\":110}"
+}
+
+priv fn wcd_target_json(reply_ts: str) -> str {
+    if reply_ts == "" { return "{\"channel\":\"CARFINTEST\"}" }
+    "{\"channel\":\"CARFINTEST\",\"replyTs\":${std.json.encode<str>(reply_ts)}}"
+}
+
+priv fn wcd_note(status: str, attempts: str, next_at: str) -> str {
+    let text: str = "{\"status\":"
+    text.push(std.json.encode<str>(status))
+    text.push(",\"attempts\":")
+    text.push(attempts)
+    text.push(",\"nextAttemptAt\":")
+    text.push(next_at)
+    text.push("}")
+    text
+}
+
+priv fn wcd_execution_full(
+    status: str,
+    queued_at: str,
+    target: str,
+    attempt: str,
+    receipt: str,
+    completed_at: str,
+    completion_sha: str,
+    cleanup_at: str,
+    logs: str,
+    notification: str,
+    machine_extra: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"requestID\":"
+    text.push(std.json.encode<str>(wcd_request_id()))
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"queuedAt\":")
+    text.push(queued_at)
+    text.push(",\"target\":")
+    text.push(target)
+    text.push(",\"attempt\":")
+    text.push(attempt)
+    text.push(",\"receipt\":")
+    text.push(receipt)
+    text.push(",\"completedAt\":")
+    text.push(completed_at)
+    text.push(",\"completionSHA256\":")
+    text.push(completion_sha)
+    text.push(",\"cleanupReconciledAt\":")
+    text.push(cleanup_at)
+    text.push(",\"logs\":")
+    text.push(logs)
+    text.push(",\"notification\":")
+    text.push(notification)
+    text.push(machine_extra)
+    text.push("}")
+    text
+}
+
+priv fn wcd_execution_with(
+    status: str,
+    queued_at: str,
+    target: str,
+    attempt: str,
+    receipt: str,
+    completed_at: str,
+    completion_sha: str,
+    cleanup_at: str,
+    logs: str,
+    notification_status: str,
+    attempts: str,
+    next_at: str,
+    machine_extra: str,
+) -> str {
+    wcd_execution_full(status, queued_at, target, attempt, receipt, completed_at,
+        completion_sha, cleanup_at, logs, wcd_note(notification_status, attempts, next_at), machine_extra)
+}
+
+priv fn wcd_queued_input() -> str {
+    wcd_execution_with("queued", "100", "null", "null", "null", "null", "null", "null", "null", "not_requested", "0", "0", "")
+}
+
+priv fn wcd_claimed_input() -> str {
+    wcd_execution_with("claimed", "100", "null", wcd_attempt_json(), "null", "null", "null", "null", "null", "not_requested", "0", "0", "")
+}
+
+priv fn wcd_logs_json() -> str {
+    "{\"key\":\"logs/check.json\",\"sha256\":${std.json.encode<str>(wcd_digest())}}"
+}
+
+priv fn wcd_out_claim_request(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_check_parse_claim_request_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wcd_out_claim(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_check_parse_claim_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wcd_out_completion(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = workspace_check_parse_completion_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wcd_out_execution(input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n = workspace_check_parse_execution_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace_check_dispatch constants, patterns and base64 validation" {
+    assert CHECK_UUID == "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    assert IMAGE == "^sha256:[0-9a-f]{64}$"
+    assert CHECK_IMAGE == "^sha256:[0-9a-f]{64}$"
+    assert WORKSPACE_CHECK_DISPATCH_ERROR_NAME == "WorkspaceCheckDispatchError"
+    assert WORKSPACE_CHECK_DISPATCH_ERROR_MESSAGE == "Check collector metadata is invalid."
+    assert WORKSPACE_CHECK_VALIDATION_CODE == "INVALID_WORKSPACE_CHECK"
+    assert WORKSPACE_CHECK_VALIDATION_MESSAGE == "Workspace check metadata is invalid or unsupported."
+    assert WORKSPACE_CHECK_LOGS_MAX_BASE64_LENGTH == 87384
+    assert WORKSPACE_CHECK_LOGS_MAX_BYTES == 65536
+
+    assert workspace_check_conversation_key_text("slack:C123:100.1")
+    assert workspace_check_conversation_key_text("AZaz09:._\\-")
+    assert workspace_check_conversation_key_text("a".repeat(256))
+    assert !workspace_check_conversation_key_text("")
+    assert !workspace_check_conversation_key_text("a".repeat(257))
+    assert !workspace_check_conversation_key_text("has space")
+    assert !workspace_check_conversation_key_text("slash/path")
+    assert !workspace_check_conversation_key_text("at@sign")
+    assert !workspace_check_conversation_key_text("unicode:é")
+
+    assert workspace_check_completion_log_base64("")
+    assert workspace_check_completion_log_base64("aGVsbG8=")
+    assert workspace_check_completion_log_base64("AA==")
+    assert workspace_check_completion_log_base64("AAA=")
+    assert workspace_check_completion_log_base64("AAAA")
+    assert !workspace_check_completion_log_base64("AB==")
+    assert !workspace_check_completion_log_base64("AAB=")
+    assert !workspace_check_completion_log_base64("aGVsbG8")
+    assert !workspace_check_completion_log_base64("aGVs bG8=")
+    assert !workspace_check_completion_log_base64("aGVsbG8-")
+    assert !workspace_check_completion_log_base64("====")
+    assert !workspace_check_completion_log_base64("A===")
+    assert !workspace_check_completion_log_base64("AAAA=")
+    assert !workspace_check_completion_log_base64("not base64")
+
+    let max_ok: str = "A".repeat(87380)
+    max_ok.push("AA==")
+    assert max_ok.len() == 87384
+    assert workspace_check_completion_log_base64(max_ok)
+    let max_plus_one: str = "A".repeat(87380)
+    max_plus_one.push("AAA=")
+    assert max_plus_one.len() == 87384
+    assert !workspace_check_completion_log_base64(max_plus_one)
+    assert !workspace_check_completion_log_base64("A".repeat(87388))
+}
+
+test "workspace_check_dispatch JS String status helper" {
+    let document = r#"{"a":"queued","b":["queued"],"c":null,"d":true,"e":1,"f":{},"g":[["queued"],""]}"#
+    let root = std.json.Cursor.new(std.bytes.of_str(document))
+    let a = cursor_field(root, "a") ?? root
+    let b = cursor_field(root, "b") ?? root
+    let c = cursor_field(root, "c") ?? root
+    let d = cursor_field(root, "d") ?? root
+    let e = cursor_field(root, "e") ?? root
+    let f = cursor_field(root, "f") ?? root
+    let g = cursor_field(root, "g") ?? root
+    assert workspace_check_dispatch_js_string(a) == "queued"
+    assert workspace_check_dispatch_js_string(b) == "queued"
+    assert workspace_check_dispatch_js_string(c) == "null"
+    assert workspace_check_dispatch_js_string(d) == "true"
+    assert workspace_check_dispatch_js_string(e) == "1"
+    assert workspace_check_dispatch_js_string(f) == "[object Object]"
+    assert workspace_check_dispatch_js_string(g) == "queued,"
+}
+
+test "workspace_check_dispatch claim request accepts exact fields and validates ids" {
+    let expected_value: str = "{\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"imageID\":\"${wcd_image()}\"}"
+    assert wcd_out_claim_request(wcd_claim_request_input()) == wcd_success(expected_value)
+    let failure = wcd_dispatch_failure()
+    let invalid: Vec<str> = [
+        "null", "[]", "true", "1", "\"text\"", "{}",
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111","extra":1}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":"sha256:111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":"sha256:111111111111111111111111111111111111111111111111111111111111111g"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":"SHA256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":123}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":null}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-9333-8333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-0333-8333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-c333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-7333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-33333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-222222222222","claimRequestID":"33333333-3333-4333-8333-33333333333A","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+        r#"{"collectorID":"22222222-2222-4222-8222-22222222222g","claimRequestID":"33333333-3333-4333-8333-333333333333","imageID":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}"#,
+    ]
+    for candidate in invalid {
+        assert wcd_out_claim_request(candidate) == failure
+    }
+}
+
+test "workspace_check_dispatch claim preserves exact shape and nested intent" {
+    let expected: str = "{\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"imageID\":\"${wcd_image()}\",\"attemptID\":\"${wcd_attempt()}\",\"conversationKey\":\"slack:C123:100.1\",\"workspaceCheck\":${wcd_intent()}}"
+    assert wcd_out_claim(wcd_claim_input()) == wcd_success(expected)
+
+    let punctuation = "AZaz09:._\\-"
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), punctuation, wcd_intent())).starts_with("{\"ok\":true")
+    let max_key = "k".repeat(256)
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), max_key, wcd_intent())).starts_with("{\"ok\":true")
+    let too_long = "k".repeat(257)
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), too_long, wcd_intent())) == wcd_dispatch_failure()
+}
+
+test "workspace_check_dispatch claim refuses malformed request, intent and claim fields with exact error classes" {
+    let dispatch = wcd_dispatch_failure()
+    let validation = wcd_validation_failure()
+
+    assert wcd_out_claim(wcd_claim_input().replace("\"attemptID\":\"${wcd_attempt()}\",", "")) == dispatch
+    assert wcd_out_claim(wcd_claim_input().replace("\"conversationKey\":", "\"extra\":1,\"conversationKey\":")) == dispatch
+    for bad in ["null", "[]", "true", "1", "\"text\""] {
+        assert wcd_out_claim(bad) == dispatch
+    }
+
+    for key in ["", "has space", "slash/path", "at@sign", "é"] {
+        assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), key, wcd_intent())) == dispatch
+    }
+
+    let requested = wcd_intent_with(wcd_image(), "requested", "null")
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), "slack:C123:100.1", requested)) == dispatch
+    let other_image = wcd_intent_with(wcd_other_image(), "exported", wcd_source())
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), "slack:C123:100.1", other_image)) == dispatch
+    let bad_source = r#"{"treeOID":"b","sourceSHA256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), wcd_attempt(), "slack:C123:100.1", wcd_intent_with(wcd_image(), "exported", bad_source))) == validation
+
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), "not-a-uuid", "slack:C123:100.1", wcd_intent())) == dispatch
+
+    // Request fields are checked before the intent (dispatch error).
+    assert wcd_out_claim(wcd_claim_input_with("bad", wcd_attempt(), "slack:C123:100.1", "{}")) == dispatch
+    // The intent is checked before claim-only conversation key, status and attempt checks (validation error).
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), "not-a-uuid", "bad key", "{}")) == validation
+    // A valid intent with the wrong status is checked before claim-only attempt (dispatch error).
+    assert wcd_out_claim(wcd_claim_input_with(wcd_collector(), "not-a-uuid", "slack:C123:100.1", requested)) == dispatch
+}
+
+test "workspace_check_dispatch completion validates logs, ids, receipt order and output" {
+    let expected: str = "{\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"attemptID\":\"${wcd_attempt()}\",\"receipt\":${wcd_receipt()},\"logs\":{\"stdoutBase64\":\"aGVsbG8=\",\"stderrBase64\":\"\"}}"
+    assert wcd_out_completion(wcd_completion()) == wcd_success(expected)
+    assert wcd_out_completion(wcd_completion_with("", "", wcd_receipt())).starts_with("{\"ok\":true")
+
+    let dispatch = wcd_dispatch_failure()
+    let validation = wcd_validation_failure()
+
+    assert wcd_out_completion(wcd_completion().replace("\"logs\":", "\"extra\":1,\"logs\":")) == dispatch
+    assert wcd_out_completion("null") == dispatch
+    assert wcd_out_completion("[]") == dispatch
+
+    let bad_logs: Vec<str> = [
+        wcd_completion().replace("\"stdoutBase64\":\"aGVsbG8=\"", "\"stdoutBase64\":\"AB==\""),
+        wcd_completion().replace("\"stdoutBase64\":\"aGVsbG8=\"", "\"stdoutBase64\":\"aGVsbG8\""),
+        wcd_completion().replace("\"stdoutBase64\":\"aGVsbG8=\"", "\"stdoutBase64\":123"),
+        wcd_completion().replace("\"stdoutBase64\":\"aGVsbG8=\"", "\"stdoutBase64\":null"),
+        wcd_completion().replace("\"stderrBase64\":\"\"", "\"stderrBase64\":\"A\""),
+        wcd_completion().replace("\"stdoutBase64\":\"aGVsbG8=\"", "\"stdoutBase64\":\"aGVsbG8=\",\"extra\":1"),
+        wcd_completion().replace("\"logs\":{", "\"logs\":null,\"ignored\":{"),
+    ]
+    for candidate in bad_logs {
+        assert wcd_out_completion(candidate) == dispatch
+    }
+
+    assert wcd_out_completion(wcd_completion().replace(wcd_collector(), "00000000-0000-0000-0000-000000000000")) == dispatch
+    assert wcd_out_completion(wcd_completion().replace(wcd_claim_request(), "not-a-uuid")) == dispatch
+    assert wcd_out_completion(wcd_completion().replace(wcd_attempt(), "44444444-4444-4444-4444-444444444444")) == dispatch
+
+    let wrong_receipt = wcd_completion_with("aGVsbG8=", "", "{}")
+    assert wcd_out_completion(wrong_receipt) == validation
+    assert wcd_out_completion(wrong_receipt.replace(wcd_collector(), "bad")) == dispatch
+    let bad_logs_and_receipt = wcd_completion_with("A", "", "{}")
+    assert wcd_out_completion(bad_logs_and_receipt) == dispatch
+}
+
+test "workspace_check_dispatch execution accepts queued, claimed and completed rows" {
+    let queued_expected: str = "{\"schemaVersion\":1,\"requestID\":\"${wcd_request_id()}\",\"status\":\"queued\",\"queuedAt\":100,\"target\":null,\"attempt\":null,\"receipt\":null,\"logs\":null,\"completedAt\":null,\"completionSHA256\":null,\"cleanupReconciledAt\":null,\"notification\":{\"status\":\"not_requested\",\"attempts\":0,\"nextAttemptAt\":0},\"machineIdentitySHA256\":null,\"machinePlatform\":null}"
+    assert wcd_out_execution(wcd_queued_input()) == wcd_success(queued_expected)
+
+    let claimed_expected: str = "{\"schemaVersion\":1,\"requestID\":\"${wcd_request_id()}\",\"status\":\"claimed\",\"queuedAt\":100,\"target\":null,\"attempt\":${wcd_attempt_json()},\"receipt\":null,\"logs\":null,\"completedAt\":null,\"completionSHA256\":null,\"cleanupReconciledAt\":null,\"notification\":{\"status\":\"not_requested\",\"attempts\":0,\"nextAttemptAt\":0},\"machineIdentitySHA256\":null,\"machinePlatform\":null}"
+    assert wcd_out_execution(wcd_claimed_input()) == wcd_success(claimed_expected)
+
+    let completed_extra = ",\"machineIdentitySHA256\":\"${wcd_digest()}\",\"machinePlatform\":\"linux/amd64\""
+    let logs = wcd_logs_json()
+    let completed_input = wcd_execution_with("completed", "100", wcd_target_json("100.1"), wcd_attempt_json(), wcd_receipt(), "120", std.json.encode<str>(wcd_digest()), "130", logs, "delivered", "3", "140", completed_extra)
+    let completed_out = wcd_out_execution(completed_input)
+    let completed_prefix: str = "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":{\"schemaVersion\":1,\"requestID\":\"${wcd_request_id()}\",\"status\":\"completed\",\"queuedAt\":100,\"target\":{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1\"},\"attempt\":${wcd_attempt_json()},\"receipt\":${wcd_receipt()},\"logs\":${logs},\"completedAt\":120,\"completionSHA256\":\"${wcd_digest()}\",\"cleanupReconciledAt\":130,\"notification\":{\"status\":\"delivered\",\"attempts\":3,\"nextAttemptAt\":140}"
+    assert completed_out.starts_with(completed_prefix)
+    assert completed_out.ends_with(",\"machineIdentitySHA256\":\"${wcd_digest()}\",\"machinePlatform\":\"linux/amd64\"}}")
+
+    let target_no_reply = wcd_target_json("")
+    let pending_completed = wcd_execution_with("completed", "100", target_no_reply, wcd_attempt_json(), wcd_receipt(), "120", std.json.encode<str>(wcd_digest()), "null", logs, "pending", "0", "10", "")
+    assert wcd_out_execution(pending_completed).contains("\"target\":{\"channel\":\"CARFINTEST\"}")
+
+    let null_machine = ",\"machineIdentitySHA256\":null,\"machinePlatform\":null"
+    let queued_null_machine = wcd_execution_with("queued", "100", "null", "null", "null", "null", "null", "null", "null", "not_requested", "0", "0", null_machine)
+    assert wcd_out_execution(queued_null_machine) == wcd_success(queued_expected)
+
+    let claimed_cleanup = wcd_execution_with("claimed", "100", "null", wcd_attempt_json(), "null", "null", "null", "150", "null", "not_requested", "0", "0", "")
+    assert wcd_out_execution(claimed_cleanup).contains("\"cleanupReconciledAt\":150")
+}
+
+test "workspace_check_dispatch execution refuses invalid fields, types and state combinations" {
+    let dispatch = wcd_dispatch_failure()
+    let validation = wcd_validation_failure()
+    let queued = wcd_queued_input()
+    let attempt = wcd_attempt_json()
+    let receipt = wcd_receipt()
+    let sha = std.json.encode<str>(wcd_digest())
+    let good_logs = wcd_logs_json()
+
+    let invalid_base: Vec<str> = [
+        "null", "[]", "true", "1", "\"text\"", "{}",
+        queued.replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        queued.replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+        queued.replace("\"schemaVersion\":1", "\"schemaVersion\":true"),
+        queued.replace("\"status\":\"queued\"", "\"status\":\"unknown\""),
+        queued.replace("\"status\":\"queued\"", "\"status\":1"),
+        queued.replace("\"status\":\"queued\"", "\"status\":null"),
+        queued.replace("\"queuedAt\":100", "\"queuedAt\":-1"),
+        queued.replace("\"queuedAt\":100", "\"queuedAt\":1.5"),
+        queued.replace("\"queuedAt\":100", "\"queuedAt\":9007199254740992"),
+        queued.replace("\"queuedAt\":100", "\"queuedAt\":\"100\""),
+        queued.replace("\"requestID\":\"${wcd_request_id()}\"", "\"requestID\":\"bad\""),
+        queued.replace("\"queuedAt\":100", "\"queuedAt\":100,\"extra\":1"),
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":\"${wcd_digest()}\"") ,
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machinePlatform\":\"linux/amd64\""),
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":\"${wcd_digest()}\",\"machinePlatform\":\"windows\""),
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":\"${wcd_digest()}\",\"machinePlatform\":null"),
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":null,\"machinePlatform\":\"linux/amd64\""),
+        wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", wcd_note("not_requested", "0", "0"), ",\"machineIdentitySHA256\":\"not-a-digest\",\"machinePlatform\":\"linux/arm64\""),
+    ]
+    for candidate in invalid_base {
+        assert wcd_out_execution(candidate) == dispatch
+    }
+
+    let invalid_targets: Vec<str> = [
+        "[]", "\"CARFINTEST\"", "1", "false", "{}",
+        "{\"channel\":\"carfintest\"}",
+        "{\"channel\":\"\"}",
+        "{\"channel\":\"${"A".repeat(65)}\"}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100\"}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1.2\"}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":\".1\"}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.\"}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":100}",
+        "{\"channel\":\"CARFINTEST\",\"replyTs\":\"100.1\",\"extra\":true}",
+    ]
+    for target in invalid_targets {
+        let input = wcd_execution_with("queued", "100", target, "null", "null", "null", "null", "null", "null", "not_requested", "0", "0", "")
+        assert wcd_out_execution(input) == dispatch
+    }
+
+    let invalid_attempts: Vec<str> = [
+        "{}",
+        "{\"attemptID\":\"${wcd_attempt()}\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\"}",
+        "{\"attemptID\":\"bad\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"claimedAt\":110}",
+        "{\"attemptID\":\"${wcd_attempt()}\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"claimedAt\":-1}",
+        "{\"attemptID\":\"${wcd_attempt()}\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"claimedAt\":1.5}",
+        "{\"attemptID\":\"${wcd_attempt()}\",\"collectorID\":\"${wcd_collector()}\",\"claimRequestID\":\"${wcd_claim_request()}\",\"claimedAt\":110,\"extra\":1}",
+    ]
+    for candidate in invalid_attempts {
+        let input = wcd_execution_with("claimed", "100", "null", candidate, "null", "null", "null", "null", "null", "not_requested", "0", "0", "")
+        assert wcd_out_execution(input) == dispatch
+    }
+
+    let invalid_logs: Vec<str> = [
+        "{}",
+        "{\"key\":\"k\"}",
+        "{\"key\":\"k\",\"sha256\":\"not-a-digest\"}",
+        "{\"key\":1,\"sha256\":\"${wcd_digest()}\"}",
+        "{\"key\":\"${"k".repeat(513)}\",\"sha256\":\"${wcd_digest()}\"}",
+        "{\"key\":\"k\",\"sha256\":\"${wcd_digest()}\",\"extra\":1}",
+    ]
+    for logs in invalid_logs {
+        let input = wcd_execution_with("completed", "100", "null", attempt, receipt, "120", sha, "null", logs, "not_requested", "0", "0", "")
+        assert wcd_out_execution(input) == dispatch
+    }
+
+    let invalid_notifications: Vec<str> = [
+        r#"{"status":"unknown","attempts":0,"nextAttemptAt":0}"#,
+        r#"{"status":"not_requested","attempts":-1,"nextAttemptAt":0}"#,
+        r#"{"status":"not_requested","attempts":33,"nextAttemptAt":0}"#,
+        r#"{"status":"not_requested","attempts":1.5,"nextAttemptAt":0}"#,
+        r#"{"status":"not_requested","attempts":0,"nextAttemptAt":-1}"#,
+        r#"{"status":"not_requested","attempts":0,"nextAttemptAt":0,"extra":1}"#,
+        r#"{"status":"not_requested","attempts":0}"#,
+        r#"null"#,
+        r#"[]"#,
+    ]
+    for notification in invalid_notifications {
+        let input = wcd_execution_full("queued", "100", "null", "null", "null", "null", "null", "null", "null", notification, "")
+        assert wcd_out_execution(input) == dispatch
+    }
+
+    let invalid_states: Vec<str> = [
+        wcd_execution_with("queued", "100", "null", attempt, "null", "null", "null", "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("queued", "100", "null", "null", receipt, "null", "null", "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("queued", "100", "null", "null", "null", "null", "null", "100", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("claimed", "100", "null", "null", "null", "null", "null", "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("claimed", "100", "null", attempt, receipt, "null", "null", "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", "null", receipt, "120", sha, "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, "null", "120", sha, "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, receipt, "null", sha, "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, receipt, "99", sha, "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, receipt, "120", "\"not-a-digest\"", "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, receipt, "120", sha, "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("claimed", "100", "null", attempt, "null", "120", "null", "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("queued", "100", "null", "null", "null", "null", sha, "null", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("queued", "100", "null", "null", "null", "null", "null", "null", good_logs, "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, receipt, "120", sha, "null", good_logs, "pending", "0", "10", ""),
+        wcd_execution_with("claimed", "100", "null", attempt, "null", "null", "null", "null", "null", "pending", "0", "10", ""),
+        wcd_execution_with("claimed", "100", "null", attempt, "null", "null", "null", "99", "null", "not_requested", "0", "0", ""),
+        wcd_execution_with("completed", "100", "null", attempt, wcd_receipt_with("66666666-6666-4666-8666-666666666666", wcd_image()), "120", sha, "null", good_logs, "not_requested", "0", "0", ""),
+    ]
+    for candidate in invalid_states {
+        assert wcd_out_execution(candidate) == dispatch
+    }
+
+    let bad_receipt = wcd_execution_with("completed", "100", "null", attempt, "{}", "120", sha, "null", good_logs, "not_requested", "0", "0", "")
+    assert wcd_out_execution(bad_receipt) == validation
+    let bad_receipt_bad_logs = wcd_execution_with("completed", "100", "null", attempt, "{}", "120", sha, "null", "{}", "not_requested", "0", "0", "")
+    assert wcd_out_execution(bad_receipt_bad_logs) == validation
+    let bad_target_bad_receipt = wcd_execution_with("claimed", "100", "[]", "null", "{}", "null", "null", "null", "null", "not_requested", "0", "0", "")
+    assert wcd_out_execution(bad_target_bad_receipt) == dispatch
+
+    // JS String(status) membership allows ["queued"], but strict status comparisons
+    // treat it as neither queued/claimed/completed; TS returns the raw value.
+    let array_status = queued.replace("\"status\":\"queued\"", "\"status\":[\"queued\"]")
+    assert wcd_out_execution(array_status).contains("\"status\":[\"queued\"]")
+    let array_note = queued.replace("\"status\":\"not_requested\"", "\"status\":[\"pending\"]")
+    assert wcd_out_execution(array_note) == dispatch
+}
+
+test "workspace_check_dispatch ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let malformed: Vec<str> = ["{", "", "[1,", "\"unterminated", "not json"]
+    for text in malformed {
+        let out: [u8; 64] = [0; 64]
+        assert workspace_check_parse_claim_request_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_claim_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_completion_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_execution_abi(std.bytes.of_str(text), mut out) == -2
+    }
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert workspace_check_parse_claim_request_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_claim_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_completion_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_execution_abi(bad_utf8, mut out) == -2
+
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_check_parse_claim_request_abi(std.bytes.of_str(wcd_claim_request_input()), mut tiny) == -1
+    assert workspace_check_parse_claim_abi(std.bytes.of_str(wcd_claim_input()), mut tiny) == -1
+    assert workspace_check_parse_completion_abi(std.bytes.of_str(wcd_completion()), mut tiny) == -1
+    assert workspace_check_parse_execution_abi(std.bytes.of_str(wcd_queued_input()), mut tiny) == -1
+
+    let failure_out: [u8; 1024] = [0; 1024]
+    let n = workspace_check_parse_claim_request_abi(std.bytes.of_str("{}"), mut failure_out)
+    assert n > 0
+    let failure_text = std.text.from_utf8_slice(failure_out[0..n.to_u64()]) ?? ""
+    assert failure_text == wcd_dispatch_failure()
+}

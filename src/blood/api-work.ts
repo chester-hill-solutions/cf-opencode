@@ -24,6 +24,8 @@ import type {
   WorkspaceDiscardAliasParseJson,
   WorkspaceDiscardParseJson,
   WorkspaceProfileParseJson,
+  WorkspaceCheckResultJson,
+  ValueEnvelopeJson,
   WorkspaceRevisionResultJson,
 } from "./types.js"
 import {
@@ -328,5 +330,122 @@ export const workBackend = {
     const input = writeText(repository)
     return callOut((out, outLength) =>
       wasm.workspace_github_ci_run_url(input.pointer, input.length, runID, attempt, out, outLength))
+  },
+  parseWorkspaceCheckCollectorClaimRequest<T>(value: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_check_collector_claim_request(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  parseWorkspaceCheckCollectorClaim<T>(value: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_check_collector_claim(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  parseWorkspaceCheckCollectorCompletion<T>(value: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_check_collector_completion(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  parseWorkspaceCheckExecution<T>(value: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_check_execution(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  workspaceCheckTreeEntries<T>(dataBase64: string, oidLength: number): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_check_tree_entries(p, l, o, ol), jsonForBlood({ dataBase64, oidLength }))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  parseWorkspaceCheckSnapshotHeader<T>(value: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_check_snapshot_header(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  verifyWorkspaceCheckSnapshot<T>(input: unknown): WorkspaceCheckResultJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.verify_workspace_check_snapshot(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as WorkspaceCheckResultJson<T>
+  },
+  workspaceProjectSetupInventory<T>(packages: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_project_setup_inventory(p, l, o, ol), jsonForBlood(packages))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  sameProjectSetupInventory(left: unknown, right: unknown): boolean {
+    const encoded = writeText(jsonForBlood({ left: left ?? null, right }))
+    return bool(wasm.same_project_setup_inventory(encoded.pointer, encoded.length))
+  },
+  parseWorkspaceProjectSetupApproval<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_project_setup_approval(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  workspaceProjectSetupApprovalSha256Input(value: unknown): ValueEnvelopeJson<string> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_project_setup_approval_sha256_input(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<string>
+  },
+  workspaceProjectSetupArgv<T>(approvalSHA256: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_project_setup_argv(p, l, o, ol), jsonForBlood(approvalSHA256))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  isWorkspaceProjectSetupArgv(argv: unknown): boolean {
+    const encoded = writeText(jsonForBlood(argv))
+    return wasm.is_workspace_project_setup_argv(encoded.pointer, encoded.length) === 1
+  },
+  parseWorkspaceProjectSetupWorkReceipt<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_project_setup_work_receipt(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  parseWorkspaceProjectSetupReport<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_project_setup_report(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  workspaceProjectSetupReportSha256Input(value: unknown): ValueEnvelopeJson<string> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_project_setup_report_sha256_input(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<string>
+  },
+  workspaceProjectSetupReview<T>(input: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_project_setup_review(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  workspaceOfflineSetupEvidence<T>(input: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_offline_setup_evidence(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  isWorkspaceOfflineSetup(argv: unknown): boolean {
+    const encoded = writeText(jsonForBlood(argv))
+    return wasm.is_workspace_offline_setup(encoded.pointer, encoded.length) === 1
+  },
+  parseWorkspaceOfflineSetupReport<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_offline_setup_report(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  workspaceOfflineSetupReportSha256Input(value: unknown): ValueEnvelopeJson<string> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_offline_setup_report_sha256_input(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<string>
+  },
+  parseWorkspaceOfflineSetupReportAck<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_offline_setup_report_ack(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  parseWorkspaceOfflineSetupRecord<T>(value: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.parse_workspace_offline_setup_record(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  workspaceOfflineSetupReview<T>(input: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.workspace_offline_setup_review(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
   },
 }

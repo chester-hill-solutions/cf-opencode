@@ -1,0 +1,778 @@
+namespace aboiteau.backend
+
+// Pure branch-grant logic from src/branch-grant.ts.
+//
+// Blood owns:
+//   - branchSlot validation: /^[a-z][a-z0-9-]{0,27}$/
+//   - branchGrant validation: strict 9-field object, tokenSHA256, expiresAt
+//     (z.iso.datetime() default: UTC Z, seconds required), runID (z.uuid()),
+//     tenantID/agentID (validTenantID), expectedBaseCommit (validBaseCommit),
+//     1..8 unique branch slots
+//   - sameRun(left, right): field-by-field equality of runID, tenantID,
+//     agentID, repository, baseBranch, expectedBaseCommit
+//   - branchTargets / branchScope: repository selection canonicalisation,
+//     SHA-256 scope derivation, per-slot conversation key and working branch
+//   - resolveBranchScope pure decisions: Bearer token extraction, API/MCP token
+//     exclusion, tenancy-mode check and HTTP status selection
+//
+// D1 lookups (agentBelongsToTenant), environment reads, Response objects,
+// Date.now() and Zod error throwing stay in TypeScript.
+//
+// ABI exports (input is UTF-8 JSON; malformed JSON or wrong top-level shape
+// returns -2, an output buffer that is too small returns -1):
+//   valid_branch_slot(input, out)       JSON string -> JSON true | false
+//   parse_branch_grant(input, out)      JSON value -> {ok,error,value}
+//   same_run(input, out)                {"left":object,"right":object} -> JSON true | false
+//   branch_targets(input, out)          target fields -> {ok,error,value}
+//   branch_scope(input, out)            full grant -> {ok,error,value}
+//   branch_bearer_token(input, out)     JSON string|null -> {"token":string|null}
+//   branch_token_allowed(input, out)    {"authorization","apiToken","mcpToken"} -> JSON true | false
+//   resolve_branch_scope_status(input, out)
+//                                         {"hasGrants","failed","authorized",
+//                                          "tenancyPresent","tenancyMode","agentBelongs"}
+//                                         -> JSON number (200/401/403/404/503)
+//
+// Envelopes:
+//   success: {"ok":true,"error":"","value":<value or null>}
+//   failure: {"ok":false,"error":"Branch grant metadata is invalid.","value":null}
+//
+// branchTargets/branchScope failures can also use the repository validation
+// message "Workspace repository metadata is invalid or unsupported." or the
+// tenancy message "invalid tenant/agent id".
+
+pub const BRANCH_SLOT_PATTERN: str = "^[a-z][a-z0-9-]{0,27}$"
+pub const BRANCH_GRANT_ERROR: str = "Branch grant metadata is invalid."
+pub const BRANCH_GRANT_MAX_SLOTS: u64 = 8
+pub const BRANCH_GRANT_MAX_TOKEN_LENGTH: u64 = 128
+pub const BRANCH_GRANT_MIN_TOKEN_LENGTH: u64 = 32
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchGrantOut {
+    tokenSHA256: str
+    expiresAt: str
+    runID: str
+    tenantID: str
+    agentID: str
+    repository: str
+    baseBranch: str
+    expectedBaseCommit: str
+    slots: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchGrantParseOut {
+    ok: bool
+    error: str
+    value: Option<BranchGrantOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchSelectionOut {
+    repository: str
+    baseBranch: str
+    workingBranch: str
+    expectedBaseCommit: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchTargetEntryOut {
+    slot: str
+    key: str
+    selection: BranchSelectionOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchScopeOut {
+    runID: str
+    repository: str
+    baseBranch: str
+    expectedBaseCommit: str
+    branches: Vec<BranchTargetEntryOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchScopeWithExpiryOut {
+    runID: str
+    repository: str
+    baseBranch: str
+    expectedBaseCommit: str
+    branches: Vec<BranchTargetEntryOut>
+    expiresAt: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchScopeEnvelopeOut {
+    ok: bool
+    error: str
+    value: Option<BranchScopeOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchScopeWithExpiryEnvelopeOut {
+    ok: bool
+    error: str
+    value: Option<BranchScopeWithExpiryOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchTokenOut {
+    token: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ResolveBranchScopeStatusIn {
+    hasGrants: bool
+    failed: bool
+    authorized: bool
+    tenancyPresent: bool
+    tenancyMode: Option<str> = .None
+    agentBelongs: bool
+}
+
+// ---------------------------------------------------------------------------
+// Validation primitives
+
+/// branchSlot: /^[a-z][a-z0-9-]{0,27}$/
+pub fn branch_slot_valid_text(slot: str) -> bool {
+    if slot.len() < 1 || slot.len() > 28 { return false }
+    let first = slot.byte(0)
+    if first < 'a' || first > 'z' { return false }
+    for i in 1..slot.len() {
+        let c = slot.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// z.uuid(): version 1-8, variant 8/9/a/b, case-insensitive, plus the two
+/// lowercase all-zero/all-f sentinel UUIDs.
+pub fn branch_uuid_text(text: str) -> bool {
+    if text.len() != 36 { return false }
+    if text == "00000000-0000-0000-0000-000000000000" { return true }
+    if text == "ffffffff-ffff-ffff-ffff-ffffffffffff" { return true }
+    for i in 0..36 {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+            continue
+        }
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return false }
+        if i == 14 {
+            if c < '1' || c > '8' { return false }
+        }
+        if i == 19 {
+            if c != '8' && c != '9' && c != 'a' && c != 'b' &&
+                c != 'A' && c != 'B' { return false }
+        }
+    }
+    true
+}
+
+/// tokenSHA256: /^[a-f0-9]{64}$/
+pub fn branch_token_sha256_text(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn branch_ascii_digits(text: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > text.len() { return .None }
+    let value: u64 = 0
+    for i in start..start + count {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn branch_leap_year(year: u64) -> bool {
+    year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+}
+
+priv fn branch_days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if branch_leap_year(year) { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    31
+}
+
+/// z.iso.datetime() with Zod defaults (offset: false, local: false,
+/// precision: null): YYYY-MM-DDTHH:MM:SS(.fractional)?Z with a real calendar date.
+pub fn branch_iso_datetime_text(text: str) -> bool {
+    if text.len() < 20 { return false }
+    // Every matched character is ASCII; reject any non-ASCII byte up front.
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return false }
+    }
+    if text.byte(4) != '-' || text.byte(7) != '-' || text.byte(10) != 'T' { return false }
+    let year = match branch_ascii_digits(text, 0, 4) { .Some(v) => v, .None => { return false } }
+    let month = match branch_ascii_digits(text, 5, 2) { .Some(v) => v, .None => { return false } }
+    let day = match branch_ascii_digits(text, 8, 2) { .Some(v) => v, .None => { return false } }
+    if month < 1 || month > 12 { return false }
+    if day < 1 || day > branch_days_in_month(year, month) { return false }
+    if text.byte(13) != ':' || text.byte(16) != ':' { return false }
+    let hour = match branch_ascii_digits(text, 11, 2) { .Some(v) => v, .None => { return false } }
+    let minute = match branch_ascii_digits(text, 14, 2) { .Some(v) => v, .None => { return false } }
+    let second = match branch_ascii_digits(text, 17, 2) { .Some(v) => v, .None => { return false } }
+    if hour > 23 || minute > 59 || second > 59 { return false }
+    let index: u64 = 19
+    if index < text.len() && text.byte(index) == '.' {
+        index += 1
+        let start = index
+        while index < text.len() && text.byte(index) >= '0' && text.byte(index) <= '9' {
+            index += 1
+        }
+        if index == start { return false }
+    }
+    if index + 1 != text.len() { return false }
+    text.byte(index) == 'Z'
+}
+
+// ---------------------------------------------------------------------------
+// Grant parsing
+
+priv fn branch_common_from_cursor(root: std.json.Cursor) -> Option<BranchGrantOut> {
+    let run_id = match cursor_string(root, "runID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !branch_uuid_text(run_id) { return .None }
+    let tenant_id = match cursor_string(root, "tenantID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !valid_tenant_id_text(tenant_id) { return .None }
+    let agent_id = match cursor_string(root, "agentID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !valid_tenant_id_text(agent_id) { return .None }
+    let repository = match cursor_string(root, "repository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_branch = match cursor_string(root, "baseBranch") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let expected_base_commit = match cursor_string(root, "expectedBaseCommit") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_base_commit_text(expected_base_commit) { return .None }
+    let slots_field = match cursor_field(root, "slots") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (slots_field.kind() ?? .Null) != .Array { return .None }
+    let slots: Vec<str> = []
+    let iter: std.json.Cursor = slots_field
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if slots.len() >= BRANCH_GRANT_MAX_SLOTS { return .None }
+        let slot = match workspace_check_string_value(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !branch_slot_valid_text(slot) { return .None }
+        if slots.contains(slot.clone()) { return .None }
+        slots.push(slot)
+    }
+    if slots.len() < 1 { return .None }
+    .Some(BranchGrantOut {
+        tokenSHA256: "",
+        expiresAt: "",
+        runID: run_id,
+        tenantID: tenant_id,
+        agentID: agent_id,
+        repository,
+        baseBranch: base_branch,
+        expectedBaseCommit: expected_base_commit,
+        slots,
+    })
+}
+
+/// Validate the complete branchGrant strictObject (9 own fields).
+pub fn branch_grant_from_cursor(root: std.json.Cursor) -> Option<BranchGrantOut> {
+    let required: [str; 9] = [
+        "tokenSHA256", "expiresAt", "runID", "tenantID", "agentID",
+        "repository", "baseBranch", "expectedBaseCommit", "slots",
+    ]
+    let optional: [str; 0] = []
+    if !workspace_check_has_exact_fields(root, required, optional) { return .None }
+    let token_sha = match cursor_string(root, "tokenSHA256") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !branch_token_sha256_text(token_sha) { return .None }
+    let expires_at = match cursor_string(root, "expiresAt") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !branch_iso_datetime_text(expires_at) { return .None }
+    let common = match branch_common_from_cursor(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(BranchGrantOut {
+        tokenSHA256: token_sha,
+        expiresAt: expires_at,
+        runID: common.runID,
+        tenantID: common.tenantID,
+        agentID: common.agentID,
+        repository: common.repository,
+        baseBranch: common.baseBranch,
+        expectedBaseCommit: common.expectedBaseCommit,
+        slots: common.slots,
+    })
+}
+
+/// Target grant: the 7 Omit fields plus optional tokenSHA256/expiresAt
+/// (when a full grant is passed, those two are validated too).
+pub fn branch_target_grant_from_cursor(root: std.json.Cursor) -> Option<BranchGrantOut> {
+    let required: [str; 7] = [
+        "runID", "tenantID", "agentID", "repository", "baseBranch", "expectedBaseCommit", "slots",
+    ]
+    let optional: [str; 2] = ["tokenSHA256", "expiresAt"]
+    if !workspace_check_has_exact_fields(root, required, optional) { return .None }
+    let token_sha: str = match cursor_string(root, "tokenSHA256") {
+        .Some(v) => {
+            if !branch_token_sha256_text(v) { return .None }
+            v
+        },
+        .None => "",
+    }
+    let expires_at: str = match cursor_string(root, "expiresAt") {
+        .Some(v) => {
+            if !branch_iso_datetime_text(v) { return .None }
+            v
+        },
+        .None => "",
+    }
+    match branch_common_from_cursor(root) {
+        .Some(v) => .Some(BranchGrantOut {
+            tokenSHA256: token_sha,
+            expiresAt: expires_at,
+            runID: v.runID,
+            tenantID: v.tenantID,
+            agentID: v.agentID,
+            repository: v.repository,
+            baseBranch: v.baseBranch,
+            expectedBaseCommit: v.expectedBaseCommit,
+            slots: v.slots,
+        }),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selection, targets and scope
+
+/// parseWorkspaceRepositorySelection for an already-split selection.
+priv fn branch_selection_value(
+    repository_text: str,
+    base_text: str,
+    working_text: str,
+    expected: Option<str>,
+) -> Option<BranchSelectionOut> {
+    let repository = match workspace_repository_parse_url(repository_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !workspace_repository_valid_branch_text(base_text) { return .None }
+    if !workspace_repository_valid_branch_text(working_text) { return .None }
+    if std.text.ascii_lower_str(base_text) == std.text.ascii_lower_str(working_text) { return .None }
+    match expected {
+        .Some(commit) => if !workspace_repository_valid_base_commit_text(commit) { return .None },
+        .None => {}
+    }
+    .Some(BranchSelectionOut {
+        repository,
+        baseBranch: base_text.clone(),
+        workingBranch: working_text.clone(),
+        expectedBaseCommit: expected.clone(),
+    })
+}
+
+priv fn branch_targets_failure(error: str) -> BranchScopeEnvelopeOut {
+    BranchScopeEnvelopeOut { ok: false, error: error.clone(), value: .None }
+}
+
+/// Deterministic identities only; a target never substitutes for the live grant.
+pub fn branch_targets_value(grant: BranchGrantOut) -> BranchScopeEnvelopeOut {
+    let initial_working = "aboiteau/${grant.runID}/${grant.slots[0]}"
+    let initial = match branch_selection_value(grant.repository, grant.baseBranch, initial_working, .None) {
+        .Some(v) => v,
+        .None => { return branch_targets_failure(WORKSPACE_REPOSITORY_MESSAGE.clone()) }
+    }
+    let canonical: str = "["
+    canonical.push(std.json.encode<str>(grant.runID))
+    canonical.push(",")
+    canonical.push(std.json.encode<str>(grant.tenantID))
+    canonical.push(",")
+    canonical.push(std.json.encode<str>(grant.agentID))
+    canonical.push(",")
+    canonical.push(std.json.encode<str>(initial.repository))
+    canonical.push(",")
+    canonical.push(std.json.encode<str>(initial.baseBranch))
+    canonical.push("]")
+    let digest = std.crypto.sha256(std.bytes.of_str(canonical))
+    let scope = std.enc.hex_32(digest)
+    let branches: Vec<BranchTargetEntryOut> = []
+    for i in 0..grant.slots.len() {
+        let slot = grant.slots[i]
+        let working = "aboiteau/${scope}/${slot}"
+        let selection = match branch_selection_value(initial.repository, initial.baseBranch, working, .Some(grant.expectedBaseCommit.clone())) {
+            .Some(v) => v,
+            .None => { return branch_targets_failure(WORKSPACE_REPOSITORY_MESSAGE.clone()) }
+        }
+        let key_result = conversation_key_value(
+            .Some(AgentRef { tenantID: grant.tenantID.clone(), agentID: grant.agentID.clone() }),
+            "branch:${scope}:${slot}",
+        )
+        if !key_result.ok {
+            return branch_targets_failure(key_result.error)
+        }
+        branches.push(BranchTargetEntryOut {
+            slot: slot.clone(),
+            key: key_result.key,
+            selection,
+        })
+    }
+    BranchScopeEnvelopeOut {
+        ok: true,
+        error: "",
+        value: .Some(BranchScopeOut {
+            runID: grant.runID.clone(),
+            repository: initial.repository,
+            baseBranch: initial.baseBranch,
+            expectedBaseCommit: grant.expectedBaseCommit.clone(),
+            branches,
+        }),
+    }
+}
+
+pub fn branch_scope_value(grant: BranchGrantOut) -> BranchScopeWithExpiryEnvelopeOut {
+    let targets = branch_targets_value(grant)
+    if !targets.ok {
+        return BranchScopeWithExpiryEnvelopeOut { ok: false, error: targets.error, value: .None }
+    }
+    let scope = match targets.value {
+        .Some(v) => v,
+        .None => { return BranchScopeWithExpiryEnvelopeOut { ok: false, error: BRANCH_GRANT_ERROR.clone(), value: .None } }
+    }
+    BranchScopeWithExpiryEnvelopeOut {
+        ok: true,
+        error: "",
+        value: .Some(BranchScopeWithExpiryOut {
+            runID: scope.runID,
+            repository: scope.repository,
+            baseBranch: scope.baseBranch,
+            expectedBaseCommit: scope.expectedBaseCommit,
+            branches: scope.branches,
+            expiresAt: grant.expiresAt.clone(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sameRun
+
+priv fn branch_same_field(left: std.json.Cursor, right: std.json.Cursor, key: str) -> bool {
+    match cursor_field(left, key) {
+        .Some(l) => match cursor_field(right, key) {
+            .Some(r) => match workspace_check_string_value(l) {
+                .Some(ls) => match workspace_check_string_value(r) {
+                    .Some(rs) => ls == rs,
+                    .None => false,
+                },
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => match cursor_field(right, key) {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+/// Exact port of sameRun: compares runID, tenantID, agentID, repository,
+/// baseBranch and expectedBaseCommit. tokenSHA256, expiresAt and slots are ignored.
+pub fn branch_same_run(left: std.json.Cursor, right: std.json.Cursor) -> bool {
+    if !branch_same_field(left, right, "runID") { return false }
+    if !branch_same_field(left, right, "tenantID") { return false }
+    if !branch_same_field(left, right, "agentID") { return false }
+    if !branch_same_field(left, right, "repository") { return false }
+    if !branch_same_field(left, right, "baseBranch") { return false }
+    branch_same_field(left, right, "expectedBaseCommit")
+}
+
+// ---------------------------------------------------------------------------
+// resolveBranchScope pure decisions
+
+/// /^Bearer ([a-zA-Z0-9_-]{32,128})$/ first capture.
+pub fn branch_bearer_token_text(header: Option<str>) -> Option<str> {
+    let text = match header {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let prefix = "Bearer "
+    if text.len() < prefix.len() + BRANCH_GRANT_MIN_TOKEN_LENGTH { return .None }
+    for i in 0..prefix.len() {
+        if text.byte(i) != prefix.byte(i) { return .None }
+    }
+    let token_len = text.len() - prefix.len()
+    if token_len < BRANCH_GRANT_MIN_TOKEN_LENGTH || token_len > BRANCH_GRANT_MAX_TOKEN_LENGTH {
+        return .None
+    }
+    for i in prefix.len()..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return .None }
+    }
+    .Some(text[prefix.len()..text.len()].clone())
+}
+
+/// Token must match the Bearer shape and not equal the configured API or MCP token.
+pub fn branch_token_allowed_value(
+    authorization: Option<str>,
+    api_token: Option<str>,
+    mcp_token: Option<str>,
+) -> bool {
+    let token = match branch_bearer_token_text(authorization) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match api_token {
+        .Some(v) => if token == v { return false },
+        .None => {}
+    }
+    match mcp_token {
+        .Some(v) => if token == v { return false },
+        .None => {}
+    }
+    true
+}
+
+/// Exact pure decision sequence of resolveBranchScope:
+/// missing grants -> 404; thrown work -> 503; rejected authorize -> 401;
+/// tenancy missing/legacy -> 503; agent outside tenant -> 403; otherwise 200.
+pub fn resolve_branch_scope_status_value(input: ResolveBranchScopeStatusIn) -> i32 {
+    if !input.hasGrants { return 404 }
+    if input.failed { return 503 }
+    if !input.authorized { return 401 }
+    if !input.tenancyPresent { return 503 }
+    if tenancy_mode_text(input.tenancyPresent, input.tenancyMode) != "strict" { return 503 }
+    if !input.agentBelongs { return 403 }
+    200
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn branch_grant_slot_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let slot = match document {
+        .Str { value } => value,
+        _ => { return -2 }
+    }
+    write_text(if branch_slot_valid_text(slot) { "true" } else { "false" }, mut out)
+}
+
+pub fn branch_grant_parse_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match branch_grant_from_cursor(root) {
+        .Some(grant) => BranchGrantParseOut { ok: true, error: "", value: .Some(grant) },
+        .None => BranchGrantParseOut { ok: false, error: BRANCH_GRANT_ERROR.clone(), value: .None },
+    }
+    write_text(std.json.encode<BranchGrantParseOut>(result), mut out)
+}
+
+pub fn branch_grant_same_run_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let left = match cursor_field(root, "left") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let right = match cursor_field(root, "right") {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    if (left.kind() ?? .Null) != .Object || (right.kind() ?? .Null) != .Object { return -2 }
+    let same = branch_same_run(left, right)
+    write_text(if same { "true" } else { "false" }, mut out)
+}
+
+pub fn branch_grant_targets_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match branch_target_grant_from_cursor(root) {
+        .Some(grant) => branch_targets_value(grant),
+        .None => BranchScopeEnvelopeOut { ok: false, error: BRANCH_GRANT_ERROR.clone(), value: .None },
+    }
+    write_text(std.json.encode<BranchScopeEnvelopeOut>(result), mut out)
+}
+
+pub fn branch_grant_scope_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result = match branch_grant_from_cursor(root) {
+        .Some(grant) => branch_scope_value(grant),
+        .None => BranchScopeWithExpiryEnvelopeOut { ok: false, error: BRANCH_GRANT_ERROR.clone(), value: .None },
+    }
+    write_text(std.json.encode<BranchScopeWithExpiryEnvelopeOut>(result), mut out)
+}
+
+pub fn branch_grant_bearer_token_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let header: Option<str> = match document {
+        .Str { value } => .Some(value),
+        .Null => .None,
+        _ => { return -2 }
+    }
+    let result = BranchTokenOut { token: branch_bearer_token_text(header) }
+    write_text(std.json.encode<BranchTokenOut>(result), mut out)
+}
+
+pub fn branch_grant_token_allowed_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    if !cursor_only_fields(root, ["authorization", "apiToken", "mcpToken"]) { return -2 }
+    let authorization: Option<str> = match cursor_field(root, "authorization") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => match workspace_check_string_value(v) { .Some(s) => .Some(s), .None => { return -2 } },
+            .Null => .None,
+            _ => { return -2 }
+        },
+        .None => { return -2 }
+    }
+    let api_token: Option<str> = match cursor_field(root, "apiToken") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => match workspace_check_string_value(v) { .Some(s) => .Some(s), .None => { return -2 } },
+            .Null => .None,
+            _ => { return -2 }
+        },
+        .None => .None
+    }
+    let mcp_token: Option<str> = match cursor_field(root, "mcpToken") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => match workspace_check_string_value(v) { .Some(s) => .Some(s), .None => { return -2 } },
+            .Null => .None,
+            _ => { return -2 }
+        },
+        .None => .None
+    }
+    let allowed = branch_token_allowed_value(authorization, api_token, mcp_token)
+    write_text(if allowed { "true" } else { "false" }, mut out)
+}
+
+pub fn branch_grant_resolve_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    if !cursor_only_fields(root, [
+        "hasGrants", "failed", "authorized", "tenancyPresent", "tenancyMode", "agentBelongs",
+    ]) { return -2 }
+    let has_grants = match cursor_bool(root, "hasGrants") { .Some(v) => v, .None => { return -2 } }
+    let failed = match cursor_bool(root, "failed") { .Some(v) => v, .None => { return -2 } }
+    let authorized = match cursor_bool(root, "authorized") { .Some(v) => v, .None => { return -2 } }
+    let tenancy_present = match cursor_bool(root, "tenancyPresent") { .Some(v) => v, .None => { return -2 } }
+    let agent_belongs = match cursor_bool(root, "agentBelongs") { .Some(v) => v, .None => { return -2 } }
+    let tenancy_mode: Option<str> = match cursor_field(root, "tenancyMode") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Str => match workspace_check_string_value(v) { .Some(s) => .Some(s), .None => { return -2 } },
+            .Null => .None,
+            _ => { return -2 }
+        },
+        .None => .None
+    }
+    let status = resolve_branch_scope_status_value(ResolveBranchScopeStatusIn {
+        hasGrants: has_grants,
+        failed,
+        authorized,
+        tenancyPresent: tenancy_present,
+        tenancyMode: tenancy_mode,
+        agentBelongs: agent_belongs,
+    })
+    write_text(format_number(status.to_f64()), mut out)
+}
+
+@export("valid_branch_slot")
+pub fn wasm_valid_branch_slot(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_slot_abi(input, mut out)
+}
+
+@export("parse_branch_grant")
+pub fn wasm_parse_branch_grant(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_parse_abi(input, mut out)
+}
+
+@export("same_run")
+pub fn wasm_same_run(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_same_run_abi(input, mut out)
+}
+
+@export("branch_targets")
+pub fn wasm_branch_targets(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_targets_abi(input, mut out)
+}
+
+@export("branch_scope")
+pub fn wasm_branch_scope(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_scope_abi(input, mut out)
+}
+
+@export("branch_bearer_token")
+pub fn wasm_branch_bearer_token(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_bearer_token_abi(input, mut out)
+}
+
+@export("branch_token_allowed")
+pub fn wasm_branch_token_allowed(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_token_allowed_abi(input, mut out)
+}
+
+@export("resolve_branch_scope_status")
+pub fn wasm_resolve_branch_scope_status(input: [u8], mut out: [u8]) -> i32 {
+    branch_grant_resolve_status_abi(input, mut out)
+}

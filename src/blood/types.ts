@@ -728,6 +728,13 @@ export interface WorkspaceCheckEnvelopeJson<T> {
   value: T | null
 }
 
+export interface WorkspaceCheckResultJson<T> {
+  ok: boolean
+  code: string
+  error: string
+  value: T | null
+}
+
 export interface RecoveryEnvelopeJson<T> {
   ok: boolean
   code: string

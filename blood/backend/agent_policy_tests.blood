@@ -1,0 +1,521 @@
+namespace aboiteau.backend
+
+// Blood tests for blood/backend/agent_policy.blood (ported from src/agent-policy.ts).
+
+priv fn ap_test_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn ap_abi(kind: str, input: [u8], mut out: [u8]) -> i32 {
+    if kind == "agent" { return with_agent_bounds_abi(input, mut out) }
+    if kind == "operator" { return with_operator_bounds_abi(input, mut out) }
+    if kind == "parse" { return parse_owner_policy_abi(input, mut out) }
+    if kind == "changed" { return changed_policy_abi(input, mut out) }
+    -99
+}
+
+priv fn ap_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = ap_abi(kind, std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ap_code(kind: str, input: str) -> i32 {
+    let out: [u8; 65536] = [0; 65536]
+    ap_abi(kind, std.bytes.of_str(input), mut out)
+}
+
+priv fn ap_bytes_code(kind: str, input: [u8]) -> i32 {
+    let out: [u8; 65536] = [0; 65536]
+    ap_abi(kind, input, mut out)
+}
+
+priv fn ap_tiny_code(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    ap_abi(kind, std.bytes.of_str(input), mut out)
+}
+
+priv fn ap_field(value: std.json.Value, key: str) -> std.json.Value {
+    json_get(value, key) ?? .Null
+}
+
+priv fn ap_number(value: std.json.Value, key: str) -> f64 {
+    match ap_field(value, key) {
+        .Number { value: number } => number_as_f64(number) ?? std.f64.NAN,
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn ap_text(value: std.json.Value, key: str) -> str {
+    match ap_field(value, key) {
+        .Str { value: text } => text,
+        _ => "",
+    }
+}
+
+priv fn ap_bool(value: std.json.Value, key: str) -> bool {
+    match ap_field(value, key) {
+        .Bool { value: flag } => flag,
+        _ => false,
+    }
+}
+
+priv fn ap_stored_text(stored: bool) -> str {
+    if stored { "true" } else { "false" }
+}
+
+priv fn ap_deny_json() -> str {
+    r#"["sudo *","rm -rf *","git push --force*","git reset --hard*","chmod 777 *","curl * | sh","curl * | bash","wget * | sh"]"#
+}
+
+priv fn ap_settings_base() -> str {
+    r#"{"workspaceRepo":"https://github.com/org/repo","workspaceBranch":"main","model":"openai/gpt","pollSeconds":2,"streaming":true,"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":["git log"],"deny":["rm *"]},"onboarding":{},"version":1}"#
+}
+
+priv fn ap_agent_input(settings: str, stored: bool) -> str {
+    "{\"settings\":${settings},\"stored\":${ap_stored_text(stored)}}"
+}
+
+priv fn ap_bounds(budget: str, max: str, allow: str) -> str {
+    r#"{"dailyBudgetUSD":__B__,"maxContainers":__M__,"permissions":{"allow":__A__,"ask":[],"deny":[]}}"#
+        .replace("__B__", budget)
+        .replace("__M__", max)
+        .replace("__A__", allow)
+}
+
+priv fn ap_bounds_full(budget: str, max: str, allow: str, ask: str, deny: str) -> str {
+    r#"{"dailyBudgetUSD":__B__,"maxContainers":__M__,"permissions":{"allow":__A__,"ask":__K__,"deny":__D__}}"#
+        .replace("__B__", budget)
+        .replace("__M__", max)
+        .replace("__A__", allow)
+        .replace("__K__", ask)
+        .replace("__D__", deny)
+}
+
+priv fn ap_policy_value(budget: str, max: str, permissions: str) -> str {
+    r#"{"dailyBudgetUSD":__B__,"maxContainers":__M__,"permissions":__P__}"#
+        .replace("__B__", budget)
+        .replace("__M__", max)
+        .replace("__P__", permissions)
+}
+
+priv fn ap_parse_with_bounds(value: str, bounds: str) -> str {
+    "{\"value\":${value},\"bounds\":${bounds}}"
+}
+
+priv fn ap_parse_without_bounds(value: str) -> str {
+    "{\"value\":${value}}"
+}
+
+priv fn ap_repeat_array(count: u64, prefix: str) -> str {
+    let out: str = "["
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>("${prefix}${i}"))
+    }
+    out.push("]")
+    out
+}
+
+priv fn ap_operator_input(next: str, current: str, body: str) -> str {
+    "{\"next\":${next},\"current\":${current},\"body\":${body}}"
+}
+
+priv fn ap_permissions(allow: str, ask: str, deny: str) -> str {
+    r#"{"allow":__A__,"ask":__K__,"deny":__D__}"#
+        .replace("__A__", allow)
+        .replace("__K__", ask)
+        .replace("__D__", deny)
+}
+
+priv fn ap_operator_number(next: str, current: str, key: str) -> f64 {
+    let out = ap_out("operator", ap_operator_input(next, current, "{}"))
+    ap_number(ap_test_value(out), key)
+}
+
+// --- withAgentBounds ---
+
+test "agent_policy with_agent_bounds fills fresh and stored defaults" {
+    let settings = ap_settings_base()
+    let deny = ap_deny_json()
+
+    let fresh_expected = r#"{"workspaceRepo":"https://github.com/org/repo","workspaceBranch":"main","model":"openai/gpt","pollSeconds":2,"streaming":true,"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":["git log"],"deny":["rm *"]},"onboarding":{},"version":1,"internet":{"mode":"on","hosts":[]},"internetBounds":{"mode":"on","hosts":[]},"policyBounds":{"dailyBudgetUSD":5,"maxContainers":10,"permissions":{"allow":null,"ask":[],"deny":[]},"mandatoryDeny":__DENY__}}"#.replace("__DENY__", deny)
+    assert ap_out("agent", ap_agent_input(settings, false)) == fresh_expected
+
+    let stored_expected = r#"{"workspaceRepo":"https://github.com/org/repo","workspaceBranch":"main","model":"openai/gpt","pollSeconds":2,"streaming":true,"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":["git log"],"deny":["rm *"]},"onboarding":{},"version":1,"internet":{"mode":"on","hosts":[]},"internetBounds":{"mode":"on","hosts":[]},"policyBounds":{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":["git log"],"deny":["rm *"]},"mandatoryDeny":__DENY__}}"#.replace("__DENY__", deny)
+    assert ap_out("agent", ap_agent_input(settings, true)) == stored_expected
+
+    // Existing bounds keep their own key order; mandatoryDeny is refreshed in place.
+    let existing = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":[],"deny":[]},"policyBounds":{"mandatoryDeny":["wrong"],"maxContainers":7,"custom":true,"dailyBudgetUSD":1,"permissions":{"allow":null,"ask":["locked"],"deny":[]}},"internet":null,"internetBounds":{"mode":"off","hosts":[]},"onboarding":{},"version":1}"#
+    let existing_expected = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":[],"deny":[]},"policyBounds":{"mandatoryDeny":__DENY__,"maxContainers":7,"custom":true,"dailyBudgetUSD":1,"permissions":{"allow":null,"ask":["locked"],"deny":[]}},"internet":null,"internetBounds":{"mode":"off","hosts":[]},"onboarding":{},"version":1}"#.replace("__DENY__", deny)
+    assert ap_out("agent", ap_agent_input(existing, true)) == existing_expected
+
+    // Missing settings fields are undefined in JS and omitted by JSON.stringify.
+    let missing_fresh = r#"{"version":1,"internet":{"mode":"on","hosts":[]},"internetBounds":{"mode":"on","hosts":[]},"policyBounds":{"maxContainers":10,"permissions":{"allow":null,"ask":[],"deny":[]},"mandatoryDeny":__DENY__}}"#.replace("__DENY__", deny)
+    assert ap_out("agent", ap_agent_input(r#"{"version":1}"#, false)) == missing_fresh
+
+    let missing_stored = r#"{"version":1,"internet":{"mode":"on","hosts":[]},"internetBounds":{"mode":"on","hosts":[]},"policyBounds":{"mandatoryDeny":__DENY__}}"#.replace("__DENY__", deny)
+    assert ap_out("agent", ap_agent_input(r#"{"version":1}"#, true)) == missing_stored
+}
+
+test "agent_policy with_agent_bounds ABI refusals and buffer limits" {
+    let valid = ap_agent_input(ap_settings_base(), true)
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert ap_bytes_code("agent", bad_utf8) == -2
+    assert ap_code("agent", "{") == -2
+    assert ap_code("agent", "[]") == -2
+    assert ap_code("agent", r#"{"settings":{}}"#) == -2
+    assert ap_code("agent", r#"{"stored":true}"#) == -2
+    assert ap_code("agent", r#"{"settings":[],"stored":true}"#) == -2
+    assert ap_code("agent", r#"{"settings":{},"stored":1}"#) == -2
+    assert ap_code("agent", r#"{"settings":{},"stored":true,"extra":1}"#) == -2
+    assert ap_tiny_code("agent", valid) == -1
+
+    let out: [u8; 65536] = [0; 65536]
+    let n = wasm_with_agent_bounds(std.bytes.of_str(valid), mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == ap_out("agent", valid)
+}
+
+// --- withOperatorBounds ---
+
+test "agent_policy with_operator_bounds returns next when current has no bounds" {
+    let next = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd"],"ask":[],"deny":[]},"internet":{"mode":"off","hosts":[]},"ownerPolicy":{"dailyBudgetUSD":1}}"#
+    let body = r#"{"dailyBudgetUSD":2}"#
+    for current in [
+        r#"{"policyBounds":null}"#,
+        r#"{}"#,
+        r#"{"policyBounds":false}"#,
+        r#"{"policyBounds":0}"#,
+        r#"{"policyBounds":""}"#,
+    ] {
+        assert ap_out("operator", ap_operator_input(next, current, body)) == next
+    }
+}
+
+test "agent_policy with_operator_bounds applies bounds, owner ceilings and constraints" {
+    let next = r#"{"workspaceRepo":"https://github.com/org/repo","dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":["pwd","ls","git log"],"ask":["git log"],"deny":["git status"]},"onboarding":{},"version":2}"#
+    let current = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":["pwd","ls"],"ask":["git add *"],"deny":["git clean *"]},"mandatoryDeny":["sudo *"]},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":3,"permissions":{"allow":["pwd","ls"],"ask":["git log"],"deny":["git status"]}},"internet":{"mode":"off","hosts":[]},"internetBounds":{"mode":"filtered","hosts":["api\\.example\\.com"]}}"#
+    let body = r#"{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":["pwd","ls"],"ask":["git add *"],"deny":["git clean *"]}}"#
+    let expected = r#"{"workspaceRepo":"https://github.com/org/repo","dailyBudgetUSD":0.5,"maxContainers":2,"permissions":{"allow":["pwd","ls"],"ask":["git log"],"deny":["git status"]},"onboarding":{},"version":2,"policyBounds":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":["pwd","ls","git log"],"ask":["git log"],"deny":["git status"]},"mandatoryDeny":["sudo *"]},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":3,"permissions":{"allow":["pwd","ls"],"ask":["git log"],"deny":["git status"]}},"internet":{"mode":"off","hosts":[]},"internetBounds":{"mode":"filtered","hosts":["api\\.example\\.com"]}}"#
+    assert ap_out("operator", ap_operator_input(next, current, body)) == expected
+}
+
+test "agent_policy with_operator_bounds lowerBudget and maxContainers edge cases" {
+    let next = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":[],"ask":[],"deny":[]}}"#
+
+    // owner 0.5, cap 1 -> tighter owner limit
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"dailyBudgetUSD":0.5}}"#.replace("__B__", ap_bounds("1", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.5
+    // owner 0.5, cap 0.1 -> operator cap
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"dailyBudgetUSD":0.5}}"#.replace("__B__", ap_bounds("0.1", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.1
+    // owner 0 (disabled), cap 0.25 -> cap
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"dailyBudgetUSD":0}}"#.replace("__B__", ap_bounds("0.25", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.25
+    // owner 0.5, cap 0 (no cap) -> owner
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"dailyBudgetUSD":0.5}}"#.replace("__B__", ap_bounds("0", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.5
+    // owner 0, cap 0 -> 0
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"dailyBudgetUSD":0}}"#.replace("__B__", ap_bounds("0", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.0
+    // no owner, next 5, cap 0.2 -> cap
+    let current = r#"{"policyBounds":__B__}"#.replace("__B__", ap_bounds("0.2", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 0.2
+    // no owner, next 5, cap 0 -> owner/next
+    let current = r#"{"policyBounds":__B__}"#.replace("__B__", ap_bounds("0", "2", "null"))
+    assert ap_operator_number(next, current, "dailyBudgetUSD") == 5.0
+    // no owner, next missing budget, cap 0.2 -> cap
+    let next_no_budget = r#"{"maxContainers":3,"permissions":{"allow":[],"ask":[],"deny":[]}}"#
+    let current = r#"{"policyBounds":__B__}"#.replace("__B__", ap_bounds("0.2", "2", "null"))
+    assert ap_operator_number(next_no_budget, current, "dailyBudgetUSD") == 0.2
+
+    // maxContainers = Math.min(owner ?? next, cap)
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"maxContainers":1}}"#.replace("__B__", ap_bounds("5", "2", "null"))
+    assert ap_operator_number(next, current, "maxContainers") == 1.0
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"maxContainers":3}}"#.replace("__B__", ap_bounds("5", "2", "null"))
+    assert ap_operator_number(next, current, "maxContainers") == 2.0
+    let current = r#"{"policyBounds":__B__}"#.replace("__B__", ap_bounds("5", "2", "null"))
+    assert ap_operator_number(next, current, "maxContainers") == 2.0
+    let current = r#"{"policyBounds":__B__,"ownerPolicy":{"maxContainers":null}}"#.replace("__B__", ap_bounds("5", "6", "null"))
+    assert ap_operator_number(next, current, "maxContainers") == 3.0
+}
+
+test "agent_policy with_operator_bounds constrains lists, merges mandatory rules and keeps null owner policy" {
+    let next = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":["pwd","ls"],"ask":["git log"],"deny":["git status"]}}"#
+    let body = r#"{}"#
+
+    // Locks keep allow filtering exact (duplicates preserved) and merge ask/deny.
+    let current = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":["pwd","ls"],"ask":["git add *"],"deny":["git clean *"]},"mandatoryDeny":["custom-kept"]},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":{"allow":["pwd","pwd","rm *"],"ask":["git log","git log"],"deny":["git status"]}}}"#
+    let out = ap_test_value(ap_out("operator", ap_operator_input(next, current, body)))
+    let permissions = ap_field(out, "permissions")
+    assert std.json.encode<std.json.Value>(ap_field(permissions, "allow")) == r#"["pwd","pwd"]"#
+    assert std.json.encode<std.json.Value>(ap_field(permissions, "ask")) == r#"["git log","git add *"]"#
+    assert std.json.encode<std.json.Value>(ap_field(permissions, "deny")) == r#"["git status","git clean *"]"#
+    let bounds = ap_field(out, "policyBounds")
+    assert std.json.encode<std.json.Value>(ap_field(bounds, "mandatoryDeny")) == r#"["custom-kept"]"#
+
+    // Null allow lock keeps every owner allow entry.
+    let unlocked = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":null,"ask":[],"deny":[]}},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":{"allow":["a","b"],"ask":[],"deny":[]}}}"#
+    let unlocked_out = ap_test_value(ap_out("operator", ap_operator_input(next, unlocked, body)))
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(unlocked_out, "permissions"), "allow")) == r#"["a","b"]"#
+
+    // Missing ownerPolicy.permissions falls back to next.permissions.
+    let no_owner_perms = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":["pwd"],"ask":[],"deny":[]}},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":null}}"#
+    let fallback_out = ap_test_value(ap_out("operator", ap_operator_input(next, no_owner_perms, body)))
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(fallback_out, "permissions"), "allow")) == r#"["pwd"]"#
+    assert std.json.encode<std.json.Value>(ap_field(fallback_out, "ownerPolicy")) == r#"{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":null}"#
+
+    // Explicit null ownerPolicy is preserved in output; null internals fall back to next.
+    let null_owner = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":null,"ask":[],"deny":[]}},"ownerPolicy":null}"#
+    let null_out = ap_test_value(ap_out("operator", ap_operator_input(next, null_owner, body)))
+    assert ap_field(null_out, "ownerPolicy") == .Null
+    assert ap_number(null_out, "dailyBudgetUSD") == 1.0
+    assert ap_number(null_out, "maxContainers") == 3.0
+
+    // Partial body permissions locks update only the named list from next.
+    let partial_current = r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":4,"permissions":{"allow":["pwd","ls"],"ask":["git add *"],"deny":["git clean *"]}},"ownerPolicy":{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":{"allow":["pwd","ls"],"ask":["git log"],"deny":["git status"]}}}"#
+    let partial_body = r#"{"permissions":{"allow":["pwd"]}}"#
+    let partial_out = ap_test_value(ap_out("operator", ap_operator_input(next, partial_current, partial_body)))
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(partial_out, "permissions"), "allow")) == r#"["pwd","ls"]"#
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(partial_out, "permissions"), "ask")) == r#"["git log","git add *"]"#
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(partial_out, "permissions"), "deny")) == r#"["git status","git clean *"]"#
+    assert std.json.encode<std.json.Value>(ap_field(ap_field(partial_out, "policyBounds"), "permissions")) == r#"{"allow":["pwd","ls"],"ask":["git add *"],"deny":["git clean *"]}"#
+
+    // Non-number body fields and non-object permissions are ignored.
+    let ignored_body = r#"{"dailyBudgetUSD":"3","maxContainers":null,"permissions":"nope","extra":1}"#
+    let ignored_out = ap_test_value(ap_out("operator", ap_operator_input(next, partial_current, ignored_body)))
+    assert ap_number(ap_field(ignored_out, "policyBounds"), "dailyBudgetUSD") == 1.0
+    assert ap_number(ap_field(ignored_out, "policyBounds"), "maxContainers") == 4.0
+    assert ap_number(ignored_out, "dailyBudgetUSD") == 0.5
+    assert ap_number(ignored_out, "maxContainers") == 2.0
+
+    // Assigning undefined current.internet removes next.internet from JSON.
+    let next_with_internet = r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":[],"ask":[],"deny":[]},"internet":{"mode":"off","hosts":[]},"internetBounds":{"mode":"off","hosts":[]}}"#
+    let out_no_internet = ap_test_value(ap_out("operator", ap_operator_input(next_with_internet, null_owner, body)))
+    assert ap_field(out_no_internet, "internet") == .Null
+    assert ap_field(out_no_internet, "internetBounds") == .Null
+}
+
+test "agent_policy with_operator_bounds ABI refusals and buffer limits" {
+    let valid = ap_operator_input(
+        r#"{"dailyBudgetUSD":5,"maxContainers":3,"permissions":{"allow":[],"ask":[],"deny":[]}}"#,
+        r#"{"policyBounds":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":null,"ask":[],"deny":[]}}}"#,
+        r#"{}"#)
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert ap_bytes_code("operator", bad_utf8) == -2
+    assert ap_code("operator", "{") == -2
+    assert ap_code("operator", "null") == -2
+    assert ap_code("operator", r#"{"next":{},"current":{}}"#) == -2
+    assert ap_code("operator", r#"{"next":{},"current":{},"body":[]}"#) == -2
+    assert ap_code("operator", r#"{"next":{},"current":{},"body":{},"extra":1}"#) == -2
+    assert ap_tiny_code("operator", valid) == -1
+
+    let out: [u8; 65536] = [0; 65536]
+    let n = wasm_with_operator_bounds(std.bytes.of_str(valid), mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == ap_out("operator", valid)
+}
+
+// --- parseOwnerPolicy ---
+
+test "agent_policy parse_owner_policy validates shape, budget and errors" {
+    let permissions = r#"{"allow":[],"ask":[],"deny":[]}"#
+    let bounds = ap_bounds("10", "4", r#"["pwd","ls"]"#)
+
+    // No bounds or wrong shape -> complete policy error.
+    assert ap_out("parse", ap_parse_without_bounds("null")) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", r#"{"value":null,"bounds":null}"#) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", ap_parse_with_bounds("null", bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", ap_parse_with_bounds("[]", bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", ap_parse_with_bounds(r#"{"dailyBudgetUSD":1,"maxContainers":1}"#, bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", ap_parse_with_bounds(r#"{"dailyBudgetUSD":1,"maxContainers":1,"permissions":__P__,"extra":1}"#.replace("__P__", permissions), bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+
+    // Budget bounds.
+    let value_ok = ap_policy_value("5", "2", permissions)
+    assert ap_out("parse", ap_parse_with_bounds(value_ok, bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("0", "2", permissions), bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 10 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("10", "2", permissions), bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":10,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("10.01", "2", permissions), bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 10 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("-1", "2", permissions), bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 10 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value(r#""5""#, "2", permissions), bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 10 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("null", "2", permissions), bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 10 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(r#"{"maxContainers":2,"permissions":__P__}"#.replace("__P__", permissions), bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+
+    // Bounds budget 0 allows 0..100000 and uses the default cap message.
+    let zero_bounds = ap_bounds("0", "2", "null")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("0", "2", permissions), zero_bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("100000", "2", permissions), zero_bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":100000,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("100000.01", "2", permissions), zero_bounds)) == r#"{"ok":false,"error":"Enter a daily budget of 0 or more, up to 100000 USD.","field":"dailyBudgetUSD"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("-0.01", "2", permissions), zero_bounds)) == r#"{"ok":false,"error":"Enter a daily budget of 0 or more, up to 100000 USD.","field":"dailyBudgetUSD"}"#
+
+    // Fractional operator cap formatting.
+    let half_bounds = ap_bounds("0.5", "2", "null")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("0.5", "2", permissions), half_bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":0.5,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("0.51", "2", permissions), half_bounds)) == r#"{"ok":false,"error":"Enter a daily budget above 0, up to 0.5 USD.","field":"dailyBudgetUSD"}"#
+
+    // maxContainers bounds.
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "1", permissions), bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":1,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "4", permissions), bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":4,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "0", permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "5", permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2.5", permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", r#""2""#, permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "null", permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "6", permissions), bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 4.","field":"maxContainers"}"#
+    let fractional_count_bounds = ap_bounds("10", "2.5", "null")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "3", permissions), fractional_count_bounds)) == r#"{"ok":false,"error":"Choose a whole number from 1 to 2.5.","field":"maxContainers"}"#
+}
+
+test "agent_policy parse_owner_policy validates permission lists and patterns" {
+    let bounds = ap_bounds("10", "4", "null")
+    let base_permissions = r#"{"allow":[],"ask":[],"deny":[]}"#
+
+    // Permission record shape errors have no field.
+    let lists_error = r#"{"ok":false,"error":"Send the Allow, Ask and Deny lists."}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "null"), bounds)) == lists_error
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "[]"), bounds)) == lists_error
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[]}"#), bounds)) == lists_error
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":[],"extra":[]}"#), bounds)) == lists_error
+
+    // Per-list pattern errors name the offending field.
+    let pattern_error = "Enter up to 200 single-line patterns of 1–200 characters each."
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":"pwd","ask":[],"deny":[]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"allow\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[1],"ask":[],"deny":[]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"allow\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":["   "],"deny":[]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"ask\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[""],"deny":[]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"ask\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":["a\tb"]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"deny\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":["a\nb"]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"deny\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":["\u007f"]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"deny\"}"
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":["\u009f"]}"#), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"deny\"}"
+    let long_pattern = std.json.encode<str>("a".repeat(201))
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":[],\"ask\":[],\"deny\":[${long_pattern}]}"), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"deny\"}"
+
+    // More than 200 raw items is refused even with duplicates.
+    let too_many = ap_repeat_array(201, "p")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":${too_many},\"ask\":[],\"deny\":[]}"), bounds)) == "{\"ok\":false,\"error\":\"${pattern_error}\",\"field\":\"allow\"}"
+
+    // Trimming, deduplication and UTF-16 length counting.
+    let cleaned = parse_policy_patterns(ap_test_value(r#"["  pwd  ","pwd","ls *"]"#))
+    assert cleaned.is_some()
+    let cleaned_list = match cleaned { .Some(v) => v, .None => [] }
+    assert cleaned_list.len() == 2 && cleaned_list[0] == "pwd" && cleaned_list[1] == "ls *"
+    assert parse_policy_patterns(ap_test_value(r#"["__P__"]"#.replace("__P__", "😀".repeat(100)))).is_some()
+    assert parse_policy_patterns(ap_test_value(r#"["__P__"]"#.replace("__P__", "😀".repeat(101)))).is_none()
+    assert parse_policy_patterns(ap_test_value("null")).is_none()
+    assert parse_policy_patterns(ap_test_value(r#"["a","a","a"]"#)).is_some()
+
+    // Operator allow restriction.
+    let allow_bounds = ap_bounds("10", "4", r#"["pwd","ls"]"#)
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":["pwd","git *"],"ask":[],"deny":[]}"#), allow_bounds)) == r#"{"ok":false,"error":"Choose only commands on the operator’s Allow list.","field":"allow"}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":["pwd"],"ask":[],"deny":[]}"#), allow_bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":["pwd"],"ask":[],"deny":[]}}}"#
+
+    let empty_allow_bounds = ap_bounds("10", "4", "[]")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", base_permissions), empty_allow_bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":["pwd"],"ask":[],"deny":[]}"#), empty_allow_bounds)) == r#"{"ok":false,"error":"Choose only commands on the operator’s Allow list.","field":"allow"}"#
+}
+
+test "agent_policy parse_owner_policy merges locked rules and enforces list room" {
+    let bounds = ap_bounds_full("10", "4", r#"["pwd","ls"]"#, r#"["git add *","git log"]"#, r#"["git clean *","git status"]"#)
+    let value = ap_policy_value("5", "2", r#"{"allow":["pwd"],"ask":["git log"],"deny":["git status"]}"#)
+    let expected = r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":["pwd"],"ask":["git log","git add *"],"deny":["git status","git clean *"]}}}"#
+    assert ap_out("parse", ap_parse_with_bounds(value, bounds)) == expected
+
+    // Bounds extra keys (mandatoryDeny etc.) are ignored by parseOwnerPolicy.
+    let with_mandatory = bounds.replace("}", r#","mandatoryDeny":["sudo *"]}"#)
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", r#"{"allow":["pwd"],"ask":["git log"],"deny":["git status"]}"#), with_mandatory)) == expected
+
+    // Union over 200 patterns is refused with the offending field.
+    let room = "Allow room for the required rules within 200 patterns."
+    let full = ap_repeat_array(200, "p")
+    let ask_locked = ap_bounds_full("10", "4", "null", r#"["git add *"]"#, "[]")
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":[],\"ask\":${full},\"deny\":[]}"), ask_locked)) == "{\"ok\":false,\"error\":\"${room}\",\"field\":\"ask\"}"
+    let deny_locked = ap_bounds_full("10", "4", "null", "[]", r#"["git clean *"]"#)
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":[],\"ask\":[],\"deny\":${full}}"), deny_locked)) == "{\"ok\":false,\"error\":\"${room}\",\"field\":\"deny\"}"
+    // ask is checked before deny when both overflow.
+    let both_locked = ap_bounds_full("10", "4", "null", r#"["git add *"]"#, r#"["git clean *"]"#)
+    assert ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":[],\"ask\":${full},\"deny\":${full}}"), both_locked)) == "{\"ok\":false,\"error\":\"${room}\",\"field\":\"ask\"}"
+
+    // Exactly 200 effective rules is accepted.
+    let exactly = ap_bounds_full("10", "4", "null", r#"["extra"]"#, "[]")
+    let owner_199 = ap_repeat_array(199, "p")
+    let exactly_out = ap_test_value(ap_out("parse", ap_parse_with_bounds(ap_policy_value("5", "2", "{\"allow\":[],\"ask\":${owner_199},\"deny\":[]}"), exactly)))
+    assert ap_bool(exactly_out, "ok")
+}
+
+test "agent_policy parse_owner_policy ABI refusals and buffer limits" {
+    let bounds = ap_bounds("10", "4", "null")
+    let value = ap_policy_value("5", "2", r#"{"allow":[],"ask":[],"deny":[]}"#)
+    let valid = ap_parse_with_bounds(value, bounds)
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert ap_bytes_code("parse", bad_utf8) == -2
+    assert ap_code("parse", "{") == -2
+    assert ap_code("parse", "[]") == -2
+    assert ap_code("parse", r#"{"value":null,"extra":1}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":1}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":{"dailyBudgetUSD":1}}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":null,"ask":[]}}}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":[1],"ask":[],"deny":[]}}}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":null,"ask":null,"deny":[]}}}"#) == -2
+    assert ap_code("parse", r#"{"value":null,"bounds":{"dailyBudgetUSD":"1","maxContainers":2,"permissions":{"allow":null,"ask":[],"deny":[]}}}"#) == -2
+    assert ap_tiny_code("parse", valid) == -1
+
+    // Missing value behaves like undefined and yields the domain invalid envelope.
+    assert ap_out("parse", ap_parse_with_bounds("null", bounds)) == r#"{"ok":false,"error":"Send the complete policy."}"#
+    assert ap_out("parse", ap_parse_with_bounds(value, bounds)) == r#"{"ok":true,"error":"","value":{"dailyBudgetUSD":5,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+
+    let out: [u8; 65536] = [0; 65536]
+    let n = wasm_parse_owner_policy(std.bytes.of_str(valid), mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == ap_out("parse", valid)
+}
+
+// --- changedPolicy ---
+
+test "agent_policy changed_policy compares and orders changed keys" {
+    let same = r#"{"next":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#
+    assert ap_out("changed", same) == "{}"
+
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == r#"{"dailyBudgetUSD":2}"#
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":2,"maxContainers":1,"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == r#"{"maxContainers":1}"#
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":["pwd"],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == r#"{"permissions":{"allow":["pwd"],"ask":[],"deny":[]}}"#
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":2,"maxContainers":1,"permissions":{"allow":["pwd"],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == r#"{"dailyBudgetUSD":2,"maxContainers":1,"permissions":{"allow":["pwd"],"ask":[],"deny":[]}}"#
+
+    // JSON.stringify is key-order sensitive for permissions.
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"deny":[],"ask":[],"allow":[]}},"current":{"dailyBudgetUSD":2,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == r#"{"permissions":{"deny":[],"ask":[],"allow":[]}}"#
+
+    // Numeric equality is by value, not JSON spelling.
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":1.0,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":1,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == "{}"
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":-0,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == "{}"
+
+    // Missing fields are undefined; mismatches with next undefined are dropped by JSON.stringify.
+    assert ap_out("changed", r#"{"next":{},"current":{}}"#) == "{}"
+    assert ap_out("changed", r#"{"next":{},"current":{"dailyBudgetUSD":1}}"#) == "{}"
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":1},"current":{}}"#) == r#"{"dailyBudgetUSD":1}"#
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":null},"current":{}}"#) == r#"{"dailyBudgetUSD":null}"#
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":null},"current":{"dailyBudgetUSD":null}}"#) == "{}"
+    assert ap_out("changed", r#"{"next":{},"current":{"permissions":{"allow":[],"ask":[],"deny":[]}}}"#) == "{}"
+    assert ap_out("changed", r#"{"next":{"permissions":{"allow":[],"ask":[],"deny":[]}},"current":{}}"#) == r#"{"permissions":{"allow":[],"ask":[],"deny":[]}}"#
+
+    // Only the three policy keys participate; extra keys are ignored.
+    assert ap_out("changed", r#"{"next":{"dailyBudgetUSD":1,"maxContainers":1,"permissions":{"allow":[],"ask":[],"deny":[]},"extra":1},"current":{"dailyBudgetUSD":1,"maxContainers":1,"permissions":{"allow":[],"ask":[],"deny":[]},"extra":2}}"#) == "{}"
+}
+
+test "agent_policy changed_policy ABI refusals and buffer limits" {
+    let valid = r#"{"next":{"dailyBudgetUSD":1},"current":{}}"#
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert ap_bytes_code("changed", bad_utf8) == -2
+    assert ap_code("changed", "{") == -2
+    assert ap_code("changed", "null") == -2
+    assert ap_code("changed", r#"{"next":{}}"#) == -2
+    assert ap_code("changed", r#"{"current":{}}"#) == -2
+    assert ap_code("changed", r#"{"next":[],"current":{}}"#) == -2
+    assert ap_code("changed", r#"{"next":{},"current":{ },"extra":1}"#) == -2
+    assert ap_tiny_code("changed", valid) == -1
+
+    let out: [u8; 65536] = [0; 65536]
+    let n = wasm_changed_policy(std.bytes.of_str(valid), mut out)
+    assert n > 0
+    assert (std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "") == ap_out("changed", valid)
+}

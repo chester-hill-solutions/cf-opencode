@@ -132,7 +132,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
 | `src/objective-evidence.ts` | `objective_evidence.blood` | graph validation (identifiers, closed values, limits), active receipt selection, contradiction/unknown propagation, deterministic shortest cause paths, report assembly | types only |
 | `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
-| `src/settings.ts` | `settings.blood` | settings model validation, normalization and limits (permission counts/lengths, default poll interval) | `defaultSettings` env wiring and stored-settings types |
+| `src/settings.ts` | `settings.blood`, `settings_defaults.blood` | settings model validation, normalization, limits and default permission lists (permission counts/lengths, default poll interval, four-key env projection) | stored-settings types |
 | `src/slack-command-format.ts` | `slack_command_format.blood` | model refs, argument cleaning, model/session list formatting, command parsing, suggestions and session choice resolution | Slack command wiring |
 | `src/slack-forms.ts` | `slack_forms.blood` | field visibility, form card/hint/button rendering, answer parsing and coercion, confirmation text | Slack button delivery |
 | `src/work-turn-link.ts` | `work_turn_link.blood` | conversation/turn ID validation, form-urlencoded work paths/URLs, URLSearchParams-compatible link reading | `URL` origin normalisation |
@@ -150,6 +150,13 @@ listed decisions are resolved inside Blood.
 | `src/runtime-upgrade.ts` | `runtime_upgrade.blood` | pending intent and split manifest validation, timeout coercion/cap, restore verification decisions, completion receipt assembly and restore-error classification | WebCrypto context digest, client I/O, timers/AbortController, RuntimeUpgradeError class |
 | `src/turns.ts` | `turns.blood` | turn retention, public projection, idempotency keys, admission, dispatch, queue revisions, cancellation, interruption evidence and batched turn-list view | WebCrypto SHA-256 in `turnDigest`, UUID/clock inputs, interfaces |
 | `src/conversation/turn-list.ts` | `turns.blood` | bounded turn-list projection via one `turn_list_view` call (recent-20/active/queued filter, reverse order, queuePosition, conversation progress) | top-level status fields and source-checkpoint status |
+| `src/branch-grant.ts` | `branch_grant.blood` | branch slot/grant validation, `sameRun`, target/scope identity derivation, bearer token exclusion and status rules | Zod schemas, D1 lookup, Response mapping, async grant issuing |
+| `src/slack-workspace-commands.ts` | `slack_workspace_commands.blood` | Slack entity decoding, command allowlist, stable request-ID derivation, profile/status/repo/check/publish parsing and reply text | Slack/workspace HTTP calls, Request/Response handling, async orchestration |
+| `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
+| `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
+| `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
+| `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
+| `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
 
 ## What remains in TypeScript
 
@@ -175,6 +182,29 @@ listed decisions are resolved inside Blood.
 - **Container-side servers** (`control-server.ts`, `runtime/`): they run in the
   container image and keep using the same Worker modules where they share code.
 
+## Neutrality and open ticket alignment
+
+The zero-import wasm module runs the same decision code on Workers and the
+standalone Bun host, so ported policy no longer depends on Worker bindings or
+transports. Relative to the open tickets:
+
+- **PORT-5b.1 (#488)** — the Blood backend is a real pure-Wasm candidate with
+  measured size, startup and per-call latency, no ambient imports and explicit
+  output bounds. Process supervision and native execution remain separate
+  native candidates.
+- **PORT-2 / PORT-3 (#458, #459, #487)** — job vocabulary/payload/owner/
+  coalescing, admission/turn state and budget/lease rules are already in Blood;
+  scheduler, storage and transactional adapters remain TypeScript.
+- **PORT-6 (#462)** — decision modules can compile without Worker globals; the
+  Worker composition root still owns bindings, telemetry and transports.
+- **Neutral caller surface / G1-C (#849)** — questions, permissions, turns,
+  tenancy, approval, workspace checks and Slack/workspace command decisions
+  share one implementation across clients and hosts; hosted isolation still
+  requires brokering credentials and removing strict-mode fallbacks.
+- **#802 / #803 / #695 / #439** — the next ticket-aligned pure modules are
+  accounting policy and review pricing, provider protocol validation, objective
+  authority/mailbox validity, and turn-observation projection.
+
 ## Build and test
 
 Prerequisites: Blood 0.0.19 or newer (`https://github.com/anomalyco/blood`) and
@@ -199,8 +229,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 3039675 bytes -> blood/backend/aboiteau_backend.wasm (sha256 94116ae63082284519e17a562f121e647d4c6a4c4b09a1278b6f2a5b10c9b1e2)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=445 executed=6 passed=445 failed=0 skipped=0 refused=0 cached=439` (exit 0)
+- `bun run build:blood` — `built 3892085 bytes -> blood/backend/aboiteau_backend.wasm (sha256 9168b977fb822cac87bf88c30d34a2ceaf50855f37256536f3de5aeb93ba0618)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=525 executed=7 passed=525 failed=0 skipped=0 refused=0 cached=518` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -209,8 +239,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 80 domain modules, 83 `.blood` sources, 41 `*_tests.blood` suites,
-318 `@export` wrappers, 445 Blood tests and 38,543 lines of Blood.
+Blood backend totals: 90 domain modules, 138 `.blood` sources, 47 `*_tests.blood` suites,
+382 `@export` wrappers, 525 Blood tests and 50,278 lines of Blood.
 
 ## Performance
 
@@ -433,11 +463,36 @@ classification in `repository_inspection.blood`; generic JSON helpers now in
 `hex_value_lower`). No shared CHS package currently provides Blood/wasm ABI
 helpers; the packageable boundary is the Blood standard library.
 
+### Wave added on 2026-12-23 (agent policy, Slack workspace commands, branch grants, workspace checks, setup reports)
+
+Same method: warmed, same process, Blood via wasm versus the original TypeScript
+from `git archive HEAD` (the fork commit before this wave). Outputs were compared
+with deep equality; JSON-serialized outputs match exactly. Ratios above 1 mean
+Blood is slower; the absolute cost is the wasm JSON boundary.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `defaultSettings` | 0.084 us | 9.399 us | 112.42x |
+| `withAgentBounds` | 0.235 us | 33.223 us | 141.12x |
+| `withOperatorBounds` | 0.595 us | 49.840 us | 83.71x |
+| `parseOwnerPolicy` | 1.034 us | 8.106 us | 7.84x |
+| `changedPolicy` | 0.298 us | 6.172 us | 20.74x |
+| `decodeSlackCommandEntities` | 0.191 us | 0.785 us | 4.10x |
+| `workspaceProjectSetupInventory` | 12.055 us | 4.528 us | 0.38x |
+| `isWorkspaceProjectSetupArgv` | 0.247 us | 0.808 us | 3.27x |
+| `sameProjectSetupInventory` | 0.044 us | 1.640 us | 36.84x |
+| `isWorkspaceOfflineSetup` | 0.058 us | 0.554 us | 9.47x |
+| `branchScope` | 55.814 us | 19.176 us | 0.34x |
+
+The larger JSON documents (settings, agent bounds, project setup inventory) pay
+the expected serde-style boundary cost; the inventory sort and `branchScope`
+SHA-256 are about 2.6–2.9x faster inside Blood than the JavaScript sort and
+WebCrypto paths. The less frequent calls stay well below 0.1 ms per call.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 3,039,675 bytes raw, 992,327 bytes gzip.
-- Fresh-process import + instantiation: about 31 ms warm (about 60 ms on the
-  first cold run measured).
+- `blood/backend/aboiteau_backend.wasm`: 3,892,085 bytes raw, 1,261,859 bytes gzip.
+- Fresh-process import + instantiation: about 40 ms warm (5 runs, 38–42 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

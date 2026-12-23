@@ -1,0 +1,876 @@
+namespace aboiteau.backend
+
+// Committed workspace snapshot validation from src/workspace-check-snapshot.ts.
+//
+// ABI exports (input is UTF-8 JSON; malformed UTF-8/JSON returns -2, an
+// output buffer that is too small returns -1, otherwise bytes written):
+//   workspace_check_tree_entries(input, out) -> JSON envelope
+//     input:  {"dataBase64": <str>, "oidLength": <40|64>}
+//     value:  [{"mode":<str>,"name":<str>,"oid":<str>}, ...]
+//   parse_workspace_check_snapshot_header(input, out) -> JSON envelope
+//     input:  <snapshot header JSON value>
+//     value:  {"schemaVersion":1,"mode":"committed_only",
+//               "worktreeChanges":"unverified","workspaceRepository":{...},
+//               "commit":<str>,"tree":<str>}
+//   verify_workspace_check_snapshot(input, out) -> JSON envelope
+//     input:  <snapshot JSON value>, or
+//             {"snapshot": <snapshot JSON value>, "regularFilesOnly"?: <bool>}
+//     value:  {"schemaVersion":1,"mode":"committed_only",
+//               "worktreeChanges":"unverified","workspaceRepository":{...},
+//               "commit":<str>,"tree":<str>,"objects":[...],"files":[...],
+//               "symlinks":[...],"canonicalJSON":<str>,"snapshotSHA256":<str>}
+//
+// Envelopes:
+//   success: {"ok":true,"code":"","error":"","value":<value>}
+//   failure: {"ok":false,"code":"INVALID_WORKSPACE_CHECK_SNAPSHOT",
+//             "error":"Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."}
+
+pub const WORKSPACE_BASE_CHECK_HEAD_PATH: str = "/workspace/checks/base/head"
+pub const WORKSPACE_BASE_CHECK_SNAPSHOT_PATH: str = "/workspace/checks/base/snapshot"
+
+pub const WORKSPACE_CHECK_SNAPSHOT_ERROR_CODE: str = "INVALID_WORKSPACE_CHECK_SNAPSHOT"
+pub const WORKSPACE_CHECK_SNAPSHOT_ERROR_MESSAGE: str = "Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."
+pub const WORKSPACE_CHECK_SNAPSHOT_CODE: str = "INVALID_WORKSPACE_CHECK_SNAPSHOT"
+pub const WORKSPACE_CHECK_SNAPSHOT_MESSAGE: str = "Committed workspace snapshot is invalid, unsupported or exceeds inspection limits."
+
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS: u64 = 4096
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES: u64 = 2048
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES: u64 = 4194304
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES: u64 = 33554432
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES: u64 = 50331648
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH: u64 = 32
+pub const WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES: u64 = 240
+pub const WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH: u64 = 5592408
+
+pub struct WorkspaceCheckTreeEntry {
+    mode: str
+    name: str
+    oid: str
+}
+
+pub struct WorkspaceCheckGitObjectOut {
+    oid: str
+    type: str
+    contentBase64: str
+}
+
+pub struct WorkspaceCheckSnapshotHeaderOut {
+    workspaceRepository: WorkspaceRepositoryBindingOut
+    commit: str
+    tree: str
+}
+
+pub struct WorkspaceCheckStagedFile {
+    path: str
+    mode: str
+    oid: str
+}
+
+pub struct WorkspaceCheckSymlinkOut {
+    path: str
+    target: str
+}
+
+pub struct WorkspaceCheckGraphNode {
+    kind: str
+    size: u64
+    data: Vec<u8>
+    contentBase64: str
+    linkBytes: Option<Vec<u8>>
+}
+
+pub struct WorkspaceCheckGraphState {
+    header: WorkspaceCheckSnapshotHeaderOut
+    objects: Vec<WorkspaceCheckGitObjectOut>
+    nodes: Map<str, WorkspaceCheckGraphNode>
+    total: u64
+}
+
+pub struct WorkspaceCheckStagedTree {
+    files: Vec<WorkspaceCheckStagedFile>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+}
+
+pub struct WorkspaceCheckVerifiedFileOut {
+    path: str
+    mode: str
+    contentBase64: str
+}
+
+pub struct WorkspaceCheckVerifiedSnapshotOut {
+    header: WorkspaceCheckSnapshotHeaderOut
+    objects: Vec<WorkspaceCheckGitObjectOut>
+    files: Vec<WorkspaceCheckVerifiedFileOut>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+    canonicalJSON: str
+    snapshotSHA256: str
+}
+
+struct WorkspaceCheckSnapshotBytes {
+    text: str
+    data: Vec<u8>
+}
+
+struct WorkspaceCheckTreeState {
+    used: Set<str>
+    paths: Map<str, str>
+    active: Set<str>
+    files: Vec<WorkspaceCheckStagedFile>
+    symlinks: Vec<WorkspaceCheckSymlinkOut>
+    entries: u64
+    expandedBytes: u64
+    commitLength: u64
+}
+
+// ---------------------------------------------------------------------------
+// Envelopes
+
+pub fn workspace_check_snapshot_success_json(value_json: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"error\":\"\",\"value\":${value_json}}"
+}
+
+pub fn workspace_check_snapshot_failure_json() -> str {
+    "{\"ok\":false,\"code\":\"INVALID_WORKSPACE_CHECK_SNAPSHOT\",\"error\":\"Committed workspace snapshot is invalid, unsupported or exceeds inspection limits.\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Basic predicates
+
+pub fn workspace_check_snapshot_oid_text(text: str, length: u64) -> bool {
+    if !workspace_check_oid_text(text) { return false }
+    if length > 0u64 && text.len() != length { return false }
+    true
+}
+
+pub fn workspace_check_tree_mode_valid(mode: str) -> bool {
+    mode == "40000" || mode == "100644" || mode == "100755" || mode == "120000"
+}
+
+priv fn snapshot_ascii_lower_equals(name: str, expected: str) -> bool {
+    if name.len() != expected.len() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lower != expected.byte(i) { return false }
+    }
+    true
+}
+
+pub fn workspace_check_tree_name_valid(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 31u8 || c == 127u8 || c == '\\' || c == '/' || c == ':' { return false }
+    }
+    if snapshot_ascii_lower_equals(name, ".git") { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Raw tree parsing
+
+priv fn snapshot_index_of(data: [u8], target: u8, from: u64) -> i64 {
+    if from >= data.len() { return -1 }
+    for i in from..data.len() {
+        if data[i] == target { return i.to_i64() }
+    }
+    -1
+}
+
+/// Raw tree framing shared by the bounded reader and complete graph verifier.
+pub fn workspace_check_tree_entries(data: [u8], oid_length: u64) -> Option<Vec<WorkspaceCheckTreeEntry>> {
+    if oid_length != 40u64 && oid_length != 64u64 { return .None }
+    let result: Vec<WorkspaceCheckTreeEntry> = []
+    let oid_bytes: u64 = oid_length / 2u64
+    let offset: u64 = 0
+    while offset < data.len() {
+        let space = snapshot_index_of(data, 32u8, offset)
+        let end_from: u64 = if space < 0 { 0u64 } else { (space + 1).to_u64() }
+        let end = snapshot_index_of(data, 0u8, end_from)
+        if space < offset.to_i64() || end < space ||
+            end + 1 + oid_bytes.to_i64() > data.len().to_i64() {
+            return .None
+        }
+        let mode_option: Option<str> = try {
+            .Some(std.text.from_utf8_slice(data[offset..space.to_u64()])?)
+        } catch { std.Malformed { .. } => .None }
+        let mode = match mode_option {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let name_option: Option<str> = try {
+            .Some(std.text.from_utf8_slice(data[(space + 1).to_u64()..end.to_u64()])?)
+        } catch { std.Malformed { .. } => .None }
+        let name = match name_option {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !workspace_check_tree_mode_valid(mode) || !workspace_check_tree_name_valid(name) {
+            return .None
+        }
+        let oid_start = (end + 1).to_u64()
+        let oid = std.enc.hex_str(data[oid_start..oid_start + oid_bytes])
+        result.push(WorkspaceCheckTreeEntry {
+            mode,
+            name,
+            oid,
+        })
+        if result.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS + WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
+            return .None
+        }
+        offset = oid_start + oid_bytes
+    }
+    .Some(result)
+}
+
+pub fn workspace_check_tree_entries_json(entries: Vec<WorkspaceCheckTreeEntry>) -> str {
+    let text: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"mode\":")
+        text.push(std.json.encode<str>(entries[i].mode.clone()))
+        text.push(",\"name\":")
+        text.push(std.json.encode<str>(entries[i].name.clone()))
+        text.push(",\"oid\":")
+        text.push(std.json.encode<str>(entries[i].oid.clone()))
+        text.push("}")
+    }
+    text.push("]")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Header parsing
+
+pub fn workspace_check_snapshot_header_fields(
+    root: std.json.Cursor,
+) -> Option<WorkspaceCheckSnapshotHeaderOut> {
+    let schema_version = match cursor_field(root, "schemaVersion") {
+        .Some(value) => match cursor_as_number(value) {
+            .Some(n) => n,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if schema_version != 1.0 { return .None }
+    let mode = match cursor_field(root, "mode") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => v,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if mode != "committed_only" { return .None }
+    let worktree = match cursor_field(root, "worktreeChanges") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => v,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if worktree != "unverified" { return .None }
+    let repository_cursor = match cursor_field(root, "workspaceRepository") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let workspace_repository = match workspace_repository_parse_receipt_cursor(repository_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_commit = match workspace_repository.baseCommit {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let commit = match cursor_field(root, "commit") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => if workspace_check_oid_text(v) { v } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let tree = match cursor_field(root, "tree") {
+        .Some(value) => match workspace_check_string_value(value) {
+            .Some(v) => if workspace_check_snapshot_oid_text(v, commit.len()) { v } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    if base_commit.len() != commit.len() { return .None }
+    .Some(WorkspaceCheckSnapshotHeaderOut {
+        workspaceRepository: workspace_repository,
+        commit,
+        tree,
+    })
+}
+
+pub fn workspace_check_snapshot_header_cursor(
+    root: std.json.Cursor,
+) -> Option<WorkspaceCheckSnapshotHeaderOut> {
+    let header_keys: [str; 6] = ["schemaVersion", "mode", "worktreeChanges", "workspaceRepository", "commit", "tree"]
+    if !workspace_check_has_exact_fields(root, header_keys, []) { return .None }
+    workspace_check_snapshot_header_fields(root)
+}
+
+pub fn workspace_check_snapshot_header_json(header: WorkspaceCheckSnapshotHeaderOut) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":"
+    text.push(workspace_repository_binding_json(header.workspaceRepository))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(header.commit.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(header.tree.clone()))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Git object digests and content decoding
+
+/// Git object identity: sha1/sha256 over "<type> <byteLength>\0<content>".
+pub fn workspace_check_object_digest(type_text: str, content: [u8], algorithm: str) -> Option<str> {
+    let normalized = std.text.ascii_lower_str(algorithm).replace("-", "")
+    if normalized != "sha1" && normalized != "sha256" { return .None }
+    let prefix: str = ""
+    prefix.push(type_text)
+    prefix.push(" ")
+    std.text.push_u64(mut prefix, content.len())
+    prefix.push("\0")
+    let buffer: Vec<u8> = []
+    buffer.push_str(prefix)
+    buffer.push_bytes(content)
+    if normalized == "sha1" {
+        let digest: [u8; 20] = std.crypto.sha1(buffer.view_of())
+        .Some(std.enc.hex_str(digest))
+    } else {
+        let digest: [u8; 32] = std.crypto.sha256(buffer.view_of())
+        .Some(std.enc.hex_str(digest))
+    }
+}
+
+priv fn workspace_check_snapshot_bytes(cursor: std.json.Cursor) -> Option<WorkspaceCheckSnapshotBytes> {
+    let text = match workspace_check_string_value(cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if utf16_length(text) > WORKSPACE_CHECK_SNAPSHOT_MAX_BASE64_LENGTH { return .None }
+    let data: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)?
+    } catch { std.Malformed { .. } => { return .None } }
+    if data.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECT_BYTES { return .None }
+    if std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) != text { return .None }
+    .Some(WorkspaceCheckSnapshotBytes { text, data })
+}
+
+// ---------------------------------------------------------------------------
+// Graph construction
+
+pub fn workspace_check_graph_new(header: WorkspaceCheckSnapshotHeaderOut) -> WorkspaceCheckGraphState {
+    WorkspaceCheckGraphState {
+        header: header.clone(),
+        objects: [],
+        nodes: Map.new(),
+        total: 0u64,
+    }
+}
+
+pub fn workspace_check_graph_add(
+    mut graph: WorkspaceCheckGraphState,
+    value: std.json.Cursor,
+) -> Option<WorkspaceCheckGitObjectOut> {
+    let required: [str; 3] = ["oid", "type", "contentBase64"]
+    if !workspace_check_has_exact_fields(value, required, []) { return .None }
+    let oid = match cursor_field(value, "oid") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(text) => if workspace_check_snapshot_oid_text(text, graph.header.commit.len()) { text } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let type_text = match cursor_field(value, "type") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(text) => if text == "commit" || text == "tree" || text == "blob" { text } else { return .None },
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let content = match cursor_field(value, "contentBase64") {
+        .Some(v) => match workspace_check_snapshot_bytes(v) {
+            .Some(bytes) => bytes,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    }
+    let content_size = content.data.len()
+    graph.total += content_size
+    if graph.total > WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES ||
+        graph.nodes.contains(oid) ||
+        graph.nodes.len() >= WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS {
+        return .None
+    }
+    let digest = match workspace_check_object_digest(
+        type_text,
+        content.data.view_of(),
+        if oid.len() == 40u64 { "SHA-1" } else { "SHA-256" },
+    ) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if digest != oid { return .None }
+    let object = WorkspaceCheckGitObjectOut {
+        oid: oid.clone(),
+        type: type_text.clone(),
+        contentBase64: content.text.clone(),
+    }
+    let node: WorkspaceCheckGraphNode = if type_text == "blob" {
+        let link: Option<Vec<u8>> = if content.data.len() <= WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES {
+            .Some(content.data)
+        } else {
+            .None
+        }
+        WorkspaceCheckGraphNode {
+            kind: "blob",
+            size: content_size,
+            data: [],
+            contentBase64: content.text,
+            linkBytes: link,
+        }
+    } else {
+        WorkspaceCheckGraphNode {
+            kind: type_text,
+            size: content_size,
+            data: content.data,
+            contentBase64: content.text,
+            linkBytes: .None,
+        }
+    }
+    graph.nodes.insert(oid, node)
+    graph.objects.push(object.clone())
+    .Some(object)
+}
+
+// ---------------------------------------------------------------------------
+// Tree verification
+
+priv fn snapshot_link_target(link: Option<Vec<u8>>) -> Option<str> {
+    let data = match link {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if data.len() == 0u64 { return .None }
+    try { .Some(std.text.from_utf8_slice(data.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn snapshot_record_path(
+    mut state: WorkspaceCheckTreeState,
+    prefix: str,
+    entry: WorkspaceCheckTreeEntry,
+) -> Option<str> {
+    let path: str = ""
+    if prefix.len() > 0u64 {
+        path.push(prefix)
+        path.push("/")
+    }
+    path.push(entry.name)
+    if prefix.len() == 0u64 && snapshot_ascii_lower_equals(entry.name, ".stow") {
+        return .None
+    }
+    if path.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_PATH_BYTES { return .None }
+    if state.paths.contains(path.clone()) { return .None }
+    state.paths.insert(path.clone(), entry.mode.clone())
+    .Some(path)
+}
+
+priv fn snapshot_verify_link(link: WorkspaceCheckSymlinkOut, paths: Map<str, str>) -> bool {
+    let path_parts = link.path.split("/")
+    let directory: Vec<str> = []
+    for i in 0..path_parts.len() {
+        if i + 1u64 < path_parts.len() {
+            directory.push(path_parts[i].clone())
+        }
+    }
+    let target_parts = link.target.split("/")
+    if target_parts.len() == 0u64 { return false }
+    let name = target_parts[target_parts.len() - 1u64].clone()
+    if !workspace_check_tree_name_valid(name) { return false }
+    for i in 0..target_parts.len() - 1u64 {
+        let part = target_parts[i].clone()
+        if part == "." { continue }
+        if part == ".." {
+            if directory.len() == 0u64 { return false }
+            let _removed = directory.pop() ?? ""
+        } else {
+            directory.push(part)
+            let joined = std.text.join(directory, "/")
+            let mode = paths.get_cloned(joined) ?? ""
+            if mode != "40000" { return false }
+        }
+    }
+    let final_parts = directory.clone()
+    final_parts.push(name)
+    let full_path = std.text.join(final_parts, "/")
+    let mode = paths.get_cloned(full_path) ?? ""
+    mode == "100644" || mode == "100755"
+}
+
+priv fn snapshot_add_blob(
+    nodes: Map<str, WorkspaceCheckGraphNode>,
+    mut state: WorkspaceCheckTreeState,
+    path: str,
+    mode: str,
+    id: str,
+) -> bool {
+    let child = match nodes.get_cloned(id) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if child.kind != "blob" { return false }
+    if state.files.len() + state.symlinks.len() >= WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
+        return false
+    }
+    state.expandedBytes += child.size
+    if state.expandedBytes > WORKSPACE_CHECK_SNAPSHOT_LIMIT_TOTAL_BYTES { return false }
+    state.used.insert(id.clone())
+    if mode == "120000" {
+        let target = match snapshot_link_target(child.linkBytes) {
+            .Some(v) => v,
+            .None => { return false }
+        }
+        state.symlinks.push(WorkspaceCheckSymlinkOut { path: path.clone(),
+            target })
+    } else {
+        state.files.push(WorkspaceCheckStagedFile { path: path.clone(),
+            mode: mode.clone(),
+            oid: id.clone() })
+    }
+    true
+}
+
+priv fn snapshot_walk(
+    nodes: Map<str, WorkspaceCheckGraphNode>,
+    mut state: WorkspaceCheckTreeState,
+    id: str,
+    prefix: str,
+    depth: u64,
+) -> bool {
+    if depth > WORKSPACE_CHECK_SNAPSHOT_LIMIT_DEPTH || state.active.contains(id) {
+        return false
+    }
+    let node = match nodes.get_cloned(id) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if node.kind != "tree" { return false }
+    state.used.insert(id.clone())
+    state.active.insert(id.clone())
+    let entries = match workspace_check_tree_entries(node.data.view_of(), state.commitLength) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    for i in 0..entries.len() {
+        state.entries += 1u64
+        if state.entries > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS + WORKSPACE_CHECK_SNAPSHOT_LIMIT_FILES {
+            return false
+        }
+        let entry = entries[i].clone()
+        let path = match snapshot_record_path(mut state, prefix, entry) {
+            .Some(v) => v,
+            .None => { return false }
+        }
+        if entry.mode == "40000" {
+            if !snapshot_walk(nodes, mut state, entry.oid, path, depth + 1u64) { return false }
+        } else {
+            if !snapshot_add_blob(nodes, mut state, path, entry.mode, entry.oid) { return false }
+        }
+    }
+    state.active.remove(id)
+    true
+}
+
+pub fn workspace_check_graph_finish(
+    graph: WorkspaceCheckGraphState,
+) -> Option<WorkspaceCheckStagedTree> {
+    let selected = match graph.nodes.get_cloned(graph.header.commit) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if selected.kind != "commit" { return .None }
+    let line_end = snapshot_index_of(selected.data.view_of(), 10u8, 0)
+    if line_end < 0 { return .None }
+    let first_line_option: Option<str> = try {
+        .Some(std.text.from_utf8_slice(selected.data[0..line_end.to_u64()])?)
+    } catch { std.Malformed { .. } => .None }
+    let first_line = match first_line_option {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let expected_line = "tree ${graph.header.tree}"
+    if first_line != expected_line { return .None }
+    let used: Set<str> = Set.new()
+    used.insert(graph.header.commit.clone())
+    let state = WorkspaceCheckTreeState {
+        used,
+        paths: Map.new(),
+        active: Set.new(),
+        files: [],
+        symlinks: [],
+        entries: 0u64,
+        expandedBytes: 0u64,
+        commitLength: graph.header.commit.len(),
+    }
+    if !snapshot_walk(graph.nodes, mut state, graph.header.tree, "", 0u64) {
+        return .None
+    }
+    if state.used.len() != graph.nodes.len() { return .None }
+    for i in 0..state.symlinks.len() {
+        if !snapshot_verify_link(state.symlinks[i].clone(), state.paths) {
+            return .None
+        }
+    }
+    .Some(WorkspaceCheckStagedTree {
+        files: state.files,
+        symlinks: state.symlinks,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Full snapshot verification
+
+pub fn workspace_check_snapshot_canonical_json(
+    header: WorkspaceCheckSnapshotHeaderOut,
+    objects: Vec<WorkspaceCheckGitObjectOut>,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"workspaceRepository\":"
+    text.push(workspace_repository_binding_json(header.workspaceRepository))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(header.commit.clone()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(header.tree.clone()))
+    text.push(",\"objects\":[")
+    for i in 0..objects.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"oid\":")
+        text.push(std.json.encode<str>(objects[i].oid.clone()))
+        text.push(",\"type\":")
+        text.push(std.json.encode<str>(objects[i].type.clone()))
+        text.push(",\"contentBase64\":")
+        text.push(std.json.encode<str>(objects[i].contentBase64.clone()))
+        text.push("}")
+    }
+    text.push("]}")
+    text
+}
+
+pub fn workspace_check_verified_snapshot_json(
+    verified: WorkspaceCheckVerifiedSnapshotOut,
+) -> str {
+    let base = workspace_check_snapshot_canonical_json(verified.header, verified.objects)
+    let text: str = base[0..base.len() - 1u64].clone()
+    text.push(",\"files\":[")
+    for i in 0..verified.files.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"path\":")
+        text.push(std.json.encode<str>(verified.files[i].path.clone()))
+        text.push(",\"mode\":")
+        text.push(std.json.encode<str>(verified.files[i].mode.clone()))
+        text.push(",\"contentBase64\":")
+        text.push(std.json.encode<str>(verified.files[i].contentBase64.clone()))
+        text.push("}")
+    }
+    text.push("],\"symlinks\":[")
+    for i in 0..verified.symlinks.len() {
+        if i > 0u64 { text.push(",") }
+        text.push("{\"path\":")
+        text.push(std.json.encode<str>(verified.symlinks[i].path.clone()))
+        text.push(",\"target\":")
+        text.push(std.json.encode<str>(verified.symlinks[i].target.clone()))
+        text.push("}")
+    }
+    text.push("],\"canonicalJSON\":")
+    text.push(std.json.encode<str>(verified.canonicalJSON.clone()))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(verified.snapshotSHA256.clone()))
+    text.push("}")
+    text
+}
+
+pub fn workspace_check_verify_snapshot_cursor(
+    root: std.json.Cursor,
+    regular_files_only: bool,
+) -> Option<WorkspaceCheckVerifiedSnapshotOut> {
+    let required: [str; 7] = [
+        "schemaVersion", "mode", "worktreeChanges", "workspaceRepository",
+        "commit", "tree", "objects",
+    ]
+    if !workspace_check_has_exact_fields(root, required, []) { return .None }
+    let header = match workspace_check_snapshot_header_fields(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let objects_cursor = match cursor_field(root, "objects") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (objects_cursor.kind() ?? .Null) != .Array { return .None }
+    let graph = workspace_check_graph_new(header)
+    let count: u64 = 0
+    let iter: std.json.Cursor = objects_cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1u64
+        if count > WORKSPACE_CHECK_SNAPSHOT_LIMIT_OBJECTS { return .None }
+        match workspace_check_graph_add(mut graph, item) {
+            .Some(_) => {},
+            .None => { return .None }
+        }
+    }
+    if count < 2u64 { return .None }
+    let staged = match workspace_check_graph_finish(graph) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if regular_files_only && staged.symlinks.len() > 0u64 { return .None }
+    let files: Vec<WorkspaceCheckVerifiedFileOut> = []
+    for i in 0..staged.files.len() {
+        let file = staged.files[i].clone()
+        let node = match graph.nodes.get_cloned(file.oid) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if node.kind != "blob" { return .None }
+        files.push(WorkspaceCheckVerifiedFileOut {
+            path: file.path,
+            mode: file.mode,
+            contentBase64: node.contentBase64,
+        })
+    }
+    graph.objects.sort_by { left, right => objective_evidence_compare(left.oid, right.oid) }
+    files.sort_by { left, right => objective_evidence_compare(left.path, right.path) }
+    let canonical_json = workspace_check_snapshot_canonical_json(header, graph.objects)
+    if canonical_json.len() > WORKSPACE_CHECK_SNAPSHOT_LIMIT_WIRE_BYTES { return .None }
+    let snapshot_sha256 = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical_json)))
+    .Some(WorkspaceCheckVerifiedSnapshotOut {
+        header,
+        objects: graph.objects,
+        files,
+        symlinks: staged.symlinks,
+        canonicalJSON: canonical_json,
+        snapshotSHA256: snapshot_sha256,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn workspace_check_tree_entries_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let required: [str; 2] = ["dataBase64", "oidLength"]
+    if !workspace_check_has_exact_fields(root, required, []) {
+        return write_text(workspace_check_snapshot_failure_json(), mut out)
+    }
+    let data_text = match cursor_field(root, "dataBase64") {
+        .Some(v) => match workspace_check_string_value(v) {
+            .Some(text) => text,
+            .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+        },
+        .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+    }
+    let data: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(data_text), std.enc.Base64.Standard)?
+    } catch { std.Malformed { .. } => { return write_text(workspace_check_snapshot_failure_json(), mut out) } }
+    let oid_length = match cursor_field(root, "oidLength") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => if n == 40.0 || n == 64.0 { n.to_u64() } else { return write_text(workspace_check_snapshot_failure_json(), mut out) },
+            .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+        },
+        .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+    }
+    match workspace_check_tree_entries(data.view_of(), oid_length) {
+        .Some(entries) => write_text(
+            workspace_check_snapshot_success_json(workspace_check_tree_entries_json(entries)),
+            mut out,
+        ),
+        .None => write_text(workspace_check_snapshot_failure_json(), mut out),
+    }
+}
+
+pub fn workspace_check_parse_header_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match workspace_check_snapshot_header_cursor(root) {
+        .Some(header) => write_text(
+            workspace_check_snapshot_success_json(workspace_check_snapshot_header_json(header)),
+            mut out,
+        ),
+        .None => write_text(workspace_check_snapshot_failure_json(), mut out),
+    }
+}
+
+pub fn workspace_check_verify_snapshot_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let regular_files_only: bool = true
+    let snapshot_cursor: std.json.Cursor = root
+    if cursor_field(root, "snapshot").is_some() {
+        let required: [str; 1] = ["snapshot"]
+        let optional: [str; 1] = ["regularFilesOnly"]
+        if !workspace_check_has_exact_fields(root, required, optional) {
+            return write_text(workspace_check_snapshot_failure_json(), mut out)
+        }
+        match cursor_field(root, "regularFilesOnly") {
+            .Some(value) => {
+                let kind = value.kind() ?? .Null
+                if kind == .Null {
+                    regular_files_only = true
+                } else {
+                    match workspace_check_boolean_value(value) {
+                        .Some(flag) => { regular_files_only = flag },
+                        .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+                    }
+                }
+            },
+            .None => {}
+        }
+        snapshot_cursor = match cursor_field(root, "snapshot") {
+            .Some(v) => v,
+            .None => { return write_text(workspace_check_snapshot_failure_json(), mut out) }
+        }
+    }
+    match workspace_check_verify_snapshot_cursor(snapshot_cursor, regular_files_only) {
+        .Some(verified) => write_text(
+            workspace_check_snapshot_success_json(workspace_check_verified_snapshot_json(verified)),
+            mut out,
+        ),
+        .None => write_text(workspace_check_snapshot_failure_json(), mut out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_check_tree_entries")
+pub fn wasm_workspace_check_tree_entries(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_tree_entries_abi(input, mut out)
+}
+
+@export("parse_workspace_check_snapshot_header")
+pub fn wasm_parse_workspace_check_snapshot_header(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_parse_header_abi(input, mut out)
+}
+
+@export("verify_workspace_check_snapshot")
+pub fn wasm_verify_workspace_check_snapshot(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_verify_snapshot_abi(input, mut out)
+}

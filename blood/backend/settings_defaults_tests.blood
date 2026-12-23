@@ -1,0 +1,330 @@
+namespace aboiteau.backend
+
+// Blood test suite for settings_defaults.blood (src/settings.ts defaultSettings
+// and DEFAULT_ALLOW / DEFAULT_ASK / DEFAULT_DENY).
+
+priv fn sd_expected_safe_commands() -> Vec<str> {
+    let expected: [str; 39] = [
+        "ls", "cat", "head", "tail", "rg", "find", "pwd", "jq", "wc", "file",
+        "stat", "du", "diff", "tree", "which", "command -v",
+        "git status", "git diff", "git log", "git show", "git branch", "git fetch",
+        "git rev-list", "git rev-parse", "git reflog", "git remote -v",
+        "git remote show", "git remote get-url", "git stash list", "git ls-files",
+        "git ls-tree", "git cat-file", "git describe", "git shortlog", "git blame",
+        "git grep", "bun test", "bun run typecheck", "node --version",
+    ]
+    let out: Vec<str> = []
+    for item in expected { out.push(item.clone()) }
+    out
+}
+
+priv fn sd_expected_allow_list() -> Vec<str> {
+    let out: Vec<str> = []
+    for command in sd_expected_safe_commands() {
+        out.push("${command} *")
+    }
+    out
+}
+
+priv fn sd_expected_ask_list() -> Vec<str> {
+    let expected: [str; 25] = [
+        "git add *",
+        "git commit *",
+        "git push *",
+        "git checkout *",
+        "git switch *",
+        "git merge *",
+        "git rebase *",
+        "bun add *",
+        "bun install *",
+        "bun remove *",
+        "npm install *",
+        "npm add *",
+        "pnpm add *",
+        "yarn add *",
+        "curl *",
+        "wget *",
+        "ssh *",
+        "scp *",
+        "gh *",
+        "docker *",
+        "kubectl *",
+        "terraform *",
+        "ffmpeg *",
+        "python *",
+        "node *",
+    ]
+    let out: Vec<str> = []
+    for item in expected { out.push(item.clone()) }
+    out
+}
+
+priv fn sd_expected_deny_list() -> Vec<str> {
+    let expected: [str; 13] = [
+        "sudo *", "rm -rf *", "git push --force*", "git reset --hard*",
+        "chmod 777 *", "curl * | sh", "curl * | bash", "wget * | sh",
+        "dd *", "mkfs*", "shutdown *", "reboot *", "chown -R *",
+    ]
+    let out: Vec<str> = []
+    for item in expected { out.push(item.clone()) }
+    out
+}
+
+priv fn sd_same_strings(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn sd_default_settings_export(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = default_settings_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sd_default_settings_code(input: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    default_settings_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn sd_default_allow_json() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = default_allow_abi(mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sd_default_ask_json() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = default_ask_abi(mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sd_default_deny_json() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = default_deny_abi(mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sd_expected_settings_json(repo: str, branch: str, model: str, poll_text: str) -> str {
+    "{\"workspaceRepo\":${std.json.encode<str>(repo)},\"workspaceBranch\":${std.json.encode<str>(branch)},\"model\":${std.json.encode<str>(model)},\"pollSeconds\":${poll_text},\"streaming\":true,\"dailyBudgetUSD\":0,\"maxContainers\":2,\"permissions\":{\"allow\":${std.json.encode<Vec<str>>(sd_expected_allow_list())},\"ask\":${std.json.encode<Vec<str>>(sd_expected_ask_list())},\"deny\":${std.json.encode<Vec<str>>(sd_expected_deny_list())}},\"onboarding\":{},\"version\":1}"
+}
+
+priv fn sd_assert_poll(raw: str, expected_poll_text: str) {
+    let out = sd_default_settings_export("{\"POLL_SECONDS\":${std.json.encode<str>(raw)}}")
+    let expected = sd_expected_settings_json("", "main", "opencode/deepseek-v4.1-flash", expected_poll_text)
+    assert sd_same_text(out, expected)
+}
+
+priv fn sd_same_text(a: str, b: str) -> bool {
+    a == b
+}
+
+test "settings_defaults: permission lists keep exact contents, order and export JSON" {
+    let allow = default_allow()
+    let ask = default_ask()
+    let deny = default_deny()
+    assert allow.len() == 39
+    assert ask.len() == 25
+    assert deny.len() == 13
+    assert sd_same_strings(allow, sd_expected_allow_list())
+    assert sd_same_strings(ask, sd_expected_ask_list())
+    assert sd_same_strings(deny, sd_expected_deny_list())
+
+    assert allow[0] == "ls *"
+    assert allow[15] == "command -v *"
+    assert allow[36] == "bun test *"
+    assert allow[38] == "node --version *"
+    assert ask[0] == "git add *"
+    assert ask[6] == "git rebase *"
+    assert ask[14] == "curl *"
+    assert ask[24] == "node *"
+    assert deny[0] == "sudo *"
+    assert deny[7] == "wget * | sh"
+    assert deny[8] == "dd *"
+    assert deny[12] == "chown -R *"
+
+    assert sd_default_allow_json() == std.json.encode<Vec<str>>(sd_expected_allow_list())
+    assert sd_default_allow_json().starts_with(r#"["ls *","cat *","head *","tail *","rg *","find *","pwd *","jq *","wc *","file *","stat *","du *","diff *","tree *","which *","command -v *""#)
+    assert sd_default_allow_json().ends_with(r#""git grep *","bun test *","bun run typecheck *","node --version *"]"#)
+    assert sd_default_ask_json() == std.json.encode<Vec<str>>(sd_expected_ask_list())
+    assert sd_default_ask_json().starts_with(r#"["git add *","git commit *","git push *","git checkout *","git switch *","git merge *","git rebase *""#)
+    assert sd_default_ask_json().ends_with(r#""python *","node *"]"#)
+    assert sd_default_deny_json() == r#"["sudo *","rm -rf *","git push --force*","git reset --hard*","chmod 777 *","curl * | sh","curl * | bash","wget * | sh","dd *","mkfs*","shutdown *","reboot *","chown -R *"]"#
+}
+
+test "settings_defaults: empty env yields the complete default settings object in key order" {
+    let out = sd_default_settings_export("{}")
+    let expected = sd_expected_settings_json("", "main", "opencode/deepseek-v4.1-flash", "2")
+    assert out == expected
+    assert out.starts_with(r#"{"workspaceRepo":"","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":2,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":["ls *","cat *""#)
+    assert out.ends_with(r#""deny":["sudo *","rm -rf *","git push --force*","git reset --hard*","chmod 777 *","curl * | sh","curl * | bash","wget * | sh","dd *","mkfs*","shutdown *","reboot *","chown -R *"]},"onboarding":{},"version":1}"#)
+    assert out.contains(r#""pollSeconds":2,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":"#)
+    assert out.contains(r#","onboarding":{},"version":1}"#)
+}
+
+test "settings_defaults: all env values are applied" {
+    let input = r#"{"WORKSPACE_REPO":"https://github.com/chester-hill-solutions/cf-opencode","WORKSPACE_BRANCH":"release/1","OPENCODE_MODEL":"openrouter/anthropic/claude-3.5-sonnet#fast","POLL_SECONDS":"5"}"#
+    let out = sd_default_settings_export(input)
+    let expected = sd_expected_settings_json(
+        "https://github.com/chester-hill-solutions/cf-opencode",
+        "release/1",
+        "openrouter/anthropic/claude-3.5-sonnet#fast",
+        "5",
+    )
+    assert out == expected
+}
+
+test "settings_defaults: missing, null and empty strings behave like nullish coalescing" {
+    assert sd_default_settings_export(r#"{"WORKSPACE_REPO":""}"#) == sd_expected_settings_json("", "main", "opencode/deepseek-v4.1-flash", "2")
+    assert sd_default_settings_export(r#"{"WORKSPACE_BRANCH":""}"#) == sd_expected_settings_json("", "", "opencode/deepseek-v4.1-flash", "2")
+    assert sd_default_settings_export(r#"{"OPENCODE_MODEL":""}"#) == sd_expected_settings_json("", "main", "", "2")
+    assert sd_default_settings_export(r#"{"POLL_SECONDS":""}"#) == sd_expected_settings_json("", "main", "opencode/deepseek-v4.1-flash", "2")
+
+    let all_empty = r#"{"WORKSPACE_REPO":"","WORKSPACE_BRANCH":"","OPENCODE_MODEL":"","POLL_SECONDS":""}"#
+    assert sd_default_settings_export(all_empty) == sd_expected_settings_json("", "", "", "2")
+
+    let all_null = r#"{"WORKSPACE_REPO":null,"WORKSPACE_BRANCH":null,"OPENCODE_MODEL":null,"POLL_SECONDS":null}"#
+    assert sd_default_settings_export(all_null) == sd_expected_settings_json("", "main", "opencode/deepseek-v4.1-flash", "2")
+
+    assert sd_default_settings_export(r#"{"WORKSPACE_REPO":"https://github.com/acme/repo"}"#) == sd_expected_settings_json("https://github.com/acme/repo", "main", "opencode/deepseek-v4.1-flash", "2")
+    assert sd_default_settings_export(r#"{"WORKSPACE_BRANCH":"feature/x"}"#) == sd_expected_settings_json("", "feature/x", "opencode/deepseek-v4.1-flash", "2")
+    assert sd_default_settings_export(r#"{"OPENCODE_MODEL":"provider/model#variant"}"#) == sd_expected_settings_json("", "main", "provider/model#variant", "2")
+}
+
+test "settings_defaults: POLL_SECONDS uses JavaScript Number() and truthy fallback parity" {
+    assert resolve_poll_seconds(.None) == 2.0
+    assert resolve_poll_seconds(.Some("")) == 2.0
+    assert resolve_poll_seconds(.Some("abc")) == 2.0
+    assert resolve_poll_seconds(.Some("0")) == 2.0
+    assert resolve_poll_seconds(.Some("2.5")) == 2.5
+    assert resolve_poll_seconds(.Some("1e1")) == 10.0
+    assert resolve_poll_seconds(.Some("0x10")) == 16.0
+    assert resolve_poll_seconds(.Some("-5")) == -5.0
+    assert resolve_poll_seconds(.Some("Infinity")) == std.f64.INFINITY
+    assert resolve_poll_seconds(.Some("-Infinity")) == std.f64.NEG_INFINITY
+
+    let raws: [str; 35] = [
+        "",
+        "   ",
+        "\t\n",
+        "0",
+        "0.0",
+        "-0",
+        "0x0",
+        "abc",
+        "NaN",
+        "2.5",
+        "1e1",
+        "0x10",
+        "0b101",
+        "0o17",
+        " 4 ",
+        "+2",
+        ".5",
+        "1.",
+        "-5",
+        "1e-7",
+        "1e-6",
+        "0.000001",
+        "1e21",
+        "1e308",
+        "1e400",
+        "-1e400",
+        "999999999999999999999",
+        "0x",
+        "1_000",
+        "Infinity",
+        "-Infinity",
+        "  42  ",
+        "1e-400",
+        "-1e-400",
+        "1.7976931348623157e308",
+    ]
+    let expected: [str; 35] = [
+        "2",
+        "2",
+        "2",
+        "2",
+        "2",
+        "2",
+        "2",
+        "2",
+        "2",
+        "2.5",
+        "10",
+        "16",
+        "5",
+        "15",
+        "4",
+        "2",
+        "0.5",
+        "1",
+        "-5",
+        "1e-7",
+        "0.000001",
+        "0.000001",
+        "1e+21",
+        "1e+308",
+        "null",
+        "null",
+        "1e+21",
+        "2",
+        "2",
+        "null",
+        "null",
+        "42",
+        "2",
+        "2",
+        "1.7976931348623157e+308",
+    ]
+    for i in 0..raws.len() {
+        sd_assert_poll(raws[i], expected[i])
+    }
+}
+
+test "settings_defaults: malformed input and ABI refusals" {
+    assert sd_default_settings_code("not json") == -2
+    assert sd_default_settings_code("") == -2
+    assert sd_default_settings_code("[]") == -2
+    assert sd_default_settings_code("null") == -2
+    assert sd_default_settings_code("true") == -2
+    assert sd_default_settings_code("5") == -2
+    assert sd_default_settings_code("\"text\"") == -2
+    assert sd_default_settings_code("{} trailing") == -2
+    assert sd_default_settings_code(r#"{"EXTRA":"x"}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_REPO":"https://github.com/a/b","EXTRA":null}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_REPO":5}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_REPO":false}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_REPO":[]}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_REPO":{}}"#) == -2
+    assert sd_default_settings_code(r#"{"WORKSPACE_BRANCH":5}"#) == -2
+    assert sd_default_settings_code(r#"{"OPENCODE_MODEL":true}"#) == -2
+    assert sd_default_settings_code(r#"{"OPENCODE_MODEL":[]}"#) == -2
+    assert sd_default_settings_code(r#"{"OPENCODE_MODEL":{}}"#) == -2
+    assert sd_default_settings_code(r#"{"POLL_SECONDS":2}"#) == -2
+    assert sd_default_settings_code(r#"{"POLL_SECONDS":false}"#) == -2
+    assert sd_default_settings_code(r#"{"POLL_SECONDS":[]}"#) == -2
+    assert sd_default_settings_code(r#"{"POLL_SECONDS":{}}"#) == -2
+
+    let malformed_utf8: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 16384] = [0; 16384]
+    assert default_settings_abi(malformed_utf8, mut out) == -2
+    let truncated_json: Vec<u8> = [0x7b, 0x22]
+    assert default_settings_abi(truncated_json, mut out) == -2
+    let bad_utf8_in_string: Vec<u8> = [0x7b, 0x22, 0x57, 0x4f, 0x52, 0x4b, 0x53, 0x50, 0x41, 0x43, 0x45, 0x5f, 0x52, 0x45, 0x50, 0x4f, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]
+    assert default_settings_abi(bad_utf8_in_string, mut out) == -2
+
+    let tiny: [u8; 4] = [0; 4]
+    assert default_settings_abi(std.bytes.of_str("{}"), mut tiny) == -1
+    assert default_settings_abi(std.bytes.of_str(r#"{"WORKSPACE_REPO":"https://github.com/acme/repo"}"#), mut tiny) == -1
+    let list_tiny: [u8; 4] = [0; 4]
+    assert default_allow_abi(mut list_tiny) == -1
+    assert default_ask_abi(mut list_tiny) == -1
+    assert default_deny_abi(mut list_tiny) == -1
+}

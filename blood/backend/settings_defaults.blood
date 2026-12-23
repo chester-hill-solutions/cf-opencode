@@ -1,0 +1,241 @@
+namespace aboiteau.backend
+
+// Default harness settings from src/settings.ts: DEFAULT_ALLOW / DEFAULT_ASK /
+// DEFAULT_DENY and defaultSettings(env).
+//
+// Input JSON keys are the environment names of SettingsDefaults:
+//   { "WORKSPACE_REPO"?: str, "WORKSPACE_BRANCH"?: str,
+//     "OPENCODE_MODEL"?: str, "POLL_SECONDS"?: str }
+// A missing member or JSON null is `??`-missing and takes the fallback;
+// an empty string is a real value (except POLL_SECONDS, coerced by Number()).
+// Unknown keys and non-string values are refusals.
+
+/// src/settings.ts DEFAULT_ASK, in declaration order.
+pub const DEFAULT_ASK: [str; 25] = [
+    "git add *",
+    "git commit *",
+    "git push *",
+    "git checkout *",
+    "git switch *",
+    "git merge *",
+    "git rebase *",
+    "bun add *",
+    "bun install *",
+    "bun remove *",
+    "npm install *",
+    "npm add *",
+    "pnpm add *",
+    "yarn add *",
+    "curl *",
+    "wget *",
+    "ssh *",
+    "scp *",
+    "gh *",
+    "docker *",
+    "kubectl *",
+    "terraform *",
+    "ffmpeg *",
+    "python *",
+    "node *",
+]
+
+/// The five patterns appended after DENY_COMMANDS in DEFAULT_DENY.
+pub const DEFAULT_DENY_EXTRA: [str; 5] = [
+    "dd *", "mkfs*", "shutdown *", "reboot *", "chown -R *",
+]
+
+pub const DEFAULT_WORKSPACE_REPO: str = ""
+pub const DEFAULT_WORKSPACE_BRANCH: str = "main"
+pub const DEFAULT_OPENCODE_MODEL: str = "opencode/deepseek-v4.1-flash"
+pub const SETTINGS_DEFAULTS_INPUT_FIELDS: [str; 4] = [
+    "WORKSPACE_REPO", "WORKSPACE_BRANCH", "OPENCODE_MODEL", "POLL_SECONDS",
+]
+
+/// SAFE_COMMANDS.map((command) => `${command} *`) in SAFE_COMMANDS order.
+pub fn default_allow() -> Vec<str> {
+    let allow: Vec<str> = []
+    for command in SAFE_COMMANDS {
+        allow.push("${command} *")
+    }
+    allow
+}
+
+/// The fixed DEFAULT_ASK list in declaration order.
+pub fn default_ask() -> Vec<str> {
+    let ask: Vec<str> = []
+    for pattern in DEFAULT_ASK {
+        ask.push(pattern.clone())
+    }
+    ask
+}
+
+/// DENY_COMMANDS followed by the extra hard-deny patterns.
+pub fn default_deny() -> Vec<str> {
+    let deny: Vec<str> = []
+    for command in DENY_COMMANDS {
+        deny.push(command.clone())
+    }
+    for pattern in DEFAULT_DENY_EXTRA {
+        deny.push(pattern.clone())
+    }
+    deny
+}
+
+/// JSON.stringify of a JavaScript number: non-finite values become null.
+priv fn json_number_text(value: f64) -> str {
+    if !std.f64.is_finite(value) { return "null" }
+    js_number_to_string(value)
+}
+
+/// JS: Number(raw ?? DEFAULT_POLL_SECONDS) || DEFAULT_POLL_SECONDS.
+/// None means the property was absent or null; the result is always set.
+pub fn resolve_poll_seconds(raw: Option<str>) -> f64 {
+    let text = match raw {
+        .Some(value) => value,
+        .None => { return DEFAULT_POLL_SECONDS }
+    }
+    let parsed = js_number(text)
+    if parsed == 0.0 || std.f64.is_nan(parsed) { return DEFAULT_POLL_SECONDS }
+    parsed
+}
+
+/// Complete defaultSettings() JSON object in the TypeScript literal key order:
+/// workspaceRepo, workspaceBranch, model, pollSeconds, streaming,
+/// dailyBudgetUSD, maxContainers, permissions {allow, ask, deny},
+/// onboarding, version.
+pub fn default_settings_json(
+    workspace_repo: str,
+    workspace_branch: str,
+    model: str,
+    poll_seconds: f64,
+) -> str {
+    let out: str = "{\"workspaceRepo\":"
+    out.push(std.json.encode<str>(workspace_repo))
+    out.push(",\"workspaceBranch\":")
+    out.push(std.json.encode<str>(workspace_branch))
+    out.push(",\"model\":")
+    out.push(std.json.encode<str>(model))
+    out.push(",\"pollSeconds\":")
+    out.push(json_number_text(poll_seconds))
+    out.push(",\"streaming\":true,\"dailyBudgetUSD\":0,\"maxContainers\":2,\"permissions\":{\"allow\":")
+    out.push(std.json.encode<Vec<str>>(default_allow()))
+    out.push(",\"ask\":")
+    out.push(std.json.encode<Vec<str>>(default_ask()))
+    out.push(",\"deny\":")
+    out.push(std.json.encode<Vec<str>>(default_deny()))
+    out.push("},\"onboarding\":{},\"version\":1}")
+    out
+}
+
+priv struct DefaultSettingsValues {
+    workspaceRepo: str
+    workspaceBranch: str
+    model: str
+    pollSeconds: f64
+}
+
+/// A missing member or JSON null takes the fallback; any non-string refuses.
+priv fn settings_defaults_text_field(root: std.json.Value, key: str, fallback: str) -> Option<str> {
+    match json_property(root, key) {
+        .None => .Some(fallback.clone()),
+        .Some(value) => match value {
+            .Null => .Some(fallback.clone()),
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+    }
+}
+
+priv fn parse_default_settings_values(input: [u8]) -> Option<DefaultSettingsValues> {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !(document.is_object()) { return .None }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return .None }
+    if !cursor_only_fields(root, SETTINGS_DEFAULTS_INPUT_FIELDS) { return .None }
+
+    let workspace_repo = match settings_defaults_text_field(document, "WORKSPACE_REPO", DEFAULT_WORKSPACE_REPO) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let workspace_branch = match settings_defaults_text_field(document, "WORKSPACE_BRANCH", DEFAULT_WORKSPACE_BRANCH) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let model = match settings_defaults_text_field(document, "OPENCODE_MODEL", DEFAULT_OPENCODE_MODEL) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let poll_seconds = match json_property(document, "POLL_SECONDS") {
+        .None => resolve_poll_seconds(.None),
+        .Some(value) => match value {
+            .Null => resolve_poll_seconds(.None),
+            .Str { value: text } => resolve_poll_seconds(.Some(text)),
+            _ => { return .None }
+        },
+    }
+    .Some(DefaultSettingsValues {
+        workspaceRepo: workspace_repo,
+        workspaceBranch: workspace_branch,
+        model: model,
+        pollSeconds: poll_seconds,
+    })
+}
+
+/// Input JSON: { "WORKSPACE_REPO"?, "WORKSPACE_BRANCH"?, "OPENCODE_MODEL"?, "POLL_SECONDS"? }
+/// Output JSON: the full defaultSettings() object.
+/// -2: malformed UTF-8/JSON, non-object input, unknown keys or non-string values.
+/// -1: output buffer too small.
+pub fn default_settings_abi(input: [u8], mut out: [u8]) -> i32 {
+    let values = match parse_default_settings_values(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let text = default_settings_json(
+        values.workspaceRepo,
+        values.workspaceBranch,
+        values.model,
+        values.pollSeconds,
+    )
+    write_text(text, mut out)
+}
+
+/// Output JSON: DEFAULT_ALLOW as an array of strings.
+/// -1: output buffer too small.
+pub fn default_allow_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<Vec<str>>(default_allow()), mut out)
+}
+
+/// Output JSON: DEFAULT_ASK as an array of strings.
+/// -1: output buffer too small.
+pub fn default_ask_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<Vec<str>>(default_ask()), mut out)
+}
+
+/// Output JSON: DEFAULT_DENY as an array of strings.
+/// -1: output buffer too small.
+pub fn default_deny_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<Vec<str>>(default_deny()), mut out)
+}
+
+@export("default_settings")
+pub fn wasm_default_settings(input: [u8], mut out: [u8]) -> i32 {
+    default_settings_abi(input, mut out)
+}
+
+@export("default_allow")
+pub fn wasm_default_allow(mut out: [u8]) -> i32 {
+    default_allow_abi(mut out)
+}
+
+@export("default_ask")
+pub fn wasm_default_ask(mut out: [u8]) -> i32 {
+    default_ask_abi(mut out)
+}
+
+@export("default_deny")
+pub fn wasm_default_deny(mut out: [u8]) -> i32 {
+    default_deny_abi(mut out)
+}
