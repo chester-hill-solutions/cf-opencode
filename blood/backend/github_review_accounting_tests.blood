@@ -1,0 +1,60 @@
+namespace aboiteau.backend
+
+priv fn gr_test_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn gr_test_config() -> std.json.Value {
+    gr_test_parse(r#"{"model":"gpt-review","inputUSDPerMillion":2,"cachedInputUSDPerMillion":0.5,"outputUSDPerMillion":8}"#)
+}
+
+test "github_review_accounting parses bounded provider config and rejects untrusted values" {
+    let valid = parse_github_review_provider_config_value(.Str { value: r#"{"model":"gpt-review","inputUSDPerMillion":2,"cachedInputUSDPerMillion":0.5,"outputUSDPerMillion":8}"# })
+    assert valid == r#"{"model":"gpt-review","inputUSDPerMillion":2,"cachedInputUSDPerMillion":0.5,"outputUSDPerMillion":8}"#
+    let minimal = parse_github_review_provider_config_value(.Str { value: r#"{"model":"gpt-review","inputUSDPerMillion":2,"outputUSDPerMillion":8}"# })
+    assert minimal == r#"{"model":"gpt-review","inputUSDPerMillion":2,"outputUSDPerMillion":8}"#
+    assert parse_github_review_provider_config_value(.Null) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: "not json" }) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: r#"{"model":"../bad","inputUSDPerMillion":2,"outputUSDPerMillion":8}"# }) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: r#"{"model":"gpt-review","inputUSDPerMillion":0,"outputUSDPerMillion":8}"# }) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: r#"{"model":"gpt-review","inputUSDPerMillion":2,"cachedInputUSDPerMillion":3,"outputUSDPerMillion":8}"# }) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: r#"{"model":"gpt-review","inputUSDPerMillion":2,"outputUSDPerMillion":8,"extra":1}"# }) == "null"
+    assert parse_github_review_provider_config_value(.Str { value: "x".repeat(513) }) == "null"
+}
+
+test "github_review_accounting prices reserve and cached usage and rejects invalid usage" {
+    let config = gr_test_config()
+    assert github_review_reserve_cost_value(config) == .Some((140_000.0 * 2.0 + 4_096.0 * 8.0) / 1_000_000.0)
+    let usage = gr_test_parse(r#"{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":40}}"#)
+    let priced = github_review_usage_cost_value(config, usage)
+    assert priced.ok
+    let value = match priced.value { .Some(v) => v, .None => GrUsageCostOut { costUSD: 0.0, input: 0.0, output: 0.0 } }
+    assert value.input == 100.0 && value.output == 20.0
+    assert value.costUSD == (60.0 * 2.0 + 40.0 * 0.5 + 20.0 * 8.0) / 1_000_000.0
+    let bad = github_review_usage_cost_value(config, gr_test_parse(r#"{"prompt_tokens":10,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":11}}"#))
+    assert !bad.ok && bad.error == "GitHub review token usage is invalid"
+    let missing = github_review_usage_cost_value(config, gr_test_parse(r#"{"prompt_tokens":10}"#))
+    assert !missing.ok
+}
+
+test "github_review_accounting validates dates, acknowledgements and reserve responses" {
+    assert github_review_valid_date_value(.Str { value: "2026-11-23" })
+    assert github_review_valid_date_value(.Str { value: "2024-02-29" })
+    assert !github_review_valid_date_value(.Str { value: "2025-02-29" })
+    assert !github_review_valid_date_value(.Str { value: "2026-13-01" })
+    assert !github_review_valid_date_value(.Null)
+    let amounts = gr_test_parse(r#"{"costUSD":0.01,"input":100,"output":20}"#)
+    assert gr_valid_amounts_value(amounts)
+    assert !gr_valid_amounts_value(gr_test_parse(r#"{"costUSD":-1,"input":100,"output":20}"#))
+    assert github_review_usage_acknowledged_value(gr_test_parse(r#"{"ok":true,"costUSD":0.01,"input":100,"output":20}"#), amounts)
+    assert !github_review_usage_acknowledged_value(gr_test_parse(r#"{"ok":true,"costUSD":0.01,"input":99,"output":20}"#), amounts)
+    let release_body = gr_test_parse(r#"{"ok":true,"released":true,"retirement":{"conversationID":"conv-1:github-review","reservationID":"review-1","date":"2026-11-23","reason":"released","retiredAt":123}}"#)
+    assert github_review_release_acknowledged_value(release_body, "conv-1:github-review", "review-1", "2026-11-23")
+    assert !github_review_release_acknowledged_value(release_body, "some-other-owner:github-review", "review-1", "2026-11-23")
+    let granted = github_review_reserve_response_value(200.0, true, "review-1", gr_test_parse(r#"{"ok":true,"reservationID":"review-1","date":"2026-11-23"}"#))
+    assert granted.kind == "granted" && granted.date == .Some("2026-11-23")
+    assert github_review_reserve_response_value(429.0, false, "review-1", .Null).kind == "denied"
+    assert github_review_reserve_response_value(409.0, false, "review-1", .Null).kind == "retry"
+    assert github_review_reserve_response_value(200.0, true, "review-1", gr_test_parse(r#"{"ok":true,"reservationID":"wrong","date":"2026-11-23"}"#)).kind == "retry"
+    assert github_review_reserve_response_value(200.0, true, "review-1", gr_test_parse(r#"{"ok":true,"reservationID":"review-1","date":"bad"}"#)).kind == "retry"
+}

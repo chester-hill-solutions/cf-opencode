@@ -26,6 +26,12 @@ import {
 } from "./runtime.js"
 
 export const baseBackend = {
+  projectTurnObservation<T>(state: unknown, now: number, timeout: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.project_turn_observation(pointer, length, out, outLength),
+    jsonForBlood({ state, now, timeout: timeout ?? null }))
+    return JSON.parse(raw) as T
+  },
   budgetExceeded(spentUsd: number, budgetUsd: number): boolean {
     return bool(wasm.budget_exceeded(spentUsd, budgetUsd))
   },

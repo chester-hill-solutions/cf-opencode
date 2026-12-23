@@ -1,0 +1,169 @@
+namespace aboiteau.backend
+
+// Pure projection of persisted turn observation evidence (src/turn-observation.ts).
+//
+// ABI:
+//   project_turn_observation(input, out)
+//     input  {"state": ConversationState, "now": number,
+//             "timeout": PersistedTurnTimeout | null}
+//     output TurnObservation JSON (property order matches TypeScript)
+//   -2 malformed input / wrong top-level shape; -1 output buffer too small.
+
+pub const TURN_OBSERVATION_POLICY: str = "observe_and_alert"
+
+priv fn turn_valid_time(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && parsed >= 0.0 { .Some(parsed) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn turn_field_timeout_matches(
+    state_session: Option<str>,
+    timeout: Option<std.json.Value>,
+    run_started_at: Option<f64>,
+) -> bool {
+    let session = match state_session {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if session.len() == 0 { return false }
+    let started = match run_started_at {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let timeout_doc = match timeout {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let timeout_session = match json_get(timeout_doc, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => { return false }
+    }
+    if timeout_session != session { return false }
+    let timeout_started = match json_get(timeout_doc, "runStartedAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => { return false }
+        },
+        _ => { return false }
+    }
+    timeout_started == started
+}
+
+priv fn turn_number_option(value: Option<f64>) -> str {
+    match value {
+        .Some(v) => js_number_to_string(v),
+        .None => "null",
+    }
+}
+
+pub fn project_turn_observation_value(document: std.json.Value, now: f64) -> Option<str> {
+    let state = match json_get(document, "state") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let timeout: Option<std.json.Value> = match json_get(document, "timeout") {
+        .Some(v) => if v.is_object() { .Some(v) } else { .None },
+        .None => .None,
+    }
+
+    let run_started_at: Option<f64> = match json_get(state, "runStartedAt") {
+        .Some(v) => turn_valid_time(v),
+        .None => .None,
+    }
+    let elapsed: Option<f64> = match run_started_at {
+        .Some(started) => {
+            let diff = now - started
+            if diff > 0.0 || std.f64.is_nan(diff) { .Some(diff) } else { .Some(0.0) }
+        },
+        .None => .None,
+    }
+    let phase: str = match json_get(state, "phase") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "idle",
+        .None => "idle",
+        _ => "",
+    }
+    let session_id: Option<str> = match json_get(state, "sessionID") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let timeout_observed = turn_field_timeout_matches(session_id, timeout, run_started_at)
+    let active = phase == "running" || phase == "settling"
+    let has_hold = match json_get(state, "budgetReservation") {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+    let has_error = match json_get(state, "settlementError") {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+    let settlement: str = if phase == "idle" && !has_hold && run_started_at is .Some(_) {
+        "settled"
+    } else if active && has_error && has_hold {
+        "paused"
+    } else if active {
+        "active"
+    } else {
+        "unknown"
+    }
+    let overdue = active && match elapsed {
+        .Some(v) => v >= TURN_TIMEOUT_MS,
+        .None => false,
+    }
+    let observed_at: Option<f64> = if timeout_observed {
+        match timeout {
+            .Some(timeout_doc) => match json_get(timeout_doc, "observedAt") {
+                .Some(v) => turn_valid_time(v),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let out: str = "{\"policy\":\"observe_and_alert\",\"thresholdMs\":"
+    out.push(js_number_to_string(TURN_TIMEOUT_MS))
+    out.push(",\"executionDeadlineEnforced\":false,\"runStartedAt\":")
+    out.push(turn_number_option(run_started_at))
+    out.push(",\"elapsedMs\":")
+    out.push(turn_number_option(elapsed))
+    out.push(",\"overdue\":")
+    out.push(if overdue { "true" } else { "false" })
+    out.push(",\"timeoutObserved\":")
+    out.push(if timeout_observed { "true" } else { "false" })
+    out.push(",\"timeoutObservedAt\":")
+    out.push(turn_number_option(observed_at))
+    out.push(",\"settlement\":\"")
+    out.push(settlement)
+    out.push("\"}")
+    .Some(out)
+}
+
+pub fn project_turn_observation_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let now = match json_get(document, "now") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => { return -2 }
+        },
+        _ => { return -2 }
+    }
+    let result = match project_turn_observation_value(document, now) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(result, mut out)
+}
+
+@export("project_turn_observation")
+pub fn wasm_project_turn_observation(input: [u8], mut out: [u8]) -> i32 {
+    project_turn_observation_abi(input, mut out)
+}

@@ -626,4 +626,14 @@ export const policyBackend = {
       wasm.changed_policy(pointer, length, out, outLength), jsonForBlood({ next, current }))
     return JSON.parse(raw) as T
   },
+  assertOpenCodeVersion(input: unknown): { ok: boolean; error: string } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.assert_open_code_version(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as { ok: boolean; error: string }
+  },
+  assertAccountingPolicy(input: unknown): { ok: boolean; error: string } {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.assert_accounting_policy(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as { ok: boolean; error: string }
+  },
 }

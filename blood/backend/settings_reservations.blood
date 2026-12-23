@@ -1,0 +1,593 @@
+namespace aboiteau.backend
+
+// Pure portable settings reservation policy from src/settings-reservations.ts.
+//
+// ABI exports:
+//   settings_reservation_retirement_key(input, out)
+//     {"conversationID": str, "reservationID": str} -> JSON string
+//   settings_legacy_usage_owner(input, out)
+//     JSON string key -> JSON string | null
+//   settings_is_stored_usage_date(input, out)
+//     JSON value -> JSON true | false
+//   settings_positive_usage_amount(input, out)
+//     JSON value -> JSON number
+//   settings_usage_has_positive_amounts(input, out)
+//     JSON value -> JSON true | false
+//   settings_parse_reserve_input(input, out)
+//     JSON value -> {conversationID, reservationID, costUSD} | null
+//   settings_parse_release_input(input, out)
+//     JSON value -> {conversationID, reservationID, date} | null
+//   settings_reserve_prior(input, out)
+//     {"input": {conversationID, reservationID, costUSD},
+//      "retirement": any, "existingHold": any}
+//     -> ReserveUsageHoldResult | {"kind":"continue"}
+//   settings_reserve_rows(input, out)
+//     {"conversationID": str, "date": str, "cutoff": str,
+//      "rows": [{"key": str, "entry": any}]}
+//     -> {"kind":"totals","actualUSD":number,"reservedUSD":number}
+//        | {kind:"unavailable"|"legacy_owner"|"legacy_usage"}
+//   settings_reserve_final(input, out)
+//     {"input": {conversationID, reservationID, costUSD, budgetUSD},
+//      "date": str, "totals": {actualUSD, reservedUSD}, "holds": [any]}
+//     -> ReserveUsageHoldResult
+//   settings_release_decision(input, out)
+//     {"input": {conversationID, reservationID, date, now},
+//      "retirement": any, "hold": any}
+//     -> ReleaseUsageHoldResult
+// Malformed JSON / wrong top-level shape returns -2; small output returns -1.
+
+pub const SETTINGS_USAGE_RETENTION_DAYS_BLOOD: f64 = 30.0
+pub const JS_EPSILON: f64 = 2.220446049250313e-16
+
+struct SrUsageKey {
+    date: str
+    conversation: str
+}
+
+struct SrRowDelta {
+    ok: bool
+    failure: str
+    actual: f64
+    reserved: f64
+}
+
+priv fn sr_record(value: std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn sr_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn sr_string(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn sr_number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn sr_number_field(value: std.json.Value, key: str) -> Option<f64> {
+    match sr_field(value, key) {
+        .Some(found) => sr_number(found),
+        .None => .None,
+    }
+}
+
+priv fn sr_nonempty_string(value: std.json.Value) -> Option<str> {
+    match sr_string(value) {
+        .Some(text) => if text.len() > 0 { .Some(text) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn sr_nonempty_field(value: std.json.Value, key: str) -> Option<str> {
+    match sr_field(value, key) {
+        .Some(found) => sr_nonempty_string(found),
+        .None => .None,
+    }
+}
+
+priv fn sr_finite_nonnegative_value(value: std.json.Value) -> Option<f64> {
+    let parsed = match sr_number(value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if std.f64.is_finite(parsed) && parsed >= 0.0 { .Some(parsed) } else { .None }
+}
+
+priv fn sr_positive(value: std.json.Value) -> f64 {
+    match sr_number(value) {
+        .Some(v) => if std.f64.is_finite(v) && v > 0.0 { v } else { 0.0 },
+        .None => 0.0,
+    }
+}
+
+priv fn sr_stored_date_value(value: std.json.Value) -> bool {
+    let text = match sr_string(value) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if text.len() != 10 { return false }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return false }
+    let digits: [u64; 8] = [0, 1, 2, 3, 5, 6, 8, 9]
+    for i in 0..8u64 {
+        let c = text.byte(digits[i])
+        if c < '0' || c > '9' { return false }
+    }
+    let year = (text.byte(0) - '0').to_i64() * 1000 + (text.byte(1) - '0').to_i64() * 100 +
+        (text.byte(2) - '0').to_i64() * 10 + (text.byte(3) - '0').to_i64()
+    let month = (text.byte(5) - '0').to_i64() * 10 + (text.byte(6) - '0').to_i64()
+    let day = (text.byte(8) - '0').to_i64() * 10 + (text.byte(9) - '0').to_i64()
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+    let days: i64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    day <= days
+}
+
+priv fn sr_has_positive_usage(value: std.json.Value) -> bool {
+    if !sr_record(value) { return false }
+    for key in ["costUSD", "input", "output"] {
+        if match sr_field(value, key) {
+            .Some(found) => sr_positive(found) > 0.0,
+            .None => false,
+        } { return true }
+    }
+    false
+}
+
+priv fn sr_valid_optional_amount(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(v) => std.f64.is_finite(v) && v >= 0.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn sr_valid_ledger_entry(value: std.json.Value) -> bool {
+    if !sr_record(value) { return false }
+    for key in ["costUSD", "input", "output"] {
+        match sr_field(value, key) {
+            .Some(found) => if !sr_valid_optional_amount(found) { return false },
+            .None => {}
+        }
+    }
+    for key in ["reserved", "sourced"] {
+        match sr_field(value, key) {
+            .Some(.Bool { .. }) => {}
+            .Some(_) => { return false }
+            .None => {}
+        }
+    }
+    true
+}
+
+priv fn sr_valid_hold(value: std.json.Value) -> bool {
+    if !sr_record(value) { return false }
+    for key in ["conversationID", "reservationID"] {
+        if sr_nonempty_field(value, key) is .None { return false }
+    }
+    match sr_field(value, "date") {
+        .Some(found) => if !sr_stored_date_value(found) { return false },
+        .None => { return false }
+    }
+    match sr_field(value, "costUSD") {
+        .Some(found) => if sr_finite_nonnegative_value(found) is .None { return false },
+        .None => { return false }
+    }
+    true
+}
+
+priv fn sr_valid_retirement(value: std.json.Value) -> bool {
+    if !sr_record(value) { return false }
+    for key in ["conversationID", "reservationID"] {
+        if sr_nonempty_field(value, key) is .None { return false }
+    }
+    match sr_field(value, "date") {
+        .Some(found) => if !sr_stored_date_value(found) { return false },
+        .None => {}
+    }
+    match sr_field(value, "reason") {
+        .Some(found) => match sr_string(found) {
+            .Some(reason) => if reason != "released" && reason != "cancelled_before_dispatch" { return false },
+            .None => { return false }
+        },
+        .None => { return false }
+    }
+    match sr_field(value, "retiredAt") {
+        .Some(found) => match sr_finite_nonnegative_value(found) {
+            .Some(_) => {}
+            .None => { return false }
+        },
+        .None => { return false }
+    }
+    match sr_field(value, "released") {
+        .Some(.Bool { .. }) => {}
+        _ => { return false }
+    }
+    match sr_field(value, "operatorReceiptID") {
+        .Some(found) => match found {
+            .Str { .. } => {}
+            _ => { return false }
+        },
+        .None => {}
+    }
+    true
+}
+
+priv fn sr_has_line_terminator(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029 { return true }
+    }
+    false
+}
+
+priv fn sr_legacy_owner_text(key: str) -> Option<str> {
+    if key.len() < 25 { return .None }
+    if key[0..6].clone() != "usage:" || key[16..25].clone() != ":reserve:" { return .None }
+    let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+    for i in 0..8u64 {
+        let c = key.byte(digits[i])
+        if c < '0' || c > '9' { return .None }
+    }
+    if key.byte(10) != '-' || key.byte(13) != '-' { return .None }
+    let owner = key[25..key.len()].clone()
+    if sr_has_line_terminator(owner) { return .None }
+    .Some(owner)
+}
+
+priv fn sr_actual_key(key: str) -> Option<SrUsageKey> {
+    if key.len() < 18 { return .None }
+    if key[0..6].clone() != "usage:" || key.byte(16) != ':' { return .None }
+    let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+    for i in 0..8u64 {
+        let c = key.byte(digits[i])
+        if c < '0' || c > '9' { return .None }
+    }
+    if key.byte(10) != '-' || key.byte(13) != '-' { return .None }
+    let conversation = key[17..key.len()].clone()
+    if sr_has_line_terminator(conversation) { return .None }
+    .Some(SrUsageKey { date: key[6..16].clone(), conversation })
+}
+
+priv fn sr_key_starts_usage_date(key: str, date: str) -> bool {
+    let prefix = "usage:${date}:"
+    if key.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if key.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn sr_parse_retirement_key(document: std.json.Value) -> Option<str> {
+    let conversation = sr_nonempty_field(document, "conversationID") ?? { return .None }
+    let reservation = sr_nonempty_field(document, "reservationID") ?? { return .None }
+    let array = "[${std.json.encode<str>(conversation)},${std.json.encode<str>(reservation)}]"
+    .Some("reservation-retired:${array}")
+}
+
+pub fn settings_reservation_retirement_key_value(document: std.json.Value) -> Option<str> {
+    sr_parse_retirement_key(document)
+}
+
+priv fn sr_reserve_prior(document: std.json.Value) -> str {
+    let input = match sr_field(document, "input") { .Some(v) => v, .None => { return "{\"kind\":\"unavailable\"}" } }
+    let conversation_id = sr_nonempty_field(input, "conversationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let reservation_id = sr_nonempty_field(input, "reservationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let cost = sr_number_field(input, "costUSD") ?? { return "{\"kind\":\"unavailable\"}" }
+    let retirement = sr_field(document, "retirement") ?? .Null
+    if json_truthy(retirement) {
+        if !sr_valid_retirement(retirement) { return "{\"kind\":\"unavailable\"}" }
+        let ret_conversation = sr_nonempty_field(retirement, "conversationID") ?? ""
+        let ret_reservation = sr_nonempty_field(retirement, "reservationID") ?? ""
+        if ret_conversation != conversation_id || ret_reservation != reservation_id {
+            return "{\"kind\":\"unavailable\"}"
+        }
+        return "{\"kind\":\"retired\",\"retirement\":${std.json.encode<std.json.Value>(retirement)}}"
+    }
+    let existing = sr_field(document, "existingHold") ?? .Null
+    if json_truthy(existing) {
+        if !sr_valid_hold(existing) { return "{\"kind\":\"unavailable\"}" }
+        let hold_conversation = sr_nonempty_field(existing, "conversationID") ?? ""
+        let hold_reservation = sr_nonempty_field(existing, "reservationID") ?? ""
+        if hold_conversation != conversation_id || hold_reservation != reservation_id {
+            return "{\"kind\":\"owner_conflict\"}"
+        }
+        let hold_cost = sr_number_field(existing, "costUSD") ?? 0.0
+        if hold_cost != cost { return "{\"kind\":\"amount_conflict\"}" }
+        let hold_date = match sr_field(existing, "date") {
+            .Some(.Str { value }) => value,
+            _ => ""
+        }
+        return "{\"kind\":\"granted\",\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(hold_date)}}"
+    }
+    "{\"kind\":\"continue\"}"
+}
+
+priv fn sr_row_delta(key: str, entry: std.json.Value, conversation_id: str, date: str, cutoff: str) -> SrRowDelta {
+    if !sr_valid_ledger_entry(entry) {
+        return SrRowDelta { ok: false, failure: "unavailable", actual: 0.0, reserved: 0.0 }
+    }
+    match sr_legacy_owner_text(key) {
+        .Some(owner) => {
+            if owner == conversation_id {
+                return SrRowDelta { ok: false, failure: "legacy_owner", actual: 0.0, reserved: 0.0 }
+            }
+            return SrRowDelta { ok: true, failure: "", actual: 0.0, reserved: sr_positive(sr_field(entry, "costUSD") ?? .Null) }
+        },
+        .None => {}
+    }
+    let actual_key = sr_actual_key(key)
+    let is_retained = match actual_key {
+        .Some(parts) => {
+            if parts.conversation != conversation_id { false }
+            else if !sr_stored_date_value(.Str { value: parts.date.clone() }) { false }
+            else if parts.date < cutoff { false }
+            else if sr_field(entry, "reserved") == .Some(.Bool { value: true }) { false }
+            else if sr_field(entry, "sourced") == .Some(.Bool { value: true }) { false }
+            else { sr_has_positive_usage(entry) }
+        },
+        .None => false,
+    }
+    if is_retained {
+        return SrRowDelta { ok: false, failure: "legacy_usage", actual: 0.0, reserved: 0.0 }
+    }
+    let mut_actual: f64 = 0.0
+    if sr_key_starts_usage_date(key, date) &&
+        sr_field(entry, "reserved") != .Some(.Bool { value: true }) {
+        match sr_field(entry, "costUSD") {
+            .Some(.Number { value: number }) => match number_as_f64(number) {
+                .Some(v) => { mut_actual = v }
+                .None => {}
+            },
+            _ => {}
+        }
+    }
+    SrRowDelta { ok: true, failure: "", actual: mut_actual, reserved: 0.0 }
+}
+
+priv fn sr_reserve_rows(document: std.json.Value) -> str {
+    let conversation_id = sr_nonempty_field(document, "conversationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let date = match sr_field(document, "date") { .Some(.Str { value }) => value, _ => { return "{\"kind\":\"unavailable\"}" } }
+    let cutoff = match sr_field(document, "cutoff") { .Some(.Str { value }) => value, _ => { return "{\"kind\":\"unavailable\"}" } }
+    let rows = match sr_field(document, "rows") {
+        .Some(.List { items }) => items,
+        _ => { return "{\"kind\":\"unavailable\"}" }
+    }
+    let actual: f64 = 0.0
+    let reserved: f64 = 0.0
+    for i in 0..rows.len() {
+        let row = match sr_field(rows[i].clone(), "key") {
+            .Some(found) => found,
+            .None => { return "{\"kind\":\"unavailable\"}" }
+        }
+        let key = match sr_string(row) { .Some(v) => v, .None => { return "{\"kind\":\"unavailable\"}" } }
+        let entry = sr_field(rows[i].clone(), "entry") ?? .Null
+        let delta = sr_row_delta(key, entry, conversation_id, date, cutoff)
+        if !delta.ok { return "{\"kind\":\"${delta.failure}\"}" }
+        actual += delta.actual
+        reserved += delta.reserved
+    }
+    "{\"kind\":\"totals\",\"actualUSD\":${js_number_to_string(actual)},\"reservedUSD\":${js_number_to_string(reserved)}}"
+}
+
+priv fn sr_reserve_final(document: std.json.Value) -> str {
+    let input = match sr_field(document, "input") { .Some(v) => v, .None => { return "{\"kind\":\"unavailable\"}" } }
+    let reservation_id = sr_nonempty_field(input, "reservationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let cost = sr_number_field(input, "costUSD") ?? { return "{\"kind\":\"unavailable\"}" }
+    let budget = sr_number_field(input, "budgetUSD") ?? { return "{\"kind\":\"unavailable\"}" }
+    let date = match sr_field(document, "date") { .Some(.Str { value }) => value, _ => { return "{\"kind\":\"unavailable\"}" } }
+    let totals = match sr_field(document, "totals") { .Some(v) => v, .None => { return "{\"kind\":\"unavailable\"}" } }
+    let actual = sr_number_field(totals, "actualUSD") ?? 0.0
+    let reserved_base = sr_number_field(totals, "reservedUSD") ?? 0.0
+    let holds = match sr_field(document, "holds") {
+        .Some(.List { items }) => items,
+        _ => { return "{\"kind\":\"unavailable\"}" }
+    }
+    let reserved = reserved_base
+    for i in 0..holds.len() {
+        if !sr_valid_hold(holds[i].clone()) { return "{\"kind\":\"unavailable\"}" }
+        reserved += sr_positive(sr_field(holds[i].clone(), "costUSD") ?? .Null)
+    }
+    let admitted = actual + reserved + cost
+    let magnitude = if std.f64.abs(admitted) > std.f64.abs(budget) { std.f64.abs(admitted) } else { std.f64.abs(budget) }
+    let tolerance = JS_EPSILON * magnitude * 2.0
+    let denied = budget > 0.0 && (!std.f64.is_finite(admitted) || admitted - budget > tolerance)
+    if denied {
+        return "{\"kind\":\"denied\",\"spentUSD\":${js_number_to_string(actual)},\"reservedUSD\":${js_number_to_string(reserved)},\"budgetUSD\":${js_number_to_string(budget)}}"
+    }
+    "{\"kind\":\"granted\",\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(date)}}"
+}
+
+priv fn sr_release_decision(document: std.json.Value) -> str {
+    let input = match sr_field(document, "input") { .Some(v) => v, .None => { return "{\"kind\":\"unavailable\"}" } }
+    let conversation_id = sr_nonempty_field(input, "conversationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let reservation_id = sr_nonempty_field(input, "reservationID") ?? { return "{\"kind\":\"unavailable\"}" }
+    let date = match sr_field(input, "date") { .Some(.Str { value }) => value, _ => { return "{\"kind\":\"unavailable\"}" } }
+    let now = sr_number_field(input, "now") ?? 0.0
+    let retirement = sr_field(document, "retirement") ?? .Null
+    if json_truthy(retirement) {
+        if !sr_valid_retirement(retirement) { return "{\"kind\":\"unavailable\"}" }
+        let ret_conversation = sr_nonempty_field(retirement, "conversationID") ?? ""
+        let ret_reservation = sr_nonempty_field(retirement, "reservationID") ?? ""
+        if ret_conversation != conversation_id || ret_reservation != reservation_id {
+            return "{\"kind\":\"unavailable\"}"
+        }
+        let released = match sr_field(retirement, "released") { .Some(.Bool { value }) => value, _ => false }
+        return "{\"kind\":\"released\",\"released\":${if released { "true" } else { "false" }},\"retirement\":${std.json.encode<std.json.Value>(retirement)}}"
+    }
+    let hold = sr_field(document, "hold") ?? .Null
+    let has_hold = json_truthy(hold)
+    if has_hold && !sr_valid_hold(hold) { return "{\"kind\":\"unavailable\"}" }
+    if has_hold {
+        let hold_conversation = sr_nonempty_field(hold, "conversationID") ?? ""
+        let hold_reservation = sr_nonempty_field(hold, "reservationID") ?? ""
+        let hold_date = match sr_field(hold, "date") { .Some(.Str { value }) => value, _ => "" }
+        if hold_conversation != conversation_id || hold_reservation != reservation_id || hold_date != date {
+            return "{\"kind\":\"owner_conflict\"}"
+        }
+    }
+    if has_hold {
+        let hold_date = match sr_field(hold, "date") { .Some(.Str { value }) => value, _ => "" }
+        return "{\"kind\":\"released\",\"released\":true,\"retirement\":{\"conversationID\":${std.json.encode<str>(conversation_id)},\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(hold_date)},\"reason\":\"released\",\"retiredAt\":${js_number_to_string(now)},\"released\":true}}"
+    }
+    "{\"kind\":\"released\",\"released\":false,\"retirement\":{\"conversationID\":${std.json.encode<str>(conversation_id)},\"reservationID\":${std.json.encode<str>(reservation_id)},\"reason\":\"released\",\"retiredAt\":${js_number_to_string(now)},\"released\":false}}"
+}
+
+pub fn settings_reserve_prior_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(sr_reserve_prior(document), mut out)
+}
+
+pub fn settings_reserve_rows_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(sr_reserve_rows(document), mut out)
+}
+
+pub fn settings_reserve_final_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(sr_reserve_final(document), mut out)
+}
+
+pub fn settings_release_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(sr_release_decision(document), mut out)
+}
+
+pub fn settings_reservation_retirement_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let key = match settings_reservation_retirement_key_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<str>(key), mut out)
+}
+
+pub fn settings_legacy_usage_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match sr_string(document) { .Some(v) => v, .None => { return -2 } }
+    match sr_legacy_owner_text(key) {
+        .Some(owner) => write_text(std.json.encode<str>(owner), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn settings_is_stored_usage_date_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if sr_stored_date_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn settings_positive_usage_amount_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(js_number_to_string(sr_positive(document)), mut out)
+}
+
+pub fn settings_usage_has_positive_amounts_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if sr_has_positive_usage(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn settings_parse_reserve_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !sr_record(document) { return write_text("null", mut out) }
+    let conversation = match sr_nonempty_field(document, "conversationID") { .Some(v) => v, .None => { return write_text("null", mut out) } }
+    let reservation = match sr_nonempty_field(document, "reservationID") { .Some(v) => v, .None => { return write_text("null", mut out) } }
+    let cost = match sr_field(document, "costUSD") {
+        .Some(found) => match sr_finite_nonnegative_value(found) { .Some(v) => v, .None => { return write_text("null", mut out) } },
+        .None => { return write_text("null", mut out) }
+    }
+    let text = "{\"conversationID\":${std.json.encode<str>(conversation)},\"reservationID\":${std.json.encode<str>(reservation)},\"costUSD\":${js_number_to_string(cost)}}"
+    write_text(text, mut out)
+}
+
+pub fn settings_parse_release_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !sr_record(document) { return write_text("null", mut out) }
+    let conversation = match sr_nonempty_field(document, "conversationID") { .Some(v) => v, .None => { return write_text("null", mut out) } }
+    let reservation = match sr_nonempty_field(document, "reservationID") { .Some(v) => v, .None => { return write_text("null", mut out) } }
+    let date = match sr_field(document, "date") {
+        .Some(.Str { value }) => value,
+        _ => { return write_text("null", mut out) }
+    }
+    if date.len() != 10 { return write_text("null", mut out) }
+    if date.byte(4) != '-' || date.byte(7) != '-' { return write_text("null", mut out) }
+    let digits: [u64; 8] = [0, 1, 2, 3, 5, 6, 8, 9]
+    for i in 0..8u64 {
+        let c = date.byte(digits[i])
+        if c < '0' || c > '9' { return write_text("null", mut out) }
+    }
+    let text = "{\"conversationID\":${std.json.encode<str>(conversation)},\"reservationID\":${std.json.encode<str>(reservation)},\"date\":${std.json.encode<str>(date)}}"
+    write_text(text, mut out)
+}
+
+@export("settings_reservation_retirement_key")
+pub fn wasm_settings_reservation_retirement_key(input: [u8], mut out: [u8]) -> i32 {
+    settings_reservation_retirement_key_abi(input, mut out)
+}
+
+@export("settings_legacy_usage_owner")
+pub fn wasm_settings_legacy_usage_owner(input: [u8], mut out: [u8]) -> i32 {
+    settings_legacy_usage_owner_abi(input, mut out)
+}
+
+@export("settings_is_stored_usage_date")
+pub fn wasm_settings_is_stored_usage_date(input: [u8], mut out: [u8]) -> i32 {
+    settings_is_stored_usage_date_abi(input, mut out)
+}
+
+@export("settings_positive_usage_amount")
+pub fn wasm_settings_positive_usage_amount(input: [u8], mut out: [u8]) -> i32 {
+    settings_positive_usage_amount_abi(input, mut out)
+}
+
+@export("settings_usage_has_positive_amounts")
+pub fn wasm_settings_usage_has_positive_amounts(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_has_positive_amounts_abi(input, mut out)
+}
+
+@export("settings_parse_reserve_input")
+pub fn wasm_settings_parse_reserve_input(input: [u8], mut out: [u8]) -> i32 {
+    settings_parse_reserve_input_abi(input, mut out)
+}
+
+@export("settings_parse_release_input")
+pub fn wasm_settings_parse_release_input(input: [u8], mut out: [u8]) -> i32 {
+    settings_parse_release_input_abi(input, mut out)
+}
+
+@export("settings_reserve_prior")
+pub fn wasm_settings_reserve_prior(input: [u8], mut out: [u8]) -> i32 {
+    settings_reserve_prior_abi(input, mut out)
+}
+
+@export("settings_reserve_rows")
+pub fn wasm_settings_reserve_rows(input: [u8], mut out: [u8]) -> i32 {
+    settings_reserve_rows_abi(input, mut out)
+}
+
+@export("settings_reserve_final")
+pub fn wasm_settings_reserve_final(input: [u8], mut out: [u8]) -> i32 {
+    settings_reserve_final_abi(input, mut out)
+}
+
+@export("settings_release_decision")
+pub fn wasm_settings_release_decision(input: [u8], mut out: [u8]) -> i32 {
+    settings_release_decision_abi(input, mut out)
+}

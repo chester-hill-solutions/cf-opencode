@@ -389,6 +389,28 @@ export interface BloodExports {
   parse_workspace_offline_setup_report_ack(input: number, length: number, out: number, outLength: number): number
   parse_workspace_offline_setup_record(input: number, length: number, out: number, outLength: number): number
   workspace_offline_setup_review(input: number, length: number, out: number, outLength: number): number
+  project_turn_observation(input: number, length: number, out: number, outLength: number): number
+  assert_open_code_version(input: number, length: number, out: number, outLength: number): number
+  assert_accounting_policy(input: number, length: number, out: number, outLength: number): number
+  parse_github_review_provider_config(input: number, length: number, out: number, outLength: number): number
+  github_review_reserve_cost(input: number, length: number, out: number, outLength: number): number
+  github_review_usage_cost(input: number, length: number, out: number, outLength: number): number
+  github_review_valid_date(input: number, length: number, out: number, outLength: number): number
+  github_review_valid_usage_amounts(input: number, length: number, out: number, outLength: number): number
+  github_review_usage_acknowledged(input: number, length: number, out: number, outLength: number): number
+  github_review_release_acknowledged(input: number, length: number, out: number, outLength: number): number
+  github_review_reserve_response(input: number, length: number, out: number, outLength: number): number
+  settings_reservation_retirement_key(input: number, length: number, out: number, outLength: number): number
+  settings_legacy_usage_owner(input: number, length: number, out: number, outLength: number): number
+  settings_is_stored_usage_date(input: number, length: number, out: number, outLength: number): number
+  settings_positive_usage_amount(input: number, length: number, out: number, outLength: number): number
+  settings_usage_has_positive_amounts(input: number, length: number, out: number, outLength: number): number
+  settings_parse_reserve_input(input: number, length: number, out: number, outLength: number): number
+  settings_parse_release_input(input: number, length: number, out: number, outLength: number): number
+  settings_reserve_prior(input: number, length: number, out: number, outLength: number): number
+  settings_reserve_rows(input: number, length: number, out: number, outLength: number): number
+  settings_reserve_final(input: number, length: number, out: number, outLength: number): number
+  settings_release_decision(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

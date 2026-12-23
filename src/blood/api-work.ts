@@ -448,4 +448,99 @@ export const workBackend = {
       wasm.workspace_offline_setup_review(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as ValueEnvelopeJson<T>
   },
+  parseGitHubReviewProviderConfig<T>(raw: unknown): T | null {
+    const rawText = callText((p, l, o, ol) =>
+      wasm.parse_github_review_provider_config(p, l, o, ol), jsonForBlood(raw))
+    return JSON.parse(rawText) as T | null
+  },
+  githubReviewReserveCost(config: unknown): number {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_reserve_cost(p, l, o, ol), jsonForBlood(config))
+    return JSON.parse(raw) as number
+  },
+  githubReviewUsageCost<T>(config: unknown, usage: unknown): ValueEnvelopeJson<T> {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_usage_cost(p, l, o, ol), jsonForBlood({ config, usage }))
+    return JSON.parse(raw) as ValueEnvelopeJson<T>
+  },
+  githubReviewValidDate(date: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_valid_date(p, l, o, ol), jsonForBlood(date))
+    return JSON.parse(raw) as boolean
+  },
+  githubReviewValidUsageAmounts(amounts: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_valid_usage_amounts(p, l, o, ol), jsonForBlood(amounts))
+    return JSON.parse(raw) as boolean
+  },
+  githubReviewUsageAcknowledged(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_usage_acknowledged(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as boolean
+  },
+  githubReviewReleaseAcknowledged(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_release_acknowledged(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as boolean
+  },
+  githubReviewReserveResponse<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.github_review_reserve_response(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsReservationRetirementKey(input: unknown): string {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_reservation_retirement_key(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as string
+  },
+  settingsLegacyUsageOwner(key: unknown): string | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_legacy_usage_owner(p, l, o, ol), jsonForBlood(key))
+    return JSON.parse(raw) as string | null
+  },
+  settingsIsStoredUsageDate(value: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_is_stored_usage_date(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as boolean
+  },
+  settingsPositiveUsageAmount(value: unknown): number {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_positive_usage_amount(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as number
+  },
+  settingsUsageHasPositiveAmounts(value: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_has_positive_amounts(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as boolean
+  },
+  settingsParseReserveInput<T>(value: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_parse_reserve_input(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as T | null
+  },
+  settingsParseReleaseInput<T>(value: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_parse_release_input(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as T | null
+  },
+  settingsReservePrior<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_reserve_prior(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsReserveRows<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_reserve_rows(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsReserveFinal<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_reserve_final(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsReleaseDecision<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_release_decision(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

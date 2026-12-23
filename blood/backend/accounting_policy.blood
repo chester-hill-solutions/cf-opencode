@@ -1,0 +1,226 @@
+namespace aboiteau.backend
+
+// Pure OpenCode accounting policy checks (src/accounting-policy.ts).
+//
+// ABI exports:
+//   assert_open_code_version(input, out)
+//     {"serverVersion": any, "expectedVersion": str | null}
+//     -> {"ok": bool, "error": str} (inner message; TS wraps AccountingPolicyError)
+//   assert_accounting_policy(input, out)
+//     {"entries": any, "serverVersion"?: str | null, "expectedVersion": str | null}
+//     -> {"ok": bool, "error": str}
+// Malformed JSON / non-object input returns -2; small output returns -1.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AccountingPolicyCheckOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct PolicyBoolDecision {
+    ok: bool
+    error: str
+    present: bool
+    value: bool
+}
+
+priv fn apol_ok() -> AccountingPolicyCheckOut {
+    AccountingPolicyCheckOut { ok: true, error: "" }
+}
+
+priv fn apol_fail(message: str) -> AccountingPolicyCheckOut {
+    AccountingPolicyCheckOut { ok: false, error: message.clone() }
+}
+
+priv fn apol_record(value: std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn apol_own_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn apol_bool_fail(message: str) -> PolicyBoolDecision {
+    PolicyBoolDecision { ok: false, error: message.clone(), present: false, value: false }
+}
+
+priv fn apol_bool_absent() -> PolicyBoolDecision {
+    PolicyBoolDecision { ok: true, error: "", present: false, value: false }
+}
+
+priv fn apol_bool_value(flag: bool) -> PolicyBoolDecision {
+    PolicyBoolDecision { ok: true, error: "", present: true, value: flag }
+}
+
+priv fn apol_version_note(server_version: Option<str>, expected_version: str) -> str {
+    let server = match server_version {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if server.len() == 0 { return "" }
+    " (the runtime reports OpenCode ${server}; this Worker was built for ${expected_version})"
+}
+
+priv fn apol_document_failure(entry: std.json.Value, index: u64) -> Option<str> {
+    let label = format_number(index.to_f64())
+    if !apol_record(entry) { return .Some("entry ${label} is not an object") }
+    match apol_own_field(entry, "type") {
+        .Some(.Str { value }) => {
+            if value == "directory" {
+                match apol_own_field(entry, "path") {
+                    .Some(.Str { .. }) => .None,
+                    _ => .Some("directory entry ${label} has no path"),
+                }
+            } else if value == "document" {
+                match apol_own_field(entry, "info") {
+                    .Some(info) => if apol_record(info) { .None } else { .Some("entry ${label} is not a config document or directory") },
+                    .None => .Some("entry ${label} is not a config document or directory"),
+                }
+            } else {
+                .Some("entry ${label} is not a config document or directory")
+            }
+        },
+        _ => .Some("entry ${label} is not a config document or directory"),
+    }
+}
+
+priv fn apol_document_info(entry: std.json.Value) -> Option<std.json.Value> {
+    if !apol_record(entry) { return .None }
+    match apol_own_field(entry, "type") {
+        .Some(.Str { value }) => if value == "document" {
+            match apol_own_field(entry, "info") {
+                .Some(info) => if apol_record(info) { .Some(info) } else { .None },
+                .None => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn apol_compaction_background(info: std.json.Value, index: u64) -> PolicyBoolDecision {
+    let label = format_number(index.to_f64())
+    let compaction = match apol_own_field(info, "compaction") {
+        .Some(v) => v,
+        .None => { return apol_bool_absent() }
+    }
+    if !apol_record(compaction) {
+        return apol_bool_fail("document ${label} has malformed compaction config")
+    }
+    match apol_own_field(compaction, "background") {
+        .None => apol_bool_absent(),
+        .Some(.Bool { value }) => apol_bool_value(value),
+        .Some(_) => apol_bool_fail("document ${label} has malformed compaction.background setting"),
+    }
+}
+
+priv fn apol_title_agent_disabled(info: std.json.Value, index: u64) -> PolicyBoolDecision {
+    let label = format_number(index.to_f64())
+    let agents = match apol_own_field(info, "agents") {
+        .Some(v) => v,
+        .None => { return apol_bool_absent() }
+    }
+    if !apol_record(agents) {
+        return apol_bool_fail("document ${label} has malformed agents config")
+    }
+    let title = match apol_own_field(agents, "title") {
+        .Some(v) => v,
+        .None => { return apol_bool_absent() }
+    }
+    if !apol_record(title) {
+        return apol_bool_fail("document ${label} has malformed title agent config")
+    }
+    match apol_own_field(title, "disabled") {
+        .None => apol_bool_value(false),
+        .Some(.Bool { value }) => apol_bool_value(value),
+        .Some(_) => apol_bool_fail("document ${label} has malformed title disabled setting"),
+    }
+}
+
+pub fn assert_open_code_version_value(server_version: std.json.Value, expected_version: str) -> AccountingPolicyCheckOut {
+    let server = match server_version {
+        .Str { value } => value,
+        _ => { return apol_ok() }
+    }
+    if server.len() == 0 || expected_version.len() == 0 { return apol_ok() }
+    if server == expected_version { return apol_ok() }
+    apol_fail("the conversation image runs OpenCode ${server}, but this Worker requires ${expected_version}; rebuild the image from this commit and repin its digest in wrangler.jsonc")
+}
+
+pub fn assert_accounting_policy_value(
+    entries_value: std.json.Value,
+    server_version: Option<str>,
+    expected_version: str,
+) -> AccountingPolicyCheckOut {
+    let entries = match entries_value {
+        .List { items } => items,
+        _ => { return apol_fail("config entries are not an array") }
+    }
+    let background: Option<bool> = .None
+    let title_disabled: Option<bool> = .None
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        match apol_document_failure(entry, i) {
+            .Some(failure) => { return apol_fail(failure) }
+            .None => {}
+        }
+        let info = match apol_document_info(entry) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        let compaction = apol_compaction_background(info, i)
+        if !compaction.ok { return apol_fail(compaction.error) }
+        if compaction.present { background = .Some(compaction.value) }
+        let title = apol_title_agent_disabled(info, i)
+        if !title.ok { return apol_fail(title.error) }
+        if title.present { title_disabled = .Some(title.value) }
+    }
+    match background {
+        .Some(false) => {}
+        _ => { return apol_fail("compaction.background is enabled or missing${apol_version_note(server_version, expected_version)}") }
+    }
+    match title_disabled {
+        .Some(true) => {}
+        _ => { return apol_fail("the title agent is enabled or missing its disable rule${apol_version_note(server_version, expected_version)}") }
+    }
+    apol_ok()
+}
+
+pub fn assert_open_code_version_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let server = json_get(document, "serverVersion") ?? .Null
+    let expected = match json_get(document, "expectedVersion") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let result = assert_open_code_version_value(server, expected)
+    write_text(std.json.encode<AccountingPolicyCheckOut>(result), mut out)
+}
+
+pub fn assert_accounting_policy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let entries = json_get(document, "entries") ?? .Null
+    let server: Option<str> = match json_get(document, "serverVersion") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let expected = match json_get(document, "expectedVersion") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let result = assert_accounting_policy_value(entries, server, expected)
+    write_text(std.json.encode<AccountingPolicyCheckOut>(result), mut out)
+}
+
+@export("assert_open_code_version")
+pub fn wasm_assert_open_code_version(input: [u8], mut out: [u8]) -> i32 {
+    assert_open_code_version_abi(input, mut out)
+}
+
+@export("assert_accounting_policy")
+pub fn wasm_assert_accounting_policy(input: [u8], mut out: [u8]) -> i32 {
+    assert_accounting_policy_abi(input, mut out)
+}

@@ -157,6 +157,10 @@ listed decisions are resolved inside Blood.
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
 | `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
+| `src/turn-observation.ts` | `turn_observation.blood` | observational turn projection (threshold, overdue, timeout evidence, settlement state) | persisted state types |
+| `src/accounting-policy.ts` | `accounting_policy.blood` | OpenCode version guard, ordered config precedence, malformed-entry diagnostics and message text | runtime package pin, async client/server info gate |
+| `src/conversation/github-review-accounting.ts` | `github_review_accounting.blood` | provider config parsing, reserve/usage pricing, date and amount checks, acknowledgement matching and reserve outcome | fetch/Response orchestration and adapter class |
+| `src/settings-reservations.ts` | `settings_reservations.blood` | reservation input parsing, retirement keys, ledger/hold/retirement validation, prior/row/final reserve decisions and release retirement | storage transactions, list caps, Response mapping, settings normalization |
 
 ## What remains in TypeScript
 
@@ -201,9 +205,11 @@ transports. Relative to the open tickets:
   tenancy, approval, workspace checks and Slack/workspace command decisions
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
-- **#802 / #803 / #695 / #439** — the next ticket-aligned pure modules are
-  accounting policy and review pricing, provider protocol validation, objective
-  authority/mailbox validity, and turn-observation projection.
+- **#802 / #459 / #439** — accounting policy, GitHub review pricing/config,
+  reservation/retirement decisions and turn-observation projection now run in
+  Blood; the next ticket-aligned pure modules are provider protocol validation
+  (#803), objective authority/mailbox validity (#695), agent-name quota and the
+  remaining usage/scheduler policy.
 
 ## Build and test
 
@@ -229,8 +235,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 3892085 bytes -> blood/backend/aboiteau_backend.wasm (sha256 9168b977fb822cac87bf88c30d34a2ceaf50855f37256536f3de5aeb93ba0618)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=525 executed=7 passed=525 failed=0 skipped=0 refused=0 cached=518` (exit 0)
+- `bun run build:blood` — `built 4046335 bytes -> blood/backend/aboiteau_backend.wasm (sha256 1d397f559eb6140c1d732ec2d2d769347e913bf97f7cd6671eab3d5f812fdeec)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=535 executed=6 passed=535 failed=0 skipped=0 refused=0 cached=529` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -239,8 +245,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 90 domain modules, 138 `.blood` sources, 47 `*_tests.blood` suites,
-382 `@export` wrappers, 525 Blood tests and 50,278 lines of Blood.
+Blood backend totals: 94 domain modules, 146 `.blood` sources, 51 `*_tests.blood` suites,
+404 `@export` wrappers, 535 Blood tests and 52,023 lines of Blood.
 
 ## Performance
 
@@ -489,10 +495,32 @@ the expected serde-style boundary cost; the inventory sort and `branchScope`
 SHA-256 are about 2.6–2.9x faster inside Blood than the JavaScript sort and
 WebCrypto paths. The less frequent calls stay well below 0.1 ms per call.
 
+### Wave added on 2026-12-23 (accounting, reservations, GitHub review, turn observation)
+
+Same method: warmed, same process, Blood via wasm versus the original TypeScript
+from `git archive HEAD` (the fork commit before this wave). Outputs matched with
+deep equality. Ratios above 1 mean Blood is slower; the absolute cost is the
+wasm JSON boundary.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `projectTurnObservation` | 0.165 us | 6.818 us | 41.45x |
+| `assertAccountingPolicy` (healthy) | 0.242 us | 4.741 us | 19.57x |
+| `parseGitHubReviewProviderConfig` | 0.393 us | 3.766 us | 9.58x |
+| `gitHubReviewUsageCost` | 0.234 us | 3.838 us | 16.39x |
+| `parseReserveUsageInput` | 0.124 us | 1.232 us | 9.90x |
+| `positiveUsageAmount` | 0.044 us | 0.662 us | 15.16x |
+| `reservationRetirementKey` | 0.115 us | 1.203 us | 10.50x |
+
+The full reservation flow now crosses the ABI three times (prior, rows,
+final), preserving the storage read order and list-cap checks while keeping
+decisions in Blood. These are low-frequency paths; the largest measured call is
+`projectTurnObservation` at under 7 us.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 3,892,085 bytes raw, 1,261,859 bytes gzip.
-- Fresh-process import + instantiation: about 40 ms warm (5 runs, 38–42 ms).
+- `blood/backend/aboiteau_backend.wasm`: 4,046,335 bytes raw, 1,314,800 bytes gzip.
+- Fresh-process import + instantiation: about 40 ms warm (5 runs, 38–49 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

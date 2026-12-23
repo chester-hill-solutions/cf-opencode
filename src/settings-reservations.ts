@@ -1,3 +1,4 @@
+import { backend } from "./blood/backend"
 import { defaultSettings, normalizeSettings, type HarnessSettings, type SettingsDefaults } from "./settings"
 
 /** Storage operations available to the portable settings reservation policy. */
@@ -47,70 +48,36 @@ type UsageEntry = {
   sourced?: boolean
 }
 
-function retirementKey(conversationID: string, reservationID: string): string {
-  return `reservation-retired:${JSON.stringify([conversationID, reservationID])}`
-}
-
-function legacyReservationOwner(key: string): string | undefined {
-  return /^usage:\d{4}-\d{2}-\d{2}:reserve:(.*)$/.exec(key)?.[1]
-}
-
-function storedDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
-  const parsed = new Date(`${value}T00:00:00.000Z`)
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
-}
-
-function positive(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
-}
-
-function hasPositiveUsage(value: UsageEntry | undefined): boolean {
-  return positive(value?.costUSD) > 0 || positive(value?.input) > 0 || positive(value?.output) > 0
-}
-
-function validOptionalAmount(value: unknown): boolean {
-  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0)
-}
-
-function validLedgerEntry(value: unknown): value is UsageEntry {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const entry = value as UsageEntry
-  return [entry.costUSD, entry.input, entry.output].every(validOptionalAmount) &&
-    (entry.reserved === undefined || typeof entry.reserved === "boolean") &&
-    (entry.sourced === undefined || typeof entry.sourced === "boolean")
-}
-
-function validHold(value: unknown): value is { conversationID: string; reservationID: string; date: string; costUSD: number } {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const hold = value as Record<string, unknown>
-  return nonemptyString(hold.conversationID) !== undefined && nonemptyString(hold.reservationID) !== undefined &&
-    storedDate(hold.date) && finiteNonnegativeNumber(hold.costUSD) !== undefined
-}
-
-function validRetirement(value: unknown): value is ReservationRetirement {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false
-  const entry = value as Record<string, unknown>
-  return validRetirementIdentity(entry) && validRetirementState(entry) && validRetirementDate(entry)
-}
-
-function validRetirementIdentity(entry: Record<string, unknown>): boolean {
-  return nonemptyString(entry.conversationID) !== undefined && nonemptyString(entry.reservationID) !== undefined
-}
-
-function validRetirementDate(entry: Record<string, unknown>): boolean {
-  return entry.date === undefined || storedDate(entry.date)
-}
-
-function validRetirementState(entry: Record<string, unknown>): boolean {
-  const validReason = entry.reason === "released" || entry.reason === "cancelled_before_dispatch"
-  const validTime = typeof entry.retiredAt === "number" && Number.isFinite(entry.retiredAt) && entry.retiredAt >= 0
-  const validReceipt = entry.operatorReceiptID === undefined || typeof entry.operatorReceiptID === "string"
-  return validReason && validTime && typeof entry.released === "boolean" && validReceipt
-}
-
 function isListLimitError(error: unknown): boolean {
   return error instanceof Error && /list cap exceeded/i.test(error.message)
+}
+
+type BoundedRows<T> = { kind: "rows"; rows: Map<string, T> } | { kind: "unavailable" }
+
+async function boundedRows<T>(transaction: SettingsReservationTransaction, prefix: string): Promise<BoundedRows<T>> {
+  let rows: Map<string, T>
+  try { rows = await transaction.list<T>({ prefix, limit: 1000 }) }
+  catch (error) { if (isListLimitError(error)) return { kind: "unavailable" }; throw error }
+  if (rows.size >= 1000) return { kind: "unavailable" }
+  return { kind: "rows", rows }
+}
+
+async function reservePriorDecision(
+  transaction: SettingsReservationTransaction,
+  input: { conversationID: string; reservationID: string; costUSD: number },
+): Promise<ReserveUsageHoldResult | undefined> {
+  const retiredKey = reservationRetirementKey(input.conversationID, input.reservationID)
+  const retirement = await transaction.get<ReservationRetirement>(retiredKey)
+  let existingHold: unknown = null
+  if (!retirement) {
+    existingHold = await transaction.get(`reservation:${input.conversationID}`) ?? null
+  }
+  const prior = backend.settingsReservePrior<ReserveUsageHoldResult | { kind: "continue" }>({
+    input,
+    retirement: retirement ?? null,
+    existingHold,
+  })
+  return prior.kind === "continue" ? undefined : prior
 }
 
 /** Run inside the storage transaction that serializes settings and usage writes. */
@@ -120,129 +87,39 @@ export async function reserveUsageHold(
 ): Promise<ReserveUsageHoldResult> {
   const now = input.now ?? Date.now()
   const date = new Date(now).toISOString().slice(0, 10)
-  const prior = await priorReservation(transaction, input)
+  const prior = await reservePriorDecision(transaction, input)
   if (prior) return prior
-  const totals = await reservationTotals(transaction, input.conversationID, date, now)
-  if (totals.kind !== "totals") return totals
-  const denial = budgetDenial(totals.actualUSD, totals.reservedUSD, input.costUSD, input.budgetUSD)
-  if (denial) return denial
-  await transaction.put(`reservation:${input.conversationID}`, {
-    conversationID: input.conversationID, reservationID: input.reservationID, date, costUSD: input.costUSD,
-  })
-  return { kind: "granted", reservationID: input.reservationID, date }
-}
 
-async function priorReservation(
-  transaction: SettingsReservationTransaction,
-  input: { conversationID: string; reservationID: string; costUSD: number },
-): Promise<ReserveUsageHoldResult | undefined> {
-  const retired = await transaction.get<ReservationRetirement>(retirementKey(input.conversationID, input.reservationID))
-  if (retired) {
-    if (!validRetirement(retired) || retired.conversationID !== input.conversationID || retired.reservationID !== input.reservationID) {
-      return { kind: "unavailable" }
-    }
-    return { kind: "retired", retirement: retired }
-  }
-  const existing = await transaction.get<{ conversationID: string; reservationID: string; date: string; costUSD: number }>(
-    `reservation:${input.conversationID}`,
-  )
-  if (!existing) return undefined
-  if (!validHold(existing)) return { kind: "unavailable" }
-  if (existing.conversationID !== input.conversationID || existing.reservationID !== input.reservationID) {
-    return { kind: "owner_conflict" }
-  }
-  if (existing.costUSD !== input.costUSD) return { kind: "amount_conflict" }
-  return { kind: "granted", reservationID: input.reservationID, date: existing.date }
-}
-
-type ReservationTotals = { kind: "totals"; actualUSD: number; reservedUSD: number }
-type TotalsResult = ReservationTotals | Exclude<ReserveUsageHoldResult, { kind: "granted" | "retired" | "owner_conflict" | "amount_conflict" | "denied" }>
-
-async function reservationTotals(
-  transaction: SettingsReservationTransaction,
-  conversationID: string,
-  date: string,
-  now: number,
-): Promise<TotalsResult> {
-  let rows: Map<string, UsageEntry>
-  try { rows = await transaction.list<UsageEntry>({ prefix: "usage:", limit: 1000 }) }
-  catch (error) { if (isListLimitError(error)) return { kind: "unavailable" }; throw error }
-  if (rows.size >= 1000) return { kind: "unavailable" }
-  const totals: ReservationTotals = { kind: "totals", actualUSD: 0, reservedUSD: 0 }
+  const usageRows = await boundedRows<UsageEntry>(transaction, "usage:")
+  if (usageRows.kind !== "rows") return { kind: "unavailable" }
   const cutoff = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  for (const [key, entry] of rows) {
-    const result = collectUsageRow({ totals, key, entry, conversationID, date, cutoff })
-    if (result) return result
+  const totals = backend.settingsReserveRows<ReserveUsageHoldResult | { kind: "totals"; actualUSD: number; reservedUSD: number }>({
+    conversationID: input.conversationID,
+    date,
+    cutoff,
+    rows: Array.from(usageRows.rows.entries(), ([key, entry]) => ({ key, entry: entry ?? null })),
+  })
+  if (totals.kind !== "totals") return totals
+
+  const holds = await boundedRows<{ costUSD?: number }>(transaction, "reservation:")
+  if (holds.kind !== "rows") return { kind: "unavailable" }
+  const result = backend.settingsReserveFinal<ReserveUsageHoldResult>({
+    input: {
+      conversationID: input.conversationID,
+      reservationID: input.reservationID,
+      costUSD: input.costUSD,
+      budgetUSD: input.budgetUSD,
+    },
+    date,
+    totals: { actualUSD: totals.actualUSD, reservedUSD: totals.reservedUSD },
+    holds: Array.from(holds.rows.values(), entry => entry ?? null),
+  })
+  if (result.kind === "granted") {
+    await transaction.put(`reservation:${input.conversationID}`, {
+      conversationID: input.conversationID, reservationID: input.reservationID, date, costUSD: input.costUSD,
+    })
   }
-  const holds = await reservationHolds(transaction)
-  if (holds.kind !== "totals") return holds
-  totals.reservedUSD += holds.amount
-  return totals
-}
-
-type UsageRowInput = {
-  totals: ReservationTotals
-  key: string
-  entry: UsageEntry
-  conversationID: string
-  date: string
-  cutoff: string
-}
-type UsageRowFailure = { kind: "unavailable" | "legacy_owner" | "legacy_usage" }
-
-function collectUsageRow(input: UsageRowInput): UsageRowFailure | undefined {
-  if (!validLedgerEntry(input.entry)) return { kind: "unavailable" }
-  const legacy = collectLegacyUsage(input)
-  if (legacy === true) return undefined
-  if (legacy) return legacy
-  return collectActualUsage(input)
-}
-
-function collectLegacyUsage(input: UsageRowInput): true | UsageRowFailure | undefined {
-  const owner = legacyReservationOwner(input.key)
-  if (owner === input.conversationID) return { kind: "legacy_owner" }
-  if (owner === undefined) return undefined
-  input.totals.reservedUSD += positive(input.entry.costUSD)
-  return true
-}
-
-function collectActualUsage(input: UsageRowInput): UsageRowFailure | undefined {
-  if (isRetainedLegacyUsage(input)) return { kind: "legacy_usage" }
-  addCurrentSpend(input)
-  return undefined
-}
-
-function isRetainedLegacyUsage(input: UsageRowInput): boolean {
-  const actual = /^usage:(\d{4}-\d{2}-\d{2}):(.*)$/.exec(input.key)
-  return Boolean(actual && actual[2] === input.conversationID && storedDate(actual[1]) && actual[1] >= input.cutoff &&
-    input.entry.reserved !== true && input.entry.sourced !== true && hasPositiveUsage(input.entry))
-}
-
-function addCurrentSpend(input: UsageRowInput): void {
-  if (input.key.startsWith(`usage:${input.date}:`) && input.entry.reserved !== true) {
-    if (typeof input.entry.costUSD === "number") input.totals.actualUSD += input.entry.costUSD
-  }
-}
-
-async function reservationHolds(transaction: SettingsReservationTransaction): Promise<{ kind: "totals"; amount: number } | { kind: "unavailable" }> {
-  let holds: Map<string, { costUSD?: number }>
-  try { holds = await transaction.list<{ costUSD?: number }>({ prefix: "reservation:", limit: 1000 }) }
-  catch (error) { if (isListLimitError(error)) return { kind: "unavailable" }; throw error }
-  if (holds.size >= 1000) return { kind: "unavailable" }
-  let amount = 0
-  for (const entry of holds.values()) {
-    if (!validHold(entry)) return { kind: "unavailable" }
-    amount += positive(entry.costUSD)
-  }
-  return { kind: "totals", amount }
-}
-
-function budgetDenial(actualUSD: number, reservedUSD: number, costUSD: number, budgetUSD: number): ReserveUsageHoldResult | undefined {
-  const admittedUSD = actualUSD + reservedUSD + costUSD
-  const toleranceUSD = Number.EPSILON * Math.max(Math.abs(admittedUSD), Math.abs(budgetUSD)) * 2
-  return budgetUSD > 0 && (!Number.isFinite(admittedUSD) || admittedUSD - budgetUSD > toleranceUSD)
-    ? { kind: "denied", spentUSD: actualUSD, reservedUSD, budgetUSD }
-    : undefined
+  return result
 }
 
 /** Run inside the storage transaction that serializes release with reservation. */
@@ -252,76 +129,47 @@ export async function releaseUsageHold(
 ): Promise<ReleaseUsageHoldResult> {
   const { conversationID, reservationID, date } = input
   const key = `reservation:${conversationID}`
-  const retiredKey = retirementKey(conversationID, reservationID)
-  const prior = await priorRelease(transaction, retiredKey, conversationID, reservationID)
-  if (prior) return prior
-  const hold = await transaction.get<{ conversationID?: unknown; reservationID?: unknown; date?: unknown }>(key)
-  if (hold && !validHold(hold)) return { kind: "unavailable" }
-  if (hold && !releaseOwnsHold(hold, conversationID, reservationID, date)) return { kind: "owner_conflict" }
-  return persistRelease(transaction, { input, key, retiredKey, hold })
-}
-
-async function priorRelease(
-  transaction: SettingsReservationTransaction,
-  retiredKey: string,
-  conversationID: string,
-  reservationID: string,
-): Promise<ReleaseUsageHoldResult | undefined> {
+  const retiredKey = reservationRetirementKey(conversationID, reservationID)
   const retirement = await transaction.get<ReservationRetirement>(retiredKey)
-  if (!retirement) return undefined
-  if (!validRetirement(retirement) || retirement.conversationID !== conversationID || retirement.reservationID !== reservationID) {
-    return { kind: "unavailable" }
+  if (retirement) {
+    return backend.settingsReleaseDecision<ReleaseUsageHoldResult>({
+      input: { conversationID, reservationID, date, now: input.now ?? 0 },
+      retirement,
+      hold: null,
+    })
   }
-  return { kind: "released", retirement, released: retirement.released }
-}
-
-function releaseOwnsHold(
-  hold: { conversationID?: unknown; reservationID?: unknown; date?: unknown },
-  conversationID: string,
-  reservationID: string,
-  date: string,
-): boolean {
-  return hold.conversationID === conversationID && hold.reservationID === reservationID && hold.date === date
-}
-
-async function persistRelease(
-  transaction: SettingsReservationTransaction,
-  context: {
-    input: { conversationID: string; reservationID: string; date: string; now?: number }
-    key: string
-    retiredKey: string
-    hold?: { conversationID: string; reservationID: string; date: string; costUSD: number }
-  },
-): Promise<ReleaseUsageHoldResult> {
-  const { input, key, retiredKey, hold } = context
-  const { conversationID, reservationID } = input
-  const retirement: ReservationRetirement = {
-    conversationID, reservationID, ...(hold ? { date: hold.date } : {}),
-    reason: "released", retiredAt: input.now ?? Date.now(), released: Boolean(hold),
+  const hold = await transaction.get<{ conversationID?: unknown; reservationID?: unknown; date?: unknown }>(key)
+  const now = input.now ?? Date.now()
+  const result = backend.settingsReleaseDecision<ReleaseUsageHoldResult>({
+    input: { conversationID, reservationID, date, now },
+    retirement: null,
+    hold: hold ?? null,
+  })
+  if (result.kind === "released") {
+    if (result.released) await transaction.delete(key)
+    await transaction.put(retiredKey, result.retirement)
   }
-  if (hold) await transaction.delete(key)
-  await transaction.put(retiredKey, retirement)
-  return { kind: "released", retirement, released: Boolean(hold) }
+  return result
 }
 
 export function reservationRetirementKey(conversationID: string, reservationID: string): string {
-  return retirementKey(conversationID, reservationID)
+  return backend.settingsReservationRetirementKey({ conversationID, reservationID })
 }
 
 export function isStoredUsageDate(value: unknown): value is string {
-  return storedDate(value)
+  return backend.settingsIsStoredUsageDate(value)
 }
 
 export function legacyUsageReservationOwner(key: string): string | undefined {
-  return legacyReservationOwner(key)
+  return backend.settingsLegacyUsageOwner(key) ?? undefined
 }
 
 export function positiveUsageAmount(value: unknown): number {
-  return positive(value)
+  return backend.settingsPositiveUsageAmount(value)
 }
 
 export function usageHasPositiveAmounts(value: UsageEntry | undefined): boolean {
-  return hasPositiveUsage(value)
+  return backend.settingsUsageHasPositiveAmounts(value ?? null)
 }
 
 /** Use the same normalization/defaulting rules for every Settings host. */
@@ -332,36 +180,12 @@ export function effectiveDailyBudgetUSD(stored: unknown, defaults: SettingsDefau
 export type ReserveUsageInput = { conversationID: string; reservationID: string; costUSD: number }
 export type ReleaseUsageInput = { conversationID: string; reservationID: string; date: string }
 
-function requestRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-}
-
-function nonemptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-function finiteNonnegativeNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
-}
-
 export function parseReserveUsageInput(value: unknown): ReserveUsageInput | undefined {
-  const body = requestRecord(value)
-  if (!body) return undefined
-  const conversationID = nonemptyString(body.conversationID)
-  const reservationID = nonemptyString(body.reservationID)
-  const costUSD = finiteNonnegativeNumber(body.costUSD)
-  return conversationID && reservationID && costUSD !== undefined ? { conversationID, reservationID, costUSD } : undefined
+  return backend.settingsParseReserveInput<ReserveUsageInput>(value) ?? undefined
 }
 
 export function parseReleaseUsageInput(value: unknown): ReleaseUsageInput | undefined {
-  const body = requestRecord(value)
-  if (!body) return undefined
-  const conversationID = nonemptyString(body.conversationID)
-  const reservationID = nonemptyString(body.reservationID)
-  const date = body.date
-  return conversationID && reservationID && typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
-    ? { conversationID, reservationID, date }
-    : undefined
+  return backend.settingsParseReleaseInput<ReleaseUsageInput>(value) ?? undefined
 }
 
 /** Shared public HTTP contract for Cloudflare and portable Settings callers. */
