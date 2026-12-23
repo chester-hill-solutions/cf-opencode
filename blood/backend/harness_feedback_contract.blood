@@ -1,0 +1,77 @@
+namespace aboiteau.backend
+
+// Harness feedback report validation (src/harness-feedback-contract.ts).
+
+pub const TITLE_LIMIT: u64 = 100
+pub const DESCRIPTION_LIMIT: u64 = 2000
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FeedbackReportOut {
+    present: bool
+    category: str
+    title: str
+    description: str
+}
+
+/// True when `text` has no Unicode Cc/Cf code points (optionally allowing \n and \t).
+pub fn control_free(text: str, allow_newline_tab: bool) -> bool {
+    for c in text.chars() {
+        if allow_newline_tab && (c == 10 || c == 9) { continue }
+        if is_control_or_format(c) { return false }
+    }
+    true
+}
+
+/// Replace /\r\n?/g with "\n".
+pub fn normalize_newlines(raw: str) -> str {
+    let out: str = ""
+    let skip_lf: bool = false
+    for c in raw.chars() {
+        if skip_lf {
+            skip_lf = false
+            if c == 10 { continue }
+        }
+        if c == 13 {
+            out.push("\n")
+            skip_lf = true
+            continue
+        }
+        out.push_scalar(c)
+    }
+    out
+}
+
+pub fn feedback_report_value(input: [u8]) -> FeedbackReportOut {
+    let absent = FeedbackReportOut { present: false, category: "", title: "", description: "" }
+    let root = std.json.Cursor.new(input)
+    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => { return absent } }
+    if kind != .Object { return absent }
+    if cursor_field_count(root) != 3 { return absent }
+    let category = match cursor_string(root, "category") {
+        .Some(v) => v,
+        .None => { return absent }
+    }
+    if category != "bug" && category != "friction" && category != "feature" { return absent }
+    let raw_title = match cursor_string(root, "title") {
+        .Some(v) => v,
+        .None => { return absent }
+    }
+    let title = trim_js(raw_title)
+    if title.len() == 0 || utf16_length(title) > TITLE_LIMIT || !control_free(title, false) { return absent }
+    let raw_description = match cursor_string(root, "description") {
+        .Some(v) => v,
+        .None => { return absent }
+    }
+    let normalized = normalize_newlines(raw_description)
+    let description = trim_js(normalized)
+    if description.len() == 0 || utf16_length(description) > DESCRIPTION_LIMIT || !control_free(description, true) {
+        return absent
+    }
+    FeedbackReportOut { present: true, category, title, description }
+}
+
+@export("feedback_report")
+pub fn wasm_feedback_report(input: [u8], mut out: [u8]) -> i32 {
+    let result = feedback_report_value(input)
+    write_text(std.json.encode<FeedbackReportOut>(result), mut out)
+}

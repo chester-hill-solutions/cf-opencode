@@ -94,6 +94,84 @@ export interface BloodExports {
   slack_max_segment_bytes(): number
   slack_fallback_text(out: number, outLength: number): number
   prepare_slack_reply_segments(input: number, length: number, out: number, outLength: number): number
+  turn_timeout_ms(): number
+  stale_settle_ms(): number
+  stale_action(input: number, length: number): number
+  workspace_sync_mode(input: number, length: number): number
+  workspace_sync_commit(input: number, length: number): number
+  workspace_sync_outcome(input: number, length: number): number
+  is_onboarding_proxy_path(path: number, pathLength: number, method: number, methodLength: number): number
+  has_connected_provider(input: number, length: number): number
+  summarize_native_execution(input: number, length: number, out: number, outLength: number): number
+  code_chat_text(input: number, length: number, out: number, outLength: number): number
+  truncate_message(input: number, length: number, out: number, outLength: number): number
+  code_chat_channel_kind(input: number, length: number): number
+  automation_reason_text(input: number, length: number, out: number, outLength: number): number
+  automation_reason_advice(out: number, outLength: number): number
+  format_automation_slack_delivery(input: number, length: number, out: number, outLength: number): number
+  repository_inspection_path(input: number, length: number, out: number, outLength: number): number
+  repository_inspection_request(input: number, length: number, out: number, outLength: number): number
+  workspace_patch_max_bytes(): number
+  workspace_patch_header_max_bytes(): number
+  parse_workspace_patch_revision(input: number, length: number, out: number, outLength: number): number
+  workspace_patch_filename(commit: number, commitLength: number, out: number, outLength: number): number
+  workspace_patch_header(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_patch(bytes: number, bytesLength: number, expected: number, expectedLength: number, expectedPresent: number, out: number, outLength: number): number
+  allowed_from(out: number, outLength: number): number
+  can_transition(from: number, fromLength: number, to: number, toLength: number): number
+  is_conversation_lease_record(input: number, length: number): number
+  is_fresh_legacy_alarm_migration(input: number, length: number): number
+  is_container_idle_record(input: number, length: number): number
+  is_embedded_marker(input: number, length: number): number
+  is_embedded_session_owner_metadata(key: number, keyLength: number, value: number, valueLength: number): number
+  parse_workspace_profile(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_discard_record(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_discard_alias(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_control_event(input: number, length: number, out: number, outLength: number): number
+  workspace_control_event_key(input: number, length: number, out: number, outLength: number): number
+  is_workspace_lifecycle_metadata(key: number, keyLength: number, value: number, valueLength: number): number
+  feedback_report(input: number, length: number, out: number, outLength: number): number
+  mrkdwn_escape(input: number, length: number, out: number, outLength: number): number
+  chunk_text(input: number, length: number, limit: number, out: number, outLength: number): number
+  format_slack_context(input: number, length: number, out: number, outLength: number): number
+  parse_interaction_body(input: number, length: number, out: number, outLength: number): number
+  email_from(input: number, length: number, out: number, outLength: number): number
+  email_link(input: number, length: number, out: number, outLength: number): number
+  verification_email(input: number, length: number, out: number, outLength: number): number
+  password_reset_email(input: number, length: number, out: number, outLength: number): number
+  parse_system_one(input: number, length: number, out: number, outLength: number): number
+  memory_verdict(input: number, length: number, out: number, outLength: number): number
+  has_memory_marker(input: number, length: number): number
+  decision_trim(input: number, length: number, out: number, outLength: number): number
+  sniff_image_mime(bytes: number, bytesLength: number): number
+  check_slack_image_model(input: number, length: number, out: number, outLength: number): number
+  format_slack_image_model_suggestions(input: number, length: number, out: number, outLength: number): number
+  job_descriptor(kind: number, kindLength: number, out: number, outLength: number): number
+  job_kind_for_function(fnName: number, fnLength: number, out: number, outLength: number): number
+  parse_job_payload(input: number, length: number, out: number, outLength: number): number
+  same_job_owner(input: number, length: number): number
+  coalesced_job_time(input: number, length: number): number
+  memory_team_chars(): number
+  memory_user_chars(): number
+  memory_entry_chars(): number
+  memory_entry_limit(): number
+  memory_valid_user(input: number, length: number): number
+  memory_checked_text(input: number, length: number, out: number, outLength: number): number
+  memory_scope_user(input: number, length: number, out: number, outLength: number): number
+  memory_usage(input: number, length: number, out: number, outLength: number): number
+  memory_render(input: number, length: number, out: number, outLength: number): number
+  memory_add_check(input: number, length: number, out: number, outLength: number): number
+  memory_parse_action(input: number, length: number, out: number, outLength: number): number
+  rate_limit_client_key(direct: number, directLength: number, real: number, realLength: number, forwarded: number, forwardedLength: number, out: number, outLength: number): number
+  parse_thread_request(input: number, length: number, out: number, outLength: number): number
+  valid_thread_row(input: number, length: number): number
+  valid_opencode_catalogue(input: number, length: number): number
+  comparison_profile(input: number, length: number, out: number, outLength: number): number
+  compare_retained_checks(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_revision(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_review_changes(input: number, length: number, out: number, outLength: number): number
+  is_hidden_path_character(input: number, length: number): number
+  workspace_github_ci_run_url(repository: number, repositoryLength: number, runId: number, attempt: number, out: number, outLength: number): number
   turn_messages_start(input: number, length: number): number
   latest_assistant_reply(input: number, length: number, out: number, outLength: number): number
   last_turn_pair(input: number, length: number, out: number, outLength: number): number

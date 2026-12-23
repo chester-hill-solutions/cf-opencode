@@ -1,0 +1,332 @@
+import type {
+  AllowedFromJson,
+  CheckedTextJson,
+  CompareRetainedJson,
+  ComparisonProfileJson,
+  DecisionResultJson,
+  EmailFromJson,
+  EmailLinkJson,
+  EmailMessageJson,
+  FeedbackReportJson,
+  ImageModelCheckJson,
+  JobDescriptorJson,
+  JobPayloadJson,
+  MemoryActionJson,
+  MemoryCheckOutJson,
+  MemoryUsageOutJson,
+  MemoryVerdictJson,
+  PatchParseJson,
+  PatchRevisionJson,
+  ReviewChangesResultJson,
+  ScopeUserJson,
+  ThreadRequestJson,
+  WorkspaceControlEventParseJson,
+  WorkspaceDiscardAliasParseJson,
+  WorkspaceDiscardParseJson,
+  WorkspaceProfileParseJson,
+  WorkspaceRevisionResultJson,
+} from "./types.js"
+import {
+  BloodRefusalError,
+  bool,
+  callOut,
+  callText,
+  encodeText,
+  jsonForBlood,
+  wasm,
+  writeBytes,
+  writeBytesPair,
+  writePair,
+  writeText,
+  writeTriple,
+} from "./runtime.js"
+
+export const workBackend = {
+  workspacePatchMaxBytes(): number {
+    return wasm.workspace_patch_max_bytes()
+  },
+  workspacePatchHeaderMaxBytes(): number {
+    return wasm.workspace_patch_header_max_bytes()
+  },
+  parseWorkspacePatchRevision(base: unknown, commit: unknown, tree: unknown): PatchRevisionJson | undefined {
+    try {
+      const raw = callText((pointer, length, out, outLength) =>
+        wasm.parse_workspace_patch_revision(pointer, length, out, outLength),
+      jsonForBlood([base, commit, tree]))
+      return JSON.parse(raw) as PatchRevisionJson
+    } catch (error) {
+      if (error instanceof BloodRefusalError && error.code === -2) return undefined
+      throw error
+    }
+  },
+  workspacePatchFilename(commit: string): string {
+    return callText((pointer, length, out, outLength) =>
+      wasm.workspace_patch_filename(pointer, length, out, outLength), commit)
+  },
+  workspacePatchHeader(
+    repository: string,
+    revision: { base: string; commit: string; tree: string },
+    diffBytes: number | undefined,
+  ): string {
+    const input = jsonForBlood({
+      repository,
+      base: revision.base,
+      commit: revision.commit,
+      tree: revision.tree,
+      diffBytes,
+    })
+    return callText((pointer, length, out, outLength) =>
+      wasm.workspace_patch_header(pointer, length, out, outLength), input)
+  },
+  parseWorkspacePatch(bytes: Uint8Array, expectedRepository: string | undefined): PatchParseJson {
+    const pair = writeBytesPair(bytes, encodeText(expectedRepository ?? ""))
+    const raw = callOut((out, outLength) => wasm.parse_workspace_patch(
+      pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength,
+      expectedRepository === undefined ? 0 : 1, out, outLength))
+    return JSON.parse(raw) as PatchParseJson
+  },
+  allowedFrom(): AllowedFromJson {
+    const raw = callOut((out, outLength) => wasm.allowed_from(out, outLength))
+    return JSON.parse(raw) as AllowedFromJson
+  },
+  canTransition(from: string, to: string): boolean {
+    const pair = writePair(from, to)
+    return bool(wasm.can_transition(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+  },
+  isConversationLeaseRecord(value: unknown): boolean {
+    const input = writeText(jsonForBlood(value))
+    return bool(wasm.is_conversation_lease_record(input.pointer, input.length))
+  },
+  isFreshLegacyAlarmMigration(value: unknown): boolean {
+    const input = writeText(jsonForBlood(value))
+    return bool(wasm.is_fresh_legacy_alarm_migration(input.pointer, input.length))
+  },
+  isContainerIdleRecord(value: unknown): boolean {
+    const input = writeText(jsonForBlood(value))
+    return bool(wasm.is_container_idle_record(input.pointer, input.length))
+  },
+  isEmbeddedMarker(value: unknown): boolean {
+    const input = writeText(jsonForBlood(value))
+    return bool(wasm.is_embedded_marker(input.pointer, input.length))
+  },
+  isEmbeddedSessionOwnerMetadata(key: string, value: unknown): boolean {
+    const pair = writePair(key, jsonForBlood(value))
+    return bool(wasm.is_embedded_session_owner_metadata(
+      pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+  },
+  parseWorkspaceProfile(value: unknown): WorkspaceProfileParseJson {
+    return JSON.parse(callText((pointer, length, out, outLength) =>
+      wasm.parse_workspace_profile(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceProfileParseJson
+  },
+  parseWorkspaceDiscardRecord(value: unknown): WorkspaceDiscardParseJson {
+    return JSON.parse(callText((pointer, length, out, outLength) =>
+      wasm.parse_workspace_discard_record(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceDiscardParseJson
+  },
+  parseWorkspaceDiscardAlias(value: unknown): WorkspaceDiscardAliasParseJson {
+    return JSON.parse(callText((pointer, length, out, outLength) =>
+      wasm.parse_workspace_discard_alias(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceDiscardAliasParseJson
+  },
+  parseWorkspaceControlEvent(value: unknown): WorkspaceControlEventParseJson {
+    return JSON.parse(callText((pointer, length, out, outLength) =>
+      wasm.parse_workspace_control_event(pointer, length, out, outLength), jsonForBlood(value))) as WorkspaceControlEventParseJson
+  },
+  workspaceControlEventKey(eventID: string): string | undefined {
+    try {
+      return callText((pointer, length, out, outLength) =>
+        wasm.workspace_control_event_key(pointer, length, out, outLength), eventID)
+    } catch (error) {
+      if (error instanceof BloodRefusalError && error.code === -2) return undefined
+      throw error
+    }
+  },
+  isWorkspaceLifecycleMetadata(key: string, value: unknown): boolean {
+    const pair = writePair(key, jsonForBlood(value))
+    return bool(wasm.is_workspace_lifecycle_metadata(
+      pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
+  },
+  feedbackReport(value: unknown): FeedbackReportJson {
+    const raw = callText((p, l, o, ol) => wasm.feedback_report(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as FeedbackReportJson
+  },
+  mrkdwnEscape(text: string): string {
+    return callText((p, l, o, ol) => wasm.mrkdwn_escape(p, l, o, ol), text)
+  },
+  chunkText(text: string, limit: number): string[] {
+    const input = writeText(text)
+    const raw = callOut((out, outLength) =>
+      wasm.chunk_text(input.pointer, input.length, limit, out, outLength))
+    return JSON.parse(raw) as string[]
+  },
+  formatSlackContext(input: unknown): string {
+    return callText((p, l, o, ol) => wasm.format_slack_context(p, l, o, ol), jsonForBlood(input))
+  },
+  parseInteractionBody(body: string): string | undefined {
+    try {
+      return callText((p, l, o, ol) => wasm.parse_interaction_body(p, l, o, ol), body)
+    } catch (error) {
+      if (error instanceof BloodRefusalError && error.code === -2) return undefined
+      throw error
+    }
+  },
+  emailFrom(input: unknown): EmailFromJson {
+    const raw = callText((p, l, o, ol) => wasm.email_from(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as EmailFromJson
+  },
+  emailLink(from: unknown, path: string, token: string): EmailLinkJson {
+    const raw = callText((p, l, o, ol) => wasm.email_link(p, l, o, ol), jsonForBlood({ from, path, token }))
+    return JSON.parse(raw) as EmailLinkJson
+  },
+  verificationEmail(from: unknown, to: string, token: string, name: string | undefined): EmailMessageJson {
+    const raw = callText((p, l, o, ol) => wasm.verification_email(p, l, o, ol),
+      jsonForBlood({ from, to, token, name }))
+    return JSON.parse(raw) as EmailMessageJson
+  },
+  passwordResetEmail(from: unknown, to: string, token: string, name: string | undefined): EmailMessageJson {
+    const raw = callText((p, l, o, ol) => wasm.password_reset_email(p, l, o, ol),
+      jsonForBlood({ from, to, token, name }))
+    return JSON.parse(raw) as EmailMessageJson
+  },
+  parseSystemOne(body: unknown): DecisionResultJson {
+    const raw = callText((p, l, o, ol) => wasm.parse_system_one(p, l, o, ol), jsonForBlood(body))
+    return JSON.parse(raw) as DecisionResultJson
+  },
+  memoryVerdict(result: unknown): MemoryVerdictJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_verdict(p, l, o, ol), jsonForBlood(result))
+    return JSON.parse(raw) as MemoryVerdictJson
+  },
+  hasMemoryMarker(text: string): boolean {
+    const input = writeText(text)
+    return bool(wasm.has_memory_marker(input.pointer, input.length))
+  },
+  decisionTrim(text: string): string {
+    return callText((p, l, o, ol) => wasm.decision_trim(p, l, o, ol), text)
+  },
+  sniffImageMime(bytes: Uint8Array): number {
+    const input = writeBytes(bytes)
+    return wasm.sniff_image_mime(input.pointer, input.length)
+  },
+  checkSlackImageModel(selected: unknown, models: unknown): ImageModelCheckJson {
+    const input = jsonForBlood({ selected: selected === undefined ? null : selected, models: models === undefined ? null : models })
+    const raw = callText((p, l, o, ol) => wasm.check_slack_image_model(p, l, o, ol), input)
+    return JSON.parse(raw) as ImageModelCheckJson
+  },
+  formatSlackImageModelSuggestions(models: unknown): string {
+    return callText((p, l, o, ol) => wasm.format_slack_image_model_suggestions(p, l, o, ol), jsonForBlood(models))
+  },
+  jobDescriptor(kind: string): JobDescriptorJson | undefined {
+    try {
+      const raw = callText((p, l, o, ol) => wasm.job_descriptor(p, l, o, ol), kind)
+      return JSON.parse(raw) as JobDescriptorJson
+    } catch (error) {
+      if (error instanceof BloodRefusalError && error.code === -2) return undefined
+      throw error
+    }
+  },
+  jobKindForFunction(fnName: string): string | undefined {
+    try {
+      return callText((p, l, o, ol) => wasm.job_kind_for_function(p, l, o, ol), fnName)
+    } catch (error) {
+      if (error instanceof BloodRefusalError && error.code === -2) return undefined
+      throw error
+    }
+  },
+  parseJobPayload(value: unknown): JobPayloadJson {
+    const raw = callText((p, l, o, ol) => wasm.parse_job_payload(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as JobPayloadJson
+  },
+  sameJobOwner(left: unknown, right: unknown): boolean {
+    const input = writeText(jsonForBlood([left, right]))
+    return bool(wasm.same_job_owner(input.pointer, input.length))
+  },
+  coalescedJobTime(prior: unknown, next: unknown, now: number): number {
+    const input = writeText(jsonForBlood({ prior: prior === undefined ? null : prior, next, now }))
+    return wasm.coalesced_job_time(input.pointer, input.length)
+  },
+  clientKey(direct: string, real: string, forwarded: string): string {
+    const triple = writeTriple(direct, real, forwarded)
+    return callOut((out, outLength) => wasm.rate_limit_client_key(
+      triple.firstPointer, triple.firstLength,
+      triple.secondPointer, triple.secondLength,
+      triple.thirdPointer, triple.thirdLength,
+      out, outLength))
+  },
+  parseThreadRequest(input: unknown): ThreadRequestJson {
+    const raw = callText((p, l, o, ol) => wasm.parse_thread_request(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as ThreadRequestJson
+  },
+  validThreadRow(row: unknown, channel: string, threadTs: string): boolean {
+    const input = writeText(jsonForBlood({ row, channel, threadTs }))
+    return bool(wasm.valid_thread_row(input.pointer, input.length))
+  },
+  validOpencodeCatalogue(value: unknown): boolean {
+    const input = writeText(jsonForBlood(value))
+    return bool(wasm.valid_opencode_catalogue(input.pointer, input.length))
+  },
+  comparisonProfile(execution: unknown): ComparisonProfileJson {
+    return JSON.parse(callText((p, l, o, ol) => wasm.comparison_profile(p, l, o, ol),
+      jsonForBlood(execution))) as ComparisonProfileJson
+  },
+  compareRetainedChecks(rows: unknown, baseCommit: string, head: unknown): CompareRetainedJson {
+    const raw = callText((p, l, o, ol) => wasm.compare_retained_checks(p, l, o, ol),
+      jsonForBlood({ rows, baseCommit, head }))
+    return JSON.parse(raw) as CompareRetainedJson
+  },
+  memoryTeamChars(): number {
+    return wasm.memory_team_chars()
+  },
+  memoryUserChars(): number {
+    return wasm.memory_user_chars()
+  },
+  memoryEntryChars(): number {
+    return wasm.memory_entry_chars()
+  },
+  memoryEntryLimit(): number {
+    return wasm.memory_entry_limit()
+  },
+  validUserId(user: string): boolean {
+    const input = writeText(user)
+    return bool(wasm.memory_valid_user(input.pointer, input.length))
+  },
+  memoryCheckedText(text: string): CheckedTextJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_checked_text(p, l, o, ol), text)
+    return JSON.parse(raw) as CheckedTextJson
+  },
+  memoryScopeUser(scope: string, user: string | undefined): ScopeUserJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_scope_user(p, l, o, ol),
+      jsonForBlood({ scope, user: user === undefined ? null : user }))
+    return JSON.parse(raw) as ScopeUserJson
+  },
+  memoryUsage(input: unknown): MemoryUsageOutJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_usage(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as MemoryUsageOutJson
+  },
+  memoryRender(input: unknown): string {
+    return callText((p, l, o, ol) => wasm.memory_render(p, l, o, ol), jsonForBlood(input))
+  },
+  memoryAddCheck(input: unknown): MemoryCheckOutJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_add_check(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as MemoryCheckOutJson
+  },
+  memoryParseAction(body: unknown): MemoryActionJson {
+    const raw = callText((p, l, o, ol) => wasm.memory_parse_action(p, l, o, ol), jsonForBlood(body))
+    return JSON.parse(raw) as MemoryActionJson
+  },
+  parseWorkspaceRevision(value: unknown): WorkspaceRevisionResultJson {
+    const raw = callText((p, l, o, ol) => wasm.parse_workspace_revision(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as WorkspaceRevisionResultJson
+  },
+  parseWorkspaceReviewChanges(value: unknown, expected: unknown): ReviewChangesResultJson {
+    const raw = callText((p, l, o, ol) => wasm.parse_workspace_review_changes(p, l, o, ol),
+      jsonForBlood({ value, expected }))
+    return JSON.parse(raw) as ReviewChangesResultJson
+  },
+  isHiddenPathCharacter(character: string): boolean {
+    const input = writeText(character)
+    return bool(wasm.is_hidden_path_character(input.pointer, input.length))
+  },
+  workspaceGitHubCIRunURL(repository: string, runID: number, attempt: number): string {
+    const input = writeText(repository)
+    return callOut((out, outLength) =>
+      wasm.workspace_github_ci_run_url(input.pointer, input.length, runID, attempt, out, outLength))
+  },
+}

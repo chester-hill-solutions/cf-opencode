@@ -1,0 +1,185 @@
+namespace aboiteau.backend
+
+test "workspace patch revision, filename and header" {
+    let a = "a".repeat(40)
+    let b = "b".repeat(40)
+    let c = "c".repeat(40)
+    assert parse_revision_values(.Some(a.clone()), .Some(b.clone()), .Some(c.clone())) == .Some(PatchRevisionOut { base: "a".repeat(40), commit: "b".repeat(40), tree: "c".repeat(40) })
+    assert parse_revision_values(.Some(a.clone()), .Some(b.clone()), .Some("c".repeat(64))) == .None
+    assert parse_revision_values(.Some("A".repeat(40)), .Some(b.clone()), .Some(c.clone())) == .None
+    assert parse_revision_values(.None, .Some(b.clone()), .Some(c.clone())) == .None
+    let sha64 = "d".repeat(64)
+    assert parse_revision_values(.Some("e".repeat(64)), .Some(sha64.clone()), .Some(sha64)) is .Some(_)
+    assert workspace_patch_filename("abcdef1234567890") == "aboiteau-abcdef123456.patch"
+    let repository = "https://github.com/example/patch-fixture"
+    let header = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: a.clone(), commit: b.clone(), tree: c.clone() })
+    assert header == "Aboiteau workspace patch v1\n{\"repository\":\"https://github.com/example/patch-fixture\",\"base\":\"${a}\",\"commit\":\"${b}\",\"tree\":\"${c}\"}\n\n"
+    let sized = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: a.clone(), commit: b.clone(), tree: c.clone(), diffBytes: .Some(4.0) })
+    assert sized == "Aboiteau workspace patch v1\n{\"repository\":\"https://github.com/example/patch-fixture\",\"base\":\"${a}\",\"commit\":\"${b}\",\"tree\":\"${c}\",\"diffBytes\":4}\n\n"
+}
+
+priv fn patch_with_header(header: str, diff: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..header.len() { out.push(header.byte(i)) }
+    for i in 0..diff.len() { out.push(diff[i]) }
+    out
+}
+
+test "workspace patch parsing codes" {
+    let repository = "https://github.com/example/patch-fixture"
+    let a = "a".repeat(40)
+    let b = "b".repeat(40)
+    let c = "c".repeat(40)
+    let diff: [u8; 4] = [0xff, 10, 0, 10]
+    let header = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: a.clone(), commit: b.clone(), tree: c.clone(), diffBytes: .Some(4.0) })
+    let bytes = patch_with_header(header, diff)
+    let parsed = parse_patch_bytes(bytes, .Some(repository.clone()))
+    assert parsed.code == 0
+    assert parsed.base == a && parsed.commit == b && parsed.tree == c
+    assert parsed.diff_offset == header.len().to_f64()
+
+    let no_count = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: a.clone(), commit: b.clone(), tree: c.clone() })
+    assert parse_patch_bytes(patch_with_header(no_count, diff), .Some(repository.clone())).code == 0
+    let zero_count = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: a.clone(), commit: b.clone(), tree: c.clone(), diffBytes: .Some(0.0) })
+    assert parse_patch_bytes(patch_with_header(zero_count, []), .Some(repository.clone())).code == 0
+    assert parse_patch_bytes(patch_with_header(header, []), .Some(repository.clone())).code == 4
+    assert parse_patch_bytes(patch_with_header(header, [0xff, 10, 0, 10, 10]), .Some(repository.clone())).code == 4
+    assert parse_patch_bytes(bytes, .Some("https://github.com/example/other")).code == 2
+    let bad_revision = workspace_patch_header_value(PatchHeaderInput { repository: repository.clone(), base: "a".repeat(39), commit: b.clone(), tree: c.clone(), diffBytes: .Some(4.0) })
+    assert parse_patch_bytes(patch_with_header(bad_revision, diff), .Some(repository.clone())).code == 5
+    assert parse_patch_bytes(b"no title", .None).code == 1
+    let no_blank_line = patch_with_header("Aboiteau workspace patch v1\n{\"x\":1}\n", [])
+    assert parse_patch_bytes(no_blank_line, .None).code == 1
+    let bad_utf8: Vec<u8> = []
+    let title = "Aboiteau workspace patch v1\n"
+    for i in 0..title.len() { bad_utf8.push(title.byte(i)) }
+    bad_utf8.push(0xff)
+    bad_utf8.push(10)
+    bad_utf8.push(10)
+    assert parse_patch_bytes(bad_utf8, .None).code == 6
+}
+
+test "workspace profile parsing" {
+    let profile = r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":3,"retention":"persistent","name":"Team workspace","status":"active"}"#
+    let ok = parse_profile_text(std.bytes.of_str(profile))
+    assert ok.ok && ok.profile.profileID == "11111111-1111-4111-8111-111111111111" && ok.profile.revision == 3.0
+    assert ok.profile.name == .Some("Team workspace") && ok.profile.status == "active"
+    let no_name = parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":null,"status":"discarding"}"#))
+    assert no_name.ok && no_name.profile.name == .None
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":null,"status":"active","extra":1}"#)).error == "Invalid workspace metadata"
+    assert parse_profile_text(std.bytes.of_str("[]")).error == "Invalid workspace metadata"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":2,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":null,"status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"bad","revision":1,"retention":"disposable","name":null,"status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":0,"retention":"disposable","name":null,"status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"other","name":null,"status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":" padded ","status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":"   ","status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":"a\u0001b","status":"active"}"#)).error == "Invalid workspace profile"
+    assert parse_profile_text(std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"disposable","name":"ok","status":"discarding"}"#)).ok
+}
+
+test "workspace discard records and aliases" {
+    let complete = r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"complete","createdAt":100,"completedAt":200}"#
+    let ok = parse_discard_text(std.bytes.of_str(complete))
+    assert ok.ok && ok.record.completedAt == .Some(200.0) && ok.record.status == "complete"
+    let prepared = parse_discard_text(std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"prepared","createdAt":100,"completedAt":null}"#))
+    assert prepared.ok && prepared.record.completedAt == .None
+    assert parse_discard_text(std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"complete","createdAt":100,"completedAt":99}"#)).error == "Invalid workspace discard"
+    assert parse_discard_text(std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"prepared","createdAt":100,"completedAt":null,"extra":1}"#)).error == "Invalid workspace metadata"
+    assert parse_discard_text(std.bytes.of_str("null")).error == "Invalid workspace metadata"
+
+    let alias = r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"prepared","createdAt":100,"completedAt":null,"canonicalRequestID":"33333333-3333-4333-8333-333333333333"}"#
+    let parsed_alias = parse_alias_text(std.bytes.of_str(alias))
+    assert parsed_alias.ok && parsed_alias.record.canonicalRequestID == "33333333-3333-4333-8333-333333333333"
+    assert parsed_alias.record.requestID == "11111111-1111-4111-8111-111111111111"
+    assert parse_alias_text(std.bytes.of_str("null")).error == "Invalid workspace discard alias"
+    assert parse_alias_text(std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"prepared","createdAt":100,"completedAt":null,"canonicalRequestID":"bad"}"#)).error == "Invalid workspace discard alias"
+    assert parse_alias_text(std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"prepared","createdAt":100,"completedAt":null,"canonicalRequestID":"33333333-3333-4333-8333-333333333333","extra":1}"#)).error == "Invalid workspace metadata"
+}
+
+test "workspace control events and lifecycle metadata" {
+    let event = r#"{"schemaVersion":1,"eventID":"event-id/1","at":5}"#
+    let ok = parse_control_event_text(std.bytes.of_str(event))
+    assert ok.ok && ok.event.eventID == "event-id/1" && ok.event.at == 5.0
+    assert parse_control_event_text(std.bytes.of_str(r#"{"schemaVersion":1,"eventID":"has space","at":5}"#)).error == "Invalid workspace event identity"
+    assert parse_control_event_text(std.bytes.of_str(r#"{"schemaVersion":1,"eventID":"x","at":-1}"#)).error == "Invalid workspace event"
+    assert parse_control_event_text(std.bytes.of_str(r#"{"schemaVersion":1,"eventID":"x","at":5,"extra":1}"#)).error == "Invalid workspace event"
+    assert encode_uri_component("a b/c") == "a%20b%2Fc"
+    assert encode_uri_component("é") == "%C3%A9"
+    assert encode_uri_component("A-z_0.9!~*'()") == "A-z_0.9!~*'()"
+    assert control_event_key_value("a/b") == .Some("workspaceLifecycle:controlEvent:a%2Fb")
+    assert control_event_key_value("a b") == .None
+    assert control_event_key_value("") == .None
+    assert control_event_key_value("x".repeat(257)) == .None
+    assert control_event_key_value("bad\u{1}id") == .None
+
+    let active_profile = std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"persistent","name":null,"status":"active"}"#)
+    assert is_lifecycle_metadata("workspaceLifecycle:profile", active_profile)
+    let discarding_profile = std.bytes.of_str(r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"persistent","name":null,"status":"discarding"}"#)
+    assert !is_lifecycle_metadata("workspaceLifecycle:profile", discarding_profile)
+    let event_bytes = std.bytes.of_str(r#"{"schemaVersion":1,"eventID":"event-id/1","at":5}"#)
+    assert is_lifecycle_metadata("workspaceLifecycle:controlEvent:event-id%2F1", event_bytes)
+    assert !is_lifecycle_metadata("workspaceLifecycle:controlEvent:other", event_bytes)
+    let done_discard = std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"complete","createdAt":100,"completedAt":200}"#)
+    assert is_lifecycle_metadata("workspaceLifecycle:discard:11111111-1111-4111-8111-111111111111", done_discard)
+    let pending_discard = std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"pending","createdAt":100,"completedAt":null}"#)
+    assert !is_lifecycle_metadata("workspaceLifecycle:discard:11111111-1111-4111-8111-111111111111", pending_discard)
+    let done_alias = std.bytes.of_str(r#"{"schemaVersion":1,"requestID":"11111111-1111-4111-8111-111111111111","expectedProfileID":"22222222-2222-4222-8222-222222222222","expectedRevision":2,"status":"complete","createdAt":100,"completedAt":200,"canonicalRequestID":"33333333-3333-4333-8333-333333333333"}"#)
+    assert is_lifecycle_metadata("workspaceLifecycle:discardAlias:11111111-1111-4111-8111-111111111111", done_alias)
+    assert !is_lifecycle_metadata("workspaceLifecycle:unknown", active_profile)
+}
+
+test "conversation phase transitions" {
+    let allowed = allowed_from_value()
+    assert allowed.idle.len() == 5 && allowed.admitting.len() == 2 && allowed.running.len() == 3
+    assert allowed.settling.len() == 2 && allowed.queued.len() == 2
+    assert can_transition("idle", "idle")
+    assert can_transition("idle", "admitting")
+    assert can_transition("admitting", "running")
+    assert can_transition("running", "running")
+    assert can_transition("running", "settling")
+    assert can_transition("settling", "idle")
+    assert can_transition("queued", "admitting")
+    assert !can_transition("idle", "running")
+    assert !can_transition("running", "admitting")
+    assert !can_transition("settling", "running")
+    assert can_transition("queued", "running")
+    assert !can_transition("idle", "unknown")
+}
+
+test "conversation lease, job and idle records" {
+    let lease = r#"{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":200}"#
+    assert is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(lease)))
+    let pending = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":0}"#
+    assert is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(pending)))
+    let missing_until = r#"{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100}"#
+    assert !is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(missing_until)))
+    let released = r#"{"version":1,"desired":"released","status":"acknowledged","requestStartedAt":100}"#
+    assert is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(released)))
+    assert !is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"acknowledgedUntil":50}"#)))
+    assert !is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":"other"}"#)))
+    assert !is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":null}"#)))
+    assert !is_lease_record_cursor(std.json.Cursor.new(std.bytes.of_str("[]")))
+
+    let migration = r#"{"version":1,"dueAt":null,"scheduled":false,"consumed":true}"#
+    assert is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(std.bytes.of_str(migration)))
+    assert !is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"dueAt":1,"scheduled":false,"consumed":true}"#)))
+    assert !is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"dueAt":null,"scheduled":true,"consumed":true}"#)))
+    assert !is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"dueAt":null,"scheduled":false,"consumed":false}"#)))
+    assert !is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"dueAt":null,"scheduled":false,"consumed":true,"extra":1}"#)))
+
+    let idle = r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":1000,"phase":"waiting"}"#
+    assert is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(idle)))
+    let idle_created = r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":1000,"phase":"closing","createdAt":500}"#
+    assert is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(idle_created)))
+    assert !is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":1000,"phase":"waiting","createdAt":null}"#)))
+    assert !is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"id":"","generation":"gen-1","dueAt":1000,"phase":"waiting"}"#)))
+    assert !is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":1000,"phase":"waiting","extra":1}"#)))
+    assert !is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":-1,"phase":"waiting"}"#)))
+    assert !is_container_idle_record_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"version":1,"id":"container-1","generation":"gen-1","dueAt":1000,"phase":"other"}"#)))
+
+    assert embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"schemaVersion":1,"owner":"embedded"}"#)))
+    assert !embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"schemaVersion":1,"owner":"embedded","extra":1}"#)))
+    assert !embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str(r#"{"schemaVersion":2,"owner":"embedded"}"#)))
+    assert !embedded_marker_cursor(std.json.Cursor.new(std.bytes.of_str("[]")))
+}

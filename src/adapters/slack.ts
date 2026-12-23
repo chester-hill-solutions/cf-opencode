@@ -5,6 +5,9 @@
  * eventually a package. Kept dependency-free so they run in workerd.
  */
 
+import { backend } from "../blood/backend"
+import { constantTimeEqual } from "../control-auth"
+
 export const SLACK_ENGAGEMENT_PATH = "/slack/engagement"
 
 export interface SlackEventEnvelope {
@@ -71,20 +74,12 @@ export async function verifySlackSignature(options: {
   const hex = Array.from(new Uint8Array(mac))
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("")
-  return timingSafeEqual(`v0=${hex}`, signature)
-}
-
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
-  return diff === 0
+  return constantTimeEqual(`v0=${hex}`, signature)
 }
 
 export function parseInteractionBody(body: string): SlackInteractionPayload | undefined {
-  const params = new URLSearchParams(body)
-  const raw = params.get("payload")
-  if (!raw) return undefined
+  const raw = backend.parseInteractionBody(body)
+  if (raw === undefined) return undefined
   try {
     return JSON.parse(raw) as SlackInteractionPayload
   } catch {
@@ -92,23 +87,13 @@ export function parseInteractionBody(body: string): SlackInteractionPayload | un
   }
 }
 
+/** Split text into chunks no longer than `limit` UTF-16 code units, preferring line then word breaks. */
 export function chunkText(text: string, limit = 3900): string[] {
-  if (text.length <= limit) return [text]
-  const chunks: string[] = []
-  let remaining = text
-  while (remaining.length > limit) {
-    let cut = remaining.lastIndexOf("\n", limit)
-    if (cut < limit / 2) cut = remaining.lastIndexOf(" ", limit)
-    if (cut < limit / 2) cut = limit
-    chunks.push(remaining.slice(0, cut))
-    remaining = remaining.slice(cut).trimStart()
-  }
-  if (remaining.length > 0) chunks.push(remaining)
-  return chunks
+  return backend.chunkText(text, limit)
 }
 
 export function mrkdwnEscape(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  return backend.mrkdwnEscape(text)
 }
 
 export interface SlackContextMessage {
@@ -123,24 +108,10 @@ export function formatSlackContext(
   messages: SlackContextMessage[],
   options: { botUserId: string; excludeTs?: string; maxChars?: number },
 ): string {
-  const maxChars = options.maxChars ?? 3000
-  const lines: string[] = []
-  for (const message of messages) {
-    if (!message.text) continue
-    if (message.bot_id || message.subtype) continue
-    if (message.user === options.botUserId) continue
-    if (options.excludeTs && message.ts === options.excludeTs) continue
-    const text = message.text.replace(/\s+/g, " ").trim().slice(0, 500)
-    if (!text) continue
-    lines.push(`${message.user ? `<@${message.user}>` : "someone"}: ${text}`)
-  }
-  const kept: string[] = []
-  let used = 0
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!
-    if (used + line.length + 1 > maxChars) break
-    kept.unshift(line)
-    used += line.length + 1
-  }
-  return kept.join("\n")
+  return backend.formatSlackContext({
+    messages,
+    botUserId: options.botUserId,
+    excludeTs: options.excludeTs,
+    maxChars: options.maxChars,
+  })
 }

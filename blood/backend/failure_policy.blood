@@ -36,10 +36,6 @@ pub struct TurnRetryStatusOut {
 }
 
 
-priv fn is_word_char(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
 /// Matches the RegExp \b<token>\b test on lowercased text.
 pub fn contains_word_token(lower: str, token: str) -> bool {
     if token.len() == 0 { return false }
@@ -50,9 +46,9 @@ pub fn contains_word_token(lower: str, token: str) -> bool {
             .Some(v) => v,
             .None => break
         }
-        let before_ok = index == 0 || !is_word_char(lower.byte(index - 1))
+        let before_ok = index == 0 || !is_ascii_word_char(lower.byte(index - 1))
         let after = index + token.len()
-        let after_ok = after >= lower.len() || !is_word_char(lower.byte(after))
+        let after_ok = after >= lower.len() || !is_ascii_word_char(lower.byte(after))
         if before_ok && after_ok { return true }
         from = index + 1
     }

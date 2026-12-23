@@ -1,12 +1,9 @@
+import { backend } from "./blood/backend"
+
 export type OpencodeKeyValidation = { ok: true } | { ok: false; status: 400 | 503; code: "OPENCODE_KEY_REJECTED" | "OPENCODE_KEY_UNAVAILABLE"; error: string }
 export interface OpencodeKeyValidationOptions { fetcher?: (request: Request) => Promise<Response>; timeoutMs?: number }
 const rejected = (): OpencodeKeyValidation => ({ ok: false, status: 400, code: "OPENCODE_KEY_REJECTED", error: "OpenCode rejected this API key. Use an active OpenCode API key." })
 const unavailable = (): OpencodeKeyValidation => ({ ok: false, status: 503, code: "OPENCODE_KEY_UNAVAILABLE", error: "OpenCode key validation is unavailable. Try again shortly." })
-function catalogue(value: unknown): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value) || !("data" in value) || !Array.isArray(value.data) || value.data.length > 2048) return false
-  return value.data.every(item => item && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string" && item.id.length > 0 && item.id.length <= 256)
-}
-
 /** Issuer authentication only: no inference, onboarding mutation, redirects or response diagnostics. */
 export async function validateOpencodeKey(key: unknown, options: OpencodeKeyValidationOptions = {}): Promise<OpencodeKeyValidation> {
   if (typeof key !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(key)) return rejected()
@@ -33,7 +30,7 @@ export async function validateOpencodeKey(key: unknown, options: OpencodeKeyVali
       if (stopped || bytes > cap) return unavailable()
       text += decoder.decode(part.value, { stream: true })
     }
-    return catalogue(JSON.parse(text + decoder.decode()) as unknown) ? { ok: true } : unavailable()
+    return backend.validOpencodeCatalogue(JSON.parse(text + decoder.decode()) as unknown) ? { ok: true } : unavailable()
   })()
   try {
     return await Promise.race([operation, new Promise<OpencodeKeyValidation>(resolve => { timer = setTimeout(() => resolve(unavailable()), timeoutMs) })])

@@ -1,0 +1,135 @@
+namespace aboiteau.backend
+
+// Repository inspection path and permission request parsing (src/repository-inspection.ts).
+
+pub const REPOSITORY_INSPECTION: str = "repository_inspection"
+pub const USE_REPOSITORY_TOOLS: str = "use_repository_tools"
+
+/// Unicode general categories Cc and Cf, as used by /[\\\p{Cc}\p{Cf}]/u.
+pub fn is_control_or_format(c: u32) -> bool {
+    // Cc
+    if c <= 0x1F || (c >= 0x7F && c <= 0x9F) { return true }
+    // Cf format characters
+    if c == 0xAD || (c >= 0x600 && c <= 0x605) || c == 0x61C || c == 0x6DD || c == 0x70F ||
+        (c >= 0x890 && c <= 0x891) || c == 0x8E2 || c == 0x180E ||
+        (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+        (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206F) ||
+        c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) || c == 0x110BD || c == 0x110CD ||
+        (c >= 0x13430 && c <= 0x1343F) || (c >= 0x1BCA0 && c <= 0x1BCA3) ||
+        (c >= 0x1D173 && c <= 0x1D17A) || c == 0xE0001 || (c >= 0xE0020 && c <= 0xE007F) {
+        return true
+    }
+    false
+}
+
+priv fn has_forbidden_char(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if decoded.c == '\\' || is_control_or_format(decoded.c) { return true }
+        at += decoded.len
+    }
+    false
+}
+
+priv fn protected_part(part: str) -> bool {
+    if part.len() == 0 || part == "." || part == ".." { return true }
+    let lower = std.text.ascii_lower_str(part)
+    if lower == ".git" || lower == ".ssh" || lower == ".stow" || lower == ".state" || lower == "node_modules" {
+        return true
+    }
+    lower.starts_with(".env")
+}
+
+/// Accept only relative workspace paths outside protected state and credential folders.
+pub fn repository_inspection_path_text(value: str) -> Option<str> {
+    if value.len() == 0 || utf16_length(value) > 512 { return .None }
+    if has_forbidden_char(value) { return .None }
+    if value == "." { return .Some(".") }
+    let parts = value.split("/")
+    for part in parts {
+        if protected_part(part) { return .None }
+    }
+    .Some(value.clone())
+}
+
+@export("repository_inspection_path")
+pub fn wasm_repository_inspection_path(input: [u8], mut out: [u8]) -> i32 {
+    let value = match json_string_value(input) {
+        .Some(text) => text,
+        .None => { return -2 }
+    }
+    let path = match repository_inspection_path_text(value) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(path, mut out)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InspectionRequestOut {
+    ok: bool
+    path: str
+    operation: str
+}
+
+priv fn operation_allowed(text: str) -> bool {
+    text == "read" || text == "list" || text == "search"
+}
+
+/// Input JSON: { "action": ..., "resources": [...], "metadata"?: { "operation"?: ... } }
+pub fn repository_inspection_request_value(input: std.json.Cursor) -> InspectionRequestOut {
+    let none = InspectionRequestOut { ok: false, path: "", operation: "" }
+    match cursor_field(input, "action") {
+        .Some(cursor) => {
+            let action = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return none } }
+            if action != REPOSITORY_INSPECTION { return none }
+        },
+        .None => { return none }
+    }
+    let resources = match cursor_field(input, "resources") {
+        .Some(cursor) => cursor,
+        .None => { return none }
+    }
+    if (resources.kind() ?? .Null) != .Array { return none }
+    // resources.length must be exactly 1; capture that element's string.
+    let first_path: Option<str> = .None
+    let count: u64 = 0
+    let iter: std.json.Cursor = resources
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+        if count == 1 {
+            first_path = try { .Some(item.as_str()?) } catch { std.json.Bad { .. } => .None }
+        }
+    }
+    if count != 1 { return none }
+    let raw_path = match first_path {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    let path = match repository_inspection_path_text(raw_path) {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    let metadata = match cursor_field(input, "metadata") {
+        .Some(cursor) => cursor,
+        .None => { return none }
+    }
+    let operation = match cursor_string(metadata, "operation") {
+        .Some(v) => v,
+        .None => { return none }
+    }
+    if !operation_allowed(operation) { return none }
+    InspectionRequestOut { ok: true, path, operation }
+}
+
+@export("repository_inspection_request")
+pub fn wasm_repository_inspection_request(input: [u8], mut out: [u8]) -> i32 {
+    let cursor = std.json.Cursor.new(input)
+    let result = repository_inspection_request_value(cursor)
+    write_text(std.json.encode<InspectionRequestOut>(result), mut out)
+}

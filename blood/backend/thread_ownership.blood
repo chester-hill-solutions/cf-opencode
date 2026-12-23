@@ -1,0 +1,100 @@
+namespace aboiteau.backend
+
+// Canary thread ownership parsing from src/slack-thread-ownership.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ThreadRequestOut {
+    valid: bool
+    action: str
+    channel: str
+    threadTs: str
+}
+
+priv fn valid_channel(text: str) -> bool {
+    if text.len() < 1 || text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+priv fn valid_thread_ts(text: str) -> bool {
+    let dash: i64 = -1
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            dash = i.to_i64()
+            break
+        }
+    }
+    if dash <= 0 { return false }
+    let left = dash.to_u64()
+    let right_len = text.len() - left - 1
+    if left < 1 || left > 20 || right_len < 1 || right_len > 20 { return false }
+    for i in 0..text.len() {
+        if i == left { continue }
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Parse {action, channel, threadTs} with exactly three keys.
+pub fn parse_thread_request_value(input: [u8]) -> ThreadRequestOut {
+    let invalid = ThreadRequestOut { valid: false, action: "", channel: "", threadTs: "" }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return invalid }
+    if cursor_field_count(root) != 3 { return invalid }
+    let action = match cursor_string(root, "action") { .Some(v) => v, .None => { return invalid } }
+    if action != "claim" && action != "lookup" { return invalid }
+    let channel = match cursor_string(root, "channel") { .Some(v) => v, .None => { return invalid } }
+    if !valid_channel(channel) { return invalid }
+    let thread_ts = match cursor_string(root, "threadTs") { .Some(v) => v, .None => { return invalid } }
+    if !valid_thread_ts(thread_ts) { return invalid }
+    ThreadRequestOut { valid: true, action, channel, threadTs: thread_ts }
+}
+
+@derive(std.Json)
+pub struct RowCheckInput {
+    row: std.json.Value = .Null
+    channel: str
+    threadTs: str
+}
+
+@export("parse_thread_request")
+pub fn wasm_parse_thread_request(input: [u8], mut out: [u8]) -> i32 {
+    let result = parse_thread_request_value(input)
+    write_text(std.json.encode<ThreadRequestOut>(result), mut out)
+}
+
+/// True only for a stored row with exactly channel, threadTs and a nonnegative integer claimedAt.
+pub fn valid_row_value(row: std.json.Value, channel: str, thread_ts: str) -> bool {
+    if !(row.is_object()) { return false }
+    let encoded = std.json.encode<std.json.Value>(row.clone())
+    let cursor = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let keys: [str; 3] = ["channel", "claimedAt", "threadTs"]
+    if cursor_field_count(cursor) != 3 { return false }
+    if !cursor_only_fields(cursor, keys) { return false }
+    let row_channel = match json_property(row, "channel") { .Some(v) => match v { .Str { value } => value, _ => { return false } }, .None => { return false } }
+    if row_channel != channel { return false }
+    let row_thread = match json_property(row, "threadTs") { .Some(v) => match v { .Str { value } => value, _ => { return false } }, .None => { return false } }
+    if row_thread != thread_ts { return false }
+    match json_property(row, "claimedAt") {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => std.f64.is_finite(n) && std.f64.floor(n) == n && n >= 0.0 && n <= 9_007_199_254_740_991.0,
+                .None => false,
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+@export("valid_thread_row")
+pub fn wasm_valid_thread_row(input: [u8]) -> bool {
+    let parsed: RowCheckInput = try { std.json.decode_bytes<RowCheckInput>(input)? } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    valid_row_value(parsed.row, parsed.channel, parsed.threadTs)
+}

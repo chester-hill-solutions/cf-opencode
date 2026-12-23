@@ -1,0 +1,102 @@
+namespace aboiteau.backend
+
+priv fn rev_parse(text: str) -> WorkspaceRevisionOut {
+    let document: std.json.Value = std.json.Value.parse(text) ?? .Null
+    parse_workspace_revision_value(document)
+}
+
+test "workspace revision parsing" {
+    let base = "a".repeat(40)
+    let commit = "b".repeat(40)
+    let tree = "c".repeat(40)
+    let remote = "d".repeat(40)
+    let plain = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":null}"
+    let parsed = rev_parse(plain)
+    assert parsed.ok && parsed.bindingID == "11111111-1111-4111-8111-111111111111"
+    assert parsed.base == base && parsed.commit == commit && parsed.tree == tree && parsed.remoteHead == .None
+
+    let with_remote = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":\"${remote}\"}"
+    let remote_result = rev_parse(with_remote)
+    assert remote_result.ok && remote_result.remoteHead == .Some(remote)
+
+    let missing_remote = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+    assert !rev_parse(missing_remote).ok
+
+    let bad_remote = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":\"short\"}"
+    assert rev_parse(bad_remote).error == "A patch requires the full reviewed base, commit and tree IDs."
+
+    let bad_binding = "{\"bindingID\":\"bad\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":null}"
+    assert rev_parse(bad_binding).error == "Invalid revision binding."
+
+    let extra = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":null,\"extra\":1}"
+    assert rev_parse(extra).error == "Invalid revision binding."
+
+    let bad_base = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"short\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":null}"
+    assert rev_parse(bad_base).error == "A patch requires the full reviewed base, commit and tree IDs."
+
+    assert rev_parse("null").error == "Missing revision metadata."
+    assert rev_parse("[]").error == "Missing revision metadata."
+}
+
+priv fn changes_eval(value: str, expected: str) -> ReviewChangesOut {
+    let input: ReviewChangesInput = try {
+        std.json.decode_bytes<ReviewChangesInput>(std.bytes.of_str("{\"value\":${value},\"expected\":${expected}}"))?
+    } catch {
+        std.json.Bad { .. } => { return changes_failed("decode") }
+    }
+    parse_review_changes_value(input)
+}
+
+test "workspace review changes parsing" {
+    let base = "a".repeat(40)
+    let commit = "b".repeat(40)
+    let tree = "c".repeat(40)
+    let expected = "{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+    let value = "{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":2,\"files\":[{\"path\":\"a.ts\",\"status\":\"added\",\"category\":\"test\"},{\"path\":\"b.ts\",\"status\":\"modified\",\"category\":\"other\"}]}"
+    let parsed = changes_eval(value, expected)
+    assert parsed.ok && parsed.totalFiles == 2.0 && parsed.files.len() == 2
+    assert parsed.files[0].path == "a.ts" && parsed.files[0].status == "added" && parsed.files[0].category == "test"
+    assert parsed.files[1].path == "b.ts" && parsed.files[1].status == "modified" && parsed.files[1].category == "other"
+
+    let empty = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":0,\"files\":[]}", expected)
+    assert empty.ok && empty.files.len() == 0
+
+    let wrong_target = changes_eval(value, "{\"base\":\"${base}\",\"commit\":\"${base}\",\"tree\":\"${tree}\"}")
+    assert !wrong_target.ok && wrong_target.error == "Changed files do not match the reviewed revision."
+
+    let mismatched_count = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":3,\"files\":[{\"path\":\"a.ts\",\"status\":\"added\",\"category\":\"test\"},{\"path\":\"b.ts\",\"status\":\"modified\",\"category\":\"other\"}]}", expected)
+    assert !mismatched_count.ok && mismatched_count.error == "Changed files do not match the reviewed revision."
+
+    let negative_total = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":-1,\"files\":[]}", expected)
+    assert !negative_total.ok && negative_total.error == "Changed files do not match the reviewed revision."
+
+    let bad_revision = changes_eval("{\"revision\":{\"base\":\"short\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":0,\"files\":[]}", expected)
+    assert !bad_revision.ok && bad_revision.error == "A patch requires the full reviewed base, commit and tree IDs."
+
+    let bad_status = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":1,\"files\":[{\"path\":\"a.ts\",\"status\":\"weird\",\"category\":\"test\"}]}", expected)
+    assert !bad_status.ok && bad_status.error == "Changed files are unavailable."
+    let bad_category = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":1,\"files\":[{\"path\":\"a.ts\",\"status\":\"added\",\"category\":\"weird\"}]}", expected)
+    assert !bad_category.ok && bad_category.error == "Changed files are unavailable."
+    let empty_path = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":1,\"files\":[{\"path\":\"\",\"status\":\"added\",\"category\":\"test\"}]}", expected)
+    assert !empty_path.ok && empty_path.error == "Changed files are unavailable."
+    let hidden_path = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":1,\"files\":[{\"path\":\"a\\u202eb.ts\",\"status\":\"added\",\"category\":\"test\"}]}", expected)
+    assert !hidden_path.ok && hidden_path.error == "Changed files are unavailable."
+    let non_object_file = changes_eval("{\"revision\":{\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"},\"totalFiles\":1,\"files\":[null]}", expected)
+    assert !non_object_file.ok && non_object_file.error == "Changed files are unavailable."
+    assert changes_eval("null", expected).error == "Changed files are unavailable."
+    assert changes_eval("{\"revision\":null,\"totalFiles\":0,\"files\":[]}", expected).error == "Changed files are unavailable."
+}
+
+test "hidden path characters and GitHub CI run URL" {
+    assert !is_hidden_path_text("abc")
+    assert !is_hidden_path_text("")
+    assert !is_hidden_path_text("é")
+    assert is_hidden_path_text("a\u{1f}b")
+    assert is_hidden_path_text("a\u{7f}b")
+    assert is_hidden_path_text("a\u{9f}b")
+    assert is_hidden_path_text("a\u{202a}b")
+    assert is_hidden_path_text("a\u{202e}b")
+    assert is_hidden_path_text("a\u{2066}b")
+    assert is_hidden_path_text("a\u{2069}b")
+    assert github_ci_run_url("https://github.com/acme/widget", 123.0, 2.0) == "https://github.com/acme/widget/actions/runs/123/attempts/2"
+}

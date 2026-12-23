@@ -1,4 +1,6 @@
-/** Machine evidence and its caller-visible projection are shared with non-Worker clients. */
+/** Machine evidence and its caller-visible projection; the projection runs in blood/backend/native_execution.blood. */
+import { backend } from "./blood/backend"
+
 export type NativeExecutionSample =
   | { state: "pending" }
   | { state: "not_started" }
@@ -12,7 +14,5 @@ export interface NativeExecutionSummary {
 }
 
 export function summarizeNativeExecution(sample: NativeExecutionSample): NativeExecutionSummary {
-  if (sample.state === "pending") return { state: "pending", starts: null, activeMs: null, costUSD: null }
-  if (sample.state === "not_started") return { state: "not_started", starts: 0, activeMs: 0, costUSD: 0 }
-  return { state: "measured", starts: 1, activeMs: sample.stoppedAt - sample.startedAt, costUSD: null }
+  return backend.summarizeNativeExecution(sample)
 }

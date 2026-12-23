@@ -4,11 +4,9 @@
  * The channel accepts an id (`C…`/`G…`) or a name such as `code-chat`; a name
  * is resolved once per isolate. Delivery is best effort: a missing token, a
  * missing channel, or a Slack error never fails the publishing turn.
+ * Comment conversion and channel classification run in blood/backend/code_chat.blood.
  */
-
-const CHANNEL_NAME = /^[a-z0-9][a-z0-9._-]{0,79}$/
-const CHANNEL_ID = /^[CG][A-Z0-9]{6,}$/
-const MAX_MESSAGE = 3_500
+import { backend } from "./blood/backend"
 
 export interface CodeChatEnv {
   CODE_CHAT_CHANNEL?: string
@@ -19,17 +17,11 @@ let resolved: { name: string; id: string } | undefined
 
 /** Turn the GitHub comment into Slack mrkdwn: headings, bold, and links. */
 export function codeChatText(comment: string): string {
-  return comment
-    .replace(/<!--[\s\S]*?-->\n?/g, "")
-    .replace(/^### (.+)$/gm, "*$1*")
-    .replace(/^## (.+)$/gm, "*$1*")
-    .replace(/\*\*(.+?)\*\*/g, "*$1*")
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, "<$2|$1>")
-    .trim()
+  return backend.codeChatText(comment)
 }
 
 export function truncateMessage(text: string): string {
-  return text.length <= MAX_MESSAGE ? text : `${text.slice(0, MAX_MESSAGE - 1)}…`
+  return backend.truncateMessage(text)
 }
 
 /** One page of 1000 channels is enough for a workspace; a miss is skipped, never guessed. */
@@ -53,8 +45,9 @@ export async function codeChatChannel(env: CodeChatEnv): Promise<string | undefi
   const configured = env.CODE_CHAT_CHANNEL
   const token = env.SLACK_BOT_TOKEN
   if (!configured || !token) return
-  if (CHANNEL_ID.test(configured)) return configured
-  if (!CHANNEL_NAME.test(configured)) return
+  const kind = backend.codeChatChannelKind(configured)
+  if (kind === 1) return configured
+  if (kind !== 2) return
   return resolveChannel(token, configured)
 }
 

@@ -1,0 +1,42 @@
+namespace aboiteau.backend
+
+// Durable container close intent from src/conversation/idle-state.ts.
+
+pub const IDLE_KEYS: [str; 6] = ["version", "id", "generation", "dueAt", "phase", "createdAt"]
+
+pub fn is_container_idle_record_cursor(root: std.json.Cursor) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    if !cursor_only_fields(root, IDLE_KEYS) { return false }
+    match cursor_field(root, "version") {
+        .Some(v) => if (cursor_as_number(v) ?? 0.0) != 1.0 { return false },
+        .None => { return false }
+    }
+    match cursor_string(root, "id") {
+        .Some(v) => if v.len() == 0 { return false },
+        .None => { return false }
+    }
+    match cursor_string(root, "generation") {
+        .Some(v) => if v.len() == 0 { return false },
+        .None => { return false }
+    }
+    match cursor_field(root, "dueAt") {
+        .Some(v) => match cursor_safe_integer(v) {
+            .Some(n) => if n < 0.0 { return false },
+            .None => { return false }
+        },
+        .None => { return false }
+    }
+    match cursor_field(root, "createdAt") {
+        .Some(v) => if cursor_safe_integer(v) is .None { return false },
+        .None => {}
+    }
+    match cursor_string(root, "phase") {
+        .Some(v) => v == "waiting" || v == "closing",
+        .None => false
+    }
+}
+
+@export("is_container_idle_record")
+pub fn wasm_is_container_idle_record(input: [u8]) -> bool {
+    is_container_idle_record_cursor(std.json.Cursor.new(input))
+}

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { backend } from "./blood/backend"
 
 export const WORKSPACE_GITHUB_CI_PATH = "/workspace/review/github-ci"
 export const WORKSPACE_GITHUB_CI_AUTHORITY_HEADER = "x-work-review-github-ci"
@@ -38,5 +39,5 @@ export interface WorkspaceGitHubCIReview {
 }
 
 export function workspaceGitHubCIRunURL(repository: string, run: Pick<WorkspaceGitHubCIRun, "runID" | "attempt">): string {
-  return `${repository}/actions/runs/${run.runID}/attempts/${run.attempt}`
+  return backend.workspaceGitHubCIRunURL(repository, run.runID, run.attempt)
 }

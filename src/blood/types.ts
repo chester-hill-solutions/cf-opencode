@@ -218,3 +218,266 @@ export interface SlackSegmentsJson {
   segments: string[]
   text: string
 }
+
+export interface NativeExecutionSummaryJson {
+  state: "pending" | "not_started" | "measured"
+  starts: number | null
+  activeMs: number | null
+  costUSD: number | null
+}
+
+export interface InspectionRequestJson {
+  ok: boolean
+  path: string
+  operation: string
+}
+
+export interface AutomationAdviceEntryJson {
+  key: string
+  reason: string
+  next: string
+}
+
+export interface PatchRevisionJson {
+  base: string
+  commit: string
+  tree: string
+}
+
+export interface PatchParseJson {
+  code: number
+  base: string
+  commit: string
+  tree: string
+  diff_offset: number
+}
+
+export interface WorkspaceProfileJson {
+  schemaVersion: number
+  profileID: string
+  revision: number
+  retention: "persistent" | "disposable"
+  name: string | null
+  status: "active" | "discarding"
+}
+
+export interface WorkspaceProfileParseJson {
+  ok: boolean
+  error: string
+  profile: WorkspaceProfileJson
+}
+
+export interface WorkspaceDiscardJson {
+  schemaVersion: number
+  requestID: string
+  expectedProfileID: string
+  expectedRevision: number
+  status: "prepared" | "pending" | "complete"
+  createdAt: number
+  completedAt: number | null
+}
+
+export interface WorkspaceDiscardParseJson {
+  ok: boolean
+  error: string
+  record: WorkspaceDiscardJson
+}
+
+export interface WorkspaceDiscardAliasJson extends WorkspaceDiscardJson {
+  canonicalRequestID: string
+}
+
+export interface WorkspaceDiscardAliasParseJson {
+  ok: boolean
+  error: string
+  record: WorkspaceDiscardAliasJson
+}
+
+export interface WorkspaceControlEventJson {
+  schemaVersion: number
+  eventID: string
+  at: number
+}
+
+export interface WorkspaceControlEventParseJson {
+  ok: boolean
+  error: string
+  event: WorkspaceControlEventJson
+}
+
+export type ConversationPhaseJson = "idle" | "admitting" | "running" | "settling" | "queued"
+
+export interface AllowedFromJson {
+  idle: ConversationPhaseJson[]
+  admitting: ConversationPhaseJson[]
+  running: ConversationPhaseJson[]
+  settling: ConversationPhaseJson[]
+  queued: ConversationPhaseJson[]
+}
+
+export interface FeedbackReportJson {
+  present: boolean
+  category: string
+  title: string
+  description: string
+}
+
+export interface EmailFromJson {
+  ok: boolean
+  error: string
+  address: string
+  name: string
+}
+
+export interface EmailLinkJson {
+  ok: boolean
+  error: string
+  url: string
+}
+
+export interface EmailMessageJson {
+  ok: boolean
+  error: string
+  to: string
+  subject: string
+  text: string
+  html: string
+}
+
+export interface DecisionProbabilityJson {
+  key: string
+  value: number
+}
+
+export interface DecisionAnswerJson {
+  id: string
+  type: string
+  probability: number
+  choice: string
+  confidence: number
+  probabilities: DecisionProbabilityJson[]
+}
+
+export interface DecisionResultJson {
+  ok: boolean
+  error: string
+  answers: DecisionAnswerJson[]
+  model: string | null
+  inputTokens: number | null
+}
+
+export interface MemoryVerdictJson {
+  present: boolean
+  decision: string
+  hasProbability: boolean
+  probability: number
+  hasScope: boolean
+  scope: string
+  hasScopeConfidence: boolean
+  scopeConfidence: number
+}
+
+export interface ImageModelCheckJson {
+  status: "compatible" | "unknown" | "unsupported"
+  modelIndex: number
+  suggestionIndices: number[]
+}
+
+export interface JobPayloadJson {
+  epoch: number | null
+  idleID: string | null
+  claimID: string | null
+  admissionID: string | null
+  queueID: string | null
+  reservationID: string | null
+  reservationDate: string | null
+  sessionID: string | null
+  runtimeGeneration: string | null
+  automationRuleID: string | null
+  automationRevision: number | null
+  dueAt: number | null
+  reason: string | null
+}
+
+export interface JobDescriptorJson {
+  id: string
+  fn: string
+}
+
+export interface ComparisonProfileJson {
+  ok: boolean
+  profile: string
+}
+
+export interface BaselineComparisonJson {
+  baseRequestID: string
+  headRequestID: string
+}
+
+export interface CompareRetainedJson {
+  baselineChecks: "recorded" | "not_run"
+  baselineComparisons: BaselineComparisonJson[]
+}
+
+export interface ThreadRequestJson {
+  valid: boolean
+  action: string
+  channel: string
+  threadTs: string
+}
+
+export interface CheckedTextJson {
+  ok: boolean
+  error: string
+  text: string
+}
+
+export interface ScopeUserJson {
+  ok: boolean
+  error: string
+  user: string
+}
+
+export interface MemoryUsageOutJson {
+  ok: boolean
+  error: string
+  used: number
+  cap: number
+}
+
+export interface MemoryCheckOutJson {
+  ok: boolean
+  error: string
+  used: number
+  cap: number
+}
+
+export interface MemoryActionJson {
+  valid: boolean
+  action: string
+  scope: string
+  text: string
+  user: string | null
+  by: string | null
+  index: number | null
+}
+
+export interface WorkspaceRevisionResultJson {
+  ok: boolean
+  error: string
+  bindingID: string
+  base: string
+  commit: string
+  tree: string
+  remoteHead: string | null
+}
+
+export interface ReviewChangesResultJson {
+  ok: boolean
+  error: string
+  base: string
+  commit: string
+  tree: string
+  totalFiles: number
+  files: { path: string; status: string; category: string }[]
+}

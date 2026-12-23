@@ -1,0 +1,42 @@
+namespace aboiteau.backend
+
+// Legacy alarm migration record guard from src/conversation/job-state.ts.
+
+pub fn is_fresh_legacy_alarm_migration_cursor(root: std.json.Cursor) -> bool {
+    if (root.kind() ?? .Null) != .Object { return false }
+    if cursor_field_count(root) != 4 { return false }
+    match cursor_field(root, "version") {
+        .Some(v) => if (cursor_as_number(v) ?? 0.0) != 1.0 { return false },
+        .None => { return false }
+    }
+    match cursor_field(root, "dueAt") {
+        .Some(v) => if !((v.kind() ?? .Null) is .Null) { return false },
+        .None => { return false }
+    }
+    match cursor_field(root, "scheduled") {
+        .Some(v) => {
+            let ok = match v.kind() ?? .Null {
+                .Bool => !(v.as_bool() ?? true),
+                _ => false,
+            }
+            if !ok { return false }
+        },
+        .None => { return false }
+    }
+    match cursor_field(root, "consumed") {
+        .Some(v) => {
+            let ok = match v.kind() ?? .Null {
+                .Bool => v.as_bool() ?? false,
+                _ => false,
+            }
+            if !ok { return false }
+        },
+        .None => { return false }
+    }
+    true
+}
+
+@export("is_fresh_legacy_alarm_migration")
+pub fn wasm_is_fresh_legacy_alarm_migration(input: [u8]) -> bool {
+    is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(input))
+}

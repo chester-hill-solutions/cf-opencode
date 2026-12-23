@@ -1,0 +1,150 @@
+namespace aboiteau.backend
+
+// Changed-file listing validation from src/workspace-review-changes.ts.
+
+pub const WORKSPACE_CHANGE_LIMIT: u64 = 100
+pub const UNAVAILABLE_ERROR: str = "Changed files are unavailable."
+pub const MISMATCH_ERROR: str = "Changed files do not match the reviewed revision."
+pub const REVISION_ERROR: str = "A patch requires the full reviewed base, commit and tree IDs."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChangedFileOut {
+    path: str
+    status: str
+    category: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReviewChangesOut {
+    ok: bool
+    error: str
+    base: str
+    commit: str
+    tree: str
+    totalFiles: f64
+    files: Vec<ChangedFileOut>
+}
+
+/// /^[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/ test on one character.
+pub fn is_hidden_codepoint(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+pub fn is_hidden_path_text(path: str) -> bool {
+    let at: u64 = 0
+    while at < path.len() {
+        let decoded = std.text.decode_char(path, at)
+        if is_hidden_codepoint(decoded.c) { return true }
+        at += decoded.len
+    }
+    false
+}
+
+priv fn changes_failed(message: str) -> ReviewChangesOut {
+    ReviewChangesOut { ok: false, error: message.clone(), base: "", commit: "", tree: "", totalFiles: 0.0, files: [] }
+}
+
+@derive(std.Json)
+pub struct ReviewChangesInput {
+    value: std.json.Value = .Null
+    expected: std.json.Value = .Null
+}
+
+pub fn parse_review_changes_value(input: ReviewChangesInput) -> ReviewChangesOut {
+    if !(input.value.is_object()) { return changes_failed(UNAVAILABLE_ERROR) }
+    if !(input.expected.is_object()) { return changes_failed(UNAVAILABLE_ERROR) }
+    let value_text = std.json.encode<std.json.Value>(input.value)
+    let value_cursor = std.json.Cursor.new(std.bytes.of_str(value_text))
+    let expected_text = std.json.encode<std.json.Value>(input.expected)
+    let expected_cursor = std.json.Cursor.new(std.bytes.of_str(expected_text))
+    let revision_field = match cursor_field(value_cursor, "revision") {
+        .Some(v) => match v.kind() ?? .Null {
+            .Object => v,
+            _ => { return changes_failed(UNAVAILABLE_ERROR) }
+        },
+        .None => { return changes_failed(UNAVAILABLE_ERROR) }
+    }
+    let base = cursor_string(revision_field, "base")
+    let commit = cursor_string(revision_field, "commit")
+    let tree = cursor_string(revision_field, "tree")
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return changes_failed(REVISION_ERROR) }
+    }
+    let expected_base = cursor_string(expected_cursor, "base") ?? ""
+    let expected_commit = cursor_string(expected_cursor, "commit") ?? ""
+    let expected_tree = cursor_string(expected_cursor, "tree") ?? ""
+    if revision.base != expected_base || revision.commit != expected_commit || revision.tree != expected_tree {
+        return changes_failed(MISMATCH_ERROR)
+    }
+    let total_files: f64 = match cursor_number(value_cursor, "totalFiles") {
+        .Some(v) => v,
+        .None => { return changes_failed(MISMATCH_ERROR) }
+    }
+    if !std.f64.is_finite(total_files) || std.f64.floor(total_files) != total_files || total_files < 0.0 || total_files > 9_007_199_254_740_991.0 {
+        return changes_failed(MISMATCH_ERROR)
+    }
+    let files_cursor = match cursor_field(value_cursor, "files") {
+        .Some(v) => v,
+        .None => { return changes_failed(MISMATCH_ERROR) }
+    }
+    if (files_cursor.kind() ?? .Null) != .Array { return changes_failed(MISMATCH_ERROR) }
+    let file_count: u64 = 0
+    let counter: std.json.Cursor = files_cursor
+    loop {
+        let item = counter.next_elem() ?? .None
+        if item is .None { break }
+        file_count += 1
+    }
+    let expected_count: u64 = if total_files < WORKSPACE_CHANGE_LIMIT.to_f64() { total_files.to_u64() } else { WORKSPACE_CHANGE_LIMIT }
+    if file_count != expected_count { return changes_failed(MISMATCH_ERROR) }
+    let files: Vec<ChangedFileOut> = []
+    let iter: std.json.Cursor = files_cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if (item.kind() ?? .Null) != .Object { return changes_failed(UNAVAILABLE_ERROR) }
+        let path = match cursor_string(item, "path") {
+            .Some(v) => v,
+            .None => { return changes_failed(UNAVAILABLE_ERROR) }
+        }
+        if path.len() == 0 || is_hidden_path_text(path) { return changes_failed(UNAVAILABLE_ERROR) }
+        let status = cursor_string(item, "status") ?? ""
+        if status != "added" && status != "modified" && status != "deleted" && status != "type_changed" {
+            return changes_failed(UNAVAILABLE_ERROR)
+        }
+        let category = cursor_string(item, "category") ?? ""
+        if category != "test" && category != "configuration" && category != "other" {
+            return changes_failed(UNAVAILABLE_ERROR)
+        }
+        files.push(ChangedFileOut { path, status, category })
+    }
+    ReviewChangesOut {
+        ok: true,
+        error: "",
+        base: revision.base,
+        commit: revision.commit,
+        tree: revision.tree,
+        totalFiles: total_files,
+        files,
+    }
+}
+
+@export("parse_workspace_review_changes")
+pub fn wasm_parse_workspace_review_changes(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ReviewChangesInput = try { std.json.decode_bytes<ReviewChangesInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = parse_review_changes_value(parsed)
+    write_text(std.json.encode<ReviewChangesOut>(result), mut out)
+}
+
+@export("is_hidden_path_character")
+pub fn wasm_is_hidden_path_character(input: [u8]) -> bool {
+    let text = match read_text(input) { .Some(v) => v, .None => { return false } }
+    if text.len() == 0 { return false }
+    let decoded = std.text.decode_char(text, 0)
+    is_hidden_codepoint(decoded.c)
+}

@@ -1,5 +1,23 @@
-/** Portable conversation job vocabulary and dispatch metadata. This module has no runtime dependencies. */
-export type ConversationJobKind = keyof typeof JOBS
+/** Portable conversation job vocabulary and dispatch metadata. Tables and decisions run in blood/backend/job_descriptors.blood. */
+import { backend } from "../blood/backend"
+
+type JobFunctionByKind = {
+  "turn:observe": "turnObserve"
+  "admission:retry": "admissionRetry"
+  "checkpoint:retry": "checkpointRetry"
+  "recovery:wake": "recoveryWake"
+  "legacy:bootstrap": "legacyBootstrap"
+  "lease:renew": "leaseRenew"
+  "container:idle": "idleClose"
+  "check:notify": "checkNotify"
+  "reply:deliver": "replyDeliver"
+  "workspace:sync": "workspaceSync"
+  "automation:run": "automationRun"
+  "github-review:run": "githubReviewRun"
+  "harness-feedback:verify": "harnessFeedbackVerify"
+}
+
+export type ConversationJobKind = keyof JobFunctionByKind
 
 export interface ConversationJobPayload {
   idleID?: string
@@ -25,79 +43,48 @@ interface ConversationJobIntent {
   payload: unknown
 }
 
-const JOBS = {
-  "turn:observe": { id: "turn:observe", fn: "turnObserve" },
-  "admission:retry": { id: "admission:retry", fn: "admissionRetry" },
-  "checkpoint:retry": { id: "checkpoint:retry", fn: "checkpointRetry" },
-  "recovery:wake": { id: "recovery:wake", fn: "recoveryWake" },
-  "legacy:bootstrap": { id: "legacy:bootstrap", fn: "legacyBootstrap" },
-  "lease:renew": { id: "lease:renew", fn: "leaseRenew" },
-  "container:idle": { id: "container:idle", fn: "idleClose" },
-  "check:notify": { id: "check:notify", fn: "checkNotify" },
-  "reply:deliver": { id: "reply:deliver", fn: "replyDeliver" },
-  "workspace:sync": { id: "workspace:sync", fn: "workspaceSync" },
-  "automation:run": { id: "automation:run", fn: "automationRun" },
-  "github-review:run": { id: "github-review:run", fn: "githubReviewRun" },
-  "harness-feedback:verify": { id: "harness-feedback:verify", fn: "harnessFeedbackVerify" },
-} as const
-
-const KIND_BY_FUNCTION = new Map<string, ConversationJobKind>(
-  Object.values(JOBS).map(({ id, fn }) => [fn, id]),
-)
-
-const OWNER_FIELDS = [
-  "idleID", "epoch", "claimID", "admissionID", "queueID", "reservationID", "reservationDate",
-  "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
-] as const
-
-export function conversationJobDescriptor(kind: ConversationJobKind) {
-  return JOBS[kind]
+export function conversationJobDescriptor<K extends ConversationJobKind>(
+  kind: K,
+): { id: K; fn: JobFunctionByKind[K] } {
+  const descriptor = backend.jobDescriptor(kind)
+  if (descriptor === undefined) throw new Error(`Unknown conversation job kind: ${kind}`)
+  return { id: kind, fn: descriptor.fn as JobFunctionByKind[K] }
 }
 
 /** Unknown handlers stay unclaimed so adapters can safely ignore stale SDK jobs. */
 export function conversationJobKindForFunction(fn: string): ConversationJobKind | undefined {
-  return KIND_BY_FUNCTION.get(fn)
+  return backend.jobKindForFunction(fn) as ConversationJobKind | undefined
+}
+
+function assign<K extends keyof ConversationJobPayload>(
+  target: ConversationJobPayload,
+  key: K,
+  value: ConversationJobPayload[K] | null,
+): void {
+  if (value !== null) target[key] = value
 }
 
 export function parseConversationJobPayload(value: unknown): ConversationJobPayload {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {}
-  const raw = value as Record<string, unknown>
-  return {
-    ...parseOwnerPayload(raw),
-    ...parseAutomationPayload(raw),
-    ...(validEpoch(raw.dueAt) ? { dueAt: raw.dueAt } : {}),
-    ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
-  }
-}
-
-function parseOwnerPayload(raw: Record<string, unknown>): Pick<ConversationJobPayload,
-  "idleID" | "epoch" | "claimID" | "admissionID" | "queueID" | "reservationID" | "reservationDate" | "sessionID" | "runtimeGeneration"> {
-  return {
-    ...(validEpoch(raw.epoch) ? { epoch: raw.epoch } : {}),
-    ...(typeof raw.idleID === "string" ? { idleID: raw.idleID } : {}),
-    ...(typeof raw.claimID === "string" ? { claimID: raw.claimID } : {}),
-    ...(typeof raw.admissionID === "string" ? { admissionID: raw.admissionID } : {}),
-    ...(typeof raw.queueID === "string" ? { queueID: raw.queueID } : {}),
-    ...(typeof raw.reservationID === "string" ? { reservationID: raw.reservationID } : {}),
-    ...(typeof raw.reservationDate === "string" ? { reservationDate: raw.reservationDate } : {}),
-    ...(typeof raw.sessionID === "string" ? { sessionID: raw.sessionID } : {}),
-    ...(typeof raw.runtimeGeneration === "string" ? { runtimeGeneration: raw.runtimeGeneration } : {}),
-  }
-}
-
-function parseAutomationPayload(raw: Record<string, unknown>): Pick<ConversationJobPayload, "automationRuleID" | "automationRevision"> {
-  return {
-    ...(typeof raw.automationRuleID === "string" ? { automationRuleID: raw.automationRuleID } : {}),
-    ...(validEpoch(raw.automationRevision) ? { automationRevision: raw.automationRevision } : {}),
-  }
-}
-
-function validEpoch(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+  const result = backend.parseJobPayload(value)
+  const payload: ConversationJobPayload = {}
+  assign(payload, "epoch", result.epoch)
+  assign(payload, "idleID", result.idleID)
+  assign(payload, "claimID", result.claimID)
+  assign(payload, "admissionID", result.admissionID)
+  assign(payload, "queueID", result.queueID)
+  assign(payload, "reservationID", result.reservationID)
+  assign(payload, "reservationDate", result.reservationDate)
+  assign(payload, "sessionID", result.sessionID)
+  assign(payload, "runtimeGeneration", result.runtimeGeneration)
+  assign(payload, "automationRuleID", result.automationRuleID)
+  assign(payload, "automationRevision", result.automationRevision)
+  assign(payload, "dueAt", result.dueAt)
+  assign(payload, "reason", result.reason)
+  return payload
 }
 
 export function sameConversationJobOwner(left: ConversationJobPayload, right: ConversationJobPayload): boolean {
-  return OWNER_FIELDS.every(field => left[field] === right[field])
+  return backend.sameJobOwner(left, right)
 }
 
 /** Preserve the nearest future wake only while its function and owner still match. */
@@ -106,6 +93,5 @@ export function coalescedConversationJobTime(
   next: { fn: string; time: number; payload: ConversationJobPayload },
   now: number,
 ): number {
-  const sameOwner = prior?.fn === next.fn && sameConversationJobOwner(parseConversationJobPayload(prior.payload), next.payload)
-  return sameOwner && prior.time > now ? Math.min(prior.time, next.time) : next.time
+  return backend.coalescedJobTime(prior, next, now)
 }

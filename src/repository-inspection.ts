@@ -1,3 +1,9 @@
+/**
+ * Repository inspection request parsing. Path safety and the permission
+ * summary check run in blood/backend/repository_inspection.blood.
+ */
+import { backend } from "./blood/backend.js"
+
 export const REPOSITORY_INSPECTION = "repository_inspection"
 export const ALLOW_REPOSITORY_INSPECTION = "allow_repository_inspection"
 export const USE_REPOSITORY_TOOLS = "use_repository_tools"
@@ -5,15 +11,7 @@ export const REPOSITORY_INSPECTION_OPERATIONS = ["read", "list", "search"] as co
 export type RepositoryInspectionOperation = typeof REPOSITORY_INSPECTION_OPERATIONS[number]
 
 export function repositoryInspectionPath(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value || value.length > 512 || /[\\\p{Cc}\p{Cf}]/u.test(value)) return undefined
-  if (value === ".") return value
-  const parts = value.split("/")
-  if (parts.some(protectedPart)) return undefined
-  return value
-}
-
-function protectedPart(part: string): boolean {
-  return !part || part === "." || part === ".." || /^(?:\.git|\.ssh|\.stow|\.state|node_modules)$/i.test(part) || /^\.env/i.test(part)
+  return backend.repositoryInspectionPath(value)
 }
 
 export interface RepositoryPermissionSummary {
@@ -40,9 +38,13 @@ export interface RepositoryInspectionGrant {
   uses: RepositoryInspectionUse[]
 }
 
+function inspectionOperation(value: string): RepositoryInspectionOperation | undefined {
+  return value === "read" || value === "list" || value === "search" ? value : undefined
+}
+
 export function repositoryInspectionRequest(request: RepositoryPermissionSummary) {
-  if (request.action !== REPOSITORY_INSPECTION || request.resources.length !== 1) return undefined
-  const path = repositoryInspectionPath(request.resources[0])
-  const operation = REPOSITORY_INSPECTION_OPERATIONS.find(item => item === request.metadata?.operation)
-  return path && operation ? { path, operation } : undefined
+  const result = backend.repositoryInspectionRequest(request)
+  if (!result.ok) return undefined
+  const operation = inspectionOperation(result.operation)
+  return operation === undefined ? undefined : { path: result.path, operation }
 }

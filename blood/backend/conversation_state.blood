@@ -1,0 +1,45 @@
+namespace aboiteau.backend
+
+// Conversation phase transition rule from src/conversation-state.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AllowedFromOut {
+    idle: Vec<str>
+    admitting: Vec<str>
+    running: Vec<str>
+    settling: Vec<str>
+    queued: Vec<str>
+}
+
+pub fn allowed_from_value() -> AllowedFromOut {
+    AllowedFromOut {
+        idle: ["idle", "admitting", "running", "settling", "queued"],
+        admitting: ["idle", "queued"],
+        running: ["admitting", "queued", "running"],
+        settling: ["running", "admitting"],
+        queued: ["idle", "admitting"],
+    }
+}
+
+pub fn can_transition(from: str, to: str) -> bool {
+    if to == "idle" {
+        return from == "idle" || from == "admitting" || from == "running" || from == "settling" || from == "queued"
+    }
+    if to == "admitting" { return from == "idle" || from == "queued" }
+    if to == "running" { return from == "admitting" || from == "queued" || from == "running" }
+    if to == "settling" { return from == "running" || from == "admitting" }
+    if to == "queued" { return from == "idle" || from == "admitting" }
+    false
+}
+
+@export("allowed_from")
+pub fn wasm_allowed_from(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<AllowedFromOut>(allowed_from_value()), mut out)
+}
+
+@export("can_transition")
+pub fn wasm_can_transition(from: [u8], to: [u8]) -> bool {
+    let from_text = match read_text(from) { .Some(v) => v, .None => { return false } }
+    let to_text = match read_text(to) { .Some(v) => v, .None => { return false } }
+    can_transition(from_text, to_text)
+}

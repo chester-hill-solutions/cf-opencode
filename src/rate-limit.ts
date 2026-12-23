@@ -1,3 +1,5 @@
+import { backend } from "./blood/backend"
+
 /**
  * HTTP rate limiting for the admin API.
  *
@@ -18,12 +20,11 @@ export const RATE_LIMIT_WINDOW_SECONDS = 60
 
 /** Cloudflare's authoritative client IP, with local-dev fallbacks. */
 export function clientKey(request: Request): string {
-  const direct = request.headers.get("cf-connecting-ip")
-  if (direct) return direct
-  const real = request.headers.get("x-real-ip")
-  if (real) return real
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-  return forwarded || "unknown"
+  return backend.clientKey(
+    request.headers.get("cf-connecting-ip") ?? "",
+    request.headers.get("x-real-ip") ?? "",
+    request.headers.get("x-forwarded-for") ?? "",
+  )
 }
 
 export function rateLimitExceeded(): Response {

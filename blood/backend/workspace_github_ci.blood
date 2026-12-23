@@ -1,0 +1,13 @@
+namespace aboiteau.backend
+
+// Workspace GitHub CI helpers from src/workspace-github-ci.ts.
+
+pub fn github_ci_run_url(repository: str, run_id: f64, attempt: f64) -> str {
+    "${repository}/actions/runs/${format_number(run_id)}/attempts/${format_number(attempt)}"
+}
+
+@export("workspace_github_ci_run_url")
+pub fn wasm_workspace_github_ci_run_url(repository: [u8], run_id: f64, attempt: f64, mut out: [u8]) -> i32 {
+    let text = match read_text(repository) { .Some(v) => v, .None => { return -2 } }
+    write_text(github_ci_run_url(text, run_id, attempt), mut out)
+}

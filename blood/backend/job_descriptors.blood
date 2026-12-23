@@ -1,0 +1,273 @@
+namespace aboiteau.backend
+
+// Portable conversation job vocabulary and dispatch metadata from
+// src/conversation/job-descriptors.ts.
+
+pub const OWNER_FIELDS: [str; 11] = [
+    "idleID", "epoch", "claimID", "admissionID", "queueID", "reservationID", "reservationDate",
+    "sessionID", "runtimeGeneration", "automationRuleID", "automationRevision",
+]
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct JobPayloadOut {
+    epoch: Option<f64> = .None
+    idleID: Option<str> = .None
+    claimID: Option<str> = .None
+    admissionID: Option<str> = .None
+    queueID: Option<str> = .None
+    reservationID: Option<str> = .None
+    reservationDate: Option<str> = .None
+    sessionID: Option<str> = .None
+    runtimeGeneration: Option<str> = .None
+    automationRuleID: Option<str> = .None
+    automationRevision: Option<f64> = .None
+    dueAt: Option<f64> = .None
+    reason: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct PriorJobInput {
+    @std.Json(rename: "fn") fn_name: str
+    time: f64
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct NextJobInput {
+    @std.Json(rename: "fn") fn_name: str
+    time: f64
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct CoalesceInput {
+    prior: Option<PriorJobInput> = .None
+    next: NextJobInput
+    now: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct JobDescriptorOut {
+    id: str
+    @std.Json(rename: "fn") fn_name: str
+}
+
+priv fn empty_payload() -> JobPayloadOut {
+    JobPayloadOut {
+        epoch: .None, idleID: .None, claimID: .None, admissionID: .None, queueID: .None,
+        reservationID: .None, reservationDate: .None, sessionID: .None, runtimeGeneration: .None,
+        automationRuleID: .None, automationRevision: .None, dueAt: .None, reason: .None,
+    }
+}
+
+priv fn nonnegative_safe_integer(cursor: std.json.Cursor) -> Option<f64> {
+    match cursor_safe_integer(cursor) {
+        .Some(n) => if n >= 0.0 { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn safe_int_field(cursor: std.json.Cursor, key: str) -> Option<f64> {
+    match cursor_field(cursor, key) {
+        .Some(v) => nonnegative_safe_integer(v),
+        .None => .None,
+    }
+}
+
+/// Keep only supported payload fields and validate time fences.
+pub fn payload_from_cursor(root: std.json.Cursor) -> JobPayloadOut {
+    if (root.kind() ?? .Null) != .Object { return empty_payload() }
+    JobPayloadOut {
+        epoch: safe_int_field(root, "epoch"),
+        idleID: cursor_string(root, "idleID"),
+        claimID: cursor_string(root, "claimID"),
+        admissionID: cursor_string(root, "admissionID"),
+        queueID: cursor_string(root, "queueID"),
+        reservationID: cursor_string(root, "reservationID"),
+        reservationDate: cursor_string(root, "reservationDate"),
+        sessionID: cursor_string(root, "sessionID"),
+        runtimeGeneration: cursor_string(root, "runtimeGeneration"),
+        automationRuleID: cursor_string(root, "automationRuleID"),
+        automationRevision: safe_int_field(root, "automationRevision"),
+        dueAt: safe_int_field(root, "dueAt"),
+        reason: cursor_string(root, "reason"),
+    }
+}
+
+pub fn job_fn(kind: str) -> Option<str> {
+    if kind == "turn:observe" { return .Some("turnObserve") }
+    if kind == "admission:retry" { return .Some("admissionRetry") }
+    if kind == "checkpoint:retry" { return .Some("checkpointRetry") }
+    if kind == "recovery:wake" { return .Some("recoveryWake") }
+    if kind == "legacy:bootstrap" { return .Some("legacyBootstrap") }
+    if kind == "lease:renew" { return .Some("leaseRenew") }
+    if kind == "container:idle" { return .Some("idleClose") }
+    if kind == "check:notify" { return .Some("checkNotify") }
+    if kind == "reply:deliver" { return .Some("replyDeliver") }
+    if kind == "workspace:sync" { return .Some("workspaceSync") }
+    if kind == "automation:run" { return .Some("automationRun") }
+    if kind == "github-review:run" { return .Some("githubReviewRun") }
+    if kind == "harness-feedback:verify" { return .Some("harnessFeedbackVerify") }
+    .None
+}
+
+/// Unknown handlers stay unclaimed so adapters can safely ignore stale SDK jobs.
+pub fn job_kind_for_fn(fn_name: str) -> Option<str> {
+    if fn_name == "turnObserve" { return .Some("turn:observe") }
+    if fn_name == "admissionRetry" { return .Some("admission:retry") }
+    if fn_name == "checkpointRetry" { return .Some("checkpoint:retry") }
+    if fn_name == "recoveryWake" { return .Some("recovery:wake") }
+    if fn_name == "legacyBootstrap" { return .Some("legacy:bootstrap") }
+    if fn_name == "leaseRenew" { return .Some("lease:renew") }
+    if fn_name == "idleClose" { return .Some("container:idle") }
+    if fn_name == "checkNotify" { return .Some("check:notify") }
+    if fn_name == "replyDeliver" { return .Some("reply:deliver") }
+    if fn_name == "workspaceSync" { return .Some("workspace:sync") }
+    if fn_name == "automationRun" { return .Some("automation:run") }
+    if fn_name == "githubReviewRun" { return .Some("github-review:run") }
+    if fn_name == "harnessFeedbackVerify" { return .Some("harness-feedback:verify") }
+    .None
+}
+
+pub fn conversation_job_descriptor_value(kind: str) -> Option<JobDescriptorOut> {
+    match job_fn(kind) {
+        .Some(fn_name) => .Some(JobDescriptorOut { id: kind.clone(), fn_name }),
+        .None => .None,
+    }
+}
+
+priv fn same_owner_cursors(left: std.json.Cursor, right: std.json.Cursor) -> bool {
+    for field_name in OWNER_FIELDS {
+        let left_value: Option<std.json.Cursor> = cursor_field(left, field_name)
+        let right_value: Option<std.json.Cursor> = cursor_field(right, field_name)
+        match left_value {
+            .None => match right_value {
+                .None => {},
+                .Some(_) => { return false }
+            },
+            .Some(a) => {
+                let b = match right_value {
+                    .Some(v) => v,
+                    .None => { return false }
+                }
+                let a_raw: [u8] = try { a.raw()? } catch { std.json.Bad { .. } => { return false } }
+                let b_raw: [u8] = try { b.raw()? } catch { std.json.Bad { .. } => { return false } }
+                if a_raw.len() != b_raw.len() { return false }
+                for k in 0..a_raw.len() {
+                    if a_raw[k] != b_raw[k] { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn string_matches(expected: Option<str>, right: std.json.Cursor, key: str) -> bool {
+    match expected {
+        .Some(value) => match cursor_string(right, key) {
+            .Some(found) => found == value,
+            .None => false,
+        },
+        .None => cursor_field(right, key).is_none(),
+    }
+}
+
+priv fn number_matches(expected: Option<f64>, right: std.json.Cursor, key: str) -> bool {
+    match expected {
+        .Some(value) => match cursor_field(right, key) {
+            .Some(cursor) => match cursor_as_number(cursor) {
+                .Some(n) => n == value,
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => cursor_field(right, key).is_none(),
+    }
+}
+
+priv fn same_owner_parsed_with_cursor(left: JobPayloadOut, right: std.json.Cursor) -> bool {
+    string_matches(left.idleID, right, "idleID") &&
+        number_matches(left.epoch, right, "epoch") &&
+        string_matches(left.claimID, right, "claimID") &&
+        string_matches(left.admissionID, right, "admissionID") &&
+        string_matches(left.queueID, right, "queueID") &&
+        string_matches(left.reservationID, right, "reservationID") &&
+        string_matches(left.reservationDate, right, "reservationDate") &&
+        string_matches(left.sessionID, right, "sessionID") &&
+        string_matches(left.runtimeGeneration, right, "runtimeGeneration") &&
+        string_matches(left.automationRuleID, right, "automationRuleID") &&
+        number_matches(left.automationRevision, right, "automationRevision")
+}
+
+/// Preserve the nearest future wake only while its function and owner still match.
+pub fn coalesced_time_value(input: CoalesceInput) -> f64 {
+    let prior = match input.prior {
+        .Some(v) => v,
+        .None => { return input.next.time }
+    }
+    if prior.fn_name != input.next.fn_name { return input.next.time }
+    let prior_payload_text = std.json.encode<std.json.Value>(prior.payload)
+    let prior_bytes = std.bytes.of_str(prior_payload_text)
+    let prior_parsed = payload_from_cursor(std.json.Cursor.new(prior_bytes))
+    let next_text = std.json.encode<std.json.Value>(input.next.payload)
+    let next_bytes = std.bytes.of_str(next_text)
+    if !same_owner_parsed_with_cursor(prior_parsed, std.json.Cursor.new(next_bytes)) {
+        return input.next.time
+    }
+    if prior.time > input.now {
+        if prior.time < input.next.time { prior.time } else { input.next.time }
+    } else {
+        input.next.time
+    }
+}
+
+@export("job_descriptor")
+pub fn wasm_job_descriptor(kind: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(kind) { .Some(v) => v, .None => { return -2 } }
+    let descriptor = match conversation_job_descriptor_value(text) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<JobDescriptorOut>(descriptor), mut out)
+}
+
+@export("job_kind_for_function")
+pub fn wasm_job_kind_for_function(fn_name: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(fn_name) { .Some(v) => v, .None => { return -2 } }
+    let kind = match job_kind_for_fn(text) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(kind, mut out)
+}
+
+@export("parse_job_payload")
+pub fn wasm_parse_job_payload(input: [u8], mut out: [u8]) -> i32 {
+    let root = std.json.Cursor.new(input)
+    let result = payload_from_cursor(root)
+    write_text(std.json.encode<JobPayloadOut>(result), mut out)
+}
+
+@export("same_job_owner")
+pub fn wasm_same_job_owner(input: [u8]) -> bool {
+    let root = std.json.Cursor.new(input)
+    let first_option: Option<std.json.Cursor> = try { .Some(root.index(0)?) } catch { std.json.Bad { .. } => .None }
+    let second_option: Option<std.json.Cursor> = try { .Some(root.index(1)?) } catch { std.json.Bad { .. } => .None }
+    let first = match first_option {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let second = match second_option {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    same_owner_cursors(first, second)
+}
+
+@export("coalesced_job_time")
+pub fn wasm_coalesced_job_time(input: [u8]) -> f64 {
+    let parsed: CoalesceInput = try { std.json.decode_bytes<CoalesceInput>(input)? } catch {
+        std.json.Bad { .. } => { return std.f64.NAN }
+    }
+    coalesced_time_value(parsed)
+}

@@ -1,4 +1,6 @@
-/** Durable marker separating embedded sessions from legacy task-VM sessions. */
+/** Durable marker separating embedded sessions from legacy task-VM sessions. Marker validation runs in blood/backend/session_owner.blood. */
+import { backend } from "../blood/backend"
+
 export const SESSION_OWNER_KEY = "conversation:session-owner"
 const EMBEDDED_MARKER = { schemaVersion: 1, owner: "embedded" } as const
 
@@ -28,7 +30,7 @@ export async function verifySessionOwner(
   await storage.transaction(async txn => {
     const marker: unknown = await txn.get(SESSION_OWNER_KEY)
     if (marker !== undefined) {
-      if (!isEmbeddedMarker(marker)) throw new SessionOwnerError("Conversation session owner marker is malformed or unsupported")
+      if (!backend.isEmbeddedMarker(marker)) throw new SessionOwnerError("Conversation session owner marker is malformed or unsupported")
       if (!embedded) throw new SessionOwnerError("Embedded Conversation state cannot be opened by the native session host")
       return
     }
@@ -40,12 +42,6 @@ export async function verifySessionOwner(
   })
 }
 
-function isEmbeddedMarker(value: unknown): value is SessionOwnerMarker {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
-  const marker = value as Record<string, unknown>
-  return Object.keys(marker).length === 2 && marker.schemaVersion === 1 && marker.owner === "embedded"
-}
-
 export function isEmbeddedSessionOwnerMetadata(key: string, value: unknown): boolean {
-  return key === SESSION_OWNER_KEY && isEmbeddedMarker(value)
+  return backend.isEmbeddedSessionOwnerMetadata(key, value)
 }

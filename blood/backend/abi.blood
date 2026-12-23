@@ -153,3 +153,73 @@ pub fn cursor_only_fields(object: std.json.Cursor, allowed: [str]) -> bool {
     }
     true
 }
+
+/// Decode a JSON document that must be a string, else None.
+pub fn json_string_value(input: [u8]) -> Option<str> {
+    let cursor = std.json.Cursor.new(input)
+    let kind: std.json.Kind = try { cursor.kind()? } catch { std.json.Bad { .. } => { return .None } }
+    if kind != .Str { return .None }
+    try { .Some(cursor.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Trim JavaScript whitespace from both ends of UTF-8 text.
+pub fn trim_js(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let found: bool = false
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !is_js_whitespace(decoded.c) {
+            if !found {
+                start = at
+                found = true
+            }
+            end = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if !found { return "" }
+    text[start..end].clone()
+}
+
+/// Append UTF-8 bytes to an output buffer; -1 when too small.
+pub fn write_bytes(bytes: [u8], mut out: [u8]) -> i32 {
+    if bytes.len() > out.len() { return -1 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i32()
+}
+
+/// Number of members in a JSON object cursor (0 for non-objects or malformed input).
+pub fn cursor_field_count(cursor: std.json.Cursor) -> u64 {
+    let iter: std.json.Cursor = cursor
+    let count: u64 = 0
+    loop {
+        let _field = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        count += 1
+    }
+    count
+}
+
+/// Decode a cursor as a JSON safe integer (|n| <= 2^53 - 1).
+pub fn cursor_safe_integer(cursor: std.json.Cursor) -> Option<f64> {
+    if (cursor.kind() ?? .Null) != .Number { return .None }
+    let parsed: Option<f64> = try { .Some(cursor.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    let value = match parsed {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if std.f64.is_finite(value) && std.f64.floor(value) == value && std.f64.abs(value) <= 9_007_199_254_740_991.0 {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+/// ASCII word character as JavaScript \b uses it.
+pub fn is_ascii_word_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}

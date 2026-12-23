@@ -1,0 +1,26 @@
+namespace aboiteau.backend
+
+// Client key selection from src/rate-limit.ts.
+
+/// Cloudflare's authoritative client IP, with local-dev fallbacks.
+pub fn client_key_value(direct: str, real: str, forwarded: str) -> str {
+    if direct.len() > 0 { return direct.clone() }
+    if real.len() > 0 { return real.clone() }
+    let end: u64 = forwarded.len()
+    for i in 0..forwarded.len() {
+        if forwarded.byte(i) == ',' {
+            end = i
+            break
+        }
+    }
+    let first = trim_js(forwarded[0..end])
+    if first.len() > 0 { first } else { "unknown" }
+}
+
+@export("rate_limit_client_key")
+pub fn wasm_rate_limit_client_key(direct: [u8], real: [u8], forwarded: [u8], mut out: [u8]) -> i32 {
+    let direct_text = match read_text(direct) { .Some(v) => v, .None => { return -2 } }
+    let real_text = match read_text(real) { .Some(v) => v, .None => { return -2 } }
+    let forwarded_text = match read_text(forwarded) { .Some(v) => v, .None => { return -2 } }
+    write_text(client_key_value(direct_text, real_text, forwarded_text), mut out)
+}

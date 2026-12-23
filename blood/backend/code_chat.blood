@@ -1,0 +1,226 @@
+namespace aboiteau.backend
+
+// Code-chat comment conversion and channel classification from src/code-chat.ts.
+
+pub const MAX_MESSAGE_CHARS: u64 = 3500
+
+/// Remove /<!--[\s\S]*?-->\n?/g.
+priv fn strip_comments(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < text.len() {
+        if i + 4 <= text.len() && text.byte(i) == '<' && text.byte(i + 1) == '!' &&
+            text.byte(i + 2) == '-' && text.byte(i + 3) == '-' {
+            let close: i64 = -1
+            let j: u64 = i + 4
+            while j + 3 <= text.len() {
+                if text.byte(j) == '-' && text.byte(j + 1) == '-' && text.byte(j + 2) == '>' {
+                    close = j.to_i64()
+                    break
+                }
+                j += 1
+            }
+            if close >= 0 {
+                out.push(text[last..i].clone())
+                let after = close.to_u64() + 3
+                if after < text.len() && text.byte(after) == '\n' { after += 1 }
+                i = after
+                last = after
+                continue
+            }
+        }
+        i += 1
+    }
+    if last < text.len() { out.push(text[last..text.len()].clone()) }
+    out
+}
+
+/// Apply ^### (.+)$ then ^## (.+)$ per line, preserving line endings.
+priv fn transform_headings(text: str) -> str {
+    let out: str = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let line = lines[i].clone()
+        let has_cr = line.len() > 0 && line.byte(line.len() - 1) == '\r'
+        let body_len: u64 = if has_cr { line.len() - 1 } else { line.len() }
+        let body = line[0..body_len]
+        let transformed: str = if body.starts_with("### ") && body.len() > 4 {
+            "*${body[4..body.len()]}*"
+        } else if body.starts_with("## ") && body.len() > 3 {
+            "*${body[3..body.len()]}*"
+        } else {
+            body.clone()
+        }
+        out.push(transformed)
+        if has_cr { out.push("\r") }
+    }
+    out
+}
+
+/// Apply /\*\*(.+?)\*\*/g to one line (dot does not cross newlines).
+priv fn transform_bold_line(line: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i + 1 < line.len() {
+        if line.byte(i) == '*' && line.byte(i + 1) == '*' {
+            let close: i64 = -1
+            let j: u64 = i + 3
+            while j + 1 < line.len() {
+                if line.byte(j) == '*' && line.byte(j + 1) == '*' {
+                    close = j.to_i64()
+                    break
+                }
+                j += 1
+            }
+            if close >= 0 {
+                out.push(line[last..i].clone())
+                out.push("*")
+                out.push(line[i + 2..close.to_u64()].clone())
+                out.push("*")
+                i = close.to_u64() + 2
+                last = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(line[last..line.len()].clone())
+    out
+}
+
+priv fn is_link_url_break(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+/// Apply /\[([^\]]+)\]\(([^)\s]+)\)/g over the whole text.
+priv fn transform_links(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' {
+            let close: i64 = -1
+            let j: u64 = i + 1
+            while j < text.len() {
+                if text.byte(j) == ']' {
+                    close = j.to_i64()
+                    break
+                }
+                j += 1
+            }
+            if close > 0 && close.to_u64() > i + 1 {
+                let open_paren = close.to_u64() + 1
+                if open_paren < text.len() && text.byte(open_paren) == '(' {
+                    let k: u64 = open_paren + 1
+                    let valid: bool = k < text.len()
+                    while k < text.len() {
+                        let c = text.byte(k)
+                        if c == ')' { break }
+                        if is_link_url_break(c) {
+                            valid = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if valid && k < text.len() && text.byte(k) == ')' && k > open_paren + 1 {
+                        out.push(text[last..i].clone())
+                        out.push("<")
+                        out.push(text[open_paren + 1..k].clone())
+                        out.push("|")
+                        out.push(text[i + 1..close.to_u64()].clone())
+                        out.push(">")
+                        i = k + 1
+                        last = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(text[last..text.len()].clone())
+    out
+}
+
+/// Turn the GitHub comment into Slack mrkdwn: headings, bold, links and trimmed.
+pub fn code_chat_text(comment: str) -> str {
+    let without_comments = strip_comments(comment)
+    let with_headings = transform_headings(without_comments)
+    let lines = with_headings.split("\n")
+    let bolded: str = ""
+    for i in 0..lines.len() {
+        if i > 0 { bolded.push("\n") }
+        bolded.push(transform_bold_line(lines[i]))
+    }
+    trim_js(transform_links(bolded))
+}
+
+/// Keep the Slack message within 3500 UTF-16 code units, ending with an ellipsis.
+pub fn truncate_message(text: str) -> str {
+    if utf16_length(text) <= MAX_MESSAGE_CHARS { return text.clone() }
+    let limit: u64 = MAX_MESSAGE_CHARS - 1
+    let units: u64 = 0
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
+        if units + width > limit { break }
+        units += width
+        at += decoded.len
+        end = at
+    }
+    "${text[0..end]}…"
+}
+
+/// 0 = malformed channel, 1 = channel id, 2 = channel name to resolve.
+pub fn code_chat_channel_kind(configured: str) -> i32 {
+    // CHANNEL_ID = /^[CG][A-Z0-9]{6,}$/
+    let is_id: bool = configured.len() >= 7 &&
+        (configured.byte(0) == 'C' || configured.byte(0) == 'G')
+    if is_id {
+        for i in 1..configured.len() {
+            let c = configured.byte(i)
+            if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                is_id = false
+                break
+            }
+        }
+    }
+    if is_id { return 1 }
+    // CHANNEL_NAME = /^[a-z0-9][a-z0-9._-]{0,79}$/
+    let is_name: bool = configured.len() >= 1 && configured.len() <= 80
+    if is_name {
+        for i in 0..configured.len() {
+            let c = configured.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                (i > 0 && (c == '.' || c == '_' || c == '-'))
+            if !ok {
+                is_name = false
+                break
+            }
+        }
+    }
+    if is_name { 2 } else { 0 }
+}
+
+@export("code_chat_text")
+pub fn wasm_code_chat_text(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(code_chat_text(text), mut out)
+}
+
+@export("truncate_message")
+pub fn wasm_truncate_message(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(truncate_message(text), mut out)
+}
+
+@export("code_chat_channel_kind")
+pub fn wasm_code_chat_channel_kind(input: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return 0 } }
+    code_chat_channel_kind(text)
+}

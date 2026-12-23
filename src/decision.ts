@@ -6,7 +6,11 @@
  * probabilities, so no prose is parsed and no JSON schema is negotiated. The
  * System One wire format is the one TypeSafe and the OpenCode Console speak; an
  * OpenAI Decisions adapter implements the same port when one is wired up.
+ *
+ * Envelope validation, memory verdicts and the rules marker run in
+ * blood/backend/decision.blood.
  */
+import { backend } from "./blood/backend"
 
 export type DecisionQuestion =
   | { type: "noul"; instructions: string; criteria?: { true?: string; false?: string } }
@@ -70,44 +74,28 @@ export function systemOneDecision(config: SystemOneConfig): DecisionPort {
 
 /** Validate the envelope; an unrecognised answer is absent, never interpreted. */
 export function parseSystemOne(body: unknown): DecisionResult {
-  if (!object(body)) throw new DecisionUnavailable("decision response was not an object")
-  const usage = object(body.usage) ? body.usage : undefined
-  const model = typeof body.model === "string" ? body.model : undefined
-  const inputTokens = typeof usage?.input_tokens === "number" && Number.isFinite(usage.input_tokens) ? usage.input_tokens : undefined
-  return {
-    answers: parseAnswers(body.answers),
-    ...(model ? { model } : {}),
-    ...(inputTokens === undefined ? {} : { inputTokens }),
-  }
-}
-
-function parseAnswers(raw: unknown): Record<string, DecisionAnswer> {
+  const result = backend.parseSystemOne(body)
+  if (!result.ok) throw new DecisionUnavailable(result.error)
   const answers: Record<string, DecisionAnswer> = {}
-  if (!object(raw)) return answers
-  for (const [id, value] of Object.entries(raw)) {
-    const answer = parseAnswer(value)
-    if (answer) answers[id] = answer
+  for (const answer of result.answers) {
+    if (answer.type === "noul") {
+      answers[answer.id] = { type: "noul", probability: answer.probability }
+    } else {
+      const probabilities: Record<string, number> = {}
+      for (const entry of answer.probabilities) probabilities[entry.key] = entry.value
+      answers[answer.id] = {
+        type: "choice",
+        choice: answer.choice,
+        confidence: answer.confidence,
+        probabilities,
+      }
+    }
   }
-  return answers
-}
-
-function parseAnswer(raw: unknown): DecisionAnswer | undefined {
-  if (!object(raw)) return undefined
-  if (typeof raw.noul === "number" && Number.isFinite(raw.noul)) {
-    return { type: "noul", probability: clamp01(raw.noul) }
+  return {
+    answers,
+    ...(result.model !== null ? { model: result.model } : {}),
+    ...(result.inputTokens !== null ? { inputTokens: result.inputTokens } : {}),
   }
-  if (typeof raw.choice !== "string") return undefined
-  const confidence = typeof raw.confidence === "number" && Number.isFinite(raw.confidence) ? clamp01(raw.confidence) : 0
-  return { type: "choice", choice: raw.choice, confidence, probabilities: parseProbabilities(raw.probabilities) }
-}
-
-function parseProbabilities(raw: unknown): Record<string, number> {
-  const probabilities: Record<string, number> = {}
-  if (!object(raw)) return probabilities
-  for (const [value, probability] of Object.entries(raw)) {
-    if (typeof probability === "number" && Number.isFinite(probability)) probabilities[value] = clamp01(probability)
-  }
-  return probabilities
 }
 
 /**
@@ -118,7 +106,7 @@ export function rulesDecision(): DecisionPort {
   return {
     async decide(request) {
       const text = typeof request.state === "string" ? request.state : JSON.stringify(request.state)
-      const explicit = /\b(remember|don'?t forget|always|never|prefer|we use|convention)\b/i.test(text)
+      const explicit = backend.hasMemoryMarker(text)
       const answers: Record<string, DecisionAnswer> = {}
       for (const [id, question] of Object.entries(request.questions)) {
         if (question.type === "noul") answers[id] = { type: "noul", probability: explicit ? 1 : 0 }
@@ -134,7 +122,7 @@ export const MEMORY_SCOPE_QUESTION = "scope"
 /** The one question that decides whether a turn is worth remembering. */
 export function memoryCandidateRequest(turn: { user: string; assistant: string }): DecisionRequest {
   return {
-    state: { user: trim(turn.user), assistant: trim(turn.assistant) },
+    state: { user: backend.decisionTrim(turn.user), assistant: backend.decisionTrim(turn.assistant) },
     questions: {
       [MEMORY_QUESTION]: {
         type: "noul",
@@ -168,27 +156,13 @@ export type MemoryVerdict = {
 export const MEMORY_THRESHOLD = 0.9
 
 export function memoryVerdict(result: DecisionResult): MemoryVerdict {
-  const answer = result.answers[MEMORY_QUESTION]
-  if (answer?.type !== "noul") return { decision: "absent" }
-  const scope = result.answers[MEMORY_SCOPE_QUESTION]
+  const verdict = backend.memoryVerdict(result)
+  if (!verdict.present) return { decision: "absent" }
   return {
-    decision: answer.probability >= MEMORY_THRESHOLD ? "accept" : "reject",
-    probability: answer.probability,
-    ...(scope?.type === "choice" ? { scope: scope.choice, scopeConfidence: scope.confidence } : {}),
+    decision: verdict.decision === "accept" ? "accept" : "reject",
+    probability: verdict.probability,
+    ...(verdict.hasScope ? { scope: verdict.scope, scopeConfidence: verdict.scopeConfidence } : {}),
   }
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value))
-}
-
-/** Keep the evidence bounded: a decision sees the turn, not a transcript. */
-function trim(text: string): string {
-  return text.length > 4000 ? `${text.slice(0, 4000)}…` : text
 }
 
 function message(error: unknown): string {

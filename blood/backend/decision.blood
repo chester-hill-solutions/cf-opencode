@@ -1,0 +1,252 @@
+namespace aboiteau.backend
+
+// Typed decisions from src/decision.ts. Network calls stay in TypeScript.
+// Decision envelopes are small, so these use std.json.Value for exact object keys.
+
+pub const MEMORY_THRESHOLD: f64 = 0.9
+
+@derive(std.Json)
+pub struct DecisionProbabilityOut {
+    key: str
+    value: f64
+}
+
+@derive(std.Json)
+pub struct DecisionAnswerOut {
+    id: str
+    type: str
+    probability: f64
+    choice: str
+    confidence: f64
+    probabilities: Vec<DecisionProbabilityOut>
+}
+
+@derive(std.Json)
+pub struct DecisionResultOut {
+    ok: bool
+    error: str
+    answers: Vec<DecisionAnswerOut>
+    model: Option<str>
+    inputTokens: Option<f64>
+}
+
+@derive(std.Json)
+pub struct MemoryVerdictOut {
+    present: bool
+    decision: str
+    hasProbability: bool
+    probability: f64
+    hasScope: bool
+    scope: str
+    hasScopeConfidence: bool
+    scopeConfidence: f64
+}
+
+priv fn clamp01(value: f64) -> f64 {
+    if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+}
+
+priv fn finite_number(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) { .Some(n) } else { .None },
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_probabilities(raw: Option<std.json.Value>) -> Vec<DecisionProbabilityOut> {
+    let out: Vec<DecisionProbabilityOut> = []
+    match raw {
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    match finite_number(.Some(values[i].clone())) {
+                        .Some(number) => out.push(DecisionProbabilityOut { key: keys[i].clone(), value: clamp01(number) }),
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn parse_answer(id: str, raw: std.json.Value) -> Option<DecisionAnswerOut> {
+    if !(raw.is_object()) { return .None }
+    match finite_number(json_property(raw, "noul")) {
+        .Some(probability) => return .Some(DecisionAnswerOut {
+            id: id.clone(),
+            type: "noul",
+            probability: clamp01(probability),
+            choice: "",
+            confidence: 0.0,
+            probabilities: [],
+        }),
+        .None => {}
+    }
+    let choice = match json_property(raw, "choice") {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    let confidence: f64 = match finite_number(json_property(raw, "confidence")) {
+        .Some(n) => clamp01(n),
+        .None => 0.0,
+    }
+    let probabilities = parse_probabilities(json_property(raw, "probabilities"))
+    .Some(DecisionAnswerOut { id: id.clone(), type: "choice", probability: 0.0, choice, confidence, probabilities })
+}
+
+pub fn parse_system_one_value(body: std.json.Value) -> DecisionResultOut {
+    let invalid = DecisionResultOut { ok: false, error: "decision response was not an object", answers: [], model: .None, inputTokens: .None }
+    if !(body.is_object()) { return invalid }
+    let model: Option<str> = match json_property(body, "model") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0 { .Some(value) } else { .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let usage: Option<std.json.Value> = match json_property(body, "usage") {
+        .Some(v) => if v.is_object() { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let input_tokens: Option<f64> = match usage {
+        .Some(u) => finite_number(json_property(u, "input_tokens")),
+        .None => .None,
+    }
+    let answers: Vec<DecisionAnswerOut> = []
+    match json_property(body, "answers") {
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    match parse_answer(keys[i].clone(), values[i].clone()) {
+                        .Some(answer) => answers.push(answer),
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    DecisionResultOut { ok: true, error: "", answers, model, inputTokens: input_tokens }
+}
+
+pub fn memory_verdict_value(result: std.json.Value) -> MemoryVerdictOut {
+    let absent = MemoryVerdictOut { present: false, decision: "absent", hasProbability: false,
+        probability: 0.0, hasScope: false, scope: "", hasScopeConfidence: false, scopeConfidence: 0.0 }
+    let answers = match json_property(result, "answers") {
+        .Some(v) => if v.is_object() { v } else { return absent },
+        .None => { return absent }
+    }
+    let answer = match json_property(answers, "memory") {
+        .Some(v) => v,
+        .None => { return absent }
+    }
+    if !(answer.is_object()) { return absent }
+    match json_property(answer, "type") {
+        .Some(v) => match v {
+            .Str { value } => if value != "noul" { return absent },
+            _ => { return absent }
+        },
+        .None => { return absent }
+    }
+    let probability: f64 = match finite_number(json_property(answer, "probability")) {
+        .Some(n) => n,
+        .None => 0.0,
+    }
+    let decision: str = if probability >= MEMORY_THRESHOLD { "accept" } else { "reject" }
+    let scope_value = json_property(answers, "scope")
+    let has_scope: bool = false
+    let scope: str = ""
+    let scope_confidence: f64 = 0.0
+    match scope_value {
+        .Some(candidate) => {
+            if candidate.is_object() {
+                let is_choice: bool = match json_property(candidate, "type") {
+                    .Some(v) => match v { .Str { value } => value == "choice", _ => false },
+                    .None => false,
+                }
+                if is_choice {
+                    has_scope = true
+                    scope = match json_property(candidate, "choice") {
+                        .Some(v) => match v { .Str { value } => value, _ => "" },
+                        .None => ""
+                    }
+                    scope_confidence = finite_number(json_property(candidate, "confidence")) ?? 0.0
+                }
+            }
+        },
+        .None => {}
+    }
+    MemoryVerdictOut {
+        present: true,
+        decision,
+        hasProbability: true,
+        probability,
+        hasScope: has_scope,
+        scope,
+        hasScopeConfidence: has_scope,
+        scopeConfidence: scope_confidence,
+    }
+}
+
+/// \b(remember|don'?t forget|always|never|prefer|we use|convention)\b on ASCII-folded text.
+pub fn has_memory_marker(text: str) -> bool {
+    let lower = std.text.lower(text)
+    if contains_word_token(lower, "remember") { return true }
+    if contains_word_token(lower, "don't forget") || contains_word_token(lower, "dont forget") { return true }
+    if contains_word_token(lower, "always") { return true }
+    if contains_word_token(lower, "never") { return true }
+    if contains_word_token(lower, "prefer") { return true }
+    if contains_word_token(lower, "we use") { return true }
+    contains_word_token(lower, "convention")
+}
+
+/// Keep decision evidence bounded: 4000 UTF-16 units plus an ellipsis when longer.
+pub fn decision_trim(text: str) -> str {
+    if utf16_length(text) > 4000 {
+        let prefix = prefix_utf16_units(text, 4000)
+        "${prefix}…"
+    } else {
+        text.clone()
+    }
+}
+
+@export("parse_system_one")
+pub fn wasm_parse_system_one(input: [u8], mut out: [u8]) -> i32 {
+    let document: std.json.Value = match read_json(input) { .Some(v) => v, .None => std.json.Value.Null }
+    let result = parse_system_one_value(document)
+    write_text(std.json.encode<DecisionResultOut>(result), mut out)
+}
+
+@export("memory_verdict")
+pub fn wasm_memory_verdict(input: [u8], mut out: [u8]) -> i32 {
+    let document: std.json.Value = match read_json(input) { .Some(v) => v, .None => std.json.Value.Null }
+    let result = memory_verdict_value(document)
+    write_text(std.json.encode<MemoryVerdictOut>(result), mut out)
+}
+
+@export("has_memory_marker")
+pub fn wasm_has_memory_marker(input: [u8]) -> bool {
+    let text = match read_text(input) { .Some(v) => v, .None => { return false } }
+    has_memory_marker(text)
+}
+
+@export("decision_trim")
+pub fn wasm_decision_trim(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(decision_trim(text), mut out)
+}

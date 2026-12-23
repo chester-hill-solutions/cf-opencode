@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+// Turn-lifecycle timing rules from src/lifecycle.ts.
+
+/// A turn that produced no terminal message and no error is abandoned after 30 minutes.
+pub const TURN_TIMEOUT_MS: f64 = 1_800_000.0
+/// A settle left behind by a crash or deploy is reset after 10 minutes.
+pub const STALE_SETTLE_MS: f64 = 600_000.0
+
+@derive(std.Json)
+pub struct StaleInput {
+    phase: Option<str> = .None
+    @std.Json(rename: "runStartedAt") run_started_at: Option<f64> = .None
+    now: f64 = 0.0
+    pumping: bool = false
+}
+
+/// 0 = undefined, 1 = admission, 2 = settlement, 3 = timeout.
+pub fn stale_action_value(input: StaleInput) -> i32 {
+    if input.pumping { return 0 }
+    let phase: str = match input.phase {
+        .Some(v) => v,
+        .None => "idle"
+    }
+    if phase == "admitting" { return 1 }
+    let started = match input.run_started_at {
+        .Some(v) => if v != 0.0 && v == v { v } else { 0.0 },
+        .None => 0.0
+    }
+    if started == 0.0 { return 0 }
+    if phase == "settling" && input.now - started > STALE_SETTLE_MS { return 2 }
+    if phase == "running" && input.now - started > TURN_TIMEOUT_MS { return 3 }
+    0
+}
+
+@export("turn_timeout_ms")
+pub fn wasm_turn_timeout_ms() -> f64 { TURN_TIMEOUT_MS }
+
+@export("stale_settle_ms")
+pub fn wasm_stale_settle_ms() -> f64 { STALE_SETTLE_MS }
+
+@export("stale_action")
+pub fn wasm_stale_action(input: [u8]) -> i32 {
+    let parsed: StaleInput = try { std.json.decode_bytes<StaleInput>(input)? } catch {
+        std.json.Bad { .. } => { return 0 }
+    }
+    stale_action_value(parsed)
+}

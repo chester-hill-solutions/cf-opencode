@@ -1,0 +1,269 @@
+namespace aboiteau.backend
+
+// Pure Slack transport helpers from src/adapters/slack.ts.
+// verifySlackSignature stays in TypeScript for WebCrypto; it uses Blood's constant-time compare.
+
+pub fn mrkdwn_escape(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Longest prefix that fits in `limit` UTF-16 code units without splitting a scalar.
+pub fn prefix_utf16_units(text: str, limit: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let width: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
+        if units + width > limit { break }
+        units += width
+        at += decoded.len
+        end = at
+    }
+    text[0..end].clone()
+}
+
+priv fn is_js_space_unit(unit: u16) -> bool {
+    unit == 0x20 || (unit >= 0x09 && unit <= 0x0D) || unit == 0xA0 || unit == 0x1680 ||
+        (unit >= 0x2000 && unit <= 0x200A) || unit == 0x2028 || unit == 0x2029 ||
+        unit == 0x202F || unit == 0x205F || unit == 0x3000 || unit == 0xFEFF
+}
+
+/// Trim leading JavaScript whitespace from UTF-16 units.
+priv fn trim_start_units(units: [u16], from: u64) -> u64 {
+    let at = from
+    while at < units.len() {
+        if !is_js_space_unit(units[at]) { return at }
+        at += 1
+    }
+    at
+}
+
+pub fn chunk_text_units(units: [u16], limit: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    if units.len() <= limit {
+        chunks.push(std.utf16.utf16_to_utf8_lossy(units))
+        return chunks
+    }
+    let mut_units: Vec<u16> = []
+    for i in 0..units.len() { mut_units.push(units[i]) }
+    let start: u64 = 0
+    while mut_units.len() - start > limit {
+        let remaining_len = mut_units.len() - start
+        // JS lastIndexOf(needle, limit): largest index <= limit, inclusive.
+        let mut_cut: i64 = -1
+        let search_max = if limit < remaining_len { limit } else { remaining_len - 1 }
+        let i: i64 = search_max.to_i64()
+        while i >= 0 {
+            if mut_units[start + i.to_u64()] == '\n' {
+                mut_cut = i
+                break
+            }
+            i -= 1
+        }
+        let half = limit.to_i64() / 2
+        if mut_cut < half {
+            let space_cut: i64 = -1
+            let k: i64 = search_max.to_i64()
+            while k >= 0 {
+                if mut_units[start + k.to_u64()] == ' ' {
+                    space_cut = k
+                    break
+                }
+                k -= 1
+            }
+            mut_cut = space_cut
+        }
+        if mut_cut < half { mut_cut = limit.to_i64() }
+        let cut = mut_cut.to_u64()
+        chunks.push(std.utf16.utf16_to_utf8_lossy(mut_units[start..start + cut]))
+        start = trim_start_units(mut_units, start + cut)
+    }
+    if mut_units.len() > start {
+        chunks.push(std.utf16.utf16_to_utf8_lossy(mut_units[start..mut_units.len()]))
+    }
+    chunks
+}
+
+/// Input JSON: { messages: [...], botUserId: str, excludeTs?: string|null, maxChars?: number }
+pub fn format_slack_context_value(input: [u8]) -> str {
+    let root = std.json.Cursor.new(input)
+    let bot_user_id = cursor_string(root, "botUserId") ?? ""
+    let exclude_ts = cursor_string(root, "excludeTs") ?? ""
+    let max_chars: f64 = cursor_number(root, "maxChars") ?? 3000.0
+    let messages = match cursor_field(root, "messages") {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    let lines: Vec<str> = []
+    let iter: std.json.Cursor = messages
+    loop {
+        let message = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        let raw_text = match cursor_string(message, "text") {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if raw_text.len() == 0 { continue }
+        let is_bot: bool = match cursor_field(message, "bot_id") {
+            .Some(v) => cursor_truthy(v),
+            .None => false,
+        }
+        if is_bot { continue }
+        let is_subtype: bool = match cursor_field(message, "subtype") {
+            .Some(v) => cursor_truthy(v),
+            .None => false,
+        }
+        if is_subtype { continue }
+        let user: Option<str> = cursor_string(message, "user")
+        match user {
+            .Some(name) => if name == bot_user_id { continue },
+            .None => {}
+        }
+        if exclude_ts.len() > 0 {
+            match cursor_string(message, "ts") {
+                .Some(ts) => if ts == exclude_ts { continue },
+                .None => {}
+            }
+        }
+        let collapsed = collapse_text(raw_text)
+        let text = prefix_utf16_units(collapsed, 500)
+        if text.len() == 0 { continue }
+        let speaker: str = match user {
+            .Some(name) => if name.len() > 0 { "<@${name}>" } else { "someone" },
+            .None => "someone",
+        }
+        lines.push("${speaker}: ${text}")
+    }
+    let kept: Vec<str> = []
+    let used: f64 = 0.0
+    let i: i64 = lines.len().to_i64() - 1
+    while i >= 0 {
+        let line = lines[i.to_u64()].clone()
+        let width = utf16_length(line).to_f64()
+        if used + width + 1.0 > max_chars { break }
+        kept.push(line)
+        used += width + 1.0
+        i -= 1
+    }
+    kept.reverse()
+    std.text.join(kept, "\n")
+}
+
+/// Form-urlencoded decode: '+' is a space, %XX decodes a byte, malformed escapes stay literal.
+pub fn form_decode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if c == '%' && i + 2 < text.len() {
+            let high = hex_value_upper_or_lower(text.byte(i + 1))
+            let low = hex_value_upper_or_lower(text.byte(i + 2))
+            if high >= 0 && low >= 0 {
+                out.push_byte((high * 16 + low).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_value_upper_or_lower(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+    else { -1 }
+}
+
+/// Extract the first "payload" form value, validate it as JSON and return it.
+/// Returns None when the body has no non-empty payload or it is not valid JSON.
+pub fn interaction_payload_text(body: str) -> Option<str> {
+    let value: Option<str> = .None
+    let scan: u64 = 0
+    while scan <= body.len() {
+        // find next '&' or end
+        let mut_end = body.len()
+        for j in scan..body.len() {
+            if body.byte(j) == '&' {
+                mut_end = j
+                break
+            }
+        }
+        let pair = body[scan..mut_end]
+        let eq: i64 = -1
+        for j in 0..pair.len() {
+            if pair.byte(j) == '=' {
+                eq = j.to_i64()
+                break
+            }
+        }
+        let key_text: str = if eq >= 0 { pair[0..eq.to_u64()].clone() } else { pair.clone() }
+        let raw_value: str = if eq >= 0 { pair[eq.to_u64() + 1..pair.len()].clone() } else { "" }
+        if key_text == "payload" {
+            value = .Some(form_decode(raw_value))
+            break
+        }
+        if mut_end >= body.len() { break }
+        scan = mut_end + 1
+    }
+    let payload = match value {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if payload.len() == 0 { return .None }
+    // JSON.parse accepts any valid JSON value; validate the whole document.
+    let root = std.json.Cursor.new(std.bytes.of_str(payload))
+    if (try { root.kind()? } catch { std.json.Bad { .. } => { return .None } }) is .Null { return .None }
+    // reject trailing garbage by parsing with std.json.decode<Value>
+    let parsed: Option<std.json.Value> = try { .Some(std.json.decode_bytes<std.json.Value>(std.bytes.of_str(payload))?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(_) => .Some(payload),
+        .None => .None,
+    }
+}
+
+@export("mrkdwn_escape")
+pub fn wasm_mrkdwn_escape(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(mrkdwn_escape(text), mut out)
+}
+
+@export("chunk_text")
+pub fn wasm_chunk_text(input: [u8], limit: f64, mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    let units = std.utf16.utf8_to_utf16(text)
+    let chunks = chunk_text_units(units, limit.to_u64())
+    write_text(std.json.encode<Vec<str>>(chunks), mut out)
+}
+
+@export("format_slack_context")
+pub fn wasm_format_slack_context(input: [u8], mut out: [u8]) -> i32 {
+    write_text(format_slack_context_value(input), mut out)
+}
+
+@export("parse_interaction_body")
+pub fn wasm_parse_interaction_body(input: [u8], mut out: [u8]) -> i32 {
+    let body = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    let payload = match interaction_payload_text(body) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(payload, mut out)
+}

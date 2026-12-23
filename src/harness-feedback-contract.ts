@@ -1,3 +1,5 @@
+import { backend } from "./blood/backend.js"
+
 export const HARNESS_FEEDBACK_REPORT_PATH = "/api/harness-feedback/report"
 export const HARNESS_FEEDBACK_WEBHOOK_PATH = "/api/webhooks/harness-feedback"
 export const HARNESS_FEEDBACK_INTAKE_KEY = "harness-feedback-intake"
@@ -22,26 +24,10 @@ export interface HarnessFeedbackReport {
   description: string
 }
 
-function titleText(value: unknown): string | undefined {
-  if (typeof value !== "string") return
-  const text = value.trim()
-  if (text && text.length <= FEEDBACK_TITLE_LIMIT && !/[\p{Cc}\p{Cf}]/u.test(text)) return text
-  return undefined
-}
-
-function descriptionText(value: unknown): string | undefined {
-  if (typeof value !== "string") return
-  const text = value.replace(/\r\n?/g, "\n").trim()
-  if (text && text.length <= FEEDBACK_DESCRIPTION_LIMIT && !/[\p{Cc}\p{Cf}]/u.test(text.replace(/[\n\t]/g, ""))) return text
-  return undefined
-}
-
 export function feedbackReport(value: unknown): HarnessFeedbackReport | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return
-  const input = value as Record<string, unknown>
-  if (Object.keys(input).length !== 3) return
-  const category = FEEDBACK_CATEGORIES.find(item => item === input.category)
-  const title = titleText(input.title), description = descriptionText(input.description)
-  if (category && title && description) return { category, title, description }
-  return undefined
+  const result = backend.feedbackReport(value)
+  if (!result.present) return undefined
+  const category = FEEDBACK_CATEGORIES.find(item => item === result.category)
+  if (!category) return undefined
+  return { category, title: result.title, description: result.description }
 }

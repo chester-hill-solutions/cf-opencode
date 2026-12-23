@@ -1,0 +1,87 @@
+namespace aboiteau.backend
+
+// Worker-side onboarding policy from src/onboarding.ts.
+
+/// One path segment of an integration id such as provider:model.
+priv fn valid_segment(part: str) -> bool {
+    if part.len() < 1 || part.len() > 200 { return false }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == ':' || c == '@' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn path_segments(path: str) -> Option<Vec<str>> {
+    if path.len() == 0 || path.byte(0) != '/' { return .None }
+    let rest = path[1..path.len()].clone()
+    let parts = rest.split("/")
+    let out: Vec<str> = []
+    for part in parts {
+        if part == "." || part == ".." || !valid_segment(part) { return .None }
+        out.push(part.clone())
+    }
+    .Some(move out)
+}
+
+/// The onboarding proxy may only reach the control-server endpoints the setup wizard uses.
+pub fn is_onboarding_proxy_path(path: str, method: str) -> bool {
+    let parts = match path_segments(path) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let is_get = method == "GET" || method == "HEAD"
+    let is_post = method == "POST"
+    if is_get && parts.len() == 1 && (parts[0] == "integrations" || parts[0] == "models") {
+        return true
+    }
+    if parts.len() < 4 || parts[0] != "integrations" || parts[2] != "connect" { return false }
+    if is_post && parts.len() == 4 && parts[3] == "oauth" { return true }
+    if is_get && parts.len() == 5 && parts[3] == "oauth" { return true }
+    if is_post && parts.len() == 6 && parts[3] == "oauth" && parts[5] == "complete" { return true }
+    if is_post && parts.len() == 4 && parts[3] == "key" { return true }
+    false
+}
+
+priv fn array_len(cursor: std.json.Cursor) -> u64 {
+    let iter: std.json.Cursor = cursor
+    let count: u64 = 0
+    loop {
+        let item = iter.next_elem() ?? .None
+        if item is .None { break }
+        count += 1
+    }
+    count
+}
+
+/// A provider counts as connected only when it has at least one connection.
+pub fn has_connected_provider_value(input: [u8]) -> bool {
+    let root = std.json.Cursor.new(input)
+    let iter: std.json.Cursor = root
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if cursor_field(item, "connections") is .Some(connections) {
+            if (connections.kind() ?? .Null) is .Array && array_len(connections) > 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@export("is_onboarding_proxy_path")
+pub fn wasm_is_onboarding_proxy_path(path: [u8], method: [u8]) -> bool {
+    let path_text = match read_text(path) { .Some(v) => v, .None => { return false } }
+    let method_text = match read_text(method) { .Some(v) => v, .None => { return false } }
+    is_onboarding_proxy_path(path_text, method_text)
+}
+
+@export("has_connected_provider")
+pub fn wasm_has_connected_provider(input: [u8]) -> bool {
+    has_connected_provider_value(input)
+}

@@ -96,6 +96,34 @@ listed decisions are resolved inside Blood.
 | `src/work-order.ts` | `work_order.blood` | `retainGoal` detection, detail trimming and limits, goal limit, message delivery/control-field refusal, prompt section assembly | result object projection |
 | `src/workspace-file-limits.ts` | `workspace_file_limits.blood` | UTF-16 surrogate pairing, UTF-8 byte counting, length limits, refusal codes | code-unit encoding and `TypeError` messages |
 | `src/workspace-publication-contract.ts` | `publication_contract.blood` | receipt validation (schema version, UUID, commit, URL, integers, booleans), pattern validators, block guidance messages | `WorkspacePublicationError` class, RegExp constants, pattern-code mapping |
+| `src/adapters/slack.ts` | `adapters_slack.blood` | mrkdwn escaping, form-urlencoded interaction payload decoding and JSON validation, UTF-16 chunking, Slack context formatting; signature compare uses Blood `constantTimeEqual` | WebCrypto HMAC in `verifySlackSignature`, transport types |
+| `src/automation-delivery.ts` | `automation_delivery.blood` | 15-entry reason advice table, reason text fallback, bounded Slack delivery text (3000 units, trigger/turn headings, outcome labels) | `AutomationRun` type |
+| `src/code-chat.ts` | `code_chat.blood` | GitHub-to-mrkdwn conversion (markers, headings, bold, links), 3500-unit truncation, channel id/name classification | Slack fetch/resolution and env types |
+| `src/conversation-state.ts` | `conversation_state.blood` | phase transition table and `canTransition` | state types/constants and benign Slack command list |
+| `src/conversation/idle-state.ts` | `idle_state.blood` | exact key set, version/id/generation/dueAt/createdAt/phase validation | types |
+| `src/conversation/job-descriptors.ts` | `job_descriptors.blood` | 13-job vocabulary, fn↔kind lookup, payload field filtering and epoch fences, owner comparison, nearest-future coalescing | job types |
+| `src/conversation/job-state.ts` | `job_state.blood` | fresh legacy alarm migration guard | types/constant |
+| `src/conversation/lease-state.ts` | `lease_state.blood` | lease record field/error/acknowledgement validation | interface |
+| `src/conversation/session-owner.ts` | `session_owner.blood` | embedded owner marker validation and metadata classification | storage transaction orchestration |
+| `src/conversation/workspace-review-comparison.ts` | `workspace_review_comparison.blood` | comparable result, machine identity, profile JSON, latest-per-profile and baseline comparisons | types and union projection |
+| `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
+| `src/email.ts` | `email.blood` | From identity, APP_ORIGIN normalisation, encoded links, text/HTML rendering and escaping, verification/reset copy | Cloudflare EMAIL binding sender |
+| `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
+| `src/lifecycle.ts` | `lifecycle.blood` | stale action classification and timeout/settle windows | `ConversationState` type |
+| `src/memory.ts` | `memory.blood` | text normalisation and instruction/invisible/credential refusal, scope user, duplicate/limit/character checks, usage, rendering, action parsing | storage reads/writes and route Responses |
+| `src/native-execution.ts` | `native_execution.blood` | sample-to-summary projection | types |
+| `src/onboarding.ts` | `onboarding.blood` | segment grammar, proxy allowlist, connected-provider check | types |
+| `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
+| `src/rate-limit.ts` | `rate_limit.blood` | client key header precedence and forwarded CSV trim | binding call and 429 response |
+| `src/repository-inspection.ts` | `repository_inspection.blood` | relative path safety, protected segments, Cc/Cf rejection, permission summary request parsing | types |
+| `src/slack-images.ts` | `slack_images.blood` | model capability checks, suggestion filtering/limit 5, provider/id formatting, PNG/JPEG sniffing | download, redirects, stream caps, base64, URL and MIME normalisation |
+| `src/slack-thread-ownership.ts` | `thread_ownership.blood` | claim/lookup body parsing and stored row validation | Durable Object storage and route |
+| `src/workspace-patch.ts` | `workspace_patch.blood` | OID revision checks, filename/header formatting, patch header parsing, repository and byte-count validation | thrown error mapping and diff subarray |
+| `src/workspace-profile.ts` | `workspace_profile.blood` | exact-key metadata objects, profile/discard/alias/control-event validation, encodeURIComponent key, lifecycle classification | constants/types |
+| `src/workspace-revision.ts` | `workspace_revision.blood` | binding ID and base/commit/tree/remoteHead validation through patch revision rules | `WorkspaceRevisionBlocked` |
+| `src/workspace-review-changes.ts` | `workspace_review_changes.blood` | revision match, total/file count rule, file/status/category validation, hidden path character check | union literal projection |
+| `src/workspace-github-ci.ts` | `workspace_github_ci.blood` | run URL construction | zod schemas and route constants |
+| `src/workspace-sync.ts` | `workspace_sync.blood` | mode/commit/outcome guards | types |
 
 ## What remains in TypeScript
 
@@ -140,9 +168,9 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-22 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 1062820 bytes -> blood/backend/aboiteau_backend.wasm (sha256 f98c9edc20e46188f1ab3f8044fa9cf09817b2bc750b478b0905ed311b6b0b05)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=76 executed=0 passed=76 failed=0 skipped=0 refused=0 cached=76` (exit 0)
-- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 76 passed (exit 0)
+- `bun run build:blood` — `built 1631128 bytes -> blood/backend/aboiteau_backend.wasm (sha256 c149feb330ed54b0d63829178cecf2c339a8db03fc1f42eeb02a9a38dd498697)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=112 executed=0 passed=112 failed=0 skipped=0 refused=0 cached=112` (exit 0)
+- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 112 passed (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
@@ -261,8 +289,8 @@ Same method (warmed, same process, Blood via wasm vs original TS from `HEAD`):
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 1,062,820 bytes raw, 349,665 bytes gzip.
-- Fresh-process import + instantiation: about 11–12 ms warm (about 49 ms on the
+- `blood/backend/aboiteau_backend.wasm`: 1,631,128 bytes raw, 518,276 bytes gzip.
+- Fresh-process import + instantiation: about 17 ms warm (about 49 ms on the
   first cold run measured).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

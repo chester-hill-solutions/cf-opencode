@@ -1,0 +1,72 @@
+namespace aboiteau.backend
+
+// Workspace revision selection metadata from src/workspace-revision.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkspaceRevisionOut {
+    ok: bool
+    error: str
+    bindingID: str
+    base: str
+    commit: str
+    tree: str
+    remoteHead: Option<str>
+}
+
+priv fn revision_failed(message: str) -> WorkspaceRevisionOut {
+    WorkspaceRevisionOut { ok: false, error: message.clone(), bindingID: "", base: "", commit: "", tree: "", remoteHead: .None }
+}
+
+pub fn parse_workspace_revision_value(input: std.json.Value) -> WorkspaceRevisionOut {
+    if !(input.is_object()) { return revision_failed("Missing revision metadata.") }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(std.json.encode<std.json.Value>(input.clone())))
+    if cursor_field_count(cursor) != 5 {
+        return revision_failed("Invalid revision binding.")
+    }
+    let binding_id = match cursor_string(cursor, "bindingID") {
+        .Some(v) => v,
+        .None => { return revision_failed("Invalid revision binding.") }
+    }
+    if !is_publication_uuid(binding_id) {
+        return revision_failed("Invalid revision binding.")
+    }
+    let base = cursor_string(cursor, "base")
+    let commit = cursor_string(cursor, "commit")
+    let tree = cursor_string(cursor, "tree")
+    let revision = match parse_revision_values(base, commit, tree) {
+        .Some(v) => v,
+        .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+    }
+    let remote_field = cursor_field(cursor, "remoteHead")
+    let remote_head: Option<str> = match remote_field {
+        .Some(field) => match field.kind() ?? .Null {
+            .Null => .None,
+            .Str => {
+                let remote_text: str = try { field.as_str()? } catch { std.json.Bad { .. } => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") } }
+                let remote_revision = match parse_revision_values(base, .Some(remote_text), tree) {
+                    .Some(v) => v,
+                    .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+                }
+                .Some(remote_revision.commit)
+            },
+            _ => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+        },
+        .None => { return revision_failed("A patch requires the full reviewed base, commit and tree IDs.") }
+    }
+    WorkspaceRevisionOut {
+        ok: true,
+        error: "",
+        bindingID: binding_id,
+        base: revision.base,
+        commit: revision.commit,
+        tree: revision.tree,
+        remoteHead: remote_head,
+    }
+}
+
+@export("parse_workspace_revision")
+pub fn wasm_parse_workspace_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document: std.json.Value = match read_json(input) { .Some(v) => v, .None => std.json.Value.Null }
+    let result = parse_workspace_revision_value(document)
+    write_text(std.json.encode<WorkspaceRevisionOut>(result), mut out)
+}

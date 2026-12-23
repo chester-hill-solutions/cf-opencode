@@ -1,0 +1,41 @@
+namespace aboiteau.backend
+
+// Runtime request guards from src/workspace-sync.ts.
+
+pub fn valid_sync_mode(text: str) -> bool {
+    text == "manual" || text == "keep-synced"
+}
+
+/// Same SHA-1/SHA-256 lowercase hex shape as publication commits.
+pub fn valid_sync_commit(text: str) -> bool {
+    is_publication_commit(text)
+}
+
+pub fn valid_sync_outcome(text: str) -> bool {
+    text == "synced" || text == "current" || text == "no-branch" || text == "local-ahead" ||
+        text == "diverged" || text == "dirty" || text == "changed" || text == "unavailable"
+}
+
+@export("workspace_sync_mode")
+pub fn wasm_workspace_sync_mode(input: [u8]) -> bool {
+    match json_string_value(input) {
+        .Some(text) => valid_sync_mode(text),
+        .None => false,
+    }
+}
+
+@export("workspace_sync_commit")
+pub fn wasm_workspace_sync_commit(input: [u8]) -> bool {
+    match json_string_value(input) {
+        .Some(text) => valid_sync_commit(text),
+        .None => false,
+    }
+}
+
+@export("workspace_sync_outcome")
+pub fn wasm_workspace_sync_outcome(input: [u8]) -> bool {
+    match json_string_value(input) {
+        .Some(text) => valid_sync_outcome(text),
+        .None => false,
+    }
+}
