@@ -197,17 +197,7 @@ pub fn tenant_role_rank_text(role: str) -> Option<f64> {
 
 /// JavaScript truthiness for a decoded JSON value.
 priv fn tenancy_json_truthy(value: std.json.Value) -> bool {
-    match value {
-        .Null => false,
-        .Bool { value: flag } => flag,
-        .Number { value: number } => match number_as_f64(number) {
-            .Some(n) => n != 0.0,
-            .None => true,
-        },
-        .Str { value: text } => text.len() > 0,
-        .List { .. } => true,
-        .Object { .. } => true,
-    }
+    json_truthy(value)
 }
 
 priv fn tenancy_object_string(value: std.json.Value, key: str) -> Option<str> {

@@ -2,13 +2,6 @@ namespace aboiteau.backend
 
 // Tenant-namespaced conversation keys from src/conversation-key.ts.
 
-priv fn hex_digit(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { (c - '0').to_i64() }
-    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
-    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
-    else { -1 }
-}
-
 /// Decode %XX escapes and validate UTF-8; None on malformed input, like
 /// decodeURIComponent throwing.
 pub fn safe_decode_text(value: str) -> Option<str> {
@@ -18,8 +11,8 @@ pub fn safe_decode_text(value: str) -> Option<str> {
         let c = value.byte(i)
         if c == '%' {
             if i + 2 >= value.len() { return .None }
-            let high = hex_digit(value.byte(i + 1))
-            let low = hex_digit(value.byte(i + 2))
+            let high = hex_value_any_case(value.byte(i + 1))
+            let low = hex_value_any_case(value.byte(i + 2))
             if high < 0 || low < 0 { return .None }
             out.push_byte((high * 16 + low).to_u8())
             i += 3

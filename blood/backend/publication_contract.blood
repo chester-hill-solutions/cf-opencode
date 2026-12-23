@@ -45,7 +45,7 @@ pub fn is_publication_commit(text: str) -> bool {
     if text.len() != 40 && text.len() != 64 { return false }
     for i in 0..text.len() {
         let c = text.byte(i)
-        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        if !std.enc.is_lower_hex_byte(c) { return false }
     }
     true
 }
@@ -59,8 +59,7 @@ pub fn is_publication_uuid(text: str) -> bool {
             if c != '-' { return false }
             continue
         }
-        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-        if !hex { return false }
+        if !std.enc.is_lower_hex_byte(c) { return false }
         if i == 14 {
             if c < '1' || c > '8' { return false }
         }

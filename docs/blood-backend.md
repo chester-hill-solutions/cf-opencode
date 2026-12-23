@@ -148,7 +148,8 @@ listed decisions are resolved inside Blood.
 | `src/recovery.ts` | `recovery.blood` | recovery request/action validation, queue summaries, blocker classification, snapshot payload and SHA-256 snapshot ID | host clock and storage/HTTP orchestration |
 | `src/workspace-commit.ts` | `workspace_commit.blood` | commit message normalization and 1–200 limit, printable check, path safety/dedupe/limits and error strings | interface/wrapper union |
 | `src/runtime-upgrade.ts` | `runtime_upgrade.blood` | pending intent and split manifest validation, timeout coercion/cap, restore verification decisions, completion receipt assembly and restore-error classification | WebCrypto context digest, client I/O, timers/AbortController, RuntimeUpgradeError class |
-| `src/turns.ts` | `turns.blood` | turn retention, public projection, idempotency keys, admission, dispatch, queue revisions, cancellation and interruption evidence | WebCrypto SHA-256 in `turnDigest`, UUID/clock inputs, interfaces |
+| `src/turns.ts` | `turns.blood` | turn retention, public projection, idempotency keys, admission, dispatch, queue revisions, cancellation, interruption evidence and batched turn-list view | WebCrypto SHA-256 in `turnDigest`, UUID/clock inputs, interfaces |
+| `src/conversation/turn-list.ts` | `turns.blood` | bounded turn-list projection via one `turn_list_view` call (recent-20/active/queued filter, reverse order, queuePosition, conversation progress) | top-level status fields and source-checkpoint status |
 
 ## What remains in TypeScript
 
@@ -198,8 +199,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 3014639 bytes -> blood/backend/aboiteau_backend.wasm (sha256 9153c1d2ec434956459cba9fb1df4ea74e97fef7837b773c95920c6705b9196e)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=443 executed=5 passed=443 failed=0 skipped=0 refused=0 cached=438` (exit 0)
+- `bun run build:blood` — `built 3039675 bytes -> blood/backend/aboiteau_backend.wasm (sha256 94116ae63082284519e17a562f121e647d4c6a4c4b09a1278b6f2a5b10c9b1e2)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=445 executed=6 passed=445 failed=0 skipped=0 refused=0 cached=439` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -209,7 +210,7 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
 Blood backend totals: 80 domain modules, 83 `.blood` sources, 41 `*_tests.blood` suites,
-316 `@export` wrappers, 443 Blood tests and 38,460 lines of Blood.
+318 `@export` wrappers, 445 Blood tests and 38,543 lines of Blood.
 
 ## Performance
 
@@ -387,10 +388,55 @@ the absolute cost is the wasm JSON boundary.
 slowest measured new call is `formatWorkspaceReviewSummary` at about 58 us;
 most calls are 0.2–20 us.
 
+### Turn-list batching and stdlib DRY
+
+`turnList` originally performed a `reconcileLostQueueTurn` and `publicTurn` Blood call
+for every listed turn, each serializing the whole conversation state. It now makes
+one `turn_list_view` Blood call that returns progress plus projected turns, and
+`public_turn` builds its top-level JSON through `std.json.ObjectBuilder` instead of
+re-copying the growing object for every field.
+
+Measured median of 9 trials, warmed, Bun 1.4.4:
+
+| `turnList` size | Pre-Blood TS (16459bc5) | First per-turn Blood port | Batched final Blood |
+| --- | ---: | ---: | ---: |
+| 5 turns | 16.5 us | 187.9 us (single trial) | 84.2 us |
+| 20 turns | 19.5 us | 899.8 us (single trial) | 168.3 us |
+| 50 turns | 14.8 us | 1,595.9 us (single trial) | 246.5 us |
+
+The batched projection is 6.5–7.5x faster than the first Blood port, with identical
+JSON output at every size. It remains 5–17x slower than in-process TypeScript
+because each Blood call still parses the state JSON; the absolute cost is about
+0.25 ms for a 50-turn state.
+
+The DRY refactor that replaced local hex/form-urlencoded helpers with Blood stdlib
+helpers also improved the affected paths (final wasm vs pre-DRY commit `f6ab7bc7`,
+warmed, same process):
+
+| Operation | Before DRY | After DRY | Improvement |
+| --- | ---: | ---: | ---: |
+| `parseInteractionBody` (form decode) | 2.694 us | 1.806 us | 1.49x |
+| `safeDecode` (hex table) | 0.363 us | 0.315 us | 1.15x |
+| `relativeTime` (`std.f64.round`) | 0.763 us | 0.641 us | 1.19x |
+| `workspaceControlEventKey` (`std.enc`) | 0.589 us | 0.560 us | 1.05x |
+
+Upstream Blood stdlib helpers reused instead of local copies: `std.enc.HEX_VALUES`,
+`std.enc.hex_nibble`, `std.enc.is_lower_hex_byte`, `std.enc.hex_digit_upper`,
+`std.enc.push_percent_decode_form_lossy`, `std.text.is_ascii_hexdigit`,
+`std.f64.round`, `std.url.encode_form`, `std.crypto.sha256`/`std.enc.hex_32`
+(recovery snapshot IDs, covered by known-digest tests), and `std.utf16`.
+
+Packageable/upstream candidates still app-local: JS `Number()` parsing and
+ECMAScript `Number::toString` formatting in `slack_forms.blood`; Unicode Cc/Cf
+classification in `repository_inspection.blood`; generic JSON helpers now in
+`abi.blood` (`json_get`, `number_as_f64`, `json_truthy`, `hex_value_any_case`,
+`hex_value_lower`). No shared CHS package currently provides Blood/wasm ABI
+helpers; the packageable boundary is the Blood standard library.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 3,014,639 bytes raw, 983,525 bytes gzip.
-- Fresh-process import + instantiation: about 28 ms warm (about 55 ms on the
+- `blood/backend/aboiteau_backend.wasm`: 3,039,675 bytes raw, 992,327 bytes gzip.
+- Fresh-process import + instantiation: about 31 ms warm (about 60 ms on the
   first cold run measured).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

@@ -80,15 +80,11 @@ priv fn wsr_lower_alnum(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
-priv fn wsr_lower_hex(c: u8) -> bool {
-    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-}
-
 /// commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, directly (all-zero allowed).
 pub fn workspace_repository_commit_text(text: str) -> bool {
     if text.len() != 40u64 && text.len() != 64u64 { return false }
     for i in 0..text.len() {
-        if !wsr_lower_hex(text.byte(i)) { return false }
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
     }
     true
 }

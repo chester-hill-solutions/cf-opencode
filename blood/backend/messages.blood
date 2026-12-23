@@ -43,11 +43,6 @@ pub fn json_property(value: std.json.Value, key: str) -> Option<std.json.Value> 
     json_get(value, key)
 }
 
-/// Parse a decoded JSON number the way std.json.Value.as_f64 does.
-pub fn number_as_f64(number: std.json.Number) -> Option<f64> {
-    try { .Some(std.json.decode<f64>(number.text)?) } catch { std.json.Bad { .. } => .None }
-}
-
 priv fn decode_query(input: [u8]) -> Option<MessageQuery> {
     let root = std.json.Cursor.new(input)
     try {

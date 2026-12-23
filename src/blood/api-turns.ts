@@ -691,4 +691,14 @@ export const turnsBackend = {
       wasm.without_queue_entry(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  turnListTurns<T>(state: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_list_turns(pointer, length, out, outLength), jsonForBlood(state))
+    return JSON.parse(raw) as T
+  },
+  turnListView<T>(state: unknown, now: number): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_list_view(pointer, length, now, out, outLength), jsonForBlood(state))
+    return JSON.parse(raw) as T
+  },
 }

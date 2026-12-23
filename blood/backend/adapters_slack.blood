@@ -161,35 +161,9 @@ pub fn format_slack_context_value(input: [u8]) -> str {
 
 /// Form-urlencoded decode: '+' is a space, %XX decodes a byte, malformed escapes stay literal.
 pub fn form_decode(text: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < text.len() {
-        let c = text.byte(i)
-        if c == '+' {
-            out.push_byte(' ')
-            i += 1
-            continue
-        }
-        if c == '%' && i + 2 < text.len() {
-            let high = hex_value_upper_or_lower(text.byte(i + 1))
-            let low = hex_value_upper_or_lower(text.byte(i + 2))
-            if high >= 0 && low >= 0 {
-                out.push_byte((high * 16 + low).to_u8())
-                i += 3
-                continue
-            }
-        }
-        out.push_byte(c)
-        i += 1
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn hex_value_upper_or_lower(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { (c - '0').to_i64() }
-    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
-    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
-    else { -1 }
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
 }
 
 /// Extract the first "payload" form value, validate it as JSON and return it.

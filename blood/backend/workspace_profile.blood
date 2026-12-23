@@ -125,7 +125,6 @@ priv fn uuid_field(cursor: std.json.Cursor, key: str) -> Option<str> {
 /// encodeURIComponent: leaves A-Z a-z 0-9 - _ . ! ~ * ' ( ) and percent-encodes UTF-8 bytes.
 pub fn encode_uri_component(text: str) -> str {
     let out: str = ""
-    let hex: str = "0123456789ABCDEF"
     for i in 0..text.len() {
         let c = text.byte(i)
         let plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
@@ -137,8 +136,8 @@ pub fn encode_uri_component(text: str) -> str {
             out.push("%")
             let high: u64 = (c >> 4).to_u64()
             let low: u64 = (c & 15).to_u64()
-            out.push(hex[high..high + 1].clone())
-            out.push(hex[low..low + 1].clone())
+            out.push_scalar(std.enc.hex_digit_upper(high).to_u32())
+            out.push_scalar(std.enc.hex_digit_upper(low).to_u32())
         }
     }
     out

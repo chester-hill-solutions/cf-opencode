@@ -90,7 +90,7 @@ pub fn valid_sha256_text(text: str) -> Option<str> {
     if text.len() != 64 { return .None }
     for i in 0..64 {
         let c = text.byte(i)
-        if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9')) { return .None }
+        if !std.enc.is_lower_hex_byte(c) { return .None }
     }
     .Some(text.clone())
 }

@@ -265,7 +265,7 @@ pub fn runtime_upgrade_sha256_text(text: str) -> bool {
     if text.len() != 64u64 { return false }
     for i in 0..64u64 {
         let c = text.byte(i)
-        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        if !std.enc.is_lower_hex_byte(c) { return false }
     }
     true
 }
@@ -299,7 +299,7 @@ pub fn runtime_upgrade_pinned_image_text(text: str) -> bool {
     let digest_start = at_index + marker.len()
     for i in 0..64u64 {
         let c = text.byte(digest_start + i)
-        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+        if !std.enc.is_lower_hex_byte(c) { return false }
     }
     true
 }

@@ -16,17 +16,11 @@ pub struct AdvertisedHead {
     sha: str
 }
 
-priv fn hex_value(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { (c - '0').to_i64() }
-    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
-    else { -1 }
-}
-
 priv fn packet_size(bytes: [u8], offset: u64) -> i64 {
     if offset + 4 > bytes.len { return -1 }
     let value: u64 = 0
     for i in 0..4 {
-        let digit = hex_value(bytes[offset + i])
+        let digit = hex_value_lower(bytes[offset + i])
         if digit < 0 { return -1 }
         value = value * 16 + digit.to_u64()
     }
@@ -78,7 +72,7 @@ priv fn parse_reference(packet: [u8], first: bool) -> RefPacket {
     if sha_len != 40 && sha_len != 64 { return invalid_packet() }
     for i in 0..sha_len {
         let c = packet[i]
-        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return invalid_packet() }
+        if !std.enc.is_lower_hex_byte(c) { return invalid_packet() }
     }
     let ref_start = sha_len + 1
     if ref_start >= meta_end { return invalid_packet() }

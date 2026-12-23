@@ -115,10 +115,6 @@ pub fn workspace_check_failure_json() -> str {
 // ---------------------------------------------------------------------------
 // Pattern primitives
 
-priv fn workspace_check_lower_hex(c: u8) -> bool {
-    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-}
-
 /// /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 pub fn workspace_check_oid_text(text: str) -> bool {
     workspace_repository_commit_text(text)
@@ -128,7 +124,7 @@ pub fn workspace_check_oid_text(text: str) -> bool {
 pub fn workspace_check_digest_text(text: str) -> bool {
     if text.len() != 64u64 { return false }
     for i in 0..text.len() {
-        if !workspace_check_lower_hex(text.byte(i)) { return false }
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
     }
     true
 }
@@ -146,7 +142,7 @@ pub fn workspace_check_image_text(text: str) -> bool {
         if text.byte(i) != prefix.byte(i) { return false }
     }
     for i in prefix.len()..text.len() {
-        if !workspace_check_lower_hex(text.byte(i)) { return false }
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
     }
     true
 }
@@ -256,18 +252,11 @@ pub fn workspace_check_string_array_value(root: std.json.Cursor) -> Option<Vec<s
 // ---------------------------------------------------------------------------
 // Argv parsing
 
-priv fn workspace_check_hex_digit(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
-    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
-    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
-    -1
-}
-
 priv fn workspace_check_hex4(raw: [u8], start: u64) -> i64 {
     if start + 4u64 > raw.len() { return -1 }
     let value: i64 = 0
     for i in start..start + 4u64 {
-        let digit = workspace_check_hex_digit(raw[i])
+        let digit = hex_value_any_case(raw[i])
         if digit < 0 { return -1 }
         value = value * 16 + digit
     }

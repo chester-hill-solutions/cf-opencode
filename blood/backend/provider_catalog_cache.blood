@@ -28,17 +28,7 @@ pub fn provider_catalog_slot_text(operation: str) -> str {
 
 /// JavaScript truthiness of a decoded JSON value.
 pub fn provider_catalog_truthy(candidate: std.json.Value) -> bool {
-    match candidate {
-        .Null => false,
-        .Bool { value: flag } => flag,
-        .Number { value: number } => match number_as_f64(number) {
-            .Some(parsed) => parsed != 0.0,
-            .None => true,
-        },
-        .Str { value: text } => text.len() > 0,
-        .List { .. } => true,
-        .Object { .. } => true,
-    }
+    json_truthy(candidate)
 }
 
 /// Owned string at object[key], or None when absent or not a string.

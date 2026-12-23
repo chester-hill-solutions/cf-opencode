@@ -328,6 +328,8 @@ export interface BloodExports {
   has_interruption_evidence(input: number, length: number): number
   dispatch_conversation_turn(input: number, length: number, out: number, outLength: number): number
   without_queue_entry(input: number, length: number, out: number, outLength: number): number
+  turn_list_turns(input: number, length: number, out: number, outLength: number): number
+  turn_list_view(input: number, length: number, now: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

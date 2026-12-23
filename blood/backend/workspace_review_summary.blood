@@ -86,17 +86,7 @@ pub fn review_summary_optional_text(candidate: Option<std.json.Value>) -> Option
 
 /// JavaScript truthiness of a decoded JSON value.
 pub fn review_summary_truthy(candidate: std.json.Value) -> bool {
-    match candidate {
-        .Null => false,
-        .Bool { value } => value,
-        .Number { value } => match number_as_f64(value) {
-            .Some(n) => n != 0.0,
-            .None => true,
-        },
-        .Str { value } => value.len() > 0,
-        .List { .. } => true,
-        .Object { .. } => true,
-    }
+    json_truthy(candidate)
 }
 
 /// (codePoint).toString(16).padStart(4, "0"), lowercase, minimal width 4.

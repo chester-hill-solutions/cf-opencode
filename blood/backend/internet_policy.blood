@@ -41,14 +41,6 @@ priv fn ok_policy(policy: InternetPolicy) -> PolicyParseResult {
     PolicyParseResult { ok: true, error: "", policy: policy.clone() }
 }
 
-/// Look up one key in a JSON object, cloning only that value out.
-pub fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
-    match value.get_view(key) {
-        .Some(found) => .Some(found.to_owned()),
-        .None => .None,
-    }
-}
-
 priv fn object_key_count(value: std.json.Value) -> i64 {
     match value {
         .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()).to_i64(),

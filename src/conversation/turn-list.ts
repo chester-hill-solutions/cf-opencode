@@ -1,31 +1,24 @@
+import { backend } from "../blood/backend"
 import type { ConversationState } from "../conversation-state"
-import { publicTurn, reconcileLostQueueTurn } from "../turns"
-import { conversationProgress } from "../work-progress"
+import type { conversationProgress } from "../work-progress"
+import type { PublicTurn } from "../turns"
 import { sourceCheckpointStatus } from "./source-checkpoint"
 
-const RECENT_TURNS = 20
+type ListedTurn = PublicTurn & { queuePosition: number | null }
 
-/** Live queue entries stay visible beyond the history window. */
-function listedTurns(state: ConversationState, queue: NonNullable<ConversationState["queue"]>) {
-  const positions = new Map(queue.map((entry, index) => [entry.turnID, index + 1]))
-  const records = state.turns ?? []
-  const recent = new Set(records.slice(-RECENT_TURNS).map((turn) => turn.id))
-  const completion = state.turnCompletion
-  return records.filter(({ id }) => recent.has(id) || id === state.turnID || positions.has(id))
-    .reverse()
-    .map((turn) => ({
-      ...publicTurn(reconcileLostQueueTurn(state, turn), {
-        activeReservationID: state.budgetReservation?.reservationID,
-        ...(completion?.turnID === turn.id
-          ? { completion: { at: completion.at, outcome: completion.outcome } }
-          : {}),
-      }),
-      queuePosition: positions.get(turn.id) ?? null,
-    }))
+type TurnListView = {
+  progress: ReturnType<typeof conversationProgress>
+  turns: ListedTurn[]
+}
+
+/** Live queue entries stay visible beyond the history window; projection runs in Blood. */
+function turnListView(state: ConversationState): TurnListView {
+  return backend.turnListView<TurnListView>(state, Date.now())
 }
 
 /** A bounded view of work from one stored state record. */
 export function turnList(state: ConversationState) {
+  const view = turnListView(state)
   return {
     phase: state.phase ?? "idle",
     activeTurnID: state.turnID ?? null,
@@ -35,8 +28,8 @@ export function turnList(state: ConversationState) {
     sourceRecovery: sourceCheckpointStatus(state),
     sessionID: state.sessionID ?? null,
     slackConnected: slackConnected(state),
-    ...conversationProgress(state),
-    turns: listedTurns(state, state.queue ?? []),
+    ...view.progress,
+    turns: view.turns,
   }
 }
 

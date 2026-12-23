@@ -112,10 +112,6 @@ pub fn clean_arg(raw: str) -> str {
     trimmed[start..end].trim()
 }
 
-priv fn js_round(value: f64) -> f64 {
-    if value >= 0.0 { std.f64.floor(value + 0.5) } else { -std.f64.floor(-value + 0.5) }
-}
-
 /// "just now", "5m ago", "3h ago", "2d ago", or "" when the time is unknown.
 pub fn relative_time_value(timestamp: Option<f64>, now: f64) -> str {
     let ts = match timestamp {
@@ -123,14 +119,14 @@ pub fn relative_time_value(timestamp: Option<f64>, now: f64) -> str {
         .None => { return "" }
     }
     if !std.f64.is_finite(ts) { return "" }
-    let seconds = js_round((now - ts) / 1000.0)
+    let seconds = std.f64.round((now - ts) / 1000.0)
     let clamped: f64 = if seconds < 0.0 { 0.0 } else { seconds }
     if clamped < 45.0 { return "just now" }
-    let minutes = js_round(clamped / 60.0)
+    let minutes = std.f64.round(clamped / 60.0)
     if minutes < 60.0 { return "${format_number(minutes)}m ago" }
-    let hours = js_round(minutes / 60.0)
+    let hours = std.f64.round(minutes / 60.0)
     if hours < 24.0 { return "${format_number(hours)}h ago" }
-    let days = js_round(hours / 24.0)
+    let days = std.f64.round(hours / 24.0)
     "${format_number(days)}d ago"
 }
 
