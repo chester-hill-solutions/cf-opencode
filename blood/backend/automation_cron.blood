@@ -20,11 +20,16 @@ pub struct CronFields {
 }
 
 /// JSON result of parsing one expression; valid=false is the refusal.
+/// The masks let date matching cross the ABI with scalars only.
 @derive(std.Json, std.Eq, std.Show)
 pub struct CronResult {
     valid: bool
     description: str
     minutes: Vec<i64>
+    months_mask: u32
+    days_mask: u32
+    week_mask: u32
+    either: bool
 }
 
 priv fn month_name(input: str) -> Option<i64> {
@@ -218,11 +223,42 @@ priv fn day_description(days: [i64], week: [i64], either: bool) -> str {
     if week.len() == 7 { dom } else { "${dom} on ${dow}" }
 }
 
+/// Bit masks for the selected months (1..12), days (1..31) and weekdays (0..6).
+pub fn masks_from_fields(fields: CronFields) -> (u32, u32, u32) {
+    let months_mask: u32 = 0
+    for i in 0..fields.months.len() {
+        let n = fields.months[i]
+        if n >= 1 && n <= 12 { months_mask |= 1u32 << (n - 1).to_u32() }
+    }
+    let days_mask: u32 = 0
+    for i in 0..fields.days.len() {
+        let n = fields.days[i]
+        if n >= 1 && n <= 31 { days_mask |= 1u32 << (n - 1).to_u32() }
+    }
+    let week_mask: u32 = 0
+    for i in 0..fields.week.len() {
+        let n = fields.week[i]
+        if n >= 0 && n <= 6 { week_mask |= 1u32 << n.to_u32() }
+    }
+    (months_mask, days_mask, week_mask)
+}
+
+/// Evaluate one date against bit masks (the ABI path used by the Worker).
+pub fn matches_masks(months_mask: u32, days_mask: u32, week_mask: u32, either: bool, month: i64, day: i64, weekday: i64) -> bool {
+    if month < 1 || month > 12 { return false }
+    if day < 1 || day > 31 { return false }
+    if weekday < 0 || weekday > 6 { return false }
+    if ((months_mask >> (month - 1).to_u32()) & 1) == 0 { return false }
+    let dom = ((days_mask >> (day - 1).to_u32()) & 1) != 0
+    let dow = ((week_mask >> weekday.to_u32()) & 1) != 0
+    if either { dom || dow } else { dom && dow }
+}
+
 /// Parse and describe one five-field cron expression.
 pub fn cron_parse(expression: str) -> CronResult {
     let fields = match parse_fields(expression) {
         .Some(value) => value,
-        .None => { return CronResult { valid: false, description: "", minutes: [] } }
+        .None => { return CronResult { valid: false, description: "", minutes: [], months_mask: 0, days_mask: 0, week_mask: 0, either: false } }
     }
     let months_text: str = if fields.months.len() == 12 { "" } else {
         let part: str = " in "
@@ -239,7 +275,16 @@ pub fn cron_parse(expression: str) -> CronResult {
             minutes.push(h * 60 + m)
         }
     }
-    CronResult { valid: true, description, minutes }
+    let (months_mask, days_mask, week_mask) = masks_from_fields(fields)
+    CronResult {
+        valid: true,
+        description,
+        minutes,
+        months_mask,
+        days_mask,
+        week_mask,
+        either: fields.either,
+    }
 }
 
 /// Evaluate one date against parsed fields.
@@ -250,26 +295,26 @@ pub fn matches_fields(fields: CronFields, month: i64, day: i64, weekday: i64) ->
     if fields.either { dom || dow } else { dom && dow }
 }
 
-/// Evaluate one date against a cron expression.
-pub fn cron_matches(expression: str, month: i64, day: i64, weekday: i64) -> bool {
+/// Evaluate one date against a cron expression (used by tests and non-ABI callers).
+priv fn cron_matches(expression: str, month: i64, day: i64, weekday: i64) -> bool {
     let fields = match parse_fields(expression) {
         .Some(value) => value,
         .None => { return false }
     }
-    matches_fields(fields, month, day, weekday)
+    let (months_mask, days_mask, week_mask) = masks_from_fields(fields)
+    matches_masks(months_mask, days_mask, week_mask, fields.either, month, day, weekday)
 }
 
 @export("cron_parse")
 pub fn wasm_cron_parse(expression: [u8], mut out: [u8]) -> i32 {
     let text = match read_text(expression) { .Some(t) => t, .None => {
-        return write_text(std.json.encode<CronResult>(CronResult { valid: false, description: "", minutes: [] }), mut out)
+        return write_text(std.json.encode<CronResult>(CronResult { valid: false, description: "", minutes: [], months_mask: 0, days_mask: 0, week_mask: 0, either: false }), mut out)
     } }
     let result = cron_parse(text)
     write_text(std.json.encode<CronResult>(result), mut out)
 }
 
-@export("cron_matches")
-pub fn wasm_cron_matches(expression: [u8], month: i32, day: i32, weekday: i32) -> bool {
-    let text = match read_text(expression) { .Some(t) => t, .None => { return false } }
-    cron_matches(text, month.to_i64(), day.to_i64(), weekday.to_i64())
+@export("cron_matches_masks")
+pub fn wasm_cron_matches_masks(months_mask: u32, days_mask: u32, week_mask: u32, either: bool, month: i32, day: i32, weekday: i32) -> bool {
+    matches_masks(months_mask, days_mask, week_mask, either, month.to_i64(), day.to_i64(), weekday.to_i64())
 }

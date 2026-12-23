@@ -6,7 +6,7 @@ import { bearerAuthorized, constantTimeEqual, sha256Hex } from "../control-auth"
 import type { Env } from "../env"
 import { logEvent } from "../log"
 import { parseConversationKey } from "../tenancy"
-import { isSettled, latestAssistantReply, turnFailure, type MessageInfo, type TurnFailure } from "../messages"
+import { observeTurnMessages, type MessageInfo, type TurnFailure } from "../messages"
 import type { makeClient } from "../opencode"
 import type { ConversationState, ConversationStore } from "../state"
 import { isTerminalTurn, turnByID } from "../turns"
@@ -297,8 +297,12 @@ export class ConversationWorkspaceAccess {
     if (!activeRequest(state, row)) return observed
     if (row.deliveredByTool) return observed
     if (observed.messages.some(message => message.id === row.resumeID)) {
-      return { ...observed, settled: isSettled(observed.messages, row.resumeID),
-        reply: latestAssistantReply(observed.messages, row.resumeID), failure: turnFailure(observed.messages, row.resumeID, state.runStartedAt) }
+      const values = observeTurnMessages(observed.messages, {
+        baseline: row.resumeID,
+        replyBaseline: row.resumeID,
+        runStartedAt: state.runStartedAt,
+      })
+      return { ...observed, settled: values.settled, reply: values.reply, failure: values.failure }
     }
     if (!await this.continueWhenReady(row, access?.status)) return observed
     return { ...observed, settled: false, failure: undefined, reply: "" }

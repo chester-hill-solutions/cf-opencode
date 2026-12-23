@@ -9,10 +9,8 @@ import {
   failureKey,
   isSettled,
   lastTurnPair,
-  latestAssistantReply,
-  latestToolActivityAt,
+  observeTurnMessages,
   turnMessages,
-  turnFailure,
   type MessageInfo,
   type TurnFailure,
 } from "../messages"
@@ -278,7 +276,7 @@ export class ConversationTurnExecution {
       const resumed = await this.retry.resume(state)
       if (!resumed) return false
       const observed = await this.observe(state, sessionID, resumed.baseline)
-      this.observeToolActivity(state, sessionID, resumed.baseline, observed)
+      this.observeToolActivity(state, sessionID, observed)
       await this.observeRequestedStop(state.turnID, sessionID)
       const continueObservation = async () => {
         if (observed.reply && observed.reply !== state.lastReply) {
@@ -311,11 +309,10 @@ export class ConversationTurnExecution {
   private observeToolActivity(
     state: ConversationState,
     sessionID: string,
-    baseline: string | undefined,
-    observed: { messages: MessageInfo[]; settled: boolean; failure: TurnFailure | undefined },
+    observed: { messages: MessageInfo[]; settled: boolean; failure: TurnFailure | undefined; toolActivityAt?: number },
   ): void {
     if (state.phase !== "running" || !state.turnID || state.sessionID !== sessionID || observed.settled || observed.failure) return
-    const at = latestToolActivityAt(observed.messages, baseline)
+    const at = observed.toolActivityAt
     if (at === undefined) return
     this.options.waitUntil(this.options.store.observeToolActivity(state.turnID, sessionID, at).catch(() => false))
   }
@@ -332,6 +329,7 @@ export class ConversationTurnExecution {
     reply: string
     settled: boolean
     failure: TurnFailure | undefined
+    toolActivityAt: number | undefined
   }> {
     const [messages, pending, questions] = await Promise.all([
       this.options.runtime.withClient((client) =>
@@ -344,13 +342,19 @@ export class ConversationTurnExecution {
       ),
       state.slack ? this.options.controlPlane.pendingForms(sessionID).catch(() => [] as Form[]) : Promise.resolve([] as Form[]),
     ])
+    const values = observeTurnMessages(messages, {
+      baseline: baseline ?? null,
+      replyBaseline: state.turnBaseline ?? null,
+      runStartedAt: state.runStartedAt,
+    })
     const observation = {
       messages,
       pending,
       questions,
-      reply: latestAssistantReply(messages, state.turnBaseline),
-      settled: isSettled(messages, baseline),
-      failure: turnFailure(messages, baseline, state.runStartedAt),
+      reply: values.reply,
+      settled: values.settled,
+      failure: values.failure,
+      toolActivityAt: values.toolActivityAt,
     }
     return this.options.workspaceAccess?.observe(state, observation) ?? observation
   }

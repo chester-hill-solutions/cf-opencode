@@ -17,31 +17,30 @@ pub fn wasm_is_slow_subscriber(desired_size: f64, present: bool) -> bool {
     slow_subscriber(desired_size, present)
 }
 
-@derive(std.Json)
-pub struct SseFormatInput {
-    event: std.json.Value
-    seq_present: bool = false
-    seq: f64 = 0.0
-}
-
-/// One SSE frame: an event name plus the JSON payload, matching JSON.stringify.
-pub fn format_sse_value(event: std.json.Value, seq_present: bool, seq: f64) -> str {
-    let kind: str = match json_property(event, "type") {
-        .Some(v) => match v {
-            .Str { value } => value,
-            _ => "undefined",
-        },
-        .None => "undefined",
+/// One SSE frame: an event name plus the JSON payload. Reads the wrapper with a
+/// zero-allocation cursor and reuses the original event JSON as the data payload.
+pub fn format_sse_text(input: [u8]) -> Option<str> {
+    let root = std.json.Cursor.new(input)
+    let event = match cursor_field(root, "event") {
+        .Some(v) => v,
+        .None => { return .None }
     }
+    let seq_present = cursor_bool(root, "seq_present") ?? false
+    let seq = cursor_number(root, "seq") ?? 0.0
+    let kind: str = match cursor_string(event, "type") {
+        .Some(v) => v,
+        .None => "undefined"
+    }
+    let raw: [u8] = try { event.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    let data = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => { return .None } }
     let id_line: str = if seq_present { "id: ${format_number(seq)}\n" } else { "" }
-    let data = std.json.encode<std.json.Value>(event)
-    "${id_line}event: ${kind}\ndata: ${data}\n\n"
+    .Some("${id_line}event: ${kind}\ndata: ${data}\n\n")
 }
 
 @export("format_sse")
 pub fn wasm_format_sse(input: [u8], mut out: [u8]) -> i32 {
-    let parsed: SseFormatInput = try { std.json.decode_bytes<SseFormatInput>(input)? } catch {
-        std.json.Bad { .. } => { return -2 }
+    match format_sse_text(input) {
+        .Some(frame) => write_text(frame, mut out),
+        .None => -2,
     }
-    write_text(format_sse_value(parsed.event, parsed.seq_present, parsed.seq), mut out)
 }

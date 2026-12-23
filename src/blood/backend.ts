@@ -144,6 +144,15 @@ export interface PublicationReceiptResultJson {
   receipt: PublicationReceiptJson
 }
 
+export interface ObserveResultJson {
+  start: number
+  reply: string
+  settled: boolean
+  failure: TurnFailureJson
+  tool_activity_present: boolean
+  tool_activity: number
+}
+
 export class BloodRefusalError extends Error {
   constructor(readonly code: number) {
     super(`Blood backend refused the call (${code})`)
@@ -181,7 +190,7 @@ interface BloodExports {
   safe_relative_link(target: number, length: number): number
   link_stays_inside(root: number, rootLength: number, target: number, targetLength: number): number
   cron_parse(expression: number, length: number, out: number, outLength: number): number
-  cron_matches(expression: number, length: number, month: number, day: number, weekday: number): number
+  cron_matches_masks(monthsMask: number, daysMask: number, weekMask: number, either: number, month: number, day: number, weekday: number): number
   internet_hostname(hostname: number, length: number, out: number, outLength: number): number
   parse_internet_policy(input: number, length: number, out: number, outLength: number): number
   allows_internet_host(input: number, inputLength: number, hostname: number, hostnameLength: number): number
@@ -208,6 +217,7 @@ interface BloodExports {
   advertised_head(bytes: number, bytesLength: number, branch: number, branchLength: number, out: number, outLength: number): number
   format_sse(input: number, length: number, out: number, outLength: number): number
   to_millis(value: number): number
+  messages_observe(input: number, length: number, out: number, outLength: number): number
   turn_messages_start(input: number, length: number): number
   latest_assistant_reply(input: number, length: number, out: number, outLength: number): number
   last_turn_pair(input: number, length: number, out: number, outLength: number): number
@@ -456,13 +466,47 @@ export const backend = {
     const pair = writePair(root, target)
     return bool(exports.link_stays_inside(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))
   },
-  cronParse(expression: string): { valid: boolean; description: string; minutes: number[] } {
+  cronParse(expression: string): {
+    valid: boolean
+    description: string
+    minutes: number[]
+    monthsMask: number
+    daysMask: number
+    weekMask: number
+    either: boolean
+  } {
     const raw = callText((input, length, out, outLength) => exports.cron_parse(input, length, out, outLength), expression)
-    return JSON.parse(raw) as { valid: boolean; description: string; minutes: number[] }
+    const parsed = JSON.parse(raw) as {
+      valid: boolean
+      description: string
+      minutes: number[]
+      months_mask: number
+      days_mask: number
+      week_mask: number
+      either: boolean
+    }
+    return {
+      valid: parsed.valid,
+      description: parsed.description,
+      minutes: parsed.minutes,
+      monthsMask: parsed.months_mask,
+      daysMask: parsed.days_mask,
+      weekMask: parsed.week_mask,
+      either: parsed.either,
+    }
   },
-  cronMatches(expression: string, month: number, day: number, weekday: number): boolean {
-    const input = writeText(expression)
-    return bool(exports.cron_matches(input.pointer, input.length, month, day, weekday))
+  cronMatchesMasks(input: {
+    monthsMask: number
+    daysMask: number
+    weekMask: number
+    either: boolean
+    month: number
+    day: number
+    weekday: number
+  }): boolean {
+    return bool(exports.cron_matches_masks(
+      input.monthsMask, input.daysMask, input.weekMask, input.either ? 1 : 0,
+      input.month, input.day, input.weekday))
   },
   internetHostname(hostname: string): string | undefined {
     const input = writeText(hostname)
@@ -552,6 +596,11 @@ export const backend = {
     const pair = writePair(goal, orderText)
     return callOut((out, outLength) =>
       exports.work_order_prompt(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength, out, outLength))
+  },
+  observeMessages(query: unknown): ObserveResultJson {
+    const raw = callText((input, length, out, outLength) =>
+      exports.messages_observe(input, length, out, outLength), jsonForBlood(query))
+    return JSON.parse(raw) as ObserveResultJson
   },
   printable(value: string): boolean {
     const input = writeText(value)

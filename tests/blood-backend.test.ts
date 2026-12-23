@@ -5,6 +5,16 @@ import { safeDecode } from "../src/conversation-key"
 import { parseCron } from "../src/automation-cron"
 import { allowsInternetHost, internetHostname, parseInternetPolicy } from "../src/internet-policy"
 import { backend } from "../src/blood/backend"
+import { formatSse } from "../src/events"
+import {
+  isSettled,
+  latestAssistantReply,
+  latestToolActivityAt,
+  observeTurnMessages,
+  turnFailure,
+  turnMessages,
+  type MessageInfo,
+} from "../src/messages"
 
 describe("Blood backend portal", () => {
   test("grows its shared input and output buffers for large strings", () => {
@@ -51,5 +61,43 @@ describe("Blood backend portal", () => {
     expect(backend.retryAfterSeconds("3600", 30)).toBe(30)
     expect(backend.queueCapacity(101)).toBe(10)
     expect(backend.safeDecode("%E2%9C%93")).toBe("✓")
+  })
+  test("grows the output buffer for large results", () => {
+    const big = formatSse({ type: "assistant", text: "x".repeat(12_000) })
+    expect(big.length).toBeGreaterThan(12_000)
+    expect(big.startsWith("event: assistant\ndata: ")).toBe(true)
+    expect(big.endsWith("\n\n")).toBe(true)
+    const cron = parseCron("* * * * *")
+    expect(cron.minutes.length).toBe(1440)
+    expect(cron.minutes[1439]).toBe(1439)
+  })
+
+  test("batched observation matches the individual message helpers", () => {
+    const messages: MessageInfo[] = [
+      { id: "u1", type: "user", content: [{ type: "text", text: "one" }] },
+      { id: "a1", type: "assistant", content: [{ type: "text", text: "old answer" }, { type: "tool", time: { created: 1_700_000_000 } }], time: { created: 1, completed: 2 }, finish: "stop" },
+      { id: "u2", type: "user", content: [{ type: "text", text: "two" }] },
+      { id: "a2", type: "assistant", content: [{ type: "text", text: "new answer" }, { type: "tool", time: { created: 1_700_000_005 } }] },
+      { id: "i1", type: "idle", time: { created: 1_700_000_006_000 }, error: { message: "boom" } },
+    ]
+    const baselines: Array<string | null> = [null, "a1", "missing"]
+    for (const baseline of baselines) {
+      for (const replyBaseline of baselines) {
+        const observed = observeTurnMessages(messages, {
+          baseline,
+          replyBaseline,
+          runStartedAt: 1_700_000_000_000,
+          now: 1_700_000_010_000,
+        })
+        const after = baseline ?? undefined
+        const replyAfter = replyBaseline ?? undefined
+        expect(messages.slice(observed.start).map((message) => message.id))
+          .toEqual(turnMessages(messages, after).map((message) => message.id))
+        expect(observed.reply).toBe(latestAssistantReply(messages, replyAfter))
+        expect(observed.settled).toBe(isSettled(messages, after))
+        expect(observed.failure).toEqual(turnFailure(messages, after, 1_700_000_000_000))
+        expect(observed.toolActivityAt).toBe(latestToolActivityAt(messages, after, 1_700_000_010_000))
+      }
+    }
   })
 })

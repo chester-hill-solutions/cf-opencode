@@ -21,12 +21,74 @@ export interface MessageInfo {
 }
 
 function query(messages: MessageInfo[], afterID?: string, runStartedAt?: number, now?: number) {
+  // The Blood reader walks fields in document order with Cursor; keep the
+  // message array last so scalar lookups never scan past it.
   return {
-    messages,
     has_after: afterID !== undefined,
     after_id: afterID ?? "",
+    reply_has_after: afterID !== undefined,
+    reply_after_id: afterID ?? "",
     has_run_started: runStartedAt !== undefined && Boolean(runStartedAt),
-    run_started_at: now ?? runStartedAt ?? 0,
+    run_started_at: runStartedAt ?? 0,
+    now: now ?? runStartedAt ?? 0,
+    messages,
+  }
+}
+
+function projectFailure(result: {
+  present: boolean
+  message: string
+  at_present: boolean
+  at: number
+  id_present: boolean
+  id: string
+}): TurnFailure | undefined {
+  if (!result.present) return undefined
+  return {
+    message: result.message,
+    ...(result.at_present ? { at: result.at } : {}),
+    ...(result.id_present ? { id: result.id } : {}),
+  }
+}
+
+export interface TurnObservation {
+  start: number
+  reply: string
+  settled: boolean
+  failure: TurnFailure | undefined
+  toolActivityAt: number | undefined
+}
+
+export interface ObserveTurnOptions {
+  baseline: string | null
+  replyBaseline?: string | null
+  runStartedAt?: number
+  now?: number
+}
+
+/**
+ * One Blood call for every value the conversation poll reads from the same
+ * message list: turn start, public reply, settlement, failure and tool activity.
+ */
+export function observeTurnMessages(messages: MessageInfo[], options: ObserveTurnOptions): TurnObservation {
+  const baseline = options.baseline
+  const replyBaseline = options.replyBaseline === undefined ? baseline : options.replyBaseline
+  const result = backend.observeMessages({
+    has_after: baseline !== null,
+    after_id: baseline ?? "",
+    reply_has_after: replyBaseline !== null,
+    reply_after_id: replyBaseline ?? "",
+    has_run_started: options.runStartedAt !== undefined && Boolean(options.runStartedAt),
+    run_started_at: options.runStartedAt ?? 0,
+    now: options.now ?? Date.now(),
+    messages,
+  })
+  return {
+    start: result.start,
+    reply: result.reply,
+    settled: result.settled,
+    failure: projectFailure(result.failure),
+    toolActivityAt: result.tool_activity_present ? result.tool_activity : undefined,
   }
 }
 
@@ -93,13 +155,7 @@ export function turnFailure(
   afterID?: string,
   runStartedAt?: number,
 ): TurnFailure | undefined {
-  const result = backend.turnFailure(query(messages, afterID, runStartedAt))
-  if (!result.present) return undefined
-  return {
-    message: result.message,
-    ...(result.at_present ? { at: result.at } : {}),
-    ...(result.id_present ? { id: result.id } : {}),
-  }
+  return projectFailure(backend.turnFailure(query(messages, afterID, runStartedAt)))
 }
 
 /** Stable identity for a failure, so a redelivered poll does not repeat it. */

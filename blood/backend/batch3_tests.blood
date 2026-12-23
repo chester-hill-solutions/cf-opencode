@@ -67,17 +67,17 @@ test "alerts fire once per new counter high-water mark" {
 }
 
 test "model catalogue selection" {
-    let models = b3_parse(r#"[
+    let models = r#"[
         {"providerID":"opencode","id":"a","name":"A","ref":"opencode/a","cost":"low","tags":["fast"],"recommended":true},
         {"providerID":"opencode","id":"b","name":"B","ref":"opencode/b","cost":"free","tags":["fast"]},
         {"providerID":"openai","id":"c","name":"C","ref":"openai/c","cost":"high","tags":["tools"]}
-    ]"#)
-    assert recommend_index(models) == 0
-    assert recommend_index(b3_parse(r#"[{"providerID":"x","ref":"x/a"},{"providerID":"y","ref":"y/b","recommended":true}]"#)) == 1
-    assert recommend_index(b3_parse("[]")) == -1
-    assert find_index(models, "openai/c") == 2
-    assert find_index(models, "nope/nope") == -1
-    let groups = group_models(models)
+    ]"#
+    assert recommend_index_text(std.bytes.of_str(models)) == 0
+    assert recommend_index_text(std.bytes.of_str(r#"[{"providerID":"x","ref":"x/a"},{"providerID":"y","ref":"y/b","recommended":true}]"#)) == 1
+    assert recommend_index_text(std.bytes.of_str("[]")) == -1
+    assert find_index_text(std.bytes.of_str(models), "openai/c") == 2
+    assert find_index_text(std.bytes.of_str(models), "nope/nope") == -1
+    let groups = group_models_text(std.bytes.of_str(models))
     assert groups.len() == 2
     assert groups[0].provider == "opencode" && groups[0].indices == [0, 1]
     assert groups[1].provider == "openai" && groups[1].indices == [2]

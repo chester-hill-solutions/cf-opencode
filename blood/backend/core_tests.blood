@@ -137,15 +137,17 @@ test "archive member safety" {
     assert !link_stays_inside_text("/workspace", "")
 }
 
+priv fn sse_text(input: str) -> str {
+    match format_sse_text(std.bytes.of_str(input)) {
+        .Some(v) => v,
+        .None => ""
+    }
+}
+
 test "formatSse frames events like JSON.stringify" {
-    let event: std.json.Value = std.json.Value.parse(r#"{"type":"assistant","text":"hi"}"#) ?? .Null
-    assert format_sse_value(event, false, 0.0) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n\n"
-    let permission: std.json.Value = std.json.Value.parse(r#"{"type":"permission","requestID":"req_1","action":"shell","resources":["ls"]}"#) ?? .Null
-    assert format_sse_value(permission, false, 0.0) == "event: permission\ndata: {\"type\":\"permission\",\"requestID\":\"req_1\",\"action\":\"shell\",\"resources\":[\"ls\"]}\n\n"
-    let settled: std.json.Value = std.json.Value.parse(r#"{"type":"settled"}"#) ?? .Null
-    assert format_sse_value(settled, true, 7.0) == "id: 7\nevent: settled\ndata: {\"type\":\"settled\"}\n\n"
-    let reset: std.json.Value = std.json.Value.parse(r#"{"type":"reset"}"#) ?? .Null
-    assert format_sse_value(reset, false, 0.0) == "event: reset\ndata: {\"type\":\"reset\"}\n\n"
-    let escaped: std.json.Value = std.json.Value.parse(r#"{"type":"assistant","text":"quote \" back \\ café 🧪"}"#) ?? .Null
-    assert format_sse_value(escaped, false, 0.0) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"quote \\\" back \\\\ café 🧪\"}\n\n"
+    assert sse_text(r#"{"event":{"type":"assistant","text":"hi"},"seq_present":false,"seq":0}"#) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n\n"
+    assert sse_text(r#"{"event":{"type":"permission","requestID":"req_1","action":"shell","resources":["ls"]},"seq_present":false,"seq":0}"#) == "event: permission\ndata: {\"type\":\"permission\",\"requestID\":\"req_1\",\"action\":\"shell\",\"resources\":[\"ls\"]}\n\n"
+    assert sse_text(r#"{"event":{"type":"settled"},"seq_present":true,"seq":7}"#) == "id: 7\nevent: settled\ndata: {\"type\":\"settled\"}\n\n"
+    assert sse_text(r#"{"event":{"type":"reset"},"seq_present":false,"seq":0}"#) == "event: reset\ndata: {\"type\":\"reset\"}\n\n"
+    assert sse_text(r#"{"event":{"type":"assistant","text":"quote \" back \\ café 🧪"},"seq_present":false,"seq":0}"#) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"quote \\\" back \\\\ café 🧪\"}\n\n"
 }

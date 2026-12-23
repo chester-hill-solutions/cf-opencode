@@ -90,14 +90,21 @@ export const MODEL_CATALOG: ModelOption[] = [
 ]
 
 /** Pick the catalogue entry the harness recommends. */
+const catalogJson = JSON.stringify(MODEL_CATALOG)
+
+/** Avoid re-encoding the static catalogue on every selection. */
+function encodeModels(models: ModelOption[]): string {
+  return models === MODEL_CATALOG ? catalogJson : JSON.stringify(models)
+}
+
 export function recommendModel(models: ModelOption[] = MODEL_CATALOG): ModelOption {
-  const index = backend.recommendModel(JSON.stringify(models))
+  const index = backend.recommendModel(encodeModels(models))
   return models[index]!
 }
 
 export function groupByProvider(models: ModelOption[] = MODEL_CATALOG): Record<string, ModelOption[]> {
   const groups: Record<string, ModelOption[]> = {}
-  for (const group of backend.groupModels(JSON.stringify(models))) {
+  for (const group of backend.groupModels(encodeModels(models))) {
     groups[group.provider] = group.indices.flatMap((index) => {
       const model = models[index]
       return model === undefined ? [] : [model]
@@ -107,6 +114,6 @@ export function groupByProvider(models: ModelOption[] = MODEL_CATALOG): Record<s
 }
 
 export function findModel(ref: string, models: ModelOption[] = MODEL_CATALOG): ModelOption | undefined {
-  const index = backend.findModel(JSON.stringify(models), ref)
+  const index = backend.findModel(encodeModels(models), ref)
   return index < 0 ? undefined : models[index]
 }

@@ -65,18 +65,18 @@ listed decisions are resolved inside Blood.
 | `src/agent-tool-config.ts` | `agent_tool_config.blood` | `https://host[:port]` origin pattern, status-key pattern, branch-key rule, conversation allowlist | token derivation (`node:crypto`) and result object assembly |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
-| `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, date matching | `Date.getUTC*` extraction |
+| `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
 | `src/backoff.ts` | `backoff.blood` | JavaScript-Number subset for Retry-After (incl. `0x`/`0o`/`0b`), fallback 1, non-finite/negative refusal, cap | `null` → `""` |
 | `src/budget.ts` | `budget.blood` | disabled cap ≤ 0, non-finite handling, ceiling at `spent >= cap`, next UTC-midnight + one-minute slack with past guard | none |
 | `src/control-auth.ts` | `control_auth.blood` | length-independent equality, bearer prefix check, lowercase hex encoding | SHA-256 via WebCrypto |
 | `src/conversation-key.ts` | `conversation_key.blood` | `tenant:…:agent:…:branch:` rule, percent decoding with strict UTF-8 validation | `KEY_PATTERN` RegExp constant (consumed by web and routes) |
-| `src/events.ts` | `events.blood` | slow-subscriber threshold, SSE frame construction (`id`, `event`, JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
+| `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
 | `src/leases.ts` | `leases.blood` | active lease count, refresh precedence, cap floor of 1, earliest expiry, grant/refusal | discriminated-union projection |
-| `src/messages.ts` | `messages.blood` | turn start (baseline vs last user), assistant reply assembly, last turn pair, settlement check, tool-activity timestamps, failure extraction and time scoping, failure key | message types |
-| `src/models.ts` | `models.blood` | recommended/first selection, lookup by ref, provider grouping order | `MODEL_CATALOG` data |
+| `src/messages.ts` | `messages.blood` | zero-allocation Cursor reads; turn start (baseline vs last user), assistant reply assembly, last turn pair, settlement check, tool-activity timestamps, failure extraction and time scoping, failure key; single-pass batched `observeTurnMessages` for the poll path | message types |
+| `src/models.ts` | `models.blood` | cursor-based recommended/first selection, lookup by ref, provider grouping order | `MODEL_CATALOG` data (catalogue JSON cached in TS) |
 | `src/printable.ts` | `printable.blood` | control-character predicate allowing tab and newline | none |
 | `src/public-git-refs.ts` | `public_git_refs.blood` | pkt-line service header, packet sizes, ref/capabilities/sha grammar, target ref resolution, duplicate/zero ref refusal | HTTP request, response streaming and size cap |
 | `src/queue.ts` | `queue.blood` | capacity bounds/default, retry delay, capacity-rejection text, exported constants | JavaScript `Number()` coercion and `Error` message extraction |
@@ -134,85 +134,114 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-22 on macOS arm64 (Blood 0.0.19):
 
-- `bun run test:blood` — `ok listed=0 picked=52 executed=0 passed=52 failed=0 skipped=0 refused=0 cached=52` (exit 0)
-- `bun run check:blood` — `ok: check` (exit 0); `blood lint` exits 0 with one advice finding (`bool_param_flag` on `turn_failure_value`)
-- `bun test tests` — `1399 pass, 0 fail, 11917 expect() calls, 184 files` (exit 0)
+- `bun run build:blood` — `built 774090 bytes -> blood/backend/aboiteau_backend.wasm (sha256 307b969af9ecf959e1c9534e583b0017b291cb9e59518265824b2d49dc1cef8c)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=53 executed=0 passed=53 failed=0 skipped=0 refused=0 cached=53` (exit 0)
+- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 53 passed (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet, strict types, DRY, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
 ## Performance
 
 Measured on 2026-12-22 with Bun 1.4.4 on macOS arm64 (Apple silicon),
 comparing each Blood-backed module with the original TypeScript from `git show
-HEAD:src/<module>.ts`, in the same process, after warm-up. `us/op` is
+HEAD~1:src/<module>.ts`, in the same process, after warm-up. `us/op` is
 microseconds per call; smaller is faster. Ratios below `x1` mean Blood is faster.
 
-| Operation | Original TS | Blood (via wasm) | Ratio |
+### After the boundary fix
+
+| Operation | Original TS | Blood via wasm | Ratio |
 | --- | ---: | ---: | ---: |
-| `budgetExceeded(5.01, 5)` | 0.002 us | 0.011 us | 4.6x |
-| `nextBudgetReset(now)` | 0.050 us | 0.007 us | 0.14x |
-| `retryAfterSeconds("3600", 30)` | 0.020 us | 0.094 us | 4.6x |
-| `decideContainerLease` | 0.085 us | 0.686 us | 8.1x |
+| `budgetExceeded(5.01, 5)` | 0.014 us | 0.014 us | 0.96x |
+| `nextBudgetReset(now)` | 0.051 us | 0.007 us | 0.14x |
+| `retryAfterSeconds("3600", 30)` | 0.021 us | 0.098 us | 4.6x |
+| `decideContainerLease` | 0.085 us | 0.711 us | 8.3x |
 | `queueCapacity("7")` | 0.008 us | 0.014 us | 1.7x |
-| `isCapacityRejection` | 0.149 us | 0.273 us | 1.8x |
-| `parseCron("*/15 9 * * 1-5")` | 2.547 us | 2.476 us | 0.97x |
-| `parseCron(...).matches(date)` | 0.030 us | 1.258 us | 41.8x |
-| `internetHostname("API.Example.COM.")` | 0.195 us | 0.277 us | 1.4x |
-| `parseInternetPolicy(filtered)` | 0.496 us | 1.763 us | 3.6x |
-| `allowsInternetHost` | 0.850 us | 1.810 us | 2.1x |
-| `slackActorVerdict` | 0.057 us | 0.425 us | 7.5x |
-| `approvalVerdict` | 0.047 us | 0.474 us | 10.0x |
-| `evaluateAlerts` | 0.300 us | 2.289 us | 7.6x |
-| `recommendModel` | 0.016 us | 6.217 us | 384x |
-| `findModel` | 0.051 us | 8.186 us | 161x |
-| `groupByProvider` | 0.099 us | 9.216 us | 94x |
-| `parseWorkOrder` | 0.233 us | 0.930 us | 4.0x |
-| `workOrderPrompt` | 0.139 us | 0.809 us | 5.8x |
-| `isSlowSubscriber` | 0.003 us | 0.012 us | 3.7x |
-| `formatSse` | 0.050 us | 1.064 us | 21x |
-| `turnMessages` (40 messages) | 0.122 us | 52.3 us | 427x |
-| `latestAssistantReply` (40 messages) | 0.651 us | 65.4 us | 101x |
-| `lastTurnPair` (40 messages) | 0.306 us | 70.1 us | 229x |
-| `isSettled` (40 messages) | 0.239 us | 80.3 us | 336x |
-| `turnFailure` (40 messages) | 0.345 us | 77.5 us | 225x |
-| `durableUsageEvent` | 0.235 us | 3.807 us | 16x |
-| `reconcileUsageCost` | 1.726 us | 2.636 us | 1.5x |
-| `parseGitHubReviewEvent` | 0.238 us | 8.913 us | 37x |
-| `matchGitHubReview` | 0.099 us | 2.525 us | 26x |
-| `safeArchiveMembers` | 0.221 us | 0.225 us | 1.0x |
-| `linkStaysInside` | 0.007 us | 0.150 us | 21x |
-| `settlementStatus` | 0.024 us | 1.872 us | 76x |
-| `constantTimeEqual` | 0.011 us | 0.129 us | 12x |
-| `checkedEditText` | 0.070 us | 0.240 us | 3.5x |
-| `isTurnModel` | 0.014 us | 0.329 us | 24x |
-| `printable` | 0.026 us | 0.092 us | 3.6x |
-| `createSseParser` feed | 0.309 us | 1.030 us | 3.3x |
+| `isCapacityRejection` | 0.168 us | 0.317 us | 1.9x |
+| `parseCron("*/15 9 * * 1-5")` | 3.964 us | 2.969 us | 0.75x |
+| `parseCron(...).matches(date)` | 0.034 us | 0.016 us | 0.47x |
+| `internetHostname("API.Example.COM.")` | 0.210 us | 0.325 us | 1.6x |
+| `parseInternetPolicy(filtered)` | 0.569 us | 1.854 us | 3.3x |
+| `allowsInternetHost` | 1.198 us | 1.870 us | 1.6x |
+| `slackActorVerdict` | 0.057 us | 0.474 us | 8.3x |
+| `approvalVerdict` | 0.052 us | 0.490 us | 9.4x |
+| `evaluateAlerts` | 0.291 us | 2.269 us | 7.8x |
+| `recommendModel` | 0.017 us | 0.608 us | 36x |
+| `findModel` | 0.047 us | 2.155 us | 46x |
+| `groupByProvider` | 0.115 us | 2.724 us | 24x |
+| `parseWorkOrder` | 0.237 us | 0.922 us | 3.9x |
+| `workOrderPrompt` | 0.130 us | 0.798 us | 6.2x |
+| `isSlowSubscriber` | 0.003 us | 0.014 us | 4.4x |
+| `formatSse` | 0.053 us | 1.101 us | 21x |
+| `turnMessages` (40 messages) | 0.117 us | 29.2 us | 249x |
+| `latestAssistantReply` (40 messages) | 0.604 us | 41.4 us | 69x |
+| `lastTurnPair` (40 messages) | 0.311 us | 42.7 us | 138x |
+| `isSettled` (40 messages) | 0.221 us | 43.3 us | 196x |
+| `turnFailure` (40 messages) | 0.329 us | 41.5 us | 126x |
+| `durableUsageEvent` | 0.265 us | 3.715 us | 14x |
+| `reconcileUsageCost` | 0.142 us | 2.656 us | 19x |
+| `parseGitHubReviewEvent` | 0.267 us | 9.263 us | 35x |
+| `matchGitHubReview` | 0.093 us | 2.414 us | 26x |
+| `safeArchiveMembers` | 0.218 us | 0.223 us | 1.0x |
+| `linkStaysInside` | 0.008 us | 0.134 us | 17x |
+| `settlementStatus` | 0.026 us | 1.890 us | 73x |
+| `constantTimeEqual` | 0.010 us | 0.122 us | 12x |
+| `checkedEditText` | 0.066 us | 0.228 us | 3.4x |
+| `isTurnModel` | 0.013 us | 0.348 us | 26x |
+| `printable` | 0.026 us | 0.093 us | 3.5x |
+| `createSseParser` feed | 0.300 us | 1.132 us | 3.8x |
 
-Scaling of the JSON-heavy message helpers (the most expensive path):
+### The conversation poll path (batched crossing)
 
-| Message count | `turnMessages` TS | `turnMessages` Blood | `isSettled` TS | `isSettled` Blood |
-| ---: | ---: | ---: | ---: | ---: |
-| 40 | 0.23 us | 45.8 us | 0.23 us | 78.4 us |
-| 200 | 0.23 us | 188.9 us | 0.83 us | 245.2 us |
-| 500 | 0.43 us | 466.4 us | 2.02 us | 605.5 us |
+The conversation poll needs the reply, settlement, failure and latest tool activity
+from one message list. Before the fix that was four separate JS->wasm calls, each
+re-serialising the list and building a Blood JSON DOM. Now one
+`observeTurnMessages` call computes all four in a single pass over a Cursor.
 
-Startup and footprint:
+| Messages | TS (4 helpers) | Blood (4 separate calls) | Blood (1 batched call) |
+| ---: | ---: | ---: | ---: |
+| 40 | 2.2 us | 166.6 us | 54.3 us |
+| 80 | 3.8 us | 323.5 us | 113.1 us |
+| 200 | 12.5 us | 813.3 us | 286.3 us |
+| 500 | 25.0 us | 1954.4 us | 742.7 us |
 
-- `blood/backend/aboiteau_backend.wasm`: 733,766 bytes raw, 250,647 bytes gzip.
-- Fresh-process import + instantiation: about 8.4–15.7 ms warm (48.8 ms on the first
-  cold run measured).
+### What changed in the boundary fix
+
+| Before | After |
+| --- | --- |
+| Every JSON call built a `std.json.Value` DOM in Blood | `messages`, `models` and `formatSse` read JSON with zero-allocation `std.json.Cursor`; `std.json.Cursor` field order puts scalar query fields before the message array |
+| `json_get` cloned the whole object before reading one property | `json_get` uses `get_view` and clones only the matched value; `messages` compares `type`/`id` on raw bytes |
+| `cron.matches` re-parsed the expression string on every date check | `cron_parse` returns month/day/week bit masks; `matches` passes scalars only |
+| `models` re-stringified the static catalogue on every call | The catalogue JSON is cached once in TypeScript; Blood reads it with Cursor |
+| The poll made four Blood calls (reply, settled, failure, tool activity) | One `messages_observe` Blood call returns all four |
+| `formatSse` parsed and re-encoded the event JSON | Cursor reads the wrapper and reuses the original event JSON bytes as `data` |
+
+Across the optimization passes (first DOM-based port -> final):
+
+- `cron matches`: 1.258 us -> 0.016 us
+- `recommendModel` / `findModel` / `groupByProvider`: 6.217 / 8.186 / 9.216 us -> 0.608 / 2.155 / 2.724 us
+- `evaluateAlerts`: 8.536 us -> 2.269 us
+- `durableUsageEvent`: 10.410 us -> 3.715 us
+- `parseGitHubReviewEvent`: 32.702 us -> 9.263 us
+- `turnMessages` (40 messages): 62.591 us -> 29.248 us
+- 40-message poll path: 4 separate Blood helpers 166.6 us -> 1 batched Blood call 54.3 us
+- 500-message poll path: 4 separate Blood helpers 1954.4 us -> 1 batched Blood call 742.7 us
+
+### Startup and footprint
+
+- `blood/backend/aboiteau_backend.wasm`: 774,090 bytes raw, 263,317 bytes gzip.
+- Fresh-process import + instantiation: about 9–16 ms warm (about 49 ms on the
+  first cold run measured).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
 
-What this means in absolute terms: the microsecond-scale decisions are
-negligible; the JSON-heavy helpers are the measurable cost. With a 2 s poll
-cadence, a 100-message conversation calling five message helpers per tick spends
-roughly a quarter of a millisecond per poll (`< 0.02%` of one core). The cost grows
-linearly with message history and shows up as relative regression on small calls,
-because every cross-boundary call pays JSON encode/decode and WebAssembly DOM
-allocation. If a deployment needs to shave that path, the options are to keep the
-message helpers in TypeScript, add a cursor-based Blood API that avoids building
-the DOM, or cache the parsed query per poll; none is done here.
+What this means in absolute terms: the scalar decisions are sub-microsecond;
+JSON-array helpers are the measurable cost, linear in message count. At a 2 s
+poll cadence, a 40-message conversation spends about 0.05 ms per poll on the
+batched Blood observation (well under 0.01% of one core), and a 500-message
+conversation about 0.75 ms per poll. The remaining gap to TypeScript is the
+cost of scanning JSON inside Blood on every call.

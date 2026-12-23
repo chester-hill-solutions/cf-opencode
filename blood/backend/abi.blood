@@ -27,3 +27,79 @@ pub fn utf16_length(text: str) -> u64 {
     }
     n
 }
+
+/// Look up a field in a JSON object cursor; absent or malformed is None.
+/// Zero heap allocations.
+pub fn cursor_field(cursor: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    cursor.get_field(key) ?? .None
+}
+
+/// Decode a string field from a cursor, None when absent or not a string.
+pub fn cursor_string(cursor: std.json.Cursor, key: str) -> Option<str> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a boolean field from a cursor.
+pub fn cursor_bool(cursor: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a numeric field from a cursor.
+pub fn cursor_number(cursor: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    try { .Some(found.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decode a cursor as a number, with malformed or non-number values as None.
+pub fn cursor_as_number(cursor: std.json.Cursor) -> Option<f64> {
+    try { .Some(cursor.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// True when the string field `key` equals `expected`, without allocating for
+/// plain (unescaped) strings. Escaped strings fall back to full decoding.
+pub fn cursor_field_equals(cursor: std.json.Cursor, key: str, expected: str) -> bool {
+    let found = match cursor_field(cursor, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let raw: [u8] = try { found.as_str_raw()? } catch { std.json.Bad { .. } => { return false } }
+    if raw.len() != expected.len() { return false }
+    for i in 0..raw.len() {
+        if raw[i] == '\\' {
+            return match cursor_string(cursor, key) {
+                .Some(text) => text == expected,
+                .None => false,
+            }
+        }
+        if raw[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+/// JavaScript truthiness of the JSON value at `cursor`, without allocating.
+pub fn cursor_truthy(cursor: std.json.Cursor) -> bool {
+    match cursor.kind() ?? .Null {
+        .Null => false,
+        .Bool => cursor.as_bool() ?? false,
+        .Number => match cursor_as_number(cursor) {
+            .Some(n) => n != 0.0,
+            .None => true,
+        },
+        .Str => {
+            let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return false } }
+            raw.len() > 2
+        },
+        .Array | .Object => true,
+    }
+}
