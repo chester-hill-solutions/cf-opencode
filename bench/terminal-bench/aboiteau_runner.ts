@@ -9,12 +9,13 @@
  * keeps credentials in the container process, not the workspace.
  */
 import { OpenCode } from "@opencode/client";
-import { cp, mkdir, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 function arg(name: string, fallback?: string): string {
   const index = process.argv.indexOf("--" + name);
-  if (index >= 0 && process.argv[index + 1] !== undefined) return process.argv[index + 1]!;
+  const value = index >= 0 ? process.argv[index + 1] : undefined;
+  if (value !== undefined) return value;
   if (fallback !== undefined) return fallback;
   throw new Error("missing --" + name);
 }
@@ -59,7 +60,9 @@ async function waitForHttp(url: string, attempts = 100): Promise<void> {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
       if (response.ok) return;
-    } catch {}
+    } catch {
+      // Probe again until the control server answers or attempts run out.
+    }
     await Bun.sleep(300);
   }
   throw new Error("control server did not become ready");
@@ -119,8 +122,9 @@ try {
   started = true;
   const portInfo = await runDocker(["port", containerName, "4001/tcp"]);
   const match = /:(\d+)\s*$/.exec(portInfo.split("\n")[0] ?? "");
-  if (!match) throw new Error("could not read mapped control port from " + portInfo);
-  baseUrl = "http://127.0.0.1:" + match[1];
+  const port = match?.[1];
+  if (!port) throw new Error("could not read mapped control port from " + portInfo);
+  baseUrl = "http://127.0.0.1:" + port;
   await waitForHttp(baseUrl + "/health");
 
   const configured = await control("/configure", {
