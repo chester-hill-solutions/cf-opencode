@@ -1,0 +1,25 @@
+namespace aboiteau.backend
+
+priv fn ocv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "objective_context_message validates timelines" {
+    assert valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200}"#))
+    assert !valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":100}"#))
+    assert !valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":86400101}"#))
+    assert valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200,"deliveredAt":100}"#))
+    assert !valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200,"deliveredAt":200}"#))
+    assert valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200,"deliveredAt":150,"incorporatedAt":150}"#))
+    assert !valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200,"incorporatedAt":150}"#))
+    assert !valid_objective_timeline_value(ocv(r#"{"acceptedAt":100,"expiresAt":200,"deliveredAt":150,"incorporatedAt":200}"#))
+    assert !valid_objective_timeline_value(ocv("null"))
+}
+
+test "objective_context_message hashes the canonical mailbox payload" {
+    let scope = ocv(r#"{"tenantID":"pilot","objectiveID":"project","senderID":"contract","recipientID":"consumer","taskID":"task","turnID":"turn","grantID":"grant"}"#)
+    let input = ocv(r#"{"deliveryID":"delivery","text":"hello","expiresAt":200}"#)
+    assert objective_message_digest_value(scope, input) == .Some("c0d878586bc16114fd2a3db25879fab07f8bd7d715c19680f4addb794ab2d1f7")
+    assert objective_message_digest_value(scope, ocv(r#"{"deliveryID":"delivery","text":"hello"}"#)).is_none()
+    assert objective_message_digest_value(.Null, input).is_none()
+}

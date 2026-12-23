@@ -411,6 +411,15 @@ export interface BloodExports {
   settings_reserve_rows(input: number, length: number, out: number, outLength: number): number
   settings_reserve_final(input: number, length: number, out: number, outLength: number): number
   settings_release_decision(input: number, length: number, out: number, outLength: number): number
+  provider_response_messages(input: number, length: number, out: number, outLength: number): number
+  provider_complete_history(input: number, length: number, out: number, outLength: number): number
+  provider_agent_prompt(input: number, length: number, out: number, outLength: number): number
+  valid_objective_timeline(input: number, length: number, out: number, outLength: number): number
+  objective_message_digest(input: number, length: number, out: number, outLength: number): number
+  objective_authority_reason(input: number, length: number, out: number, outLength: number): number
+  objective_budget_reason(input: number, length: number, out: number, outLength: number): number
+  objective_decision(input: number, length: number, out: number, outLength: number): number
+  exceeds_objective_budget(admitted: number, limit: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

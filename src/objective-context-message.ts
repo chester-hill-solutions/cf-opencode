@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { sha256Hex } from "./control-auth"
+import { backend } from "./blood/backend"
 import { validTenantID } from "./tenancy"
 
 // Internal pilot only. One direct recipient and one already admitted turn.
@@ -24,10 +24,7 @@ export const entrySchema = z.strictObject({
   deliveredAt: time.optional(), incorporatedAt: time.optional(),
 })
 export function validTimeline(entry: z.infer<typeof entrySchema>) {
-  if (entry.expiresAt <= entry.acceptedAt || entry.expiresAt - entry.acceptedAt > OBJECTIVE_MAILBOX_LIMITS.lifetimeMs) return false
-  if (entry.deliveredAt === undefined) return entry.incorporatedAt === undefined
-  if (entry.deliveredAt < entry.acceptedAt || entry.deliveredAt >= entry.expiresAt) return false
-  return entry.incorporatedAt === undefined || (entry.incorporatedAt >= entry.deliveredAt && entry.incorporatedAt < entry.expiresAt)
+  return backend.validObjectiveTimeline(entry)
 }
 
 export type ObjectiveMailboxScope = Readonly<z.infer<typeof scopeSchema>>
@@ -40,12 +37,12 @@ export type ObjectiveDeliveryReceipt = Readonly<Entry & {
   modelConsumption: "unknown"
 }>
 
-export function digestFor(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
-  return sha256Hex(JSON.stringify(["objective-mailbox-v1", scope, input.deliveryID, input.expiresAt, input.text]))
+export function digestFor(scope: ObjectiveMailboxScope, input: ObjectiveMessage): Promise<string> {
+  return Promise.resolve(backend.objectiveMessageDigest(scope, input))
 }
 
 /** Prepare an exact authority binding on the host without creating a delivery. */
-export function objectiveMessageDigest(scope: ObjectiveMailboxScope, input: ObjectiveMessage) {
+export function objectiveMessageDigest(scope: ObjectiveMailboxScope, input: ObjectiveMessage): Promise<string> {
   return digestFor(scopeSchema.parse(scope), messageSchema.parse(input))
 }
 

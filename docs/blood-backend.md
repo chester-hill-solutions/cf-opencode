@@ -161,6 +161,9 @@ listed decisions are resolved inside Blood.
 | `src/accounting-policy.ts` | `accounting_policy.blood` | OpenCode version guard, ordered config precedence, malformed-entry diagnostics and message text | runtime package pin, async client/server info gate |
 | `src/conversation/github-review-accounting.ts` | `github_review_accounting.blood` | provider config parsing, reserve/usage pricing, date and amount checks, acknowledgement matching and reserve outcome | fetch/Response orchestration and adapter class |
 | `src/settings-reservations.ts` | `settings_reservations.blood` | reservation input parsing, retirement keys, ledger/hold/retirement validation, prior/row/final reserve decisions and release retirement | storage transactions, list caps, Response mapping, settings normalization |
+| `src/provider-channel/protocol-messages.ts` | `provider_protocol.blood` | response item/message conversion, tool-call history validation and agent prompt history assembly | zod request schemas, provider protocol normalization and Responses |
+| `src/objective-context-message.ts` | `objective_context_message.blood` | delivery timeline validation and canonical mailbox SHA-256 digest | zod schemas, deadline/current-time gate and mailbox storage |
+| `src/objective-authority.ts` | `objective_authority.blood` | identity/grant/narrowing reason ordering, budget headroom and final decision projection | zod validation, live branch slot recomputation and contract fingerprint hashing |
 
 ## What remains in TypeScript
 
@@ -205,11 +208,10 @@ transports. Relative to the open tickets:
   tenancy, approval, workspace checks and Slack/workspace command decisions
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
-- **#802 / #459 / #439** — accounting policy, GitHub review pricing/config,
-  reservation/retirement decisions and turn-observation projection now run in
-  Blood; the next ticket-aligned pure modules are provider protocol validation
-  (#803), objective authority/mailbox validity (#695), agent-name quota and the
-  remaining usage/scheduler policy.
+- **#803 / #695** — provider protocol message conversion, objective delivery
+  timeline/digest and objective authority reasons/budget/decision now run in
+  Blood; the next ticket-aligned pure modules are agent-name quota (#802),
+  mailbox operations, and the remaining usage/scheduler policy.
 
 ## Build and test
 
@@ -235,8 +237,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4046335 bytes -> blood/backend/aboiteau_backend.wasm (sha256 1d397f559eb6140c1d732ec2d2d769347e913bf97f7cd6671eab3d5f812fdeec)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=535 executed=6 passed=535 failed=0 skipped=0 refused=0 cached=529` (exit 0)
+- `bun run build:blood` — `built 4130709 bytes -> blood/backend/aboiteau_backend.wasm (sha256 7674ed529df1d4d87bef682d463920dc84f0eb16c4f04c9c873b68a9c3c5aae9)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=542 executed=7 passed=542 failed=0 skipped=0 refused=0 cached=535` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -245,8 +247,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 94 domain modules, 146 `.blood` sources, 51 `*_tests.blood` suites,
-404 `@export` wrappers, 535 Blood tests and 52,023 lines of Blood.
+Blood backend totals: 97 domain modules, 152 `.blood` sources, 54 `*_tests.blood` suites,
+413 `@export` wrappers, 542 Blood tests and 52,790 lines of Blood.
 
 ## Performance
 
@@ -517,10 +519,32 @@ final), preserving the storage read order and list-cap checks while keeping
 decisions in Blood. These are low-frequency paths; the largest measured call is
 `projectTurnObservation` at under 7 us.
 
+### Wave added on 2026-12-23 (provider protocol, objective context and authority)
+
+Same method: warmed, same process, Blood via wasm versus the original TypeScript
+from `git archive HEAD` (the fork commit before this wave). Outputs matched with
+deep equality. Ratios above 1 mean Blood is slower; the absolute cost is the
+wasm JSON boundary.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `responseMessages` | 0.167 us | 5.562 us | 33.22x |
+| `completeHistory` | 0.181 us | 6.006 us | 33.23x |
+| `agentPrompt` | 0.228 us | 3.451 us | 15.11x |
+| `validTimeline` | 0.145 us | 1.504 us | 10.40x |
+| `objectiveMessageDigest` | 31.535 us | 17.446 us | 0.55x |
+| `exceedsObjectiveBudget` | 0.045 us | 0.193 us | 4.29x |
+| `decideObjectiveAuthority` | 194.910 us | 188.292 us | 0.97x |
+
+The objective decision path remains a single asynchronous call path around the
+same branch/fingerprint work, with pure reasons and budget rules in Blood; the
+mailbox digest avoids WebCrypto setup overhead inside Blood and is about 1.8x
+faster.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,046,335 bytes raw, 1,314,800 bytes gzip.
-- Fresh-process import + instantiation: about 40 ms warm (5 runs, 38–49 ms).
+- `blood/backend/aboiteau_backend.wasm`: 4,130,709 bytes raw, 1,342,002 bytes gzip.
+- Fresh-process import + instantiation: about 38 ms warm (5 runs, 38–39 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

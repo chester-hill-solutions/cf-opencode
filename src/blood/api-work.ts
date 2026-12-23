@@ -543,4 +543,47 @@ export const workBackend = {
       wasm.settings_release_decision(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  providerResponseMessages<T>(input: unknown, instructions: string | null | undefined): T[] {
+    const raw = callText((p, l, o, ol) =>
+      wasm.provider_response_messages(p, l, o, ol),
+    jsonForBlood({ input, instructions: instructions ?? null }))
+    return JSON.parse(raw) as T[]
+  },
+  providerCompleteHistory(messages: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.provider_complete_history(p, l, o, ol), jsonForBlood(messages))
+    return JSON.parse(raw) as boolean
+  },
+  providerAgentPrompt(messages: unknown): string | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.provider_agent_prompt(p, l, o, ol), jsonForBlood(messages))
+    return JSON.parse(raw) as string | null
+  },
+  validObjectiveTimeline(entry: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.valid_objective_timeline(p, l, o, ol), jsonForBlood(entry))
+    return JSON.parse(raw) as boolean
+  },
+  objectiveMessageDigest(scope: unknown, input: unknown): string {
+    return callText((p, l, o, ol) =>
+      wasm.objective_message_digest(p, l, o, ol), jsonForBlood({ scope, input }))
+  },
+  objectiveAuthorityReason<T>(frozen: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_authority_reason(p, l, o, ol), jsonForBlood(frozen))
+    return JSON.parse(raw) as T | null
+  },
+  objectiveBudgetReason<T>(frozen: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_budget_reason(p, l, o, ol), jsonForBlood(frozen))
+    return JSON.parse(raw) as T | null
+  },
+  objectiveDecision<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_decision(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  exceedsObjectiveBudget(admitted: number, limit: number): boolean {
+    return bool(wasm.exceeds_objective_budget(admitted, limit))
+  },
 }

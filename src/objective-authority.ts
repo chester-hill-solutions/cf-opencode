@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { backend } from "./blood/backend"
 import { branchGrant, branchSlot, branchTargets, type BranchScope } from "./branch-grant"
 import { sha256Hex } from "./control-auth"
 import type { AgentRef } from "./tenancy"
@@ -47,52 +48,9 @@ const scoped = branchGrant.pick({
   runID: true, expiresAt: true, repository: true, baseBranch: true, expectedBaseCommit: true,
 }).extend({ branches: z.array(branch).min(1).max(8) })
 
-function sameActor(a: AgentRef, b: AgentRef) {
-  return a.tenantID === b.tenantID && a.agentID === b.agentID
-}
-
-function identityReason({ subjectID, actor, parent, grant, policyRevision, now }: Facts) {
-  if (parent.revoked) return "parent_revoked"
-  if (grant.revoked) return "grant_revoked"
-  if (Math.min(parent.expiresAt, grant.expiresAt) <= now) return "expired"
-  if (parent.subjectID !== subjectID || grant.subjectID !== subjectID) return "subject_mismatch"
-  if (!sameActor(parent.actor, actor) || !sameActor(grant.actor, actor)) return "actor_mismatch"
-  if (grant.policyRevision !== policyRevision || parent.policyRevision !== policyRevision) return "policy_changed"
-  return undefined
-}
-
-function grantReason({ parent, grant, intent }: Facts) {
-  if (grant.parentID !== parent.id || parent.id === grant.id || grant.id !== intent.grantID) return "grant_mismatch"
-  if (parent.objectiveID !== grant.objectiveID || grant.objectiveID !== intent.objectiveID) return "objective_mismatch"
-  if (grant.taskID !== intent.taskID || grant.digest !== intent.digest) return "task_mismatch"
-  if (grant.audience !== parent.audience || intent.audience !== grant.audience) return "audience_mismatch"
-  return undefined
-}
-
-function narrowingReason({ parent, grant, intent }: Facts) {
-  if (grant.expiresAt > parent.expiresAt || grant.budgetUSD > parent.budgetUSD) return "limit_expanded"
-  if (!grant.operations.every(op => parent.operations.includes(op))) return "operation_expanded"
-  if (!grant.operations.includes(intent.operation)) return "operation_denied"
-  if (!parent.slots.includes(grant.slot) || grant.slot !== intent.slot) return "slot_denied"
-  return undefined
-}
-
 // Match Settings reservation rounding without treating zero as unlimited.
-export function exceedsObjectiveBudget(admitted: number, limit: number) {
-  if (!Number.isFinite(admitted)) return true
-  const tolerance = Number.EPSILON * Math.max(admitted, limit) * 2
-  return admitted - limit > tolerance
-}
-
-// Objective headroom is a conservative intersection. No extra counter, paid
-// exception or reset on retry. A local zero-dollar ceiling is a hard limit.
-function budgetReason({ grant, intent, budget }: Facts) {
-  const { spentUSD, reservedUSD, requestedUSD } = budget
-  // The existing ConversationBudgetReservations hold is $0.10 per dispatch.
-  if (intent.operation === "dispatch" && requestedUSD < 0.1) return "missing_bound"
-  if (requestedUSD === 0) return undefined // read/cancel remain available after exhaustion
-  if (exceedsObjectiveBudget(spentUSD + reservedUSD + requestedUSD, grant.budgetUSD)) return "budget_exhausted"
-  return undefined
+export function exceedsObjectiveBudget(admitted: number, limit: number): boolean {
+  return backend.exceedsObjectiveBudget(admitted, limit)
 }
 
 async function scopeReason({ actor, parent, grant, now }: Facts, scope: z.infer<typeof scoped>) {
@@ -116,8 +74,11 @@ async function matchSlot(scope: BranchScope, actor: AgentRef, slot: string) {
   return undefined
 }
 
-type Refusal = ReturnType<typeof identityReason | typeof grantReason | typeof narrowingReason | typeof budgetReason> |
-  Awaited<ReturnType<typeof scopeReason>> | "invalid_input" | "authority_unavailable" | "branch_denied" | "budget_unavailable"
+type PureRefusal = "parent_revoked" | "grant_revoked" | "expired" | "subject_mismatch" | "actor_mismatch" | "policy_changed" |
+  "grant_mismatch" | "objective_mismatch" | "task_mismatch" | "audience_mismatch" | "limit_expanded" |
+  "operation_expanded" | "operation_denied" | "slot_denied" | "missing_bound" | "budget_exhausted"
+type Refusal = PureRefusal | Awaited<ReturnType<typeof scopeReason>> |
+  "invalid_input" | "authority_unavailable" | "branch_denied" | "budget_unavailable"
 export type ObjectiveDecision = {
   decision: "allow" | "deny" | "require_approval"
   reason: Exclude<Refusal, undefined> | "within_scope" | "review_required"
@@ -129,14 +90,17 @@ export function denyObjective(reason: Exclude<Refusal, undefined>): ObjectiveDec
   return { decision: "deny", reason, fingerprint: null, policyRevision: null }
 }
 
-async function decision(frozen: Facts, reason: Refusal): Promise<ObjectiveDecision> {
+async function decision(frozen: Facts, reason: Refusal | undefined): Promise<ObjectiveDecision> {
   // Only immutable identity enters the contract fingerprint. Rechecking
   // expiry, spend and live membership must never use a stored decision.
   const { subjectID, actor, parent, grant, intent, policyRevision } = frozen
   const fingerprint = await sha256Hex(JSON.stringify(["objective-v1", subjectID, actor, parent, grant, intent]))
-  if (reason) return { decision: "deny", reason, fingerprint, policyRevision }
-  if (intent.operation === "publish") return { decision: "require_approval", reason: "review_required", fingerprint, policyRevision }
-  return { decision: "allow", reason: "within_scope", fingerprint, policyRevision }
+  return backend.objectiveDecision<ObjectiveDecision>({
+    reason: reason ?? null,
+    operation: intent.operation,
+    fingerprint,
+    policyRevision,
+  })
 }
 
 /** Deterministic evaluation for trusted host snapshots and synthetic replay.
@@ -146,8 +110,9 @@ export async function decideObjectiveAuthority(input: ObjectiveAuthorityInput): 
     const { scope, ...snapshot } = input
     const frozen = facts.parse(snapshot)
     const selected = scoped.parse(scope)
-    const reason = identityReason(frozen) ?? grantReason(frozen) ?? narrowingReason(frozen)
-      ?? await scopeReason(frozen, selected) ?? budgetReason(frozen)
-    return await decision(frozen, reason)
+    const own = backend.objectiveAuthorityReason<PureRefusal>(frozen) ?? undefined
+    const scopedReason = await scopeReason(frozen, selected)
+    const budget = backend.objectiveBudgetReason<"missing_bound" | "budget_exhausted">(frozen) ?? undefined
+    return await decision(frozen, own ?? scopedReason ?? budget)
   } catch { return denyObjective("invalid_input") }
 }
