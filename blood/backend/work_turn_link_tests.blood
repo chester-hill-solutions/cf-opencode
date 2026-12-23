@@ -1,0 +1,192 @@
+namespace aboiteau.backend
+
+priv fn link_text(search: str) -> str {
+    match read_work_turn_link(search) {
+        .Some(link) => {
+            let out = link.conversation.clone()
+            out.push("|")
+            out.push(link.turn_id)
+            out
+        },
+        .None => "none",
+    }
+}
+
+test "work turn IDs accept only KEY_PATTERN keys except . and .. and bounded turn IDs" {
+    assert is_conversation_key("tenant:agent:_work.1")
+    assert is_conversation_key("a")
+    assert is_conversation_key("A0:._\\-")
+    assert is_conversation_key("a".repeat(256))
+    assert !is_conversation_key("a".repeat(257))
+    assert !is_conversation_key("")
+    assert !is_conversation_key("a/b")
+    assert !is_conversation_key("a b")
+    assert !is_conversation_key("a%20b")
+    assert !is_conversation_key("é")
+    assert !is_conversation_key("tenant+agent")
+    assert !is_conversation_key("tenant~agent")
+    assert is_conversation_key(".") && is_conversation_key("..")
+    assert is_work_turn_id("turn_1-2")
+    assert is_work_turn_id("a".repeat(128))
+    assert !is_work_turn_id("a".repeat(129))
+    assert !is_work_turn_id("")
+    assert !is_work_turn_id("turn.1")
+    assert !is_work_turn_id("turn:1")
+    assert !is_work_turn_id("turn/1")
+    assert !is_work_turn_id("turn 1")
+    assert !is_work_turn_id("é")
+    assert is_work_turn("work", "turn_1")
+    assert is_work_turn("tenant:agent:_work.1", "turn_1-2")
+    assert !is_work_turn(".", "turn_1")
+    assert !is_work_turn("..", "turn_1")
+    assert !is_work_turn("", "turn_1")
+    assert !is_work_turn("work", "")
+    assert !is_work_turn("work", "turn/1")
+    assert !is_work_turn("work/1", "turn_1")
+    assert !is_work_turn("work", "t".repeat(129))
+}
+
+test "work turn path matches URLSearchParams form serialization" {
+    assert work_turn_path("tenant:agent:_work.1", "turn_1-2") ==
+        .Some("/workspace/?conversation=tenant%3Aagent%3A_work.1&turn=turn_1-2")
+    assert work_turn_path("mcp:linked-work.1", "turn") ==
+        .Some("/workspace/?conversation=mcp%3Alinked-work.1&turn=turn")
+    assert work_turn_path("a\\b", "t_1") ==
+        .Some("/workspace/?conversation=a%5Cb&turn=t_1")
+    assert work_turn_path("work", "turn_1-2") ==
+        .Some("/workspace/?conversation=work&turn=turn_1-2")
+    assert work_turn_path(".", "turn_1") == .None
+    assert work_turn_path("..", "turn_1") == .None
+    assert work_turn_path("work/1", "turn_1") == .None
+    assert work_turn_path("work", "turn/1") == .None
+    assert work_turn_path("work", "") == .None
+    assert work_turn_path("", "turn_1") == .None
+    assert work_turn_path("work", "t".repeat(129)) == .None
+    assert work_turn_path("a".repeat(257), "turn_1") == .None
+}
+
+test "form encoder follows application/x-www-form-urlencoded" {
+    assert encode_form_value("tenant:agent:_work.1") == "tenant%3Aagent%3A_work.1"
+    assert encode_form_value("turn_1-2") == "turn_1-2"
+    assert encode_form_value("AZaz09-._*") == "AZaz09-._*"
+    assert encode_form_value("a b") == "a+b"
+    assert encode_form_value("~!*'()") == "%7E%21*%27%28%29"
+    assert encode_form_value("é🐦") == "%C3%A9%F0%9F%90%A6"
+    assert encode_form_value("a+b") == "a%2Bb"
+    assert encode_form_value("a&b=c") == "a%26b%3Dc"
+    assert encode_form_value("a/b?c#d") == "a%2Fb%3Fc%23d"
+    assert encode_form_value("\\") == "%5C"
+    assert encode_form_value("%") == "%25"
+    assert encode_form_value(" ") == "+"
+    assert encode_form_value("") == ""
+}
+
+test "work turn protocol accepts only http: and https:" {
+    assert work_turn_protocol_valid("https:")
+    assert work_turn_protocol_valid("http:")
+    assert !work_turn_protocol_valid("HTTPS:")
+    assert !work_turn_protocol_valid("https")
+    assert !work_turn_protocol_valid("https::")
+    assert !work_turn_protocol_valid("ftp:")
+    assert !work_turn_protocol_valid("ws:")
+    assert !work_turn_protocol_valid("file:")
+    assert !work_turn_protocol_valid("")
+}
+
+test "work turn URL concatenates a normalized origin with the path only for http(s)" {
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "https:", origin: "https://example.com",
+        conversation: "tenant:agent:_work.1", turn_id: "turn_1-2",
+    }) == .Some("https://example.com/workspace/?conversation=tenant%3Aagent%3A_work.1&turn=turn_1-2")
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "http:", origin: "http://example.com:8080",
+        conversation: "work", turn_id: "t1",
+    }) == .Some("http://example.com:8080/workspace/?conversation=work&turn=t1")
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "https:", origin: "https://example.com",
+        conversation: "work", turn_id: "t1",
+    }) == .Some("https://example.com/workspace/?conversation=work&turn=t1")
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "ftp:", origin: "ftp://example.com", conversation: "work", turn_id: "t1",
+    }) == .None
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "HTTPS:", origin: "https://example.com", conversation: "work", turn_id: "t1",
+    }) == .None
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "https:", origin: "https://example.com", conversation: "work/1", turn_id: "t1",
+    }) == .None
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "https:", origin: "https://example.com", conversation: "work", turn_id: "",
+    }) == .None
+    assert work_turn_url(WorkTurnUrlInput {
+        protocol: "https:", origin: "https://example.com", conversation: ".", turn_id: "t1",
+    }) == .None
+}
+
+test "form decoding matches URLSearchParams lossy UTF-8 rules" {
+    assert decode_form_value("tenant%3Aagent%3A_work.1") == "tenant:agent:_work.1"
+    assert decode_form_value("a+b") == "a b"
+    assert decode_form_value("%2B") == "+"
+    assert decode_form_value("") == ""
+    assert decode_form_value("%41%42%43") == "ABC"
+    assert decode_form_value("100%25") == "100%"
+    assert decode_form_value("a%2Fb") == "a/b"
+    assert decode_form_value("%ZZ") == "%ZZ"
+    assert decode_form_value("work%") == "work%"
+    assert decode_form_value("work%2") == "work%2"
+    assert decode_form_value("%E2%9C%93") == "✓"
+    assert decode_form_value("%C3%A9") == "é"
+    assert decode_form_value("%F0%9F%90%A6") == "🐦"
+    assert decode_form_value("%ff") == "\u{FFFD}"
+    assert decode_form_value("%C3") == "\u{FFFD}"
+    assert decode_form_value("%C3%28") == "\u{FFFD}("
+    assert decode_form_value("%EF%BB%BFwork") == "\u{FEFF}work"
+    assert decode_form_value("a%00b").len() == 3
+    assert decode_form_value("a%00b").byte(1) == 0
+}
+
+test "work turn links read exactly one conversation and one turn" {
+    assert link_text("?conversation=tenant%3Aagent%3A_work.1&turn=turn_1-2") == "tenant:agent:_work.1|turn_1-2"
+    assert link_text("conversation=work&turn=turn_1") == "work|turn_1"
+    assert link_text("?turn=turn_1&conversation=work") == "work|turn_1"
+    assert link_text("?foo=bar&conversation=work&turn=turn_1&baz=qux") == "work|turn_1"
+    assert link_text("?&&conversation=work&&turn=turn_1&&") == "work|turn_1"
+    assert link_text("?%63onversation=work&%74urn=turn_1") == "work|turn_1"
+    assert link_text("?conversation=wo%72k&turn=turn%5F1") == "work|turn_1"
+    assert link_text("?conversation=work%5Cx&turn=turn_1") == "work\\x|turn_1"
+    assert link_text("?extra=%ZZ&conversation=work&turn=turn_1") == "work|turn_1"
+    assert link_text("?conversation=work&turn=turn_1&extra=%FF") == "work|turn_1"
+    let long_key = "a".repeat(256)
+    let long_turn = "t".repeat(128)
+    assert link_text("?conversation=${long_key}&turn=${long_turn}") == "${long_key}|${long_turn}"
+    assert link_text("") == "none"
+    assert link_text("?") == "none"
+    assert link_text("?&") == "none"
+    assert link_text("??conversation=work&turn=turn_1") == "none"
+    assert link_text("?conversation=work") == "none"
+    assert link_text("?turn=turn_1") == "none"
+    assert link_text("?conversation=&turn=turn_1") == "none"
+    assert link_text("?conversation&turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn") == "none"
+    assert link_text("?conversation=work&conversation=other&turn=turn_1") == "none"
+    assert link_text("?conversation=work&conversation=work&turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn=turn_1&turn=turn_2") == "none"
+    assert link_text("?conversation=work&turn=turn_1&conversation=") == "none"
+    assert link_text("?conversation=..&turn=turn_1") == "none"
+    assert link_text("?conversation=%2e&turn=turn_1") == "none"
+    assert link_text("?conversation=%2e%2e&turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn=%2Fsecret") == "none"
+    assert link_text("?conversation=%ZZ&turn=turn_1") == "none"
+    assert link_text("?conversation=work%25&turn=turn_1") == "none"
+    assert link_text("?conversation=%E2%9C%93&turn=turn_1") == "none"
+    assert link_text("?conversation=%FF&turn=turn_1") == "none"
+    assert link_text("?conversation=%EF%BB%BFwork&turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn=turn_1%00") == "none"
+    assert link_text("?conversation=work;turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn=turn_1#frag") == "none"
+    assert link_text("?conversation=work+one&turn=turn_1") == "none"
+    assert link_text("?conversation=work&turn=turn+1") == "none"
+    assert link_text("?conversation=work&turn=turn%2B1") == "none"
+    assert link_text("?conversation=work&turn=turn=1") == "none"
+    assert link_text("?conversation=work=extra&turn=turn_1") == "none"
+}

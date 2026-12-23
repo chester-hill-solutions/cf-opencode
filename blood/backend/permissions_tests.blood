@@ -1,0 +1,612 @@
+namespace aboiteau.backend
+
+// Blood test suite for permissions.blood (ported from tests/permissions.test.ts).
+
+priv fn expected_safe_commands() -> Vec<str> {
+    let expected: [str; 39] = [
+        "ls", "cat", "head", "tail", "rg", "find", "pwd", "jq", "wc", "file",
+        "stat", "du", "diff", "tree", "which", "command -v",
+        "git status", "git diff", "git log", "git show", "git branch", "git fetch",
+        "git rev-list", "git rev-parse", "git reflog", "git remote -v",
+        "git remote show", "git remote get-url", "git stash list", "git ls-files",
+        "git ls-tree", "git cat-file", "git describe", "git shortlog", "git blame",
+        "git grep", "bun test", "bun run typecheck", "node --version",
+    ]
+    let out: Vec<str> = []
+    for item in expected { out.push(item.clone()) }
+    out
+}
+
+priv fn expected_deny_commands() -> Vec<str> {
+    let expected: [str; 8] = [
+        "sudo *", "rm -rf *", "git push --force*", "git reset --hard*",
+        "chmod 777 *", "curl * | sh", "curl * | bash", "wget * | sh",
+    ]
+    let out: Vec<str> = []
+    for item in expected { out.push(item.clone()) }
+    out
+}
+
+priv fn same_strings(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn rules_from_json(input: str) -> Vec<PermissionRule> {
+    let request = match parse_permission_request(std.bytes.of_str(input)) {
+        .Some(v) => v,
+        .None => { return [] }
+    }
+    build_permission_rules(request.lists, request.workspace, request.stateRoot)
+}
+
+priv fn rules_code(input: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    build_permission_rules_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn rules_json(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = build_permission_rules_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn safe_commands_json() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = safe_commands_abi(mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn deny_commands_json() -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = deny_commands_abi(mut out)
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn has_rule(rules: Vec<PermissionRule>, action: str, resource: str, effect: str) -> bool {
+    for r in rules {
+        if r.action == action && r.resource == resource && r.effect == effect { return true }
+    }
+    false
+}
+
+/// First matching index, or -1.
+priv fn rule_index(rules: Vec<PermissionRule>, action: str, resource: str) -> i64 {
+    for i in 0..rules.len() {
+        if rules[i].action == action && rules[i].resource == resource { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn rule_count(rules: Vec<PermissionRule>, action: str, resource: str, effect: str) -> i64 {
+    let count: i64 = 0
+    for r in rules {
+        if r.action == action && r.resource == resource && r.effect == effect { count += 1 }
+    }
+    count
+}
+
+/// Whole-value glob where '*' matches any run of characters, including '/'.
+priv fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) != '*' && pattern.byte(p) == text.byte(t) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pattern.byte(p) == '*' {
+            star = p.to_i64()
+            mark = t
+            p += 1
+        } else if star >= 0 {
+            p = star.to_u64() + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// A shell pattern ending in " *" also matches the bare command.
+priv fn test_pattern_matches(pattern: str, resource: str) -> bool {
+    if glob_match(pattern, resource) { return true }
+    if pattern.ends_with(" *") && glob_match(pattern[0..pattern.len() - 2], resource) { return true }
+    false
+}
+
+/// Last matching rule wins, exactly like OpenCode's permission policy.
+priv fn verdict(rules: Vec<PermissionRule>, action: str, resource: str) -> str {
+    let effect: str = ""
+    for r in rules {
+        if r.action == action && test_pattern_matches(r.resource, resource) {
+            effect = r.effect.clone()
+        }
+    }
+    effect
+}
+
+test "permissions: safe and deny command constants keep their exact order and export JSON" {
+    assert SAFE_COMMANDS.len() == 39
+    assert DENY_COMMANDS.len() == 8
+    let safe = safe_commands()
+    assert same_strings(safe, expected_safe_commands())
+    let deny = deny_commands()
+    assert same_strings(deny, expected_deny_commands())
+    assert safe_commands_json() == std.json.encode<Vec<str>>(safe)
+    assert deny_commands_json() == std.json.encode<Vec<str>>(deny)
+    assert deny_commands_json() == r#"["sudo *","rm -rf *","git push --force*","git reset --hard*","chmod 777 *","curl * | sh","curl * | bash","wget * | sh"]"#
+    assert safe[0] == "ls" && safe[15] == "command -v" && safe[36] == "bun test" && safe[38] == "node --version"
+    assert deny[0] == "sudo *" && deny[7] == "wget * | sh"
+}
+
+test "permissions: default rule list has the exact baseline, denies and ordering" {
+    let rules = rules_from_json("{}")
+    assert rules.len() == 44
+    assert rules[0].action == "shell" && rules[0].resource == "*" && rules[0].effect == "ask"
+    assert rules[1].action == REPOSITORY_INSPECTION && rules[1].action == "repository_inspection"
+    assert rules[1].resource == "*" && rules[1].effect == "ask"
+    assert rules[2].action == "edit" && rules[2].resource == "/**" && rules[2].effect == "ask"
+    assert rules[3].action == "read" && rules[3].resource == "/**" && rules[3].effect == "ask"
+    assert rules[4].action == "read" && rules[4].resource == "/workspace/**" && rules[4].effect == "allow"
+    assert rules[5].action == "edit" && rules[5].resource == "/workspace/**" && rules[5].effect == "allow"
+    assert rules[6].action == "webfetch" && rules[6].resource == "*" && rules[6].effect == "allow"
+    assert rules[7].action == "websearch" && rules[7].resource == "*" && rules[7].effect == "allow"
+
+    let expected_deny = expected_deny_commands()
+    for i in 0..expected_deny.len() {
+        assert rules[8 + i].action == "shell"
+        assert rules[8 + i].resource == expected_deny[i]
+        assert rules[8 + i].effect == "deny"
+    }
+
+    let expected_state: [str; 8] = [
+        r#"*/var/lib/aboiteau/state*"#,
+        r#"*$HOME*"#,
+        r#"*${HOME}*"#,
+        r#"*$XDG_CONFIG_HOME*"#,
+        r#"*${XDG_CONFIG_HOME}*"#,
+        r#"*$XDG_DATA_HOME*"#,
+        r#"*${XDG_DATA_HOME}*"#,
+        r#"*~*"#,
+    ]
+    for i in 0..8 {
+        assert rules[16 + i].action == "shell"
+        assert rules[16 + i].resource == expected_state[i]
+        assert rules[16 + i].effect == "deny"
+    }
+
+    assert rules[24].action == "shell" && rules[24].resource == "*169.254.169.254*" && rules[24].effect == "deny"
+    assert rules[25].action == "shell" && rules[25].resource == "*.state*" && rules[25].effect == "deny"
+    assert rules[26].action == "shell" && rules[26].resource == "*.env*" && rules[26].effect == "deny"
+    let expected_split: [str; 6] = ["*''env*", "*.e''nv*", "*.en''v*", "*\"\"env*", "*.e\"\"nv*", "*.en\"\"v*"]
+    for i in 0..6 {
+        assert rules[27 + i].action == "shell"
+        assert rules[27 + i].resource == expected_split[i]
+        assert rules[27 + i].effect == "deny"
+    }
+    assert rules[33].action == "webfetch" && rules[33].resource == "*169.254.169.254*" && rules[33].effect == "deny"
+    assert rules[34].action == "read" && rules[34].resource == "**/.ssh/**" && rules[34].effect == "deny"
+    assert rules[35].action == "edit" && rules[35].resource == "**/.ssh/**" && rules[35].effect == "deny"
+    assert rules[36].action == "read" && rules[36].resource == "**/.env*" && rules[36].effect == "deny"
+    assert rules[37].action == "edit" && rules[37].resource == "**/.env*" && rules[37].effect == "deny"
+    assert rules[38].action == "read" && rules[38].resource == "/workspace/.state/**" && rules[38].effect == "deny"
+    assert rules[39].action == "edit" && rules[39].resource == "/workspace/.state/**" && rules[39].effect == "deny"
+    assert rules[40].action == "read" && rules[40].resource == "/**/.state/**" && rules[40].effect == "deny"
+    assert rules[41].action == "edit" && rules[41].resource == "/**/.state/**" && rules[41].effect == "deny"
+    assert rules[42].action == "read" && rules[42].resource == "/var/lib/aboiteau/state/**" && rules[42].effect == "deny"
+    assert rules[43].action == "edit" && rules[43].resource == "/var/lib/aboiteau/state/**" && rules[43].effect == "deny"
+
+    let json = rules_json("{}")
+    assert json.starts_with(r#"[{"action":"shell","resource":"*","effect":"ask"},{"action":"repository_inspection","resource":"*","effect":"ask"},{"action":"edit","resource":"/**","effect":"ask"},{"action":"read","resource":"/**","effect":"ask"}"#)
+    assert json.ends_with(r#"{"action":"read","resource":"/var/lib/aboiteau/state/**","effect":"deny"},{"action":"edit","resource":"/var/lib/aboiteau/state/**","effect":"deny"}]"#)
+}
+
+test "permissions: configured workspace and state root are used in every pattern" {
+    let rules = rules_from_json(r#"{"workspace":"/srv/repo","stateRoot":"/srv/harness-state/"}"#)
+    assert rules.len() == 44
+    assert has_rule(rules, "read", "/srv/repo/**", "allow")
+    assert has_rule(rules, "edit", "/srv/repo/**", "allow")
+    assert !has_rule(rules, "read", "/workspace/**", "allow")
+    assert !has_rule(rules, "edit", "/workspace/**", "allow")
+    assert has_rule(rules, "read", "/srv/repo/.state/**", "deny")
+    assert has_rule(rules, "edit", "/srv/repo/.state/**", "deny")
+    assert has_rule(rules, "shell", "*/srv/harness-state*", "deny")
+    assert has_rule(rules, "read", "/srv/harness-state/**", "deny")
+    assert has_rule(rules, "edit", "/srv/harness-state/**", "deny")
+    assert !has_rule(rules, "shell", "*/srv/harness-state/**", "deny")
+    assert !has_rule(rules, "read", "/srv/harness-state//**", "deny")
+    assert has_rule(rules, "read", "/**/.state/**", "deny")
+    assert has_rule(rules, "edit", "/**/.state/**", "deny")
+}
+
+test "permissions: catch-all asks precede the allow and ask exceptions they baseline" {
+    let rules = rules_from_json(r#"{"lists":{"allow":["cat *","bun test *"],"ask":["git push *"],"deny":["sudo *"]}}"#)
+    let shell_ask = rule_index(rules, "shell", "*")
+    let shell_allow = rule_index(rules, "shell", "cat *")
+    let shell_allow2 = rule_index(rules, "shell", "bun test *")
+    let shell_extra_ask = rule_index(rules, "shell", "git push *")
+    let shell_deny = rule_index(rules, "shell", "sudo *")
+    let edit_ask = rule_index(rules, "edit", "/**")
+    let edit_allow = rule_index(rules, "edit", "/workspace/**")
+    let read_ask = rule_index(rules, "read", "/**")
+    let read_allow = rule_index(rules, "read", "/workspace/**")
+    assert shell_ask == 0
+    assert shell_allow > shell_ask
+    assert shell_allow2 > shell_allow
+    assert shell_extra_ask > shell_allow2
+    assert shell_deny > shell_extra_ask
+    assert edit_ask > -1 && edit_allow > edit_ask
+    assert read_ask > -1 && read_allow > read_ask
+    assert has_rule(rules, "shell", "cat *", "allow")
+    assert has_rule(rules, "shell", "bun test *", "allow")
+    assert has_rule(rules, "shell", "git push *", "ask")
+    assert has_rule(rules, "shell", "sudo *", "deny")
+}
+
+test "permissions: allow, ask and deny lists keep order, overlap and duplicates" {
+    let rules = rules_from_json(r#"{"lists":{"allow":["cat *","cat *","dup *"],"ask":["cat *","dup *"],"deny":["cat *","dup *","dup *"]}}"#)
+    assert rules.len() == 52
+    assert rules[8].action == "shell" && rules[8].resource == "cat *" && rules[8].effect == "allow"
+    assert rules[9].resource == "cat *" && rules[9].effect == "allow"
+    assert rules[10].resource == "dup *" && rules[10].effect == "allow"
+    assert rules[11].resource == "cat *" && rules[11].effect == "ask"
+    assert rules[12].resource == "dup *" && rules[12].effect == "ask"
+    assert rules[13].resource == "cat *" && rules[13].effect == "deny"
+    assert rules[14].resource == "dup *" && rules[14].effect == "deny"
+    assert rules[15].resource == "dup *" && rules[15].effect == "deny"
+    assert rule_count(rules, "shell", "cat *", "allow") == 2
+    assert rule_count(rules, "shell", "cat *", "ask") == 1
+    assert rule_count(rules, "shell", "cat *", "deny") == 1
+    assert rule_count(rules, "shell", "dup *", "allow") == 1
+    assert rule_count(rules, "shell", "dup *", "ask") == 1
+    assert rule_count(rules, "shell", "dup *", "deny") == 2
+}
+
+test "permissions: catch-all allow, ask and deny overlap in order with deny winning" {
+    let rules = rules_from_json(r#"{"lists":{"allow":["*"],"ask":["*"],"deny":["*"]}}"#)
+    assert rules.len() == 47
+    assert rules[0].action == "shell" && rules[0].resource == "*" && rules[0].effect == "ask"
+    assert rules[8].action == "shell" && rules[8].resource == "*" && rules[8].effect == "allow"
+    assert rules[9].action == "shell" && rules[9].resource == "*" && rules[9].effect == "ask"
+    assert rules[10].action == "shell" && rules[10].resource == "*" && rules[10].effect == "deny"
+    assert verdict(rules, "shell", "echo hi") == "deny"
+    let allow_only = rules_from_json(r#"{"lists":{"allow":["*"]}}"#)
+    assert verdict(allow_only, "shell", "echo hi") == "allow"
+    assert verdict(allow_only, "shell", "sudo ls") == "deny"
+    let allow_with_deny = rules_from_json(r#"{"lists":{"allow":["*"],"deny":["echo *"]}}"#)
+    assert verdict(allow_with_deny, "shell", "echo hi") == "deny"
+    assert verdict(allow_with_deny, "shell", "cat file") == "allow"
+}
+
+test "permissions: hard-coded deny commands are always present once and in order" {
+    let supplied = rules_from_json(r#"{"lists":{"deny":["wget * | sh","git push --force*","rm -rf *","chmod 777 *","curl * | bash","git reset --hard*","curl * | sh","sudo *"]}}"#)
+    let expected: [str; 8] = ["wget * | sh", "git push --force*", "rm -rf *", "chmod 777 *", "curl * | bash", "git reset --hard*", "curl * | sh", "sudo *"]
+    assert supplied.len() == 44
+    for i in 0..8 {
+        assert supplied[8 + i].action == "shell"
+        assert supplied[8 + i].resource == expected[i]
+        assert supplied[8 + i].effect == "deny"
+    }
+
+    let empty = rules_from_json(r#"{"lists":{"deny":[]}}"#)
+    for command in expected_deny_commands() {
+        assert has_rule(empty, "shell", command, "deny")
+        assert rule_count(empty, "shell", command, "deny") == 1
+    }
+
+    let partial = rules_from_json(r#"{"lists":{"deny":["git push --force*","sudo *"]}}"#)
+    let partial_expected: [str; 8] = ["git push --force*", "sudo *", "rm -rf *", "git reset --hard*", "chmod 777 *", "curl * | sh", "curl * | bash", "wget * | sh"]
+    assert partial.len() == 44
+    for i in 0..8 {
+        assert partial[8 + i].resource == partial_expected[i]
+        assert partial[8 + i].effect == "deny"
+    }
+
+    let dup = rules_from_json(r#"{"lists":{"deny":["sudo *","sudo *"]}}"#)
+    assert dup.len() == 45
+    assert dup[8].resource == "sudo *" && dup[9].resource == "sudo *"
+    assert dup[10].resource == "rm -rf *"
+    assert rule_count(dup, "shell", "sudo *", "deny") == 2
+
+    let near = rules_from_json(r#"{"lists":{"deny":["sudo  *"]}}"#)
+    assert near.len() == 45
+    assert near[8].resource == "sudo  *"
+    assert near[9].resource == "sudo *"
+    assert rule_count(near, "shell", "sudo *", "deny") == 1
+
+    let locked = rules_from_json(r#"{"lists":{"deny":["unrelated *"]}}"#)
+    for command in expected_deny_commands() {
+        assert has_rule(locked, "shell", command, "deny")
+    }
+}
+
+test "permissions: dotenv variants, ssh, metadata and state denials are complete" {
+    let rules = rules_from_json("{}")
+    assert has_rule(rules, "read", "**/.ssh/**", "deny")
+    assert has_rule(rules, "edit", "**/.ssh/**", "deny")
+    assert has_rule(rules, "read", "**/.env*", "deny")
+    assert has_rule(rules, "edit", "**/.env*", "deny")
+    assert has_rule(rules, "read", "/workspace/.state/**", "deny")
+    assert has_rule(rules, "edit", "/workspace/.state/**", "deny")
+    assert has_rule(rules, "read", "/**/.state/**", "deny")
+    assert has_rule(rules, "edit", "/**/.state/**", "deny")
+    assert has_rule(rules, "read", "/var/lib/aboiteau/state/**", "deny")
+    assert has_rule(rules, "edit", "/var/lib/aboiteau/state/**", "deny")
+    assert has_rule(rules, "shell", "*169.254.169.254*", "deny")
+    assert has_rule(rules, "shell", "*.state*", "deny")
+    assert has_rule(rules, "shell", "*.env*", "deny")
+    assert has_rule(rules, "webfetch", "*169.254.169.254*", "deny")
+    let split: [str; 6] = ["*''env*", "*.e''nv*", "*.en''v*", "*\"\"env*", "*.e\"\"nv*", "*.en\"\"v*"]
+    for pattern in split {
+        assert has_rule(rules, "shell", pattern, "deny")
+    }
+    assert rule_index(rules, "read", "/workspace/**") < rule_index(rules, "read", "**/.env*")
+    assert rule_index(rules, "edit", "/workspace/**") < rule_index(rules, "edit", "**/.ssh/**")
+    assert rule_index(rules, "read", "/workspace/**") < rule_index(rules, "read", "/var/lib/aboiteau/state/**")
+}
+
+test "permissions: state root env expressions and tilde are all denied" {
+    let rules = rules_from_json(r#"{"stateRoot":"/var/lib/aboiteau/state"}"#)
+    let patterns: [str; 8] = [
+        r#"*/var/lib/aboiteau/state*"#,
+        r#"*$HOME*"#,
+        r#"*${HOME}*"#,
+        r#"*$XDG_CONFIG_HOME*"#,
+        r#"*${XDG_CONFIG_HOME}*"#,
+        r#"*$XDG_DATA_HOME*"#,
+        r#"*${XDG_DATA_HOME}*"#,
+        r#"*~*"#,
+    ]
+    for pattern in patterns {
+        assert has_rule(rules, "shell", pattern, "deny")
+        assert rule_count(rules, "shell", pattern, "deny") == 1
+    }
+
+    let custom = rules_from_json(r#"{"stateRoot":"/srv/harness-state"}"#)
+    assert has_rule(custom, "shell", "*/srv/harness-state*", "deny")
+    assert has_rule(custom, "shell", r#"*$HOME*"#, "deny")
+    assert has_rule(custom, "read", "/srv/harness-state/**", "deny")
+    assert has_rule(custom, "edit", "/srv/harness-state/**", "deny")
+
+    // Operator "~" deny and the state ~ deny are both kept (no cross-section dedupe).
+    let dup = rules_from_json(r#"{"lists":{"deny":["*~*"]}}"#)
+    assert dup.len() == 45
+    assert dup[8].resource == "*~*"
+    assert rule_count(dup, "shell", "*~*", "deny") == 2
+}
+
+test "permissions: state root strips trailing slashes and falls back to the default" {
+    assert normalize_state_root("") == "/var/lib/aboiteau/state"
+    assert normalize_state_root("/") == "/var/lib/aboiteau/state"
+    assert normalize_state_root("///") == "/var/lib/aboiteau/state"
+    assert normalize_state_root("/srv/state/") == "/srv/state"
+    assert normalize_state_root("/srv/state///") == "/srv/state"
+    assert normalize_state_root("/srv/state") == "/srv/state"
+    assert normalize_state_root("relative/state/") == "relative/state"
+    assert normalize_state_root(" /srv/state/") == " /srv/state"
+    assert normalize_state_root("/srv/state /") == "/srv/state "
+    assert normalize_state_root("/srv/state / ") == "/srv/state / "
+
+    let from_slash = rules_from_json(r#"{"stateRoot":"/"}"#)
+    assert has_rule(from_slash, "shell", "*/var/lib/aboiteau/state*", "deny")
+    assert has_rule(from_slash, "read", "/var/lib/aboiteau/state/**", "deny")
+    let from_empty = rules_from_json(r#"{"stateRoot":""}"#)
+    assert has_rule(from_empty, "shell", "*/var/lib/aboiteau/state*", "deny")
+    let from_slashes = rules_from_json(r#"{"stateRoot":"///"}"#)
+    assert has_rule(from_slashes, "read", "/var/lib/aboiteau/state/**", "deny")
+    let relative = rules_from_json(r#"{"stateRoot":"relative/state/"}"#)
+    assert has_rule(relative, "shell", "*relative/state*", "deny")
+    assert has_rule(relative, "read", "relative/state/**", "deny")
+}
+
+test "permissions: list patterns and workspace are not trimmed or normalised" {
+    let rules = rules_from_json(r#"{"lists":{"allow":["  cat *  "],"ask":["\tgit push * "],"deny":[" sudo * "]},"workspace":"/workspace/"}"#)
+    assert rules.len() == 47
+    assert has_rule(rules, "shell", "  cat *  ", "allow")
+    assert has_rule(rules, "shell", "\tgit push * ", "ask")
+    assert has_rule(rules, "shell", " sudo * ", "deny")
+    assert has_rule(rules, "shell", "sudo *", "deny")
+    assert has_rule(rules, "read", "/workspace//**", "allow")
+    assert has_rule(rules, "edit", "/workspace//**", "allow")
+    assert has_rule(rules, "read", "/workspace//.state/**", "deny")
+    assert !has_rule(rules, "read", "/workspace/**", "allow")
+    assert rules[8].resource == "  cat *  "
+    assert rules[9].resource == "\tgit push * "
+    assert rules[10].resource == " sudo * "
+
+    let empty_workspace = rules_from_json(r#"{"workspace":""}"#)
+    assert has_rule(empty_workspace, "read", "/**", "allow")
+    assert has_rule(empty_workspace, "edit", "/**", "allow")
+    assert has_rule(empty_workspace, "read", "/.state/**", "deny")
+}
+
+test "permissions: special characters and unicode survive JSON decoding and encoding" {
+    let input = r#"{"lists":{"allow":["echo \"quoted\" && cat *","back\\slash","allow [a-z]+?*","proto://*","${HOME}*"],"ask":["café *"],"deny":["rm -rf *","a\"b"]},"workspace":"/srv/we\"ird\\ws","stateRoot":"/srv/st@te/💾///"}"#
+    let rules = rules_from_json(input)
+    assert rules.len() == 51
+    assert has_rule(rules, "shell", r#"echo "quoted" && cat *"#, "allow")
+    assert has_rule(rules, "shell", r#"back\slash"#, "allow")
+    assert has_rule(rules, "shell", "allow [a-z]+?*", "allow")
+    assert has_rule(rules, "shell", "proto://*", "allow")
+    assert has_rule(rules, "shell", r#"${HOME}*"#, "allow")
+    assert has_rule(rules, "shell", "café *", "ask")
+    assert has_rule(rules, "shell", "rm -rf *", "deny")
+    assert has_rule(rules, "shell", r#"a"b"#, "deny")
+    assert has_rule(rules, "read", r#"/srv/we"ird\ws/**"#, "allow")
+    assert has_rule(rules, "edit", r#"/srv/we"ird\ws/**"#, "allow")
+    assert has_rule(rules, "read", r#"/srv/we"ird\ws/.state/**"#, "deny")
+    assert has_rule(rules, "shell", r#"*/srv/st@te/💾*"#, "deny")
+    assert has_rule(rules, "read", r#"/srv/st@te/💾/**"#, "deny")
+    assert has_rule(rules, "edit", r#"/srv/st@te/💾/**"#, "deny")
+    assert rules[14].resource == "rm -rf *"
+    assert rules[15].resource == r#"a"b"#
+    assert rules[16].resource == "sudo *"
+    assert rule_count(rules, "shell", "rm -rf *", "deny") == 1
+
+    let json = rules_json(r#"{"lists":{"allow":["a\"b\\c"]},"workspace":"/w\"x"}"#)
+    assert json.contains(r#"{"action":"shell","resource":"a\"b\\c","effect":"allow"}"#)
+    assert json.contains(r#"{"action":"read","resource":"/w\"x/**","effect":"allow"}"#)
+    assert json.contains(r#"{"action":"edit","resource":"/w\"x/**","effect":"allow"}"#)
+    assert json.contains(r#"{"action":"webfetch","resource":"*","effect":"allow"}"#)
+    let unicode_json = rules_json(input)
+    assert unicode_json.contains("café *")
+    assert unicode_json.contains(r#""/srv/we\"ird\\ws/**""#)
+}
+
+test "permissions: missing and null envelope fields use documented defaults" {
+    let baseline = std.json.encode<Vec<PermissionRule>>(rules_from_json("{}"))
+    let variants: [str; 8] = [
+        r#"{"lists":{}}"#,
+        r#"{"lists":null}"#,
+        r#"{"lists":{"allow":null,"ask":null,"deny":null}}"#,
+        r#"{"workspace":null,"stateRoot":null}"#,
+        r#"{"lists":null,"workspace":null,"stateRoot":null}"#,
+        r#"{"lists":{},"workspace":"/workspace","stateRoot":"/var/lib/aboiteau/state"}"#,
+        r#"{"lists":{"allow":[],"ask":[],"deny":[]}}"#,
+        r#"{"lists":{"allow":[],"ask":[],"deny":[]},"workspace":"/workspace","stateRoot":"/var/lib/aboiteau/state/"}"#,
+    ]
+    for variant in variants {
+        assert std.json.encode<Vec<PermissionRule>>(rules_from_json(variant)) == baseline
+    }
+    let direct = build_permission_rules(PermissionLists { allow: [], ask: [], deny: [] }, DEFAULT_WORKSPACE, DEFAULT_STATE_ROOT)
+    assert std.json.encode<Vec<PermissionRule>>(direct) == baseline
+    assert rules_from_json("{}").len() == 44
+}
+
+test "permissions: malformed envelopes and wrong field types are refused with -2" {
+    let invalid: Vec<str> = [
+        "",
+        "not json",
+        "{",
+        "{} {}",
+        "{} trailing",
+        "null",
+        "[]",
+        "\"x\"",
+        "42",
+        "true",
+        r#"{"extra":1}"#,
+        r#"{"lists":{},"state_root":"/x"}"#,
+        r#"{"lists":[]}"#,
+        r#"{"lists":"x"}"#,
+        r#"{"lists":5}"#,
+        r#"{"lists":true}"#,
+        r#"{"lists":{"other":[]}}"#,
+        r#"{"lists":{"allow":"ls"}}"#,
+        r#"{"lists":{"ask":1}}"#,
+        r#"{"lists":{"deny":{}}}"#,
+        r#"{"lists":{"allow":[1]}}"#,
+        r#"{"lists":{"allow":["ls",null]}}"#,
+        r#"{"lists":{"ask":[["ls"]]}}"#,
+        r#"{"lists":{"deny":[{}]}}"#,
+        r#"{"lists":{"allow":[true]}}"#,
+        r#"{"lists":{"allow":["ls",5]}}"#,
+        r#"{"workspace":5}"#,
+        r#"{"workspace":[]}"#,
+        r#"{"workspace":{}}"#,
+        r#"{"workspace":false}"#,
+        r#"{"stateRoot":5}"#,
+        r#"{"stateRoot":[]}"#,
+        r#"{"stateRoot":{}}"#,
+        r#"{"stateRoot":true}"#,
+    ]
+    for input in invalid {
+        assert rules_code(input) == -2
+    }
+}
+
+test "permissions: malformed UTF-8 input is refused with -2" {
+    let out: [u8; 256] = [0; 256]
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    assert build_permission_rules_abi(malformed, mut out) == -2
+    let bad_json: Vec<u8> = [123, 34, 119, 111, 114, 107, 115, 112, 97, 99, 101, 34, 58, 34, 255, 34, 125]
+    assert build_permission_rules_abi(bad_json, mut out) == -2
+    let truncated: [u8; 2] = [123, 34]
+    assert build_permission_rules_abi(truncated, mut out) == -2
+}
+
+test "permissions: output buffer refusals return -1 after input validation" {
+    let tiny: [u8; 4] = [0; 4]
+    assert build_permission_rules_abi(std.bytes.of_str("{}"), mut tiny) == -1
+    assert safe_commands_abi(mut tiny) == -1
+    assert deny_commands_abi(mut tiny) == -1
+    // Input validation runs before output writing.
+    assert build_permission_rules_abi(std.bytes.of_str("not json"), mut tiny) == -2
+    assert build_permission_rules_abi(std.bytes.of_str(r#"{"workspace":5}"#), mut tiny) == -2
+    // Exactly-sized output succeeds.
+    let deny = deny_commands_json()
+    assert deny.len() > 4
+    let out: [u8; 4096] = [0; 4096]
+    let n = deny_commands_abi(mut out)
+    assert n == deny.len().to_i32()
+    let rules_out: [u8; 16384] = [0; 16384]
+    let n2 = build_permission_rules_abi(std.bytes.of_str("{}"), mut rules_out)
+    assert n2 == rules_json("{}").len().to_i32()
+}
+
+test "permissions: last-match-wins resolves the sample command matrix" {
+    let rules = build_permission_rules(
+        PermissionLists { allow: ["cat *", "git status *", "bun test *"], ask: ["git push *"], deny: ["sudo *"] },
+        "/workspace",
+        "/var/lib/aboiteau/state",
+    )
+    assert verdict(rules, "shell", "cat /workspace/foo.txt") == "allow"
+    assert verdict(rules, "shell", "git status --short") == "allow"
+    assert verdict(rules, "shell", "bun test tests") == "allow"
+    assert verdict(rules, "shell", "git push origin main") == "ask"
+    assert verdict(rules, "shell", "rm -rf /tmp/x") == "deny"
+    assert verdict(rules, "shell", "sudo ls") == "deny"
+    assert verdict(rules, "shell", "cat /var/lib/aboiteau/state/config/opencode.json") == "deny"
+    assert verdict(rules, "edit", "/workspace/a.txt") == "allow"
+    assert verdict(rules, "edit", "/etc/passwd") == "ask"
+    assert verdict(rules, "read", "/workspace/a.txt") == "allow"
+    assert verdict(rules, "read", "/etc/passwd") == "ask"
+    assert verdict(rules, "read", "/var/lib/aboiteau/state/config/opencode.json") == "deny"
+    assert verdict(rules, "webfetch", "https://example.com") == "allow"
+    assert verdict(rules, "webfetch", "http://169.254.169.254/latest") == "deny"
+    assert verdict(rules, "shell", "bun test") == "allow"
+    assert verdict(rules, "shell", "git push") == "ask"
+    assert verdict(rules, "unknown", "anything") == ""
+}
+
+test "permissions: safe allow list resolves dotenv and state commands" {
+    let allow: Vec<str> = []
+    for command in safe_commands() {
+        allow.push("${command} *")
+    }
+    let rules = build_permission_rules(PermissionLists { allow, ask: [], deny: [] }, "/workspace", "/var/lib/aboiteau/state")
+    assert verdict(rules, "shell", "cat /workspace/.env") == "deny"
+    assert verdict(rules, "shell", "head -c 32 /workspace/.env.production") == "deny"
+    assert verdict(rules, "shell", "rg --hidden --no-ignore marker '/workspace/config/.env.local'") == "deny"
+    assert verdict(rules, "shell", "cat /workspace/ordinary.txt") == "allow"
+    assert verdict(rules, "shell", "cat /var/lib/aboiteau/state/auth.json") == "deny"
+    assert verdict(rules, "shell", "rm -rf /workspace/disposable") == "deny"
+    assert verdict(rules, "shell", "cat /workspace/.e''nv") == "deny"
+    assert verdict(rules, "shell", "cat /workspace/.en''v") == "deny"
+    assert verdict(rules, "shell", "tail -n 5 .env") == "deny"
+    assert verdict(rules, "read", "/workspace/.env") == "deny"
+    assert verdict(rules, "shell", "git status --short") == "allow"
+    assert verdict(rules, "shell", "git remote -v") == "allow"
+    assert verdict(rules, "shell", "bun test tests") == "allow"
+    assert verdict(rules, "shell", "node --version") == "allow"
+    assert verdict(rules, "shell", "cat /etc/passwd") == "allow"
+}
+
+test "permissions: repo inspection baseline asks before exceptions" {
+    let rules = rules_from_json("{}")
+    assert rules[1].action == REPOSITORY_INSPECTION
+    assert rules[1].resource == "*"
+    assert rules[1].effect == "ask"
+    assert verdict(rules, REPOSITORY_INSPECTION, "src/index.ts") == "ask"
+}

@@ -1,0 +1,280 @@
+namespace aboiteau.backend
+
+// Blood tests for src/conversation/provider-catalog-cache.ts pure decisions.
+
+priv fn pcc_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn pcc_encode(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn pcc_attach_input(metadata: str, credentials: str, now: str) -> str {
+    "{\"metadata\":${metadata},\"credentials\":${credentials},\"now\":${now}}"
+}
+
+priv fn pcc_attach_code(input: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    attach_connections_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn pcc_attach_text(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = attach_connections_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn pcc_attach(metadata: str, credentials: str, now: str) -> str {
+    pcc_attach_text(pcc_attach_input(metadata, credentials, now))
+}
+
+priv fn pcc_cache_read_code(input: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    cache_read_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn pcc_cache_read_text(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = cache_read_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn pcc_live_code(input: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    live_cache_entry_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn pcc_live_text(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = live_cache_entry_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn pcc_padded_metadata_text(target_bytes: u64) -> str {
+    let prefix = "{\"models\":[],\"pad\":\""
+    let suffix = "\"}"
+    let padding = target_bytes - prefix.len() - suffix.len()
+    "${prefix}${"a".repeat(padding)}${suffix}"
+}
+
+priv fn pcc_slot_abi(text: str) -> str {
+    let out: [u8; 128] = [0; 128]
+    let n = catalog_slot_abi(std.bytes.of_str(text), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "provider_catalog slot names both bounded slots and refuses malformed UTF-8" {
+    assert provider_catalog_slot_text("models") == "catalog:2.4.2:v1:models"
+    assert provider_catalog_slot_text("integrations") == "catalog:2.4.2:v1:integrations"
+    assert pcc_slot_abi("models") == "catalog:2.4.2:v1:models"
+    assert pcc_slot_abi("integrations") == "catalog:2.4.2:v1:integrations"
+    let bad: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 128] = [0; 128]
+    assert catalog_slot_abi(bad, mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert catalog_slot_abi(std.bytes.of_str("models"), mut tiny) == -1
+}
+
+test "provider_catalog attach returns models metadata unchanged including extra fields" {
+    let models = r#"{"models":[{"ref":"p/id","providerID":"p","id":"id","name":"Chat","enabled":true}],"extra":{"kept":1}}"#
+    let creds = r#"[{"id":"cred_1","integrationID":"p","value":{"type":"key","key":"synthetic-secret"}}]"#
+    let out = pcc_attach(models, creds, "1000")
+    assert out == models
+    let both = r#"{"data":[{"id":"p","name":"P","methods":[]}],"models":null,"extra":true}"#
+    assert pcc_attach(both, r#"[]"#, "1000") == both
+    let models_only = r#"{"models":null}"#
+    assert pcc_attach(models_only, r#"[]"#, "1000") == models_only
+}
+
+test "provider_catalog attach maps first matching connection and removes needsAuth from info" {
+    let credentials = r#"[{"id":"cred_key","integrationID":"openai","value":{"type":"key","key":"synthetic-secret"}},{"id":"cred_ext","integrationID":"github","value":{"type":"external"}},{"id":"cred_ext_only","integrationID":"external_only","value":{"type":"external"}},{"id":"cred_exp_eq","integrationID":"google","value":{"type":"oauth","expires":1000,"access":"synthetic-secret"}},{"id":"cred_exp_past","integrationID":"google2","value":{"type":"oauth","expires":999}},{"id":"cred_fresh","integrationID":"google3","value":{"type":"oauth","expires":1001}},{"id":"cred_fresh_plain","integrationID":"google4","value":{"type":"oauth","expires":1001}},{"id":"cred_first","integrationID":"dupe","value":{"type":"key"}},{"id":"cred_second","integrationID":"dupe","value":{"type":"oauth","expires":1}}]"#
+    let metadata = r#"{"data":[{"id":"openai","name":"OpenAI","methods":[],"extra":"keep","needsAuth":true},{"id":"github","name":"GitHub","methods":["oauth"]},{"id":"external_only","name":"External","methods":[]},{"id":"google","name":"Google","methods":[],"needsAuth":false},{"id":"google2","name":"Google2","methods":[]},{"id":"google3","name":"Google3","methods":["oauth"],"needsAuth":true},{"id":"google4","name":"Google4","methods":[]},{"id":"dupe","name":"Dupe","methods":[],"needsAuth":false},{"id":"nobody","name":"Nobody","methods":[]}]}"#
+    let expected = r#"{"data":[{"id":"openai","name":"OpenAI","methods":[],"extra":"keep","connections":[{"id":"cred_key","type":"key","needsAuth":true}]},{"id":"github","name":"GitHub","methods":["oauth"],"connections":[]},{"id":"google","name":"Google","methods":[],"connections":[{"id":"cred_exp_eq","type":"oauth","needsAuth":true}]},{"id":"google2","name":"Google2","methods":[],"connections":[{"id":"cred_exp_past","type":"oauth","needsAuth":true}]},{"id":"google3","name":"Google3","methods":["oauth"],"connections":[{"id":"cred_fresh","type":"oauth","needsAuth":true}]},{"id":"google4","name":"Google4","methods":[],"connections":[{"id":"cred_fresh_plain","type":"oauth"}]},{"id":"dupe","name":"Dupe","methods":[],"connections":[{"id":"cred_first","type":"key"}]}]}"#
+    let out = pcc_attach(metadata, credentials, "1000")
+    assert out == expected
+    assert !out.contains("synthetic-secret")
+    assert !out.contains("needsAuth\":false")
+}
+
+test "provider_catalog attach appends missing non-external providers once in credential order" {
+    let metadata = r#"{"data":[{"id":"existing","name":"Existing","methods":["key"]}]}"#
+    let credentials = r#"[{"id":"cred_missing_1","integrationID":"novel","value":{"type":"key"}},{"id":"cred_missing_2","integrationID":"novel","value":{"type":"oauth","expires":0}},{"id":"cred_missing_ext","integrationID":"external_missing","value":{"type":"external"}},{"id":"cred_missing_oauth","integrationID":"other","value":{"type":"oauth","expires":0}},{"id":"cred_flip_ext","integrationID":"flip","value":{"type":"external"}},{"id":"cred_flip_key","integrationID":"flip","value":{"type":"key"}}]"#
+    let expected = r#"{"data":[{"id":"existing","name":"Existing","methods":["key"],"connections":[]},{"id":"novel","name":"novel","methods":[],"unavailable":true,"connections":[{"id":"cred_missing_1","type":"key"}]},{"id":"other","name":"other","methods":[],"unavailable":true,"connections":[{"id":"cred_missing_oauth","type":"oauth"}]},{"id":"flip","name":"flip","methods":[],"unavailable":true,"connections":[{"id":"cred_flip_key","type":"key"}]}]}"#
+    assert pcc_attach(metadata, credentials, "1000") == expected
+}
+
+test "provider_catalog attach refuses malformed JSON and invalid shapes" {
+    let tiny: [u8; 4] = [0; 4]
+    let valid = pcc_attach_input(r#"{"models":[]}"#, r#"[]"#, "1000")
+    assert attach_connections_abi(std.bytes.of_str(valid), mut tiny) == -1
+    assert pcc_attach_code("{") == -2
+    assert pcc_attach_code("") == -2
+    assert pcc_attach_code("{\"metadata\":{\"models\":[]}} trailing") == -2
+    assert pcc_attach_code("[]") == -2
+    assert pcc_attach_code(r#"{"credentials":[]}"#) == -2
+    assert pcc_attach_code(r#"{"metadata":[]}"#) == -2
+    assert pcc_attach_code(r#"{"metadata":{"models":[]},"credentials":{}}"#) == -2
+    assert pcc_attach_code(r#"{"metadata":{"models":[]},"now":"x"}"#) == -2
+    let bad: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 128] = [0; 128]
+    assert attach_connections_abi(bad, mut out) == -2
+}
+
+test "provider_catalog cache read eligibility checks owner refresh revision and window" {
+    let command = pcc_parse(r#"{"operation":"models","owner":"scope"}"#)
+    let entry = pcc_parse_entry()
+    assert provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 100.0)
+    assert provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 150.0)
+    assert provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 199.5)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 99.999)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 200.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), entry, 201.0)
+    assert !provider_catalog_cache_read_allowed(pcc_parse(r#"{"operation":"models"}"#), .Some(2.0), entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(pcc_parse(r#"{"operation":"models","owner":""}"#), .Some(2.0), entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(pcc_parse(r#"{"operation":"models","owner":null}"#), .Some(2.0), entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(pcc_parse(r#"{"operation":"models","owner":"scope","refresh":true}"#), .Some(2.0), entry, 150.0)
+    assert provider_catalog_cache_read_allowed(pcc_parse(r#"{"operation":"models","owner":"scope","refresh":false}"#), .Some(2.0), entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(3.0), entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .None, entry, 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), pcc_parse(r#"{"owner":"other","revision":2,"asOf":100,"expires":200}"#), 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), pcc_parse(r#"{"owner":"scope","revision":1,"asOf":100,"expires":200}"#), 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), .Null, 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), pcc_parse(r#"{"owner":"scope","revision":2,"expires":200}"#), 150.0)
+    assert !provider_catalog_cache_read_allowed(command, .Some(2.0), pcc_parse(r#"{"owner":"scope","revision":2,"asOf":100}"#), 150.0)
+    assert !provider_catalog_cache_read_allowed(.Null, .Some(2.0), entry, 150.0)
+}
+
+priv fn pcc_parse_entry() -> std.json.Value {
+    pcc_parse(r#"{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}}"#)
+}
+
+test "provider_catalog cache read allowed ABI reads JSON and refuses malformed input as false" {
+    let valid = r#"{"command":{"operation":"models","owner":"scope"},"snapshotRevision":2,"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200},"now":150}"#
+    assert cache_read_allowed_abi(std.bytes.of_str(valid))
+    let fallback = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200},"now":100}"#
+    assert cache_read_allowed_abi(std.bytes.of_str(fallback))
+    assert !cache_read_allowed_abi(std.bytes.of_str(r#"{"command":{"operation":"models","owner":"scope"},"snapshotRevision":3,"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200},"now":150}"#))
+    assert !cache_read_allowed_abi(std.bytes.of_str(r#"{"command":{"operation":"models","owner":"scope","refresh":true},"snapshotRevision":2,"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200},"now":150}"#))
+    assert !cache_read_allowed_abi(std.bytes.of_str(r#"{"command":{"operation":"models","owner":"scope"},"snapshotRevision":2,"entry":null,"now":150}"#))
+    assert !cache_read_allowed_abi(std.bytes.of_str("{bad"))
+    let bad: Vec<u8> = [0xff]
+    assert !cache_read_allowed_abi(bad)
+}
+
+test "provider_catalog cache expires uses minimum of five minutes and future oauth expiry" {
+    assert provider_catalog_cache_expires(pcc_parse("[]"), 1000.0) == .Some(301000.0)
+    assert provider_catalog_cache_expires(pcc_parse(r#"[{"value":{"type":"oauth","expires":2000}}]"#), 1000.0) == .Some(2000.0)
+    assert provider_catalog_cache_expires(pcc_parse(r#"[{"value":{"type":"oauth","expires":400000}}]"#), 1000.0) == .Some(301000.0)
+    assert provider_catalog_cache_expires(pcc_parse(r#"[{"value":{"type":"oauth","expires":2000}},{"value":{"type":"oauth","expires":1500}}]"#), 1000.0) == .Some(1500.0)
+    assert provider_catalog_cache_expires(pcc_parse(r#"[{"value":{"type":"oauth","expires":1000}},{"value":{"type":"oauth","expires":999}},{"value":{"type":"key","expires":1}},{"value":{"type":"external","expires":1}},{"value":{"type":"oauth"}}]"#), 1000.0) == .Some(301000.0)
+    assert provider_catalog_cache_expires(pcc_parse(r#"[{"value":{"type":"oauth","expires":1000.5}}]"#), 1000.0) == .Some(1000.5)
+    assert provider_catalog_cache_expires(pcc_parse("{}"), 1000.0) == .None
+    assert cache_expires_abi(1000.0, std.bytes.of_str("[]")) == 301000.0
+    assert cache_expires_abi(1000.0, std.bytes.of_str(r#"[{"value":{"type":"oauth","expires":1234}}]"#)) == 1234.0
+    assert cache_expires_abi(1000.0, std.bytes.of_str("{bad")) == -2.0
+    assert cache_expires_abi(1000.0, std.bytes.of_str("{}")) == -2.0
+    let bad: Vec<u8> = [0xff]
+    assert cache_expires_abi(1000.0, bad) == -2.0
+}
+
+test "provider_catalog retention thresholds are inclusive at memory and storage limits" {
+    assert provider_catalog_retain_memory(0.0)
+    assert provider_catalog_retain_memory(1_000_000.0)
+    assert !provider_catalog_retain_memory(1_000_001.0)
+    assert provider_catalog_retain_storage(0.0)
+    assert provider_catalog_retain_storage(96_000.0)
+    assert !provider_catalog_retain_storage(96_001.0)
+    assert cache_retain_memory_abi(1_000_000.0)
+    assert !cache_retain_memory_abi(1_000_001.0)
+    assert cache_retain_storage_abi(96_000.0)
+    assert !cache_retain_storage_abi(96_001.0)
+}
+
+test "provider_catalog metadata byte count uses UTF-8 and drives live retention boundaries" {
+    let unicode = pcc_parse(r#"{"models":[{"name":"é"}]}"#)
+    assert provider_catalog_metadata_bytes(unicode) == 26.0
+    assert provider_catalog_metadata_bytes(pcc_parse(r#"{"models":[]}"#)) == 13.0
+    let memory_ok = pcc_padded_metadata_text(1_000_000)
+    let memory_over = pcc_padded_metadata_text(1_000_001)
+    assert provider_catalog_metadata_bytes(pcc_parse(memory_ok)) == 1_000_000.0
+    assert provider_catalog_metadata_bytes(pcc_parse(memory_over)) == 1_000_001.0
+    let storage_ok = pcc_padded_metadata_text(96_000)
+    let storage_over = pcc_padded_metadata_text(96_001)
+    assert provider_catalog_metadata_bytes(pcc_parse(storage_ok)) == 96_000.0
+    assert provider_catalog_metadata_bytes(pcc_parse(storage_over)) == 96_001.0
+    let memory_ok_live = provider_catalog_live_cache_entry(pcc_parse("{\"command\":{\"operation\":\"models\",\"owner\":\"scope\"},\"snapshot\":{\"revision\":1,\"credentials\":[]},\"metadata\":${memory_ok},\"now\":1000}")) ?? .Null
+    assert provider_catalog_truthy(json_get(memory_ok_live, "storeMemory") ?? .Null)
+    assert !provider_catalog_truthy(json_get(memory_ok_live, "storeStorage") ?? .Null)
+    let memory_over_live = provider_catalog_live_cache_entry(pcc_parse("{\"command\":{\"operation\":\"models\",\"owner\":\"scope\"},\"snapshot\":{\"revision\":1,\"credentials\":[]},\"metadata\":${memory_over},\"now\":1000}")) ?? .Null
+    assert !provider_catalog_truthy(json_get(memory_over_live, "storeMemory") ?? .Null)
+    assert !provider_catalog_truthy(json_get(memory_over_live, "storeStorage") ?? .Null)
+    let storage_ok_live = provider_catalog_live_cache_entry(pcc_parse("{\"command\":{\"operation\":\"models\",\"owner\":\"scope\"},\"snapshot\":{\"revision\":1,\"credentials\":[]},\"metadata\":${storage_ok},\"now\":1000}")) ?? .Null
+    assert provider_catalog_truthy(json_get(storage_ok_live, "storeMemory") ?? .Null)
+    assert provider_catalog_truthy(json_get(storage_ok_live, "storeStorage") ?? .Null)
+    let storage_over_live = provider_catalog_live_cache_entry(pcc_parse("{\"command\":{\"operation\":\"models\",\"owner\":\"scope\"},\"snapshot\":{\"revision\":1,\"credentials\":[]},\"metadata\":${storage_over},\"now\":1000}")) ?? .Null
+    assert provider_catalog_truthy(json_get(storage_over_live, "storeMemory") ?? .Null)
+    assert !provider_catalog_truthy(json_get(storage_over_live, "storeStorage") ?? .Null)
+}
+
+test "provider_catalog live returns payload without cache when owner is missing" {
+    let input = r#"{"command":{"operation":"models"},"snapshot":{"revision":1,"credentials":[]},"metadata":{"models":[]},"now":1000}"#
+    let expected = r#"{"cacheable":false,"key":null,"expires":null,"bytes":null,"storeMemory":false,"storeStorage":false,"payload":{"models":[]}}"#
+    assert pcc_live_text(input) == expected
+}
+
+test "provider_catalog live produces slot expiry bytes retention and payload cache" {
+    let input = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1,"credentials":[]},"metadata":{"models":[]},"now":1000}"#
+    let expected = r#"{"cacheable":true,"key":"catalog:2.4.2:v1:models","expires":301000,"bytes":13,"storeMemory":true,"storeStorage":true,"payload":{"models":[],"cache":{"status":"live","asOf":1000}}}"#
+    assert pcc_live_text(input) == expected
+    let integrations = pcc_parse(r#"{"command":{"operation":"integrations","owner":"scope"},"snapshot":{"revision":1,"credentials":[{"id":"cred_oauth","integrationID":"google","value":{"type":"oauth","expires":1500}},{"id":"cred_expired","integrationID":"old","value":{"type":"oauth","expires":900}},{"id":"cred_key","integrationID":"key","value":{"type":"key","key":"synthetic-secret"}}]},"metadata":{"data":[{"id":"google","name":"Google","methods":[]},{"id":"key","name":"Key","methods":[]},{"id":"old","name":"Old","methods":[]}]},"now":1000,"attachNow":2000}"#)
+    let result = provider_catalog_live_cache_entry(integrations) ?? .Null
+    assert provider_catalog_string(result, "key") == .Some("catalog:2.4.2:v1:integrations")
+    assert provider_catalog_number(result, "expires") == .Some(1500.0)
+    assert provider_catalog_number(result, "bytes") == .Some(133.0)
+    assert provider_catalog_truthy(json_get(result, "storeMemory") ?? .Null)
+    assert provider_catalog_truthy(json_get(result, "storeStorage") ?? .Null)
+    match json_get(result, "payload") {
+        .Some(payload) => {
+            let text = pcc_encode(payload)
+            assert text == r#"{"data":[{"id":"google","name":"Google","methods":[],"connections":[{"id":"cred_oauth","type":"oauth","needsAuth":true}]},{"id":"key","name":"Key","methods":[],"connections":[{"id":"cred_key","type":"key"}]},{"id":"old","name":"Old","methods":[],"connections":[{"id":"cred_expired","type":"oauth","needsAuth":true}]}],"cache":{"status":"live","asOf":1000}}"#
+            assert !text.contains("synthetic-secret")
+        },
+        .None => assert false
+    }
+}
+
+test "provider_catalog live and cache read refuse malformed JSON or invalid shapes" {
+    assert pcc_live_code("{") == -2
+    assert pcc_live_code("[]") == -2
+    assert pcc_live_code(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1},"now":1000}"#) == -2
+    assert pcc_live_code(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1},"metadata":{"models":[]}}"#) == -2
+    assert pcc_cache_read_code("{") == -2
+    assert pcc_cache_read_code("[]") == -2
+    assert pcc_cache_read_code(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{},"entry":null,"now":1}"#) == -2
+    let tiny: [u8; 4] = [0; 4]
+    let live_input = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1,"credentials":[]},"metadata":{"models":[]},"now":1000}"#
+    assert live_cache_entry_abi(std.bytes.of_str(live_input), mut tiny) == -1
+    let read_input = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":1,"credentials":[]},"entry":null,"now":1000}"#
+    assert cache_read_abi(std.bytes.of_str(read_input), mut tiny) == -1
+}
+
+test "provider_catalog cache read returns cached payload and all miss reasons" {
+    let hit_input = r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":150,"attachNow":150}"#
+    assert pcc_cache_read_text(hit_input) == r#"{"hit":true,"asOf":100,"payload":{"models":[],"cache":{"status":"cached","asOf":100}}}"#
+    let hit_integrations = r#"{"command":{"operation":"integrations","owner":"scope"},"snapshot":{"revision":2,"credentials":[{"id":"cred_1","integrationID":"google","value":{"type":"oauth","expires":150}}]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"data":[{"id":"google","name":"Google","methods":[]}]}},"now":100,"attachNow":200}"#
+    assert pcc_cache_read_text(hit_integrations) == r#"{"hit":true,"asOf":100,"payload":{"data":[{"id":"google","name":"Google","methods":[],"connections":[{"id":"cred_1","type":"oauth","needsAuth":true}]}],"cache":{"status":"cached","asOf":100}}}"#
+    let miss = r#"{"hit":false,"asOf":null,"payload":null}"#
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models"},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":150}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope","refresh":true},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":150}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":3,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":150}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"other","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":150}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":99}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"entry":{"owner":"scope","revision":2,"asOf":100,"expires":200,"metadata":{"models":[]}},"now":200}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"entry":null,"now":150}"#) == miss
+    assert pcc_cache_read_text(r#"{"command":{"operation":"models","owner":"scope"},"snapshot":{"revision":2,"credentials":[]},"now":150}"#) == miss
+}

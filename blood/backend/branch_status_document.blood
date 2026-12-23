@@ -1,0 +1,58 @@
+namespace aboiteau.backend
+
+// Branch status document origin validation from src/branch-status-document.ts.
+// The static HTML document stays in TypeScript; only the origin decision lives here.
+
+/// Returns origin when it matches /^https:\/\/[a-z0-9.-]+(?::\d+)?$/ exactly,
+/// otherwise the empty string. The class is lowercase ASCII only, the host part
+/// needs at least one character, the optional port needs at least one digit,
+/// and there is no trailing slash, query, whitespace or newline. JavaScript
+/// anchors without the m flag match the start and end of the whole input, which
+/// is what the byte scan enforces.
+pub fn safe_work_origin(origin: str) -> str {
+    let prefix = "https://"
+    if origin.len() <= prefix.len() { return "" }
+    for i in 0..prefix.len() {
+        if origin.byte(i) != prefix.byte(i) { return "" }
+    }
+    let at = prefix.len()
+    let host_start = at
+    while at < origin.len() {
+        let c = origin.byte(at)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at == host_start { return "" }
+    if at == origin.len() { return origin.clone() }
+    if origin.byte(at) != ':' { return "" }
+    at += 1
+    let digits_start = at
+    while at < origin.len() {
+        let c = origin.byte(at)
+        if c >= '0' && c <= '9' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at == digits_start || at != origin.len() { return "" }
+    origin.clone()
+}
+
+/// Raw UTF-8 input is the endpoint origin. Returns -2 for malformed UTF-8;
+/// otherwise writes the validated origin or the empty string.
+priv fn branch_status_origin_abi(input: [u8], mut out: [u8]) -> i32 {
+    let origin = match read_text(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(safe_work_origin(origin), mut out)
+}
+
+@export("branch_status_origin")
+pub fn wasm_branch_status_origin(input: [u8], mut out: [u8]) -> i32 {
+    branch_status_origin_abi(input, mut out)
+}

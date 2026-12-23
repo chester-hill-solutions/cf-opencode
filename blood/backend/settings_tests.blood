@@ -1,0 +1,475 @@
+namespace aboiteau.backend
+
+priv fn settings_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn settings_base() -> str {
+    r#"{"workspaceRepo":"https://github.com/chester-hill-solutions/cf-opencode","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":2,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":["ls *"],"ask":["git push *"],"deny":["sudo *"]},"onboarding":{},"version":1}"#
+}
+
+priv fn settings_base_with_model(model: str) -> str {
+    settings_base().replace(r#""opencode/deepseek-v4.1-flash""#, std.json.encode<str>(model))
+}
+
+priv fn settings_base_with_onboarding(onboarding: str) -> str {
+    settings_base().replace(r#""onboarding":{}"#, "\"onboarding\":${onboarding}")
+}
+
+priv fn settings_normalize_export(envelope: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = normalize_settings_abi(std.bytes.of_str(envelope), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn settings_normalize_code(envelope: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    normalize_settings_abi(std.bytes.of_str(envelope), mut out)
+}
+
+priv fn settings_normalize(stored: str) -> str {
+    match normalize_settings_value(settings_value("{\"stored\":${stored},\"fallback\":${settings_base()}}")) {
+        .Some(v) => v,
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_normalize_pair(stored: str, fallback: str) -> str {
+    match normalize_settings_value(settings_value("{\"stored\":${stored},\"fallback\":${fallback}}")) {
+        .Some(v) => v,
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_validate_envelope(body: str, base: str) -> str {
+    "{\"input\":${body},\"base\":${base}}"
+}
+
+priv fn settings_validate_out_with_base(body: str, base: str) -> str {
+    match validate_settings_value(settings_value(settings_validate_envelope(body, base))) {
+        .Some(result) => encode_validate_out(result),
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_validate(body: str) -> str {
+    match validate_settings_value(settings_value(settings_validate_envelope(body, settings_base()))) {
+        .Some(result) => encode_validate_out(result),
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_validate_export(envelope: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = validate_settings_abi(std.bytes.of_str(envelope), mut out)
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn settings_validate_code(envelope: str) -> i32 {
+    let out: [u8; 16384] = [0; 16384]
+    validate_settings_abi(std.bytes.of_str(envelope), mut out)
+}
+
+priv fn settings_validate_ok_with_base(body: str, base: str) -> bool {
+    match validate_settings_value(settings_value(settings_validate_envelope(body, base))) {
+        .Some(result) => result.ok,
+        .None => false,
+    }
+}
+
+priv fn settings_validate_ok(body: str) -> bool {
+    settings_validate_ok_with_base(body, settings_base())
+}
+
+priv fn settings_validate_error_with_base(body: str, base: str) -> str {
+    match validate_settings_value(settings_value(settings_validate_envelope(body, base))) {
+        .Some(result) => if result.ok { "" } else { result.error.clone() },
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_validate_error(body: str) -> str {
+    settings_validate_error_with_base(body, settings_base())
+}
+
+priv fn settings_validate_value_with_base(body: str, base: str) -> str {
+    match validate_settings_value(settings_value(settings_validate_envelope(body, base))) {
+        .Some(result) => result.value_json,
+        .None => "REFUSED",
+    }
+}
+
+priv fn settings_validate_value(body: str) -> str {
+    settings_validate_value_with_base(body, settings_base())
+}
+
+priv fn settings_repeat_array(count: u64, pattern: str) -> str {
+    let out: str = "["
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(pattern))
+    }
+    out.push("]")
+    out
+}
+
+test "settings normalize returns the fallback when nothing usable is stored" {
+    let base = settings_base()
+    assert settings_normalize_export("{\"fallback\":${settings_base()}}") == base
+    assert settings_normalize_export("{\"stored\":null,\"fallback\":${settings_base()}}") == base
+    assert settings_normalize_export("{\"stored\":false,\"fallback\":${settings_base()}}") == base
+    assert settings_normalize_export("{\"stored\":0,\"fallback\":${settings_base()}}") == base
+    assert settings_normalize_export("{\"stored\":\"\",\"fallback\":${settings_base()}}") == base
+    assert settings_normalize("true") == base
+    assert settings_normalize("5") == base
+    assert settings_normalize("[]") == base
+}
+
+test "settings normalize fills missing fields from an older stored record" {
+    let expected = settings_base()
+        .replace("https://github.com/chester-hill-solutions/cf-opencode", "https://github.com/acme/repo")
+        .replace("\"version\":1", "\"version\":4")
+    let actual = settings_normalize_export("{\"stored\":{\"workspaceRepo\":\"https://github.com/acme/repo\",\"version\":4},\"fallback\":${settings_base()}}")
+    assert actual == expected
+}
+
+test "settings normalize fills partial permission lists without dropping stored ones" {
+    let allow_expected = settings_base().replace(r#"["ls *"]"#, r#"["custom *"]"#)
+    assert settings_normalize(r#"{"permissions":{"allow":["custom *"]}}"#) == allow_expected
+    let ask_expected = settings_base().replace(r#"["git push *"]"#, r#"["new *"]"#)
+    assert settings_normalize(r#"{"permissions":{"ask":["new *"]}}"#) == ask_expected
+    let deny_expected = settings_base().replace(r#"["sudo *"]"#, r#"["rm -rf *"]"#)
+    assert settings_normalize(r#"{"permissions":{"deny":["rm -rf *"]}}"#) == deny_expected
+
+    let empty_expected = settings_base()
+        .replace(r#""allow":["ls *"]"#, r#""allow":[]"#)
+        .replace(r#""deny":["sudo *"]"#, r#""deny":[]"#)
+    assert settings_normalize(r#"{"permissions":{"allow":[],"deny":[]}}"#) == empty_expected
+
+    let dropped_extra = settings_base().replace(r#"["ls *"]"#, r#"["a *"]"#)
+    assert settings_normalize(r#"{"permissions":{"allow":["a *"],"extra":["b"]}}"#) == dropped_extra
+}
+
+test "settings normalize rejects non-array stored permission values per list" {
+    let base = settings_base()
+    let invalid: [str; 10] = [
+        r#"{"permissions":{"allow":"ls *"}}"#,
+        r#"{"permissions":{"allow":null}}"#,
+        r#"{"permissions":{"ask":false}}"#,
+        r#"{"permissions":{"deny":5}}"#,
+        r#"{"permissions":{"allow":{}}}"#,
+        r#"{"permissions":{"allow":{"0":"x"}}}"#,
+        r#"{"permissions":"oops"}"#,
+        r#"{"permissions":[]}"#,
+        r#"{"permissions":5}"#,
+        r#"{"permissions":null}"#,
+    ]
+    for stored in invalid {
+        assert settings_normalize(stored) == base
+    }
+}
+
+test "settings normalize keeps unknown keys and nullish-only field replacement" {
+    let fallback = r#"{"workspaceRepo":"https://github.com/chester-hill-solutions/cf-opencode","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":2,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"policyBounds":{"x":1},"ownerPolicy":{"y":2},"internet":{"mode":"off"},"internetBounds":{"mode":"on"},"permissions":{"allow":["ls *"],"ask":["git push *"],"deny":["sudo *"]},"onboarding":{},"version":1,"updatedAt":123,"zzz":"old"}"#
+    let stored = r#"{"policyBounds":{"x":9},"streaming":false,"extra":false,"empty":"","zero":0,"nil":null,"permissions":{"allow":["custom *"],"extra":1}}"#
+    let expected = r#"{"workspaceRepo":"https://github.com/chester-hill-solutions/cf-opencode","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":2,"streaming":false,"dailyBudgetUSD":0,"maxContainers":2,"policyBounds":{"x":9},"ownerPolicy":{"y":2},"internet":{"mode":"off"},"internetBounds":{"mode":"on"},"permissions":{"allow":["custom *"],"ask":["git push *"],"deny":["sudo *"]},"onboarding":{},"version":1,"updatedAt":123,"zzz":"old","extra":false,"empty":"","zero":0,"nil":null}"#
+    assert settings_normalize_pair(stored, fallback) == expected
+}
+
+test "settings normalize preserves false zero and empty values and fills only nullish fields" {
+    let stored = r#"{"workspaceRepo":"","workspaceBranch":"","model":"","pollSeconds":0,"streaming":false,"dailyBudgetUSD":0,"maxContainers":0,"onboarding":false,"version":0}"#
+    let expected = r#"{"workspaceRepo":"","workspaceBranch":"","model":"","pollSeconds":0,"streaming":false,"dailyBudgetUSD":0,"maxContainers":0,"permissions":{"allow":["ls *"],"ask":["git push *"],"deny":["sudo *"]},"onboarding":false,"version":0}"#
+    assert settings_normalize(stored) == expected
+
+    let nullish = r#"{"workspaceRepo":null,"workspaceBranch":null,"model":null,"pollSeconds":null,"streaming":null,"dailyBudgetUSD":null,"maxContainers":null,"permissions":null,"onboarding":null,"version":null}"#
+    assert settings_normalize(nullish) == settings_base()
+}
+
+test "settings normalize preserves spread order with minimal fallbacks and primitive stored values" {
+    assert settings_normalize_pair(r#"{"y":2}"#, r#"{"z":1}"#) == r#"{"z":1,"y":2,"permissions":{},"onboarding":{}}"#
+
+    let rest = settings_base()[1..settings_base().len()].clone()
+    let indexed = "{\"0\":\"a\",\"1\":\"b\",${rest}"
+    assert settings_normalize_pair(r#"["a","b"]"#, settings_base()) == indexed
+    assert settings_normalize_pair(r#""ab""#, settings_base()) == indexed
+
+    // stored.onboarding ?? {} never inherits fallback onboarding progress.
+    let fallback_with_progress = settings_base_with_onboarding(r#"{"githubConnectedAt":123,"githubLogin":"octocat"}"#)
+    let cleared = fallback_with_progress.replace(r#""onboarding":{"githubConnectedAt":123,"githubLogin":"octocat"}"#, r#""onboarding":{}"#)
+    assert settings_normalize_pair(r#"{"pollSeconds":2}"#, fallback_with_progress) == cleared
+    let kept = fallback_with_progress.replace(r#""githubConnectedAt":123,"githubLogin":"octocat""#, r#""completedAt":456"#)
+    assert settings_normalize_pair(r#"{"onboarding":{"completedAt":456}}"#, fallback_with_progress) == kept
+}
+
+test "settings validate body shape and raw key order" {
+    let envelope = settings_validate_envelope(r#"{"pollSeconds":5}"#, settings_base())
+    let expected = r#"{"ok":true,"value":{"workspaceRepo":"https://github.com/chester-hill-solutions/cf-opencode","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":5,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":["ls *"],"ask":["git push *"],"deny":["sudo *"]},"onboarding":{},"version":1}}"#
+    assert settings_validate_export(envelope) == expected
+    assert settings_validate(r#"{"pollSeconds":5}"#) == expected
+
+    let permission_value = settings_validate_value(r#"{"permissions":{"allow":["ls *","cat *"],"ask":["git push *"],"deny":["rm -rf *"]}}"#)
+    assert permission_value == r#"{"workspaceRepo":"https://github.com/chester-hill-solutions/cf-opencode","workspaceBranch":"main","model":"opencode/deepseek-v4.1-flash","pollSeconds":2,"streaming":true,"dailyBudgetUSD":0,"maxContainers":2,"permissions":{"allow":["ls *","cat *"],"ask":["git push *"],"deny":["rm -rf *"]},"onboarding":{},"version":1}"#
+
+    let bad_bodies: [str; 8] = ["[]", "null", "false", "0", "\"\"", "\"text\"", "true", "5"]
+    for body in bad_bodies {
+        assert settings_validate_export("{\"input\":${body},\"base\":${settings_base()}}") == r#"{"ok":false,"error":"body must be an object"}"#
+    }
+    assert settings_validate_export("{\"base\":${settings_base()}}") == r#"{"ok":false,"error":"body must be an object"}"#
+}
+
+test "settings validate rejects each field with the exact message" {
+    assert settings_validate_error(r#"{"workspaceRepo":"not a url"}"#) == "workspaceRepo must be an empty string or an http(s) URL"
+    assert settings_validate_error(r#"{"workspaceBranch":"bad branch!"}"#) == "workspaceBranch is not a valid branch name"
+    assert settings_validate_error(r#"{"model":"no-slash"}"#) == "model must be provider/model or provider/model#variant"
+    assert settings_validate_error(r#"{"pollSeconds":1}"#) == "pollSeconds must be an integer between 2 and 60"
+    assert settings_validate_error(r#"{"pollSeconds":61}"#) == "pollSeconds must be an integer between 2 and 60"
+    assert settings_validate_error(r#"{"pollSeconds":2.5}"#) == "pollSeconds must be an integer between 2 and 60"
+    assert settings_validate_error(r#"{"streaming":"yes"}"#) == "streaming must be a boolean"
+    assert settings_validate_error(r#"{"permissions":{"allow":[""]}}"#) == "permissions.allow contains an invalid pattern"
+    assert settings_validate_error(r#"{"permissions":{"deny":"sudo *"}}"#) == "permissions.deny must be an array of at most 200 patterns"
+    assert settings_validate_error(r#"{"dailyBudgetUSD":-1}"#) == "dailyBudgetUSD must be a number between 0 and 100000"
+    assert settings_validate_error(r#"{"maxContainers":0}"#) == "maxContainers must be an integer between 1 and 10"
+}
+
+test "settings validate repository edge cases" {
+    let valid: [str; 7] = ["", "https://github.com/a/b", "http://x", "https://x?y=1&z=2", "https://例.com", "http://!!!", "https://a/b/c"]
+    for repo in valid {
+        assert settings_validate_ok("{\"workspaceRepo\":${std.json.encode<str>(repo)}}")
+    }
+    let invalid: [str; 11] = ["not a url", "https://", "https://a b", " https://a", "https://a ", "ftp://a", "HTTP://a", "https://a\u{00A0}", "https://a\n", "//a", "https://a\u{2028}"]
+    for repo in invalid {
+        assert settings_validate_error("{\"workspaceRepo\":${std.json.encode<str>(repo)}}") == SETTINGS_REPO_ERROR
+    }
+}
+
+test "settings validate branch edge cases" {
+    let valid: [str; 6] = ["main", "feature/x", "release-1.2_3", ".", "./a", "a".repeat(200)]
+    for branch in valid {
+        assert settings_validate_ok("{\"workspaceBranch\":${std.json.encode<str>(branch)}}")
+    }
+    let invalid: [str; 7] = ["", "a".repeat(201), "bad branch!", "main\n", "é", "a@b", "main\t"]
+    for branch in invalid {
+        assert settings_validate_error("{\"workspaceBranch\":${std.json.encode<str>(branch)}}") == SETTINGS_BRANCH_ERROR
+    }
+}
+
+test "settings validate model grammar and nested current exception" {
+    let valid: [str; 6] = ["provider/model", "provider/model#variant", "a/b#v.1-x_2", "a/b#!", "a#b/c", "provider/foo:bar"]
+    for model in valid {
+        assert settings_validate_ok("{\"model\":${std.json.encode<str>(model)}}")
+    }
+    let invalid: [str; 9] = ["no-slash", "a/", "/b", "a/b/c", "a b/c", "a/b c", "a/b\tc", "a/b\nc", ""]
+    for model in invalid {
+        assert settings_validate_error("{\"model\":${std.json.encode<str>(model)}}") == SETTINGS_MODEL_ERROR
+    }
+    assert settings_validate_error(r#"{"model":5}"#) == SETTINGS_MODEL_ERROR
+    assert settings_validate_error(r#"{"model":true}"#) == SETTINGS_MODEL_ERROR
+    assert settings_validate_error(r#"{"model":[]}"#) == SETTINGS_MODEL_ERROR
+
+    let nested = settings_base_with_model("openrouter/anthropic/claude-3.5-sonnet")
+    assert settings_validate_ok_with_base("{}", nested)
+    assert settings_validate_ok_with_base(r#"{"model":"openrouter/anthropic/claude-3.5-sonnet"}"#, nested)
+    assert settings_validate_error_with_base(r#"{"model":"openrouter/anthropic/claude-3.5-opus"}"#, nested) == SETTINGS_MODEL_ERROR
+    let bad_current = settings_base_with_model("bad model")
+    assert settings_validate_error_with_base(r#"{"model":"bad model"}"#, bad_current) == SETTINGS_MODEL_ERROR
+
+    assert valid_settings_model_bytes(std.bytes.of_str(r#"{"value":"provider/model","current":"other/model"}"#))
+    assert valid_settings_model_bytes(std.bytes.of_str(r#"{"value":"openrouter/anthropic/claude-3.5","current":"openrouter/anthropic/claude-3.5"}"#))
+    assert !valid_settings_model_bytes(std.bytes.of_str(r#"{"value":"openrouter/anthropic/claude-3.5","current":"other/model"}"#))
+    assert !valid_settings_model_bytes(std.bytes.of_str(r#"{"value":5,"current":"a/b"}"#))
+    assert !valid_settings_model_bytes(std.bytes.of_str("not json"))
+}
+
+test "settings validate pollSeconds boundaries and fallbacks" {
+    let valid: [str; 5] = [r#"{"pollSeconds":2}"#, r#"{"pollSeconds":60}"#, r#"{"pollSeconds":2.0}"#, r#"{"pollSeconds":5}"#, r#"{"pollSeconds":null}"#]
+    for body in valid {
+        assert settings_validate_ok(body)
+    }
+    let invalid: [str; 10] = [
+        r#"{"pollSeconds":1}"#,
+        r#"{"pollSeconds":61}"#,
+        r#"{"pollSeconds":2.5}"#,
+        r#"{"pollSeconds":0}"#,
+        r#"{"pollSeconds":-1}"#,
+        r#"{"pollSeconds":"5"}"#,
+        r#"{"pollSeconds":true}"#,
+        r#"{"pollSeconds":[]}"#,
+        r#"{"pollSeconds":{}}"#,
+        r#"{"pollSeconds":{"__aboiteauNonFiniteNumber__":true}}"#,
+    ]
+    for body in invalid {
+        assert settings_validate_error(body) == SETTINGS_POLL_ERROR
+    }
+    let bad_base = settings_base().replace(r#""pollSeconds":2"#, r#""pollSeconds":1"#)
+    assert settings_validate_error_with_base("{}", bad_base) == SETTINGS_POLL_ERROR
+}
+
+test "settings validate streaming budget and container boundaries" {
+    let valid_streaming: [str; 3] = [r#"{"streaming":true}"#, r#"{"streaming":false}"#, r#"{"streaming":null}"#]
+    for body in valid_streaming { assert settings_validate_ok(body) }
+    let invalid_streaming: [str; 6] = [r#"{"streaming":"yes"}"#, r#"{"streaming":1}"#, r#"{"streaming":0}"#, r#"{"streaming":[]}"#, r#"{"streaming":{}}"#, r#"{"onboarding":false,"streaming":"x"}"#]
+    for body in invalid_streaming {
+        assert settings_validate_error(body) == SETTINGS_STREAMING_ERROR
+    }
+
+    let valid_budget: [str; 5] = [r#"{"dailyBudgetUSD":0}"#, r#"{"dailyBudgetUSD":100000}"#, r#"{"dailyBudgetUSD":12.5}"#, r#"{"dailyBudgetUSD":-0}"#, r#"{"dailyBudgetUSD":null}"#]
+    for body in valid_budget { assert settings_validate_ok(body) }
+    let invalid_budget: [str; 8] = [
+        r#"{"dailyBudgetUSD":-1}"#,
+        r#"{"dailyBudgetUSD":100000.01}"#,
+        r#"{"dailyBudgetUSD":1000000000}"#,
+        r#"{"dailyBudgetUSD":"5"}"#,
+        r#"{"dailyBudgetUSD":true}"#,
+        r#"{"dailyBudgetUSD":[]}"#,
+        r#"{"dailyBudgetUSD":{}}"#,
+        r#"{"dailyBudgetUSD":{"__aboiteauNonFiniteNumber__":true}}"#,
+    ]
+    for body in invalid_budget {
+        assert settings_validate_error(body) == SETTINGS_BUDGET_ERROR
+    }
+
+    let valid_max: [str; 4] = [r#"{"maxContainers":1}"#, r#"{"maxContainers":10}"#, r#"{"maxContainers":10.0}"#, r#"{"maxContainers":null}"#]
+    for body in valid_max { assert settings_validate_ok(body) }
+    let invalid_max: [str; 9] = [
+        r#"{"maxContainers":0}"#,
+        r#"{"maxContainers":11}"#,
+        r#"{"maxContainers":2.5}"#,
+        r#"{"maxContainers":-1}"#,
+        r#"{"maxContainers":"2"}"#,
+        r#"{"maxContainers":true}"#,
+        r#"{"maxContainers":[]}"#,
+        r#"{"maxContainers":{}}"#,
+        r#"{"maxContainers":{"__aboiteauNonFiniteNumber__":true}}"#,
+    ]
+    for body in invalid_max {
+        assert settings_validate_error(body) == SETTINGS_MAX_CONTAINERS_ERROR
+    }
+}
+
+test "settings validate permission list bounds patterns and trimming" {
+    let ok_200 = "{\"permissions\":{\"allow\":${settings_repeat_array(200, "ls *")},\"ask\":[],\"deny\":[]}}"
+    assert settings_validate_ok(ok_200)
+    let bad_201 = "{\"permissions\":{\"allow\":${settings_repeat_array(201, "ls *")},\"ask\":[],\"deny\":[]}}"
+    assert settings_validate_error(bad_201) == "permissions.allow must be an array of at most 200 patterns"
+    let bad_ask = "{\"permissions\":{\"ask\":${settings_repeat_array(201, "x")}}}"
+    assert settings_validate_error(bad_ask) == "permissions.ask must be an array of at most 200 patterns"
+    let bad_deny = "{\"permissions\":{\"deny\":${settings_repeat_array(201, "x")}}}"
+    assert settings_validate_error(bad_deny) == "permissions.deny must be an array of at most 200 patterns"
+
+    let pattern_200 = "x".repeat(200)
+    let pattern_201 = "x".repeat(201)
+    assert settings_validate_ok("{\"permissions\":{\"allow\":[${std.json.encode<str>(pattern_200)}]}}")
+    assert settings_validate_error("{\"permissions\":{\"allow\":[${std.json.encode<str>(pattern_201)}]}}") == "permissions.allow contains an invalid pattern"
+
+    let padded_over = "  ${"x".repeat(199)}"
+    assert padded_over.len() == 201
+    assert settings_validate_error("{\"permissions\":{\"allow\":[${std.json.encode<str>(padded_over)}]}}") == "permissions.allow contains an invalid pattern"
+    let padded_ok = "  ${"x".repeat(198)}"
+    assert padded_ok.len() == 200
+    let padded_value = settings_validate_value("{\"permissions\":{\"allow\":[${std.json.encode<str>(padded_ok)}]}}")
+    assert padded_value.contains("\"allow\":[\"${"x".repeat(198)}\"]")
+
+    let emoji_100 = "😀".repeat(100)
+    let emoji_101 = "😀".repeat(101)
+    assert settings_validate_ok("{\"permissions\":{\"allow\":[${std.json.encode<str>(emoji_100)}]}}")
+    assert settings_validate_error("{\"permissions\":{\"allow\":[${std.json.encode<str>(emoji_101)}]}}") == "permissions.allow contains an invalid pattern"
+
+    let invalid_patterns: [str; 7] = ["\"\"", "\"   \"", "\"\\t\\n\"", "\"\\u00A0\\u3000\"", "1", "true", "null"]
+    for raw_pattern in invalid_patterns {
+        assert settings_validate_error("{\"permissions\":{\"allow\":[${raw_pattern}]}}") == "permissions.allow contains an invalid pattern"
+    }
+    assert settings_validate_error(r#"{"permissions":{"ask":[{}]}}"#) == "permissions.ask contains an invalid pattern"
+    assert settings_validate_error(r#"{"permissions":{"deny":[[]]}}"#) == "permissions.deny contains an invalid pattern"
+
+    let trimmed = r#"{"permissions":{"allow":["  ls *  "],"ask":["\tgit push *\n"],"deny":["\u00A0sudo *\u3000"]}}"#
+    assert settings_validate(trimmed) == "{\"ok\":true,\"value\":${settings_base()}}"
+}
+
+test "settings validate permission fallbacks and unknown fields" {
+    let deny_expected = settings_base().replace(r#""deny":["sudo *"]"#, r#""deny":["rm -rf *"]"#)
+    assert settings_validate(r#"{"permissions":{"deny":["rm -rf *"]}}"#) == "{\"ok\":true,\"value\":${deny_expected}}"
+    let empty_allow_expected = settings_base().replace(r#""allow":["ls *"]"#, r#""allow":[]"#)
+    assert settings_validate(r#"{"permissions":{"allow":[]}}"#) == "{\"ok\":true,\"value\":${empty_allow_expected}}"
+
+    let fallback_bodies: [str; 7] = [
+        r#"{"permissions":null}"#,
+        r#"{"permissions":[]}"#,
+        r#"{"permissions":"oops"}"#,
+        r#"{"permissions":5}"#,
+        r#"{"permissions":true}"#,
+        r#"{"permissions":{"allow":null}}"#,
+        r#"{"permissions":{"allow":["ls *"],"ask":["git push *"],"deny":["sudo *"],"extra":["x"]}}"#,
+    ]
+    for body in fallback_bodies {
+        assert settings_validate(body) == "{\"ok\":true,\"value\":${settings_base()}}"
+    }
+    assert settings_validate_error(r#"{"permissions":{"allow":[""],"ask":"x"}}"#) == "permissions.allow contains an invalid pattern"
+    assert settings_validate_error(r#"{"workspaceRepo":"bad","workspaceBranch":"bad branch!"}"#) == SETTINGS_REPO_ERROR
+
+    let all_null = r#"{"workspaceRepo":null,"workspaceBranch":null,"model":null,"pollSeconds":null,"streaming":null,"dailyBudgetUSD":null,"maxContainers":null,"permissions":null,"onboarding":null,"version":null}"#
+    assert settings_validate(all_null) == "{\"ok\":true,\"value\":${settings_base()}}"
+
+    let with_unknown = r#"{"version":99,"policyBounds":{"x":1},"ownerPolicy":{"y":2},"internet":{"mode":"on"},"internetBounds":{"mode":"off"},"updatedAt":123,"pollSeconds":5}"#
+    let expected_unknown = settings_base().replace(r#""pollSeconds":2"#, r#""pollSeconds":5"#)
+    assert settings_validate(with_unknown) == "{\"ok\":true,\"value\":${expected_unknown}}"
+
+    let base_with_extras = settings_base().replace(r#""version":1}"#, r#""version":1,"policyBounds":{"x":1},"ownerPolicy":{"y":2},"internet":{"mode":"on"},"internetBounds":{"mode":"off"},"updatedAt":123}"#)
+    assert settings_validate_out_with_base(r#"{"pollSeconds":5}"#, base_with_extras) == "{\"ok\":true,\"value\":${expected_unknown}}"
+}
+
+test "settings validate onboarding budget container and version preservation" {
+    assert settings_validate(r#"{"onboarding":{"completedAt":999,"githubLogin":"attacker"}}"#) == "{\"ok\":true,\"value\":${settings_base()}}"
+
+    let connected = settings_base_with_onboarding(r#"{"githubConnectedAt":123,"githubLogin":"octocat","completedAt":456}"#)
+    let connected_expected = connected.replace(r#""pollSeconds":2"#, r#""pollSeconds":4"#)
+    assert settings_validate_out_with_base(r#"{"pollSeconds":4}"#, connected) == "{\"ok\":true,\"value\":${connected_expected}}"
+    assert settings_validate_out_with_base(r#"{"pollSeconds":4,"onboarding":{"completedAt":999}}"#, connected) == "{\"ok\":true,\"value\":${connected_expected}}"
+
+    let null_onboarding = settings_base().replace(r#""onboarding":{}"#, r#""onboarding":null"#)
+    assert settings_validate_out_with_base("{}", null_onboarding) == "{\"ok\":true,\"value\":${settings_base()}}"
+
+    let with_budget_and_cap = settings_base()
+        .replace(r#""dailyBudgetUSD":0"#, r#""dailyBudgetUSD":12.5"#)
+        .replace(r#""maxContainers":2"#, r#""maxContainers":4"#)
+    let expected_budget = with_budget_and_cap.replace(r#""streaming":true"#, r#""streaming":false"#)
+    assert settings_validate_out_with_base(r#"{"streaming":false}"#, with_budget_and_cap) == "{\"ok\":true,\"value\":${expected_budget}}"
+
+    let version_zero = settings_base().replace(r#""version":1"#, r#""version":0"#)
+    let expected_version_zero = version_zero.replace(r#""pollSeconds":2"#, r#""pollSeconds":5"#)
+    assert settings_validate_out_with_base(r#"{"pollSeconds":5}"#, version_zero) == "{\"ok\":true,\"value\":${expected_version_zero}}"
+}
+
+test "settings constants and ABI refusals" {
+    assert MAX_PERMISSION_PATTERNS == 200
+    assert MAX_PATTERN_LENGTH == 200
+    assert DEFAULT_POLL_SECONDS == 2.0
+    assert max_permission_patterns_value() == 200.0
+    assert max_pattern_length_value() == 200.0
+    assert default_poll_seconds_value() == 2.0
+
+    assert settings_normalize_code("not json") == -2
+    assert settings_normalize_code("[]") == -2
+    assert settings_normalize_code("{}") == -2
+    assert settings_normalize_code("{\"stored\":null}") == -2
+    assert settings_normalize_code("{\"fallback\":null}") == -2
+    assert settings_normalize_code("{\"fallback\":[]}") == -2
+    assert settings_normalize_code("{\"stored\":\"😀\",\"fallback\":{}}") == -2
+
+    assert settings_validate_code("not json") == -2
+    assert settings_validate_code("[]") == -2
+    assert settings_validate_code("{\"input\":{}}") == -2
+    assert settings_validate_code("{\"input\":{},\"base\":null}") == -2
+    assert settings_validate_code("{\"input\":{},\"base\":[]}") == -2
+    assert settings_validate_code("{\"input\":{},\"base\":\"x\"}") == -2
+
+    let tiny: [u8; 4] = [0; 4]
+    assert normalize_settings_abi(std.bytes.of_str("{\"fallback\":{\"a\":1}}"), mut tiny) == -1
+    assert validate_settings_abi(std.bytes.of_str(settings_validate_envelope(r#"{"pollSeconds":5}"#, settings_base())), mut tiny) == -1
+
+    let malformed: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 256] = [0; 256]
+    assert normalize_settings_abi(malformed, mut out) == -2
+    assert validate_settings_abi(malformed, mut out) == -2
+}

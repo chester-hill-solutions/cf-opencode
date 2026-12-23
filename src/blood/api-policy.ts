@@ -6,7 +6,17 @@ import type {
   ObserveResultJson,
   ParseProposalResultJson,
   PolicyParseResultJson,
+  SessionChoiceJson,
+  SlackCommandJson,
+  SlackModelListInput,
+  SlackModelRefInput,
+  SlackModelSuggestionsInput,
+  SlackModelSummaryJson,
+  SlackRelativeTimeInput,
+  SlackResolveSessionChoiceInput,
   SlackSegmentsJson,
+  SlackSessionListInput,
+  SlackSessionSummaryJson,
   TriageParseJson,
   TurnRetryStatusJson,
   VerifySectionsJson,
@@ -23,6 +33,36 @@ import {
   writeText,
   writeTriple,
 } from "./runtime.js"
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return value !== undefined && value !== null && Number.isFinite(value) ? value : null
+}
+
+function slackModelRefInput(model: SlackModelRefInput): SlackModelRefInput {
+  return { providerID: model.providerID, id: model.id, variant: model.variant ?? null }
+}
+
+function slackModelSummaryInput(model: SlackModelSummaryJson): SlackModelSummaryJson {
+  return {
+    providerID: model.providerID,
+    id: model.id,
+    name: model.name ?? null,
+    status: model.status ?? null,
+    enabled: model.enabled ?? null,
+    type: model.type ?? null,
+  }
+}
+
+function slackSessionSummaryInput(session: SlackSessionSummaryJson): SlackSessionSummaryJson {
+  return {
+    id: session.id,
+    title: session.title ?? null,
+    time: session.time === undefined || session.time === null
+      ? null
+      : { updated: finiteNumber(session.time.updated) },
+    model: session.model === undefined || session.model === null ? null : slackModelRefInput(session.model),
+  }
+}
 
 export const policyBackend = {
   cronParse(expression: string): {
@@ -330,5 +370,68 @@ export const policyBackend = {
     const raw = callText((pointer, length, out, outLength) =>
       wasm.repository_inspection_request(pointer, length, out, outLength), input)
     return JSON.parse(raw) as InspectionRequestJson
+  },
+  slackModelRef(model: SlackModelRefInput): string {
+    const input = slackModelRefInput(model)
+    return callText((pointer, length, out, outLength) =>
+      wasm.slack_model_ref(pointer, length, out, outLength), jsonForBlood(input))
+  },
+  slackCleanArg(raw: string): string {
+    return callText((pointer, length, out, outLength) =>
+      wasm.slack_clean_arg(pointer, length, out, outLength), raw)
+  },
+  slackModelSuggestions(models: SlackModelSummaryJson[], ref: string, limit = 3): string[] {
+    const input: SlackModelSuggestionsInput = {
+      models: models.map(slackModelSummaryInput),
+      ref,
+      limit,
+    }
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_model_suggestions(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as string[]
+  },
+  slackRelativeTime(timestamp: number | undefined, now: number): string {
+    const input: SlackRelativeTimeInput = { timestamp: finiteNumber(timestamp), now }
+    return callText((pointer, length, out, outLength) =>
+      wasm.slack_relative_time(pointer, length, out, outLength), jsonForBlood(input))
+  },
+  slackFormatModelList(
+    models: SlackModelSummaryJson[],
+    options: { current?: string; limit?: number } = {},
+  ): string {
+    const input: SlackModelListInput = {
+      models: models.map(slackModelSummaryInput),
+      current: options.current ?? null,
+      limit: options.limit ?? 25,
+    }
+    return callText((pointer, length, out, outLength) =>
+      wasm.slack_format_model_list(pointer, length, out, outLength), jsonForBlood(input))
+  },
+  slackParseCommand(text: string): SlackCommandJson {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_parse_command(pointer, length, out, outLength), text)
+    return JSON.parse(raw) as SlackCommandJson
+  },
+  slackFormatSessionList(
+    sessions: SlackSessionSummaryJson[],
+    options: { now?: number; limit?: number; current?: string } = {},
+  ): string {
+    const input: SlackSessionListInput = {
+      sessions: sessions.map(slackSessionSummaryInput),
+      now: options.now ?? Date.now(),
+      limit: options.limit ?? 10,
+      current: options.current ?? null,
+    }
+    return callText((pointer, length, out, outLength) =>
+      wasm.slack_format_session_list(pointer, length, out, outLength), jsonForBlood(input))
+  },
+  slackResolveSessionChoice(sessions: SlackSessionSummaryJson[], arg: string): SessionChoiceJson {
+    const input: SlackResolveSessionChoiceInput = {
+      sessions: sessions.map(slackSessionSummaryInput),
+      arg,
+    }
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.slack_resolve_session_choice(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as SessionChoiceJson
   },
 }

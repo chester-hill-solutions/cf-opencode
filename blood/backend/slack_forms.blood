@@ -1,0 +1,1023 @@
+namespace aboiteau.backend
+
+// Pure Slack form logic from src/slack-forms.ts: rendering, hints, buttons,
+// answer parsing/coercion and confirmation text. Slack/OpenCode I/O stays in TypeScript.
+//
+// ABI exports (all take UTF-8/JSON bytes and write UTF-8 text to out):
+//   is_secret_field              raw key text -> "true" | "false"
+//   visible_fields               Form JSON -> JSON array of visible field objects
+//   describe_slack_form          Form JSON -> text
+//   slack_answer_hint            Form JSON -> text
+//   slack_form_buttons            {"form": Form, "limit"?: number} -> JSON array of buttons
+//   parse_slack_form_answer       {"form": Form, "input": string} -> {"ok":true,"answer":{...}} | {"ok":false,"error":"..."}
+//   describe_slack_form_answer    {"answers": object, "fields": FormField[]} -> text
+//
+// Refusal codes: -2 malformed UTF-8, malformed JSON or wrong top-level wrapper shape;
+// -1 output buffer too small; otherwise the number of bytes written.
+
+pub const SECRET_FIELD_PREFIX: str = "secret:"
+pub const TRUNCATE_LIMIT: u64 = 70
+pub const DEFAULT_BUTTON_LIMIT: f64 = 10.0
+
+pub struct SlackFormOption {
+    value: str
+    label: str
+}
+
+pub struct SlackFormField {
+    key: str
+    kind: str
+    title: Option<str>
+    description: Option<str>
+    required: bool
+    hidden: bool
+    options: Vec<SlackFormOption>
+    minimum: Option<f64>
+    maximum: Option<f64>
+    min_items: Option<f64>
+    max_items: Option<f64>
+    min_length: Option<f64>
+    max_length: Option<f64>
+    url: Option<str>
+}
+
+pub struct SlackForm {
+    title: str
+    fields: Vec<SlackFormField>
+}
+
+pub struct FormButton {
+    text: str
+    value: str
+    style: Option<str>
+}
+
+pub enum FormValue {
+    Text { value: str },
+    Number { value: f64 },
+    Bool { value: bool },
+    List { items: Vec<str> },
+}
+
+pub struct AnswerEntry {
+    key: str
+    value: FormValue
+}
+
+pub struct ParseFormOutcome {
+    ok: bool
+    error: str
+    entries: Vec<AnswerEntry>
+}
+
+pub enum CoerceResult {
+    Ok { value: FormValue },
+    Err { error: str },
+}
+
+// --- JSON shape helpers ---
+
+priv fn string_property(value: std.json.Value, key: str) -> Option<str> {
+    match json_get(value, key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn bool_property(value: std.json.Value, key: str) -> bool {
+    match json_get(value, key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// Only JSON numbers satisfy typeof x === "number"; string bounds like "Infinity" are ignored.
+priv fn number_property(value: std.json.Value, key: str) -> Option<f64> {
+    match json_get(value, key) {
+        .Some(v) => match v {
+            .Number { value: number } => {
+                try { .Some(std.num.parse_f64(number.text)?) } catch { std.Malformed { .. } => .None }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_form_options(value: std.json.Value) -> Vec<SlackFormOption> {
+    let options: Vec<SlackFormOption> = []
+    match json_get(value, "options") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let raw = items[i].clone()
+                    options.push(SlackFormOption {
+                        value: string_property(raw, "value") ?? "",
+                        label: string_property(raw, "label") ?? "",
+                    })
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    options
+}
+
+priv fn parse_form_field(raw: std.json.Value) -> SlackFormField {
+    SlackFormField {
+        key: string_property(raw, "key") ?? "",
+        kind: string_property(raw, "type") ?? "",
+        title: string_property(raw, "title"),
+        description: string_property(raw, "description"),
+        required: bool_property(raw, "required"),
+        hidden: bool_property(raw, "hidden"),
+        options: parse_form_options(raw),
+        minimum: number_property(raw, "minimum"),
+        maximum: number_property(raw, "maximum"),
+        min_items: number_property(raw, "minItems"),
+        max_items: number_property(raw, "maxItems"),
+        min_length: number_property(raw, "minLength"),
+        max_length: number_property(raw, "maxLength"),
+        url: string_property(raw, "url"),
+    }
+}
+
+pub fn slack_form_from_value(value: std.json.Value) -> SlackForm {
+    let title = string_property(value, "title") ?? ""
+    let fields: Vec<SlackFormField> = []
+    match json_get(value, "fields") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let raw = items[i].clone()
+                    fields.push(parse_form_field(raw))
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    SlackForm { title, fields }
+}
+
+priv fn parse_fields_list(value: std.json.Value) -> Vec<SlackFormField> {
+    let fields: Vec<SlackFormField> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let raw = items[i].clone()
+                fields.push(parse_form_field(raw))
+            }
+        },
+        _ => {}
+    }
+    fields
+}
+
+// --- JS number semantics ---
+
+/// JavaScript Number() for the string/general numeric literal grammar.
+pub fn js_number(text: str) -> f64 {
+    let s = trim_js(text)
+    if s.len() == 0 { return 0.0 }
+    if s == "Infinity" || s == "+Infinity" { return std.f64.INFINITY }
+    if s == "-Infinity" { return std.f64.NEG_INFINITY }
+    if s == "NaN" { return std.f64.NAN }
+    if s.len() >= 2 && s.byte(0) == '0' {
+        let marker = s.byte(1)
+        if marker == 'x' || marker == 'X' { return parse_radix_literal(s, 16) }
+        if marker == 'o' || marker == 'O' { return parse_radix_literal(s, 8) }
+        if marker == 'b' || marker == 'B' { return parse_radix_literal(s, 2) }
+    }
+    if !valid_js_decimal(s) { return std.f64.NAN }
+    let normalized = normalize_js_decimal(s)
+    try { std.num.parse_f64(normalized)? } catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn radix_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
+    else { -1 }
+}
+
+priv fn parse_radix_literal(s: str, base: u8) -> f64 {
+    if s.len() <= 2 { return std.f64.NAN }
+    let acc: f64 = 0.0
+    for i in 2..s.len() {
+        let digit = radix_digit(s.byte(i))
+        if digit < 0 || digit >= base.to_i32() { return std.f64.NAN }
+        acc = acc * base.to_f64() + digit.to_f64()
+    }
+    acc
+}
+
+priv fn is_ascii_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Signed decimal literal with optional fraction and exponent (no whitespace inside).
+priv fn valid_js_decimal(s: str) -> bool {
+    let i: u64 = 0
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+    let before: u64 = 0
+    while i < s.len() && is_ascii_digit_byte(s.byte(i)) {
+        i += 1
+        before += 1
+    }
+    let after: u64 = 0
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && is_ascii_digit_byte(s.byte(i)) {
+            i += 1
+            after += 1
+        }
+    }
+    if before + after == 0 { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let exp_digits: u64 = 0
+        while i < s.len() && is_ascii_digit_byte(s.byte(i)) {
+            i += 1
+            exp_digits += 1
+        }
+        if exp_digits == 0 { return false }
+    }
+    i == s.len()
+}
+
+priv fn normalize_js_decimal(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    if s.len() > 0 && s.byte(0) == '-' {
+        out.push("-")
+        start = 1
+    } else if s.len() > 0 && s.byte(0) == '+' {
+        start = 1
+    }
+    let e_at: u64 = s.len()
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == 'e' || c == 'E' {
+            e_at = i
+            break
+        }
+    }
+    let mantissa = s[start..e_at]
+    if mantissa.len() > 0 && mantissa.byte(0) == '.' { out.push("0") }
+    out.push(mantissa)
+    if mantissa.len() > 0 && mantissa.byte(mantissa.len() - 1) == '.' { out.push("0") }
+    if e_at < s.len() { out.push(s[e_at..s.len()]) }
+    out
+}
+
+priv fn parse_exponent(text: str) -> i64 {
+    if text.len() == 0 { return 0 }
+    let negative = text.byte(0) == '-'
+    let start: u64 = if text.byte(0) == '+' || text.byte(0) == '-' { 1 } else { 0 }
+    let value: i64 = 0
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' && value < 1_000_000 {
+            value = value * 10 + (c - '0').to_i64()
+        }
+    }
+    if negative { -value } else { value }
+}
+
+/// JavaScript Number.prototype.toString()/String(number) formatting.
+pub fn js_number_to_string(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    let negative = x < 0.0
+    let magnitude = if negative { -x } else { x }
+    let body = format_positive_number(magnitude)
+    if negative { "-${body}" } else { body }
+}
+
+priv fn format_positive_number(magnitude: f64) -> str {
+    let raw: str = ""
+    raw.push_f64_shortest_compact(magnitude)
+    let e_at: u64 = raw.len()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == 'e' || c == 'E' {
+            e_at = i
+            break
+        }
+    }
+    let mantissa = raw[0..e_at]
+    let exp: i64 = if e_at < raw.len() { parse_exponent(raw[e_at + 1..raw.len()]) } else { 0 }
+    let point_pos: u64 = 0
+    let seen_dot: bool = false
+    let all_digits: str = ""
+    for i in 0..mantissa.len() {
+        let c = mantissa.byte(i)
+        if c == '.' {
+            seen_dot = true
+            continue
+        }
+        if !seen_dot { point_pos += 1 }
+        all_digits.push_scalar(c.to_u32())
+    }
+    let leading: u64 = 0
+    while leading < all_digits.len() && all_digits.byte(leading) == '0' { leading += 1 }
+    let mut_end = all_digits.len()
+    while mut_end > leading && all_digits.byte(mut_end - 1) == '0' { mut_end -= 1 }
+    if leading >= mut_end { return "0" }
+    let digits = all_digits[leading..mut_end].clone()
+    let k = digits.len().to_i64()
+    let n: i64 = exp + point_pos.to_i64() - leading.to_i64()
+    if n >= k && n <= 21 {
+        let out = digits.clone()
+        let zeros = (n - k).to_u64()
+        for _ in 0..zeros { out.push("0") }
+        return out
+    }
+    if n > 0 && n <= 21 {
+        let split = n.to_u64()
+        let left = digits[0..split].clone()
+        let right = digits[split..digits.len()].clone()
+        return "${left}.${right}"
+    }
+    if n > -6 && n <= 0 {
+        let out = "0."
+        let zeros = (-n).to_u64()
+        for _ in 0..zeros { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let exp_value = n - 1
+    let sign = if exp_value >= 0 { "+" } else { "-" }
+    let exp_abs = if exp_value < 0 { -exp_value } else { exp_value }
+    let exp_text: str = ""
+    exp_text.push_i64(exp_abs)
+    if k == 1 {
+        return "${digits}e${sign}${exp_text}"
+    }
+    let first = digits[0..1].clone()
+    let rest = digits[1..digits.len()].clone()
+    "${first}.${rest}e${sign}${exp_text}"
+}
+
+// --- Form predicates / rendering ---
+
+pub fn is_secret_field_key(key: str) -> bool {
+    key.starts_with(SECRET_FIELD_PREFIX)
+}
+
+pub fn visible_fields(form: SlackForm) -> Vec<SlackFormField> {
+    let out: Vec<SlackFormField> = []
+    for i in 0..form.fields.len() {
+        if !form.fields[i].hidden {
+            out.push(form.fields[i].clone())
+        }
+    }
+    out
+}
+
+priv fn last_colon_segment(key: str) -> str {
+    let start: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) == ':' { start = i + 1 }
+    }
+    key[start..key.len()].clone()
+}
+
+priv fn field_label(field: SlackFormField) -> str {
+    match field.title {
+        .Some(title) => if title.len() > 0 { return title.clone() },
+        .None => {}
+    }
+    if is_secret_field_key(field.key) {
+        // TS: field.key.split(":").pop() ?? "Credential". split always yields at
+        // least one element, so the nullish fallback is unreachable; a key ending
+        // with ":" leaves an empty last segment.
+        return last_colon_segment(field.key)
+    }
+    field.key.clone()
+}
+
+priv fn describe_options(field: SlackFormField) -> str {
+    if field.options.len() == 0 { return "" }
+    let rendered: Vec<str> = []
+    for i in 0..field.options.len() {
+        let option = field.options[i].clone()
+        rendered.push("${format_number((i + 1).to_f64())}) `${mrkdwn_escape(option.value)}` ${mrkdwn_escape(option.label)}")
+    }
+    "\n   options: ${std.text.join(rendered, " · ")}"
+}
+
+pub fn describe_slack_form(form: SlackForm) -> str {
+    let fields = visible_fields(form)
+    let lines: Vec<str> = []
+    lines.push("❓ *${mrkdwn_escape(form.title)}*")
+    for i in 0..fields.len() {
+        let field = fields[i].clone()
+        if is_secret_field_key(field.key) {
+            lines.push("• *${mrkdwn_escape(field_label(field))}* _(secret — enter in Work)_")
+            match field.description {
+                .Some(description) => if description.len() > 0 {
+                    lines.push("   ${mrkdwn_escape(description)}")
+                },
+                .None => {}
+            }
+            continue
+        }
+        let requirement = if field.required { "required" } else { "optional" }
+        let flags = "${field.kind}, ${requirement}"
+        lines.push("• `${field.key}` — *${mrkdwn_escape(field_label(field))}* _(${flags})_")
+        match field.description {
+            .Some(description) => if description.len() > 0 {
+                lines.push("   ${mrkdwn_escape(description)}")
+            },
+            .None => {}
+        }
+        let options = describe_options(field)
+        if options.len() > 0 { lines.push(options) }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn slack_answer_hint(form: SlackForm) -> str {
+    let has_secret = for i in 0..form.fields.len() {
+        if is_secret_field_key(form.fields[i].key) { break true }
+    } else { false }
+    if has_secret {
+        return "This is a credential request. Open Work to enter it securely; do not paste the value here."
+    }
+    let fields = visible_fields(form)
+    if fields.len() == 1 {
+        let field = fields[0].clone()
+        if field.options.len() > 0 { return "Reply `!answer <option>`, or `!cancel` to skip the question." }
+        if field.kind == "boolean" { return "Reply `!answer yes` or `!answer no`, or `!cancel` to skip the question." }
+        return "Reply `!answer <${field.key} value>`, or `!cancel` to skip the question."
+    }
+    "Reply `!answer key=value, key=value`, or `!cancel` to skip the question."
+}
+
+// --- Buttons ---
+
+/// UTF-16 code-unit truncation matching JS truncate(text, max).
+pub fn truncate_utf16(text: str, max: u64) -> str {
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() <= max { return text.clone() }
+    let cut: u64 = if max == 0 { units.len() - 1 } else { max - 1 }
+    let prefix = std.utf16.utf16_to_utf8_lossy(units[0..cut])
+    "${prefix}…"
+}
+
+priv fn boolean_button_value(key: str, value: bool) -> str {
+    let bool_text = if value { "true" } else { "false" }
+    "{\"field\":${std.json.encode<str>(key)},\"value\":${bool_text}}"
+}
+
+priv fn text_button_value(key: str, value: str) -> str {
+    "{\"field\":${std.json.encode<str>(key)},\"value\":${std.json.encode<str>(value)}}"
+}
+
+/// options.slice(0, limit) with JS Array.prototype.slice semantics.
+priv fn option_slice_count(total: u64, limit: f64) -> u64 {
+    if std.f64.is_nan(limit) { return 0 }
+    if limit == std.f64.INFINITY { return total }
+    if limit == std.f64.NEG_INFINITY { return 0 }
+    let n = std.f64.trunc(limit)
+    if n >= 0.0 {
+        if n >= total.to_f64() { return total }
+        n.to_u64()
+    } else {
+        let from_end = total.to_f64() + n
+        if from_end <= 0.0 { return 0 }
+        if from_end >= total.to_f64() { return total }
+        from_end.to_u64()
+    }
+}
+
+pub fn slack_form_buttons(form: SlackForm, limit: f64) -> Vec<FormButton> {
+    let has_secret = for i in 0..form.fields.len() {
+        if is_secret_field_key(form.fields[i].key) { break true }
+    } else { false }
+    if has_secret { return [] }
+    let fields = visible_fields(form)
+    if fields.len() != 1 { return [] }
+    let field = fields[0].clone()
+    if field.kind == "boolean" {
+        return [
+            FormButton { text: "Yes", value: boolean_button_value(field.key, true), style: .Some("primary") },
+            FormButton { text: "No", value: boolean_button_value(field.key, false), style: .Some("danger") },
+        ]
+    }
+    let buttons: Vec<FormButton> = []
+    let count = option_slice_count(field.options.len(), limit)
+    for i in 0..count {
+        let option = field.options[i].clone()
+        let raw_text = if option.label.len() > 0 { option.label.clone() } else { option.value.clone() }
+        buttons.push(FormButton {
+            text: truncate_utf16(raw_text, TRUNCATE_LIMIT),
+            value: text_button_value(field.key, option.value),
+            style: .None,
+        })
+    }
+    buttons
+}
+
+priv fn encode_form_button(button: FormButton) -> str {
+    let style: str = match button.style {
+        .Some(s) => ",\"style\":${std.json.encode<str>(s)}",
+        .None => "",
+    }
+    "{\"text\":${std.json.encode<str>(button.text)},\"value\":${std.json.encode<str>(button.value)}${style}}"
+}
+
+pub fn slack_form_buttons_json(form: SlackForm, limit: f64) -> str {
+    let buttons = slack_form_buttons(form, limit)
+    let parts: Vec<str> = []
+    for i in 0..buttons.len() {
+        parts.push(encode_form_button(buttons[i].clone()))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// --- Answer parsing / coercion ---
+
+priv fn describe_options_list(field: SlackFormField) -> str {
+    let listed: Vec<str> = []
+    for i in 0..field.options.len() {
+        listed.push("`${field.options[i].value}`")
+    }
+    "`${field.key}` expects one of: ${std.text.join(listed, ", ")}."
+}
+
+priv fn option_index(value: str, count: u64) -> Option<u64> {
+    let n: f64 = 0.0
+    for i in 0..value.len() {
+        n = n * 10.0 + (value.byte(i) - '0').to_f64()
+        if n > 1.0e18 { return .None }
+    }
+    let index = n - 1.0
+    if index < 0.0 || index >= count.to_f64() { return .None }
+    .Some(index.to_u64())
+}
+
+/// Accept an option's value, its label (case-insensitive), or its 1-based number.
+pub fn resolve_option(field: SlackFormField, raw: str) -> Option<str> {
+    let value = trim_js(raw)
+    for i in 0..field.options.len() {
+        if field.options[i].value == value {
+            return .Some(field.options[i].value.clone())
+        }
+    }
+    let lower = std.text.lower(value)
+    for i in 0..field.options.len() {
+        if std.text.lower(field.options[i].label) == lower {
+            return .Some(field.options[i].value.clone())
+        }
+    }
+    let all_digits = value.len() > 0 && for i in 0..value.len() {
+        if !is_ascii_digit_byte(value.byte(i)) { break false }
+    } else { true }
+    if all_digits {
+        match option_index(value, field.options.len()) {
+            .Some(index) => return .Some(field.options[index].value.clone()),
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Split a multi-field answer on /[,;\n]/ and trim/drop empty parts.
+pub fn split_pairs(text: str) -> Vec<str> {
+    let separator: u8 = if text.contains("\n") { 10 } else if text.contains(";") { 59 } else { 44 }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == separator {
+            let piece = trim_js(text[start..i])
+            if piece.len() > 0 { parts.push(piece) }
+            start = i + 1
+        }
+    }
+    let tail = trim_js(text[start..text.len()])
+    if tail.len() > 0 { parts.push(tail) }
+    parts
+}
+
+pub fn coerce_value(field: SlackFormField, raw: str) -> CoerceResult {
+    let value = trim_js(raw)
+
+    if field.kind == "boolean" {
+        let normalised = std.text.lower(value)
+        if normalised == "yes" || normalised == "y" || normalised == "true" || normalised == "1" {
+            return CoerceResult.Ok { value: FormValue.Bool { value: true } }
+        }
+        if normalised == "no" || normalised == "n" || normalised == "false" || normalised == "0" {
+            return CoerceResult.Ok { value: FormValue.Bool { value: false } }
+        }
+        return CoerceResult.Err { error: "`${field.key}` expects yes or no." }
+    }
+
+    if field.kind == "number" || field.kind == "integer" {
+        let parsed = js_number(value)
+        if !std.f64.is_finite(parsed) {
+            return CoerceResult.Err { error: "`${field.key}` expects a number." }
+        }
+        if field.kind == "integer" && std.f64.floor(parsed) != parsed {
+            return CoerceResult.Err { error: "`${field.key}` expects a whole number." }
+        }
+        match field.minimum {
+            .Some(minimum) => if parsed < minimum {
+                return CoerceResult.Err { error: "`${field.key}` must be at least ${js_number_to_string(minimum)}." }
+            },
+            .None => {}
+        }
+        match field.maximum {
+            .Some(maximum) => if parsed > maximum {
+                return CoerceResult.Err { error: "`${field.key}` must be at most ${js_number_to_string(maximum)}." }
+            },
+            .None => {}
+        }
+        return CoerceResult.Ok { value: FormValue.Number { value: parsed } }
+    }
+
+    if field.kind == "multiselect" {
+        let parts: Vec<str> = []
+        let start: u64 = 0
+        for i in 0..value.len() {
+            let c = value.byte(i)
+            if c == ',' || c == ';' || c == '\n' {
+                let piece = trim_js(value[start..i])
+                if piece.len() > 0 { parts.push(piece) }
+                start = i + 1
+            }
+        }
+        let tail = trim_js(value[start..value.len()])
+        if tail.len() > 0 { parts.push(tail) }
+        let resolved: Vec<str> = []
+        for i in 0..parts.len() {
+            let option = match resolve_option(field, parts[i]) {
+                .Some(v) => if v.len() > 0 { v } else { return CoerceResult.Err { error: describe_options_list(field) } },
+                .None => { return CoerceResult.Err { error: describe_options_list(field) } }
+            }
+            if !resolved.contains(option) { resolved.push(option) }
+        }
+        if resolved.len() == 0 {
+            return CoerceResult.Err { error: "`${field.key}` expects one or more options." }
+        }
+        match field.min_items {
+            .Some(minimum) => if resolved.len().to_f64() < minimum {
+                return CoerceResult.Err { error: "`${field.key}` needs at least ${js_number_to_string(minimum)} options." }
+            },
+            .None => {}
+        }
+        match field.max_items {
+            .Some(maximum) => if resolved.len().to_f64() > maximum {
+                return CoerceResult.Err { error: "`${field.key}` accepts at most ${js_number_to_string(maximum)} options." }
+            },
+            .None => {}
+        }
+        return CoerceResult.Ok { value: FormValue.List { items: resolved } }
+    }
+
+    if field.kind == "external" {
+        let suffix: str = match field.url {
+            .Some(url) => if url.len() > 0 { ": ${url}" } else { "." },
+            .None => ".",
+        }
+        return CoerceResult.Err { error: "`${field.key}` is answered outside Slack${suffix}" }
+    }
+
+    if field.options.len() > 0 {
+        let option = resolve_option(field, value)
+        match option {
+            .Some(v) => if v.len() > 0 {
+                return CoerceResult.Ok { value: FormValue.Text { value: v } }
+            },
+            .None => {}
+        }
+        return CoerceResult.Err { error: describe_options_list(field) }
+    }
+
+    let length = utf16_length(value)
+    match field.min_length {
+        .Some(minimum) => if length.to_f64() < minimum {
+            return CoerceResult.Err { error: "`${field.key}` needs at least ${js_number_to_string(minimum)} characters." }
+        },
+        .None => {}
+    }
+    match field.max_length {
+        .Some(maximum) => if length.to_f64() > maximum {
+            return CoerceResult.Err { error: "`${field.key}` accepts at most ${js_number_to_string(maximum)} characters." }
+        },
+        .None => {}
+    }
+    CoerceResult.Ok { value: FormValue.Text { value } }
+}
+
+priv fn field_key_list(fields: Vec<SlackFormField>) -> str {
+    let keys: Vec<str> = []
+    for i in 0..fields.len() { keys.push(fields[i].key.clone()) }
+    std.text.join(keys, ", ")
+}
+
+priv fn find_equals(text: str) -> i64 {
+    for i in 0..text.len() {
+        if text.byte(i) == '=' { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn answer_has_key(entries: Vec<AnswerEntry>, key: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return true }
+    }
+    false
+}
+
+pub fn parse_form_answer_entries(form: SlackForm, input: str) -> ParseFormOutcome {
+    let fields = visible_fields(form)
+    let text = trim_js(input)
+    if fields.len() == 0 {
+        return ParseFormOutcome { ok: false, error: "This question has no answerable fields.", entries: [] }
+    }
+    if text.len() == 0 {
+        return ParseFormOutcome { ok: false, error: "Give an answer, e.g. `!answer yes`.", entries: [] }
+    }
+
+    if fields.len() == 1 {
+        let field = fields[0].clone()
+        match coerce_value(field, text) {
+            .Ok { value } => return ParseFormOutcome {
+                ok: true,
+                error: "",
+                entries: [AnswerEntry { key: field.key, value }],
+            },
+            .Err { error } => return ParseFormOutcome { ok: false, error, entries: [] },
+        }
+    }
+
+    let entries: Vec<AnswerEntry> = []
+    let parts = split_pairs(text)
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let eq = find_equals(part)
+        if eq <= 0 {
+            return ParseFormOutcome {
+                ok: false,
+                error: "`${part}` is not `key=value`. Fields: ${field_key_list(fields)}.",
+                entries: [],
+            }
+        }
+        let eq_index = eq.to_u64()
+        let key = std.text.lower(trim_js(part[0..eq_index]))
+        let raw = trim_js(part[eq_index + 1..part.len()])
+        let field_index: i64 = -1
+        for f in 0..fields.len() {
+            if std.text.lower(fields[f].key) == key {
+                field_index = f.to_i64()
+                break
+            }
+        }
+        if field_index < 0 {
+            return ParseFormOutcome {
+                ok: false,
+                error: "Unknown field `${key}`. Fields: ${field_key_list(fields)}.",
+                entries: [],
+            }
+        }
+        let field = fields[field_index.to_u64()].clone()
+        if raw.len() == 0 {
+            if field.required {
+                return ParseFormOutcome { ok: false, error: "`${field.key}` is required.", entries: [] }
+            }
+            continue
+        }
+        match coerce_value(field, raw) {
+            .Ok { value } => {
+                let existing: i64 = -1
+                for j in 0..entries.len() {
+                    if entries[j].key == field.key {
+                        existing = j.to_i64()
+                        break
+                    }
+                }
+                if existing >= 0 {
+                    entries[existing.to_u64()] = AnswerEntry { key: field.key.clone(), value }
+                } else {
+                    entries.push(AnswerEntry { key: field.key, value })
+                }
+            },
+            .Err { error } => return ParseFormOutcome { ok: false, error, entries: [] },
+        }
+    }
+
+    let missing: Vec<str> = []
+    for i in 0..fields.len() {
+        if fields[i].required && !answer_has_key(entries, fields[i].key) {
+            missing.push(fields[i].key.clone())
+        }
+    }
+    if missing.len() > 0 {
+        return ParseFormOutcome {
+            ok: false,
+            error: "Missing required: ${std.text.join(missing, ", ")}.",
+            entries: [],
+        }
+    }
+    ParseFormOutcome { ok: true, error: "", entries }
+}
+
+priv fn encode_slack_form_value(input: FormValue) -> str {
+    match input {
+        .Text { value: text } => std.json.encode<str>(text),
+        .Number { value: number } => js_number_to_string(number),
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .List { items } => {
+            let quoted: Vec<str> = []
+            for i in 0..items.len() {
+                quoted.push(std.json.encode<str>(items[i].clone()))
+            }
+            "[${std.text.join(quoted, ",")}]"
+        },
+    }
+}
+
+pub fn encode_parse_form_outcome(outcome: ParseFormOutcome) -> str {
+    if !outcome.ok {
+        return "{\"ok\":false,\"error\":${std.json.encode<str>(outcome.error)}}"
+    }
+    let pairs: Vec<str> = []
+    for i in 0..outcome.entries.len() {
+        let entry = outcome.entries[i].clone()
+        pairs.push("${std.json.encode<str>(entry.key)}:${encode_slack_form_value(entry.value)}")
+    }
+    "{\"ok\":true,\"answer\":{${std.text.join(pairs, ",")}}}"
+}
+
+pub fn parse_slack_form_answer_json(form: SlackForm, input: str) -> str {
+    encode_parse_form_outcome(parse_form_answer_entries(form, input))
+}
+
+// --- describeAnswer ---
+
+priv fn js_scalar_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => {
+            let parsed = try { std.num.parse_f64(number.text)? } catch { std.Malformed { .. } => std.f64.NAN }
+            js_number_to_string(parsed)
+        },
+        .Null => "null",
+        .List { items } => {
+            let pieces: Vec<str> = []
+            for i in 0..items.len() {
+                pieces.push(js_scalar_string(items[i].clone()))
+            }
+            std.text.join(pieces, ",")
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn js_answer_shown(value: std.json.Value) -> str {
+    match value {
+        .List { items } => {
+            let pieces: Vec<str> = []
+            for i in 0..items.len() {
+                pieces.push(js_scalar_string(items[i].clone()))
+            }
+            std.text.join(pieces, ", ")
+        },
+        _ => js_scalar_string(value),
+    }
+}
+
+priv fn answer_field_label(key: str, fields: Vec<SlackFormField>) -> str {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            match fields[i].title {
+                .Some(title) => return title.clone(),
+                .None => return key.clone(),
+            }
+        }
+    }
+    key.clone()
+}
+
+pub fn describe_slack_form_answer(answers: std.json.Value, fields: std.json.Value) -> str {
+    let parsed_fields = parse_fields_list(fields)
+    let parts: Vec<str> = []
+    match answers {
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i].clone()
+                let shown = js_answer_shown(values[i].clone())
+                let label = answer_field_label(key, parsed_fields)
+                parts.push("${label}: `${mrkdwn_escape(shown)}`")
+            }
+        },
+        _ => {}
+    }
+    std.text.join(parts, " · ")
+}
+
+// --- ABI wrappers ---
+
+@export("is_secret_field")
+pub fn wasm_is_secret_field(input: [u8], mut out: [u8]) -> i32 {
+    let key = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    let answer = if is_secret_field_key(key) { "true" } else { "false" }
+    write_text(answer, mut out)
+}
+
+/// Keep the original field objects for the visible fields of a Form JSON value.
+pub fn visible_field_values(root: std.json.Value) -> Vec<std.json.Value> {
+    let visible: Vec<std.json.Value> = []
+    match json_get(root, "fields") {
+        .Some(v) => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    let hidden = match json_get(item, "hidden") {
+                        .Some(flag) => flag.as_bool() ?? false,
+                        .None => false,
+                    }
+                    if !hidden { visible.push(item) }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    visible
+}
+
+@export("visible_fields")
+pub fn wasm_visible_fields(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let visible = visible_field_values(root)
+    write_text(std.json.encode<Vec<std.json.Value>>(visible), mut out)
+}
+
+@export("describe_slack_form")
+pub fn wasm_describe_slack_form(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let form = slack_form_from_value(root)
+    write_text(describe_slack_form(form), mut out)
+}
+
+@export("slack_answer_hint")
+pub fn wasm_slack_answer_hint(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let form = slack_form_from_value(root)
+    write_text(slack_answer_hint(form), mut out)
+}
+
+@export("slack_form_buttons")
+pub fn wasm_slack_form_buttons(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let form_value = match json_get(root, "form") { .Some(v) => v, .None => { return -2 } }
+    if !form_value.is_object() { return -2 }
+    let limit: f64 = match json_get(root, "limit") {
+        .Some(v) => v.as_f64() ?? DEFAULT_BUTTON_LIMIT,
+        .None => DEFAULT_BUTTON_LIMIT,
+    }
+    let form = slack_form_from_value(form_value)
+    write_text(slack_form_buttons_json(form, limit), mut out)
+}
+
+@export("parse_slack_form_answer")
+pub fn wasm_parse_slack_form_answer(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let form_value = match json_get(root, "form") { .Some(v) => v, .None => { return -2 } }
+    if !form_value.is_object() { return -2 }
+    let input_text = match json_get(root, "input") {
+        .Some(v) => match v.as_str() {
+            .Some(text) => text,
+            .None => { return -2 }
+        },
+        .None => { return -2 }
+    }
+    let form = slack_form_from_value(form_value)
+    write_text(parse_slack_form_answer_json(form, input_text), mut out)
+}
+
+@export("describe_slack_form_answer")
+pub fn wasm_describe_slack_form_answer(input: [u8], mut out: [u8]) -> i32 {
+    let root = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !root.is_object() { return -2 }
+    let answers = match json_get(root, "answers") { .Some(v) => v, .None => { return -2 } }
+    let fields = match json_get(root, "fields") { .Some(v) => v, .None => { return -2 } }
+    if !answers.is_object() || !fields.is_array() { return -2 }
+    write_text(describe_slack_form_answer(answers, fields), mut out)
+}

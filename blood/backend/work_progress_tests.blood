@@ -1,0 +1,501 @@
+namespace aboiteau.backend
+
+priv fn wp_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn wp_turn_progress(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = turn_progress_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_conversation_progress(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = conversation_progress_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_turn_attention(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = turn_attention_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_label(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = work_progress_label_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_guidance(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = admission_failure_guidance_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_attention_label(input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let n = work_attention_label_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wp_progress_matches(state: str, turn: str, kind: str, observed: Option<f64>) -> bool {
+    match turn_progress_value(wp_value(state), wp_value(turn)) {
+        .Some(progress) => progress.kind == kind && progress.observedAt == observed,
+        .None => false,
+    }
+}
+
+priv fn wp_attention_matches(state: str, turn: str, expected: Option<str>) -> bool {
+    turn_attention_value(wp_value(state), wp_value(turn)) == expected
+}
+
+test "work_progress: work progress: labels and guidance match the public strings" {
+    assert WORK_PROGRESS_KINDS.len() == 17
+    assert WORK_PROGRESS_LABELS.len() == 17
+    assert ADMISSION_FAILURES.len() == 3
+    assert WORK_ATTENTIONS.len() == 3
+    assert wp_label("queued") == "Request queued"
+    assert wp_label("accepted") == "Request accepted"
+    assert wp_label("dispatched") == "Request sent to the runtime"
+    assert wp_label("running") == "Turn started"
+    assert wp_label("step_observed") == "Execution step recorded"
+    assert wp_label("tool_observed") == "Tool activity observed"
+    assert wp_label("stop_requested") == "Stop requested"
+    assert wp_label("stop_confirmed") == "Interruption confirmed"
+    assert wp_label("stop_settled") == "Turn stopped and usage settled"
+    assert wp_label("removed_from_queue") == "Request removed from queue"
+    assert wp_label("retrying") == "Transient failure; retrying automatically"
+    assert wp_label("completed_unsettled") == "Turn completed; usage settlement pending"
+    assert wp_label("failed_unsettled") == "Turn ended with an error; usage settlement pending"
+    assert wp_label("completed") == "Turn completed"
+    assert wp_label("failed") == "Turn failed"
+    assert wp_label("cancelled") == "Turn cancelled"
+    assert wp_label("unknown") == "Turn outcome unknown"
+    assert wp_label("not_a_kind") == "REFUSED:-2"
+
+    assert wp_guidance("session_start_retry_limit") == "The session could not start after retries. Resolve the startup failure, then submit again with a new key."
+    assert wp_guidance("queue_entry_lost") == "The queued request was lost before it started. Resolve the startup failure, then submit again with a new key."
+    assert wp_guidance("model_unavailable") == "The selected model is unavailable. Choose an available model, then submit again with a new key."
+    assert wp_guidance("other") == "REFUSED:-2"
+
+    assert wp_attention_label("approval") == "Waiting for approval"
+    assert wp_attention_label("settlement") == "Usage settlement is unresolved. The usage hold remains active."
+    assert wp_attention_label("outcome_unknown") == "Turn outcome needs review"
+    assert wp_attention_label("other") == "REFUSED:-2"
+
+    let out: [u8; 8192] = [0; 8192]
+    let n = work_progress_labels_abi(mut out)
+    assert n > 0
+    let labels = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert labels == r#"{"queued":"Request queued","accepted":"Request accepted","dispatched":"Request sent to the runtime","running":"Turn started","step_observed":"Execution step recorded","tool_observed":"Tool activity observed","stop_requested":"Stop requested","stop_confirmed":"Interruption confirmed","stop_settled":"Turn stopped and usage settled","removed_from_queue":"Request removed from queue","retrying":"Transient failure; retrying automatically","completed_unsettled":"Turn completed; usage settlement pending","failed_unsettled":"Turn ended with an error; usage settlement pending","completed":"Turn completed","failed":"Turn failed","cancelled":"Turn cancelled","unknown":"Turn outcome unknown"}"#
+
+    let n2 = admission_failure_guidances_abi(mut out)
+    assert n2 > 0
+    let guidances = std.text.from_utf8_slice(out[0..n2.to_u64()]) ?? ""
+    assert guidances == r#"{"session_start_retry_limit":"The session could not start after retries. Resolve the startup failure, then submit again with a new key.","queue_entry_lost":"The queued request was lost before it started. Resolve the startup failure, then submit again with a new key.","model_unavailable":"The selected model is unavailable. Choose an available model, then submit again with a new key."}"#
+
+    let n3 = work_attention_labels_abi(mut out)
+    assert n3 > 0
+    let attentions = std.text.from_utf8_slice(out[0..n3.to_u64()]) ?? ""
+    assert attentions == r#"{"approval":"Waiting for approval","settlement":"Usage settlement is unresolved. The usage hold remains active.","outcome_unknown":"Turn outcome needs review"}"#
+
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    let small: [u8; 1] = [0; 1]
+    assert work_progress_label_abi(malformed, mut out) == -2
+    assert admission_failure_guidance_abi(malformed, mut out) == -2
+    assert work_attention_label_abi(malformed, mut out) == -2
+    assert work_progress_labels_abi(mut small) == -1
+    assert admission_failure_guidances_abi(mut small) == -1
+    assert work_attention_labels_abi(mut small) == -1
+}
+
+test "work_progress: turn progress: terminal and lifecycle states" {
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"queued","acceptedAt":100,"startedAt":50}"#, "queued", .Some(100.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"accepted","acceptedAt":200}"#, "accepted", .Some(200.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"dispatched","acceptedAt":200,"startedAt":300}"#, "dispatched", .Some(300.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","acceptedAt":200,"startedAt":400}"#, "running", .Some(400.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","acceptedAt":200}"#, "running", .None)
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"unknown","finishedAt":500}"#, "unknown", .Some(500.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"unknown"}"#, "unknown", .None)
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"completed","startedAt":10,"finishedAt":600}"#, "completed", .Some(600.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"failed","finishedAt":700}"#, "failed", .Some(700.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","finishedAt":800}"#, "cancelled", .Some(800.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled"}"#, "cancelled", .None)
+
+    // finishedAt wins for completed/failed/unknown even when a stop is requested/verified.
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"completed","finishedAt":600,"cancellation":{"requested":true,"observedStop":true,"verified":true,"observedAt":90}}"#, "completed", .Some(600.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"unknown","finishedAt":500,"cancellation":{"requested":true,"observedStop":true,"verified":true,"settled":true}}"#, "unknown", .Some(500.0))
+}
+
+test "work_progress: turn progress: cancellation settlement milestones" {
+    // Settled cancellation with a verified stop is stop_settled.
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","startedAt":10,"finishedAt":800,"cancellation":{"requested":true,"observedStop":true,"settled":true,"verified":true}}"#, "stop_settled", .Some(800.0))
+    // Settled cancellation without a verified observed stop is cancelled (started) or removed_from_queue (never started).
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","startedAt":10,"finishedAt":800,"cancellation":{"requested":true,"observedStop":true,"settled":true,"verified":false}}"#, "cancelled", .Some(800.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","startedAt":10,"finishedAt":800,"cancellation":{"requested":true,"observedStop":false,"settled":true,"verified":true}}"#, "cancelled", .Some(800.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","finishedAt":800,"cancellation":{"requested":true,"observedStop":true,"settled":true,"verified":true}}"#, "stop_settled", .Some(800.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","finishedAt":800,"cancellation":{"requested":true,"observedStop":false,"settled":true,"verified":false}}"#, "removed_from_queue", .Some(800.0))
+    // Unsettled cancellation stays cancelled even when stop was verified.
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"cancelled","startedAt":10,"finishedAt":800,"cancellation":{"requested":true,"observedStop":true,"settled":false,"verified":true}}"#, "cancelled", .Some(800.0))
+
+    // Nonterminal stop request and confirmation.
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":true,"requestedAt":1000}}"#, "stop_requested", .Some(1000.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":true}}"#, "stop_requested", .None)
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":false}}"#, "running", .Some(100.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":true,"observedStop":true,"verified":true,"observedAt":2000}}"#, "stop_confirmed", .Some(2000.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":true,"observedStop":true,"verified":true}}"#, "stop_confirmed", .None)
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":false,"observedStop":true,"verified":true,"observedAt":2000}}"#, "stop_confirmed", .Some(2000.0))
+    assert wp_progress_matches("{}", r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":false,"observedStop":true,"verified":false,"observedAt":2000}}"#, "running", .Some(100.0))
+}
+
+test "work_progress: turn progress: retry and completion receipts respect precedence" {
+    assert wp_progress_matches(r#"{"turnRetry":{"turnID":"t1","attempts":1,"nextAttemptAt":5000,"reason":"Transient failure","afterMessageID":"m1"}}"#, r#"{"id":"t1","state":"running","startedAt":100}"#, "retrying", .Some(5000.0))
+    assert wp_progress_matches(r#"{"turnRetry":{"turnID":"other","nextAttemptAt":5000}}"#, r#"{"id":"t1","state":"running","startedAt":100}"#, "running", .Some(100.0))
+    assert wp_progress_matches(r#"{"turnRetry":{"turnID":"t1","nextAttemptAt":5000}}"#, r#"{"id":"t1","state":"completed","finishedAt":600}"#, "completed", .Some(600.0))
+
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"running","startedAt":100}"#, "completed_unsettled", .Some(900.0))
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"t1","at":900,"outcome":"failed"}}"#, r#"{"id":"t1","state":"dispatched","startedAt":100}"#, "failed_unsettled", .Some(900.0))
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"t1","at":900,"outcome":"other"}}"#, r#"{"id":"t1","state":"running"}"#, "completed_unsettled", .Some(900.0))
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"other","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"running","startedAt":100}"#, "running", .Some(100.0))
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"failed","finishedAt":700}"#, "failed", .Some(700.0))
+    assert wp_progress_matches(r#"{"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"unknown","finishedAt":500}"#, "unknown", .Some(500.0))
+
+    // Stop outranks retry, and retry outranks completion.
+    assert wp_progress_matches(r#"{"turnRetry":{"turnID":"t1","nextAttemptAt":5000},"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"running","startedAt":100,"cancellation":{"requested":true,"requestedAt":1000}}"#, "stop_requested", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnRetry":{"turnID":"t1","nextAttemptAt":5000},"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"running","startedAt":100}"#, "retrying", .Some(5000.0))
+}
+
+test "work_progress: turn progress: observed step fences and terminal sequence" {
+    let state = r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500}}"#
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "step_observed", .Some(1500.0))
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"dispatched","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "step_observed", .Some(1500.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "step_observed", .None)
+
+    // Missing/equal baseline, no new step, or terminal sequence caught up: no step.
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"running","sessionID":"ses_1","startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":10,"startedAt":1000}"#, "running", .Some(1000.0))
+    // A null baseline is defined in JS, compares as 0, and therefore still observes the step.
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":null,"startedAt":1000}"#, "step_observed", .Some(1500.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":10,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":11,"latestStepSeq":11,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":11,"latestStepSeq":10,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":10,"latestStepSeq":11,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "step_observed", .Some(1500.0))
+
+    // Fences: state turn id, execution session, turn session, state session, turn state.
+    assert wp_progress_matches(r#"{"turnID":"other","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_other","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"running","sessionID":"ses_other","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_other","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(state, r#"{"id":"t1","state":"completed","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"finishedAt":2000}"#, "completed", .Some(2000.0))
+}
+
+test "work_progress: turn progress: tool activity outranks an older step but not a newer step" {
+    let step_state = r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500}}"#
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "tool_observed", .Some(2000.0))
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"dispatched","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "tool_observed", .Some(2000.0))
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":1500}"#, "step_observed", .Some(1500.0))
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":1400}"#, "step_observed", .Some(1500.0))
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":null}"#, "step_observed", .Some(1500.0))
+
+    let no_step = r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":10}}"#
+    assert wp_progress_matches(no_step, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "tool_observed", .Some(2000.0))
+    assert wp_progress_matches(no_step, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":0}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(no_step, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":-5}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(no_step, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000}"#, "running", .Some(1000.0))
+
+    // Inactive or sessionless turns cannot surface tool activity.
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(step_state, r#"{"id":"t1","state":"running","sessionID":"","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(no_step, r#"{"id":"t1","state":"running","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"other","sessionID":"ses_1"}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","startedAt":1000,"lastToolActivityAt":2000}"#, "running", .Some(1000.0))
+    assert wp_progress_matches(r#"{"turnID":"t1","sessionID":"ses_1","usageExecution":{"sessionID":"ses_1","startedSeq":10,"terminalSeq":0,"latestStepSeq":11,"latestStepAt":1500},"turnCompletion":{"turnID":"t1","at":900,"outcome":"completed"}}"#, r#"{"id":"t1","state":"running","sessionID":"ses_1","executionBaseline":9,"startedAt":1000,"lastToolActivityAt":2000}"#, "completed_unsettled", .Some(900.0))
+}
+
+test "work_progress: conversation progress: empty state and pending approvals" {
+    assert wp_conversation_progress("{\"state\":{},\"now\":0}") == r#"{"lastProgress":null,"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let approval = wp_conversation_progress(r#"{"state":{"sessionID":"ses_1","pending":{"a":"ses_1","b":"ses_1","c":"ses_2"}},"now":0}"#)
+    assert approval == r#"{"lastProgress":null,"attention":"approval","pendingApprovals":2.0,"settlement":null,"retry":null}"#
+    let none_session = wp_conversation_progress(r#"{"state":{"pending":{"a":"ses_1"}},"now":0}"#)
+    assert none_session == r#"{"lastProgress":null,"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let null_session = wp_conversation_progress(r#"{"state":{"sessionID":null,"pending":{"a":null,"b":"null"}},"now":0}"#)
+    assert null_session == r#"{"lastProgress":null,"attention":"approval","pendingApprovals":1.0,"settlement":null,"retry":null}"#
+}
+
+test "work_progress: conversation progress: selects the active turn, else the last retained turn" {
+    let state = r#"{"turnID":"t1","turns":[{"id":"t1","state":"running","startedAt":400},{"id":"t2","state":"completed","finishedAt":600}]}"#
+    match conversation_progress_value(wp_value(state), 0.0) {
+        .Some(progress) => {
+            match progress.lastProgress {
+                .Some(last) => assert last.turnID == "t1" && last.kind == "running" && last.observedAt == .Some(400.0),
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let fallback = r#"{"turnID":"missing","turns":[{"id":"t1","state":"queued","acceptedAt":100},{"id":"t2","state":"completed","finishedAt":600}]}"#
+    match conversation_progress_value(wp_value(fallback), 0.0) {
+        .Some(progress) => match progress.lastProgress {
+            .Some(last) => assert last.turnID == "t2" && last.kind == "completed" && last.observedAt == .Some(600.0),
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let no_active = r#"{"turns":[{"id":"t1","state":"queued","acceptedAt":100},{"id":"t2","state":"running","startedAt":200}]}"#
+    match conversation_progress_value(wp_value(no_active), 0.0) {
+        .Some(progress) => match progress.lastProgress {
+            .Some(last) => assert last.turnID == "t2" && last.kind == "running" && last.observedAt == .Some(200.0),
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let no_turns = r#"{"turns":[]}"#
+    match conversation_progress_value(wp_value(no_turns), 0.0) {
+        .Some(progress) => assert progress.lastProgress is .None,
+        .None => assert false,
+    }
+}
+
+test "work_progress: conversation progress: reconciles a lost queued turn only when it is unresolved" {
+    let lost = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}]}"#
+    let projected = wp_conversation_progress("{\"state\":${lost},\"now\":0}")
+    assert projected == r#"{"lastProgress":{"turnID":"t1","kind":"failed","observedAt":null},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let with_queue_turn = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}],"queue":[{"id":"q1","turnID":"t1"}]}"#
+    let projected_turn = wp_conversation_progress("{\"state\":${with_queue_turn},\"now\":0}")
+    assert projected_turn == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let with_queue_id = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}],"queue":[{"id":"q1"}]}"#
+    let projected_id = wp_conversation_progress("{\"state\":${with_queue_id},\"now\":0}")
+    assert projected_id == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let active = r#"{"turnID":"t1","turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}]}"#
+    let projected_active = wp_conversation_progress("{\"state\":${active},\"now\":0}")
+    assert projected_active == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let review = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100,"githubReview":{"held":true}}]}"#
+    let projected_review = wp_conversation_progress("{\"state\":${review},\"now\":0}")
+    assert projected_review == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let started = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100,"startedAt":50}]}"#
+    let projected_started = wp_conversation_progress("{\"state\":${started},\"now\":0}")
+    assert projected_started == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+    let reserved = r#"{"turnID":null,"turns":[{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100,"reservationID":"r1"}]}"#
+    let projected_reserved = wp_conversation_progress("{\"state\":${reserved},\"now\":0}")
+    assert projected_reserved == r#"{"lastProgress":{"turnID":"t1","kind":"queued","observedAt":100.0},"attention":null,"pendingApprovals":0.0,"settlement":null,"retry":null}"#
+
+    let raw_turn = wp_value(r#"{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}"#)
+    let reconciled = reconcile_lost_queue_turn_value(wp_value("{}"), raw_turn)
+    assert std.json.encode<std.json.Value>(reconciled) == r#"{"id":"t1","state":"failed","queueID":"q1","acceptedAt":100,"admissionFailure":"queue_entry_lost"}"#
+    assert std.json.encode<std.json.Value>(raw_turn) == r#"{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}"#
+    let unchanged = reconcile_lost_queue_turn_value(wp_value(with_queue_turn), wp_value(r#"{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}"#))
+    assert std.json.encode<std.json.Value>(unchanged) == r#"{"id":"t1","state":"queued","queueID":"q1","acceptedAt":100}"#
+}
+
+test "work_progress: conversation progress: settlement and retry projections" {
+    let settled = r#"{"settlementError":"usage report failed","settlementProgress":{"pausedAt":1000,"lastAttemptAt":1100,"attempts":2,"nextRetryAt":1200},"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    match conversation_progress_value(wp_value(settled), 2000.0) {
+        .Some(progress) => {
+            assert progress.attention == .Some("settlement")
+            match progress.settlement {
+                .Some(settlement) => {
+                    assert settlement.state == "progressing"
+                    assert settlement.reason == "usage report failed"
+                    assert settlement.attempts == 2.0
+                    assert settlement.pausedAt == .Some(1000.0)
+                    assert settlement.lastAttemptAt == .Some(1100.0)
+                    assert settlement.nextRetryAt == .Some(1200.0)
+                    assert settlement.hold
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match conversation_progress_value(wp_value(settled), 1201000.0) {
+        .Some(progress) => match progress.settlement {
+            .Some(settlement) => assert settlement.state == "retrying",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let exhausted = r#"{"settlementError":"usage report failed","settlementProgress":{"pausedAt":1000,"attempts":3,"exhausted":true},"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    match conversation_progress_value(wp_value(exhausted), 2000.0) {
+        .Some(progress) => match progress.settlement {
+            .Some(settlement) => assert settlement.state == "needs_operator",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let closed = r#"{"settlementError":"usage report failed","settlementProgress":{"pausedAt":1000},"closedTurn":null,"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    match conversation_progress_value(wp_value(closed), 2000.0) {
+        .Some(progress) => match progress.settlement {
+            .Some(settlement) => assert settlement.state == "needs_operator",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let no_reservation = r#"{"settlementError":"usage report failed"}"#
+    match conversation_progress_value(wp_value(no_reservation), 2000.0) {
+        .Some(progress) => {
+            assert progress.attention == .None
+            match progress.settlement {
+                .Some(settlement) => assert settlement.state == "retrying" && !settlement.hold,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let empty_error = r#"{"settlementError":"","budgetReservation":{"reservationID":"r1"},"sessionID":"ses_1","pending":{"a":"ses_1"}}"#
+    let empty_projected = wp_conversation_progress("{\"state\":${empty_error},\"now\":2000}")
+    assert empty_projected == r#"{"lastProgress":null,"attention":"approval","pendingApprovals":1.0,"settlement":null,"retry":null}"#
+
+    let retrying = r#"{"turnID":"t1","turnRetry":{"turnID":"t1","attempts":2,"nextAttemptAt":5000,"reason":"Transient failure","promptedAt":4000}}"#
+    match conversation_progress_value(wp_value(retrying), 0.0) {
+        .Some(progress) => match progress.retry {
+            .Some(retry) => {
+                assert retry.attempts == 2.0 && retry.limit == 3.0
+                assert retry.nextAttemptAt == 5000.0
+                assert retry.reason == "Transient failure"
+                assert retry.prompted
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let retry_wrong_turn = r#"{"turnID":"t1","turnRetry":{"turnID":"t2","attempts":1,"nextAttemptAt":5000,"reason":"Transient failure"}}"#
+    match conversation_progress_value(wp_value(retry_wrong_turn), 0.0) {
+        .Some(progress) => assert progress.retry is .None,
+        .None => assert false,
+    }
+    let retry_unprompted = r#"{"turnID":"t1","turnRetry":{"turnID":"t1","attempts":1,"nextAttemptAt":5000,"reason":"Transient failure"}}"#
+    match conversation_progress_value(wp_value(retry_unprompted), 0.0) {
+        .Some(progress) => match progress.retry {
+            .Some(retry) => assert !retry.prompted,
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "work_progress: conversation progress: attention priority is settlement, approval, then outcome_unknown" {
+    let all = r#"{"sessionID":"ses_1","pending":{"a":"ses_1"},"settlementError":"failed","budgetReservation":{"reservationID":"r1"},"turns":[{"id":"t1","state":"unknown"}]}"#
+    match conversation_progress_value(wp_value(all), 0.0) {
+        .Some(progress) => assert progress.attention == .Some("settlement"),
+        .None => assert false,
+    }
+    let approval_and_unknown = r#"{"sessionID":"ses_1","pending":{"a":"ses_1"},"turns":[{"id":"t1","state":"unknown"}]}"#
+    match conversation_progress_value(wp_value(approval_and_unknown), 0.0) {
+        .Some(progress) => assert progress.attention == .Some("approval"),
+        .None => assert false,
+    }
+    let unknown = r#"{"turns":[{"id":"t1","state":"unknown"}]}"#
+    match conversation_progress_value(wp_value(unknown), 0.0) {
+        .Some(progress) => assert progress.attention == .Some("outcome_unknown"),
+        .None => assert false,
+    }
+}
+
+test "work_progress: turn attention: terminal turns only surface a held settlement" {
+    assert wp_attention_matches(r#"{}"#, r#"{"id":"t1","state":"completed","reservationID":"r1"}"#, .None)
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1","dispatched":true}}"#, r#"{"id":"t1","state":"completed","reservationID":"r1"}"#, .Some("settlement"))
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1","dispatched":true}}"#, r#"{"id":"t1","state":"failed","reservationID":"r1"}"#, .Some("settlement"))
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1","dispatched":true}}"#, r#"{"id":"t1","state":"cancelled","reservationID":"r1"}"#, .Some("settlement"))
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1","dispatched":true}}"#, r#"{"id":"t1","state":"completed","reservationID":"r2"}"#, .None)
+    assert wp_attention_matches(r#"{"settlementError":"failed"}"#, r#"{"id":"t1","state":"completed","reservationID":"r1"}"#, .None)
+    assert wp_attention_matches(r#"{"settlementError":"","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"completed","reservationID":"r1"}"#, .None)
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"completed"}"#, .None)
+    // Terminal completed turn never reports approval or outcome_unknown.
+    assert wp_attention_matches(r#"{"sessionID":"ses_1","pending":{"a":"ses_1"}}"#, r#"{"id":"t1","state":"completed"}"#, .None)
+}
+
+test "work_progress: turn attention: active turns delegate to conversation progress" {
+    let approval = r#"{"turnID":"t1","sessionID":"ses_1","pending":{"a":"ses_1"},"turns":[{"id":"t1","state":"running"}]}"#
+    assert wp_attention_matches(approval, r#"{"id":"t1","state":"running"}"#, .Some("approval"))
+    let settlement = r#"{"turnID":"t1","settlementError":"failed","budgetReservation":{"reservationID":"r1"},"turns":[{"id":"t1","state":"running"}]}"#
+    assert wp_attention_matches(settlement, r#"{"id":"t1","state":"running"}"#, .Some("settlement"))
+    let unknown = r#"{"turnID":"t1","turns":[{"id":"t1","state":"unknown"}]}"#
+    assert wp_attention_matches(unknown, r#"{"id":"t1","state":"unknown"}"#, .Some("outcome_unknown"))
+    // conversationProgress needs a selected retained turn to report outcome_unknown.
+    let no_turns = r#"{"turnID":"t1"}"#
+    assert wp_attention_matches(no_turns, r#"{"id":"t1","state":"unknown"}"#, .None)
+    // Active turn selection uses state.turns; the selected turn decides outcome_unknown.
+    let selected_last = r#"{"turnID":"t1","turns":[{"id":"t2","state":"unknown"}]}"#
+    assert wp_attention_matches(selected_last, r#"{"id":"t1","state":"running"}"#, .Some("outcome_unknown"))
+}
+
+test "work_progress: turn attention: non-active turns only report a queued settlement hold" {
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"queued"}"#, .Some("settlement"))
+    assert wp_attention_matches(r#"{"settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"queued"}"#, .Some("settlement"))
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"running"}"#, .None)
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"dispatched"}"#, .None)
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":"failed","budgetReservation":{"reservationID":"r1"}}"#, r#"{"id":"t1","state":"unknown"}"#, .None)
+    assert wp_attention_matches(r#"{"turnID":"other","sessionID":"ses_1","pending":{"a":"ses_1"}}"#, r#"{"id":"t1","state":"queued"}"#, .None)
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":"failed"}"#, r#"{"id":"t1","state":"queued"}"#, .None)
+    assert wp_attention_matches(r#"{"turnID":"other","settlementError":""}"#, r#"{"id":"t1","state":"queued"}"#, .None)
+
+    let input = r#"{"state":{"turnID":"t1","sessionID":"ses_1","pending":{"a":"ses_1"}},"turn":{"id":"t1","state":"running"}}"#
+    assert wp_turn_attention(input) == r#""approval""#
+    let terminal = r#"{"state":{"settlementError":"failed","budgetReservation":{"reservationID":"r1"}},"turn":{"id":"t1","state":"completed","reservationID":"r1"}}"#
+    assert wp_turn_attention(terminal) == r#""settlement""#
+    let none = r#"{"state":{},"turn":{"id":"t1","state":"running"}}"#
+    assert wp_turn_attention(none) == "null"
+}
+
+test "work_progress: waitCanReturn: attention or a terminal state lets wait return" {
+    let cases_true = ["completed", "failed", "cancelled", "unknown"]
+    for state in cases_true {
+        assert wait_can_return_value(wp_value("{\"state\":\"${state}\"}"))
+        assert wait_can_return_abi(std.bytes.of_str("{\"state\":\"${state}\"}"))
+    }
+    let cases_false = ["queued", "accepted", "dispatched", "running", "", "other"]
+    for state in cases_false {
+        assert !wait_can_return_value(wp_value("{\"state\":\"${state}\"}"))
+        assert !wait_can_return_abi(std.bytes.of_str("{\"state\":\"${state}\"}"))
+    }
+    assert !wait_can_return_value(wp_value("null"))
+    assert !wait_can_return_value(wp_value("{}"))
+    assert !wait_can_return_value(wp_value(r#"{"attention":null,"state":"running"}"#))
+    assert !wait_can_return_value(wp_value(r#"{"attention":"","state":"running"}"#))
+    assert wait_can_return_value(wp_value(r#"{"attention":"approval"}"#))
+    assert wait_can_return_value(wp_value(r#"{"attention":"settlement","state":"running"}"#))
+    assert wait_can_return_value(wp_value(r#"{"attention":"outcome_unknown"}"#))
+    assert wait_can_return_value(wp_value(r#"{"attention":null,"state":"completed"}"#))
+    assert wait_can_return_value(wp_value(r#"{"attention":false,"state":"completed"}"#))
+    assert !wait_can_return_value(wp_value(r#"{"attention":0,"state":"running"}"#))
+    assert !wait_can_return_value(wp_value(r#"{"state":null}"#))
+    assert !wait_can_return_value(wp_value("[]"))
+    assert !wait_can_return_value(wp_value(r#""running""#))
+    assert !wait_can_return_abi(std.bytes.of_str("{bad"))
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    assert !wait_can_return_abi(malformed)
+    assert !wait_can_return_abi(std.bytes.of_str(""))
+}
+
+test "work_progress: work progress ABI refuses malformed input and small output buffers" {
+    let out: [u8; 4096] = [0; 4096]
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    assert turn_progress_abi(malformed, mut out) == -2
+    assert conversation_progress_abi(malformed, mut out) == -2
+    assert turn_attention_abi(malformed, mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str("{"), mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str("[]"), mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str(r#"{"state":{}}"#), mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str(r#"{"turn":{}}"#), mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str(r#"{"state":{},"turn":"x"}"#), mut out) == -2
+    assert conversation_progress_abi(std.bytes.of_str(r#"{"now":0}"#), mut out) == -2
+    assert conversation_progress_abi(std.bytes.of_str(r#"{"state":"x"}"#), mut out) == -2
+    assert conversation_progress_abi(std.bytes.of_str(r#"{"state":{},"now":"x"}"#), mut out) == -2
+    assert conversation_progress_abi(std.bytes.of_str(r#"{"state":{},"now":0}"#), mut out) > 0
+    assert turn_attention_abi(std.bytes.of_str(r#"{"state":{},"turn":{}}"#), mut out) > 0
+    assert turn_attention_abi(std.bytes.of_str(r#"{"state":{},"turn":null}"#), mut out) == -2
+    assert turn_progress_abi(std.bytes.of_str(r#"{"state":{},"turn":{"id":"t1","state":"running"},"extra":1}"#), mut out) > 0
+    let tiny: [u8; 1] = [0; 1]
+    assert turn_progress_abi(std.bytes.of_str(r#"{"state":{},"turn":{"id":"t1","state":"running"}}"#), mut tiny) == -1
+    assert conversation_progress_abi(std.bytes.of_str(r#"{"state":{},"now":0}"#), mut tiny) == -1
+    assert turn_attention_abi(std.bytes.of_str(r#"{"state":{},"turn":{"id":"t1","state":"running"}}"#), mut tiny) == -1
+    assert wp_turn_progress(r#"{"state":{},"turn":{"id":"t1","state":"running","startedAt":400}}"#) == r#"{"turnID":"t1","kind":"running","observedAt":400.0}"#
+    assert wp_turn_progress(r#"{"state":{},"turn":{"id":"t1","state":"running"}}"#) == r#"{"turnID":"t1","kind":"running","observedAt":null}"#
+}

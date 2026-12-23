@@ -1,0 +1,371 @@
+namespace aboiteau.backend
+
+// Caller-facing pending questions and permission prompts, ported from
+// src/questions.ts. Pure projection: no runtime I/O.
+//
+// Input JSON for project_questions:
+//   { "forms"?: Form[], "permissions"?: PendingInteractionSummary[], "turnID"?: string }
+// Output JSON: PendingQuestion[]
+//   question:   { "id", "kind": "question", "prompt", "options": string[], "fields": QuestionField[], "turnID"? }
+//   permission: { "id", "kind": "permission", "prompt", "options": string[], "turnID"? }
+//
+// Refusal codes: -2 malformed UTF-8/JSON or invalid wrapper shape;
+// -1 output buffer too small; otherwise the number of bytes written.
+
+pub const PERMISSION_OPTIONS: [str; 3] = ["once", "always", "reject"]
+pub const ALLOW_REPOSITORY_INSPECTION: str = "allow_repository_inspection"
+pub const SHELL_ACTION: str = "shell"
+
+priv fn questions_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => parsed != 0.0,
+            .None => true,
+        },
+        .Str { value: text } => text.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn questions_string_property(value: std.json.Value, key: str) -> Option<str> {
+    match json_get(value, key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// JavaScript String(value) for the scalar JSON values that can appear in a permission resource list.
+priv fn questions_display_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => number.text.clone(),
+        },
+        .Null => "null",
+        .List { .. } => "[object Array]",
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// Optional array property: absent or null is empty, any other non-array is refused.
+priv fn questions_optional_array(source: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match json_get(source, key) {
+        .None => .Some([]),
+        .Some(value) => match value {
+            .Null => .Some([]),
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() { out.push(items[i].clone()) }
+                .Some(out)
+            },
+            _ => .None,
+        },
+    }
+}
+
+/// The three permission decisions, plus the repository-scoped decisions while a turn can act.
+pub fn permission_options_list(action: str, turn_present: bool) -> Vec<str> {
+    let options: Vec<str> = []
+    if turn_present && action == REPOSITORY_INSPECTION {
+        options.push("once")
+        options.push(ALLOW_REPOSITORY_INSPECTION.clone())
+        options.push("reject")
+        return options
+    }
+    if turn_present && action == SHELL_ACTION {
+        options.push("once")
+        options.push("always")
+        options.push("reject")
+        options.push(USE_REPOSITORY_TOOLS.clone())
+        return options
+    }
+    for option in PERMISSION_OPTIONS {
+        options.push(option.clone())
+    }
+    options
+}
+
+priv fn questions_permission_options_value(action: str, turn_present: bool) -> std.json.Value {
+    let options = permission_options_list(action, turn_present)
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..options.len() {
+        items.push(.Str { value: options[i].clone() })
+    }
+    .List { items }
+}
+
+pub fn permission_prompt_text(action: str, resources: Vec<std.json.Value>) -> str {
+    let shown: Vec<str> = []
+    for i in 0..resources.len() {
+        let candidate = resources[i].clone()
+        if questions_truthy(candidate) {
+            shown.push(questions_display_string(candidate))
+        }
+    }
+    if shown.len() > 0 {
+        return "${action}: ${std.text.join(shown, ", ")}"
+    }
+    action.clone()
+}
+
+/// Public QuestionField projection: keeps only the whitelisted keys, in the
+/// source object literal's order, and drops hidden fields before this is called.
+pub fn project_question_field_value(raw: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let scalar_keys: [str; 14] = [
+        "key", "type", "title", "description", "required", "custom",
+        "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength",
+        "placeholder", "default",
+    ]
+    for name in scalar_keys {
+        match json_get(raw, name) {
+            .Some(found) => {
+                keys.push(name.clone())
+                values.push(found)
+            },
+            .None => {}
+        }
+    }
+    match json_get(raw, "options") {
+        .Some(found) => match found {
+            .List { items } => {
+                let projected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..items.len() {
+                    let option = items[i].clone()
+                    let option_keys: buf<str> = std.buf.new<str>()
+                    let option_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for name in ["value", "label", "description"] {
+                        match json_get(option, name) {
+                            .Some(value) => {
+                                option_keys.push(name.clone())
+                                option_values.push(value)
+                            },
+                            .None => {}
+                        }
+                    }
+                    projected.push(.Object { keys: option_keys, values: option_values })
+                }
+                keys.push("options")
+                values.push(.List { items: projected })
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    match json_get(raw, "when") {
+        .Some(found) => match found {
+            .List { items } => {
+                let projected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..items.len() {
+                    let condition = items[i].clone()
+                    let condition_keys: buf<str> = std.buf.new<str>()
+                    let condition_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for name in ["key", "op", "value"] {
+                        match json_get(condition, name) {
+                            .Some(value) => {
+                                condition_keys.push(name.clone())
+                                condition_values.push(value)
+                            },
+                            .None => {}
+                        }
+                    }
+                    projected.push(.Object { keys: condition_keys, values: condition_values })
+                }
+                keys.push("when")
+                values.push(.List { items: projected })
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    .Object { keys, values }
+}
+
+/// Option values of the projected fields, or the field keys when no field lists options.
+pub fn form_options_value(fields: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..fields.len() {
+        match json_get(fields[i].clone(), "options") {
+            .Some(found) => match found {
+                .List { items: options } => {
+                    for j in 0..options.len() {
+                        let option = options[j].clone()
+                        match json_get(option, "value") {
+                            .Some(value) => items.push(value),
+                            .None => items.push(.Null),
+                        }
+                    }
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    if items.len() > 0 { return .List { items } }
+    let fallback: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..fields.len() {
+        match json_get(fields[i].clone(), "key") {
+            .Some(value) => fallback.push(value),
+            .None => fallback.push(.Null),
+        }
+    }
+    .List { items: fallback }
+}
+
+/// Project pending forms and permissions into the caller-facing question list.
+/// Duplicate ids across forms and permissions keep the first (forms precede permissions).
+pub fn project_questions_value(input: std.json.Value) -> Option<std.json.Value> {
+    if !input.is_object() { return .None }
+    let turn_id: Option<str> = match json_get(input, "turnID") {
+        .Some(value) => match value {
+            .Str { value } => if value.len() > 0 { .Some(value) } else { .None },
+            .Null => .None,
+            _ => { return .None }
+        },
+        .None => .None,
+    }
+    let forms = match questions_optional_array(input, "forms") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let permissions = match questions_optional_array(input, "permissions") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let turn_present = turn_id.is_some()
+    let result: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Vec<str> = []
+
+    for i in 0..forms.len() {
+        let form = forms[i].clone()
+        if !form.is_object() { return .None }
+        let id = questions_string_property(form, "id") ?? ""
+        if seen.contains(id.clone()) { continue }
+        seen.push(id.clone())
+        let prompt = questions_string_property(form, "title") ?? ""
+        let visible = visible_field_values(form)
+        let projected_fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let projected_list: Vec<std.json.Value> = []
+        for j in 0..visible.len() {
+            let field = project_question_field_value(visible[j].clone())
+            projected_fields.push(field.clone())
+            projected_list.push(field)
+        }
+        let options = form_options_value(projected_list)
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("id")
+        values.push(.Str { value: id })
+        keys.push("kind")
+        values.push(.Str { value: "question" })
+        keys.push("prompt")
+        values.push(.Str { value: prompt })
+        keys.push("options")
+        values.push(options)
+        keys.push("fields")
+        values.push(.List { items: projected_fields })
+        match turn_id {
+            .Some(value) => {
+                keys.push("turnID")
+                values.push(.Str { value: value.clone() })
+            },
+            .None => {}
+        }
+        result.push(.Object { keys, values })
+    }
+
+    for i in 0..permissions.len() {
+        let permission = permissions[i].clone()
+        if !permission.is_object() { return .None }
+        let id = questions_string_property(permission, "id") ?? ""
+        if seen.contains(id.clone()) { continue }
+        seen.push(id.clone())
+        let action = questions_string_property(permission, "action") ?? ""
+        let resources: Vec<std.json.Value> = match json_get(permission, "resources") {
+            .Some(value) => match value {
+                .List { items } => {
+                    let out: Vec<std.json.Value> = []
+                    for j in 0..items.len() { out.push(items[j].clone()) }
+                    out
+                },
+                .Null => [],
+                _ => { return .None }
+            },
+            .None => [],
+        }
+        let prompt = permission_prompt_text(action, resources)
+        let keys: buf<str> = std.buf.new<str>()
+        let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        keys.push("id")
+        values.push(.Str { value: id })
+        keys.push("kind")
+        values.push(.Str { value: "permission" })
+        keys.push("prompt")
+        values.push(.Str { value: prompt })
+        keys.push("options")
+        values.push(questions_permission_options_value(action, turn_present))
+        match turn_id {
+            .Some(value) => {
+                keys.push("turnID")
+                values.push(.Str { value: value.clone() })
+            },
+            .None => {}
+        }
+        result.push(.Object { keys, values })
+    }
+
+    .Some(.List { items: result })
+}
+
+/// ABI body: input JSON is the projectQuestions input object.
+/// -2 malformed UTF-8/JSON or invalid shape, -1 output buffer too small.
+pub fn project_questions_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match project_questions_value(document) {
+        .Some(result) => write_text(std.json.encode<std.json.Value>(result), mut out),
+        .None => -2,
+    }
+}
+
+/// ABI body: input JSON is { "action": string, "turnID"?: string } -> JSON string[] options.
+/// -2 malformed UTF-8/JSON or invalid shape, -1 output buffer too small.
+pub fn permission_options_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !document.is_object() { return -2 }
+    let action = match questions_string_property(document, "action") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let turn_present = match json_get(document, "turnID") {
+        .Some(value) => match value {
+            .Str { value } => value.len() > 0,
+            .Null => false,
+            _ => { return -2 }
+        },
+        .None => false,
+    }
+    let options = permission_options_list(action, turn_present)
+    write_text(std.json.encode<Vec<str>>(options), mut out)
+}
+
+@export("project_questions")
+pub fn wasm_project_questions(input: [u8], mut out: [u8]) -> i32 {
+    project_questions_abi(input, mut out)
+}
+
+@export("permission_options")
+pub fn wasm_permission_options(input: [u8], mut out: [u8]) -> i32 {
+    permission_options_abi(input, mut out)
+}

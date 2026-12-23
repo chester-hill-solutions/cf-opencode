@@ -1,0 +1,450 @@
+namespace aboiteau.backend
+
+// Pure formatters for the !model and !sessions commands (src/slack-command-format.ts).
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelRefIn {
+    providerID: str
+    id: str
+    variant: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ModelSummaryIn {
+    providerID: str
+    id: str
+    name: Option<str> = .None
+    status: Option<str> = .None
+    enabled: Option<bool> = .None
+    type: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct SessionTimeIn {
+    updated: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct SessionSummaryIn {
+    id: str
+    title: Option<str> = .None
+    time: Option<SessionTimeIn> = .None
+    model: Option<ModelRefIn> = .None
+}
+
+@derive(std.Json)
+pub struct ModelListInput {
+    models: Vec<ModelSummaryIn>
+    current: Option<str> = .None
+    limit: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct SessionListInput {
+    sessions: Vec<SessionSummaryIn>
+    now: Option<f64> = .None
+    limit: Option<f64> = .None
+    current: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SuggestionsInput {
+    models: Vec<ModelSummaryIn>
+    @std.Json(rename: "ref") ref_text: str
+    limit: Option<f64> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct RelativeTimeInput {
+    timestamp: Option<f64> = .None
+    now: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ParseCommandOut {
+    valid: bool
+    name: str
+    args: str
+}
+
+@derive(std.Json)
+pub struct ResolveInput {
+    sessions: Vec<SessionSummaryIn>
+    arg: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionChoiceOut {
+    kind: str
+    index: i64
+    message: str
+}
+
+/// provider/model, optionally with #variant.
+pub fn model_ref_value(model: ModelRefIn) -> str {
+    let out: str = "${model.providerID}/${model.id}"
+    match model.variant {
+        .Some(variant) => if variant.len() > 0 {
+            out.push("#")
+            out.push(variant)
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn is_wrap_start(c: u8) -> bool {
+    c == 96 || c == 39 || c == 34 || c == 60 || c == 40 || c == 91
+}
+
+priv fn is_wrap_end(c: u8) -> bool {
+    c == 96 || c == 39 || c == 34 || c == 62 || c == 41 || c == 93 || c == 46 || c == 44 ||
+        c == 59 || c == 58 || c == 33 || c == 63
+}
+
+/// Strip the quoting people paste around ids and refs.
+pub fn clean_arg(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start: u64 = 0
+    while start < trimmed.len() && is_wrap_start(trimmed.byte(start)) { start += 1 }
+    let end: u64 = trimmed.len()
+    while end > start && is_wrap_end(trimmed.byte(end - 1)) { end -= 1 }
+    trimmed[start..end].trim()
+}
+
+priv fn js_round(value: f64) -> f64 {
+    if value >= 0.0 { std.f64.floor(value + 0.5) } else { -std.f64.floor(-value + 0.5) }
+}
+
+/// "just now", "5m ago", "3h ago", "2d ago", or "" when the time is unknown.
+pub fn relative_time_value(timestamp: Option<f64>, now: f64) -> str {
+    let ts = match timestamp {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if !std.f64.is_finite(ts) { return "" }
+    let seconds = js_round((now - ts) / 1000.0)
+    let clamped: f64 = if seconds < 0.0 { 0.0 } else { seconds }
+    if clamped < 45.0 { return "just now" }
+    let minutes = js_round(clamped / 60.0)
+    if minutes < 60.0 { return "${format_number(minutes)}m ago" }
+    let hours = js_round(minutes / 60.0)
+    if hours < 24.0 { return "${format_number(hours)}h ago" }
+    let days = js_round(hours / 24.0)
+    "${format_number(days)}d ago"
+}
+
+priv fn enabled_chat(model: ModelSummaryIn, has_types: bool) -> bool {
+    match model.enabled {
+        .Some(value) => if value == false { return false },
+        .None => {}
+    }
+    match model.status {
+        .Some(value) => if value == "deprecated" || value == "unavailable" { return false },
+        .None => {}
+    }
+    if has_types {
+        return match model.type {
+            .Some(value) => value == "chat",
+            .None => false,
+        }
+    }
+    true
+}
+
+priv fn current_base(current: Option<str>) -> Option<str> {
+    match current {
+        .Some(text) => {
+            for i in 0..text.len() {
+                if text.byte(i) == '#' { return .Some(text[0..i].clone()) }
+            }
+            .Some(text.clone())
+        },
+        .None => .None,
+    }
+}
+
+/// Render the model switcher.
+pub fn format_model_list_value(input: ModelListInput) -> str {
+    let limit_raw: f64 = match input.limit { .Some(v) => v, .None => 25.0 }
+    let limit: u64 = if limit_raw <= 0.0 { 0 } else { limit_raw.to_u64() }
+    let has_types = for i in 0..input.models.len() {
+        if input.models[i].type.is_some() { break true }
+    } else { false }
+    let usable: Vec<u64> = []
+    for i in 0..input.models.len() {
+        if enabled_chat(input.models[i], has_types) { usable.push(i) }
+    }
+    let shown_count: u64 = if usable.len() < limit { usable.len() } else { limit }
+    let current_opt = current_base(input.current)
+    let lines: Vec<str> = []
+    lines.push("*Models* — switch with `!model provider/model` (add `#variant` for a variant):")
+    for j in 0..shown_count {
+        let model = input.models[usable[j]]
+        let reference = "${model.providerID}/${model.id}"
+        let name_part: str = match model.name {
+            .Some(name) => if name.len() > 0 && name != model.id { " — ${mrkdwn_escape(name)}" } else { "" },
+            .None => "",
+        }
+        let is_current: bool = match current_opt {
+            .Some(base) => base == reference,
+            .None => false,
+        }
+        let marker: str = if is_current { "  ← current" } else { "" }
+        lines.push("• `${reference}`${name_part}${marker}")
+    }
+    if usable.len() > shown_count {
+        lines.push("_…and ${format_number((usable.len() - shown_count).to_f64())} more_")
+    }
+    if usable.len() == 0 {
+        lines.push("_No enabled models reported by this OpenCode server._")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Close matches for a model ref that does not exist.
+pub fn model_suggestions_value(input: SuggestionsInput) -> Vec<str> {
+    let cleaned = clean_arg(input.ref_text)
+    let slash: i64 = -1
+    for i in 0..cleaned.len() {
+        if cleaned.byte(i) == '/' {
+            slash = i.to_i64()
+            break
+        }
+    }
+    let model_part: str = if slash >= 0 {
+        std.text.lower(cleaned[slash.to_u64() + 1..cleaned.len()].clone())
+    } else {
+        std.text.lower(cleaned)
+    }
+    if model_part.len() == 0 { return [] }
+    let fulls: Vec<str> = []
+    let scores: Vec<i64> = []
+    for i in 0..input.models.len() {
+        let model = input.models[i]
+        match model.enabled {
+            .Some(value) => if value == false { continue },
+            .None => {}
+        }
+        let full = "${model.providerID}/${model.id}"
+        let id = std.text.lower(model.id)
+        let score: i64 = if id == model_part {
+            4
+        } else if id.starts_with(model_part) {
+            3
+        } else if id.contains(model_part) {
+            2
+        } else if model_part.contains(id) {
+            1
+        } else {
+            0
+        }
+        if score > 0 {
+            fulls.push(full)
+            scores.push(score)
+        }
+    }
+    // Stable insertion sort by score descending (ties keep catalogue order).
+    for i in 1..scores.len() {
+        let j = i
+        while j > 0 && scores[j - 1] < scores[j] {
+            let ts = scores[j - 1]
+            scores[j - 1] = scores[j]
+            scores[j] = ts
+            let tf = fulls[j - 1].clone()
+            fulls[j - 1] = fulls[j].clone()
+            fulls[j] = tf
+            j -= 1
+        }
+    }
+    let limit_raw: f64 = match input.limit { .Some(v) => v, .None => 3.0 }
+    let limit: u64 = if limit_raw <= 0.0 { 0 } else { limit_raw.to_u64() }
+    let result: Vec<str> = []
+    for i in 0..fulls.len() {
+        if result.len() >= limit { break }
+        if !result.contains(fulls[i].clone()) { result.push(fulls[i].clone()) }
+    }
+    result
+}
+
+/// Parse a leading bang command; unknown names are retained for safe rejection.
+pub fn parse_slack_command_value(text: str) -> ParseCommandOut {
+    let invalid = ParseCommandOut { valid: false, name: "", args: "" }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || trimmed.byte(0) != '!' { return invalid }
+    let name_end: u64 = 1
+    while name_end < trimmed.len() {
+        let c = trimmed.byte(name_end)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '_' || c == '.' || c == '-'
+        if !ok { break }
+        name_end += 1
+    }
+    if name_end == 1 { return invalid }
+    if name_end < trimmed.len() {
+        let decoded = std.text.decode_char(trimmed, name_end)
+        if !is_js_whitespace(decoded.c) { return invalid }
+    }
+    let command_name = std.text.ascii_lower_str(trimmed[1..name_end].clone())
+    if command_name == "help." {
+        return ParseCommandOut { valid: true, name: "help", args: trimmed[name_end..trimmed.len()].trim() }
+    }
+    ParseCommandOut { valid: true, name: command_name, args: trimmed[name_end..trimmed.len()].trim() }
+}
+
+/// Render the session switcher.
+pub fn format_session_list_value(input: SessionListInput) -> str {
+    let now: f64 = match input.now { .Some(v) => v, .None => 0.0 }
+    let limit_raw: f64 = match input.limit { .Some(v) => v, .None => 10.0 }
+    let limit: u64 = if limit_raw <= 0.0 { 0 } else { limit_raw.to_u64() }
+    let shown_count: u64 = if input.sessions.len() < limit { input.sessions.len() } else { limit }
+    if shown_count == 0 {
+        return "_No sessions in this directory yet — send a message to start one._"
+    }
+    let lines: Vec<str> = []
+    lines.push("*Recent sessions* — switch this conversation with `!sessions <number>` (or an id):")
+    for index in 0..shown_count {
+        let session = input.sessions[index]
+        let title: str = match session.title {
+            .Some(text) => if text.len() > 0 { mrkdwn_escape(text) } else { "_untitled_" },
+            .None => "_untitled_",
+        }
+        let updated: Option<f64> = match session.time {
+            .Some(time) => time.updated,
+            .None => .None,
+        }
+        let when = relative_time_value(updated, now)
+        let model: str = match session.model {
+            .Some(m) => model_ref_value(m),
+            .None => "default model",
+        }
+        let marker: str = match input.current {
+            .Some(current) => if current == session.id { "  ← current" } else { "" },
+            .None => "",
+        }
+        let parts: str = if when.len() > 0 {
+            "`${session.id}` · ${when} · `${model}`"
+        } else {
+            "`${session.id}` · `${model}`"
+        }
+        lines.push("${format_number((index + 1).to_f64())}. *${title}* — ${parts}${marker}")
+    }
+    if input.sessions.len() > shown_count {
+        lines.push("_…and ${format_number((input.sessions.len() - shown_count).to_f64())} more_")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Accept a 1-based number, a full id, or an unambiguous id prefix.
+pub fn resolve_session_choice_value(input: ResolveInput) -> SessionChoiceOut {
+    let raw = input.arg.trim()
+    if raw.len() == 0 {
+        return SessionChoiceOut { kind: "error", index: -1, message: "Give a session number or id." }
+    }
+    let all_digits = for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { break false }
+    } else { true }
+    if all_digits {
+        let number: f64 = 0.0
+        for i in 0..raw.len() {
+            number = number * 10.0 + (raw.byte(i) - '0').to_f64()
+        }
+        let index = number - 1.0
+        if index >= 0.0 && std.f64.floor(index) == index && index < input.sessions.len().to_f64() {
+            return SessionChoiceOut { kind: "session", index: index.to_i64(), message: "" }
+        }
+        return SessionChoiceOut {
+            kind: "error",
+            index: -1,
+            message: "There is no session ${raw} in the list — run `!sessions` again.".clone(),
+        }
+    }
+    for i in 0..input.sessions.len() {
+        if input.sessions[i].id == raw {
+            return SessionChoiceOut { kind: "session", index: i.to_i64(), message: "" }
+        }
+    }
+    let first: i64 = -1
+    let count: u64 = 0
+    for i in 0..input.sessions.len() {
+        if input.sessions[i].id.starts_with(raw) {
+            if count == 0 { first = i.to_i64() }
+            count += 1
+        }
+    }
+    if count == 1 && first >= 0 {
+        return SessionChoiceOut { kind: "session", index: first, message: "" }
+    }
+    if count > 1 {
+        return SessionChoiceOut {
+            kind: "error",
+            index: -1,
+            message: "`${raw}` matches ${format_number(count.to_f64())} sessions — use more of the id.".clone(),
+        }
+    }
+    SessionChoiceOut { kind: "error", index: -1, message: "No session matches `${raw}`.".clone() }
+}
+
+@export("slack_model_ref")
+pub fn wasm_slack_model_ref(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ModelRefIn = try { std.json.decode_bytes<ModelRefIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(model_ref_value(parsed), mut out)
+}
+
+@export("slack_clean_arg")
+pub fn wasm_slack_clean_arg(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(clean_arg(text), mut out)
+}
+
+@export("slack_model_suggestions")
+pub fn wasm_slack_model_suggestions(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: SuggestionsInput = try { std.json.decode_bytes<SuggestionsInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = model_suggestions_value(parsed)
+    write_text(std.json.encode<Vec<str>>(result), mut out)
+}
+
+@export("slack_relative_time")
+pub fn wasm_slack_relative_time(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: RelativeTimeInput = try { std.json.decode_bytes<RelativeTimeInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(relative_time_value(parsed.timestamp, parsed.now), mut out)
+}
+
+@export("slack_format_model_list")
+pub fn wasm_slack_format_model_list(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ModelListInput = try { std.json.decode_bytes<ModelListInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(format_model_list_value(parsed), mut out)
+}
+
+@export("slack_parse_command")
+pub fn wasm_slack_parse_command(input: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    let result = parse_slack_command_value(text)
+    write_text(std.json.encode<ParseCommandOut>(result), mut out)
+}
+
+@export("slack_format_session_list")
+pub fn wasm_slack_format_session_list(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: SessionListInput = try { std.json.decode_bytes<SessionListInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(format_session_list_value(parsed), mut out)
+}
+
+@export("slack_resolve_session_choice")
+pub fn wasm_slack_resolve_session_choice(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ResolveInput = try { std.json.decode_bytes<ResolveInput>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = resolve_session_choice_value(parsed)
+    write_text(std.json.encode<SessionChoiceOut>(result), mut out)
+}

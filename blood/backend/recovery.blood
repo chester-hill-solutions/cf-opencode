@@ -1,0 +1,1092 @@
+namespace aboiteau.backend
+
+// Pure recovery classification, request parsing, queue summary and snapshot
+// payload/ID from src/recovery.ts.
+//
+// ABI exports (UTF-8 JSON input, output buffer; returns bytes written):
+//   is_recovery_action(input, out) -> i32
+//     input: any JSON value; output: JSON boolean true|false
+//   recovery_request(input, out) -> i32
+//     input: any JSON value; output envelope:
+//       success {"ok":true,"code":"","message":"","value":{"action":...,"expectedSnapshotID":...}}
+//       failure {"ok":false,"code":"INVALID_RECOVERY_REQUEST",
+//                "message":"action and SHA-256 expectedSnapshotID are required","value":null}
+//   recovery_queue_summary(input, out) -> i32
+//     input: ConversationState JSON; output: {"depth":N,"head":...|null}
+//   classify_recovery(input, out) -> i32
+//     input: {"conversationID","state","live","now",("authority"),("scheduler")}
+//     output: {"kind":...,"blockers":[...],"actions":[...]}
+//   recovery_snapshot_payload(input, out) -> i32
+//     input: same as classify_recovery (now is ignored); output: exact snapshot JSON text
+//   recovery_snapshot_id(input, out) -> i32
+//     input: same as classify_recovery; output: 64-char lowercase SHA-256 hex of the payload
+//
+// classify_recovery carries the host clock in `now` (ms) because Date.now() is
+// host-dependent. Malformed UTF-8/JSON returns -2; an output buffer that is too
+// small returns -1.
+
+pub const RECOVERY_ACTIONS: [str; 4] = ["retry", "cancel_before_dispatch", "force_stop", "abandon"]
+pub const RECOVERY_REQUEST_FIELDS: [str; 2] = ["action", "expectedSnapshotID"]
+pub const INVALID_RECOVERY_REQUEST: str = "INVALID_RECOVERY_REQUEST"
+pub const RECOVERY_REQUEST_ERROR: str = "action and SHA-256 expectedSnapshotID are required"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryRequestOut {
+    action: str
+    @std.Json(rename: "expectedSnapshotID") expected_snapshot_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryRequestEnvelope {
+    ok: bool
+    code: str
+    message: str
+    value: Option<RecoveryRequestOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryQueueHeadOut {
+    id: str
+    source: str
+    @std.Json(rename: "enqueuedAt") enqueued_at: f64
+    attempts: f64
+    @std.Json(rename: "nextAttemptAt") next_attempt_at: Option<f64>
+    @std.Json(rename: "lastError") last_error: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryQueueSummaryOut {
+    depth: f64
+    head: Option<RecoveryQueueHeadOut>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RecoveryClassificationOut {
+    kind: str
+    blockers: Vec<str>
+    actions: Vec<str>
+}
+
+priv struct ReservationValue {
+    reservation_id: str
+    date: Option<str>
+    dispatched: bool
+}
+
+priv struct ExecutionValue {
+    session_id: str
+    started_seq: f64
+    terminal_seq: f64
+    latest_step_seq: f64
+}
+
+// ---------------------------------------------------------------------------
+// Cursor helpers
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind {
+    c.kind() ?? .Null
+}
+
+priv fn object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    if cursor_kind(c) != .Object { return .None }
+    cursor_field(c, key)
+}
+
+pub fn cursor_text_value(c: std.json.Cursor) -> Option<str> {
+    if cursor_kind(c) != .Str { return .None }
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_bool_value(c: std.json.Cursor) -> Option<bool> {
+    if cursor_kind(c) != .Bool { return .None }
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_number_value(c: std.json.Cursor) -> Option<f64> {
+    if cursor_kind(c) != .Number { return .None }
+    cursor_as_number(c)
+}
+
+priv fn cursor_raw_text(c: std.json.Cursor) -> Option<str> {
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => { return .None } }
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn field_truthy(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    cursor_truthy(found)
+}
+
+priv fn field_text(c: std.json.Cursor, key: str) -> Option<str> {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_text_value(found)
+}
+
+priv fn strict_text_field_equals(c: std.json.Cursor, key: str, expected: str) -> bool {
+    match field_text(c, key) {
+        .Some(text) => text == expected,
+        .None => false
+    }
+}
+
+priv fn same_optional_text(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true
+        }
+    }
+}
+
+priv fn array_nonempty(c: std.json.Cursor) -> bool {
+    if cursor_kind(c) != .Array { return false }
+    let iter: std.json.Cursor = c
+    match (iter.next_elem() ?? .None) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn field_array_nonempty(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    array_nonempty(found)
+}
+
+priv fn collection_nonempty(c: std.json.Cursor) -> bool {
+    match cursor_kind(c) {
+        .Array => array_nonempty(c),
+        .Object => {
+            let iter: std.json.Cursor = c
+            match (iter.next_field() ?? .None) {
+                .Some(_) => true,
+                .None => false
+            }
+        },
+        .Str => match cursor_text_value(c) {
+            .Some(text) => text.len() > 0,
+            .None => false
+        },
+        _ => false
+    }
+}
+
+priv fn field_collection_nonempty(c: std.json.Cursor, key: str) -> bool {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return false }
+    };
+    collection_nonempty(found)
+}
+
+/// Read a string or number field when present; malformed scalar types are ignored.
+priv fn field_number(c: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_number_value(found)
+}
+
+priv fn raw_or_null_field(c: std.json.Cursor, key: str) -> str {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return "null" }
+    };
+    if cursor_kind(found) == .Null { return "null" }
+    match cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => "null"
+    }
+}
+
+priv fn raw_or_text_field(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let found = match object_field(c, key) {
+        .Some(v) => v,
+        .None => { return std.json.encode<str>(fallback) }
+    };
+    if cursor_kind(found) == .Null { return std.json.encode<str>(fallback) }
+    match cursor_raw_text(found) {
+        .Some(text) => text,
+        .None => std.json.encode<str>(fallback)
+    }
+}
+
+priv fn with_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actions and operator requests
+
+pub fn is_recovery_action_text(text: str) -> bool {
+    for action in RECOVERY_ACTIONS {
+        if text == action { return true }
+    }
+    false
+}
+
+pub fn is_recovery_action_cursor(cursor: std.json.Cursor) -> bool {
+    match cursor_text_value(cursor) {
+        .Some(text) => is_recovery_action_text(text),
+        .None => false
+    }
+}
+
+/// Parse one operator recovery request: an action and a SHA-256 snapshot.
+pub fn recovery_request_cursor(root: std.json.Cursor) -> Option<RecoveryRequestOut> {
+    if cursor_kind(root) != .Object { return .None }
+    if !cursor_only_fields(root, RECOVERY_REQUEST_FIELDS) { return .None }
+    let action = match field_text(root, "action") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if !is_recovery_action_text(action) { return .None }
+    let expected = match field_text(root, "expectedSnapshotID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    match valid_sha256_text(expected) {
+        .Some(digest) => .Some(RecoveryRequestOut { action, expected_snapshot_id: digest }),
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue summary
+
+pub fn recovery_queue_head_cursor(head: std.json.Cursor) -> RecoveryQueueHeadOut {
+    let next_attempt: Option<f64> = match object_field(head, "nextAttemptAt") {
+        .Some(c) => cursor_number_value(c),
+        .None => .None
+    };
+    let last_error: Option<str> = match object_field(head, "lastError") {
+        .Some(c) => cursor_text_value(c),
+        .None => .None
+    };
+    RecoveryQueueHeadOut {
+        id: field_text(head, "id") ?? "",
+        source: field_text(head, "source") ?? "",
+        enqueued_at: field_number(head, "enqueuedAt") ?? 0.0,
+        attempts: field_number(head, "attempts") ?? 0.0,
+        next_attempt_at: next_attempt,
+        last_error,
+    }
+}
+
+/// Read-only queue metadata; prompt contents are never part of recovery evidence.
+pub fn recovery_queue_summary_cursor(state: std.json.Cursor) -> RecoveryQueueSummaryOut {
+    let queue = match object_field(state, "queue") {
+        .Some(c) => c,
+        .None => { return RecoveryQueueSummaryOut { depth: 0.0, head: .None } }
+    };
+    if cursor_kind(queue) != .Array {
+        return RecoveryQueueSummaryOut { depth: 0.0, head: .None }
+    }
+    let iter: std.json.Cursor = queue
+    let depth: f64 = 0.0
+    let head: Option<RecoveryQueueHeadOut> = .None
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        };
+        if depth == 0.0 && cursor_truthy(item) {
+            head = .Some(recovery_queue_head_cursor(item))
+        }
+        depth += 1.0
+    }
+    RecoveryQueueSummaryOut { depth, head }
+}
+
+/// JSON.stringify-compatible queue summary (integer numbers without a trailing .0).
+pub fn recovery_queue_head_json(head: RecoveryQueueHeadOut) -> str {
+    let out: str = "{"
+    out = with_member(out, "id", std.json.encode<str>(head.id.clone()))
+    out = with_member(out, "source", std.json.encode<str>(head.source.clone()))
+    out = with_member(out, "enqueuedAt", format_number(head.enqueued_at))
+    out = with_member(out, "attempts", format_number(head.attempts))
+    match head.next_attempt_at {
+        .Some(value) => { out = with_member(out, "nextAttemptAt", format_number(value)) },
+        .None => { out = with_member(out, "nextAttemptAt", "null") }
+    }
+    match head.last_error.clone() {
+        .Some(text) => { out = with_member(out, "lastError", std.json.encode<str>(text)) },
+        .None => { out = with_member(out, "lastError", "null") }
+    }
+    out.push("}")
+    out
+}
+
+/// JSON.stringify-compatible queue summary (integer numbers without a trailing .0).
+pub fn recovery_queue_summary_json(summary: RecoveryQueueSummaryOut) -> str {
+    let out: str = "{"
+    out = with_member(out, "depth", format_number(summary.depth))
+    let head_json: str = match summary.head.clone() {
+        .Some(head) => recovery_queue_head_json(head),
+        .None => "null"
+    };
+    out = with_member(out, "head", head_json)
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Evidence validation
+
+/// Matches /^\d{4}-\d{2}-\d{2}$/ without calendar validation.
+pub fn valid_reservation_date_text(text: str) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            if text.byte(i) != '-' { return false }
+        } else {
+            let c = text.byte(i)
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn valid_reservation_cursor(root: std.json.Cursor) -> Option<ReservationValue> {
+    if cursor_kind(root) != .Object { return .None }
+    let reservation_id = match field_text(root, "reservationID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if reservation_id.len() == 0 { return .None }
+    let dispatched = match object_field(root, "dispatched") {
+        .Some(c) => match cursor_bool_value(c) {
+            .Some(value) => value,
+            .None => { return .None }
+        },
+        .None => { return .None }
+    };
+    let date: Option<str> = match object_field(root, "date") {
+        .Some(c) => {
+            let text = match cursor_text_value(c) {
+                .Some(v) => v,
+                .None => { return .None }
+            };
+            if !valid_reservation_date_text(text) { return .None }
+            .Some(text)
+        },
+        .None => .None
+    };
+    .Some(ReservationValue { reservation_id, date, dispatched })
+}
+
+priv fn required_nonnegative_integer(root: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    match cursor_safe_integer(found) {
+        .Some(n) => if n >= 0.0 { .Some(n) } else { .None },
+        .None => .None
+    }
+}
+
+priv fn valid_execution_cursor(root: std.json.Cursor) -> Option<ExecutionValue> {
+    if cursor_kind(root) != .Object { return .None }
+    let session_id = match field_text(root, "sessionID") {
+        .Some(text) => text,
+        .None => { return .None }
+    };
+    if session_id.len() == 0 { return .None }
+    let started = match required_nonnegative_integer(root, "startedSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let terminal = match required_nonnegative_integer(root, "terminalSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    let latest = match required_nonnegative_integer(root, "latestStepSeq") {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    .Some(ExecutionValue {
+        session_id,
+        started_seq: started,
+        terminal_seq: terminal,
+        latest_step_seq: latest,
+    })
+}
+
+priv fn required_safe_integer_field(root: std.json.Cursor, key: str) -> Option<f64> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_safe_integer(found)
+}
+
+priv fn required_bool_field(root: std.json.Cursor, key: str) -> Option<bool> {
+    let found = match object_field(root, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    };
+    cursor_bool_value(found)
+}
+
+priv fn claim_valid(root: std.json.Cursor) -> bool {
+    if cursor_kind(root) != .Object { return false }
+    if !cursor_only_fields(root, ["epoch", "claimID", "until"]) { return false }
+    let epoch = match required_safe_integer_field(root, "epoch") {
+        .Some(n) => if n >= 1.0 { n } else { return false },
+        .None => { return false }
+    };
+    let _epoch = epoch
+    match field_text(root, "claimID") {
+        .Some(text) => if text.len() == 0 { return false },
+        .None => { return false }
+    };
+    match required_safe_integer_field(root, "until") {
+        .Some(until) => if until < 0.0 { return false },
+        .None => { return false }
+    };
+    true
+}
+
+/// Read-only scheduler/storage evidence checks for sealed idle recovery.
+pub fn scheduler_evidence_blockers(scheduler: std.json.Cursor, now: f64) -> Vec<str> {
+    let blockers: Vec<str> = []
+    if required_bool_field(scheduler, "sealed") is .None {
+        blockers.push("scheduler_seal_malformed")
+    }
+    let epoch_value: Option<f64> = match required_safe_integer_field(scheduler, "epoch") {
+        .Some(n) => if n >= 1.0 { .Some(n) } else { .None },
+        .None => .None
+    };
+    if epoch_value is .None {
+        blockers.push("scheduler_epoch_malformed")
+    }
+    if required_bool_field(scheduler, "checkpointPending") is .None {
+        blockers.push("scheduler_checkpoint_state_malformed")
+    }
+    match object_field(scheduler, "checkpointRetryAt") {
+        .Some(c) => match cursor_safe_integer(c) {
+            .Some(n) => if n < 0.0 { blockers.push("scheduler_checkpoint_deadline_malformed") },
+            .None => { blockers.push("scheduler_checkpoint_deadline_malformed") }
+        },
+        .None => {}
+    }
+    match required_safe_integer_field(scheduler, "activeJobs") {
+        .Some(n) => if n < 0.0 { blockers.push("scheduler_active_job_count_malformed") },
+        .None => { blockers.push("scheduler_active_job_count_malformed") }
+    }
+    if required_bool_field(scheduler, "pendingUpgrade") is .None {
+        blockers.push("runtime_upgrade_state_malformed")
+    }
+    match object_field(scheduler, "leaseIntent") {
+        .Some(c) => {
+            if !is_lease_record_cursor(c) { blockers.push("lease_intent_malformed") }
+        },
+        .None => {}
+    }
+    match object_field(scheduler, "idleIntent") {
+        .Some(c) => {
+            if !is_container_idle_record_cursor(c) { blockers.push("idle_intent_malformed") }
+        },
+        .None => {}
+    }
+    let claims = match object_field(scheduler, "claims") {
+        .Some(c) => c,
+        .None => { return blockers }
+    };
+    if cursor_kind(claims) != .Object {
+        blockers.push("scheduler_claims_malformed")
+        return blockers
+    }
+    let epoch_for_claims: Option<f64> = required_safe_integer_field(scheduler, "epoch")
+    let iter: std.json.Cursor = claims
+    loop {
+        let entry = match (iter.next_field() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        };
+        let name: Option<str> = try { .Some(entry.key_str()?) } catch { std.json.Bad { .. } => .None }
+        let name_text = match name {
+            .Some(v) => v,
+            .None => { blockers.push("scheduler_claim_malformed"); continue }
+        };
+        let claim = entry.value
+        if name_text.len() == 0 || cursor_kind(claim) != .Object {
+            blockers.push("scheduler_claim_malformed")
+            continue
+        }
+        if !claim_valid(claim) {
+            blockers.push("scheduler_claim_malformed")
+            continue
+        }
+        let claim_epoch = required_safe_integer_field(claim, "epoch") ?? 0.0
+        let claim_until = required_safe_integer_field(claim, "until") ?? -1.0
+        let same_epoch = match epoch_for_claims {
+            .Some(value) => value == claim_epoch,
+            .None => false
+        }
+        if same_epoch && claim_until > now {
+            blockers.push("scheduler_claim_active")
+        }
+    }
+    blockers
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+
+/// When the dispatch marker is missing, the active turn's own start is the last
+/// evidence that work began.
+pub fn recovery_dispatched_start(state: std.json.Cursor) -> Option<f64> {
+    match field_number(state, "runStartedAt") {
+        .Some(started) => if started > 0.0 { return .Some(started) },
+        .None => {}
+    }
+    let turn_id = match field_text(state, "turnID") {
+        .Some(text) => if text.len() > 0 { text } else { return .None },
+        .None => { return .None }
+    };
+    let turns = match object_field(state, "turns") {
+        .Some(c) => c,
+        .None => { return .None }
+    };
+    if cursor_kind(turns) != .Array { return .None }
+    let iter: std.json.Cursor = turns
+    loop {
+        let turn = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        };
+        if cursor_kind(turn) != .Object { continue }
+        let id = match field_text(turn, "id") {
+            .Some(text) => text,
+            .None => { continue }
+        };
+        if id != turn_id { continue }
+        return field_number(turn, "startedAt")
+    }
+    .None
+}
+
+priv fn dispatched_classification(state: std.json.Cursor, now: f64) -> RecoveryClassificationOut {
+    let overdue = match recovery_dispatched_start(state) {
+        .Some(started) => started > 0.0 && now - started >= TURN_TIMEOUT_MS,
+        .None => false
+    };
+    let actions: Vec<str> = []
+    if overdue {
+        actions.push("retry")
+        actions.push("force_stop")
+        actions.push("abandon")
+    } else {
+        actions.push("retry")
+    }
+    RecoveryClassificationOut { kind: "dispatched", blockers: [], actions }
+}
+
+priv fn blocked_result(blockers: Vec<str>) -> RecoveryClassificationOut {
+    RecoveryClassificationOut { kind: "blocked", blockers: blockers.clone(), actions: [] }
+}
+
+priv fn phase_pre_dispatch(state: std.json.Cursor) -> bool {
+    match object_field(state, "phase") {
+        .None => true,
+        .Some(c) => match cursor_kind(c) {
+            .Null => true,
+            .Str => match cursor_text_value(c) {
+                .Some(text) => text == "idle" || text == "admitting",
+                .None => false
+            },
+            _ => false
+        }
+    }
+}
+
+priv fn phase_is_idle(state: std.json.Cursor) -> bool {
+    match object_field(state, "phase") {
+        .None => true,
+        .Some(c) => match cursor_kind(c) {
+            .Null => true,
+            .Str => match cursor_text_value(c) {
+                .Some(text) => text == "idle",
+                .None => false
+            },
+            _ => false
+        }
+    }
+}
+
+priv fn pending_nonempty(state: std.json.Cursor) -> bool {
+    field_collection_nonempty(state, "pending")
+}
+
+priv fn queue_nonempty(state: std.json.Cursor) -> bool {
+    field_collection_nonempty(state, "queue")
+}
+
+priv fn classification_without_reservation(state: std.json.Cursor, blockers: Vec<str>) -> RecoveryClassificationOut {
+    if blockers.len() > 0 { return blocked_result(blockers) }
+    if pending_nonempty(state) {
+        let actions: Vec<str> = ["abandon"]
+        return RecoveryClassificationOut { kind: "orphaned", blockers: blockers.clone(), actions }
+    }
+    RecoveryClassificationOut { kind: "none", blockers: blockers.clone(), actions: [] }
+}
+
+priv fn undispatched_classification(state: std.json.Cursor, blockers: Vec<str>) -> RecoveryClassificationOut {
+    if pending_nonempty(state) {
+        let actions: Vec<str> = ["abandon"]
+        return RecoveryClassificationOut { kind: "orphaned", blockers: blockers.clone(), actions }
+    }
+    let actions: Vec<str> = ["cancel_before_dispatch"]
+    RecoveryClassificationOut { kind: "undispatched", blockers: blockers.clone(), actions }
+}
+
+/// Classify only from persisted ownership and explicitly labelled cached fences.
+pub fn classify_recovery_cursor(root: std.json.Cursor, now: f64) -> RecoveryClassificationOut {
+    let input = if cursor_kind(root) == .Object { root } else { std.json.Cursor.new(b"{}") }
+    let state = match object_field(input, "state") {
+        .Some(c) => if cursor_kind(c) == .Object { c } else { std.json.Cursor.new(b"{}") },
+        .None => std.json.Cursor.new(b"{}")
+    };
+    let conversation_id = field_text(input, "conversationID")
+
+    let authority: Option<std.json.Cursor> = match object_field(input, "authority") {
+        .Some(c) => if cursor_truthy(c) && cursor_kind(c) == .Object { .Some(c) } else { .None },
+        .None => .None
+    };
+
+    let live = match object_field(input, "live") {
+        .Some(c) => if cursor_kind(c) == .Object { c } else { std.json.Cursor.new(b"{}") },
+        .None => std.json.Cursor.new(b"{}")
+    };
+
+    let blockers: Vec<str> = []
+
+    let reservation_field = object_field(state, "budgetReservation")
+    let reservation: Option<ReservationValue> = match reservation_field {
+        .Some(c) => valid_reservation_cursor(c),
+        .None => .None
+    };
+    if reservation_field is .Some(_) && reservation is .None {
+        blockers.push("local_reservation_malformed")
+    }
+    match reservation.clone() {
+        .Some(value) => {
+            if value.dispatched && value.date is .None {
+                blockers.push("dispatched_reservation_origin_date_missing")
+            }
+        },
+        .None => {}
+    }
+    match authority {
+        .Some(a) => {
+            if !same_optional_text(field_text(a, "conversationID"), conversation_id) {
+                blockers.push("settings_conversation_mismatch")
+            }
+        },
+        .None => blockers.push("settings_authority_unavailable")
+    }
+    if field_truthy(live, "admitting") || field_truthy(live, "pumping") {
+        blockers.push("live_local_operation")
+    }
+
+    let execution_field = object_field(state, "usageExecution")
+    let execution: Option<ExecutionValue> = match execution_field {
+        .Some(c) => valid_execution_cursor(c),
+        .None => .None
+    };
+    let cached_execution_malformed = execution_field is .Some(_) && execution is .None
+    let session_id = field_text(state, "sessionID")
+    let cached_execution_session_mismatch = match execution.clone() {
+        .Some(exec) => !same_optional_text(.Some(exec.session_id), session_id),
+        .None => false
+    }
+    let cached_execution_active = match execution.clone() {
+        .Some(exec) => {
+            same_optional_text(.Some(exec.session_id), session_id) &&
+                (exec.started_seq > exec.terminal_seq || exec.latest_step_seq > exec.terminal_seq)
+        },
+        .None => false
+    }
+
+    let reservation_value = match reservation {
+        .Some(value) => value,
+        .None => {
+            if match authority {
+                .Some(a) => field_array_nonempty(a, "holds"),
+                .None => false
+            } {
+                blockers.push("central_hold_without_local_owner")
+            }
+            if !phase_is_idle(state) || queue_nonempty(state) {
+                blockers.push("work_without_local_reservation")
+            }
+            match object_field(input, "scheduler") {
+                .Some(scheduler) => {
+                    if cursor_truthy(scheduler) {
+                        let extra = scheduler_evidence_blockers(scheduler, now)
+                        for i in 0..extra.len() { blockers.push(extra[i].clone()) }
+                        if field_truthy(scheduler, "sealed") {
+                            if authority is .None {
+                                blockers.push("settings_authority_unavailable")
+                            }
+                            match authority {
+                                .Some(a) => {
+                                    if !same_optional_text(field_text(a, "conversationID"), conversation_id) {
+                                        blockers.push("settings_conversation_mismatch")
+                                    }
+                                },
+                                .None => {}
+                            }
+                            let legacy_rows_nonempty = match authority {
+                                .Some(a) => field_array_nonempty(a, "legacyRows"),
+                                .None => false
+                            };
+                            if legacy_rows_nonempty { blockers.push("legacy_usage_rows_present") }
+                            let authority_blockers_nonempty = match authority {
+                                .Some(a) => field_array_nonempty(a, "blockers"),
+                                .None => false
+                            };
+                            if authority_blockers_nonempty { blockers.push("central_authority_blocked") }
+                            let jobs_zero = match field_number(scheduler, "activeJobs") {
+                                .Some(n) => n == 0.0,
+                                .None => false
+                            };
+                            if !jobs_zero { blockers.push("scheduler_jobs_active") }
+                            if field_truthy(scheduler, "pendingUpgrade") {
+                                blockers.push("runtime_upgrade_pending")
+                            }
+                            if cached_execution_malformed {
+                                blockers.push("cached_execution_malformed")
+                            } else {
+                                if cached_execution_session_mismatch {
+                                    blockers.push("cached_execution_session_mismatch")
+                                }
+                                if cached_execution_active {
+                                    blockers.push("cached_execution_unfinished")
+                                }
+                            }
+                            if blockers.len() > 0 { return blocked_result(blockers) }
+                            let actions: Vec<str> = ["retry"]
+                            return RecoveryClassificationOut { kind: "sealed_idle", blockers, actions }
+                        }
+                    }
+                },
+                .None => {}
+            }
+            return classification_without_reservation(state, blockers)
+        }
+    };
+
+    // A local reservation exists; reconcile central ownership and fences.
+    let matching_count: u64 = 0
+    let other_count: u64 = 0
+    let matching_origin_mismatch: bool = false
+    let has_legacy_hold: bool = false
+    let has_malformed_hold: bool = false
+    let holds: Option<std.json.Cursor> = match authority {
+        .Some(a) => object_field(a, "holds"),
+        .None => .None
+    };
+    match holds {
+        .Some(holds_cursor) => {
+            if cursor_kind(holds_cursor) == .Array {
+                let iter: std.json.Cursor = holds_cursor
+                loop {
+                    let hold = match (iter.next_elem() ?? .None) {
+                        .Some(v) => v,
+                        .None => break
+                    };
+                    let hold_conversation = field_text(hold, "conversationID")
+                    let hold_reservation = field_text(hold, "reservationID")
+                    let matching = same_optional_text(hold_conversation, conversation_id) &&
+                        same_optional_text(hold_reservation, .Some(reservation_value.reservation_id.clone()))
+                    if matching {
+                        matching_count += 1
+                        match reservation_value.date {
+                            .Some(date) => {
+                                if !strict_text_field_equals(hold, "date", date) {
+                                    matching_origin_mismatch = true
+                                }
+                            },
+                            .None => {}
+                        }
+                    } else {
+                        other_count += 1
+                    }
+                    if strict_text_field_equals(hold, "kind", "legacy-reservation") {
+                        has_legacy_hold = true
+                    }
+                    let invalid_fields_nonempty = field_array_nonempty(hold, "invalidFields")
+                    if invalid_fields_nonempty || !field_truthy(hold, "conversationID") ||
+                        !field_truthy(hold, "reservationID") {
+                        has_malformed_hold = true
+                    }
+                }
+            }
+        },
+        .None => {}
+    }
+    if other_count > 0 { blockers.push("central_ownership_mismatch") }
+    if matching_count > 1 { blockers.push("duplicate_central_owner") }
+    if matching_origin_mismatch { blockers.push("central_origin_date_mismatch") }
+    if has_legacy_hold { blockers.push("legacy_hold") }
+    if has_malformed_hold { blockers.push("central_hold_malformed") }
+
+    let retirement: Option<std.json.Cursor> = match authority {
+        .Some(a) => match object_field(a, "retirement") {
+            .Some(c) => if cursor_truthy(c) { .Some(c) } else { .None },
+            .None => .None
+        },
+        .None => .None
+    };
+    match retirement {
+        .Some(ret) => {
+            let owner_ok = same_optional_text(field_text(ret, "conversationID"), conversation_id) &&
+                same_optional_text(field_text(ret, "reservationID"), .Some(reservation_value.reservation_id.clone()))
+            if !owner_ok { blockers.push("retirement_owner_mismatch") }
+            match reservation_value.date {
+                .Some(date) => {
+                    if object_field(ret, "date") is .Some(_) &&
+                        !strict_text_field_equals(ret, "date", date) {
+                        blockers.push("retirement_origin_date_mismatch")
+                    }
+                },
+                .None => {}
+            }
+            if matching_count > 0 { blockers.push("retirement_still_has_central_hold") }
+        },
+        .None => {}
+    }
+
+    if reservation_value.dispatched {
+        if !field_truthy(state, "sessionID") {
+            blockers.push("dispatched_session_missing")
+        }
+        match retirement {
+            .Some(ret) => {
+                if strict_text_field_equals(ret, "reason", "cancelled_before_dispatch") {
+                    blockers.push("dispatched_owner_was_cancelled")
+                }
+            },
+            .None => {}
+        }
+        if blockers.len() > 0 { return blocked_result(blockers) }
+        return dispatched_classification(state, now)
+    }
+
+    if queue_nonempty(state) { blockers.push("queued_work_present") }
+    if cached_execution_malformed { blockers.push("cached_execution_malformed") }
+    if cached_execution_session_mismatch { blockers.push("cached_execution_session_mismatch") }
+    if cached_execution_active { blockers.push("cached_execution_unfinished") }
+    if !phase_pre_dispatch(state) { blockers.push("phase_not_pre_dispatch") }
+    if blockers.len() > 0 { return blocked_result(blockers) }
+    return undispatched_classification(state, blockers)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot payload and digest
+
+priv fn authority_snapshot_json(input: std.json.Cursor) -> str {
+    let authority = match object_field(input, "authority") {
+        .Some(c) => if cursor_truthy(c) && cursor_kind(c) == .Object { c } else { return "null" },
+        .None => return "null"
+    };
+    let out: str = "{"
+    match object_field(authority, "conversationID") {
+        .Some(c) => { out = with_member(out, "conversationID", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    match object_field(authority, "snapshotID") {
+        .Some(c) => { out = with_member(out, "snapshotID", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    match object_field(authority, "holds") {
+        .Some(c) => { out = with_member(out, "holds", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    match object_field(authority, "legacyRows") {
+        .Some(c) => { out = with_member(out, "legacyRows", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    match object_field(authority, "blockers") {
+        .Some(c) => { out = with_member(out, "blockers", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    out = with_member(out, "retirement", raw_or_null_field(authority, "retirement"))
+    out.push("}")
+    out
+}
+
+/// Hash the exact local/authority/live evidence used for a recovery decision.
+/// Returns the canonical JSON text the SHA-256 digest is taken over.
+pub fn recovery_snapshot_payload_cursor(root: std.json.Cursor) -> str {
+    let input = if cursor_kind(root) == .Object { root } else { std.json.Cursor.new(b"{}") }
+    let state = match object_field(input, "state") {
+        .Some(c) => if cursor_kind(c) == .Object { c } else { std.json.Cursor.new(b"{}") },
+        .None => std.json.Cursor.new(b"{}")
+    };
+    let out: str = "{"
+    match object_field(input, "conversationID") {
+        .Some(c) => { out = with_member(out, "conversationID", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    let local: str = "{"
+    local = with_member(local, "phase", raw_or_text_field(state, "phase", "idle"))
+    local = with_member(local, "sessionID", raw_or_null_field(state, "sessionID"))
+    local = with_member(local, "reservation", raw_or_null_field(state, "budgetReservation"))
+    local = with_member(local, "queue", recovery_queue_summary_json(recovery_queue_summary_cursor(state)))
+    local = with_member(local, "usageCursor", raw_or_null_field(state, "usageCursor"))
+    local = with_member(local, "usageTerminal", raw_or_null_field(state, "usageTerminal"))
+    local = with_member(local, "usageExecution", raw_or_null_field(state, "usageExecution"))
+    local = with_member(local, "usageError", raw_or_null_field(state, "usageError"))
+    local = with_member(local, "settlementError", raw_or_null_field(state, "settlementError"))
+    local = with_member(local, "lastTurnError", raw_or_null_field(state, "lastTurnError"))
+    local.push("}")
+    out = with_member(out, "local", local)
+    out = with_member(out, "authority", authority_snapshot_json(input))
+    match object_field(input, "live") {
+        .Some(c) => { out = with_member(out, "live", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    match object_field(input, "scheduler") {
+        .Some(c) => { out = with_member(out, "scheduler", cursor_raw_text(c) ?? "null") },
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+pub fn recovery_snapshot_id_text(payload: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(payload))
+    std.enc.hex_32(digest)
+}
+
+pub fn recovery_snapshot_id_cursor(root: std.json.Cursor) -> str {
+    let payload = recovery_snapshot_payload_cursor(root)
+    recovery_snapshot_id_text(payload)
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports
+
+pub fn is_recovery_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let valid = is_recovery_action_cursor(root)
+    write_text(if valid { "true" } else { "false" }, mut out)
+}
+
+pub fn recovery_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let result: RecoveryRequestEnvelope = match recovery_request_cursor(root) {
+        .Some(value) => RecoveryRequestEnvelope {
+            ok: true,
+            code: "",
+            message: "",
+            value: .Some(value),
+        },
+        .None => RecoveryRequestEnvelope {
+            ok: false,
+            code: INVALID_RECOVERY_REQUEST.clone(),
+            message: RECOVERY_REQUEST_ERROR.clone(),
+            value: .None,
+        }
+    };
+    write_text(std.json.encode<RecoveryRequestEnvelope>(result), mut out)
+}
+
+pub fn recovery_queue_summary_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let summary = recovery_queue_summary_cursor(root)
+    write_text(recovery_queue_summary_json(summary), mut out)
+}
+
+pub fn classify_recovery_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    let now: f64 = field_number(root, "now") ?? 0.0
+    let result = classify_recovery_cursor(root, now)
+    write_text(std.json.encode<RecoveryClassificationOut>(result), mut out)
+}
+
+pub fn recovery_snapshot_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    write_text(recovery_snapshot_payload_cursor(root), mut out)
+}
+
+pub fn recovery_snapshot_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    write_text(recovery_snapshot_id_cursor(root), mut out)
+}
+
+@export("is_recovery_action")
+pub fn wasm_is_recovery_action(input: [u8], mut out: [u8]) -> i32 {
+    is_recovery_action_abi(input, mut out)
+}
+
+@export("recovery_request")
+pub fn wasm_recovery_request(input: [u8], mut out: [u8]) -> i32 {
+    recovery_request_abi(input, mut out)
+}
+
+@export("recovery_queue_summary")
+pub fn wasm_recovery_queue_summary(input: [u8], mut out: [u8]) -> i32 {
+    recovery_queue_summary_abi(input, mut out)
+}
+
+@export("classify_recovery")
+pub fn wasm_classify_recovery(input: [u8], mut out: [u8]) -> i32 {
+    classify_recovery_abi(input, mut out)
+}
+
+@export("recovery_snapshot_payload")
+pub fn wasm_recovery_snapshot_payload(input: [u8], mut out: [u8]) -> i32 {
+    recovery_snapshot_payload_abi(input, mut out)
+}
+
+@export("recovery_snapshot_id")
+pub fn wasm_recovery_snapshot_id(input: [u8], mut out: [u8]) -> i32 {
+    recovery_snapshot_id_abi(input, mut out)
+}

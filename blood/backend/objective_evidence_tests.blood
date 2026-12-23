@@ -1,0 +1,642 @@
+namespace aboiteau.backend
+
+// Blood tests for the objective evidence assessment (src/objective-evidence.ts).
+
+priv fn oe_rev(id: str, revision: str) -> ObjectiveEvidenceRevision {
+    ObjectiveEvidenceRevision { id: id.clone(), revision: revision.clone() }
+}
+
+priv fn oe_out(id: str, revision: str) -> ObjectiveEvidenceFact {
+    ObjectiveEvidenceFact { id: id.clone(), kind: "output", revision: .Some(revision.clone()) }
+}
+
+priv fn oe_in(id: str, revision: str) -> ObjectiveEvidenceFact {
+    ObjectiveEvidenceFact { id: id.clone(), kind: "input", revision: .Some(revision.clone()) }
+}
+
+priv fn oe_in_null(id: str) -> ObjectiveEvidenceFact {
+    ObjectiveEvidenceFact { id: id.clone(), kind: "input", revision: .None }
+}
+
+priv fn oe_receipt(id: str, target: str, built: Vec<ObjectiveEvidenceRevision>, source: str) -> ObjectiveEvidenceReceipt {
+    ObjectiveEvidenceReceipt {
+        id: id.clone(),
+        output: oe_rev(target, "v1"),
+        builtFrom: built.clone(),
+        source: source.clone(),
+    }
+}
+
+priv fn oe_report(facts: Vec<ObjectiveEvidenceFact>, history: Vec<ObjectiveEvidenceReceipt>) -> ObjectiveEvidenceReport {
+    assess_objective_evidence_value(ObjectiveEvidenceSnapshot { facts: facts.clone(), history: history.clone() })
+}
+
+priv fn oe_inspect(report: ObjectiveEvidenceReport, id: str) -> ObjectiveEvidenceOutput {
+    for i in 0..report.outputs.len() {
+        if report.outputs[i].id == id { return report.outputs[i].clone() }
+    }
+    assert false
+    ObjectiveEvidenceOutput {
+        id: "",
+        revision: "",
+        receiptID: .None,
+        source: "",
+        status: "",
+        reason: "",
+        path: [],
+        causeReceiptID: .None,
+        expectedRevision: .None,
+        actualRevision: .None,
+    }
+}
+
+priv fn oe_snapshot(facts: str, history: str) -> str {
+    "{\"facts\":${facts},\"history\":${history}}"
+}
+
+priv fn oe_invalid_text(text: str) -> bool {
+    let result = assess_objective_evidence_text(std.bytes.of_str(text))
+    !result.ok && result.error == OBJECTIVE_EVIDENCE_INVALID && result.report.is_none()
+}
+
+priv fn oe_base_facts() -> Vec<ObjectiveEvidenceFact> {
+    [oe_in("policy.json", "v2"), oe_out("consumer.ts", "v1"), oe_out("integration", "v1")]
+}
+
+priv fn oe_proof() -> ObjectiveEvidenceReceipt {
+    oe_receipt("original", "consumer.ts", [oe_rev("policy.json", "v1")], "verified")
+}
+
+priv fn oe_combined() -> ObjectiveEvidenceReceipt {
+    oe_receipt("combined", "integration", [oe_rev("consumer.ts", "v1")], "verified")
+}
+
+priv fn oe_refreshed() -> ObjectiveEvidenceReceipt {
+    oe_receipt("recheck", "consumer.ts", [oe_rev("policy.json", "v2")], "verified")
+}
+
+test "objective_evidence contradicts a declared dependency and propagates to consumers" {
+    let facts = oe_base_facts()
+    let history: Vec<ObjectiveEvidenceReceipt> = [
+        oe_receipt("original", "consumer.ts", [oe_rev("policy.json", "v1")], "declared"),
+        oe_combined(),
+    ]
+    let report = oe_report(facts, history)
+    let consumer = oe_inspect(report, "consumer.ts")
+    assert consumer.status == "stale"
+    assert consumer.source == "declared"
+    assert consumer.reason == "input_changed"
+    assert consumer.path.len() == 2 && consumer.path[0] == "consumer.ts" && consumer.path[1] == "policy.json"
+    assert consumer.expectedRevision == .Some("v1")
+    assert consumer.actualRevision == .Some("v2")
+    assert consumer.receiptID == .Some("original")
+    assert consumer.causeReceiptID == .Some("original")
+    let integration = oe_inspect(report, "integration")
+    assert integration.status == "stale"
+    assert integration.source == "verified"
+    assert integration.reason == "input_changed"
+    assert integration.path.len() == 3 && integration.path[0] == "integration" &&
+        integration.path[1] == "consumer.ts" && integration.path[2] == "policy.json"
+    assert integration.receiptID == .Some("combined")
+    assert integration.causeReceiptID == .Some("original")
+    assert integration.expectedRevision == .Some("v1")
+    assert integration.actualRevision == .Some("v2")
+}
+
+test "objective_evidence recheck refreshes and preserves history" {
+    let facts = oe_base_facts()
+    let proof = oe_proof()
+    let combined = oe_combined()
+    let refreshed = oe_refreshed()
+    let before = oe_report(facts, [proof.clone(), combined.clone()])
+    assert before.outputs.len() == 2
+    assert before.outputs[0].status == "stale" && before.outputs[1].status == "stale"
+
+    let history: Vec<ObjectiveEvidenceReceipt> = [
+        proof.clone(),
+        combined.clone(),
+        oe_receipt("copy", "consumer.ts", [], "declared"),
+    ]
+    let copied = oe_inspect(oe_report(facts, history), "consumer.ts")
+    assert copied.status == "stale"
+    assert copied.receiptID == .Some("copy")
+    assert copied.causeReceiptID == .Some("original")
+
+    history.push(refreshed.clone())
+    let after = oe_report(facts, history)
+    assert after.schemaVersion == 1
+    assert after.history == history
+    assert after.outputs.len() == 2
+    assert after.outputs[0].id == "consumer.ts" && after.outputs[0].revision == "v1" &&
+        after.outputs[0].status == "current" && after.outputs[0].path.len() == 0
+    assert after.outputs[1].id == "integration" && after.outputs[1].revision == "v1" &&
+        after.outputs[1].status == "current" && after.outputs[1].path.len() == 0
+    assert before.outputs[0].status == "stale" && before.outputs[1].status == "stale"
+
+    let encoded = std.json.encode<ObjectiveEvidenceReport>(before.clone())
+    let decoded: ObjectiveEvidenceReport = try {
+        std.json.decode_bytes<ObjectiveEvidenceReport>(std.bytes.of_str(encoded))?
+    } catch {
+        std.json.Bad { .. } => { assert false; return }
+    }
+    assert decoded == before
+}
+
+test "objective_evidence changed output needs its own evidence and keeps consumers stale" {
+    let next_facts: Vec<ObjectiveEvidenceFact> = [
+        oe_in("policy.json", "v2"),
+        oe_out("consumer.ts", "v2"),
+        oe_out("integration", "v1"),
+    ]
+    let refreshed = oe_refreshed()
+    let combined = oe_combined()
+    let snapshot_history: Vec<ObjectiveEvidenceReceipt> = [refreshed.clone(), combined.clone()]
+    let snapshot = oe_report(next_facts, snapshot_history)
+    let consumer = oe_inspect(snapshot, "consumer.ts")
+    assert consumer.status == "unknown" && consumer.reason == "output_changed"
+    assert consumer.path.len() == 1 && consumer.path[0] == "consumer.ts"
+    assert consumer.expectedRevision == .Some("v1") && consumer.actualRevision == .Some("v2")
+    assert consumer.receiptID == .Some("recheck") && consumer.source == "verified"
+    let integration = oe_inspect(snapshot, "integration")
+    assert integration.status == "stale"
+    assert integration.path.len() == 2 && integration.path[0] == "integration" && integration.path[1] == "consumer.ts"
+    assert integration.expectedRevision == .Some("v1") && integration.actualRevision == .Some("v2")
+
+    let now = ObjectiveEvidenceReceipt {
+        id: "proof-v2",
+        output: oe_rev("consumer.ts", "v2"),
+        builtFrom: [oe_rev("policy.json", "v2")],
+        source: "verified",
+    }
+    let next_history = snapshot_history.clone()
+    next_history.push(now.clone())
+    assert oe_inspect(oe_report(next_facts, next_history), "integration").status == "stale"
+    let original_facts = oe_base_facts()
+    assert oe_inspect(oe_report(original_facts, next_history), "consumer.ts").status == "unknown"
+}
+
+test "objective_evidence distinguishes gaps, missing inputs and uncovered outputs" {
+    let base_facts: Vec<ObjectiveEvidenceFact> = [oe_out("consumer.ts", "v1"), oe_out("integration", "v1")]
+    let proof = oe_proof()
+    let combined = oe_combined()
+    let gaps = oe_report(base_facts, [proof.clone(), combined.clone()])
+    let integration = oe_inspect(gaps, "integration")
+    assert integration.status == "unknown" && integration.reason == "input_uncovered"
+    assert integration.path.len() == 3 && integration.path[0] == "integration" &&
+        integration.path[1] == "consumer.ts" && integration.path[2] == "policy.json"
+    assert integration.expectedRevision == .Some("v1") && integration.actualRevision == .None
+    assert integration.causeReceiptID == .Some("original")
+    let consumer_gap = oe_inspect(gaps, "consumer.ts")
+    assert consumer_gap.status == "unknown" && consumer_gap.reason == "input_uncovered"
+    assert consumer_gap.causeReceiptID == .Some("original")
+
+    let missing_facts = base_facts.clone()
+    missing_facts.push(oe_in_null("policy.json"))
+    let missing = oe_report(missing_facts, [proof.clone(), combined.clone()])
+    let consumer_missing = oe_inspect(missing, "consumer.ts")
+    assert consumer_missing.status == "stale" && consumer_missing.reason == "input_missing"
+    assert consumer_missing.expectedRevision == .Some("v1") && consumer_missing.actualRevision == .None
+    let integration_missing = oe_inspect(missing, "integration")
+    assert integration_missing.status == "stale" && integration_missing.reason == "input_missing"
+    assert integration_missing.path.len() == 3
+
+    let uncovered = oe_report(base_facts, [combined])
+    let consumer_uncovered = oe_inspect(uncovered, "consumer.ts")
+    assert consumer_uncovered.status == "unknown" && consumer_uncovered.reason == "output_uncovered"
+    assert consumer_uncovered.path.len() == 1 && consumer_uncovered.path[0] == "consumer.ts"
+    assert consumer_uncovered.receiptID == .None && consumer_uncovered.source == "unknown"
+    assert oe_inspect(uncovered, "integration").status == "unknown"
+}
+
+test "objective_evidence observations and declarations never certify" {
+    let facts = oe_base_facts()
+    let combined = oe_combined()
+    let sources: Vec<str> = ["unknown", "observed", "declared"]
+    for source in sources {
+        let record = oe_receipt("recheck", "consumer.ts", [oe_rev("policy.json", "v2")], source)
+        let report = oe_report(facts, [record.clone(), combined.clone()])
+        let consumer = oe_inspect(report, "consumer.ts")
+        assert consumer.source == source
+        assert consumer.status == "unknown" && consumer.reason == "unverified"
+        assert consumer.receiptID == .Some("recheck")
+        let integration = oe_inspect(report, "integration")
+        assert integration.status == "unknown"
+        assert integration.causeReceiptID == .Some("recheck")
+        assert integration.path.len() == 2 && integration.path[0] == "integration" &&
+            integration.path[1] == "consumer.ts"
+    }
+}
+
+test "objective_evidence uses shortest deterministic causes across cycles" {
+    let facts: Vec<ObjectiveEvidenceFact> = [
+        oe_in("changed", "v2"),
+        oe_out("a", "v1"),
+        oe_out("b", "v1"),
+        oe_out("c", "v1"),
+        oe_out("d", "v1"),
+    ]
+    let history: Vec<ObjectiveEvidenceReceipt> = [
+        oe_receipt("1", "a", [oe_rev("changed", "v1"), oe_rev("d", "v1")], "verified"),
+        oe_receipt("2", "b", [oe_rev("a", "v1")], "verified"),
+        oe_receipt("3", "c", [oe_rev("a", "v1"), oe_rev("b", "v1"), oe_rev("gap", "v1")], "verified"),
+        oe_receipt("4", "d", [oe_rev("c", "v1"), oe_rev("b", "v1")], "verified"),
+    ]
+    let first = oe_report(facts, history)
+
+    let reversed_facts: Vec<ObjectiveEvidenceFact> = []
+    for i in 0..facts.len() {
+        reversed_facts.push(facts[facts.len() - 1 - i].clone())
+    }
+    let reversed_history: Vec<ObjectiveEvidenceReceipt> = []
+    for entry in history {
+        let built: Vec<ObjectiveEvidenceRevision> = []
+        for j in 0..entry.builtFrom.len() {
+            built.push(entry.builtFrom[entry.builtFrom.len() - 1 - j].clone())
+        }
+        reversed_history.push(ObjectiveEvidenceReceipt {
+            id: entry.id.clone(),
+            output: entry.output.clone(),
+            builtFrom: built,
+            source: entry.source.clone(),
+        })
+    }
+    let second = oe_report(reversed_facts, reversed_history)
+    assert first.outputs == second.outputs
+    assert first.outputs.len() == 4
+    let a = oe_inspect(first, "a")
+    let b = oe_inspect(first, "b")
+    let c = oe_inspect(first, "c")
+    let d = oe_inspect(first, "d")
+    assert a.path.len() == 2 && a.path[0] == "a" && a.path[1] == "changed"
+    assert b.path.len() == 3 && b.path[0] == "b" && b.path[1] == "a" && b.path[2] == "changed"
+    assert c.path.len() == 3 && c.path[0] == "c" && c.path[1] == "a" && c.path[2] == "changed"
+    assert d.path.len() == 4 && d.path[0] == "d" && d.path[1] == "b" &&
+        d.path[2] == "a" && d.path[3] == "changed"
+    assert a.status == "stale" && b.status == "stale" && c.status == "stale" && d.status == "stale"
+}
+
+test "objective_evidence chooses the closest unknown over an earlier longer gap" {
+    let graph: Vec<ObjectiveEvidenceFact> = [oe_out("a", "v1"), oe_out("b", "v1"), oe_out("z", "v1")]
+    let history: Vec<ObjectiveEvidenceReceipt> = [
+        oe_receipt("a1", "a", [oe_rev("unobserved", "v1")], "verified"),
+        oe_receipt("z1", "z", [oe_rev("a", "v1"), oe_rev("b", "v1")], "verified"),
+    ]
+    let report = oe_report(graph, history)
+    let z = oe_inspect(report, "z")
+    assert z.status == "unknown" && z.reason == "output_uncovered"
+    assert z.path.len() == 2 && z.path[0] == "z" && z.path[1] == "b"
+    let a = oe_inspect(report, "a")
+    assert a.path.len() == 2 && a.path[0] == "a" && a.path[1] == "unobserved"
+    let b = oe_inspect(report, "b")
+    assert b.status == "unknown" && b.reason == "output_uncovered"
+    assert b.path.len() == 1 && b.path[0] == "b"
+}
+
+test "objective_evidence does not fabricate stale revisions in a clean cycle" {
+    let cycle: Vec<ObjectiveEvidenceFact> = [oe_out("a", "v1"), oe_out("b", "v1")]
+    let a1 = oe_receipt("a1", "a", [oe_rev("b", "v1")], "verified")
+    let b1 = oe_receipt("b1", "b", [oe_rev("a", "v1")], "verified")
+    let both = oe_report(cycle, [a1.clone(), b1.clone()])
+    assert both.outputs.len() == 2
+    assert both.outputs[0].status == "current" && both.outputs[1].status == "current"
+    assert both.outputs[0].path.len() == 0 && both.outputs[1].path.len() == 0
+    let partial = oe_report(cycle, [a1])
+    let a = oe_inspect(partial, "a")
+    assert a.status == "unknown" && a.reason == "output_uncovered"
+    assert a.path.len() == 2 && a.path[0] == "a" && a.path[1] == "b"
+}
+
+test "objective_evidence walks a maximum-size cyclic chain without repeating a node" {
+    let count = OBJECTIVE_EVIDENCE_LIMIT_FACTS - 1
+    let facts: Vec<ObjectiveEvidenceFact> = [oe_in("root", "v2")]
+    let history: Vec<ObjectiveEvidenceReceipt> = []
+    for i in 0..count {
+        let id = format_number(i.to_f64())
+        facts.push(oe_out(id, "v1"))
+        let dependencies: Vec<ObjectiveEvidenceRevision> = []
+        if i == 0 {
+            dependencies.push(oe_rev("root", "v1"))
+            dependencies.push(oe_rev(format_number((count - 1).to_f64()), "v1"))
+        } else {
+            dependencies.push(oe_rev(format_number((i - 1).to_f64()), "v1"))
+        }
+        history.push(oe_receipt("e${id}", id, dependencies, "verified"))
+    }
+    assert facts.len() == 128
+    assert history.len() == 127
+    let report = oe_report(facts, history)
+    let end = oe_inspect(report, format_number((count - 1).to_f64()))
+    assert end.status == "stale"
+    assert end.reason == "input_changed"
+    assert end.path.len() == count + 1
+    assert end.path[0] == format_number((count - 1).to_f64())
+    assert end.path[count] == "root"
+    for i in 0..end.path.len() {
+        for j in (i + 1)..end.path.len() {
+            assert end.path[i] != end.path[j]
+        }
+    }
+}
+
+test "objective_evidence does not alias caller history or facts" {
+    let facts = oe_base_facts()
+    let history: Vec<ObjectiveEvidenceReceipt> = [oe_proof(), oe_combined()]
+    let report = oe_report(facts, history)
+    facts.clear()
+    history.clear()
+    assert report.facts.len() == 3
+    assert report.history.len() == 2
+    assert report.history[0].id == "original" && report.history[1].id == "combined"
+    assert report.history[0].builtFrom.len() == 1 && report.history[0].builtFrom[0].id == "policy.json"
+}
+
+test "objective_evidence report echoes sorted facts, caller history and exact output shape" {
+    let input = "{\"schemaVersion\":1,\"extra\":true,\"facts\":[{\"id\":\"consumer.ts\",\"kind\":\"output\",\"revision\":\"v1\",\"extra\":1},{\"id\":\"policy.json\",\"kind\":\"input\",\"revision\":null},{\"id\":\"integration\",\"kind\":\"output\",\"revision\":\"v1\"}],\"history\":[{\"id\":\"combined\",\"output\":{\"id\":\"integration\",\"revision\":\"v1\"},\"builtFrom\":[{\"id\":\"consumer.ts\",\"revision\":\"v1\",\"extra\":2}],\"source\":\"verified\",\"extra\":3}]}"
+    let result = assess_objective_evidence_text(std.bytes.of_str(input))
+    assert result.ok && result.error == ""
+    let report = match result.report.clone() {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert report.facts.len() == 3
+    assert report.facts[0].id == "consumer.ts" && report.facts[1].id == "integration" && report.facts[2].id == "policy.json"
+    assert report.facts[2].revision == .None
+    assert report.history.len() == 1 && report.history[0].id == "combined"
+    assert report.outputs.len() == 2
+    let encoded = std.json.encode<ObjectiveEvidenceAssessOut>(result)
+    assert encoded == "{\"ok\":true,\"error\":\"\",\"report\":{\"schemaVersion\":1,\"facts\":[{\"id\":\"consumer.ts\",\"kind\":\"output\",\"revision\":\"v1\"},{\"id\":\"integration\",\"kind\":\"output\",\"revision\":\"v1\"},{\"id\":\"policy.json\",\"kind\":\"input\",\"revision\":null}],\"history\":[{\"id\":\"combined\",\"output\":{\"id\":\"integration\",\"revision\":\"v1\"},\"builtFrom\":[{\"id\":\"consumer.ts\",\"revision\":\"v1\"}],\"source\":\"verified\"}],\"outputs\":[{\"id\":\"consumer.ts\",\"revision\":\"v1\",\"receiptID\":null,\"source\":\"unknown\",\"status\":\"unknown\",\"reason\":\"output_uncovered\",\"path\":[\"consumer.ts\"],\"causeReceiptID\":null,\"expectedRevision\":null,\"actualRevision\":null},{\"id\":\"integration\",\"revision\":\"v1\",\"receiptID\":\"combined\",\"source\":\"verified\",\"status\":\"unknown\",\"reason\":\"output_uncovered\",\"path\":[\"integration\",\"consumer.ts\"],\"causeReceiptID\":null,\"expectedRevision\":null,\"actualRevision\":null}]}}"
+}
+
+test "objective_evidence validates identifiers and snapshot shapes" {
+    let absent = assess_objective_evidence_text(std.bytes.of_str(r#"{"facts":[{"id":"x","kind":"input","revision":null}],"history":[]}"#))
+    assert absent.ok
+    let absent_report = match absent.report {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert absent_report.facts.len() == 1 && absent_report.facts[0].revision == .None
+
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"input"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"output","revision":null}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"schemaVersion":2,"facts":[],"history":[]}"#)
+    assert oe_invalid_text(r#"{"schemaVersion":null,"facts":[],"history":[]}"#)
+    assert oe_invalid_text(r#"{"schemaVersion":"1","facts":[],"history":[]}"#)
+    assert oe_invalid_text(r#"{"schemaVersion":1.5,"facts":[],"history":[]}"#)
+    assert oe_invalid_text(r#"{"schemaVersion":true,"facts":[],"history":[]}"#)
+    assert assess_objective_evidence_text(std.bytes.of_str(r#"{"schemaVersion":1,"facts":[],"history":[]}"#)).ok
+
+    assert oe_invalid_text("[]")
+    assert oe_invalid_text("null")
+    assert oe_invalid_text("\"x\"")
+    assert oe_invalid_text("1")
+    assert oe_invalid_text("{}")
+    assert oe_invalid_text(r#"{"facts":[]}"#)
+    assert oe_invalid_text(r#"{"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":null,"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":{},"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[],"history":null}"#)
+    assert oe_invalid_text(r#"{"facts":[],"history":{}}"#)
+    assert oe_invalid_text(r#"{"facts":[null],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":["x"],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[[]],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"other","revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":null,"revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"input","revision":1}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"input","revision":true}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x","kind":"input","revision":{}}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":null,"kind":"input","revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":1,"kind":"input","revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"","kind":"input","revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":" x","kind":"input","revision":"v1"}],"history":[]}"#)
+    assert oe_invalid_text(r#"{"facts":[{"id":"x ","kind":"input","revision":"v1"}],"history":[]}"#)
+
+    let nbsp_id = std.json.encode<str>("x\u{00A0}")
+    assert oe_invalid_text("{\"facts\":[{\"id\":${nbsp_id},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")
+    let control_id = std.json.encode<str>("x\u{0}")
+    assert oe_invalid_text("{\"facts\":[{\"id\":${control_id},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")
+    let format_id = std.json.encode<str>("x\u{200B}")
+    assert oe_invalid_text("{\"facts\":[{\"id\":${format_id},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")
+    let spaced_id = std.json.encode<str>("a b")
+    assert assess_objective_evidence_text(std.bytes.of_str("{\"facts\":[{\"id\":${spaced_id},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")).ok
+
+    let id256 = "a".repeat(256)
+    let id256_json = std.json.encode<str>(id256)
+    assert assess_objective_evidence_text(std.bytes.of_str("{\"facts\":[{\"id\":${id256_json},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")).ok
+    let id257 = "a".repeat(257)
+    let id257_json = std.json.encode<str>(id257)
+    assert oe_invalid_text("{\"facts\":[{\"id\":${id257_json},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")
+    let emoji256 = "😀".repeat(128)
+    assert utf16_length(emoji256) == 256
+    let emoji256_json = std.json.encode<str>(emoji256)
+    assert assess_objective_evidence_text(std.bytes.of_str("{\"facts\":[{\"id\":${emoji256_json},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")).ok
+    let emoji258 = "😀".repeat(129)
+    assert utf16_length(emoji258) == 258
+    let emoji258_json = std.json.encode<str>(emoji258)
+    assert oe_invalid_text("{\"facts\":[{\"id\":${emoji258_json},\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}")
+}
+
+test "objective_evidence rejects invalid, ambiguous or oversized graphs as a whole" {
+    let policy = r#"{"id":"policy.json","kind":"input","revision":"v2"}"#
+    let consumer = r#"{"id":"consumer.ts","kind":"output","revision":"v1"}"#
+    let integration = r#"{"id":"integration","kind":"output","revision":"v1"}"#
+    let facts = "[${policy},${consumer},${integration}]"
+    let proof = r#"{"id":"original","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":[{"id":"policy.json","revision":"v1"}],"source":"verified"}"#
+
+    assert oe_invalid_text(oe_snapshot("[${policy},${consumer},${integration},${policy}]", "[${proof}]"))
+    assert oe_invalid_text(oe_snapshot(facts, "[${proof},${proof}]"))
+    assert oe_invalid_text(oe_snapshot(facts, r#"[{"id":"dup","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":[{"id":"x","revision":"v1"},{"id":"x","revision":"v2"}],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot(facts, r#"[{"id":"original","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":[],"source":"passed"}]"#))
+    assert oe_invalid_text(oe_snapshot(facts, r#"[{"id":"original","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":null,"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot(facts, r#"[{"id":"original","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":[{"id":"policy.json"}],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot(facts, r#"[{"id":"control\u0000","output":{"id":"consumer.ts","revision":"v1"},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot(r#"[{"id":"consumer.ts","kind":"output","revision":""}]"#, "[${proof}]"))
+    assert oe_invalid_text(oe_snapshot(r#"[{"id":"a","kind":"output","revision":null}]"#, "[]"))
+
+    let many_facts: str = ""
+    for i in 0..(OBJECTIVE_EVIDENCE_LIMIT_FACTS + 1) {
+        if i > 0 { many_facts.push(",") }
+        let id = format_number(i.to_f64())
+        many_facts.push("{\"id\":\"${id}\",\"kind\":\"output\",\"revision\":\"v1\"}")
+    }
+    assert oe_invalid_text(oe_snapshot("[${many_facts}]", "[]"))
+
+    let many_history: str = ""
+    for i in 0..(OBJECTIVE_EVIDENCE_LIMIT_HISTORY + 1) {
+        if i > 0 { many_history.push(",") }
+        let id = format_number(i.to_f64())
+        many_history.push("{\"id\":\"${id}\",\"output\":{\"id\":\"consumer.ts\",\"revision\":\"v1\"},\"builtFrom\":[],\"source\":\"verified\"}")
+    }
+    assert oe_invalid_text(oe_snapshot("[]", "[${many_history}]"))
+
+    let many_inputs: str = ""
+    for i in 0..(OBJECTIVE_EVIDENCE_LIMIT_INPUTS + 1) {
+        if i > 0 { many_inputs.push(",") }
+        let id = format_number(i.to_f64())
+        many_inputs.push("{\"id\":\"i${id}\",\"revision\":\"v1\"}")
+    }
+    assert oe_invalid_text(oe_snapshot("[]", "[{\"id\":\"r\",\"output\":{\"id\":\"o\",\"revision\":\"v1\"},\"builtFrom\":[${many_inputs}],\"source\":\"verified\"}]"))
+}
+
+test "objective_evidence validates receipt and revision shapes" {
+    let source = r#"{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":[],"source":"verified"}"#
+    assert assess_objective_evidence_text(std.bytes.of_str(oe_snapshot("[]", "[${source}]"))).ok
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"output":{"id":"o","revision":"v1"},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"","output":{"id":"o","revision":"v1"},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":[],"source":null}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":[],"source":1}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":null,"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":"o","builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o"},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":null},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":""},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"","revision":"v1"},"builtFrom":[],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":"[]","source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":[null],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":["x"],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[{"id":"r","output":{"id":"o","revision":"v1"},"builtFrom":[{"id":"x"}],"source":"verified"}]"#))
+    assert oe_invalid_text(oe_snapshot("[]", r#"[null]"#))
+}
+
+test "objective_evidence rejects malformed JSON in text and ABI paths" {
+    assert oe_invalid_text("")
+    assert oe_invalid_text("{")
+    assert oe_invalid_text("{\"facts\":[],\"history\":[]")
+    assert oe_invalid_text("{\"facts\":[],\"history\":[]} trailing")
+
+    let out: [u8; 4096] = [0; 4096]
+    assert assess_objective_evidence_abi(b"{", mut out) == -2
+    assert assess_objective_evidence_abi(b"", mut out) == -2
+    assert assess_objective_evidence_abi(b"{\"facts\":[],\"history\":[]} trailing", mut out) == -2
+
+    let invalid = assess_objective_evidence_abi(b"{\"schemaVersion\":2,\"facts\":[],\"history\":[]}", mut out)
+    assert invalid > 0
+    let invalid_text = std.text.from_utf8_slice(out[0..invalid.to_u64()]) ?? ""
+    assert invalid_text == "{\"ok\":false,\"error\":\"invalid_objective_evidence\",\"report\":null}"
+
+    let tiny: [u8; 8] = [0; 8]
+    assert assess_objective_evidence_abi(b"{\"facts\":[],\"history\":[]}", mut tiny) == -1
+
+    let valid = assess_objective_evidence_abi(b"{\"facts\":[],\"history\":[]}", mut out)
+    assert valid > 0
+    let valid_text = std.text.from_utf8_slice(out[0..valid.to_u64()]) ?? ""
+    assert valid_text == "{\"ok\":true,\"error\":\"\",\"report\":{\"schemaVersion\":1,\"facts\":[],\"history\":[],\"outputs\":[]}}"
+}
+
+test "objective_evidence accepts exact limits and rejects one past each" {
+    assert OBJECTIVE_EVIDENCE_LIMIT_FACTS == 128
+    assert OBJECTIVE_EVIDENCE_LIMIT_HISTORY == 256
+    assert OBJECTIVE_EVIDENCE_LIMIT_INPUTS == 32
+    assert OBJECTIVE_EVIDENCE_LIMIT_IDENTIFIER == 256
+
+    let facts: str = ""
+    for i in 0..OBJECTIVE_EVIDENCE_LIMIT_FACTS {
+        if i > 0 { facts.push(",") }
+        let id = format_number(i.to_f64())
+        facts.push("{\"id\":\"f${id}\",\"kind\":\"output\",\"revision\":\"v1\"}")
+    }
+    assert assess_objective_evidence_text(std.bytes.of_str(oe_snapshot("[${facts}]", "[]"))).ok
+    assert oe_invalid_text(oe_snapshot("[${facts},{\"id\":\"f128\",\"kind\":\"output\",\"revision\":\"v1\"}]", "[]"))
+
+    let history: str = ""
+    for i in 0..OBJECTIVE_EVIDENCE_LIMIT_HISTORY {
+        if i > 0 { history.push(",") }
+        let id = format_number(i.to_f64())
+        history.push("{\"id\":\"h${id}\",\"output\":{\"id\":\"o\",\"revision\":\"v1\"},\"builtFrom\":[],\"source\":\"verified\"}")
+    }
+    assert assess_objective_evidence_text(std.bytes.of_str(oe_snapshot("[]", "[${history}]"))).ok
+    assert oe_invalid_text(oe_snapshot("[]", "[${history},{\"id\":\"h256\",\"output\":{\"id\":\"o\",\"revision\":\"v1\"},\"builtFrom\":[],\"source\":\"verified\"}]"))
+
+    let inputs: str = ""
+    for i in 0..OBJECTIVE_EVIDENCE_LIMIT_INPUTS {
+        if i > 0 { inputs.push(",") }
+        let id = format_number(i.to_f64())
+        inputs.push("{\"id\":\"i${id}\",\"revision\":\"v1\"}")
+    }
+    let record_clause = "{\"id\":\"r\",\"output\":{\"id\":\"o\",\"revision\":\"v1\"},\"builtFrom\":["
+    let record_tail = "],\"source\":\"verified\"}"
+    assert assess_objective_evidence_text(std.bytes.of_str(oe_snapshot("[]", "[${record_clause}${inputs}${record_tail}]"))).ok
+    assert oe_invalid_text(oe_snapshot("[]", "[${record_clause}${inputs},{\"id\":\"i32\",\"revision\":\"v1\"}${record_tail}]"))
+}
+
+test "objective_evidence sorts facts by JavaScript UTF-16 code units" {
+    let supplementary = std.json.encode<str>("😀")
+    let bmp_high = std.json.encode<str>("\u{FFFD}")
+    let valid = "{\"facts\":[{\"id\":${bmp_high},\"kind\":\"input\",\"revision\":\"v1\"},{\"id\":${supplementary},\"kind\":\"input\",\"revision\":\"v1\"},{\"id\":\"a\",\"kind\":\"input\",\"revision\":\"v1\"}],\"history\":[]}"
+    let sorted = assess_objective_evidence_text(std.bytes.of_str(valid))
+    assert sorted.ok
+    let report = match sorted.report {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert report.facts.len() == 3
+    assert report.facts[0].id == "a"
+    assert report.facts[1].id == "😀"
+    assert report.facts[2].id == "\u{FFFD}"
+    assert objective_evidence_compare("😀", "\u{FFFD}") is .Less
+    assert objective_evidence_compare("\u{FFFD}", "😀") is .Greater
+    assert objective_evidence_compare("a", "a") is .Equal
+}
+
+priv fn oe_edge(graph: u64, from: u64, to: u64) -> bool {
+    ((graph >> (3 * from + to)) & 1) == 1
+}
+
+priv fn oe_moved(mask: u64, node: u64) -> bool {
+    ((mask >> node) & 1) == 1
+}
+
+priv fn oe_expected_path_length(graph: u64, changes: u64, start: u64) -> u64 {
+    if oe_moved(changes, start) { return 2 }
+    let via: Vec<u64> = []
+    for next in 0..3 {
+        if oe_edge(graph, start, next) { via.push(next) }
+    }
+    for next in via.clone() {
+        if oe_moved(changes, next) { return 3 }
+    }
+    for next in via.clone() {
+        for end in 0..3 {
+            if oe_edge(graph, next, end) && oe_moved(changes, end) { return 4 }
+        }
+    }
+    0
+}
+
+test "objective_evidence matches the three-output path oracle for all 512 graphs" {
+    let nodes: Vec<str> = ["a", "b", "c"]
+    let inventory: Vec<ObjectiveEvidenceFact> = [
+        oe_in("policy", "v2"),
+        oe_out("a", "v1"),
+        oe_out("b", "v1"),
+        oe_out("c", "v1"),
+    ]
+    for graph in 0..512 {
+        for changes in 0..8 {
+            let history: Vec<ObjectiveEvidenceReceipt> = []
+            for from in 0..3 {
+                let inputs: Vec<ObjectiveEvidenceRevision> = []
+                for to in 0..3 {
+                    if oe_edge(graph, from, to) {
+                        inputs.push(oe_rev(nodes[to], "v1"))
+                    }
+                }
+                if oe_moved(changes, from) {
+                    inputs.push(oe_rev("policy", "v1"))
+                }
+                history.push(oe_receipt("proof-${nodes[from]}", nodes[from], inputs, "verified"))
+            }
+            let report = oe_report(inventory, history)
+            for start in 0..3 {
+                let length = oe_expected_path_length(graph, changes, start)
+                let item = report.outputs[start]
+                if length == 0 {
+                    assert item.status == "current" && item.path.len() == 0
+                } else {
+                    assert item.status == "stale" && item.path.len() == length
+                }
+            }
+        }
+    }
+}

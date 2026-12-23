@@ -1,6 +1,8 @@
-import { parseWorkspaceRepositoryReceipt, type WorkspaceRepositoryReceipt } from "./workspace-repository"
+import { backend } from "./blood/backend"
+import type { WorkspaceRepositoryReceipt } from "./workspace-repository"
 
-/** Requested execution is immutable. Server records never claim that it ran. */
+/** Requested execution is immutable. Server records never claim that it ran.
+ * Validation and projection run in blood/backend/workspace_check.blood. */
 export interface WorkspaceCheckRequest {
   requestID: string
   expectedBindingID: string
@@ -62,85 +64,61 @@ export class WorkspaceCheckValidationError extends Error {
   constructor() { super("Workspace check metadata is invalid or unsupported."); this.name = "WorkspaceCheckValidationError" }
 }
 
-const requestKeys = ["requestID", "expectedBindingID", "commitOID", "argv", "imageID", "timeoutMs"]
-const requestMetadataKeys = ["schemaVersion", "mode", "binding", "status", "checksNotRun", "createdAt", "source", "worktreeChanges"]
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-const digest = /^[0-9a-f]{64}$/
-function invalid(): never { throw new WorkspaceCheckValidationError() }
-function fields(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
-  const record = value as Record<string, unknown>
-  const keys = [...required, ...optional.filter(key => Object.hasOwn(record, key))]
-  if (Object.keys(record).length !== keys.length || keys.some(key => !Object.hasOwn(record, key))) return invalid()
-  return record
-}
-function identifier(value: unknown, pattern: RegExp): string {
-  return typeof value === "string" && pattern.test(value) ? value : invalid()
-}
-function integer(value: unknown, max = Number.MAX_SAFE_INTEGER): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : invalid()
+function unwrap<T>(result: { ok: boolean; value: T | null }): T {
+  if (!result.ok || result.value === null) throw new WorkspaceCheckValidationError()
+  return result.value
 }
 
-export { fields as workspaceCheckRecord, identifier as workspaceCheckString, integer as workspaceCheckInteger }
-
-export function parseWorkspaceCheckArgv(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.length || value.length > 64) return invalid()
-  let bytes = 0
-  const argv = value.map(arg => {
-    if (typeof arg !== "string" || arg.length > 2048 || /[\u0000-\u001f\u007f]/.test(arg)) return invalid()
-    const encoded = new TextEncoder().encode(arg)
-    if (new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(encoded) !== arg) return invalid()
-    bytes += encoded.byteLength
-    return arg
-  })
-  if (!argv[0] || argv[0].startsWith("-") || bytes > 8192) return invalid()
-  return argv
-}
-
-export function parseWorkspaceCheckRequest(value: unknown): WorkspaceCheckRequest {
-  const record = fields(value, requestKeys, ["target"])
-  const argv = parseWorkspaceCheckArgv(record.argv)
-  const timeoutMs = integer(record.timeoutMs, 120000)
-  if (!timeoutMs) return invalid()
-  return {
-    requestID: identifier(record.requestID, uuid), expectedBindingID: identifier(record.expectedBindingID, uuid),
-    commitOID: identifier(record.commitOID, oid), argv, imageID: identifier(record.imageID, /^sha256:[0-9a-f]{64}$/), timeoutMs,
-    ...(Object.hasOwn(record, "target") ? { target: parseTarget(record.target) } : {}),
+function namedPattern(pattern: RegExp): string | undefined {
+  switch (pattern.source) {
+    case "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$": return "uuid"
+    case "^(?:[0-9a-f]{40}|[0-9a-f]{64})$": return "oid"
+    case "^[0-9a-f]{64}$": return "digest"
+    case "^sha256:[0-9a-f]{64}$": return "image"
+    default: return undefined
   }
 }
 
-function parseTarget(value: unknown): "bound_base" {
-  return value === "bound_base" ? value : invalid()
+/** Exact-key record validation; returns the caller's record once Blood accepts it. */
+export function workspaceCheckRecord(
+  value: unknown,
+  required: string[],
+  optional: string[] = [],
+): Record<string, unknown> {
+  unwrap(backend.workspaceCheckRecord<Record<string, unknown>>(value, required, optional))
+  return value as Record<string, unknown>
+}
+
+export function workspaceCheckString(value: unknown, pattern: RegExp): string {
+  const named = namedPattern(pattern)
+  if (named !== undefined) return unwrap(backend.workspaceCheckString(value, named))
+  if (typeof value === "string" && pattern.test(value)) return value
+  throw new WorkspaceCheckValidationError()
+}
+
+export function workspaceCheckInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): number {
+  return unwrap(backend.workspaceCheckInteger(value, max))
+}
+
+export function parseWorkspaceCheckArgv(value: unknown): string[] {
+  return unwrap(backend.parseWorkspaceCheckArgv<string[]>(value))
+}
+
+export function parseWorkspaceCheckRequest(value: unknown): WorkspaceCheckRequest {
+  return unwrap(backend.parseWorkspaceCheckRequest<WorkspaceCheckRequest>(value))
 }
 
 /** Project an extended intent down to the strict immutable request identity. */
 export function workspaceCheckRequestFrom(value: WorkspaceCheckRequest | Record<string, unknown>): WorkspaceCheckRequest {
-  const request = Object.fromEntries(requestKeys.map(key => [key, value[key as keyof WorkspaceCheckRequest]]))
-  if (Object.hasOwn(value, "target")) request.target = value.target
-  return parseWorkspaceCheckRequest(request)
-}
-
-function matchesCheckBinding(request: WorkspaceCheckRequest, binding: WorkspaceRepositoryReceipt): boolean {
-  return binding.bindingID === request.expectedBindingID && (request.target !== "bound_base" || request.commitOID === binding.baseCommit)
+  return unwrap(backend.workspaceCheckRequestFrom<WorkspaceCheckRequest>(value))
 }
 
 export function parseWorkspaceCheckIntent(value: unknown): WorkspaceCheckIntent {
-  const record = fields(value, [...requestKeys, ...requestMetadataKeys], ["target"])
-  const request = workspaceCheckRequestFrom(record)
-  const binding = parseWorkspaceRepositoryReceipt(record.binding)
-  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || !matchesCheckBinding(request, binding) || record.checksNotRun !== true || record.worktreeChanges !== "unverified" || !["requested", "exported"].includes(String(record.status))) return invalid()
-  let source: WorkspaceCheckIntent["source"] = null
-  if (record.status === "exported") {
-    const raw = fields(record.source, ["treeOID", "sourceSHA256"])
-    source = { treeOID: identifier(raw.treeOID, oid), sourceSHA256: identifier(raw.sourceSHA256, digest) }
-    if (source.treeOID.length !== request.commitOID.length) return invalid()
-  } else if (record.source !== null) return invalid()
-  return { ...request, schemaVersion: 1, mode: "committed_only", binding, status: record.status === "requested" ? "requested" : "exported", checksNotRun: true, createdAt: integer(record.createdAt), source, worktreeChanges: "unverified" }
+  return unwrap(backend.parseWorkspaceCheckIntent<WorkspaceCheckIntent>(value))
 }
 
 export function sameWorkspaceCheckRequest(left: WorkspaceCheckRequest, right: WorkspaceCheckRequest): boolean {
-  return JSON.stringify(workspaceCheckRequestFrom(left)) === JSON.stringify(workspaceCheckRequestFrom(right))
+  return unwrap(backend.sameWorkspaceCheckRequest(left, right))
 }
 
 export async function workspaceCheckRequestSHA256(value: WorkspaceCheckRequest): Promise<string> {
@@ -148,69 +126,6 @@ export async function workspaceCheckRequestSHA256(value: WorkspaceCheckRequest):
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2, "0")).join("")
 }
 
-function log(value: unknown): WorkspaceCheckLog {
-  const record = fields(value, ["sha256", "bytes", "capturedBytes", "truncated"])
-  const bytes = integer(record.bytes), capturedBytes = integer(record.capturedBytes, 65536)
-  if (capturedBytes > bytes || typeof record.truncated !== "boolean" || record.truncated !== (bytes > capturedBytes)) return invalid()
-  return { sha256: identifier(record.sha256, digest), bytes, capturedBytes, truncated: record.truncated }
-}
-
 export function parseWorkspaceCheckLocalReceipt(value: unknown): WorkspaceCheckLocalReceipt {
-  const record = receiptFields(value)
-  const request = parseWorkspaceCheckRequest(record.request), binding = parseWorkspaceRepositoryReceipt(record.binding)
-  const outcome = parseOutcome(record.outcome), freshness = parseFreshness(record.freshness)
-  const startedAt = integer(record.startedAt), finishedAt = integer(record.finishedAt), exitCode = parseExitCode(record.exitCode)
-  if (record.schemaVersion !== 1 || record.mode !== "committed_only" || record.provenance !== "local_operator" || !matchesCheckBinding(request, binding) || !outcome || record.worktreeChanges !== "unverified" || record.baselineChecks !== "not_run" || record.testOrConfigChanges !== "not_evaluated" || typeof record.cleanupConfirmed !== "boolean" || finishedAt < startedAt || typeof record.platform !== "string" || !/^[a-z0-9_]+\/[a-z0-9_]+$/.test(record.platform)) return invalid()
-  if (outcome === "passed" && (exitCode !== 0 || !record.cleanupConfirmed)) return invalid()
-  if (!record.cleanupConfirmed && outcome !== "cleanup_unknown") return invalid()
-  const treeOID = identifier(record.treeOID, oid)
-  if (treeOID.length !== request.commitOID.length) return invalid()
-  const machineExecution = optionalMachineExecution(record.machineExecution, { startedAt, finishedAt, outcome, freshness, cleanupConfirmed: record.cleanupConfirmed })
-  return { schemaVersion: 1, mode: "committed_only", provenance: "local_operator", request, binding, treeOID, sourceSHA256: identifier(record.sourceSHA256, digest), platform: record.platform, startedAt, finishedAt, outcome, exitCode, cleanupConfirmed: record.cleanupConfirmed, freshness, worktreeChanges: "unverified", baselineChecks: "not_run", testOrConfigChanges: "not_evaluated", logs: parseLogs(record.logs), ...(machineExecution ? { machineExecution } : {}) }
-}
-
-const receiptKeys = ["schemaVersion", "mode", "provenance", "request", "binding", "treeOID", "sourceSHA256", "platform", "startedAt", "finishedAt", "outcome", "exitCode", "cleanupConfirmed", "freshness", "worktreeChanges", "baselineChecks", "testOrConfigChanges", "logs"]
-function receiptFields(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
-  const record = value as Record<string, unknown>
-  if (Object.keys(record).some(key => !receiptKeys.includes(key) && key !== "machineExecution") || receiptKeys.some(key => !Object.hasOwn(record, key))) return invalid()
-  return record
-}
-function parseOutcome(value: unknown): WorkspaceCheckLocalReceipt["outcome"] {
-  const outcomes = ["passed", "failed", "timeout", "oom", "collector_error", "not_run", "cleanup_unknown"] as const
-  const outcome = outcomes.find(candidate => candidate === value)
-  return outcome ?? invalid()
-}
-function parseFreshness(value: unknown): WorkspaceCheckLocalReceipt["freshness"] {
-  const fresh = fields(value, ["before", "after"])
-  const state = (item: unknown) => item === "matched" || item === "stale" || item === "unknown" ? item : invalid()
-  return { before: state(fresh.before), after: state(fresh.after) }
-}
-function parseExitCode(value: unknown): number | null { return value === null ? null : integer(value, 255) }
-function parseLogs(value: unknown): WorkspaceCheckLocalReceipt["logs"] {
-  const logs = fields(value, ["stdout", "stderr"])
-  return { stdout: log(logs.stdout), stderr: log(logs.stderr) }
-}
-function optionalMachineExecution(value: unknown, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution | undefined {
-  return value === undefined ? undefined : parseMachineExecution(value, receipt)
-}
-
-function parseMachineExecution(value: unknown, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid()
-  const record = value as Record<string, unknown>
-  const machineIdentitySHA256 = identifier(record.machineIdentitySHA256, digest)
-  if (record.state === "not_started") return parseNotStarted(record, machineIdentitySHA256, receipt)
-  if (record.state !== "measured" || Object.keys(record).length !== 5) return invalid()
-  const startedAt = integer(record.startedAt), stoppedAt = integer(record.stoppedAt)
-  validateMeasuredInterval(startedAt, stoppedAt, receipt)
-  return { state: "measured", startedAt, stoppedAt, machineIdentitySHA256, receiptSHA256: identifier(record.receiptSHA256, digest) }
-}
-function parseNotStarted(record: Record<string, unknown>, machineIdentitySHA256: string,
-  receipt: { outcome: WorkspaceCheckLocalReceipt["outcome"]; freshness: WorkspaceCheckLocalReceipt["freshness"]; cleanupConfirmed: boolean }): WorkspaceCheckMachineExecution {
-  if (Object.keys(record).length !== 2 || receipt.outcome !== "not_run" || !receipt.cleanupConfirmed || receipt.freshness.before === "matched") return invalid()
-  return { state: "not_started", machineIdentitySHA256 }
-}
-function validateMeasuredInterval(startedAt: number, stoppedAt: number, receipt: { startedAt: number; finishedAt: number; outcome: WorkspaceCheckLocalReceipt["outcome"]; cleanupConfirmed: boolean }): void {
-  if (stoppedAt < startedAt || startedAt < receipt.startedAt - 1000 || stoppedAt > receipt.finishedAt + 1000 ||
-    !receipt.cleanupConfirmed || receipt.outcome === "not_run" || receipt.outcome === "cleanup_unknown") invalid()
+  return unwrap(backend.parseWorkspaceCheckLocalReceipt<WorkspaceCheckLocalReceipt>(value))
 }

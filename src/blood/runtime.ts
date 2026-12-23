@@ -195,6 +195,139 @@ export interface BloodExports {
   validate_publication_string(input: number, length: number, pattern: number, out: number, outLength: number): number
   validate_publication_integer(input: number, length: number, minimum: number): number
   validate_publication_boolean(input: number, length: number): number
+  slack_model_ref(input: number, length: number, out: number, outLength: number): number
+  slack_clean_arg(input: number, length: number, out: number, outLength: number): number
+  slack_model_suggestions(input: number, length: number, out: number, outLength: number): number
+  slack_relative_time(input: number, length: number, out: number, outLength: number): number
+  slack_format_model_list(input: number, length: number, out: number, outLength: number): number
+  slack_parse_command(input: number, length: number, out: number, outLength: number): number
+  slack_format_session_list(input: number, length: number, out: number, outLength: number): number
+  slack_resolve_session_choice(input: number, length: number, out: number, outLength: number): number
+  is_work_turn(conversation: number, conversationLength: number, turnId: number, turnIdLength: number): number
+  work_turn_path(conversation: number, conversationLength: number, turnId: number, turnIdLength: number, out: number, outLength: number): number
+  work_turn_protocol_valid(protocol: number, protocolLength: number): number
+  work_turn_url(protocol: number, protocolLength: number, origin: number, originLength: number, conversation: number, conversationLength: number, turnId: number, turnIdLength: number, out: number, outLength: number): number
+  read_work_turn_link(search: number, searchLength: number, out: number, outLength: number): number
+  max_json_bytes(): number
+  request_body_limit(path: number, pathLength: number): number
+  assess_objective_evidence(input: number, length: number, out: number, outLength: number): number
+  objective_evidence_limit_facts(): number
+  objective_evidence_limit_history(): number
+  objective_evidence_limit_inputs(): number
+  parse_publication_request(input: number, length: number, out: number, outLength: number): number
+  publication_repository_identity(input: number, length: number, out: number, outLength: number): number
+  matching_branch(input: number, length: number, out: number, outLength: number): number
+  github_pull(input: number, length: number, out: number, outLength: number): number
+  branch_status_origin(input: number, length: number, out: number, outLength: number): number
+  valid_base_commit(input: number, length: number): number
+  parse_workspace_repository_url(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_branch(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_repository_selection(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_repository_binding(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_repository_receipt(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_repository_import_identity(input: number, length: number, out: number, outLength: number): number
+  branch_reference(input: number, length: number, out: number, outLength: number): number
+  same_workspace_repository_selection(input: number, length: number): number
+  format_workspace_review_summary(input: number, length: number, out: number, outLength: number): number
+  workspace_review_summary_filename(input: number, length: number, out: number, outLength: number): number
+  normalize_settings(input: number, length: number, out: number, outLength: number): number
+  validate_settings(input: number, length: number, out: number, outLength: number): number
+  valid_settings_model(input: number, length: number): number
+  max_permission_patterns(): number
+  max_pattern_length(): number
+  default_poll_seconds(): number
+  catalog_slot(input: number, length: number, out: number, outLength: number): number
+  attach_connections(input: number, length: number, out: number, outLength: number): number
+  cache_read_allowed(input: number, length: number): number
+  cache_read(input: number, length: number, out: number, outLength: number): number
+  cache_expires(asOf: number, credentials: number, credentialsLength: number): number
+  cache_retain_memory(bytes: number): number
+  cache_retain_storage(bytes: number): number
+  live_cache_entry(input: number, length: number, out: number, outLength: number): number
+  is_secret_field(input: number, length: number, out: number, outLength: number): number
+  visible_fields(input: number, length: number, out: number, outLength: number): number
+  describe_slack_form(input: number, length: number, out: number, outLength: number): number
+  slack_answer_hint(input: number, length: number, out: number, outLength: number): number
+  slack_form_buttons(input: number, length: number, out: number, outLength: number): number
+  parse_slack_form_answer(input: number, length: number, out: number, outLength: number): number
+  describe_slack_form_answer(input: number, length: number, out: number, outLength: number): number
+  safe_commands(out: number, outLength: number): number
+  deny_commands(out: number, outLength: number): number
+  build_permission_rules(input: number, length: number, out: number, outLength: number): number
+  review_evidence_marker(input: number, length: number, out: number, outLength: number): number
+  parse_review_evidence_record(input: number, length: number, out: number, outLength: number): number
+  compose_review_evidence(input: number, length: number, out: number, outLength: number): number
+  summarize_review_evidence(input: number, length: number, out: number, outLength: number): number
+  format_review_evidence_comment(input: number, length: number, out: number, outLength: number): number
+  changed_rows(input: number, length: number, out: number, outLength: number): number
+  valid_tenant_id(input: number, length: number): number
+  valid_agent_ref(input: number, length: number): number
+  agent_key_prefix(input: number, length: number, out: number, outLength: number): number
+  conversation_key(input: number, length: number, out: number, outLength: number): number
+  parse_conversation_key(input: number, length: number, out: number, outLength: number): number
+  account_state_key(input: number, length: number, out: number, outLength: number): number
+  tenancy_mode(input: number, length: number, out: number, outLength: number): number
+  select_agents(input: number, length: number, out: number, outLength: number): number
+  resolve_channel_agent_decision(input: number, length: number, out: number, outLength: number): number
+  require_tenant_role_decision(input: number, length: number, out: number, outLength: number): number
+  agent_registry_decision(input: number, length: number, out: number, outLength: number): number
+  tenant_role_rank(input: number, length: number, out: number, outLength: number): number
+  legacy_account_state_key(out: number, outLength: number): number
+  tenant_role_owner_rank(): number
+  parse_workspace_check_argv(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_request(input: number, length: number, out: number, outLength: number): number
+  workspace_check_request_from(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_intent(input: number, length: number, out: number, outLength: number): number
+  same_workspace_check_request(input: number, length: number, out: number, outLength: number): number
+  parse_workspace_check_local_receipt(input: number, length: number, out: number, outLength: number): number
+  workspace_check_record(input: number, length: number, out: number, outLength: number): number
+  workspace_check_string(input: number, length: number, out: number, outLength: number): number
+  workspace_check_integer(input: number, length: number, out: number, outLength: number): number
+  project_questions(input: number, length: number, out: number, outLength: number): number
+  permission_options(input: number, length: number, out: number, outLength: number): number
+  turn_progress(input: number, length: number, out: number, outLength: number): number
+  conversation_progress(input: number, length: number, out: number, outLength: number): number
+  turn_attention(input: number, length: number, out: number, outLength: number): number
+  wait_can_return(input: number, length: number): number
+  work_progress_labels(out: number, outLength: number): number
+  admission_failure_guidances(out: number, outLength: number): number
+  work_attention_labels(out: number, outLength: number): number
+  is_recovery_action(input: number, length: number, out: number, outLength: number): number
+  recovery_request(input: number, length: number, out: number, outLength: number): number
+  recovery_queue_summary(input: number, length: number, out: number, outLength: number): number
+  classify_recovery(input: number, length: number, out: number, outLength: number): number
+  recovery_snapshot_payload(input: number, length: number, out: number, outLength: number): number
+  recovery_snapshot_id(input: number, length: number, out: number, outLength: number): number
+  parse_commit_request(input: number, length: number, out: number, outLength: number): number
+  parse_runtime_upgrade_pending(input: number, length: number, out: number, outLength: number): number
+  runtime_upgrade_timeout_ms(input: number, length: number, out: number, outLength: number): number
+  verify_restored_runtime_upgrade(input: number, length: number, out: number, outLength: number): number
+  runtime_upgrade_restore_error(input: number, length: number, out: number, outLength: number): number
+  turn_retention_count(): number
+  turn_retention_ms(): number
+  turn_key_window_ms(): number
+  turn_key_limit(): number
+  terminal_turn_states(out: number, outLength: number): number
+  is_terminal_turn(input: number, length: number): number
+  has_verified_stop(input: number, length: number): number
+  turn_digest_body(input: number, length: number, out: number, outLength: number): number
+  new_turn(input: number, length: number, out: number, outLength: number): number
+  retain_turns(input: number, length: number, out: number, outLength: number): number
+  public_turn(input: number, length: number, out: number, outLength: number): number
+  waiting_key(input: number, length: number, out: number, outLength: number): number
+  admit_turn(input: number, length: number, out: number, outLength: number): number
+  is_fresh_turn_state(input: number, length: number): number
+  existing_turn_key(input: number, length: number, out: number, outLength: number): number
+  reconcile_lost_queue_turn(input: number, length: number, out: number, outLength: number): number
+  abandoned_turn(input: number, length: number, out: number, outLength: number): number
+  transitioned_turn(input: number, length: number, out: number, outLength: number): number
+  turn_by_id(input: number, length: number, out: number, outLength: number): number
+  claimed_queued_revision(input: number, length: number, out: number, outLength: number): number
+  blocked_queued_revision(input: number, length: number, out: number, outLength: number): number
+  cancel_waiting_turns(input: number, length: number, out: number, outLength: number): number
+  has_interruption_evidence(input: number, length: number): number
+  dispatch_conversation_turn(input: number, length: number, out: number, outLength: number): number
+  without_queue_entry(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

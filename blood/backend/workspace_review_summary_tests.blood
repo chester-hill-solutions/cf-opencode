@@ -1,0 +1,819 @@
+namespace aboiteau.backend
+
+// Tests for blood/backend/workspace_review_summary.blood (src/workspace-review-summary.ts).
+
+priv fn wrs_base() -> str { "a".repeat(40) }
+priv fn wrs_commit() -> str { "b".repeat(40) }
+priv fn wrs_tree() -> str { "c".repeat(40) }
+
+priv fn wrs_binding() -> str {
+    r#"{"schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","repository":"https://github.com/example/project","baseBranch":"main","workingBranch":"aboiteau/check","status":"bound","baseCommit":"__BASE__"}"#
+        .replace("__BASE__", wrs_base())
+}
+
+priv fn wrs_revision() -> str {
+    r#"{"base":"__BASE__","commit":"__COMMIT__","tree":"__TREE__"}"#
+        .replace("__BASE__", wrs_base()).replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())
+}
+
+priv fn wrs_result_full(outcome: str, exit_json: str, finished_json: str, provenance: str, cleanup: str) -> str {
+    r#"{"outcome":__OUTCOME__,"exitCode":__EXIT__,"finishedAt":__FINISHED__,"provenance":__PROVENANCE__,"cleanup":__CLEANUP__}"#
+        .replace("__OUTCOME__", std.json.encode<str>(outcome))
+        .replace("__EXIT__", exit_json)
+        .replace("__FINISHED__", finished_json)
+        .replace("__PROVENANCE__", std.json.encode<str>(provenance))
+        .replace("__CLEANUP__", std.json.encode<str>(cleanup))
+}
+
+priv fn wrs_result_default() -> str {
+    wrs_result_full("passed", "0", "1767322800000", "local_operator", "confirmed")
+}
+
+priv fn wrs_check_full(request_id: str, argv_json: str, check_commit: str, tree_json: str, status: str, comparison: str, result_json: str) -> str {
+    r#"{"requestID":__ID__,"argv":__ARGV__,"commit":__COMMIT__,"tree":__TREE__,"status":__STATUS__,"comparison":__COMPARISON__,"result":__RESULT__}"#
+        .replace("__ID__", std.json.encode<str>(request_id))
+        .replace("__ARGV__", argv_json)
+        .replace("__COMMIT__", std.json.encode<str>(check_commit))
+        .replace("__TREE__", tree_json)
+        .replace("__STATUS__", std.json.encode<str>(status))
+        .replace("__COMPARISON__", std.json.encode<str>(comparison))
+        .replace("__RESULT__", result_json)
+}
+
+priv fn wrs_check(request_id: str, argv_json: str) -> str {
+    wrs_check_full(request_id, argv_json, wrs_commit(), std.json.encode<str>(wrs_tree()), "completed", "matches", wrs_result_default())
+}
+
+priv fn wrs_check_plain(request_id: str) -> str {
+    wrs_check(request_id, r#"["bun","test","--run"]"#)
+}
+
+priv fn wrs_input_full(observed_json: str, order_json: str, checks_json: str, github_json: str) -> str {
+    let ci_field: str = if github_json.len() > 0 {
+        r#","githubCI":__CI__"#.replace("__CI__", github_json)
+    } else {
+        ""
+    }
+    r#"{"binding":__BINDING__,"revision":__REVISION__,"observedAt":__OBSERVED__,"order":__ORDER__,"checks":__CHECKS____CI__}"#
+        .replace("__BINDING__", wrs_binding())
+        .replace("__REVISION__", wrs_revision())
+        .replace("__OBSERVED__", observed_json)
+        .replace("__ORDER__", order_json)
+        .replace("__CHECKS__", checks_json)
+        .replace("__CI__", ci_field)
+}
+
+priv fn wrs_input(order_json: str, checks_json: str, github_json: str) -> str {
+    wrs_input_full("1767323040000", order_json, checks_json, github_json)
+}
+
+priv fn wrs_format(input: str) -> ReviewSummaryOut {
+    let document: std.json.Value = std.json.Value.parse(input) ?? .Null
+    format_workspace_review_summary_value(document)
+}
+
+priv fn wrs_abi_text(input: str) -> str {
+    let out: [u8; 16384] = [0; 16384]
+    let n = format_workspace_review_summary_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wrs_filename_abi_text(input: str) -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = workspace_review_summary_filename_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wrs_json_string_array(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(items[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn wrs_counts(summary: str, prefix: str) -> u64 {
+    let count: u64 = 0
+    for line in summary.split("\n") {
+        if line.starts_with(prefix) { count += 1 }
+    }
+    count
+}
+
+test "workspace review summary exact typical output" {
+    let order = r#"{"turnID":"turn-123","acceptedAt":1767225600000,"order":{"goal":"Review the selected commit","acceptanceCriteria":"Tests pass and cleanup is confirmed."}}"#
+    let checks = "[__CHECK__]".replace("__CHECK__", wrs_check_plain("22222222-2222-4222-8222-222222222222"))
+    let input = wrs_input(order, checks, "")
+    let result = wrs_format(input)
+    let expected_lines: Vec<str> = [
+        "Aboiteau workspace review summary",
+        "Repository: https://github.com/example/project",
+        "Binding ID: 11111111-1111-4111-8111-111111111111",
+        "Base branch: main",
+        "Working branch: aboiteau/check",
+        "Base commit: ${wrs_base()}",
+        "Reviewed commit: ${wrs_commit()}",
+        "Reviewed tree: ${wrs_tree()}",
+        "Observed at: 2026-01-02T03:04:00.000Z",
+        "Selected Work turn: turn-123.",
+        "Accepted at: 2026-01-01T00:00:00.000Z.",
+        "Goal:",
+        "  Review the selected commit",
+        "Requested acceptance criteria:",
+        "  Tests pass and cleanup is confirmed.",
+        "",
+        "Matching completed check results",
+        "Check request: 22222222-2222-4222-8222-222222222222",
+        "  Outcome: passed; provenance: local_operator; cleanup: confirmed",
+        "  Revision: ${wrs_commit()} / ${wrs_tree()}",
+        "  Exit: 0; finished: 2026-01-02T03:00:00.000Z",
+        r#"  Command argv (JSON): ["bun","test","--run"]"#,
+        "Older, incomplete, mismatched, or unverified check records excluded: 0.",
+    ]
+    let expected = std.text.join(expected_lines, "\n")
+    expected.push("\n")
+    assert result.ok
+    assert result.error == ""
+    assert result.text == expected
+    let expected_json = r#"{"ok":true,"error":"","text":__TEXT__}"#.replace("__TEXT__", std.json.encode<str>(expected))
+    assert wrs_abi_text(input) == expected_json
+}
+
+test "workspace review summary order variants" {
+    let none = wrs_format(wrs_input("null", "[]", ""))
+    assert none.ok
+    assert none.text.contains("Selected Work turn: none.\nRequested acceptance criteria: none recorded.\n")
+    assert none.text.contains("No current authoritative check result matches this exact commit and tree. This revision is unverified by current check evidence.\n")
+
+    let missing_order = wrs_format(wrs_input("null", "[]", "").replace("\"order\":null,", ""))
+    assert missing_order.text == none.text
+
+    let legacy = wrs_format(wrs_input(r#"{"turnID":"turn-legacy","acceptedAt":1}"#, "[]", ""))
+    assert legacy.ok
+    assert legacy.text.contains("Selected Work turn: turn-legacy.\nAccepted at: 1970-01-01T00:00:00.001Z.\nNo work order recorded for this turn.\n")
+
+    let no_criteria = wrs_format(wrs_input(r#"{"turnID":"turn-456","acceptedAt":1,"order":{"goal":"Inspect changes"}}"#, "[]", ""))
+    assert no_criteria.ok
+    assert no_criteria.text.contains("Goal:\n  Inspect changes\nRequested acceptance criteria:\n  No acceptance criteria were requested.\n")
+
+    let blank_criteria = wrs_format(wrs_input(r#"{"turnID":"turn-456","acceptedAt":1,"order":{"goal":"Inspect changes","acceptanceCriteria":"  \n\t "}}"#, "[]", ""))
+    assert blank_criteria.text.contains("Requested acceptance criteria:\n  No acceptance criteria were requested.\n")
+
+    let null_criteria = wrs_format(wrs_input(r#"{"turnID":"turn-456","acceptedAt":1,"order":{"goal":"Inspect changes","acceptanceCriteria":null}}"#, "[]", ""))
+    assert null_criteria.text.contains("Requested acceptance criteria:\n  No acceptance criteria were requested.\n")
+
+    let missing_goal = wrs_format(wrs_input(r#"{"turnID":"turn-456","acceptedAt":1,"order":{"acceptanceCriteria":"C"}}"#, "[]", ""))
+    assert missing_goal.text.contains("Goal:\n  not recorded\nRequested acceptance criteria:\n  C\n")
+
+    let bad_times = wrs_format(wrs_input_full("8640000000000001", r#"{"turnID":"t","acceptedAt":8640000000000001}"#, "[]", ""))
+    assert bad_times.ok
+    assert bad_times.text.contains("Observed at: not recorded\nSelected Work turn: t.\nAccepted at: not recorded.\n")
+}
+
+test "workspace review summary excludes non-matching checks and bounds rows" {
+    let checks: Vec<str> = []
+    for i in 0..10 {
+        checks.push(wrs_check_plain(format_number(i.to_f64())))
+    }
+    let joined = "[" 
+    for i in 0..checks.len() {
+        if i > 0 { joined.push(",") }
+        joined.push(checks[i].clone())
+    }
+    joined.push("]")
+    let capped = wrs_format(wrs_input("null", joined, ""))
+    assert capped.ok
+    assert wrs_counts(capped.text, "Check request:") == 8
+    assert capped.text.contains("Matching check results omitted by row or byte limits: 2.")
+    assert capped.text.contains("Older, incomplete, mismatched, or unverified check records excluded: 0.")
+    assert capped.text.contains("Check request: 7")
+    assert !capped.text.contains("Check request: 8")
+    assert !capped.text.contains("Check request: 9")
+
+    let excluded: Vec<str> = [
+        wrs_check_full("old", r#"["bun"]"#, wrs_base(), std.json.encode<str>(wrs_tree()), "completed", "matches", wrs_result_default()),
+        wrs_check_full("unverified", r#"["bun"]"#, wrs_commit(), std.json.encode<str>(wrs_tree()), "completed", "matches", "null"),
+        wrs_check_full("incomplete", r#"["bun"]"#, wrs_commit(), std.json.encode<str>(wrs_tree()), "queued", "matches", wrs_result_default()),
+        wrs_check_full("untrusted", r#"["bun"]"#, wrs_commit(), std.json.encode<str>(wrs_tree()), "completed", "matches", wrs_result_full("passed", "0", "1767322800000", "remote", "confirmed")),
+    ]
+    let all = "["
+    for i in 0..checks.len() {
+        if i > 0 { all.push(",") }
+        all.push(checks[i].clone())
+    }
+    for i in 0..excluded.len() {
+        all.push(",")
+        all.push(excluded[i].clone())
+    }
+    all.push("]")
+    let summary = wrs_format(wrs_input("null", all, ""))
+    assert summary.ok
+    assert wrs_counts(summary.text, "Check request:") == 8
+    assert summary.text.contains("Matching check results omitted by row or byte limits: 2.")
+    assert summary.text.contains("Older, incomplete, mismatched, or unverified check records excluded: 4.")
+    assert !summary.text.contains("Check request: old")
+    assert !summary.text.contains("Check request: unverified")
+    assert !summary.text.contains("Check request: incomplete")
+    assert !summary.text.contains("Check request: untrusted")
+
+    let invalid_argv_check = wrs_check("bad-argv", r#"["bun",1]"#)
+    let invalid_argv = wrs_format(wrs_input("null", "[__CHECK__]".replace("__CHECK__", invalid_argv_check), ""))
+    assert invalid_argv.ok
+    assert wrs_counts(invalid_argv.text, "Check request:") == 0
+    assert invalid_argv.text.contains("Matching check results omitted by row or byte limits: 1.")
+    assert invalid_argv.text.contains("Matching results were present but omitted because their command evidence exceeded the output bounds.")
+    assert invalid_argv.text.contains("Older, incomplete, mismatched, or unverified check records excluded: 0.")
+}
+
+test "workspace review summary escapes argv exactly like JSON.stringify and bounds argv bytes" {
+    let arguments: Vec<str> = [
+        "a\"b",
+        "c\\d",
+        "\u{8}\u{9}\u{a}\u{c}\u{d}",
+        "\u{0}\u{1f}\u{7f}",
+        "é😀",
+        "\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}",
+    ]
+    let argv_json = wrs_json_string_array(arguments)
+    let summary = wrs_format(wrs_input("null", "[__CHECK__]".replace("__CHECK__", wrs_check("argv-test", argv_json)), ""))
+    assert summary.ok
+    let expected_command = r#"  Command argv (JSON): ["a\"b","c\\d","\b\t\n\f\r","\u0000\u001f__DEL__","é😀","\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"]"#.replace("__DEL__", "")
+    assert summary.text.contains(expected_command)
+
+    let exact_limit: Vec<str> = ["bun", "x".repeat(8189)]
+    let exact_summary = wrs_format(wrs_input("null", "[__CHECK__]".replace("__CHECK__", wrs_check("exact", wrs_json_string_array(exact_limit))), ""))
+    assert exact_summary.ok
+    assert exact_summary.text.contains(r#"Command argv (JSON): ["bun",""#)
+    assert !exact_summary.text.contains("Matching check results omitted by row or byte limits:")
+    assert !exact_summary.text.contains("Matching results were present but omitted")
+
+    let over_limit: Vec<str> = ["bun", "x".repeat(8190)]
+    let over_summary = wrs_format(wrs_input("null", "[__CHECK__]".replace("__CHECK__", wrs_check("over", wrs_json_string_array(over_limit))), ""))
+    assert over_summary.ok
+    assert !over_summary.text.contains("Check request: over")
+    assert over_summary.text.contains("Matching check results omitted by row or byte limits: 1.")
+    assert over_summary.text.contains("Matching results were present but omitted because their command evidence exceeded the output bounds.")
+
+    let huge = "\u{1}".repeat(8189)
+    let huge_checks: Vec<str> = []
+    for i in 0..8 {
+        let argv: Vec<str> = ["bun", huge.clone()]
+        huge_checks.push(wrs_check("huge-${i}", wrs_json_string_array(argv)))
+    }
+    let huge_json = "["
+    for i in 0..huge_checks.len() {
+        if i > 0 { huge_json.push(",") }
+        huge_json.push(huge_checks[i].clone())
+    }
+    huge_json.push("]")
+    let huge_summary = wrs_format(wrs_input("null", huge_json, ""))
+    assert huge_summary.ok
+    assert wrs_counts(huge_summary.text, "Check request:") == 3
+    assert huge_summary.text.contains(r#"Command argv (JSON): ["bun","\u0001"#)
+    assert huge_summary.text.contains("Matching check results omitted by row or byte limits: 5.")
+    assert huge_summary.text.len() == 148814
+    assert huge_summary.text.len() <= 163840
+}
+
+test "workspace review summary escapes controls and bidi in order text" {
+    let turn = std.json.encode<str>("turn\n\u{202e}987")
+    let goal = std.json.encode<str>("safe\u{0}\nline\u{2066}")
+    let criteria = std.json.encode<str>("No hidden\u{202e} reversal.")
+    let order = r#"{"turnID":__TURN__,"acceptedAt":1,"order":{"goal":__GOAL__,"acceptanceCriteria":__CRITERIA__}}"#
+        .replace("__TURN__", turn).replace("__GOAL__", goal).replace("__CRITERIA__", criteria)
+    let summary = wrs_format(wrs_input(order, "[]", ""))
+    assert summary.ok
+    assert summary.text.contains(r#"Selected Work turn: turn\u000a\u202e987."#)
+    let lines = summary.text.split("\n")
+    let has_safe = false
+    let has_line = false
+    let has_criteria = false
+    for line in lines {
+        if line == r#"  safe\u0000"# { has_safe = true }
+        if line == r#"  line\u2066"# { has_line = true }
+        if line == r#"  No hidden\u202e reversal."# { has_criteria = true }
+    }
+    assert has_safe && has_line && has_criteria
+    for c in summary.text.chars() {
+        if c != 10u32 { assert !is_control_or_format(c) }
+    }
+}
+
+test "workspace review summary safe inline uses code points and escapes Cc and Cf" {
+    assert review_summary_safe_inline_value(.None, 512u64) == "not recorded"
+    assert review_summary_safe_inline_value(.Some(std.json.Value.parse("null") ?? .Null), 512u64) == "not recorded"
+    assert review_summary_safe_inline_value(.Some(std.json.Value.parse("123") ?? .Null), 512u64) == "not recorded"
+    assert review_summary_safe_inline_value(.Some(std.json.Value.parse("true") ?? .Null), 512u64) == "not recorded"
+    assert review_summary_safe_inline_value(.Some(std.json.Value.parse("[]") ?? .Null), 512u64) == "not recorded"
+    assert review_summary_safe_inline_value(.Some(std.json.Value.parse("{}") ?? .Null), 512u64) == "not recorded"
+    assert review_summary_safe_inline_str("", 512u64) == ""
+    assert review_summary_safe_inline_str("abcdef", 3u64) == "abc … (3 characters omitted)"
+    assert review_summary_safe_inline_str("abc", 3u64) == "abc"
+    assert review_summary_safe_inline_str("abcd", 3u64) == "abc … (1 characters omitted)"
+    assert review_summary_safe_inline_str("😀😀😀😀", 2u64) == "😀😀 … (2 characters omitted)"
+    assert review_summary_safe_inline_str("ééé", 2u64) == "éé … (1 characters omitted)"
+    assert review_summary_safe_inline_str("\u{0}\u{1f}\u{7f}\u{9f}", 10u64) == r#"\u0000\u001f\u007f\u009f"#
+    assert review_summary_safe_inline_str("\u{ad}\u{61c}\u{200b}\u{202e}\u{2066}\u{feff}", 10u64) == r#"\u00ad\u061c\u200b\u202e\u2066\ufeff"#
+    assert review_summary_safe_inline_str("\u{e0001}\u{13430}\u{110bd}\u{1bca0}\u{1d173}", 10u64) == r#"\ue0001\u13430\u110bd\u1bca0\u1d173"#
+    assert review_summary_codepoint_escape(0u32) == r#"\u0000"#
+    assert review_summary_codepoint_escape(0xau32) == r#"\u000a"#
+    assert review_summary_codepoint_escape(0x1fu32) == r#"\u001f"#
+    assert review_summary_codepoint_escape(0xffffu32) == r#"\uffff"#
+    assert review_summary_codepoint_escape(0xe0001u32) == r#"\ue0001"#
+    assert is_control_or_format(0x00u32)
+    assert is_control_or_format(0x1fu32)
+    assert is_control_or_format(0x7fu32)
+    assert is_control_or_format(0x9fu32)
+    assert is_control_or_format(0xadu32)
+    assert is_control_or_format(0x600u32)
+    assert is_control_or_format(0x605u32)
+    assert is_control_or_format(0x61cu32)
+    assert is_control_or_format(0x6ddu32)
+    assert is_control_or_format(0x70fu32)
+    assert is_control_or_format(0x890u32)
+    assert is_control_or_format(0x891u32)
+    assert is_control_or_format(0x8e2u32)
+    assert is_control_or_format(0x180eu32)
+    assert is_control_or_format(0x200bu32)
+    assert is_control_or_format(0x200fu32)
+    assert is_control_or_format(0x202au32)
+    assert is_control_or_format(0x202eu32)
+    assert is_control_or_format(0x2060u32)
+    assert is_control_or_format(0x2064u32)
+    assert is_control_or_format(0x2066u32)
+    assert is_control_or_format(0x206fu32)
+    assert is_control_or_format(0xfeffu32)
+    assert is_control_or_format(0xfff9u32)
+    assert is_control_or_format(0xfffbu32)
+    assert is_control_or_format(0x110bdu32)
+    assert is_control_or_format(0x110cdu32)
+    assert is_control_or_format(0x13430u32)
+    assert is_control_or_format(0x1343fu32)
+    assert is_control_or_format(0x1bca0u32)
+    assert is_control_or_format(0x1d173u32)
+    assert is_control_or_format(0x1d17au32)
+    assert is_control_or_format(0xe0001u32)
+    assert is_control_or_format(0xe0020u32)
+    assert is_control_or_format(0xe007fu32)
+    assert !is_control_or_format(0x20u32)
+    assert !is_control_or_format(0x7eu32)
+    assert !is_control_or_format(0xa0u32)
+    assert !is_control_or_format(0x2028u32)
+    assert !is_control_or_format(0x2065u32)
+    assert !is_control_or_format(0x1f600u32)
+    assert !is_control_or_format(0x10ffffu32)
+}
+
+test "workspace review summary bidi replacement set and safe blocks" {
+    let bidi_values: [u32; 12] = [0x61c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]
+    for c in bidi_values { assert review_summary_is_bidi(c) }
+    assert !review_summary_is_bidi(0x200du32)
+    assert !review_summary_is_bidi(0x2028u32)
+    assert !review_summary_is_bidi(0x2060u32)
+    assert !review_summary_is_bidi(0x2065u32)
+    assert !review_summary_is_bidi(0x206au32)
+    assert review_summary_replace_bidi("a\u{202e}b\u{61c}") == r#"a\u202eb\u061c"#
+
+    let absent = review_summary_safe_block_lines("Goal", .None)
+    assert absent.len() == 2
+    assert absent[0] == "Goal:"
+    assert absent[1] == "  not recorded"
+
+    let absent_null = review_summary_safe_block_lines("Goal", .Some(std.json.Value.parse("null") ?? .Null))
+    assert absent_null.len() == 2 && absent_null[1] == "  not recorded"
+    let absent_number = review_summary_safe_block_lines("Goal", .Some(std.json.Value.parse("12") ?? .Null))
+    assert absent_number.len() == 2 && absent_number[1] == "  not recorded"
+
+    let empty = review_summary_safe_block_text("Goal", "")
+    assert empty.len() == 2
+    assert empty[0] == "Goal:"
+    assert empty[1] == "  "
+
+    let normalized = review_summary_safe_block_text("Goal", "a\r\nb\rc\nd")
+    assert normalized.len() == 5
+    assert normalized[0] == "Goal:"
+    assert normalized[1] == "  a"
+    assert normalized[2] == "  b"
+    assert normalized[3] == "  c"
+    assert normalized[4] == "  d"
+
+    let trailing = review_summary_safe_block_text("Goal", "a\n")
+    assert trailing.len() == 3
+    assert trailing[1] == "  a"
+    assert trailing[2] == "  "
+
+    let escaped = review_summary_safe_block_text("Goal", "a\u{0}b\nc\u{202e}d")
+    assert escaped.len() == 3
+    assert escaped[1] == r#"  a\u0000b"#
+    assert escaped[2] == r#"  c\u202ed"#
+
+    let x2000 = "x".repeat(2000)
+    let exact = review_summary_safe_block_text("Goal", x2000)
+    assert exact.len() == 2
+    assert exact[1].len() == 2002
+    assert exact[1] == "  ${x2000}"
+
+    let over = review_summary_safe_block_text("Goal", "x".repeat(2001))
+    assert over.len() == 3
+    assert over[1] == "  ${x2000}"
+    assert over[2] == "  … (1 characters omitted)"
+
+    let emoji_over = review_summary_safe_block_text("Goal", "😀".repeat(2001))
+    assert emoji_over.len() == 3
+    assert emoji_over[1].len() == 8002
+    assert emoji_over[2] == "  … (1 characters omitted)"
+
+    // Clipping happens before CRLF normalisation: the 2000th code point is CR.
+    let a1999 = "a".repeat(1999)
+    let clipped_cr = review_summary_safe_block_text("Goal", "${a1999}\r\n")
+    assert clipped_cr.len() == 4
+    assert clipped_cr[1] == "  ${a1999}"
+    assert clipped_cr[2] == "  "
+    assert clipped_cr[3] == "  … (1 characters omitted)"
+}
+
+test "workspace review summary instant formatting matches ECMAScript toISOString" {
+    assert review_summary_instant_number(0.0) == "1970-01-01T00:00:00.000Z"
+    assert review_summary_instant_number(-0.0) == "1970-01-01T00:00:00.000Z"
+    assert review_summary_instant_number(-1.0) == "1969-12-31T23:59:59.999Z"
+    assert review_summary_instant_number(1767323040000.0) == "2026-01-02T03:04:00.000Z"
+    assert review_summary_instant_number(-62167219200000.0) == "0000-01-01T00:00:00.000Z"
+    assert review_summary_instant_number(-62167219200001.0) == "-000001-12-31T23:59:59.999Z"
+    assert review_summary_instant_number(253402300799999.0) == "9999-12-31T23:59:59.999Z"
+    assert review_summary_instant_number(253402300800000.0) == "+010000-01-01T00:00:00.000Z"
+    assert review_summary_instant_number(8640000000000000.0) == "+275760-09-13T00:00:00.000Z"
+    assert review_summary_instant_number(-8640000000000000.0) == "-271821-04-20T00:00:00.000Z"
+    assert review_summary_instant_number(8640000000000001.0) == "not recorded"
+    assert review_summary_instant_number(-8640000000000001.0) == "not recorded"
+    assert review_summary_instant_number(1.5) == "not recorded"
+    assert review_summary_instant_number(9007199254740991.0) == "not recorded"
+    assert review_summary_instant_value(.None) == "not recorded"
+    assert review_summary_instant_value(.Some(std.json.Value.from_i64(0))) == "1970-01-01T00:00:00.000Z"
+    assert review_summary_instant_value(.Some(std.json.Value.parse(r#""0""#) ?? .Null)) == "not recorded"
+    assert review_summary_instant_value(.Some(std.json.Value.parse("null") ?? .Null)) == "not recorded"
+}
+
+test "workspace review summary repository receipt validation" {
+    let base = wrs_base()
+    let receipt_json = wrs_binding()
+    let parsed = review_summary_repository_receipt(std.json.Value.parse(receipt_json) ?? .Null)
+    assert parsed is .Some
+    match parsed {
+        .Some(value) => {
+            assert value.bindingID == "11111111-1111-4111-8111-111111111111"
+            assert value.repository == "https://github.com/example/project"
+            assert value.baseBranch == "main"
+            assert value.workingBranch == "aboiteau/check"
+            assert value.baseCommit == .Some(base.clone())
+        },
+        .None => { assert false }
+    }
+    let long_commit = "b".repeat(64)
+    let long_json = receipt_json.replace(base, long_commit)
+    assert review_summary_repository_receipt(std.json.Value.parse(long_json) ?? .Null) is .Some
+    let pinned_json = receipt_json.replace(r#""baseCommit":"#, r#""expectedBaseCommit":"__BASE__","baseCommit":"#).replace("__BASE__", base)
+    assert review_summary_repository_receipt(std.json.Value.parse(pinned_json) ?? .Null) is .Some
+
+    let valid_urls: [str; 5] = [
+        "HTTPS://GITHUB.COM/Owner/Repo.GIT/",
+        "https://github.com/a/.github.git",
+        "https://github.com/o/project.git-tools.git",
+        "https://github.com/o/project-git",
+        "https://github.com/owner/repo/",
+    ]
+    let expected_urls: [str; 5] = [
+        "https://github.com/owner/repo",
+        "https://github.com/a/.github",
+        "https://github.com/o/project.git-tools",
+        "https://github.com/o/project-git",
+        "https://github.com/owner/repo",
+    ]
+    for i in 0..5 {
+        assert workspace_repository_parse_url(valid_urls[i]) == .Some(expected_urls[i].clone())
+    }
+    let n101 = "n".repeat(101)
+    let o40 = "o".repeat(40)
+    let invalid_urls: [str; 32] = [
+        "http://github.com/owner/repo",
+        "ssh://git@github.com/owner/repo",
+        "git@github.com:owner/repo",
+        "/tmp/repo",
+        "-upload-pack=evil",
+        "https://user:secret@github.com/owner/repo",
+        "https://github.com:443/owner/repo",
+        "https://github.com.evil/owner/repo",
+        "https://github.com/owner/repo?token=secret",
+        "https://github.com/owner/repo#main",
+        "https://github.com/owner/repo/extra",
+        "https://github.com/owner/%72epo",
+        "https://github.com/owner/..",
+        "https://github.com/owner/.",
+        "https://github.com/-owner/repo",
+        "https://github.com/owner-/repo",
+        "https://github.com/own--er/repo",
+        " https://github.com/owner/repo",
+        "https://github.com/owner/repo\n",
+        "https://github.com/o/foo.git.git",
+        "https://github.com/o/foo.git.git.git",
+        "https://github.com/o/foo.GIT.git/",
+        "https://github.com/o/.git.git",
+        "https://github.com/o/.git",
+        "https://github.com/o/repo//",
+        "https://github.com//repo",
+        "https://github.com/owner/",
+        "https://github.com/owner",
+        "",
+        "https://github.com/owner/repo%20name",
+        "https://github.com/owner/${n101}",
+        "https://github.com/${o40}/repo",
+    ]
+    for url in invalid_urls {
+        assert workspace_repository_parse_url(url) == .None
+    }
+
+    let valid_branches: [str; 5] = ["main", "Release/V1", "aboiteau/Task_123", "a", "x".repeat(200)]
+    for branch in valid_branches { assert workspace_repository_valid_branch_text(branch) }
+    let invalid_branches: [str; 25] = [
+        "-main", "HEAD", "head", "refs/heads/main", "REFS/heads/main", "main~1", "main^", "main@{1}",
+        "a:b", "a?b", "a*b", "a[b", "a\\b", "a b", "a\nb", ".main", "a/.hidden",
+        "a..b", "a//b", "a/", "a.", "a.lock", "a.LOCK/next", "x".repeat(201), "",
+    ]
+    for branch in invalid_branches { assert !workspace_repository_valid_branch_text(branch) }
+
+    let invalid_receipts: Vec<str> = [
+        receipt_json.replace(r#""schemaVersion":1"#, r#""schemaVersion":2"#),
+        receipt_json.replace(r#""schemaVersion":1"#, r#""schemaVersion":"1""#),
+        receipt_json.replace(r#""repository":"https://github.com/example/project""#, r#""repository":"https://github.com/Example/Project""#),
+        receipt_json.replace(r#""repository":"https://github.com/example/project""#, r#""repository":"https://github.com/example/project/""#),
+        receipt_json.replace(r#""repository":"https://github.com/example/project""#, r#""repository":"https://github.com/example/project.git""#),
+        receipt_json.replace(r#""repository":"https://github.com/example/project""#, r#""repository":"https://github.com/example/project/extra""#),
+        receipt_json.replace(r#""bindingID":"11111111-1111-4111-8111-111111111111""#, r#""bindingID":"not-a-uuid""#),
+        receipt_json.replace(r#""bindingID":"11111111-1111-4111-8111-111111111111""#, r#""bindingID":"11111111-1111-4111-8111-11111111111A""#),
+        receipt_json.replace(r#""status":"bound""#, r#""status":"pending""#),
+        receipt_json.replace(r#""status":"bound""#, r#""status":"selected""#),
+        receipt_json.replace(base, "A".repeat(40)),
+        receipt_json.replace(base, "a".repeat(39)),
+        receipt_json.replace(base, "a".repeat(41)),
+        receipt_json.replace(r#""baseCommit":"__BASE__""#.replace("__BASE__", base), r#""baseCommit":null"#),
+        receipt_json.replace(r#"}"#, r#","extra":true}"#),
+        pinned_json.replace(r#""expectedBaseCommit":"__BASE__""#.replace("__BASE__", base), r#""expectedBaseCommit":"__D__""#.replace("__D__", "d".repeat(40))),
+        pinned_json.replace(r#""baseCommit":"__BASE__""#.replace("__BASE__", base), r#""baseCommit":"__D__""#.replace("__D__", "d".repeat(40))),
+        pinned_json.replace(r#""expectedBaseCommit":"__BASE__""#.replace("__BASE__", base), r#""expectedBaseCommit":"__ZERO__""#.replace("__ZERO__", "0".repeat(40))),
+        receipt_json.replace(r#""workingBranch":"aboiteau/check""#, r#""workingBranch":"MAIN""#),
+        receipt_json.replace(r#""baseBranch":"main""#, r#""baseBranch":"main~1""#),
+        receipt_json.replace(r#""workingBranch":"aboiteau/check""#, r#""workingBranch":"a.lock""#),
+        r#"null"#,
+        r#"[]"#,
+        r#"{}"#,
+    ]
+    for invalid in invalid_receipts {
+        assert review_summary_repository_receipt(std.json.Value.parse(invalid) ?? .Null) is .None
+    }
+}
+
+test "workspace review summary identity, revision and export errors" {
+    let order = "null"
+    let mismatch_input = wrs_input(order, "[]", "").replace(r#""baseCommit":"__BASE__""#.replace("__BASE__", wrs_base()), r#""baseCommit":"__D__""#.replace("__D__", "d".repeat(40)))
+    let mismatch = wrs_format(mismatch_input)
+    assert !mismatch.ok
+    assert mismatch.error == "Workspace review summary identity is invalid."
+    assert mismatch.text == ""
+
+    let missing_checks = wrs_input(order, "[]", "").replace(r#""checks":[]"#, r#""checks":null"#)
+    let bad_checks = wrs_format(missing_checks)
+    assert !bad_checks.ok && bad_checks.error == "Workspace review summary identity is invalid."
+    let no_checks = wrs_format(wrs_input(order, "[]", "").replace(r#","checks":[]"#, ""))
+    assert !no_checks.ok && no_checks.error == "Workspace review summary identity is invalid."
+    let object_checks = wrs_format(wrs_input(order, "[]", "").replace(r#""checks":[]"#, r#""checks":{}"#))
+    assert !object_checks.ok && object_checks.error == "Workspace review summary identity is invalid."
+
+    let bad_revision = wrs_format(wrs_input(order, "[]", "").replace(wrs_commit(), "short"))
+    assert !bad_revision.ok && bad_revision.error == "A patch requires the full reviewed base, commit and tree IDs."
+    let upper_revision = wrs_format(wrs_input(order, "[]", "").replace(wrs_tree(), "C".repeat(40)))
+    assert !upper_revision.ok && upper_revision.error == "A patch requires the full reviewed base, commit and tree IDs."
+    let mixed_revision = wrs_format(wrs_input(order, "[]", "").replace(wrs_tree(), "c".repeat(64)))
+    assert !mixed_revision.ok && mixed_revision.error == "A patch requires the full reviewed base, commit and tree IDs."
+    let missing_revision = wrs_format(wrs_input(order, "[]", "").replace(r#","revision":{"base":"__BASE__""#.replace("__BASE__", wrs_base()), r#","revision":{"base":"__BASE__""#.replace("__BASE__", wrs_base())).replace(wrs_revision(), "null"))
+    assert !missing_revision.ok && missing_revision.error == "A patch requires the full reviewed base, commit and tree IDs."
+
+    let bad_binding_and_revision = wrs_input(order, "[]", "")
+        .replace(r#""bindingID":"11111111-1111-4111-8111-111111111111""#, r#""bindingID":"bad""#)
+        .replace(wrs_commit(), "short")
+    let both = wrs_format(bad_binding_and_revision)
+    assert !both.ok && both.error == "Workspace repository metadata is invalid or unsupported."
+
+    let base64 = "a".repeat(64)
+    let commit64 = "b".repeat(64)
+    let tree64 = "c".repeat(64)
+    let revision64 = wrs_input(order, "[]", "")
+        .replace(wrs_base(), base64)
+        .replace(wrs_commit(), commit64)
+        .replace(wrs_tree(), tree64)
+    let ok64 = wrs_format(revision64)
+    assert ok64.ok
+    assert ok64.text.contains("Base commit: ${base64}")
+    assert ok64.text.contains("Reviewed commit: ${commit64}")
+    assert ok64.text.contains("Reviewed tree: ${tree64}")
+
+    let non_object = wrs_format(r#"null"#)
+    assert !non_object.ok && non_object.error == "Workspace repository metadata is invalid or unsupported."
+
+    let malformed_out: [u8; 64] = [0; 64]
+    assert format_workspace_review_summary_abi(std.bytes.of_str("{"), mut malformed_out) == -2
+    assert format_workspace_review_summary_abi(std.bytes.of_str(""), mut malformed_out) == -2
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    assert format_workspace_review_summary_abi(bad_utf8, mut malformed_out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert format_workspace_review_summary_abi(std.bytes.of_str(wrs_input(order, "[]", "")), mut tiny) == -1
+    assert wrs_abi_text(r#"null"#) == r#"{"ok":false,"error":"Workspace repository metadata is invalid or unsupported.","text":""}"#
+    let mismatch_json = wrs_abi_text(mismatch_input)
+    assert mismatch_json == r#"{"ok":false,"error":"Workspace review summary identity is invalid.","text":""}"#
+}
+
+test "workspace review summary GitHub Actions evidence ordering and bounds" {
+    let run_one = r#"{"runID":10,"attempt":1,"workflowID":20,"name":"Tests","status":"in_progress","conclusion":null,"updatedAt":1767323100000,"url":"https://example/run"}"#
+    let run_two = r#"{"runID":11,"attempt":3,"workflowID":21,"name":"Lint","status":"completed","conclusion":"failure","updatedAt":1767323160000,"url":"https://example/run"}"#
+
+    let no_ci = wrs_format(wrs_input("null", "[]", ""))
+    assert !no_ci.text.contains("GitHub Actions push runs")
+    let null_ci = wrs_format(wrs_input("null", "[]", "null"))
+    assert !null_ci.text.contains("GitHub Actions push runs")
+
+    let unavailable = wrs_format(wrs_input("null", "[]", r#"{"current":"unknown","unavailable":true,"observations":[{"commit":"__COMMIT__","tree":"__TREE__","observedAt":1767312000000,"runs":[],"truncated":false}]}"#.replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())))
+    assert unavailable.ok
+    assert unavailable.text.contains("\nGitHub Actions push runs\nRetained GitHub Actions evidence is unavailable.\n\nMatching completed check results\n")
+
+    let no_lookup = wrs_format(wrs_input("null", "[]", r#"{"current":"unknown","observations":[{"commit":"__BASE__","tree":"__TREE__","observedAt":1,"runs":[],"truncated":false}]}"#.replace("__BASE__", wrs_base()).replace("__TREE__", wrs_tree())))
+    assert no_lookup.ok
+    assert no_lookup.text.contains("\nGitHub Actions push runs\nNo GitHub Actions lookup is recorded for this exact commit.\n\nMatching completed check results\n")
+
+    let no_runs = wrs_format(wrs_input("null", "[]", r#"{"current":"observed","observations":[{"commit":"__COMMIT__","tree":"__TREE__","observedAt":1767312000000,"runs":[],"truncated":false}]}"#.replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())))
+    assert no_runs.ok
+    assert no_runs.text.contains("\nGitHub Actions push runs\nProvider observation: 2026-01-02T00:00:00.000Z\nThe GitHub lookup returned no push runs for this exact commit.\n\nMatching completed check results\n")
+
+    let wrong = r#"{"runID":999,"attempt":1,"workflowID":1,"name":"Other","status":"completed","conclusion":"success","updatedAt":1,"url":""}"#
+    let ci = r#"{"current":"observed","observations":[{"commit":"__BASE__","tree":"__TREE__","observedAt":1,"runs":[__WRONG__],"truncated":false},{"commit":"__COMMIT__","tree":"__TREE__","observedAt":1767312000000,"runs":[__ONE__,__TWO__],"truncated":true},{"commit":"__COMMIT__","tree":"__TREE__","observedAt":2,"runs":[__WRONG__],"truncated":false}]}"#
+        .replace("__BASE__", wrs_base()).replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())
+        .replace("__WRONG__", wrong).replace("__ONE__", run_one).replace("__TWO__", run_two)
+    let with_runs = wrs_format(wrs_input("null", "[]", ci))
+    assert with_runs.ok
+    let expected_ci_lines: Vec<str> = [
+        "GitHub Actions push runs",
+        "Provider observation: 2026-01-02T00:00:00.000Z",
+        "GitHub associates these workflow runs with the commit. They are separate from workspace checks and task acceptance.",
+        "  Tests (workflow 20, run 10, attempt 1)",
+        "  status: in_progress; conclusion: pending; updated: 2026-01-02T03:05:00.000Z",
+        "  https://github.com/example/project/actions/runs/10/attempts/1",
+        "  Lint (workflow 21, run 11, attempt 3)",
+        "  status: completed; conclusion: failure; updated: 2026-01-02T03:06:00.000Z",
+        "  https://github.com/example/project/actions/runs/11/attempts/3",
+        "Additional workflow runs may be present on GitHub.",
+    ]
+    let expected_ci = std.text.join(expected_ci_lines, "\n")
+    assert with_runs.text.contains("\n${expected_ci}\n\nMatching completed check results\n")
+    assert !with_runs.text.contains("Other (workflow")
+
+    // Runs beyond WORKSPACE_GITHUB_CI_RUN_LIMIT are not printed by Blood.
+    let many_runs: str = ""
+    for i in 0..10 {
+        if i > 0 { many_runs.push(",") }
+        many_runs.push(r#"{"runID":__ID__,"attempt":1,"workflowID":1,"name":"Run","status":"completed","conclusion":"success","updatedAt":1,"url":""}"#.replace("__ID__", format_number((i + 1).to_f64())))
+    }
+    let many_ci = r#"{"current":"observed","observations":[{"commit":"__COMMIT__","tree":"__TREE__","observedAt":1,"runs":[__RUNS__],"truncated":false}]}"#
+        .replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree()).replace("__RUNS__", many_runs)
+    let many = wrs_format(wrs_input("null", "[]", many_ci))
+    assert many.ok
+    assert wrs_counts(many.text, "  status: completed; conclusion: success; updated:") == 8
+
+    // Parsed run names are trimmed (matching Zod's .trim()); a null observation time is labelled.
+    let trimmed_run = r#"{"runID":5,"attempt":1,"workflowID":1,"name":"  Padded  ","status":"completed","conclusion":"success","updatedAt":1,"url":""}"#
+    let trimmed_ci = r#"{"current":"observed","observations":[{"commit":"__COMMIT__","tree":"__TREE__","observedAt":null,"runs":[__RUN__],"truncated":false}]}"#
+        .replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree()).replace("__RUN__", trimmed_run)
+    let trimmed = wrs_format(wrs_input("null", "[]", trimmed_ci))
+    assert trimmed.ok
+    assert trimmed.text.contains("Provider observation: not recorded\n")
+    assert trimmed.text.contains("  Padded (workflow 1, run 5, attempt 1)\n")
+    assert !trimmed.text.contains("Padded  (workflow")
+    assert !trimmed.text.contains("Additional workflow runs may be present on GitHub.")
+}
+
+test "workspace review summary check rows label missing fields and negative exit" {
+    let minimal_check = r#"{"argv":[],"commit":"__COMMIT__","tree":"__TREE__","status":"completed","comparison":"matches","result":{"provenance":"local_operator","exitCode":null,"finishedAt":null}}"#
+        .replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())
+    let negative_check = wrs_check_full(
+        "negative", r#"["bun","test"]"#, wrs_commit(), std.json.encode<str>(wrs_tree()),
+        "completed", "matches",
+        wrs_result_full("failed", "-1", "0", "local_operator", "confirmed"))
+    let checks = "[__A__,__B__]".replace("__A__", minimal_check).replace("__B__", negative_check)
+    let summary = wrs_format(wrs_input("null", checks, ""))
+    assert summary.ok
+    let expected_lines: Vec<str> = [
+        "Check request: not recorded",
+        "  Outcome: not recorded; provenance: local_operator; cleanup: not recorded",
+        "  Revision: ${wrs_commit()} / ${wrs_tree()}",
+        "  Exit: not recorded; finished: not recorded",
+        "  Command argv (JSON): []",
+        "Check request: negative",
+        "  Outcome: failed; provenance: local_operator; cleanup: confirmed",
+        "  Revision: ${wrs_commit()} / ${wrs_tree()}",
+        "  Exit: -1; finished: 1970-01-01T00:00:00.000Z",
+        r#"  Command argv (JSON): ["bun","test"]"#,
+    ]
+    let expected = std.text.join(expected_lines, "\n")
+    assert summary.text.contains(expected)
+}
+
+test "workspace review summary filename validation" {
+    let commit = wrs_commit()
+    let forty_a = "a".repeat(40)
+    assert workspace_review_summary_filename_value(commit).ok
+    assert workspace_review_summary_filename_value(commit).text == "aboiteau-review-bbbbbbbbbbbb.txt"
+    assert workspace_review_summary_filename_value("a".repeat(64)).text == "aboiteau-review-aaaaaaaaaaaa.txt"
+    let invalid: Vec<str> = [
+        "../../secrets", "", "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65),
+        "A".repeat(40), "g".repeat(40), " ${forty_a}", "${forty_a}\n",
+    ]
+    for value in invalid {
+        let result = workspace_review_summary_filename_value(value)
+        assert !result.ok
+        assert result.error == "A full commit ID is required for the review summary filename."
+        assert result.text == ""
+    }
+    let encoded_ok = wrs_filename_abi_text(std.json.encode<str>(commit))
+    assert encoded_ok == r#"{"ok":true,"error":"","text":"aboiteau-review-bbbbbbbbbbbb.txt"}"#
+    let encoded_bad = wrs_filename_abi_text(std.json.encode<str>("../../secrets"))
+    assert encoded_bad == r#"{"ok":false,"error":"A full commit ID is required for the review summary filename.","text":""}"#
+    assert wrs_filename_abi_text(r#"123"#) == r#"{"ok":false,"error":"A full commit ID is required for the review summary filename.","text":""}"#
+    assert wrs_filename_abi_text(r#"null"#) == r#"{"ok":false,"error":"A full commit ID is required for the review summary filename.","text":""}"#
+    let malformed_out: [u8; 64] = [0; 64]
+    assert workspace_review_summary_filename_abi(std.bytes.of_str("{"), mut malformed_out) == -2
+    assert workspace_review_summary_filename_abi(std.bytes.of_str(""), mut malformed_out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_review_summary_filename_abi(std.bytes.of_str(std.json.encode<str>(commit)), mut tiny) == -1
+}
+
+test "workspace review summary output limit and exact byte boundary" {
+    let run_template = r#"{"runID":1,"attempt":1,"workflowID":1,"name":"CI","status":__STATUS__,"conclusion":"success","updatedAt":1,"url":""}"#
+    let ci_template = r#"{"current":"observed","observations":[{"commit":"__COMMIT__","tree":"__TREE__","observedAt":1,"runs":[__RUN__],"truncated":false}]}"#
+        .replace("__COMMIT__", wrs_commit()).replace("__TREE__", wrs_tree())
+
+    let probe_run = run_template.replace("__STATUS__", r#""""#)
+    let probe = wrs_format(wrs_input("null", "[]", ci_template.replace("__RUN__", probe_run)))
+    assert probe.ok
+    let remaining: u64 = 163840u64 - probe.text.len()
+    assert remaining > 0
+
+    // Multi-byte UTF-8 status: fill the remaining byte budget exactly, then cross by one byte.
+    let pair_count: u64 = remaining / 2u64
+    let extra: u64 = remaining % 2u64
+    let exact_status: str = "é".repeat(pair_count)
+    if extra == 1u64 {
+        exact_status.push("s")
+    }
+    assert exact_status.len() == remaining
+    let exact_run = run_template.replace("__STATUS__", std.json.encode<str>(exact_status.clone()))
+    let exact = wrs_format(wrs_input("null", "[]", ci_template.replace("__RUN__", exact_run)))
+    assert exact.ok
+    assert exact.text.len() == 163840u64
+    assert exact.text.contains("é")
+
+    let over_status: str = exact_status.clone()
+    over_status.push("é")
+    assert over_status.len() == remaining + 2u64
+    let over_run = run_template.replace("__STATUS__", std.json.encode<str>(over_status))
+    let over = wrs_format(wrs_input("null", "[]", ci_template.replace("__RUN__", over_run)))
+    assert !over.ok
+    assert over.error == "Workspace review summary exceeded its output limit."
+    assert over.text == ""
+
+    let huge_status: str = "s".repeat(200000)
+    let huge_run = run_template.replace("__STATUS__", std.json.encode<str>(huge_status))
+    let huge = wrs_format(wrs_input("null", "[]", ci_template.replace("__RUN__", huge_run)))
+    assert !huge.ok
+    assert huge.error == "Workspace review summary exceeded its output limit."
+}
+
+test "workspace review summary byte cap when no row fits" {
+    let lines: Vec<str> = ["x".repeat(163840)]
+    let matching: Vec<std.json.Value> = [std.json.Value.parse(wrs_check_plain("one")) ?? .Null]
+    let omitted = review_summary_append_checks(mut lines, matching)
+    assert omitted == 1
+    assert lines.len() == 2
+    assert lines[1] == "Matching results were present but omitted because their command evidence exceeded the output bounds."
+}
+
+test "workspace review summary export wrapper returns exact result codes" {
+    let input = wrs_input("null", "[]", "")
+    let decoded = wrs_abi_text(input)
+    assert decoded.starts_with(r#"{"ok":true,"error":"","text":"Aboiteau workspace review summary\n"#)
+
+    let filename_decoded = wrs_filename_abi_text(std.json.encode<str>(wrs_commit()))
+    assert filename_decoded == r#"{"ok":true,"error":"","text":"aboiteau-review-bbbbbbbbbbbb.txt"}"#
+
+    let revision_bad = wrs_abi_text(wrs_input("null", "[]", "").replace(wrs_commit(), "short"))
+    assert revision_bad == r#"{"ok":false,"error":"A patch requires the full reviewed base, commit and tree IDs.","text":""}"#
+}

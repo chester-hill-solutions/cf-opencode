@@ -219,6 +219,69 @@ export interface SlackSegmentsJson {
   text: string
 }
 
+export interface SlackModelRefInput {
+  providerID: string
+  id: string
+  variant?: string | null
+}
+
+export interface SlackModelSummaryJson {
+  providerID: string
+  id: string
+  name?: string | null
+  status?: string | null
+  enabled?: boolean | null
+  type?: string | null
+}
+
+export interface SlackSessionSummaryJson {
+  id: string
+  title?: string | null
+  time?: { updated?: number | null } | null
+  model?: SlackModelRefInput | null
+}
+
+export interface SlackModelListInput {
+  models: SlackModelSummaryJson[]
+  current: string | null
+  limit: number | null
+}
+
+export interface SlackModelSuggestionsInput {
+  models: SlackModelSummaryJson[]
+  ref: string
+  limit: number | null
+}
+
+export interface SlackRelativeTimeInput {
+  timestamp: number | null
+  now: number
+}
+
+export interface SlackSessionListInput {
+  sessions: SlackSessionSummaryJson[]
+  now: number
+  limit: number | null
+  current: string | null
+}
+
+export interface SlackResolveSessionChoiceInput {
+  sessions: SlackSessionSummaryJson[]
+  arg: string
+}
+
+export interface SlackCommandJson {
+  valid: boolean
+  name: string
+  args: string
+}
+
+export interface SessionChoiceJson {
+  kind: "session" | "error"
+  index: number
+  message: string
+}
+
 export interface NativeExecutionSummaryJson {
   state: "pending" | "not_started" | "measured"
   starts: number | null
@@ -480,4 +543,218 @@ export interface ReviewChangesResultJson {
   tree: string
   totalFiles: number
   files: { path: string; status: string; category: string }[]
+}
+
+export interface WorkTurnLinkJson {
+  conversation: string
+  turnID: string
+}
+
+export type ObjectiveEvidenceFactJson =
+  | { id: string; kind: "output"; revision: string }
+  | { id: string; kind: "input"; revision: string | null }
+
+export interface ObjectiveEvidenceRevisionJson {
+  id: string
+  revision: string
+}
+
+export interface ObjectiveEvidenceReceiptJson {
+  id: string
+  output: ObjectiveEvidenceRevisionJson
+  builtFrom: ObjectiveEvidenceRevisionJson[]
+  source: "declared" | "observed" | "verified" | "unknown"
+}
+
+export interface ObjectiveEvidenceOutputJson {
+  id: string
+  revision: string
+  receiptID: string | null
+  source: "declared" | "observed" | "verified" | "unknown"
+  status: "current" | "stale" | "unknown"
+  reason: "matched" | "input_changed" | "input_missing" | "input_uncovered" |
+    "output_uncovered" | "output_changed" | "unverified"
+  path: string[]
+  causeReceiptID: string | null
+  expectedRevision: string | null
+  actualRevision: string | null
+}
+
+export interface ObjectiveEvidenceReportJson {
+  schemaVersion: 1
+  facts: ObjectiveEvidenceFactJson[]
+  history: ObjectiveEvidenceReceiptJson[]
+  outputs: ObjectiveEvidenceOutputJson[]
+}
+
+export interface ObjectiveEvidenceResultJson {
+  ok: boolean
+  error: string
+  report: ObjectiveEvidenceReportJson | null
+}
+
+export type PublicationErrorCode = "INVALID_PUBLICATION" | "GITHUB_UNAVAILABLE"
+
+export interface PublicationRequestParseJson {
+  ok: boolean
+  code: PublicationErrorCode | ""
+  message: string
+  requestID?: string
+  revision?: {
+    bindingID: string
+    base: string
+    commit: string
+    tree: string
+    remoteHead: string | null
+  }
+  title?: string
+  body?: string
+}
+
+export interface RepositoryIdentityJson {
+  ok: boolean
+  code: PublicationErrorCode | ""
+  message: string
+  owner: string
+  repo: string
+}
+
+export interface MatchingBranchJson {
+  ok: boolean
+  code: PublicationErrorCode | ""
+  message: string
+  present: boolean
+  sha: string
+}
+
+export interface PublicationPullJson {
+  ok: boolean
+  code: PublicationErrorCode | ""
+  message: string
+  number: number
+  url: string
+  draft: boolean
+}
+
+export interface WorkspaceRepositoryEnvelopeJson<T> {
+  ok: boolean
+  code: string
+  message: string
+  value: T | null
+}
+
+export interface WorkspaceRepositorySelectionJson {
+  repository: string
+  baseBranch: string
+  workingBranch: string
+  expectedBaseCommit?: string
+}
+
+export interface WorkspaceRepositoryBindingJson extends WorkspaceRepositorySelectionJson {
+  schemaVersion: 1
+  bindingID: string
+  status: "pending" | "bound"
+  baseCommit: string | null
+}
+
+export interface WorkspaceRepositoryImportIdentityJson {
+  schemaVersion: 1
+  bindingID: string
+  revisionID: string
+  commit: string
+  tree: string
+  snapshotSHA256: string
+}
+
+export interface WorkspaceRepositoryBranchReferenceJson {
+  bindingID: string
+  workingBranch: string
+}
+
+export interface ReviewSummaryOutJson {
+  ok: boolean
+  error: string
+  text: string
+}
+
+export interface SlackFormButtonJson {
+  text: string
+  value: string
+  style?: "primary" | "danger"
+}
+
+export type SlackFormParseJson =
+  | { ok: true; answer: Record<string, unknown> }
+  | { ok: false; error: string }
+
+export interface PermissionRuleJson {
+  action: string
+  resource: string
+  effect: "allow" | "ask" | "deny"
+}
+
+export interface ReviewEvidenceEnvelopeJson<T> {
+  ok: boolean
+  error: string
+  value: T
+}
+
+export interface TenantAgentRefJson {
+  tenantID: string
+  agentID: string
+}
+
+export interface AgentSelectionJson {
+  agents: TenantAgentRefJson[]
+  rejected: number
+}
+
+export interface TenantRoleDecisionJson {
+  allowed: boolean
+  status: number
+  error: string
+}
+
+export interface ChannelResolutionJson {
+  state: "legacy" | "resolved" | "unbound" | "invalid" | "unavailable"
+  agent: TenantAgentRefJson | null
+  reason: string
+}
+
+export interface WorkspaceCheckEnvelopeJson<T> {
+  ok: boolean
+  code: string
+  message: string
+  value: T | null
+}
+
+export interface RecoveryEnvelopeJson<T> {
+  ok: boolean
+  code: string
+  message: string
+  value: T | null
+}
+
+export interface RecoveryQueueSummaryJson {
+  depth: number
+  head: null | {
+    id: string
+    source: string
+    enqueuedAt: number
+    attempts: number
+    nextAttemptAt: number | null
+    lastError: string | null
+  }
+}
+
+export interface RecoveryClassificationJson {
+  kind: string
+  blockers: string[]
+  actions: string[]
+}
+
+export interface ValueEnvelopeJson<T> {
+  ok: boolean
+  value?: T
+  error?: string
 }

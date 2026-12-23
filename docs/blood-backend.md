@@ -18,7 +18,11 @@ messages) live in `blood/backend/`.
 | `blood/backend/aboiteau_backend.wasm` | Built cdylib, committed so typecheck/tests/deploys work without Blood installed |
 | `scripts/build-blood.ts` | `bun run build:blood`: compiles the package and writes the committed wasm |
 | `scripts/lib/inline-wasm.ts` | Inlines the emitted wasm asset as a `data:` URL for bundlers that embed one JS string (provider-egress probe, packaged workspace host) |
-| `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export |
+| `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export, composed from the API modules below |
+| `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
+| `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
+| `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
+| `src/blood/api-turns.ts` | Work-turn links, objective evidence, publication, settings, tenancy, forms, permissions, review evidence, recovery, commit, runtime upgrade and turn methods |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
@@ -124,6 +128,27 @@ listed decisions are resolved inside Blood.
 | `src/workspace-review-changes.ts` | `workspace_review_changes.blood` | revision match, total/file count rule, file/status/category validation, hidden path character check | union literal projection |
 | `src/workspace-github-ci.ts` | `workspace_github_ci.blood` | run URL construction | zod schemas and route constants |
 | `src/workspace-sync.ts` | `workspace_sync.blood` | mode/commit/outcome guards | types |
+| `src/branch-status-document.ts` | `branch_status_document.blood` | HTTPS origin allowlist decision (template substitution stays in TS) | static HTML template and `URL.origin` extraction |
+| `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
+| `src/objective-evidence.ts` | `objective_evidence.blood` | graph validation (identifiers, closed values, limits), active receipt selection, contradiction/unknown propagation, deterministic shortest cause paths, report assembly | types only |
+| `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
+| `src/settings.ts` | `settings.blood` | settings model validation, normalization and limits (permission counts/lengths, default poll interval) | `defaultSettings` env wiring and stored-settings types |
+| `src/slack-command-format.ts` | `slack_command_format.blood` | model refs, argument cleaning, model/session list formatting, command parsing, suggestions and session choice resolution | Slack command wiring |
+| `src/slack-forms.ts` | `slack_forms.blood` | field visibility, form card/hint/button rendering, answer parsing and coercion, confirmation text | Slack button delivery |
+| `src/work-turn-link.ts` | `work_turn_link.blood` | conversation/turn ID validation, form-urlencoded work paths/URLs, URLSearchParams-compatible link reading | `URL` origin normalisation |
+| `src/workspace-publication.ts` | `workspace_publication.blood` | publication request validation, repository identity, matching-branch and pull-request response validation | GitHub HTTP calls, token handling, publication orchestration |
+| `src/workspace-repository.ts` | `workspace_repository.blood` | repository URL/branch canonicalisation, selection/binding/receipt/import-identity validation, branch reference parsing, selection equality | error classes, logging, async conflict response parsing |
+| `src/workspace-review-summary.ts` | `workspace_review_summary.blood` | bounded plaintext review summary rendering, Cc/Cf and bidi escaping, row/byte limits, GitHub CI section, summary filename | Zod validation of GitHub CI runs, Error throwing |
+| `src/permissions.ts` | `permissions.blood` | safe/deny command tables, baseline/allow/ask/deny ordering, dotenv/SSH/metadata/state denials | settings/repository-inspection constant imports |
+| `src/tenancy.ts` | `tenancy.blood` | tenant/agent validation and keys, conversation-key parse/format, tenancy mode, agent selection, channel resolution and role decision rules | D1 query execution, Response objects, binding reads |
+| `src/workspace-check.ts` | `workspace_check.blood` | argv/request/intent/local-receipt validation, exact-key records, named string patterns, request projection and equality | async SHA-256 digest, validation error class, RegExp-to-pattern mapping |
+| `src/workspace-review-evidence.ts` | `workspace_review_evidence.blood` | evidence marker, record validation/composition, delivery summary, bounded Markdown comment formatting, Cc/Cf and bidi escaping | publication error class, GitHub comment I/O |
+| `src/questions.ts` | `questions.blood` | pending question/permission projection, option derivation, field filtering | route and Slack wiring |
+| `src/work-progress.ts` | `work_progress.blood` | turn/conversation progress milestones, attention precedence, settlement/retry projections, labels and guidance | settlement/failure-policy re-exports |
+| `src/recovery.ts` | `recovery.blood` | recovery request/action validation, queue summaries, blocker classification, snapshot payload and SHA-256 snapshot ID | host clock and storage/HTTP orchestration |
+| `src/workspace-commit.ts` | `workspace_commit.blood` | commit message normalization and 1–200 limit, printable check, path safety/dedupe/limits and error strings | interface/wrapper union |
+| `src/runtime-upgrade.ts` | `runtime_upgrade.blood` | pending intent and split manifest validation, timeout coercion/cap, restore verification decisions, completion receipt assembly and restore-error classification | WebCrypto context digest, client I/O, timers/AbortController, RuntimeUpgradeError class |
+| `src/turns.ts` | `turns.blood` | turn retention, public projection, idempotency keys, admission, dispatch, queue revisions, cancellation and interruption evidence | WebCrypto SHA-256 in `turnDigest`, UUID/clock inputs, interfaces |
 
 ## What remains in TypeScript
 
@@ -138,9 +163,14 @@ listed decisions are resolved inside Blood.
   `KEY_PATTERN`, publication RegExp constants and secret key names stay where
   the web bundle and other modules already import them; Blood validates against
   or receives them explicitly.
-- **Unicode-table-heavy helpers**: `agent-name` (NFC normalisation) and
-  feedback control-category filters, which depend on full Unicode category data
-  that this wasm build does not carry.
+- **Unicode-table-heavy helpers**: `agent-name` (NFC normalisation). Cc/Cf
+  classification is implemented in Blood (`repository_inspection.is_control_or_format`)
+  and reused by objective-evidence, workspace-review-summary and
+  workspace-review-evidence.
+- **Host-dependent pure modules not yet ported**: `src/automation-schedule.ts`
+  (Intl time-zone planning), `src/archive-crypto.ts` (WebCrypto), the HTML
+  template in `src/branch-status-document.ts`, and root-level control-server /
+  runtime/opencode route modules.
 - **Container-side servers** (`control-server.ts`, `runtime/`): they run in the
   container image and keep using the same Worker modules where they share code.
 
@@ -166,17 +196,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Recorded on 2026-12-22 on macOS arm64 (Blood 0.0.19):
+Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 1631128 bytes -> blood/backend/aboiteau_backend.wasm (sha256 c149feb330ed54b0d63829178cecf2c339a8db03fc1f42eeb02a9a38dd498697)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=112 executed=0 passed=112 failed=0 skipped=0 refused=0 cached=112` (exit 0)
-- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0); `blood test` 112 passed (exit 0)
+- `bun run build:blood` — `built 3014639 bytes -> blood/backend/aboiteau_backend.wasm (sha256 9153c1d2ec434956459cba9fb1df4ea74e97fef7837b773c95920c6705b9196e)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=443 executed=5 passed=443 failed=0 skipped=0 refused=0 cached=438` (exit 0)
+- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
-- `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0)
+- `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet, strict types, DRY, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
+
+Blood backend totals: 80 domain modules, 83 `.blood` sources, 41 `*_tests.blood` suites,
+316 `@export` wrappers, 443 Blood tests and 38,460 lines of Blood.
 
 ## Performance
 
@@ -287,10 +320,77 @@ Same method (warmed, same process, Blood via wasm vs original TS from `HEAD`):
 | `turnRetryDelay` | 0.008 us | 0.013 us | 1.7x |
 | `turnRetryStatus` | 0.048 us | 1.507 us | 31.5x |
 
+### Wave added on 2026-12-23 (Slack, workspace, evidence, tenancy, forms, settings, recovery, turns)
+
+Same method: warmed, same process, Blood via wasm versus the original TypeScript
+from `git archive HEAD` (the fork commit before this wave). Outputs were compared
+with deep equality; JSON-serialized outputs match exactly. The only raw-object
+differences were `newTurn`'s random UUID (expected) and own `undefined`
+properties that JSON omits (for example `turnID: undefined` after a terminal
+turn and absent optional question fields). Ratios above 1 mean Blood is slower;
+the absolute cost is the wasm JSON boundary.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `parseSlackCommand` | 0.150 us | 0.560 us | 3.73x |
+| `cleanArg` | 0.088 us | 0.239 us | 2.70x |
+| `relativeTime` | 0.025 us | 0.666 us | 26.72x |
+| `modelSuggestions` | 0.351 us | 4.934 us | 14.04x |
+| `formatModelList` | 1.615 us | 5.740 us | 3.55x |
+| `formatSessionList` | 1.926 us | 7.345 us | 3.81x |
+| `resolveSessionChoice` | 0.099 us | 3.521 us | 35.72x |
+| `assessObjectiveEvidence` (stale + recheck) | 2.885 us | 20.021 us | 6.94x |
+| `workTurnPath` | 0.304 us | 0.441 us | 1.45x |
+| `workTurnURL` | 0.604 us | 0.787 us | 1.30x |
+| `readWorkTurnLink` | 0.459 us | 0.567 us | 1.23x |
+| `limitFor` (matched path) | 0.059 us | 0.322 us | 5.46x |
+| `limitFor` (default path) | 0.168 us | 0.204 us | 1.21x |
+| `parsePublicationRequest` | 3.763 us | 6.050 us | 1.61x |
+| `repositoryIdentity` | 0.031 us | 0.685 us | 22.14x |
+| `parseWorkspaceRepositorySelection` | 0.387 us | 2.610 us | 6.74x |
+| `parseWorkspaceRepositoryBinding` | 0.532 us | 7.060 us | 13.27x |
+| `validateSettings` | 0.481 us | 15.711 us | 32.66x |
+| `normalizeSettings` | 0.115 us | 17.465 us | 151.82x |
+| `attachConnections` | 0.648 us | 13.084 us | 20.20x |
+| `describeForm` | 2.922 us | 6.086 us | 2.08x |
+| `formButtons` | 0.222 us | 6.638 us | 29.85x |
+| `parseFormAnswer` (single field) | 0.300 us | 5.667 us | 18.88x |
+| `parseFormAnswer` (multi-field) | 0.517 us | 5.374 us | 10.40x |
+| `buildPermissionRules` | 1.541 us | 10.458 us | 6.78x |
+| `composeReviewEvidence` | 7.779 us | 24.304 us | 3.12x |
+| `formatReviewEvidenceComment` | 2.660 us | 25.828 us | 9.71x |
+| `conversationKey` | 0.037 us | 1.346 us | 36.07x |
+| `parseConversationKey` | 0.095 us | 0.713 us | 7.51x |
+| `selectAgents` | 0.288 us | 3.459 us | 12.02x |
+| `parseWorkspaceCheckRequest` | 1.115 us | 6.431 us | 5.77x |
+| `parseWorkspaceCheckIntent` | 2.636 us | 18.474 us | 7.01x |
+| `parseWorkspaceCheckLocalReceipt` | 4.573 us | 46.650 us | 10.20x |
+| `formatWorkspaceReviewSummary` | 19.566 us | 58.250 us | 2.98x |
+| `workspaceReviewSummaryFilename` | 0.058 us | 0.676 us | 11.72x |
+| `statusDocument` | 0.273 us | 0.502 us | 1.84x |
+| `isTerminalTurn` | 0.014 us | 0.319 us | 22.27x |
+| `retainTurns` | 0.953 us | 9.573 us | 10.05x |
+| `publicTurn` | 0.602 us | 8.715 us | 14.48x |
+| `waitingKey` | 0.086 us | 5.283 us | 61.39x |
+| `transitionedTurn` | 0.229 us | 14.032 us | 61.32x |
+| `hasInterruptionEvidence` | 0.025 us | 6.167 us | 251.18x |
+| `projectQuestions` | 0.727 us | 13.091 us | 17.99x |
+| `turnProgress` | 0.270 us | 7.565 us | 28.03x |
+| `conversationProgress` | 4.595 us | 8.941 us | 1.95x |
+| `recoveryRequest` | 0.135 us | 1.419 us | 10.53x |
+| `recoveryQueueSummary` | 0.072 us | 3.137 us | 43.46x |
+| `classifyRecovery` | 0.174 us | 4.332 us | 24.86x |
+| `parseCommitRequest` | 0.996 us | 3.144 us | 3.16x |
+| `parseRuntimeUpgradePending` | 0.560 us | 13.305 us | 23.74x |
+
+`prepareSlackFormAnswer` and other non-listed helpers follow the same boundary cost. The
+slowest measured new call is `formatWorkspaceReviewSummary` at about 58 us;
+most calls are 0.2–20 us.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 1,631,128 bytes raw, 518,276 bytes gzip.
-- Fresh-process import + instantiation: about 17 ms warm (about 49 ms on the
+- `blood/backend/aboiteau_backend.wasm`: 3,014,639 bytes raw, 983,525 bytes gzip.
+- Fresh-process import + instantiation: about 28 ms warm (about 55 ms on the
   first cold run measured).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

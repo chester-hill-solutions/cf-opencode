@@ -1,0 +1,201 @@
+namespace aboiteau.backend
+
+// Work-turn links from src/work-turn-link.ts, with KEY_PATTERN from
+// src/conversation-key.ts: ^[A-Za-z0-9:.\\_-]{1,256}$
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkTurnLink {
+    conversation: str
+    @std.Json(rename: "turnID") turn_id: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkTurnUrlInput {
+    protocol: str
+    origin: str
+    conversation: str
+    turn_id: str
+}
+
+/// True when text matches KEY_PATTERN: 1..256 ASCII letters, digits, ':', '.', '\\', '_' or '-'.
+pub fn is_conversation_key(text: str) -> bool {
+    if text.len() == 0 || text.len() > 256 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == ':' || c == '.' || c == '\\' ||
+            c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// True when text matches /^[A-Za-z0-9_-]{1,128}$/.
+pub fn is_work_turn_id(text: str) -> bool {
+    if text.len() == 0 || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// src/work-turn-link.ts isWorkTurn: a valid conversation key other than "." or "..",
+/// and a valid work turn ID.
+pub fn is_work_turn(conversation: str, turn_id: str) -> bool {
+    if conversation == "." || conversation == ".." { return false }
+    is_conversation_key(conversation) && is_work_turn_id(turn_id)
+}
+
+/// application/x-www-form-urlencoded serialization used by URLSearchParams:
+/// space becomes '+', A-Za-z0-9*-._ stay literal, every other byte is uppercase %XX.
+pub fn encode_form_value(text: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, text)
+    out
+}
+
+/// Lossy URLSearchParams component decoding: '+' becomes a space, malformed or
+/// truncated '%' escapes stay literal, and invalid UTF-8 becomes U+FFFD.
+pub fn decode_form_value(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_form_lossy(mut out, text)
+    out
+}
+
+/// workTurnPath: "/workspace/?conversation=...&turn=...", or None when either ID is invalid.
+pub fn work_turn_path(conversation: str, turn_id: str) -> Option<str> {
+    if !is_work_turn(conversation, turn_id) { return .None }
+    let out: str = "/workspace/?conversation="
+    out.push(encode_form_value(conversation))
+    out.push("&turn=")
+    out.push(encode_form_value(turn_id))
+    .Some(out)
+}
+
+/// True exactly for deployment.protocol "https:" or "http:".
+pub fn work_turn_protocol_valid(protocol: str) -> bool {
+    protocol == "https:" || protocol == "http:"
+}
+
+/// workTurnURL with the origin passed as already-normalised WHATWG URL.origin
+/// (scheme://host[:port], no trailing slash). Returns origin + path when the
+/// protocol is http:/https: and the IDs are valid; URL origin normalisation
+/// (default ports, host casing, risk of trailing path) stays in the host.
+pub fn work_turn_url(input: WorkTurnUrlInput) -> Option<str> {
+    if !work_turn_protocol_valid(input.protocol) { return .None }
+    let path = match work_turn_path(input.conversation, input.turn_id) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let out: str = input.origin.clone()
+    out.push(path)
+    .Some(out)
+}
+
+/// readWorkTurnLink: parse search like new URLSearchParams(search), then require
+/// exactly one "conversation" and one "turn" entry, both non-empty and forming
+/// a valid work turn.
+pub fn read_work_turn_link(search: str) -> Option<WorkTurnLink> {
+    let start: u64 = if search.len() > 0 && search.byte(0) == '?' { 1 } else { 0 }
+    let conversation_count: u64 = 0
+    let turn_count: u64 = 0
+    let conversation: str = ""
+    let turn_id: str = ""
+    let scan: u64 = start
+    while scan <= search.len() {
+        let end: u64 = search.len()
+        for j in scan..search.len() {
+            if search.byte(j) == '&' {
+                end = j
+                break
+            }
+        }
+        if end > scan {
+            let eq: i64 = -1
+            for j in scan..end {
+                if search.byte(j) == '=' {
+                    eq = j.to_i64()
+                    break
+                }
+            }
+            let name_end: u64 = if eq >= 0 { eq.to_u64() } else { end }
+            let value_start: u64 = if eq >= 0 { name_end + 1 } else { end }
+            let name = decode_form_value(search[scan..name_end])
+            if name == "conversation" {
+                conversation_count += 1
+                if conversation_count == 1 {
+                    conversation = decode_form_value(search[value_start..end])
+                }
+            } else if name == "turn" {
+                turn_count += 1
+                if turn_count == 1 {
+                    turn_id = decode_form_value(search[value_start..end])
+                }
+            }
+        }
+        if end >= search.len() { break }
+        scan = end + 1
+    }
+    if conversation_count != 1 || turn_count != 1 { return .None }
+    if conversation.len() == 0 || turn_id.len() == 0 { return .None }
+    if !is_work_turn(conversation, turn_id) { return .None }
+    .Some(WorkTurnLink { conversation, turn_id })
+}
+
+@export("is_work_turn")
+pub fn wasm_is_work_turn(conversation: [u8], turn_id: [u8]) -> bool {
+    let conversation_text = match read_text(conversation) { .Some(v) => v, .None => { return false } }
+    let turn_text = match read_text(turn_id) { .Some(v) => v, .None => { return false } }
+    is_work_turn(conversation_text, turn_text)
+}
+
+@export("work_turn_path")
+pub fn wasm_work_turn_path(conversation: [u8], turn_id: [u8], mut out: [u8]) -> i32 {
+    let conversation_text = match read_text(conversation) { .Some(v) => v, .None => { return -2 } }
+    let turn_text = match read_text(turn_id) { .Some(v) => v, .None => { return -2 } }
+    let path = match work_turn_path(conversation_text, turn_text) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(path, mut out)
+}
+
+@export("work_turn_protocol_valid")
+pub fn wasm_work_turn_protocol_valid(protocol: [u8]) -> bool {
+    match read_text(protocol) {
+        .Some(v) => work_turn_protocol_valid(v),
+        .None => false,
+    }
+}
+
+@export("work_turn_url")
+pub fn wasm_work_turn_url(protocol: [u8], origin: [u8], conversation: [u8], turn_id: [u8], mut out: [u8]) -> i32 {
+    let protocol_text = match read_text(protocol) { .Some(v) => v, .None => { return -2 } }
+    let origin_text = match read_text(origin) { .Some(v) => v, .None => { return -2 } }
+    let conversation_text = match read_text(conversation) { .Some(v) => v, .None => { return -2 } }
+    let turn_text = match read_text(turn_id) { .Some(v) => v, .None => { return -2 } }
+    let input = WorkTurnUrlInput {
+        protocol: protocol_text,
+        origin: origin_text,
+        conversation: conversation_text,
+        turn_id: turn_text,
+    }
+    let url = match work_turn_url(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(url, mut out)
+}
+
+@export("read_work_turn_link")
+pub fn wasm_read_work_turn_link(search: [u8], mut out: [u8]) -> i32 {
+    let search_text = match read_text(search) { .Some(v) => v, .None => { return -2 } }
+    let link = match read_work_turn_link(search_text) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<WorkTurnLink>(link), mut out)
+}

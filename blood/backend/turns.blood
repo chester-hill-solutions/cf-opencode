@@ -1,0 +1,1902 @@
+namespace aboiteau.backend
+
+// Caller-facing turn records and lifecycle operations from src/turns.ts.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; -2 malformed UTF-8/JSON or
+// wrong wrapper shape, -1 output buffer too small):
+//   turn_retention_count / turn_retention_ms / turn_key_window_ms / turn_key_limit
+//                          -> constant number
+//   terminal_turn_states  -> ["completed","failed","cancelled"]
+//   is_terminal_turn      JSON turn state string -> bool
+//   has_verified_stop     JSON TurnRecord (or null) -> bool
+//   turn_digest_body      {text, delivery, user?, model?, nativeCheckGrant?, workOrder?}
+//                          -> canonical JSON body fed to SHA-256 by TypeScript
+//   new_turn               {id, now, delivery, digest, state, acceptedAt?, queueID?,
+//                            settingsVersion?, model?}
+//                          -> TurnRecord (TypeScript supplies id=crypto.randomUUID(),
+//                             now=Date.now())
+//   retain_turns           {state, now?} -> {turns, turnKeys}
+//   public_turn            {turn, options?} -> PublicTurn
+//   waiting_key            {state, key, limit, digest?} -> WaitingKeyOutcome | null
+//   admit_turn             {state, turn, key?, active?, now?} -> {result, next?}
+//   is_fresh_turn_state    ConversationState -> bool
+//   existing_turn_key      {state, key, digest, now?} -> TurnBeginResult | null
+//   reconcile_lost_queue_turn {state, turn} -> TurnRecord
+//   abandoned_turn         {state, id, key?} -> ConversationState | null
+//   transitioned_turn      {state, id, patch} -> {next, turn} | null
+//   turn_by_id             {state, id} -> TurnRecord | null
+//   claimed_queued_revision {state, queueID} -> {turn, revision} | null
+//   blocked_queued_revision {state, queueID, code, now?} -> ConversationState | null
+//   cancel_waiting_turns   {state, now?} -> {turns} | {}
+//   has_interruption_evidence {state, turn} -> bool
+//   dispatch_conversation_turn {state, reservation, turnBaseline?, queueID?, turn?,
+//                                 appliedModel?, now?} -> ConversationState
+//   without_queue_entry    {state, index} -> ConversationState
+//
+// TypeScript supplies Date.now() as now (the ABI defaults to 0 when omitted)
+// and crypto.randomUUID() as id. turnDigest's SHA-256 and hex slicing stay in
+// TypeScript; this module supplies its exact canonical body.
+
+pub const TURN_RETENTION_COUNT: u64 = 50
+pub const TURN_RETENTION_MS: f64 = 259_200_000.0
+pub const TURN_KEY_WINDOW_MS: f64 = 86_400_000.0
+pub const TURN_KEY_LIMIT: u64 = 200
+pub const TERMINAL_TURN_STATES: [str; 3] = ["completed", "failed", "cancelled"]
+
+pub struct RetainedTurns {
+    turns: buf<std.json.Value>
+    turnKeys: std.json.Value
+}
+
+pub struct TransitionedTurn {
+    next: std.json.Value
+    turn: std.json.Value
+}
+
+pub struct AdmitTurnOutcome {
+    result: std.json.Value
+    next: Option<std.json.Value>
+}
+
+pub struct ClaimedQueuedRevision {
+    turn: std.json.Value
+    revision: std.json.Value
+}
+
+priv struct TimedTurnKey {
+    key: str
+    at: f64
+    index: u64
+    value: std.json.Value
+}
+
+// --- JSON value helpers ---
+
+pub fn turns_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => match number_as_f64(value) {
+            .Some(parsed) => parsed != 0.0,
+            .None => true,
+        },
+        .Str { value } => value.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn turns_empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Object { keys, values }
+}
+
+priv fn turns_object_set(base: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let replaced: bool = false
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                if !replaced && old_keys[i] == key {
+                    keys.push(key.clone())
+                    values.push(field.clone())
+                    replaced = true
+                } else {
+                    keys.push(old_keys[i].clone())
+                    values.push(old_values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    if !replaced {
+        keys.push(key.clone())
+        values.push(field.clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn turns_object_remove(base: std.json.Value, key: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                if old_keys[i] == key { continue }
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    .Object { keys, values }
+}
+
+priv fn turns_string(source: std.json.Value, key: str) -> Option<str> {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn turns_number(source: std.json.Value, key: str) -> Option<f64> {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Number { value } => number_as_f64(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn turns_bool(source: std.json.Value, key: str) -> Option<bool> {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn turns_strict_true(source: std.json.Value, key: str) -> bool {
+    match turns_bool(source, key) {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+priv fn turns_list(source: std.json.Value, key: str) -> buf<std.json.Value> {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .List { items } => items,
+            _ => std.buf.new<std.json.Value>(),
+        },
+        .None => std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn turns_present(source: std.json.Value, key: str) -> bool {
+    json_get(source, key).is_some()
+}
+
+priv fn turns_value_or_null(source: std.json.Value, key: str) -> std.json.Value {
+    match json_get(source, key) {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+priv fn turns_nullish_or_null(source: std.json.Value, key: str) -> std.json.Value {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Null => .Null,
+            _ => found,
+        },
+        .None => .Null,
+    }
+}
+
+priv fn turns_number_value(value: f64) -> std.json.Value {
+    if std.f64.is_finite(value) && value == std.f64.floor(value) &&
+        std.f64.abs(value) <= 9_007_199_254_740_991.0 {
+        return .Number { value: std.json.Number { text: std.json.encode<i64>(value.to_i64()) } }
+    }
+    .Number { value: std.json.Number { text: std.json.encode<f64>(value) } }
+}
+
+priv fn turns_optional_number_value(value: Option<f64>) -> std.json.Value {
+    match value {
+        .Some(number) => turns_number_value(number),
+        .None => .Null,
+    }
+}
+
+priv fn turns_string_list(items: Vec<str>) -> std.json.Value {
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        values.push(.Str { value: item.clone() })
+    }
+    .List { items: values }
+}
+
+priv fn turns_string_in(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+// ECMAScript Date.prototype.toISOString() for a Date-valid millisecond value.
+priv fn turns_iso(value: f64) -> str {
+    if value != value { return "not recorded" }
+    let truncated = if value < 0.0 { -std.f64.floor(-value) } else { std.f64.floor(value) }
+    review_summary_instant_number(truncated)
+}
+
+// ECMAScript `new Date(value).toISOString()` for a JSON field that is not undefined.
+priv fn turns_iso_field(source: std.json.Value, key: str) -> Option<str> {
+    match json_get(source, key) {
+        .Some(found) => match found {
+            .Number { value } => match number_as_f64(value) {
+                .Some(number) => .Some(turns_iso(number)),
+                .None => .Some("not recorded"),
+            },
+            .Null => .Some(turns_iso(0.0)),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// --- Constants and terminal state ---
+
+pub fn is_terminal_turn(state: str) -> bool {
+    for candidate in TERMINAL_TURN_STATES {
+        if candidate == state { return true }
+    }
+    false
+}
+
+pub fn has_verified_stop(turn: std.json.Value) -> bool {
+    let cancellation = match json_get(turn, "cancellation") {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    if !cancellation.is_object() { return false }
+    if !turns_strict_true(cancellation, "verified") { return false }
+    match json_get(cancellation, "observedStop") {
+        .Some(observed) => turns_truthy(observed),
+        .None => false,
+    }
+}
+
+// --- Canonical digest body ---
+
+pub fn turn_digest_body(input: std.json.Value) -> str {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    // [input.user ?? null, input.delivery, input.text, ...]
+    items.push(turns_value_or_null(input, "user"))
+    items.push(turns_value_or_null(input, "delivery"))
+    items.push(turns_value_or_null(input, "text"))
+    // ...(input.model === undefined ? [] : [input.model])
+    if turns_present(input, "model") {
+        items.push(turns_value_or_null(input, "model"))
+    }
+    // ...(grant ? ["native-check-grant", grant] : [])
+    match turns_digest_grant(input) {
+        .Some(grant) => {
+            items.push(.Str { value: "native-check-grant" })
+            items.push(grant)
+        },
+        .None => {}
+    }
+    // ...(order ? ["work-order", [goal, context ?? null, constraints ?? null, acceptanceCriteria ?? null]] : [])
+    match json_get(input, "workOrder") {
+        .Some(order) => {
+            if turns_truthy(order) {
+                let order_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                order_items.push(turns_nullish_or_null(order, "goal"))
+                order_items.push(turns_nullish_or_null(order, "context"))
+                order_items.push(turns_nullish_or_null(order, "constraints"))
+                order_items.push(turns_nullish_or_null(order, "acceptanceCriteria"))
+                items.push(.Str { value: "work-order" })
+                items.push(.List { items: order_items })
+            }
+        },
+        .None => {}
+    }
+    std.json.encode<std.json.Value>(.List { items })
+}
+
+priv fn turns_digest_grant(input: std.json.Value) -> Option<std.json.Value> {
+    let raw = match json_get(input, "nativeCheckGrant") {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    match raw.clone() {
+        .Str { value } => {
+            if value.len() == 0 { return .None }
+            .Some(.Str { value })
+        },
+        .Null => .None,
+        _ => {
+            if !turns_truthy(raw) { return .None }
+            let grant = turns_empty_object()
+            // JSON.stringify({ scope: raw.scope, paths: [...raw.paths].sort() })
+            if turns_present(raw, "scope") {
+                grant = turns_object_set(grant, "scope", turns_value_or_null(raw, "scope"))
+            }
+            let paths: Vec<str> = []
+            match json_get(raw, "paths") {
+                .Some(found) => match found {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            match items[i].clone() {
+                                .Str { value } => paths.push(value),
+                                _ => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                },
+                .None => {}
+            }
+            paths.sort_by { left, right => objective_evidence_compare(left, right) }
+            let filled_grant = turns_object_set(grant, "paths", turns_string_list(paths))
+            let encoded = std.json.encode<std.json.Value>(filled_grant)
+            .Some(.Str { value: encoded })
+        },
+    }
+}
+
+// --- New turn ---
+
+pub fn new_turn(input: std.json.Value) -> std.json.Value {
+    let raw_id: str = match turns_string(input, "id") { .Some(v) => v, .None => "" }
+    let state: str = match turns_string(input, "state") { .Some(v) => v, .None => "" }
+    let delivery: str = match turns_string(input, "delivery") { .Some(v) => v, .None => "" }
+    let digest: str = match turns_string(input, "digest") { .Some(v) => v, .None => "" }
+    let now: f64 = match turns_number(input, "now") { .Some(v) => v, .None => 0.0 }
+    let accepted_at: f64 = match turns_number(input, "acceptedAt") {
+        .Some(v) => v,
+        .None => now,
+    }
+    let result = turns_empty_object()
+    result = turns_object_set(result, "id", .Str { value: "turn_${raw_id}" })
+    result = turns_object_set(result, "state", .Str { value: state })
+    result = turns_object_set(result, "acceptedAt", turns_number_value(accepted_at))
+    result = turns_object_set(result, "delivery", .Str { value: delivery })
+    result = turns_object_set(result, "digest", .Str { value: digest })
+    // ...(input.queueID ? { queueID: input.queueID } : {})
+    match turns_string(input, "queueID") {
+        .Some(queue_id) => if queue_id.len() > 0 {
+            result = turns_object_set(result, "queueID", .Str { value: queue_id })
+        },
+        .None => {}
+    }
+    // ...(input.model ? { requestedModel: input.model } : {})
+    match turns_string(input, "model") {
+        .Some(model) => if model.len() > 0 {
+            result = turns_object_set(result, "requestedModel", .Str { value: model })
+        },
+        .None => {}
+    }
+    // ...(input.settingsVersion !== undefined ? { configuration: { settingsVersion: input.settingsVersion } } : {})
+    if turns_present(input, "settingsVersion") {
+        let configuration = turns_empty_object()
+        let configuration = turns_object_set(configuration, "settingsVersion", turns_value_or_null(input, "settingsVersion"))
+        result = turns_object_set(result, "configuration", configuration)
+    }
+    result
+}
+
+// --- Retention ---
+
+priv fn turns_pending_github_review(turn: std.json.Value) -> bool {
+    match json_get(turn, "githubReview") {
+        .Some(review) => if !turns_truthy(review) { return false },
+        .None => { return false }
+    }
+    match turns_string(turn, "state") {
+        .Some(state) => state == "queued" || state == "running",
+        .None => false,
+    }
+}
+
+pub fn retain_turns(state: std.json.Value, now: f64) -> RetainedTurns {
+    let turns = turns_list(state, "turns")
+    let referenced: Vec<str> = []
+    match turns_string(state, "turnID") {
+        .Some(turn_id) => if turn_id.len() > 0 { referenced.push(turn_id) },
+        .None => {}
+    }
+    let queue = turns_list(state, "queue")
+    for i in 0..queue.len() {
+        match turns_string(queue[i].clone(), "turnID") {
+            .Some(turn_id) => if turn_id.len() > 0 && !turns_string_in(referenced, turn_id) {
+                referenced.push(turn_id)
+            },
+            .None => {}
+        }
+    }
+    let newest: Vec<str> = []
+    let start: u64 = if turns.len() > TURN_RETENTION_COUNT { turns.len() - TURN_RETENTION_COUNT } else { 0 }
+    for i in start..turns.len() {
+        match turns_string(turns[i], "id") {
+            .Some(turn_id) => newest.push(turn_id),
+            .None => {}
+        }
+    }
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        let turn_id = turns_string(turn, "id")
+        let kept_ref: bool = match turn_id.clone() {
+            .Some(found) => turns_string_in(referenced, found),
+            .None => false,
+        }
+        let kept_newest: bool = match turn_id {
+            .Some(found) => turns_string_in(newest, found),
+            .None => false,
+        }
+        let recent: bool = match turns_number(turn, "acceptedAt") {
+            .Some(accepted_at) => now - accepted_at < TURN_RETENTION_MS,
+            .None => false,
+        }
+        if kept_ref || turns_pending_github_review(turn) || kept_newest || recent {
+            kept.push(turn.clone())
+        }
+    }
+    let timed: Vec<TimedTurnKey> = []
+    match json_get(state, "turnKeys") {
+        .Some(found) => match found {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    match turns_number(values[i], "at") {
+                        .Some(at) => {
+                            if std.f64.is_finite(at) && now - at <= TURN_KEY_WINDOW_MS {
+                                timed.push(TimedTurnKey {
+                                    key: keys[i].clone(),
+                                    at,
+                                    index: i,
+                                    value: values[i].clone(),
+                                })
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    timed.sort_by { left, right =>
+        if left.at < right.at { .Less }
+        else if left.at > right.at { .Greater }
+        else if left.index < right.index { .Less }
+        else if left.index > right.index { .Greater }
+        else { .Equal }
+    }
+    let key_start: u64 = if timed.len() > TURN_KEY_LIMIT { timed.len() - TURN_KEY_LIMIT } else { 0 }
+    let key_keys: buf<str> = std.buf.new<str>()
+    let key_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in key_start..timed.len() {
+        key_keys.push(timed[i].key.clone())
+        key_values.push(timed[i].value.clone())
+    }
+    RetainedTurns {
+        turns: kept,
+        turnKeys: .Object { keys: key_keys, values: key_values },
+    }
+}
+
+priv fn turns_retained_value(retained: RetainedTurns) -> std.json.Value {
+    let result = turns_empty_object()
+    result = turns_object_set(result, "turns", .List { items: retained.turns.clone() })
+    turns_object_set(result, "turnKeys", retained.turnKeys)
+}
+
+// --- Public projection ---
+
+pub fn public_turn(turn: std.json.Value, options: std.json.Value) -> std.json.Value {
+    let turn_state: str = match turns_string(turn, "state") { .Some(v) => v, .None => "" }
+    let projected_state = turn_state.clone()
+    let finished_override: Option<str> = .None
+    match json_get(options, "completion") {
+        .Some(completion) => {
+            if turns_truthy(completion) && !is_terminal_turn(turn_state) {
+                match turns_string(completion, "outcome") {
+                    .Some(outcome) => projected_state = outcome,
+                    .None => {}
+                }
+                match turns_number(completion, "at") {
+                    .Some(at) => finished_override = .Some(turns_iso(at)),
+                    .None => finished_override = .Some(turns_iso(0.0)),
+                }
+            }
+        },
+        .None => {}
+    }
+    let result = turns_empty_object()
+    result = turns_object_set(result, "id", .Str { value: match turns_string(turn, "id") { .Some(v) => v, .None => "" } })
+    result = turns_object_set(result, "state", .Str { value: projected_state })
+    let accepted_at: f64 = match turns_number(turn, "acceptedAt") { .Some(v) => v, .None => 0.0 }
+    result = turns_object_set(result, "acceptedAt", .Str { value: turns_iso(accepted_at) })
+    match turns_iso_field(turn, "startedAt") {
+        .Some(value) => result = turns_object_set(result, "startedAt", .Str { value }),
+        .None => {}
+    }
+    match turns_iso_field(turn, "finishedAt") {
+        .Some(value) => result = turns_object_set(result, "finishedAt", .Str { value }),
+        .None => {}
+    }
+    match finished_override {
+        .Some(value) => result = turns_object_set(result, "finishedAt", .Str { value }),
+        .None => {}
+    }
+    // Identity: truthy string fields.
+    match turns_string(turn, "sessionID") {
+        .Some(value) => if value.len() > 0 { result = turns_object_set(result, "sessionID", .Str { value }) },
+        .None => {}
+    }
+    match turns_string(turn, "runtimeGeneration") {
+        .Some(value) => if value.len() > 0 { result = turns_object_set(result, "runtimeGeneration", .Str { value }) },
+        .None => {}
+    }
+    // Revision: everything except the internal sessionID.
+    match json_get(turn, "revision") {
+        .Some(revision) => {
+            if turns_truthy(revision) {
+                let projected_revision = turns_object_remove(revision, "sessionID")
+                result = turns_object_set(result, "revision", projected_revision)
+            }
+        },
+        .None => {}
+    }
+    // Admission failure and next action.
+    match turns_string(turn, "admissionFailure") {
+        .Some(failure) => {
+            if failure.len() > 0 {
+                result = turns_object_set(result, "admissionFailure", .Str { value: failure.clone() })
+                let action = if failure == "model_unavailable" {
+                    "choose_available_model_then_submit_with_new_key"
+                } else {
+                    "resolve_startup_then_submit_with_new_key"
+                }
+                result = turns_object_set(result, "nextAction", .Str { value: action })
+            }
+        },
+        .None => {}
+    }
+    // Model projection.
+    match turns_string(turn, "requestedModel") {
+        .Some(requested) => {
+            if requested.len() > 0 {
+                let model = turns_empty_object()
+                let model = turns_object_set(model, "requested", .Str { value: requested })
+                let applied: std.json.Value = match turns_string(turn, "appliedModel") {
+                    .Some(value) => .Str { value },
+                    .None => .Null,
+                }
+                let model = turns_object_set(model, "applied", applied)
+                result = turns_object_set(result, "model", model)
+            }
+        },
+        .None => {}
+    }
+    // Repository inspection receipt.
+    match json_get(turn, "repositoryInspection") {
+        .Some(grant) => {
+            if turns_truthy(grant) {
+                let expires_at: f64 = match turns_number(grant, "expiresAt") { .Some(v) => v, .None => 0.0 }
+                let uses = turns_list(grant, "uses")
+                let acknowledged: u64 = 0
+                for i in 0..uses.len() {
+                    let use = uses[i].clone()
+                    if use.is_object() && turns_present(use, "acknowledgedAt") {
+                        acknowledged += 1
+                    }
+                }
+                let receipt = turns_empty_object()
+                let receipt = turns_object_set(receipt, "expiresAt", .Str { value: turns_iso(expires_at) })
+                let receipt = turns_object_set(receipt, "authorized", turns_number_value(uses.len().to_f64()))
+                let receipt = turns_object_set(receipt, "acknowledged", turns_number_value(acknowledged.to_f64()))
+                result = turns_object_set(result, "repositoryInspection", receipt)
+            }
+        },
+        .None => {}
+    }
+    // Configuration always carries both keys, null when absent.
+    let configuration_out = turns_empty_object()
+    let configuration_source = match json_get(turn, "configuration") {
+        .Some(value) => if turns_truthy(value) { value } else { turns_empty_object() },
+        .None => turns_empty_object(),
+    }
+    let settings_version = turns_nullish_or_null(configuration_source, "settingsVersion")
+    let fingerprint = turns_nullish_or_null(configuration_source, "fingerprint")
+    let configuration_out = turns_object_set(configuration_out, "settingsVersion", settings_version)
+    let configuration_out = turns_object_set(configuration_out, "fingerprint", fingerprint)
+    result = turns_object_set(result, "configuration", configuration_out)
+    // Accounting.
+    let reservation_id = match turns_string(turn, "reservationID") { .Some(v) => v, .None => "" }
+    let active_id = match turns_string(options, "activeReservationID") { .Some(v) => v, .None => "" }
+    let held = reservation_id.len() > 0 && active_id.len() > 0 && reservation_id == active_id
+    let review_held = match json_get(turn, "githubReview") {
+        .Some(review) => match json_get(review, "held") {
+            .Some(value) => turns_truthy(value),
+            .None => false,
+        },
+        .None => false,
+    }
+    let accounting_state: str = if held || review_held {
+        "held"
+    } else if is_terminal_turn(turn_state) {
+        "settled"
+    } else {
+        "unknown"
+    }
+    let accounting = turns_empty_object()
+    let accounting = turns_object_set(accounting, "state", .Str { value: accounting_state })
+    let native_execution: Option<std.json.Value> = match json_get(options, "nativeExecution") {
+        .Some(value) => match value {
+            .Null => .None,
+            _ => .Some(value),
+        },
+        .None => .None,
+    }
+    let effective_native: Option<std.json.Value> = match native_execution {
+        .Some(value) => .Some(value),
+        .None => {
+            let excluded = match json_get(turn, "nativeExecutionExcluded") {
+                .Some(value) => turns_truthy(value),
+                .None => false,
+            }
+            if excluded {
+                let summary = summarize_native_execution_value(NativeExecutionInput { state: "not_started", startedAt: .None, stoppedAt: .None })
+                let summary_value = turns_empty_object()
+                let summary_value = turns_object_set(summary_value, "state", .Str { value: summary.state.clone() })
+                let summary_value = turns_object_set(summary_value, "starts", turns_optional_number_value(summary.starts))
+                let summary_value = turns_object_set(summary_value, "activeMs", turns_optional_number_value(summary.activeMs))
+                let summary_value = turns_object_set(summary_value, "costUSD", turns_optional_number_value(summary.costUSD))
+                .Some(summary_value)
+            } else {
+                .None
+            }
+        },
+    }
+    let accounting = match effective_native {
+        .Some(value) => if turns_truthy(value.clone()) {
+            turns_object_set(accounting, "nativeExecution", value)
+        } else {
+            accounting
+        },
+        .None => accounting,
+    }
+    result = turns_object_set(result, "accounting", accounting)
+    // Cancellation.
+    let cancellation_source = match json_get(turn, "cancellation") {
+        .Some(value) => if value.is_object() { value } else { turns_empty_object() },
+        .None => turns_empty_object(),
+    }
+    let requested = turns_strict_true(cancellation_source, "requested")
+    let verified = turns_strict_true(cancellation_source, "verified")
+    let observed = match json_get(cancellation_source, "observedStop") {
+        .Some(value) => turns_truthy(value),
+        .None => false,
+    }
+    let settled = turns_strict_true(cancellation_source, "settled")
+    let cancellation = turns_empty_object()
+    let cancellation = turns_object_set(cancellation, "requested", .Bool { value: requested })
+    let cancellation = turns_object_set(cancellation, "observedStop", .Bool { value: verified && observed })
+    let cancellation = turns_object_set(cancellation, "settled", .Bool { value: settled })
+    result = turns_object_set(result, "cancellation", cancellation)
+    // Recovery.
+    let recovery_source = match json_get(turn, "recovery") {
+        .Some(value) => if value.is_object() { value } else { turns_empty_object() },
+        .None => turns_empty_object(),
+    }
+    let available = turns_strict_true(recovery_source, "available")
+    let from_turn_id = turns_nullish_or_null(recovery_source, "fromTurnID")
+    let restored = turns_strict_true(recovery_source, "restored")
+    let verified_at = turns_iso_field(recovery_source, "verifiedAt")
+    let recovery = turns_empty_object()
+    let recovery = turns_object_set(recovery, "available", .Bool { value: available })
+    let recovery = turns_object_set(recovery, "fromTurnID", from_turn_id)
+    let recovery = match verified_at {
+        .Some(value) => turns_object_set(recovery, "verifiedAt", .Str { value }),
+        .None => recovery,
+    }
+    let recovery = turns_object_set(recovery, "restored", .Bool { value: restored })
+    turns_object_set(result, "recovery", recovery)
+}
+
+// --- Idempotency keys ---
+
+priv fn turns_replay_key(retained: RetainedTurns, key: str, digest: Option<str>) -> Option<std.json.Value> {
+    let existing: Option<std.json.Value> = match json_get(retained.turnKeys, key) {
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+    if existing is .None { return .None }
+    let entry = existing ?? .Null
+    let existing_digest = turns_string(entry, "digest")
+    if existing_digest != digest {
+        let conflict = turns_empty_object()
+        let conflict = turns_object_set(conflict, "kind", .Str { value: "conflict" })
+        let turn_id = turns_value_or_null(entry, "turnID")
+        return .Some(turns_object_set(conflict, "turnID", turn_id))
+    }
+    let wanted_turn_id = turns_string(entry, "turnID")
+    let found: Option<std.json.Value> = match wanted_turn_id {
+        .Some(turn_id) => {
+            let found_turn: Option<std.json.Value> = .None
+            for i in 0..retained.turns.len() {
+                let turn = retained.turns[i].clone()
+                match turns_string(turn, "id") {
+                    .Some(id) => if id == turn_id {
+                        found_turn = .Some(turn)
+                        break
+                    },
+                    .None => {}
+                }
+            }
+            found_turn
+        },
+        .None => .None,
+    }
+    match found {
+        .Some(turn) => {
+            let replayed = turns_empty_object()
+            let replayed = turns_object_set(replayed, "kind", .Str { value: "replayed" })
+            .Some(turns_object_set(replayed, "turn", turn))
+        },
+        .None => {
+            let expired = turns_empty_object()
+            .Some(turns_object_set(expired, "kind", .Str { value: "expired" }))
+        },
+    }
+}
+
+pub fn waiting_key(
+    state: std.json.Value,
+    key: str,
+    limit: f64,
+    digest: Option<str>,
+) -> Option<std.json.Value> {
+    let queue = turns_list(state, "queue")
+    let position: i64 = -1
+    let existing: Option<std.json.Value> = .None
+    for i in 0..queue.len() {
+        match turns_string(queue[i], "idempotencyKey") {
+            .Some(candidate) => if candidate == key {
+                position = i.to_i64()
+                existing = .Some(queue[i].clone())
+                break
+            },
+            .None => {}
+        }
+    }
+    if existing is .None { return .None }
+    let entry = existing ?? .Null
+    let turn_id = turns_string(entry, "turnID")
+    let turn: Option<std.json.Value> = match turn_id {
+        .Some(wanted) => {
+            if wanted.len() == 0 {
+                .None
+            } else {
+                let found: Option<std.json.Value> = .None
+                let turns = turns_list(state, "turns")
+                for i in 0..turns.len() {
+                    let candidate = turns[i].clone()
+                    match turns_string(candidate, "id") {
+                        .Some(id) => if id == wanted {
+                            found = .Some(candidate)
+                            break
+                        },
+                        .None => {}
+                    }
+                }
+                found
+            }
+        },
+        .None => .None,
+    }
+    match turn {
+        .None => {
+            let outcome = turns_empty_object()
+            let outcome = turns_object_set(outcome, "kind", .Str { value: "enqueued" })
+            let outcome = turns_object_set(outcome, "id", turns_value_or_null(entry, "id"))
+            let outcome = turns_object_set(outcome, "position", turns_number_value((position + 1).to_f64()))
+            let outcome = turns_object_set(outcome, "depth", turns_number_value(queue.len().to_f64()))
+            let outcome = turns_object_set(outcome, "limit", turns_number_value(limit))
+            let outcome = turns_object_set(outcome, "duplicate", .Bool { value: true })
+            .Some(outcome)
+        },
+        .Some(found) => {
+            let turn_digest = turns_string(found, "digest")
+            match digest {
+                .Some(value) => {
+                    if turn_digest != .Some(value.clone()) {
+                        let conflict = turns_empty_object()
+                        let conflict = turns_object_set(conflict, "kind", .Str { value: "conflict" })
+                        let conflict = turns_object_set(conflict, "turnID", turns_value_or_null(found, "id"))
+                        return .Some(conflict)
+                    }
+                },
+                .None => {}
+            }
+            let replayed = turns_empty_object()
+            let replayed = turns_object_set(replayed, "kind", .Str { value: "replayed" })
+            .Some(turns_object_set(replayed, "turn", found))
+        },
+    }
+}
+
+pub fn existing_turn_key(
+    state: std.json.Value,
+    key: str,
+    digest: Option<str>,
+    now: f64,
+) -> Option<std.json.Value> {
+    let retained = retain_turns(state, now)
+    turns_replay_key(retained, key, digest)
+}
+
+// --- Admission ---
+
+pub fn admit_turn(
+    state: std.json.Value,
+    turn: std.json.Value,
+    key: Option<str>,
+    active: bool,
+    now: f64,
+) -> AdmitTurnOutcome {
+    let retained = retain_turns(state, now)
+    let turn_digest = turns_string(turn, "digest")
+    let key_text: Option<str> = match key {
+        .Some(value) => if value.len() > 0 { .Some(value.clone()) } else { .None },
+        .None => .None,
+    }
+    let replay: Option<std.json.Value> = match key_text {
+        .Some(value) => turns_replay_key(retained, value, turn_digest),
+        .None => .None,
+    }
+    match replay {
+        .Some(result) => return AdmitTurnOutcome { result, next: .None },
+        .None => {}
+    }
+    let new_turns = retained.turns.clone()
+    new_turns.push(turn.clone())
+    let new_keys: std.json.Value = match key_text.clone() {
+        .Some(value) => {
+            let entry = turns_empty_object()
+            let entry = turns_object_set(entry, "turnID", .Str { value: match turns_string(turn, "id") { .Some(v) => v, .None => "" } })
+            let entry = turns_object_set(entry, "digest", .Str { value: match turn_digest { .Some(v) => v, .None => "" } })
+            let entry = turns_object_set(entry, "at", turns_number_value(now))
+            turns_object_set(retained.turnKeys, value, entry)
+        },
+        .None => retained.turnKeys.clone(),
+    }
+    let updated_state = turns_object_set(turns_object_set(state, "turns", .List { items: new_turns }), "turnKeys", new_keys)
+    let swept = retain_turns(updated_state, now)
+    let next_state = turns_object_set(turns_object_set(state, "turns", .List { items: swept.turns.clone() }), "turnKeys", swept.turnKeys)
+    let final_state: std.json.Value = if active {
+        turns_object_set(next_state, "turnID", .Str { value: match turns_string(turn, "id") { .Some(v) => v, .None => "" } })
+    } else {
+        next_state
+    }
+    let result = turns_empty_object()
+    let result = turns_object_set(result, "kind", .Str { value: "created" })
+    let result = turns_object_set(result, "turn", turn)
+    AdmitTurnOutcome { result, next: .Some(final_state) }
+}
+
+priv fn turns_admit_value(outcome: AdmitTurnOutcome) -> std.json.Value {
+    let result = turns_object_set(turns_empty_object(), "result", outcome.result)
+    match outcome.next {
+        .Some(next) => turns_object_set(result, "next", next),
+        .None => result,
+    }
+}
+
+// --- Fresh state ---
+
+priv fn turns_is_unstarted_turn(turn: std.json.Value) -> bool {
+    let absent = !turns_present(turn, "startedAt") &&
+        !turns_present(turn, "finishedAt") &&
+        !turns_present(turn, "sessionID") &&
+        !turns_present(turn, "reservationID") &&
+        !turns_present(turn, "cancellation") &&
+        !turns_present(turn, "recovery") &&
+        !turns_present(turn, "configuration")
+    if !absent { return false }
+    match turns_string(turn, "state") {
+        .Some(state) => state == "accepted" || state == "queued",
+        .None => false,
+    }
+}
+
+pub fn is_fresh_turn_state(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    match json_get(state, "turns") {
+        .None => !turns_present(state, "turnID") && !turns_present(state, "turnKeys"),
+        .Some(turns_value) => match turns_value {
+            .List { items } => {
+                if items.len() != 1 { return false }
+                let turn = items[0].clone()
+                let state_turn_id = turns_string(state, "turnID")
+                let turn_id: Option<str> = match turn.clone() {
+                    .Object { .. } => turns_string(turn, "id"),
+                    _ => Option.None,
+                }
+                if state_turn_id != turn_id { return false }
+                if !turns_is_unstarted_turn(turn) { return false }
+                match json_get(state, "turnKeys") {
+                    .Some(keys_value) => match keys_value {
+                        .Object { keys, values } => {
+                            let n = std.num.min<u64>(keys.len(), values.len())
+                            for i in 0..n {
+                                if turns_string(values[i], "turnID") != turn_id { return false }
+                            }
+                        },
+                        .Null => {}
+                        _ => {}
+                    },
+                    .None => {}
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+// --- Reconciliation helpers ---
+
+pub fn reconcile_lost_queue_turn(state: std.json.Value, turn: std.json.Value) -> std.json.Value {
+    let active_id = turns_string(state, "turnID")
+    let turn_id = turns_string(turn, "id")
+    let queue_id_truthy = match json_get(turn, "queueID") {
+        .Some(value) => turns_truthy(value),
+        .None => false,
+    }
+    let review_truthy = match json_get(turn, "githubReview") {
+        .Some(value) => turns_truthy(value),
+        .None => false,
+    }
+    let unresolved = match turns_string(turn, "state") {
+        .Some(state_text) => state_text == "queued",
+        .None => false,
+    } && queue_id_truthy && !review_truthy &&
+        turn_id != active_id &&
+        !turns_present(turn, "startedAt") &&
+        !turns_present(turn, "reservationID")
+    if !unresolved { return turn.clone() }
+    let turn_queue_id = turns_string(turn, "queueID")
+    let queue_entries = turns_list(state, "queue")
+    for i in 0..queue_entries.len() {
+        let entry = queue_entries[i].clone()
+        let entry_turn_id = turns_string(entry, "turnID")
+        if entry_turn_id == turn_id { return turn.clone() }
+        let entry_id = turns_string(entry, "id")
+        if entry_id == turn_queue_id { return turn.clone() }
+    }
+    let result = turns_object_set(turn, "state", .Str { value: "failed" })
+    turns_object_set(result, "admissionFailure", .Str { value: "queue_entry_lost" })
+}
+
+// --- Abandon and transition ---
+
+pub fn abandoned_turn(state: std.json.Value, id: str, key: Option<str>) -> Option<std.json.Value> {
+    let turns = turns_list(state, "turns")
+    let found: bool = for i in 0..turns.len() {
+        match turns_string(turns[i], "id") {
+            .Some(candidate) => if candidate == id { break true },
+            .None => {}
+        }
+    } else { false }
+    if !found { return .None }
+    let turn_keys = match json_get(state, "turnKeys") {
+        .Some(value) => match value {
+            .Object { .. } => value,
+            _ => turns_empty_object(),
+        },
+        .None => turns_empty_object(),
+    }
+    let updated_keys = turn_keys.clone()
+    match key {
+        .Some(key_text) => {
+            if key_text.len() > 0 {
+                match json_get(turn_keys, key_text) {
+                    .Some(entry) => match turns_string(entry, "turnID") {
+                        .Some(entry_turn_id) => if entry_turn_id == id {
+                            updated_keys = turns_object_remove(turn_keys, key_text)
+                        },
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        match turns_string(turn, "id") {
+            .Some(candidate) => if candidate != id { kept.push(turn) },
+            .None => kept.push(turn),
+        }
+    }
+    let next = turns_object_set(state, "turns", .List { items: kept })
+    let next = turns_object_set(next, "turnKeys", updated_keys)
+    let active_matches = match turns_string(state, "turnID") {
+        .Some(active) => active == id,
+        .None => false,
+    }
+    if active_matches { return .Some(turns_object_remove(next, "turnID")) }
+    .Some(next)
+}
+
+pub fn transitioned_turn_unset(state: std.json.Value, id: str, patch: std.json.Value, unset: std.json.Value) -> Option<TransitionedTurn> {
+    let turns = turns_list(state, "turns")
+    let index: i64 = -1
+    for i in 0..turns.len() {
+        match turns_string(turns[i], "id") {
+            .Some(candidate) => if candidate == id {
+                index = i.to_i64()
+                break
+            },
+            .None => {}
+        }
+    }
+    if index < 0 { return .None }
+    let current = turns[index.to_u64()].clone()
+    let turn = current.clone()
+    match patch {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                turn = turns_object_set(turn, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    match unset {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => turn = turns_object_remove(turn, value),
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    // { ...current, ...patch, id: current.id }
+    match json_get(current, "id") {
+        .Some(value) => turn = turns_object_set(turn, "id", value),
+        .None => turn = turns_object_remove(turn, "id"),
+    }
+    let next_turns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..turns.len() {
+        if i == index.to_u64() { next_turns.push(turn.clone()) }
+        else { next_turns.push(turns[i].clone()) }
+    }
+    let turn_state = match turns_string(turn, "state") { .Some(v) => v, .None => "" }
+    let active_matches = match turns_string(state, "turnID") {
+        .Some(active) => active == id,
+        .None => false,
+    }
+    let released = is_terminal_turn(turn_state) && active_matches
+    let next = turns_object_set(state, "turns", .List { items: next_turns })
+    let next = if released { turns_object_remove(next, "turnID") } else { next }
+    .Some(TransitionedTurn { next, turn })
+}
+
+pub fn transitioned_turn(state: std.json.Value, id: str, patch: std.json.Value) -> Option<TransitionedTurn> {
+    transitioned_turn_unset(state, id, patch, .Null)
+}
+
+pub fn turn_by_id(state: std.json.Value, id: str) -> Option<std.json.Value> {
+    let turns = turns_list(state, "turns")
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        match turns_string(turn, "id") {
+            .Some(candidate) => if candidate == id { return .Some(turn) },
+            .None => {}
+        }
+    }
+    .None
+}
+
+// --- Queued revision claims ---
+
+pub fn claimed_queued_revision(state: std.json.Value, queue_id: str) -> Option<ClaimedQueuedRevision> {
+    let phase = match turns_string(state, "phase") { .Some(v) => v, .None => "" }
+    if phase != "admitting" { return .None }
+    let queue = turns_list(state, "queue")
+    if queue.len() == 0 { return .None }
+    let head = queue[0].clone()
+    let head_id = turns_string(head, "id")
+    if head_id != .Some(queue_id.clone()) { return .None }
+    let head_turn_id = match turns_string(head, "turnID") {
+        .Some(value) => if value.len() > 0 { value } else { return .None },
+        .None => { return .None }
+    }
+    let turn = match turn_by_id(state, head_turn_id) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    match turns_string(turn, "state") {
+        .Some(value) => if value != "queued" { return .None },
+        .None => { return .None }
+    }
+    let revision = match json_get(turn, "revision") {
+        .Some(value) => if turns_truthy(value) { value } else { return .None },
+        .None => { return .None }
+    }
+    .Some(ClaimedQueuedRevision { turn, revision })
+}
+
+pub fn blocked_queued_revision(state: std.json.Value, queue_id: str, code: str, now: f64) -> Option<std.json.Value> {
+    let claimed = match claimed_queued_revision(state, queue_id) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let queue = turns_list(state, "queue")
+    let remaining: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 1..queue.len() {
+        remaining.push(queue[i].clone())
+    }
+    let next_phase: str = if remaining.len() > 0 { "queued" } else { "idle" }
+    let current_phase = match turns_string(state, "phase") { .Some(v) => v, .None => "idle" }
+    if !can_transition(current_phase, next_phase) { return .None }
+    let updated = turns_object_set(turns_object_set(state, "queue", .List { items: remaining }), "phase", .Str { value: next_phase })
+    let revision = turns_object_set(claimed.revision, "blocked", .Str { value: code.clone() })
+    let patch = turns_empty_object()
+    let patch = turns_object_set(patch, "state", .Str { value: "failed" })
+    let patch = turns_object_set(patch, "finishedAt", turns_number_value(now))
+    let patch = turns_object_set(patch, "revision", revision)
+    let turn_id = match turns_string(claimed.turn, "id") { .Some(v) => v, .None => "" }
+    match transitioned_turn(updated, turn_id, patch) {
+        .Some(moved) => .Some(moved.next),
+        .None => .None,
+    }
+}
+
+// --- Cancellation and interruption evidence ---
+
+pub fn cancel_waiting_turns(state: std.json.Value, now: f64) -> std.json.Value {
+    let turns = match json_get(state, "turns") {
+        .Some(found) => match found {
+            .List { items } => items,
+            _ => { return turns_empty_object() }
+        },
+        .None => { return turns_empty_object() }
+    }
+    let entries: Vec<Option<str>> = []
+    let queue = turns_list(state, "queue")
+    for i in 0..queue.len() {
+        entries.push(turns_string(queue[i].clone(), "turnID"))
+    }
+    let result_turns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        let queued = match turns_string(turn, "state") {
+            .Some(value) => value == "queued",
+            .None => false,
+        }
+        let id = turns_string(turn, "id")
+        let matches = queued && turns_option_string_in(entries, id)
+        if matches {
+            let cancelled = turns_object_set(turn, "state", .Str { value: "cancelled" })
+            let cancelled = turns_object_set(cancelled, "finishedAt", turns_number_value(now))
+            let cancellation = turns_empty_object()
+            let cancellation = turns_object_set(cancellation, "requested", .Bool { value: true })
+            let cancellation = turns_object_set(cancellation, "observedStop", .Bool { value: false })
+            let cancellation = turns_object_set(cancellation, "settled", .Bool { value: true })
+            let cancelled = turns_object_set(cancelled, "cancellation", cancellation)
+            result_turns.push(cancelled)
+        } else {
+            result_turns.push(turn)
+        }
+    }
+    turns_object_set(turns_empty_object(), "turns", .List { items: result_turns })
+}
+
+priv fn turns_option_string_in(items: Vec<Option<str>>, target: Option<str>) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+pub fn has_interruption_evidence(state: std.json.Value, turn: std.json.Value) -> bool {
+    let execution = match json_get(state, "usageExecution") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if !execution.is_object() { return false }
+    match turns_string(execution, "terminalOutcome") {
+        .Some(outcome) => if outcome != "interrupted" { return false },
+        .None => { return false }
+    }
+    let exec_session = turns_string(execution, "sessionID")
+    let state_session = turns_string(state, "sessionID")
+    let turn_session = turns_string(turn, "sessionID")
+    if exec_session != state_session { return false }
+    if exec_session != turn_session { return false }
+    if !turns_present(turn, "executionBaseline") { return false }
+    let baseline = match turns_number(turn, "executionBaseline") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let started = match turns_number(execution, "startedSeq") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let terminal = match turns_number(execution, "terminalSeq") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    started > baseline && terminal > started
+}
+
+// --- Dispatch ---
+
+pub fn dispatch_conversation_turn(
+    state: std.json.Value,
+    reservation: std.json.Value,
+    turn_baseline: Option<str>,
+    queue_id: Option<str>,
+    turn: Option<std.json.Value>,
+    applied_model: Option<str>,
+    now: f64,
+) -> std.json.Value {
+    let tracked: std.json.Value = match turn {
+        .Some(entry) => {
+            let admitted = admit_turn(state, entry, .None, true, now)
+            match admitted.next {
+                .Some(next) => next,
+                .None => state.clone(),
+            }
+        },
+        .None => state.clone(),
+    }
+    let result = tracked.clone()
+    let result = turns_object_set(result, "phase", .Str { value: "admitting" })
+    let result = turns_object_remove(result, "admissionID")
+    let result = turns_object_remove(result, "admissionStartedAt")
+    let reservation_value = turns_object_set(reservation, "dispatched", .Bool { value: true })
+    let result = turns_object_set(result, "budgetReservation", reservation_value)
+    let result = turns_object_set(result, "runStartedAt", turns_number_value(now))
+    let result = match turn_baseline {
+        .Some(value) => turns_object_set(result, "turnBaseline", .Str { value: value.clone() }),
+        .None => turns_object_remove(result, "turnBaseline"),
+    }
+    // dispatchedTurn(tracked, ...)
+    let queue_mode = false
+    match queue_id {
+        .Some(_) => queue_mode = true,
+        .None => {}
+    }
+    let dispatched_id: Option<str> = if queue_mode {
+        let queue = turns_list(tracked, "queue")
+        if queue.len() == 0 {
+            .None
+        } else {
+            match turns_string(queue[0], "turnID") {
+                .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+                .None => .None,
+            }
+        }
+    } else {
+        match turns_string(tracked, "turnID") {
+            .Some(value) => if value.len() > 0 { .Some(value) } else { .None },
+            .None => .None,
+        }
+    }
+    let result = match dispatched_id.clone() {
+        .None => {
+            turns_object_remove(result, "turnID")
+        },
+        .Some(turn_id) => {
+            let cursor = match json_get(tracked, "usageCursor") {
+                .Some(value) => if value.is_object() { value } else { turns_empty_object() },
+                .None => turns_empty_object(),
+            }
+            let cursor_session = turns_string(cursor, "sessionID")
+            let state_session = turns_string(tracked, "sessionID")
+            let baseline: Option<f64> = if cursor_session == state_session {
+                // cursor?.seq: absent cursor/implicit seq is undefined, represented by None.
+                if cursor.is_object() { turns_number(cursor, "seq") } else { .None }
+            } else {
+                .Some(0.0)
+            }
+            let dispatched_turns: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let tracked_turns = turns_list(tracked, "turns")
+            for t_index in 0..tracked_turns.len() {
+                let turn_value = tracked_turns[t_index].clone()
+                let matches = match turns_string(turn_value, "id") {
+                    .Some(id) => id == turn_id,
+                    .None => false,
+                }
+                if !matches {
+                    dispatched_turns.push(turn_value.clone())
+                    continue
+                }
+                let updated = turn_value.clone()
+                let updated = turns_object_set(updated, "state", .Str { value: "dispatched" })
+                let started_at: f64 = match turns_number(turn_value, "startedAt") {
+                    .Some(value) => value,
+                    .None => now,
+                }
+                let updated = turns_object_set(updated, "startedAt", turns_number_value(started_at))
+                let updated = match turns_string(reservation, "reservationID") {
+                    .Some(value) => turns_object_set(updated, "reservationID", .Str { value }),
+                    .None => turns_object_remove(updated, "reservationID"),
+                }
+                let updated = match baseline {
+                    .Some(value) => turns_object_set(updated, "executionBaseline", turns_number_value(value)),
+                    .None => turns_object_remove(updated, "executionBaseline"),
+                }
+                match applied_model {
+                    .Some(model) => if model.len() > 0 {
+                        updated = turns_object_set(updated, "appliedModel", .Str { value: model.clone() })
+                    },
+                    .None => {}
+                }
+                match turns_string(tracked, "sessionID") {
+                    .Some(session) => if session.len() > 0 {
+                        updated = turns_object_set(updated, "sessionID", .Str { value: session })
+                    },
+                    .None => {}
+                }
+                dispatched_turns.push(updated)
+            }
+            let result = turns_object_set(result, "turnID", .Str { value: turn_id })
+            turns_object_set(result, "turns", .List { items: dispatched_turns })
+        },
+    }
+    // ...(queueID !== undefined ? { queue: (state.queue ?? []).slice(1) } : {})
+    let result = match queue_id {
+        .Some(_) => {
+            let queue = turns_list(state, "queue")
+            let remaining: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 1..queue.len() {
+                remaining.push(queue[i].clone())
+            }
+            turns_object_set(result, "queue", .List { items: remaining })
+        },
+        .None => result,
+    }
+    result
+}
+
+// --- Queue entry removal ---
+
+priv fn turns_integer_ish(value: f64) -> f64 {
+    if value != value { return 0.0 }
+    if value >= 9_007_199_254_740_991.0 { return 9_007_199_254_740_991.0 }
+    if value <= -9_007_199_254_740_991.0 { return -9_007_199_254_740_991.0 }
+    if value < 0.0 { -std.f64.floor(-value) } else { std.f64.floor(value) }
+}
+
+priv fn turns_slice_bound(raw: f64, len: u64) -> u64 {
+    let len_f = len.to_f64()
+    let n = turns_integer_ish(raw)
+    if n < 0.0 {
+        let adjusted = len_f + n
+        if adjusted <= 0.0 { return 0 }
+        if adjusted >= len_f { return len }
+        return adjusted.to_u64()
+    }
+    if n >= len_f { return len }
+    n.to_u64()
+}
+
+pub fn without_queue_entry(state: std.json.Value, index: f64) -> std.json.Value {
+    let queue = turns_list(state, "queue")
+    let first_end = turns_slice_bound(index, queue.len())
+    let second_start = turns_slice_bound(index + 1.0, queue.len())
+    let next_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..first_end {
+        next_items.push(queue[i].clone())
+    }
+    if second_start < queue.len() {
+        for i in second_start..queue.len() {
+            next_items.push(queue[i].clone())
+        }
+    }
+    let next = turns_object_set(state, "queue", .List { items: next_items })
+    let empty = match json_get(next, "queue") {
+        .Some(value) => match value {
+            .List { items } => items.len() == 0,
+            _ => false,
+        },
+        .None => false,
+    }
+    let phase = match turns_string(state, "phase") { .Some(v) => v, .None => "" }
+    if empty && phase == "queued" {
+        turns_object_set(next, "phase", .Str { value: "idle" })
+    } else {
+        next
+    }
+}
+
+// --- ABI wrappers ---
+
+priv fn turns_parse_object(input: [u8]) -> Option<std.json.Value> {
+    match read_json(input) {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn turns_required_string_ok(document: std.json.Value, key: str) -> bool {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Str { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn turns_optional_string(document: std.json.Value, key: str) -> (bool, Option<str>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Str { value } => (true, .Some(value)),
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_optional_number(document: std.json.Value, key: str) -> (bool, Option<f64>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Number { value } => match number_as_f64(value) {
+                .Some(number) => (true, .Some(number)),
+                .None => (false, .None),
+            },
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_optional_bool(document: std.json.Value, key: str) -> (bool, Option<bool>) {
+    match json_get(document, key) {
+        .Some(value) => match value {
+            .Null => (true, .None),
+            .Bool { value } => (true, .Some(value)),
+            _ => (false, .None),
+        },
+        .None => (true, .None),
+    }
+}
+
+priv fn turns_write_value(value: std.json.Value, mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(value), mut out)
+}
+
+priv fn turns_optional_value(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+@export("turn_retention_count")
+pub fn wasm_turn_retention_count() -> f64 { TURN_RETENTION_COUNT.to_f64() }
+
+@export("turn_retention_ms")
+pub fn wasm_turn_retention_ms() -> f64 { TURN_RETENTION_MS }
+
+@export("turn_key_window_ms")
+pub fn wasm_turn_key_window_ms() -> f64 { TURN_KEY_WINDOW_MS }
+
+@export("turn_key_limit")
+pub fn wasm_turn_key_limit() -> f64 { TURN_KEY_LIMIT.to_f64() }
+
+@export("terminal_turn_states")
+pub fn wasm_terminal_turn_states(mut out: [u8]) -> i32 {
+    let values: Vec<str> = []
+    for item in TERMINAL_TURN_STATES {
+        values.push(item.clone())
+    }
+    write_text(std.json.encode<Vec<str>>(values), mut out)
+}
+
+@export("is_terminal_turn")
+pub fn wasm_is_terminal_turn(input: [u8]) -> bool {
+    match json_string_value(input) {
+        .Some(state) => is_terminal_turn(state),
+        .None => false,
+    }
+}
+
+@export("has_verified_stop")
+pub fn wasm_has_verified_stop(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(turn) => has_verified_stop(turn),
+        .None => false,
+    }
+}
+
+@export("turn_digest_body")
+pub fn wasm_turn_digest_body(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "text") ||
+        !turns_required_string_ok(document, "delivery") {
+        return -2
+    }
+    write_text(turn_digest_body(document), mut out)
+}
+
+@export("new_turn")
+pub fn wasm_new_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") ||
+        !turns_required_string_ok(document, "delivery") ||
+        !turns_required_string_ok(document, "digest") ||
+        !turns_required_string_ok(document, "state") {
+        return -2
+    }
+    turns_write_value(new_turn(document), mut out)
+}
+
+@export("retain_turns")
+pub fn wasm_retain_turns(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(turns_retained_value(retain_turns(state, now)), mut out)
+}
+
+@export("public_turn")
+pub fn wasm_public_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let options: std.json.Value = match json_get(document, "options") {
+        .Some(value) => match value {
+            .Null => turns_empty_object(),
+            .Object { .. } => value,
+            _ => { return -2 }
+        },
+        .None => turns_empty_object(),
+    }
+    turns_write_value(public_turn(turn, options), mut out)
+}
+
+@export("waiting_key")
+pub fn wasm_waiting_key(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "key") {
+        return -2
+    }
+    let key: str = match turns_string(document, "key") { .Some(v) => v, .None => "" }
+    let (limit_valid, limit_value) = turns_optional_number(document, "limit")
+    if !limit_valid { return -2 }
+    let limit: f64 = match limit_value {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let (digest_valid, digest_value) = turns_optional_string(document, "digest")
+    if !digest_valid { return -2 }
+    let outcome = waiting_key(state, key, limit, digest_value)
+    turns_write_value(turns_optional_value(outcome), mut out)
+}
+
+@export("admit_turn")
+pub fn wasm_admit_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (key_valid, key_value) = turns_optional_string(document, "key")
+    if !key_valid { return -2 }
+    let (active_valid, active_value) = turns_optional_bool(document, "active")
+    if !active_valid { return -2 }
+    let active: bool = match active_value { .Some(v) => v, .None => false }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let outcome = admit_turn(state, turn, key_value, active, now)
+    turns_write_value(turns_admit_value(outcome), mut out)
+}
+
+@export("is_fresh_turn_state")
+pub fn wasm_is_fresh_turn_state(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(state) => is_fresh_turn_state(state),
+        .None => false,
+    }
+}
+
+@export("existing_turn_key")
+pub fn wasm_existing_turn_key(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "key") ||
+        !turns_required_string_ok(document, "digest") {
+        return -2
+    }
+    let key: str = match turns_string(document, "key") { .Some(v) => v, .None => "" }
+    let digest: str = match turns_string(document, "digest") { .Some(v) => v, .None => "" }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let outcome = existing_turn_key(state, key, .Some(digest), now)
+    turns_write_value(turns_optional_value(outcome), mut out)
+}
+
+@export("reconcile_lost_queue_turn")
+pub fn wasm_reconcile_lost_queue_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let turn = match json_get(document, "turn") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    turns_write_value(reconcile_lost_queue_turn(state, turn), mut out)
+}
+
+@export("abandoned_turn")
+pub fn wasm_abandoned_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    let (key_valid, key_value) = turns_optional_string(document, "key")
+    if !key_valid { return -2 }
+    turns_write_value(turns_optional_value(abandoned_turn(state, id, key_value)), mut out)
+}
+
+@export("transitioned_turn")
+pub fn wasm_transitioned_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    let patch = match json_get(document, "patch") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let unset = match json_get(document, "unset") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    match transitioned_turn_unset(state, id, patch, unset) {
+        .Some(moved) => {
+            let result = turns_object_set(turns_empty_object(), "next", moved.next)
+            turns_write_value(turns_object_set(result, "turn", moved.turn), mut out)
+        },
+        .None => turns_write_value(.Null, mut out),
+    }
+}
+
+@export("turn_by_id")
+pub fn wasm_turn_by_id(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "id") {
+        return -2
+    }
+    let id: str = match turns_string(document, "id") { .Some(v) => v, .None => "" }
+    turns_write_value(turns_optional_value(turn_by_id(state, id)), mut out)
+}
+
+@export("claimed_queued_revision")
+pub fn wasm_claimed_queued_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "queueID") {
+        return -2
+    }
+    let queue_id: str = match turns_string(document, "queueID") { .Some(v) => v, .None => "" }
+    match claimed_queued_revision(state, queue_id) {
+        .Some(claimed) => {
+            let result = turns_object_set(turns_empty_object(), "turn", claimed.turn)
+            turns_write_value(turns_object_set(result, "revision", claimed.revision), mut out)
+        },
+        .None => turns_write_value(.Null, mut out),
+    }
+}
+
+@export("blocked_queued_revision")
+pub fn wasm_blocked_queued_revision(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    if !turns_required_string_ok(document, "queueID") ||
+        !turns_required_string_ok(document, "code") {
+        return -2
+    }
+    let queue_id: str = match turns_string(document, "queueID") { .Some(v) => v, .None => "" }
+    let code: str = match turns_string(document, "code") { .Some(v) => v, .None => "" }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(turns_optional_value(blocked_queued_revision(state, queue_id, code, now)), mut out)
+}
+
+@export("cancel_waiting_turns")
+pub fn wasm_cancel_waiting_turns(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    turns_write_value(cancel_waiting_turns(state, now), mut out)
+}
+
+@export("has_interruption_evidence")
+pub fn wasm_has_interruption_evidence(input: [u8]) -> bool {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    let turn = match json_get(document, "turn") {
+        .Some(value) => value,
+        .None => { return false }
+    };
+    if !state.is_object() || !turn.is_object() { return false }
+    has_interruption_evidence(state, turn)
+}
+
+@export("dispatch_conversation_turn")
+pub fn wasm_dispatch_conversation_turn(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let reservation = match json_get(document, "reservation") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let (baseline_valid, baseline_value) = turns_optional_string(document, "turnBaseline")
+    if !baseline_valid { return -2 }
+    let (queue_valid, queue_value) = turns_optional_string(document, "queueID")
+    if !queue_valid { return -2 }
+    let (model_valid, model_value) = turns_optional_string(document, "appliedModel")
+    if !model_valid { return -2 }
+    let turn: Option<std.json.Value> = match json_get(document, "turn") {
+        .Some(value) => match value {
+            .Null => .None,
+            .Object { .. } => .Some(value),
+            _ => { return -2 }
+        },
+        .None => .None,
+    }
+    let (now_valid, now_value) = turns_optional_number(document, "now")
+    if !now_valid { return -2 }
+    let now: f64 = match now_value { .Some(v) => v, .None => 0.0 }
+    let result = dispatch_conversation_turn(state, reservation, baseline_value, queue_value, turn, model_value, now)
+    turns_write_value(result, mut out)
+}
+
+@export("without_queue_entry")
+pub fn wasm_without_queue_entry(input: [u8], mut out: [u8]) -> i32 {
+    let document = match turns_parse_object(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    let state = match json_get(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return -2 },
+        .None => { return -2 }
+    }
+    let index: f64 = match turns_number(document, "index") {
+        .Some(value) => value,
+        .None => { return -2 }
+    };
+    turns_write_value(without_queue_entry(state, index), mut out)
+}

@@ -1,0 +1,574 @@
+namespace aboiteau.backend
+
+// Settings normalization and validation from src/settings.ts.
+// defaultSettings stays in TypeScript: it wires permissions.ts rule tables.
+
+pub const MAX_PERMISSION_PATTERNS: u64 = 200
+pub const MAX_PATTERN_LENGTH: u64 = 200
+pub const DEFAULT_POLL_SECONDS: f64 = 2.0
+
+pub const SETTINGS_BODY_ERROR: str = "body must be an object"
+pub const SETTINGS_REPO_ERROR: str = "workspaceRepo must be an empty string or an http(s) URL"
+pub const SETTINGS_BRANCH_ERROR: str = "workspaceBranch is not a valid branch name"
+pub const SETTINGS_MODEL_ERROR: str = "model must be provider/model or provider/model#variant"
+pub const SETTINGS_POLL_ERROR: str = "pollSeconds must be an integer between 2 and 60"
+pub const SETTINGS_STREAMING_ERROR: str = "streaming must be a boolean"
+pub const SETTINGS_BUDGET_ERROR: str = "dailyBudgetUSD must be a number between 0 and 100000"
+pub const SETTINGS_MAX_CONTAINERS_ERROR: str = "maxContainers must be an integer between 1 and 10"
+
+pub struct SettingsValidateOut {
+    ok: bool
+    error: str
+    value_json: str
+}
+
+/// JavaScript truthiness for a decoded JSON value.
+priv fn value_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => n != 0.0,
+            .None => true,
+        },
+        .Str { value: text } => text.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+/// JS: source.field ?? fallback.field. None only when both are missing (undefined).
+priv fn coalesce_field(source: std.json.Value, fallback: std.json.Value, key: str) -> Option<std.json.Value> {
+    match json_property(source, key) {
+        .Some(v) => match v {
+            .Null => {},
+            _ => { return .Some(v) }
+        },
+        .None => {}
+    }
+    json_property(fallback, key)
+}
+
+/// JS: source.field ?? fallback.field, with undefined represented as JSON null.
+priv fn field_or_fallback(source: std.json.Value, fallback: std.json.Value, key: str) -> std.json.Value {
+    match coalesce_field(source, fallback, key) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+}
+
+/// ^(?:https?:\/\/\S+)?$ with JavaScript's \S (no JS whitespace).
+pub fn valid_workspace_repo(text: str) -> bool {
+    if text.len() == 0 { return true }
+    let rest: str = ""
+    if text.starts_with("https://") {
+        rest = text[8..text.len()].clone()
+    } else if text.starts_with("http://") {
+        rest = text[7..text.len()].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0 { return false }
+    for c in rest.chars() {
+        if is_js_whitespace(c) { return false }
+    }
+    true
+}
+
+/// ^[A-Za-z0-9._/-]{1,200}$
+pub fn valid_workspace_branch(text: str) -> bool {
+    if text.len() < 1 || text.len() > 200 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '/' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// ^[^/\s]+\/[^/\s]+(#[\w.-]+)?$ as JavaScript evaluates it.
+/// Because [^/\s]+ already accepts '#', the optional group cannot reject a
+/// string: exactly one '/', with a non-empty, whitespace-free side on each side.
+pub fn valid_settings_model_text(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for c in text.chars() {
+        if is_js_whitespace(c) { return false }
+    }
+    let slash_count: u64 = 0
+    let slash_at: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '/' {
+            slash_count += 1
+            slash_at = i
+        }
+    }
+    if slash_count != 1 { return false }
+    slash_at > 0 && slash_at + 1 < text.len()
+}
+
+/// validSettingsModel(value, current): preserve a verified nested-ID model,
+/// otherwise require provider/model (plus the optional suffix the regex admits).
+pub fn valid_settings_model_value(candidate: std.json.Value, current: std.json.Value) -> bool {
+    let text = match candidate {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let matches_current = match current {
+        .Str { value: current_text } => text == current_text,
+        _ => false,
+    }
+    if matches_current && valid_turn_model_text(text) { return true }
+    valid_settings_model_text(text)
+}
+
+/// Decode a JSON number, rejecting non-finite values.
+priv fn settings_number(candidate: std.json.Value) -> Option<f64> {
+    match candidate {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn settings_integer(value: std.json.Value) -> Option<f64> {
+    match settings_number(value) {
+        .Some(n) => if std.f64.floor(n) == n { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Look up a property only on a JSON object; primitives and arrays have none.
+priv fn object_property(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { .. } => json_property(value, key),
+        _ => .None,
+    }
+}
+
+/// JS object-own-property ordering puts canonical array indices first, ascending.
+priv fn array_index(text: str) -> i64 {
+    if text.len() == 0 || text.len() > 10 { return -1 }
+    if text.len() > 1 && text.byte(0) == '0' { return -1 }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return -1 }
+        value = value * 10 + (c - '0').to_u64()
+        if value >= 4_294_967_295 { return -1 }
+    }
+    value.to_i64()
+}
+
+priv fn index_key(index: u64) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, index)
+    key
+}
+
+/// JS assignment to an own string key: existing keys keep their position.
+priv fn set_field(mut keys: Vec<str>, mut values: Vec<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+/// JS object property write when the value may be undefined (None): an
+/// undefined assignment removes an existing key and never adds a new one.
+priv fn set_field_option(mut keys: Vec<str>, mut values: Vec<std.json.Value>, key: str, value: Option<std.json.Value>) {
+    match value {
+        .Some(v) => set_field(mut keys, mut values, key, v),
+        .None => {
+            let keep_keys: Vec<str> = []
+            let keep_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if keys[i] != key {
+                    keep_keys.push(keys[i].clone())
+                    keep_values.push(values[i].clone())
+                }
+            }
+            keys.clear()
+            values.clear()
+            for i in 0..keep_keys.len() {
+                keys.push(keep_keys[i].clone())
+                values.push(keep_values[i].clone())
+            }
+        },
+    }
+}
+
+/// Spread one JSON value the way JS object spread does.
+/// Returns false only for a string with a supplementary code point, whose
+/// lone-surrogate halves Blood text cannot represent.
+priv fn spread_into(mut keys: Vec<str>, mut values: Vec<std.json.Value>, source: std.json.Value) -> bool {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                set_field(mut keys, mut values, source_keys[i].clone(), source_values[i].clone())
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                set_field(mut keys, mut values, index_key(i), items[i].clone())
+            }
+        },
+        .Str { value } => {
+            let position: u64 = 0
+            for c in value.chars() {
+                if c > 0xFFFF { return false }
+                let unit: str = ""
+                unit.push_scalar(c)
+                set_field(mut keys, mut values, index_key(position), std.json.Value.Str { value: unit })
+                position += 1
+            }
+        },
+        _ => {}
+    }
+    true
+}
+
+/// Encode an object in JS own-property order (array indices ascending, then
+/// insertion order for string keys), preserving each value's JSON text.
+priv fn encode_ordered_object(keys: Vec<str>, values: Vec<std.json.Value>) -> str {
+    let index_positions: Vec<u64> = []
+    for i in 0..keys.len() {
+        if array_index(keys[i]) >= 0 { index_positions.push(i) }
+    }
+    // Insertion sort by the numeric index value.
+    for i in 1..index_positions.len() {
+        let current = index_positions[i]
+        let current_value = array_index(keys[current])
+        let j = i
+        while j > 0 && array_index(keys[index_positions[j - 1]]) > current_value {
+            index_positions[j] = index_positions[j - 1]
+            j -= 1
+        }
+        index_positions[j] = current
+    }
+    let out: str = "{"
+    let written: u64 = 0
+    for i in 0..index_positions.len() {
+        let position = index_positions[i]
+        if written > 0 { out.push(",") }
+        out.push(std.json.encode<str>(keys[position]))
+        out.push(":")
+        out.push(std.json.encode<std.json.Value>(values[position]))
+        written += 1
+    }
+    for position in 0..keys.len() {
+        if array_index(keys[position]) >= 0 { continue }
+        if written > 0 { out.push(",") }
+        out.push(std.json.encode<str>(keys[position]))
+        out.push(":")
+        out.push(std.json.encode<std.json.Value>(values[position]))
+        written += 1
+    }
+    out.push("}")
+    out
+}
+
+/// normalizeSettings(stored, fallback) over {stored, fallback}.
+/// Returns None for an invalid envelope (not an object, or no object fallback,
+/// or a truthy string whose UTF-16 halves cannot be represented).
+pub fn normalize_settings_value(envelope: std.json.Value) -> Option<str> {
+    if !(envelope.is_object()) { return .None }
+    let fallback = match json_property(envelope, "fallback") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !(fallback.is_object()) { return .None }
+    let stored = json_property(envelope, "stored") ?? std.json.Value.Null
+    if !value_truthy(stored) {
+        return .Some(std.json.encode<std.json.Value>(fallback))
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    if !spread_into(mut keys, mut values, fallback) { return .None }
+    if !spread_into(mut keys, mut values, stored) { return .None }
+
+    let fields: [str; 7] = ["workspaceRepo", "workspaceBranch", "model", "pollSeconds", "streaming", "dailyBudgetUSD", "maxContainers"]
+    for field in fields {
+        set_field_option(mut keys, mut values, field, coalesce_field(stored, fallback, field))
+    }
+
+    let stored_permissions = object_property(stored, "permissions") ?? std.json.Value.Null
+    let fallback_permissions = object_property(fallback, "permissions") ?? std.json.Value.Null
+    let permission_keys: [str; 3] = ["allow", "ask", "deny"]
+    // Build the permissions object in allow/ask/deny order, omitting
+    // undefined fallback lists just as JSON.stringify does.
+    let permissions_json: str = "{"
+    let written: u64 = 0
+    for permission_key in permission_keys {
+        let chosen: Option<std.json.Value> = match object_property(stored_permissions, permission_key) {
+            .Some(v) => match v {
+                .List { .. } => .Some(v),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        let resolved: Option<std.json.Value> = match chosen {
+            .Some(v) => .Some(v),
+            .None => object_property(fallback_permissions, permission_key),
+        }
+        if resolved is .Some(v) {
+            if written > 0 { permissions_json.push(",") }
+            permissions_json.push(std.json.encode<str>(permission_key))
+            permissions_json.push(":")
+            permissions_json.push(std.json.encode<std.json.Value>(v))
+            written += 1
+        }
+    }
+    permissions_json.push("}")
+    set_field(mut keys, mut values, "permissions", std.json.Value.parse(permissions_json) ?? std.json.Value.Null)
+
+    let onboarding: std.json.Value = match object_property(stored, "onboarding") {
+        .Some(v) => match v {
+            .Null => std.json.Value.parse("{}") ?? std.json.Value.Null,
+            _ => v,
+        },
+        .None => std.json.Value.parse("{}") ?? std.json.Value.Null,
+    }
+    set_field(mut keys, mut values, "onboarding", onboarding)
+    set_field_option(mut keys, mut values, "version", coalesce_field(stored, fallback, "version"))
+    .Some(encode_ordered_object(keys, values))
+}
+
+/// Permissions list validation result.
+pub struct SettingsListOut {
+    ok: bool
+    error: str
+    patterns: Vec<str>
+}
+
+priv fn invalid_list(error: str) -> SettingsListOut {
+    SettingsListOut { ok: false, error: error.clone(), patterns: [] }
+}
+
+priv fn permission_list(permissions_input: std.json.Value, base: std.json.Value, key: str) -> SettingsListOut {
+    let base_permissions = object_property(base, "permissions") ?? std.json.Value.Null
+    let list = match object_property(permissions_input, key) {
+        .Some(v) => match v {
+            .Null => json_property(base_permissions, key) ?? std.json.Value.Null,
+            _ => v,
+        },
+        .None => json_property(base_permissions, key) ?? std.json.Value.Null,
+    }
+    let base_error = "permissions.${key} must be an array of at most ${format_number(MAX_PERMISSION_PATTERNS.to_f64())} patterns"
+    let list_items = match list {
+        .List { items } => items,
+        _ => { return invalid_list(base_error) }
+    }
+    if list_items.len() > MAX_PERMISSION_PATTERNS {
+        return invalid_list(base_error)
+    }
+    let patterns: Vec<str> = []
+    for i in 0..list_items.len() {
+        let pattern = match list_items[i] {
+            .Str { value } => value,
+            _ => { return invalid_list("permissions.${key} contains an invalid pattern") }
+        }
+        let trimmed = trim_js(pattern)
+        if trimmed.len() == 0 || utf16_length(pattern) > MAX_PATTERN_LENGTH {
+            return invalid_list("permissions.${key} contains an invalid pattern")
+        }
+        patterns.push(trimmed)
+    }
+    SettingsListOut { ok: true, error: "", patterns }
+}
+
+priv fn encode_string_list(patterns: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..patterns.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<str>(patterns[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn validation_failure(error: str) -> SettingsValidateOut {
+    SettingsValidateOut { ok: false, error: error.clone(), value_json: "" }
+}
+
+/// validateSettings(input, base) over {input, base}.
+/// Returns None for an invalid envelope (not an object, or base is not an object).
+pub fn validate_settings_value(envelope: std.json.Value) -> Option<SettingsValidateOut> {
+    if !(envelope.is_object()) { return .None }
+    let base = match json_property(envelope, "base") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !(base.is_object()) { return .None }
+    let body = json_property(envelope, "input") ?? std.json.Value.Null
+    if !(body.is_object()) {
+        return .Some(validation_failure(SETTINGS_BODY_ERROR))
+    }
+
+    let workspace_repo = field_or_fallback(body, base, "workspaceRepo")
+    let repo_text = match workspace_repo {
+        .Str { value } => value,
+        _ => { return .Some(validation_failure(SETTINGS_REPO_ERROR)) }
+    }
+    if !valid_workspace_repo(repo_text) {
+        return .Some(validation_failure(SETTINGS_REPO_ERROR))
+    }
+
+    let workspace_branch = field_or_fallback(body, base, "workspaceBranch")
+    let branch_text = match workspace_branch {
+        .Str { value } => value,
+        _ => { return .Some(validation_failure(SETTINGS_BRANCH_ERROR)) }
+    }
+    if !valid_workspace_branch(branch_text) {
+        return .Some(validation_failure(SETTINGS_BRANCH_ERROR))
+    }
+
+    let model = field_or_fallback(body, base, "model")
+    let current_model = json_property(base, "model") ?? std.json.Value.Null
+    if !valid_settings_model_value(model, current_model) {
+        return .Some(validation_failure(SETTINGS_MODEL_ERROR))
+    }
+
+    let poll_seconds = field_or_fallback(body, base, "pollSeconds")
+    match settings_integer(poll_seconds) {
+        .Some(n) => if n < 2.0 || n > 60.0 { return .Some(validation_failure(SETTINGS_POLL_ERROR)) },
+        .None => { return .Some(validation_failure(SETTINGS_POLL_ERROR)) }
+    }
+
+    let streaming = field_or_fallback(body, base, "streaming")
+    match streaming {
+        .Bool { .. } => {},
+        _ => { return .Some(validation_failure(SETTINGS_STREAMING_ERROR)) }
+    }
+
+    let daily_budget = field_or_fallback(body, base, "dailyBudgetUSD")
+    match settings_number(daily_budget) {
+        .Some(n) => if n < 0.0 || n > 100_000.0 {
+            return .Some(validation_failure(SETTINGS_BUDGET_ERROR))
+        },
+        .None => { return .Some(validation_failure(SETTINGS_BUDGET_ERROR)) }
+    }
+
+    let max_containers = field_or_fallback(body, base, "maxContainers")
+    match settings_integer(max_containers) {
+        .Some(n) => if n < 1.0 || n > 10.0 { return .Some(validation_failure(SETTINGS_MAX_CONTAINERS_ERROR)) },
+        .None => { return .Some(validation_failure(SETTINGS_MAX_CONTAINERS_ERROR)) }
+    }
+
+    let permissions_input = field_or_fallback(body, base, "permissions")
+    let allow = permission_list(permissions_input, base, "allow")
+    if !allow.ok { return .Some(validation_failure(allow.error)) }
+    let ask = permission_list(permissions_input, base, "ask")
+    if !ask.ok { return .Some(validation_failure(ask.error)) }
+    let deny = permission_list(permissions_input, base, "deny")
+    if !deny.ok { return .Some(validation_failure(deny.error)) }
+
+    let onboarding: std.json.Value = match json_property(base, "onboarding") {
+        .Some(v) => match v {
+            .Null => std.json.Value.parse("{}") ?? std.json.Value.Null,
+            _ => v,
+        },
+        .None => std.json.Value.parse("{}") ?? std.json.Value.Null,
+    }
+    let version = json_property(base, "version") ?? std.json.Value.Null
+
+    let value_json: str = "{\"workspaceRepo\":"
+    value_json.push(std.json.encode<std.json.Value>(workspace_repo))
+    value_json.push(",\"workspaceBranch\":")
+    value_json.push(std.json.encode<std.json.Value>(workspace_branch))
+    value_json.push(",\"model\":")
+    value_json.push(std.json.encode<std.json.Value>(model))
+    value_json.push(",\"pollSeconds\":")
+    value_json.push(std.json.encode<std.json.Value>(poll_seconds))
+    value_json.push(",\"streaming\":")
+    value_json.push(std.json.encode<std.json.Value>(streaming))
+    value_json.push(",\"dailyBudgetUSD\":")
+    value_json.push(std.json.encode<std.json.Value>(daily_budget))
+    value_json.push(",\"maxContainers\":")
+    value_json.push(std.json.encode<std.json.Value>(max_containers))
+    value_json.push(",\"permissions\":{\"allow\":")
+    value_json.push(encode_string_list(allow.patterns))
+    value_json.push(",\"ask\":")
+    value_json.push(encode_string_list(ask.patterns))
+    value_json.push(",\"deny\":")
+    value_json.push(encode_string_list(deny.patterns))
+    value_json.push("},\"onboarding\":")
+    value_json.push(std.json.encode<std.json.Value>(onboarding))
+    value_json.push(",\"version\":")
+    value_json.push(std.json.encode<std.json.Value>(version))
+    value_json.push("}")
+    .Some(SettingsValidateOut { ok: true, error: "", value_json: value_json })
+}
+
+pub fn encode_validate_out(result: SettingsValidateOut) -> str {
+    if !result.ok {
+        return "{\"ok\":false,\"error\":${std.json.encode<str>(result.error)}}"
+    }
+    "{\"ok\":true,\"value\":${result.value_json}}"
+}
+
+pub fn max_permission_patterns_value() -> f64 { MAX_PERMISSION_PATTERNS.to_f64() }
+pub fn max_pattern_length_value() -> f64 { MAX_PATTERN_LENGTH.to_f64() }
+pub fn default_poll_seconds_value() -> f64 { DEFAULT_POLL_SECONDS }
+
+@export("max_permission_patterns")
+pub fn wasm_max_permission_patterns() -> f64 { max_permission_patterns_value() }
+
+@export("max_pattern_length")
+pub fn wasm_max_pattern_length() -> f64 { max_pattern_length_value() }
+
+@export("default_poll_seconds")
+pub fn wasm_default_poll_seconds() -> f64 { default_poll_seconds_value() }
+
+/// JSON {value, current} -> bool. Malformed input is false, never a trap.
+pub fn valid_settings_model_bytes(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    let value = json_property(document, "value") ?? std.json.Value.Null
+    let current = json_property(document, "current") ?? std.json.Value.Null
+    valid_settings_model_value(value, current)
+}
+
+/// JSON {stored, fallback} -> normalized settings JSON object.
+/// -2: malformed UTF-8/JSON, non-object envelope, missing/non-object fallback,
+/// or a truthy string whose surrogate halves cannot be represented.
+pub fn normalize_settings_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let text = match normalize_settings_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(text, mut out)
+}
+
+/// JSON {input, base} -> validation result JSON.
+/// -2: malformed UTF-8/JSON, non-object envelope, or missing/non-object base.
+pub fn validate_settings_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match validate_settings_value(document) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(encode_validate_out(result), mut out)
+}
+
+@export("valid_settings_model")
+pub fn wasm_valid_settings_model(input: [u8]) -> bool {
+    valid_settings_model_bytes(input)
+}
+
+@export("normalize_settings")
+pub fn wasm_normalize_settings(input: [u8], mut out: [u8]) -> i32 {
+    normalize_settings_abi(input, mut out)
+}
+
+@export("validate_settings")
+pub fn wasm_validate_settings(input: [u8], mut out: [u8]) -> i32 {
+    validate_settings_abi(input, mut out)
+}

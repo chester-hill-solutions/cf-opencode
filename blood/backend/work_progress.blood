@@ -1,0 +1,966 @@
+namespace aboiteau.backend
+
+// Turn work progress, attention and labels, ported from src/work-progress.ts.
+// The ConversationState and TurnRecord inputs are trimmed from JSON; the
+// settlement and retry projections are the already-ported Blood functions.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; -2 malformed UTF-8/JSON or
+// invalid wrapper shape, -1 output buffer too small):
+//   turn_progress         {"state": ConversationState, "turn": TurnRecord}
+//                          -> WorkProgress
+//   conversation_progress {"state": ConversationState, "now"?: number}
+//                          -> {lastProgress, attention, pendingApprovals, settlement, retry}
+//   turn_attention        {"state": ConversationState, "turn": TurnRecord}
+//                          -> "approval" | "settlement" | "outcome_unknown" | null
+//   wait_can_return        Turn JSON (or null) -> bool
+//   work_progress_labels  {} -> {kind: label}
+//   work_progress_label    raw kind text -> label text
+//   admission_failure_guidances {} -> {failure: guidance}
+//   admission_failure_guidance raw failure text -> guidance text
+//   work_attention_labels  {} -> {attention: label}
+//   work_attention_label   raw attention text -> label text
+
+pub const WORK_TERMINAL_TURN_STATES: [str; 3] = ["completed", "failed", "cancelled"]
+
+pub const WORK_PROGRESS_KINDS: [str; 17] = [
+    "queued", "accepted", "dispatched", "running", "step_observed",
+    "tool_observed", "stop_requested", "stop_confirmed", "stop_settled",
+    "removed_from_queue", "retrying", "completed_unsettled",
+    "failed_unsettled", "completed", "failed", "cancelled", "unknown",
+]
+
+pub const WORK_PROGRESS_LABELS: [str; 17] = [
+    "Request queued",
+    "Request accepted",
+    "Request sent to the runtime",
+    "Turn started",
+    "Execution step recorded",
+    "Tool activity observed",
+    "Stop requested",
+    "Interruption confirmed",
+    "Turn stopped and usage settled",
+    "Request removed from queue",
+    "Transient failure; retrying automatically",
+    "Turn completed; usage settlement pending",
+    "Turn ended with an error; usage settlement pending",
+    "Turn completed",
+    "Turn failed",
+    "Turn cancelled",
+    "Turn outcome unknown",
+]
+
+pub const ADMISSION_FAILURES: [str; 3] = [
+    "session_start_retry_limit", "queue_entry_lost", "model_unavailable",
+]
+
+pub const ADMISSION_FAILURE_GUIDANCES: [str; 3] = [
+    "The session could not start after retries. Resolve the startup failure, then submit again with a new key.",
+    "The queued request was lost before it started. Resolve the startup failure, then submit again with a new key.",
+    "The selected model is unavailable. Choose an available model, then submit again with a new key.",
+]
+
+pub const WORK_ATTENTIONS: [str; 3] = ["approval", "settlement", "outcome_unknown"]
+
+pub const WORK_ATTENTION_LABELS: [str; 3] = [
+    "Waiting for approval",
+    "Usage settlement is unresolved. The usage hold remains active.",
+    "Turn outcome needs review",
+]
+
+// --- JSON value helpers ---
+
+priv fn work_truthy(candidate: std.json.Value) -> bool {
+    match candidate {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => parsed != 0.0,
+            .None => true,
+        },
+        .Str { value: text } => text.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn work_string(source: std.json.Value, key: str) -> Option<str> {
+    match json_get(source, key) {
+        .Some(value) => match value {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn work_number(source: std.json.Value, key: str) -> Option<f64> {
+    match json_get(source, key) {
+        .Some(value) => match value {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn work_bool(source: std.json.Value, key: str) -> bool {
+    match json_get(source, key) {
+        .Some(value) => match value {
+            .Bool { value: flag } => flag,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn work_has(source: std.json.Value, key: str) -> bool {
+    json_get(source, key).is_some()
+}
+
+priv fn work_option_string_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+// --- Turn record view ---
+
+@derive(Copy)
+pub struct WorkCancellationView {
+    present: bool
+    requested: bool
+    observed_stop: bool
+    settled: bool
+    verified: bool
+    requested_at: Option<f64>
+    observed_at: Option<f64>
+}
+
+pub struct WorkTurnView {
+    id: str
+    state: str
+    accepted_at: Option<f64>
+    started_at: Option<f64>
+    started_at_defined: bool
+    finished_at: Option<f64>
+    session_id: Option<str>
+    queue_id: Option<str>
+    queue_id_truthy: bool
+    reservation_id: Option<str>
+    reservation_id_defined: bool
+    execution_baseline: Option<f64>
+    execution_baseline_defined: bool
+    last_tool_activity_at: Option<f64>
+    github_review_truthy: bool
+    cancellation: WorkCancellationView
+}
+
+priv fn work_empty_cancellation() -> WorkCancellationView {
+    WorkCancellationView {
+        present: false, requested: false, observed_stop: false, settled: false,
+        verified: false, requested_at: .None, observed_at: .None,
+    }
+}
+
+pub fn work_parse_turn(value: std.json.Value) -> Option<WorkTurnView> {
+    if !value.is_object() { return .None }
+    let cancellation: WorkCancellationView = match json_get(value, "cancellation") {
+        .Some(raw) => if raw.is_object() {
+            WorkCancellationView {
+                present: true,
+                requested: work_bool(raw, "requested"),
+                observed_stop: work_bool(raw, "observedStop"),
+                settled: work_bool(raw, "settled"),
+                verified: work_bool(raw, "verified"),
+                requested_at: work_number(raw, "requestedAt"),
+                observed_at: work_number(raw, "observedAt"),
+            }
+        } else { work_empty_cancellation() },
+        .None => work_empty_cancellation(),
+    }
+    let queue_id = work_string(value, "queueID")
+    let queue_id_truthy = match json_get(value, "queueID") {
+        .Some(raw) => work_truthy(raw),
+        .None => false,
+    }
+    let github_review_truthy = match json_get(value, "githubReview") {
+        .Some(raw) => work_truthy(raw),
+        .None => false,
+    }
+    .Some(WorkTurnView {
+        id: work_string(value, "id") ?? "",
+        state: work_string(value, "state") ?? "",
+        accepted_at: work_number(value, "acceptedAt"),
+        started_at: work_number(value, "startedAt"),
+        started_at_defined: work_has(value, "startedAt"),
+        finished_at: work_number(value, "finishedAt"),
+        session_id: work_string(value, "sessionID"),
+        queue_id,
+        queue_id_truthy,
+        reservation_id: work_string(value, "reservationID"),
+        reservation_id_defined: work_has(value, "reservationID"),
+        execution_baseline: work_number(value, "executionBaseline"),
+        execution_baseline_defined: work_has(value, "executionBaseline"),
+        last_tool_activity_at: work_number(value, "lastToolActivityAt"),
+        github_review_truthy,
+        cancellation,
+    })
+}
+
+pub fn work_is_terminal_state(state: str) -> bool {
+    state == "completed" || state == "failed" || state == "cancelled"
+}
+
+// --- Milestones ---
+
+pub struct WorkMilestone {
+    kind: str
+    observed_at: Option<f64>
+}
+
+priv fn work_finished_milestone(turn: WorkTurnView, stopped: bool) -> Option<WorkMilestone> {
+    if !work_is_terminal_state(turn.state) && turn.state != "unknown" { return .None }
+    let observed_at = turn.finished_at
+    if turn.state != "cancelled" || !turn.cancellation.settled {
+        return .Some(WorkMilestone { kind: turn.state.clone(), observed_at })
+    }
+    if stopped {
+        return .Some(WorkMilestone { kind: "stop_settled", observed_at })
+    }
+    if !turn.started_at_defined {
+        return .Some(WorkMilestone { kind: "removed_from_queue", observed_at })
+    }
+    .Some(WorkMilestone { kind: "cancelled", observed_at })
+}
+
+pub fn work_turn_milestone(turn: WorkTurnView) -> Option<WorkMilestone> {
+    let stop = turn.cancellation
+    let stopped = stop.present && stop.verified && stop.observed_stop
+    let finished = work_finished_milestone(turn, stopped)
+    if finished.is_some() { return finished }
+    if stopped {
+        return .Some(WorkMilestone { kind: "stop_confirmed", observed_at: stop.observed_at })
+    }
+    if stop.present && stop.requested {
+        return .Some(WorkMilestone { kind: "stop_requested", observed_at: stop.requested_at })
+    }
+    .None
+}
+
+pub fn work_step_milestone(execution: std.json.Value, baseline: Option<f64>) -> Option<WorkMilestone> {
+    let base = match baseline {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let started_seq = work_number(execution, "startedSeq") ?? 0.0
+    let terminal_seq = work_number(execution, "terminalSeq") ?? 0.0
+    let latest_step_seq = work_number(execution, "latestStepSeq") ?? 0.0
+    if started_seq <= base || latest_step_seq <= started_seq { return .None }
+    if terminal_seq > started_seq && latest_step_seq >= terminal_seq { return .None }
+    .Some(WorkMilestone {
+        kind: "step_observed",
+        observed_at: work_number(execution, "latestStepAt"),
+    })
+}
+
+priv fn work_observed_step(state: std.json.Value, turn: WorkTurnView) -> Option<WorkMilestone> {
+    if turn.state != "running" && turn.state != "dispatched" { return .None }
+    let execution = match json_get(state, "usageExecution") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None }
+    }
+    match work_string(state, "turnID") {
+        .Some(active_id) => if active_id != turn.id { return .None },
+        .None => { return .None }
+    }
+    let execution_session = work_string(execution, "sessionID")
+    let state_session = work_string(state, "sessionID")
+    if !work_option_string_equal(execution_session, turn.session_id) { return .None }
+    if !work_option_string_equal(execution_session, state_session) { return .None }
+    let baseline: Option<f64> = if turn.execution_baseline_defined {
+        .Some(turn.execution_baseline ?? 0.0)
+    } else { .None }
+    work_step_milestone(execution, baseline)
+}
+
+priv fn work_active_tool_turn(state: std.json.Value, turn: WorkTurnView) -> bool {
+    if turn.state != "running" && turn.state != "dispatched" { return false }
+    match work_string(state, "turnID") {
+        .Some(active_id) => if active_id != turn.id { return false },
+        .None => { return false }
+    }
+    let turn_session = match turn.session_id {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if turn_session.len() == 0 { return false }
+    match work_string(state, "sessionID") {
+        .Some(state_session) => state_session == turn_session,
+        .None => false,
+    }
+}
+
+priv fn work_observed_activity(state: std.json.Value, turn: WorkTurnView) -> Option<WorkMilestone> {
+    let step = work_observed_step(state, turn)
+    if !work_active_tool_turn(state, turn) { return step }
+    let tool_at = match turn.last_tool_activity_at {
+        .Some(value) => value,
+        .None => { return step }
+    }
+    if !std.f64.is_finite(tool_at) { return step }
+    let previous: f64 = match step.clone() {
+        .Some(milestone) => match milestone.observed_at {
+            .Some(value) => value,
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+    if previous >= tool_at { return step }
+    .Some(WorkMilestone { kind: "tool_observed", observed_at: .Some(tool_at) })
+}
+
+priv fn work_completion_milestone(state: std.json.Value, turn: WorkTurnView) -> Option<WorkMilestone> {
+    let completion = match json_get(state, "turnCompletion") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !completion.is_object() { return .None }
+    match work_string(completion, "turnID") {
+        .Some(id) => if id != turn.id { return .None },
+        .None => { return .None }
+    }
+    if work_is_terminal_state(turn.state) { return .None }
+    let outcome = work_string(completion, "outcome") ?? ""
+    let kind = if outcome == "failed" { "failed_unsettled" } else { "completed_unsettled" }
+    .Some(WorkMilestone {
+        kind,
+        observed_at: work_number(completion, "at"),
+    })
+}
+
+priv fn work_retry_milestone(state: std.json.Value, turn: WorkTurnView) -> Option<WorkMilestone> {
+    let retry = match json_get(state, "turnRetry") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !retry.is_object() { return .None }
+    match work_string(retry, "turnID") {
+        .Some(id) => if id != turn.id { return .None },
+        .None => { return .None }
+    }
+    .Some(WorkMilestone {
+        kind: "retrying",
+        observed_at: work_number(retry, "nextAttemptAt"),
+    })
+}
+
+priv fn work_acceptance_time(turn: WorkTurnView) -> Option<f64> {
+    if turn.state == "queued" || turn.state == "accepted" {
+        return turn.accepted_at
+    }
+    turn.started_at
+}
+
+// --- WorkProgress output ---
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkProgressOut {
+    turnID: str
+    kind: str
+    observedAt: Option<f64>
+}
+
+/// Project the progress of one turn from the conversation's durable state.
+pub fn turn_progress_value(state: std.json.Value, turn_value: std.json.Value) -> Option<WorkProgressOut> {
+    if !state.is_object() { return .None }
+    let turn = match work_parse_turn(turn_value) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let milestone: Option<WorkMilestone> = work_turn_milestone(turn)
+    if milestone.is_none() { milestone = work_retry_milestone(state, turn) }
+    if milestone.is_none() { milestone = work_completion_milestone(state, turn) }
+    if milestone.is_none() { milestone = work_observed_activity(state, turn) }
+    let final_milestone: WorkMilestone = match milestone {
+        .Some(value) => value,
+        .None => WorkMilestone {
+            kind: turn.state.clone(),
+            observed_at: work_acceptance_time(turn),
+        },
+    }
+    .Some(WorkProgressOut {
+        turnID: turn.id,
+        kind: final_milestone.kind,
+        observedAt: final_milestone.observed_at,
+    })
+}
+
+// --- Attention ---
+
+priv fn work_strict_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right { .Null => true, _ => false },
+        .Bool { value: a } => match right { .Bool { value: b } => a == b, _ => false },
+        .Number { value: a } => match right {
+            .Number { value: b } => match number_as_f64(a) {
+                .Some(x) => match number_as_f64(b) {
+                    .Some(y) => x == y,
+                    .None => false,
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        .Str { value: a } => match right { .Str { value: b } => a == b, _ => false },
+        _ => false,
+    }
+}
+
+pub fn work_pending_approvals(state: std.json.Value) -> u64 {
+    let pending = match json_get(state, "pending") {
+        .Some(value) => value,
+        .None => { return 0 }
+    }
+    let session_option = json_get(state, "sessionID");
+    let has_session = session_option.is_some();
+    let session: std.json.Value = match session_option {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    };
+    let count: u64 = 0
+    match pending {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if has_session && work_strict_equal(session, values[i]) { count += 1 }
+            }
+        },
+        _ => {}
+    }
+    count
+}
+
+pub fn work_attention(
+    state: std.json.Value,
+    pending_approvals: u64,
+    turn: Option<WorkTurnView>,
+) -> Option<str> {
+    let settlement_error = match json_get(state, "settlementError") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    let reservation = match json_get(state, "budgetReservation") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    if settlement_error && reservation { return .Some("settlement") }
+    if pending_approvals > 0 { return .Some("approval") }
+    match turn {
+        .Some(record) => if record.state == "unknown" { .Some("outcome_unknown") } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn work_reservation_id_equal(turn: WorkTurnView, budget: std.json.Value) -> bool {
+    let budget_has = if budget.is_object() { json_get(budget, "reservationID").is_some() } else { false }
+    if !turn.reservation_id_defined && !budget_has { return true }
+    if !turn.reservation_id_defined || !budget_has { return false }
+    let budget_id = work_string(if budget.is_object() { budget } else { .Null }, "reservationID")
+    work_option_string_equal(turn.reservation_id, budget_id)
+}
+
+pub fn work_selected_turn(state: std.json.Value) -> Option<std.json.Value> {
+    let turns = match json_get(state, "turns") {
+        .Some(value) => match value {
+            .List { items } => items,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    if turns.len() == 0 { return .None }
+    let active = work_string(state, "turnID")
+    let active_present = active.is_some()
+    let active_text: str = match active {
+        .Some(value) => value,
+        .None => ""
+    }
+    let selected: Option<std.json.Value> = .None
+    for i in 0..turns.len() {
+        let candidate = turns[i].clone()
+        let candidate_id = work_string(candidate, "id")
+        let candidate_present = candidate_id.is_some()
+        let candidate_text: str = match candidate_id {
+            .Some(value) => value,
+            .None => ""
+        }
+        if active_present == candidate_present && active_text == candidate_text {
+            selected = .Some(candidate)
+            break
+        }
+    }
+    match selected {
+        .Some(value) => .Some(value),
+        .None => .Some(turns[turns.len() - 1].clone()),
+    }
+}
+
+/// Reconcile an older queued turn whose queue entry is gone into a failed turn
+/// with admissionFailure "queue_entry_lost" (src/turns.ts reconcileLostQueueTurn).
+pub fn reconcile_lost_queue_turn_value(state: std.json.Value, turn_value: std.json.Value) -> std.json.Value {
+    let turn = match work_parse_turn(turn_value) {
+        .Some(value) => value,
+        .None => { return turn_value.clone() }
+    }
+    let active = work_string(state, "turnID")
+    let unresolved = turn.state == "queued" && turn.queue_id_truthy &&
+        !turn.github_review_truthy &&
+        !work_option_string_equal(.Some(turn.id.clone()), active) &&
+        !turn.started_at_defined && !turn.reservation_id_defined
+    if !unresolved { return turn_value.clone() }
+    let queue_id: str = match turn.queue_id.clone() {
+        .Some(value) => value,
+        .None => ""
+    }
+    match json_get(state, "queue") {
+        .Some(queue) => match queue {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let entry = items[i].clone()
+                    if !entry.is_object() { continue }
+                    match work_string(entry, "turnID") {
+                        .Some(id) => if id == turn.id { return turn_value.clone() },
+                        .None => {}
+                    }
+                    if queue_id.len() > 0 {
+                        match work_string(entry, "id") {
+                            .Some(id) => if id == queue_id { return turn_value.clone() },
+                            .None => {}
+                        }
+                    }
+                }
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let wrote_admission: bool = false
+    match turn_value {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                if old_keys[i] == "state" {
+                    values.push(.Str { value: "failed" })
+                } else if old_keys[i] == "admissionFailure" {
+                    values.push(.Str { value: "queue_entry_lost" })
+                    wrote_admission = true
+                } else {
+                    values.push(old_values[i].clone())
+                }
+            }
+        },
+        _ => { return turn_value.clone() }
+    }
+    if !wrote_admission {
+        keys.push("admissionFailure")
+        values.push(.Str { value: "queue_entry_lost" })
+    }
+    .Object { keys, values }
+}
+
+pub fn work_conversation_attention_value(state: std.json.Value) -> Option<str> {
+    let pending = work_pending_approvals(state)
+    let turn: Option<WorkTurnView> = match work_selected_turn(state) {
+        .Some(selected) => work_parse_turn(reconcile_lost_queue_turn_value(state, selected)),
+        .None => .None,
+    }
+    work_attention(state, pending, turn)
+}
+
+pub fn turn_attention_value(state: std.json.Value, turn_value: std.json.Value) -> Option<str> {
+    if !state.is_object() { return .None }
+    let turn = match work_parse_turn(turn_value) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let settlement_error = match json_get(state, "settlementError") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    let budget = json_get(state, "budgetReservation");
+    let reservation = match budget.clone() {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    let holds_settlement = settlement_error && reservation && match budget.clone() {
+        .Some(value) => work_reservation_id_equal(turn, value),
+        .None => false,
+    }
+    if work_is_terminal_state(turn.state) {
+        return if holds_settlement { .Some("settlement") } else { .None }
+    }
+    match work_string(state, "turnID") {
+        .Some(active) => if active == turn.id {
+            return work_conversation_attention_value(state)
+        },
+        .None => {}
+    }
+    if turn.state == "queued" && settlement_error && reservation {
+        return .Some("settlement")
+    }
+    .None
+}
+
+// --- Conversation progress ---
+
+/// Public settlement projection (without the internal present flag).
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettlementStatusView {
+    state: str
+    reason: str
+    attempts: f64
+    pausedAt: Option<f64>
+    lastAttemptAt: Option<f64>
+    nextRetryAt: Option<f64>
+    hold: bool
+}
+
+/// Public retry projection (without the internal present flag).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnRetryStatusView {
+    attempts: f64
+    limit: f64
+    nextAttemptAt: f64
+    reason: str
+    prompted: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConversationProgressOut {
+    lastProgress: Option<WorkProgressOut>
+    attention: Option<str>
+    pendingApprovals: f64
+    settlement: Option<SettlementStatusView>
+    retry: Option<TurnRetryStatusView>
+}
+
+pub fn settlement_status_view(projection: SettlementOutput) -> SettlementStatusView {
+    SettlementStatusView {
+        state: projection.state.clone(),
+        reason: projection.reason.clone(),
+        attempts: projection.attempts,
+        pausedAt: projection.pausedAt,
+        lastAttemptAt: projection.lastAttemptAt,
+        nextRetryAt: projection.nextRetryAt,
+        hold: projection.hold,
+    }
+}
+
+pub fn turn_retry_status_view(projection: TurnRetryStatusOut) -> TurnRetryStatusView {
+    TurnRetryStatusView {
+        attempts: projection.attempts,
+        limit: projection.limit,
+        nextAttemptAt: projection.nextAttemptAt,
+        reason: projection.reason.clone(),
+        prompted: projection.prompted,
+    }
+}
+
+priv fn work_settlement_input(state: std.json.Value) -> SettlementInput {
+    let reservation = match json_get(state, "budgetReservation") {
+        .Some(value) => work_truthy(value),
+        .None => false,
+    }
+    SettlementInput {
+        settlementError: work_string(state, "settlementError"),
+        settlementProgress: json_get(state, "settlementProgress") ?? .Null,
+        closedTurnPresent: work_has(state, "closedTurn"),
+        hasBudgetReservation: reservation,
+    }
+}
+
+priv fn work_retry_input(state: std.json.Value) -> TurnRetryInput {
+    let retry: Option<TurnRetryRecord> = match json_get(state, "turnRetry") {
+        .Some(raw) => if raw.is_object() {
+            .Some(TurnRetryRecord {
+                turn_id: work_string(raw, "turnID"),
+                attempts: work_number(raw, "attempts") ?? 0.0,
+                next_attempt_at: work_number(raw, "nextAttemptAt") ?? 0.0,
+                reason: work_string(raw, "reason") ?? "",
+                prompted_at: work_number(raw, "promptedAt"),
+            })
+        } else { .None },
+        .None => .None,
+    }
+    TurnRetryInput { turn_id: work_string(state, "turnID"), retry }
+}
+
+pub fn conversation_progress_value(state: std.json.Value, now: f64) -> Option<ConversationProgressOut> {
+    if !state.is_object() { return .None }
+    let pending = work_pending_approvals(state)
+    let selected = work_selected_turn(state)
+    let reconciled: Option<std.json.Value> = match selected {
+        .Some(value) => .Some(reconcile_lost_queue_turn_value(state, value)),
+        .None => .None,
+    }
+    let turn_view: Option<WorkTurnView> = match reconciled.clone() {
+        .Some(value) => work_parse_turn(value),
+        .None => .None,
+    }
+    let last_progress: Option<WorkProgressOut> = match reconciled {
+        .Some(value) => turn_progress_value(state, value),
+        .None => .None,
+    }
+    let attention = work_attention(state, pending, turn_view)
+    let settlement_projection = settlement_status_value(work_settlement_input(state), now)
+    let settlement: Option<SettlementStatusView> = if settlement_projection.present {
+        .Some(settlement_status_view(settlement_projection))
+    } else { .None }
+    let retry_projection = turn_retry_status_value(work_retry_input(state))
+    let retry: Option<TurnRetryStatusView> = if retry_projection.present {
+        .Some(turn_retry_status_view(retry_projection))
+    } else { .None }
+    .Some(ConversationProgressOut {
+        lastProgress: last_progress,
+        attention,
+        pendingApprovals: pending.to_f64(),
+        settlement,
+        retry,
+    })
+}
+
+// --- waitCanReturn ---
+
+pub fn wait_can_return_value(turn: std.json.Value) -> bool {
+    match turn {
+        .Object { .. } => {
+            let attention: std.json.Value = match json_get(turn, "attention") {
+                .Some(value) => value,
+                .None => std.json.Value.Null,
+            }
+            if work_truthy(attention) { return true }
+            match json_get(turn, "state") {
+                .Some(value) => match value {
+                    .Str { value: text } => text == "completed" || text == "failed" ||
+                        text == "cancelled" || text == "unknown",
+                    _ => false,
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// --- Labels ---
+
+pub fn work_progress_label_for(kind: str) -> Option<str> {
+    for i in 0..WORK_PROGRESS_KINDS.len() {
+        if WORK_PROGRESS_KINDS[i] == kind { return .Some(WORK_PROGRESS_LABELS[i].clone()) }
+    }
+    .None
+}
+
+pub fn admission_failure_guidance_for(failure: str) -> Option<str> {
+    for i in 0..ADMISSION_FAILURES.len() {
+        if ADMISSION_FAILURES[i] == failure {
+            return .Some(ADMISSION_FAILURE_GUIDANCES[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn work_attention_label_for(attention: str) -> Option<str> {
+    for i in 0..WORK_ATTENTIONS.len() {
+        if WORK_ATTENTIONS[i] == attention { return .Some(WORK_ATTENTION_LABELS[i].clone()) }
+    }
+    .None
+}
+
+// --- ABI wrappers ---
+
+/// Input JSON: {"state": ConversationState, "turn": TurnRecord} -> WorkProgress.
+pub fn turn_progress_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    let turn = match json_get(document, "turn") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() || !turn.is_object() { return -2 }
+    match turn_progress_value(state, turn) {
+        .Some(result) => write_text(std.json.encode<WorkProgressOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+/// Input JSON: {"state": ConversationState, "now"?: number}
+/// -> {lastProgress, attention, pendingApprovals, settlement, retry}.
+pub fn conversation_progress_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() { return -2 }
+    let now: f64 = match json_get(document, "now") {
+        .Some(value) => match value {
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(parsed) => parsed,
+                .None => { return -2 }
+            },
+            .Null => 0.0,
+            _ => { return -2 }
+        },
+        .None => 0.0,
+    }
+    match conversation_progress_value(state, now) {
+        .Some(result) => write_text(std.json.encode<ConversationProgressOut>(result), mut out),
+        .None => -2,
+    }
+}
+
+/// Input JSON: {"state": ConversationState, "turn": TurnRecord}
+/// -> "approval" | "settlement" | "outcome_unknown" | null.
+pub fn turn_attention_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let state = match json_get(document, "state") { .Some(v) => v, .None => { return -2 } }
+    let turn = match json_get(document, "turn") { .Some(v) => v, .None => { return -2 } }
+    if !state.is_object() || !turn.is_object() { return -2 }
+    let result = turn_attention_value(state, turn)
+    let encoded: std.json.Value = match result {
+        .Some(value) => .Str { value },
+        .None => .Null,
+    }
+    write_text(std.json.encode<std.json.Value>(encoded), mut out)
+}
+
+/// Input JSON: Turn record (or null) -> bool.
+pub fn wait_can_return_abi(input: [u8]) -> bool {
+    match read_json(input) {
+        .Some(value) => wait_can_return_value(value),
+        .None => false,
+    }
+}
+
+pub fn work_progress_labels_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..WORK_PROGRESS_KINDS.len() {
+        keys.push(WORK_PROGRESS_KINDS[i].clone())
+        values.push(.Str { value: WORK_PROGRESS_LABELS[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn admission_failure_guidances_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..ADMISSION_FAILURES.len() {
+        keys.push(ADMISSION_FAILURES[i].clone())
+        values.push(.Str { value: ADMISSION_FAILURE_GUIDANCES[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn work_attention_labels_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..WORK_ATTENTIONS.len() {
+        keys.push(WORK_ATTENTIONS[i].clone())
+        values.push(.Str { value: WORK_ATTENTION_LABELS[i].clone() })
+    }
+    .Object { keys, values }
+}
+
+pub fn work_progress_labels_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(work_progress_labels_value()), mut out)
+}
+
+pub fn work_progress_label_abi(input: [u8], mut out: [u8]) -> i32 {
+    let kind = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match work_progress_label_for(kind) {
+        .Some(label) => write_text(label, mut out),
+        .None => -2,
+    }
+}
+
+pub fn admission_failure_guidances_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(admission_failure_guidances_value()), mut out)
+}
+
+pub fn admission_failure_guidance_abi(input: [u8], mut out: [u8]) -> i32 {
+    let failure = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match admission_failure_guidance_for(failure) {
+        .Some(guidance) => write_text(guidance, mut out),
+        .None => -2,
+    }
+}
+
+pub fn work_attention_labels_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(work_attention_labels_value()), mut out)
+}
+
+pub fn work_attention_label_abi(input: [u8], mut out: [u8]) -> i32 {
+    let attention = match read_text(input) { .Some(v) => v, .None => { return -2 } }
+    match work_attention_label_for(attention) {
+        .Some(label) => write_text(label, mut out),
+        .None => -2,
+    }
+}
+
+@export("turn_progress")
+pub fn wasm_turn_progress(input: [u8], mut out: [u8]) -> i32 {
+    turn_progress_abi(input, mut out)
+}
+
+@export("conversation_progress")
+pub fn wasm_conversation_progress(input: [u8], mut out: [u8]) -> i32 {
+    conversation_progress_abi(input, mut out)
+}
+
+@export("turn_attention")
+pub fn wasm_turn_attention(input: [u8], mut out: [u8]) -> i32 {
+    turn_attention_abi(input, mut out)
+}
+
+@export("wait_can_return")
+pub fn wasm_wait_can_return(input: [u8]) -> bool {
+    wait_can_return_abi(input)
+}
+
+@export("work_progress_labels")
+pub fn wasm_work_progress_labels(mut out: [u8]) -> i32 {
+    work_progress_labels_abi(mut out)
+}
+
+@export("work_progress_label")
+pub fn wasm_work_progress_label(input: [u8], mut out: [u8]) -> i32 {
+    work_progress_label_abi(input, mut out)
+}
+
+@export("admission_failure_guidances")
+pub fn wasm_admission_failure_guidances(mut out: [u8]) -> i32 {
+    admission_failure_guidances_abi(mut out)
+}
+
+@export("admission_failure_guidance")
+pub fn wasm_admission_failure_guidance(input: [u8], mut out: [u8]) -> i32 {
+    admission_failure_guidance_abi(input, mut out)
+}
+
+@export("work_attention_labels")
+pub fn wasm_work_attention_labels(mut out: [u8]) -> i32 {
+    work_attention_labels_abi(mut out)
+}
+
+@export("work_attention_label")
+pub fn wasm_work_attention_label(input: [u8], mut out: [u8]) -> i32 {
+    work_attention_label_abi(input, mut out)
+}

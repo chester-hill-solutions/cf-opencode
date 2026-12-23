@@ -15,7 +15,6 @@
     "tsconfig.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "tsconfig.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1,
     "tsconfig.json:src/slack-workspace-commands.ts:TS2532:Object is possibly 'undefined'.": 2,
-    "tsconfig.json:src/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 3,
     "tsconfig.tests.json:scripts/workspace-check-docker.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,
     "tsconfig.tests.json:scripts/workspace-check-runner.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 4,
     "tsconfig.tests.json:scripts/workspace-check-runner.ts:TS2532:Object is possibly 'undefined'.": 1,
@@ -30,7 +29,6 @@
     "tsconfig.tests.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "tsconfig.tests.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1,
     "tsconfig.tests.json:src/slack-workspace-commands.ts:TS2532:Object is possibly 'undefined'.": 2,
-    "tsconfig.tests.json:src/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 3,
     "tsconfig.tests.json:tests/archive-crypto.test.ts:TS2532:Object is possibly 'undefined'.": 1,
     "tsconfig.tests.json:tests/fixtures/workspace-check.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
     "tsconfig.tests.json:tests/fixtures/workspace-check.ts:TS2322:Type 'string | undefined' is not assignable to type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,
@@ -55,7 +53,6 @@
     "tsconfig.worker-tests.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "tsconfig.worker-tests.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1,
     "tsconfig.worker-tests.json:src/slack-workspace-commands.ts:TS2532:Object is possibly 'undefined'.": 2,
-    "tsconfig.worker-tests.json:src/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 3,
     "tsconfig.worker-tests.json:test/checkpoint-manager.test.ts:TS2532:Object is possibly 'undefined'.": 1,
     "tsconfig.worker-tests.json:test/fixtures/lifecycle-host.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:test/fixtures/lifecycle-host.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 2,
@@ -65,7 +62,6 @@
     "tsconfig.ui.json:packages/ui/src/components/ui/ordered-selection.tsx:TS2322:Type 'string | undefined' is not assignable to type 'string'.   Type 'undefined' is not assignable to type 'string'.": 2,
     "tsconfig.ui.json:packages/ui/src/components/ui/questionnaire.tsx:TS2532:Object is possibly 'undefined'.": 2,
     "tsconfig.ui.json:packages/ui/src/components/ui/repeatable-field.tsx:TS2322:Type 'T | undefined' is not assignable to type 'T'.   'T' could be instantiated with an arbitrary type which could be unrelated to 'T | undefined'.": 2,
-    "tsconfig.ui.json:src/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 3,
     "scripts/native-storage-qualification/tsconfig.json:scripts/native-storage-qualification/account-seed-contract.test.ts:TS2532:Object is possibly 'undefined'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:scripts/native-storage-qualification/build-probe.ts:TS2532:Object is possibly 'undefined'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:scripts/native-storage-qualification/build-probe.ts:TS2345:Argument of type 'string | undefined' is not assignable to parameter of type 'string'.   Type 'undefined' is not assignable to type 'string'.": 1,
@@ -87,7 +83,6 @@
     "scripts/native-storage-qualification/tsconfig.json:src/settings-do.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "scripts/native-storage-qualification/tsconfig.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1,
-    "scripts/native-storage-qualification/tsconfig.json:src/slack-workspace-commands.ts:TS2532:Object is possibly 'undefined'.": 2,
-    "scripts/native-storage-qualification/tsconfig.json:src/workspace-repository.ts:TS2532:Object is possibly 'undefined'.": 3
+    "scripts/native-storage-qualification/tsconfig.json:src/slack-workspace-commands.ts:TS2532:Object is possibly 'undefined'.": 2
   }
 }

@@ -179,24 +179,6 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "the explicit backfill window keeps un-namespaced conversations on the global DO" },
     ],
   },
-  {
-    legacy: "tenancyMode",
-    description: "The single read of TENANCY_MODE.",
-    sites: [
-      { file: "src/tenancy.ts", line: 'return TENANCY_MODE === "legacy" ? "legacy" : "strict"',
-        reason: "tenancyMode() is the one place the raw setting is interpreted" },
-    ],
-  },
-  {
-    legacy: "legacyAccountSeed",
-    description: "The legacy account seed path is defined once, in tenancy.ts.",
-    sites: [
-      { file: "src/tenancy.ts", line: 'export const LEGACY_ACCOUNT_STATE_KEY = "account/state.tar.gz"',
-        reason: "the legacy key constant itself" },
-      { file: "src/tenancy.ts", line: '? `tenants/${agent.tenantID}/agents/${agent.agentID}/account/state.tar.gz`',
-        reason: "the agent-scoped key shares the archive suffix" },
-    ],
-  },
 ]
 
 function allowanceFor(legacy: string): LegacyAllowance | undefined {

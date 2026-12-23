@@ -1,0 +1,566 @@
+namespace aboiteau.backend
+
+// Blood tests for the pure tenancy logic (src/tenancy.ts).
+
+priv const TN_AGENT_JSON: str = r#"{"tenantID":"tenant-1","agentID":"agent-1"}"#
+
+priv fn tn_agent() -> AgentRef {
+    AgentRef { tenantID: "tenant-1", agentID: "agent-1" }
+}
+
+priv fn tn_value(input: str) -> std.json.Value {
+    std.json.Value.parse(input) ?? .Null
+}
+
+priv fn tn_call(op: str, input: [u8], mut out: [u8]) -> i32 {
+    if op == "changed_rows" { return tenancy_changed_rows_abi(input, mut out) }
+    if op == "agent_key_prefix" { return tenancy_agent_key_prefix_abi(input, mut out) }
+    if op == "conversation_key" { return tenancy_conversation_key_abi(input, mut out) }
+    if op == "parse_conversation_key" { return tenancy_parse_conversation_key_abi(input, mut out) }
+    if op == "account_state_key" { return tenancy_account_state_key_abi(input, mut out) }
+    if op == "tenancy_mode" { return tenancy_tenancy_mode_abi(input, mut out) }
+    if op == "select_agents" { return tenancy_select_agents_abi(input, mut out) }
+    if op == "resolve_channel_agent_decision" { return tenancy_resolve_channel_agent_decision_abi(input, mut out) }
+    if op == "require_tenant_role_decision" { return tenancy_require_tenant_role_decision_abi(input, mut out) }
+    if op == "agent_registry_decision" { return tenancy_agent_registry_decision_abi(input, mut out) }
+    if op == "tenant_role_rank" { return tenancy_tenant_role_rank_abi(input, mut out) }
+    if op == "legacy_account_state_key" { return tenancy_legacy_account_state_key_abi(mut out) }
+    -99
+}
+
+priv fn tn_code(op: str, input: str) -> i32 {
+    let out: [u8; 2048] = [0; 2048]
+    tn_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn tn_small_code(op: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    tn_call(op, std.bytes.of_str(input), mut out)
+}
+
+priv fn tn_out(op: str, input: str) -> str {
+    let out: [u8; 2048] = [0; 2048]
+    let n = tn_call(op, std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn tn_bytes_out(op: str, input: [u8]) -> str {
+    let out: [u8; 2048] = [0; 2048]
+    let n = tn_call(op, input, mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn tn_sample(op: str) -> str {
+    if op == "changed_rows" { return r#"{"meta":{"changes":3}}"# }
+    if op == "agent_key_prefix" { return TN_AGENT_JSON }
+    if op == "conversation_key" { return r#"{"agent":{"tenantID":"tenant-1","agentID":"agent-1"},"legacyKey":"C1:dm"}"# }
+    if op == "parse_conversation_key" { return r#""tenant:tenant-1:agent:agent-1:C1:dm""# }
+    if op == "account_state_key" { return TN_AGENT_JSON }
+    if op == "tenancy_mode" { return r#"{"tenancyPresent":true}"# }
+    if op == "select_agents" { return r#"[{"tenantID":"tenant-1","agentID":"agent-1"}]"# }
+    if op == "resolve_channel_agent_decision" {
+        return r#"{"tenancyPresent":true,"teamId":"T1","channelId":"C1","row":{"agent_id":"agent-1","tenant_id":"tenant-1"}}"#
+    }
+    if op == "require_tenant_role_decision" {
+        return r#"{"tenantID":"tenant-1","tenancyPresent":true,"row":{"id":"tenant-1","owner_user_id":"user-1"},"actor":{"kind":"session","userID":"user-1"}}"#
+    }
+    if op == "agent_registry_decision" {
+        return r#"{"tenancyPresent":true,"agents":[{"tenantID":"tenant-1","agentID":"agent-1"}]}"#
+    }
+    if op == "tenant_role_rank" { return r#""owner""# }
+    if op == "legacy_account_state_key" { return r#""""# }
+    "null"
+}
+
+test "tenancy conversation namespacing wraps and round-trips legacy keys" {
+    let agent = tn_agent()
+    assert agent_key_prefix_text(agent) == "tenant:tenant-1:agent:agent-1:"
+    let made = conversation_key_value(.Some(agent.clone()), "C1:123.456")
+    assert made.ok
+    assert made.key == "tenant:tenant-1:agent:agent-1:C1:123.456"
+    assert made.error == ""
+    assert made == ConversationKeyOut {
+        ok: true,
+        key: "tenant:tenant-1:agent:agent-1:C1:123.456",
+        error: "",
+    }
+
+    let dm = conversation_key_value(.Some(agent.clone()), "C1:dm")
+    assert parse_conversation_key_text(.Some(dm.key.clone())) == .Some(agent.clone())
+    assert parse_conversation_key_text(.Some("C1:dm")) == .None
+    assert parse_conversation_key_text(.None) == .None
+    assert parse_conversation_key_text(.Some("")) == .None
+
+    // Slack channel:thread pairs keep every colon after the agent prefix.
+    let thread = conversation_key_value(.Some(agent.clone()), "C1:123.456")
+    assert parse_conversation_key_text(.Some(thread.key.clone())) == .Some(agent.clone())
+    let extra = conversation_key_value(.Some(agent.clone()), "C1:123.456:extra")
+    assert parse_conversation_key_text(.Some(extra.key.clone())) == .Some(agent.clone())
+    // An empty legacy suffix is still a namespaced key.
+    let empty_legacy = conversation_key_value(.Some(agent.clone()), "")
+    assert empty_legacy.key == "tenant:tenant-1:agent:agent-1:"
+    assert parse_conversation_key_text(.Some(empty_legacy.key.clone())) == .Some(agent.clone())
+
+    // Uppercase ids are valid and preserved verbatim.
+    let upper = AgentRef { tenantID: "Tenant_A", agentID: "Agent-9" }
+    assert valid_agent_ref(.Some(upper.clone()))
+    let upper_key = conversation_key_value(.Some(upper.clone()), "D1:dm")
+    assert upper_key.key == "tenant:Tenant_A:agent:Agent-9:D1:dm"
+    assert parse_conversation_key_text(.Some(upper_key.key.clone())) == .Some(upper)
+}
+
+test "tenancy parsing rejects malformed or unsafe ids" {
+    let unsafe_agent = AgentRef { tenantID: "tenant/../x", agentID: "a" }
+    let refused = conversation_key_value(.Some(unsafe_agent), "C1:dm")
+    assert !refused.ok
+    assert refused.key == ""
+    assert refused.error == INVALID_AGENT_ID_ERROR
+    assert !valid_agent_ref(.Some(AgentRef { tenantID: "", agentID: "a" }))
+    assert !valid_agent_ref(.None)
+    assert !valid_agent_ref(.Some(AgentRef { tenantID: "a", agentID: "" }))
+    assert !valid_agent_ref(.Some(AgentRef { tenantID: "a/b", agentID: "c" }))
+
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b:C1")) == .Some(AgentRef { tenantID: "a", agentID: "b" })
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b:")) == .Some(AgentRef { tenantID: "a", agentID: "b" })
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b:C1:2")) == .Some(AgentRef { tenantID: "a", agentID: "b" })
+    assert parse_conversation_key_text(.Some("tenant::agent:b:C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:a:agent::C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b")) == .None
+    assert parse_conversation_key_text(.Some("tenant:a:agent:")) == .None
+    assert parse_conversation_key_text(.Some("tenant:agent:b:C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:../evil:agent:b:C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b/c:C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:a:agent:b c:C1")) == .None
+    assert parse_conversation_key_text(.Some("x:tenant:a:agent:b:C1")) == .None
+    assert parse_conversation_key_text(.Some("TENANT:a:agent:b:C1")) == .None
+    assert parse_conversation_key_text(.Some("tenant:")) == .None
+    let long_tenant = "a".repeat(65)
+    assert parse_conversation_key_text(.Some("tenant:${long_tenant}:agent:b:C1")) == .None
+    // First `:agent:` marker wins.
+    assert parse_conversation_key_text(.Some("tenant:a:agent:agent:b:C1")) == .Some(AgentRef { tenantID: "a", agentID: "agent" })
+}
+
+test "tenancy account seeds stay separate from the legacy key" {
+    let agent = tn_agent()
+    assert LEGACY_ACCOUNT_STATE_KEY == "account/state.tar.gz"
+    assert account_state_key_text(.Some(agent.clone())) == "tenants/tenant-1/agents/agent-1/account/state.tar.gz"
+    assert account_state_key_text(.None) == "account/state.tar.gz"
+    assert account_state_key_text(.Some(AgentRef { tenantID: "tenant/../x", agentID: "agent-1" })) == "account/state.tar.gz"
+    assert account_state_key_text(.Some(AgentRef { tenantID: "tenant-1", agentID: "" })) == "account/state.tar.gz"
+
+    assert tn_out("account_state_key", TN_AGENT_JSON) ==
+        r#"{"key":"tenants/tenant-1/agents/agent-1/account/state.tar.gz"}"#
+    assert tn_out("account_state_key", "null") == r#"{"key":"account/state.tar.gz"}"#
+    assert tn_out("account_state_key", r#"{"tenantID":"bad/id","agentID":"a"}"#) ==
+        r#"{"key":"account/state.tar.gz"}"#
+    assert tn_out("legacy_account_state_key", "") == "account/state.tar.gz"
+    assert tn_code("account_state_key", "{") == -2
+    assert tn_small_code("account_state_key", TN_AGENT_JSON) == -1
+    assert tn_small_code("legacy_account_state_key", "") == -1
+}
+
+test "tenancy id validation matches the tenant id grammar" {
+    let valid: [str; 9] = [
+        "a",
+        "A",
+        "0",
+        "z",
+        "tenant-1",
+        "TENANT_1",
+        "a--__09",
+        "a".repeat(64),
+        "Z9_-",
+    ]
+    for value in valid {
+        assert valid_tenant_id_text(value)
+    }
+    let invalid: [str; 15] = [
+        "",
+        "a".repeat(65),
+        "-a",
+        "_a",
+        " a",
+        "a ",
+        "a b",
+        "a/b",
+        "a.b",
+        "a:b",
+        "a@b",
+        "é",
+        "a\n",
+        "a\r",
+        "tenant/../x",
+    ]
+    for value in invalid {
+        assert !valid_tenant_id_text(value)
+    }
+
+    assert tenancy_valid_tenant_id_abi(std.bytes.of_str(r#""abc""#))
+    assert tenancy_valid_tenant_id_abi(std.bytes.of_str(r#""ABC""#))
+    assert tenancy_valid_tenant_id_abi(std.bytes.of_str(r#""a-b_1""#))
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str("null"))
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str(r#""""#))
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str(r#""../evil""#))
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str("{"))
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str("5"))
+    let long = "a".repeat(65)
+    assert !tenancy_valid_tenant_id_abi(std.bytes.of_str("\"${long}\""))
+
+    assert valid_agent_ref(.Some(tn_agent()))
+    assert valid_agent_ref(.Some(AgentRef { tenantID: "A", agentID: "0_-Z" }))
+    assert tenancy_valid_agent_ref_abi(std.bytes.of_str(TN_AGENT_JSON))
+    assert tenancy_valid_agent_ref_abi(std.bytes.of_str(r#"{"tenantID":"A","agentID":"0","extra":true}"#))
+    assert !tenancy_valid_agent_ref_abi(std.bytes.of_str(r#"{"tenantID":"","agentID":"a"}"#))
+    assert !tenancy_valid_agent_ref_abi(std.bytes.of_str(r#"{"tenantID":"a"}"#))
+    assert !tenancy_valid_agent_ref_abi(std.bytes.of_str(r#"{"tenantID":"a","agentID":5}"#))
+    assert !tenancy_valid_agent_ref_abi(std.bytes.of_str("null"))
+    assert !tenancy_valid_agent_ref_abi(std.bytes.of_str("{"))
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    assert !tenancy_valid_tenant_id_abi(malformed)
+    assert !tenancy_valid_agent_ref_abi(malformed)
+}
+
+test "tenancy ABI exports wrap, refuse malformed input and report small buffers" {
+    assert tn_out("agent_key_prefix", TN_AGENT_JSON) ==
+        r#"{"prefix":"tenant:tenant-1:agent:agent-1:"}"#
+    // agentKeyPrefix does not validate its ids; only the field shape is required.
+    assert tn_out("agent_key_prefix", r#"{"tenantID":"tenant/../x","agentID":"a"}"#) ==
+        r#"{"prefix":"tenant:tenant/../x:agent:a:"}"#
+    assert tn_code("agent_key_prefix", r#"{"tenantID":"a"}"#) == -2
+    assert tn_code("agent_key_prefix", "null") == -2
+
+    assert tn_out("conversation_key",
+        r#"{"agent":{"tenantID":"tenant-1","agentID":"agent-1"},"legacyKey":"C1:123.456"}"#) ==
+        r#"{"ok":true,"key":"tenant:tenant-1:agent:agent-1:C1:123.456","error":""}"#
+    assert tn_out("conversation_key",
+        r#"{"agent":{"tenantID":"tenant/../x","agentID":"a"},"legacyKey":"C1:dm"}"#) ==
+        r#"{"ok":false,"key":"","error":"invalid tenant/agent id"}"#
+    assert tn_out("conversation_key",
+        r#"{"agent":null,"legacyKey":"C1:dm"}"#) ==
+        r#"{"ok":false,"key":"","error":"invalid tenant/agent id"}"#
+    assert tn_code("conversation_key", r#"{"agent":{"tenantID":"a","agentID":"b"}}"#) == -2
+    assert tn_code("conversation_key", "[]") == -2
+
+    assert tn_out("parse_conversation_key", r#""tenant:a:agent:b:C1:dm""#) ==
+        r#"{"agent":{"tenantID":"a","agentID":"b"}}"#
+    assert tn_out("parse_conversation_key", r#""C1:dm""#) == r#"{"agent":null}"#
+    assert tn_out("parse_conversation_key", "null") == r#"{"agent":null}"#
+    assert tn_out("parse_conversation_key", "5") == r#"{"agent":null}"#
+
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    let ops: [str; 11] = [
+        "changed_rows",
+        "agent_key_prefix",
+        "conversation_key",
+        "parse_conversation_key",
+        "account_state_key",
+        "tenancy_mode",
+        "select_agents",
+        "resolve_channel_agent_decision",
+        "require_tenant_role_decision",
+        "agent_registry_decision",
+        "tenant_role_rank",
+    ]
+    for op in ops {
+        assert tn_bytes_out(op, malformed) == "REFUSED:-2"
+        assert tn_code(op, "{") == -2
+        assert tn_small_code(op, tn_sample(op)) == -1
+    }
+    assert tn_small_code("legacy_account_state_key", "") == -1
+}
+
+test "tenancy mode is strict whenever D1 is bound unless explicitly legacy" {
+    assert tenancy_mode_text(false, .None) == "legacy"
+    assert tenancy_mode_text(true, .None) == "strict"
+    assert tenancy_mode_text(true, .Some("strict")) == "strict"
+    assert tenancy_mode_text(true, .Some("nonsense")) == "strict"
+    assert tenancy_mode_text(true, .Some("legacy")) == "legacy"
+    assert tenancy_mode_text(false, .Some("legacy")) == "legacy"
+    assert tenancy_mode_text(false, .Some("strict")) == "strict"
+    assert tenancy_mode_text(false, .Some("")) == "strict"
+    assert tenancy_mode_text(true, .Some("")) == "strict"
+
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":false}"#) == r#"{"mode":"legacy"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":"strict"}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":"nonsense"}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":"legacy"}"#) == r#"{"mode":"legacy"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":false,"tenancyMode":"legacy"}"#) == r#"{"mode":"legacy"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":false,"tenancyMode":"strict"}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":null}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":false,"tenancyMode":null}"#) == r#"{"mode":"legacy"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":""}"#) == r#"{"mode":"strict"}"#
+    assert tn_out("tenancy_mode", r#"{"tenancyPresent":true,"tenancyMode":5}"#) == r#"{"mode":"strict"}"#
+    assert tn_code("tenancy_mode", r#"[]"#) == -2
+    assert tn_code("tenancy_mode", r#""strict""#) == -2
+}
+
+test "tenancy channel resolution decisions keep the fail-closed order" {
+    let agent = tn_agent()
+    let bound_row = tn_value(r#"{"agent_id":"agent-1","tenant_id":"tenant-1"}"#)
+
+    let legacy = resolve_channel_agent_value(false, .None, .Some("T1"), .Some("C1"), .Null)
+    assert legacy.state == "legacy" && legacy.agent == .None && legacy.reason == ""
+    let explicit_legacy = resolve_channel_agent_value(false, .Some("legacy"), .Some("T1"), .Some("C1"), .Null)
+    assert explicit_legacy.state == "legacy"
+    let unavailable = resolve_channel_agent_value(false, .Some("strict"), .Some("T1"), .Some("C1"), .Null)
+    assert unavailable.state == "unavailable"
+    assert unavailable.reason == MISSING_TENANCY_ERROR
+    assert unavailable.agent == .None
+    let nonsense = resolve_channel_agent_value(false, .Some("nonsense"), .Some("T1"), .Some("C1"), .Null)
+    assert nonsense.state == "unavailable"
+    assert nonsense.reason == MISSING_TENANCY_ERROR
+
+    let resolved = resolve_channel_agent_value(true, .None, .Some("T1"), .Some("C1"), bound_row)
+    assert resolved.state == "resolved" && resolved.agent == .Some(agent.clone()) && resolved.reason == ""
+    let bound_legacy_mode = resolve_channel_agent_value(true, .Some("legacy"), .Some("T1"), .Some("C1"), bound_row)
+    assert bound_legacy_mode.state == "resolved"
+
+    let unbound = resolve_channel_agent_value(true, .None, .Some("T1"), .Some("C1"), .Null)
+    assert unbound.state == "unbound" && unbound.agent == .None && unbound.reason == ""
+    let false_row = resolve_channel_agent_value(true, .None, .Some("T1"), .Some("C1"), tn_value("false"))
+    assert false_row.state == "unbound"
+    let teams: [Option<str>; 2] = [.None, .Some("")]
+    for team in teams {
+        let missing_team = resolve_channel_agent_value(true, .None, team, .Some("C1"), bound_row)
+        assert missing_team.state == "unbound"
+    }
+    let channels: [Option<str>; 2] = [.None, .Some("")]
+    for channel in channels {
+        let missing_channel = resolve_channel_agent_value(true, .None, .Some("T1"), channel, bound_row)
+        assert missing_channel.state == "unbound"
+    }
+
+    let dangling_rows: [str; 5] = [
+        r#"{"agent_id":"agent-1","tenant_id":null}"#,
+        r#"{"agent_id":null,"tenant_id":"tenant-1"}"#,
+        r#"{"agent_id":"","tenant_id":"tenant-1"}"#,
+        r#"{"agent_id":"agent-1"}"#,
+        r#"{}"#,
+    ]
+    for row in dangling_rows {
+        let dangling = resolve_channel_agent_value(true, .None, .Some("T1"), .Some("C1"), tn_value(row))
+        assert dangling.state == "invalid"
+        assert dangling.reason == "binding references a missing agent or tenant"
+        assert dangling.agent == .None
+    }
+    let unsafe_rows: [str; 4] = [
+        r#"{"agent_id":"agent-1","tenant_id":"../evil"}"#,
+        r#"{"agent_id":"bad agent","tenant_id":"tenant-1"}"#,
+        r#"{"agent_id":5,"tenant_id":"tenant-1"}"#,
+        r#"{"agent_id":"agent-1","tenant_id":"tenant/../x"}"#,
+    ]
+    for row in unsafe_rows {
+        let unsafe = resolve_channel_agent_value(true, .None, .Some("T1"), .Some("C1"), tn_value(row))
+        assert unsafe.state == "invalid"
+        assert unsafe.reason == "unsafe tenant or agent id"
+        assert unsafe.agent == .None
+    }
+
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":false,"teamId":"T1","channelId":"C1","row":null}"#) ==
+        r#"{"state":"legacy","agent":null,"reason":""}"#
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":false,"tenancyMode":"strict","teamId":"T1","channelId":"C1"}"#) ==
+        r#"{"state":"unavailable","agent":null,"reason":"TENANCY binding is missing in strict mode"}"#
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":true,"teamId":"T1","channelId":"C1","row":{"agent_id":"agent-1","tenant_id":"tenant-1"}}"#) ==
+        r#"{"state":"resolved","agent":{"tenantID":"tenant-1","agentID":"agent-1"},"reason":""}"#
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":true,"teamId":"T1","channelId":"C1","row":null}"#) ==
+        r#"{"state":"unbound","agent":null,"reason":""}"#
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":true,"teamId":"T1","channelId":"C1","row":{"agent_id":"agent-1","tenant_id":null}}"#) ==
+        r#"{"state":"invalid","agent":null,"reason":"binding references a missing agent or tenant"}"#
+    assert tn_out("resolve_channel_agent_decision",
+        r#"{"tenancyPresent":true,"teamId":"T1","channelId":"C1","row":{"agent_id":"agent-1","tenant_id":"../evil"}}"#) ==
+        r#"{"state":"invalid","agent":null,"reason":"unsafe tenant or agent id"}"#
+}
+
+test "tenancy changedRows reads only a numeric meta.changes" {
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":3}}"#)) == 3.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":0}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":1.5}}"#)) == 1.5
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":-2}}"#)) == -2.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":"3"}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":null}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":true}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":[1]}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{"changes":{"x":1}}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":{}}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":null}"#)) == 0.0
+    assert changed_rows_value(tn_value(r#"{"meta":[]}"#)) == 0.0
+    assert changed_rows_value(tn_value("{}")) == 0.0
+    assert changed_rows_value(tn_value("null")) == 0.0
+    assert changed_rows_value(tn_value("[]")) == 0.0
+    assert changed_rows_value(tn_value(r#""x""#)) == 0.0
+    assert changed_rows_value(tn_value("5")) == 0.0
+
+    assert tn_out("changed_rows", r#"{"meta":{"changes":3}}"#) == r#"{"changes":3.0}"#
+    assert tn_out("changed_rows", r#"{"meta":{"changes":1.5}}"#) == r#"{"changes":1.5}"#
+    assert tn_out("changed_rows", r#"{"meta":{"changes":"3"}}"#) == r#"{"changes":0.0}"#
+    assert tn_out("changed_rows", "null") == r#"{"changes":0.0}"#
+    assert tn_out("changed_rows", r#"{"meta":null}"#) == r#"{"changes":0.0}"#
+}
+
+test "tenancy selectAgents validates, deduplicates and counts rejected rows" {
+    let a = AgentRef { tenantID: "tenant-a", agentID: "agent-a" }
+    let b = AgentRef { tenantID: "tenant-b", agentID: "agent-b" }
+    let duplicate = select_agents([a.clone(), a.clone(), b.clone()])
+    assert duplicate.rejected == 0.0
+    assert duplicate.agents.len() == 2
+    assert duplicate.agents[0] == a && duplicate.agents[1] == b
+
+    let invalid_tenant = AgentRef { tenantID: "", agentID: "agent-a" }
+    let invalid_agent = AgentRef { tenantID: "tenant-a", agentID: "bad/id" }
+    let mixed = select_agents([a.clone(), invalid_tenant, b.clone(), invalid_agent, a.clone()])
+    assert mixed.rejected == 2.0
+    assert mixed.agents.len() == 2
+    assert mixed.agents[0] == a && mixed.agents[1] == b
+
+    let ordered = select_agents([b.clone(), a.clone(), b.clone(), a.clone()])
+    assert ordered.rejected == 0.0
+    assert ordered.agents.len() == 2
+    assert ordered.agents[0] == b && ordered.agents[1] == a
+
+    let input = r#"[
+        {"tenantID":"b","agentID":"2"},
+        {"tenantID":"a","agentID":"1"},
+        {"tenantID":"b","agentID":"2"},
+        {"tenantID":"b","agentID":"2","extra":true},
+        null,
+        5,
+        "x",
+        {"tenantID":"a"},
+        {"tenantID":"a","agentID":5},
+        {"tenantID":"","agentID":"x"},
+        {"tenantID":"a","agentID":"1"}
+    ]"#
+    assert tn_out("select_agents", input) ==
+        r#"{"agents":[{"tenantID":"b","agentID":"2"},{"tenantID":"a","agentID":"1"}],"rejected":6.0}"#
+    assert tn_out("select_agents", "[]") == r#"{"agents":[],"rejected":0.0}"#
+    assert tn_out("select_agents",
+        r#"[{"tenantID":"","agentID":"x"},{"tenantID":"","agentID":"x"}]"#) ==
+        r#"{"agents":[],"rejected":2.0}"#
+    assert tn_code("select_agents", "null") == -2
+    assert tn_code("select_agents", r#"{}"#) == -2
+}
+
+test "tenancy tenant roles rank owner and decide with exact responses" {
+    assert TENANT_ROLE_OWNER_RANK == 1.0
+    assert tenancy_tenant_role_owner_rank_abi() == 1.0
+    assert tenant_role_rank_text("owner") == .Some(1.0)
+    assert tenant_role_rank_text("admin") == .None
+    assert tenant_role_rank_text("Owner") == .None
+    assert tn_out("tenant_role_rank", r#""owner""#) == r#"{"role":"owner","rank":1.0}"#
+    assert tn_out("tenant_role_rank", r#""admin""#) == r#"{"role":"admin","rank":null}"#
+    assert tn_out("tenant_role_rank", "null") == r#"{"role":"","rank":null}"#
+
+    let invalid_tenant = require_tenant_role_value(
+        .Some("bad/id"), true, false, true, .Some("user-1"), "session", .Some("user-1"), .None)
+    assert !invalid_tenant.allowed && invalid_tenant.status == 400.0 && invalid_tenant.error == "invalid tenant id"
+    let missing_tenant = require_tenant_role_value(
+        .None, true, false, true, .Some("user-1"), "session", .Some("user-1"), .None)
+    assert !missing_tenant.allowed && missing_tenant.status == 400.0 && missing_tenant.error == "invalid tenant id"
+    let no_binding = require_tenant_role_value(
+        .Some("tenant-1"), false, true, false, .None, "bearer", .None, .None)
+    assert !no_binding.allowed && no_binding.status == 503.0 && no_binding.error == "tenancy database is not configured"
+    let db_down = require_tenant_role_value(
+        .Some("tenant-1"), true, true, false, .None, "bearer", .None, .None)
+    assert !db_down.allowed && db_down.status == 503.0 && db_down.error == "tenancy database is unavailable"
+    let bearer_missing = require_tenant_role_value(
+        .Some("tenant-1"), true, false, false, .None, "bearer", .None, .None)
+    assert !bearer_missing.allowed && bearer_missing.status == 404.0 && bearer_missing.error == "not found"
+    let bearer_ok = require_tenant_role_value(
+        .Some("tenant-1"), true, false, true, .Some("user-1"), "bearer", .None, .None)
+    assert bearer_ok.allowed && bearer_ok.status == 0.0 && bearer_ok.error == ""
+    let session_missing_row = require_tenant_role_value(
+        .Some("tenant-1"), true, false, false, .None, "session", .Some("user-1"), .None)
+    assert !session_missing_row.allowed && session_missing_row.status == 403.0 &&
+        session_missing_row.error == "tenant access denied"
+    let cross_user = require_tenant_role_value(
+        .Some("tenant-1"), true, false, true, .Some("user-1"), "session", .Some("user-2"), .None)
+    assert !cross_user.allowed && cross_user.status == 403.0 && cross_user.error == "tenant access denied"
+    let owner_null = require_tenant_role_value(
+        .Some("tenant-1"), true, false, true, .None, "session", .Some("user-1"), .None)
+    assert !owner_null.allowed && owner_null.status == 403.0 && owner_null.error == "tenant access denied"
+    let session_ok = require_tenant_role_value(
+        .Some("tenant-1"), true, false, true, .Some("user-1"), "session", .Some("user-1"), .Some("owner"))
+    assert session_ok.allowed && session_ok.status == 0.0 && session_ok.error == ""
+    // Unknown roles are absent from TENANT_ROLE_RANK, and 1 < undefined is false in JS.
+    let unknown_role = require_tenant_role_value(
+        .Some("tenant-1"), true, false, true, .Some("user-1"), "session", .Some("user-1"), .Some("admin"))
+    assert unknown_role.allowed
+
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"bad/id","tenancyPresent":true,"row":null,"actor":{"kind":"bearer"}}"#) ==
+        r#"{"allowed":false,"status":400.0,"error":"invalid tenant id"}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":false,"actor":{"kind":"bearer"}}"#) ==
+        r#"{"allowed":false,"status":503.0,"error":"tenancy database is not configured"}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":true,"dbUnavailable":true,"actor":{"kind":"bearer"}}"#) ==
+        r#"{"allowed":false,"status":503.0,"error":"tenancy database is unavailable"}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":true,"row":null,"actor":{"kind":"bearer"}}"#) ==
+        r#"{"allowed":false,"status":404.0,"error":"not found"}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":true,"row":{"id":"tenant-1","owner_user_id":"user-1"},"actor":{"kind":"bearer"}}"#) ==
+        r#"{"allowed":true,"status":0.0,"error":""}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":true,"row":{"id":"tenant-1","owner_user_id":"user-1"},"actor":{"kind":"session","userID":"user-2"}}"#) ==
+        r#"{"allowed":false,"status":403.0,"error":"tenant access denied"}"#
+    assert tn_out("require_tenant_role_decision",
+        r#"{"tenantID":"tenant-1","tenancyPresent":true,"row":{"id":"tenant-1","owner_user_id":"user-1"},"actor":{"kind":"session","userID":"user-1"},"requiredRole":"owner"}"#) ==
+        r#"{"allowed":true,"status":0.0,"error":""}"#
+}
+
+test "tenancy agent registry decisions match enumerateAgents and listAgents" {
+    let legacy = agent_registry_value(false, .None, .Null)
+    assert legacy != .None
+    let legacy_value = legacy ?? AgentRegistryOut { ok: false, error: "", agents: [], rejected: 0.0 }
+    assert legacy_value.ok && legacy_value.error == "" && legacy_value.agents.len() == 0 && legacy_value.rejected == 0.0
+    let explicit_legacy = agent_registry_value(false, .Some("legacy"), .Null)
+    assert explicit_legacy != .None
+    let explicit_value = explicit_legacy ?? AgentRegistryOut { ok: false, error: "", agents: [], rejected: 0.0 }
+    assert explicit_value.ok
+
+    let strict = agent_registry_value(false, .Some("strict"), .Null)
+    let strict_value = strict ?? AgentRegistryOut { ok: false, error: "", agents: [], rejected: 0.0 }
+    assert !strict_value.ok
+    assert strict_value.error == MISSING_TENANCY_ERROR
+    let nonsense = agent_registry_value(false, .Some("nonsense"), .Null)
+    let nonsense_value = nonsense ?? AgentRegistryOut { ok: false, error: "", agents: [], rejected: 0.0 }
+    assert !nonsense_value.ok && nonsense_value.error == MISSING_TENANCY_ERROR
+
+    let rows = tn_value(r#"[
+        {"tenantID":"b","agentID":"2"},
+        {"tenantID":"a","agentID":"1"},
+        {"tenantID":"b","agentID":"2"},
+        {"tenantID":"a","agentID":"bad/id"}
+    ]"#)
+    let bound = agent_registry_value(true, .None, rows)
+    let bound_value = bound ?? AgentRegistryOut { ok: false, error: "", agents: [], rejected: 0.0 }
+    assert bound_value.ok && bound_value.error == ""
+    assert bound_value.agents.len() == 2
+    assert bound_value.agents[0] == AgentRef { tenantID: "b", agentID: "2" }
+    assert bound_value.agents[1] == AgentRef { tenantID: "a", agentID: "1" }
+    assert bound_value.rejected == 1.0
+
+    assert tn_out("agent_registry_decision",
+        r#"{"tenancyPresent":false}"#) ==
+        r#"{"ok":true,"error":"","agents":[],"rejected":0.0}"#
+    assert tn_out("agent_registry_decision",
+        r#"{"tenancyPresent":false,"tenancyMode":"strict"}"#) ==
+        r#"{"ok":false,"error":"TENANCY binding is missing in strict mode","agents":[],"rejected":0.0}"#
+    assert tn_out("agent_registry_decision",
+        r#"{"tenancyPresent":false,"tenancyMode":"nonsense"}"#) ==
+        r#"{"ok":false,"error":"TENANCY binding is missing in strict mode","agents":[],"rejected":0.0}"#
+    assert tn_out("agent_registry_decision",
+        r#"{"tenancyPresent":true,"agents":[{"tenantID":"b","agentID":"2"},{"tenantID":"a","agentID":"1"},{"tenantID":"b","agentID":"2"},{"tenantID":"a","agentID":"bad/id"}]}"#) ==
+        r#"{"ok":true,"error":"","agents":[{"tenantID":"b","agentID":"2"},{"tenantID":"a","agentID":"1"}],"rejected":1.0}"#
+    assert tn_code("agent_registry_decision", r#"{"tenancyPresent":true}"#) == -2
+    assert tn_code("agent_registry_decision", r#"{"tenancyPresent":true,"agents":null}"#) == -2
+}

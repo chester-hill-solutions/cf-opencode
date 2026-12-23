@@ -1,32 +1,13 @@
+import { backend } from "./blood/backend.js"
+
 /** Cap ordinary API requests before parsing, cloning, authentication adapters
  * or forwarding to a Durable Object. Content-Type and Content-Length are
  * advisory. Signed deliveries and check collectors have separate protocols. */
-export const MAX_JSON_BYTES = 1024 * 1024
+export const MAX_JSON_BYTES = backend.maxJsonBytes()
 const bounded = new WeakSet<Request>()
 
-const limits: readonly [RegExp, number][] = [
-  [/^\/v1(?:\/|$)/, 65_536],
-  [/^\/api\/agent\/provider-keys$/, 4096],
-  [/^\/api\/workspace\/(?:members|invitations(?:\/preview)?|accept)$/, 4096],
-  [/^\/api\/tenants\/[^/]+\/workspace\/(?:members|invitations)$/, 4096],
-  [/^\/api\/agent\/slack-access$/, 16_384],
-  [/^\/api\/automations\/webhooks\//, 65_536],
-  [/^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/, 65_536],
-  [/^\/api\/agent\/preferences$/, 512 * 1024],
-  [/^\/api\/agent\/integrations(?:\/|$)/, 12_288],
-  [/^\/api\/agent\/commit$/, 32 * 1024],
-  [/^\/api\/agent\/credential-use$/, 300 * 1024],
-  [/^\/api\/work-run-transfers(?:\/|$)/, 4096],
-  [/^\/api\/session\/agent$/, 1024],
-  [/^\/api\/tenants\/[^/]+\/agents\/[^/]+\/internet$/, 16_384],
-  [/^\/api\/tenants\/default\/agents\/default\/browser-access$/, 4096],
-  [/^\/api\/conversations\/[^/]+\/workspace\/(?:profile|discard|automation\/slack-destination\/verify)$/, 4096],
-  [/^\/api\/conversations\/[^/]+\/(?:providers\/repair|workspace\/checks)$/, 16_384],
-]
-
 function limitFor(path: string) {
-  const canonical = path.replace(/\/+/g, "/").replace(/\/$/, "")
-  return limits.find(([pattern]) => pattern.test(canonical))?.[1] ?? MAX_JSON_BYTES
+  return backend.requestBodyLimit(path)
 }
 
 function failure(status: number, error: string) {

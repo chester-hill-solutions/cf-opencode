@@ -1,0 +1,670 @@
+namespace aboiteau.backend
+
+// One already-scoped objective snapshot: compare built-from revisions, then
+// propagate contradictions to consumers. Ported from src/objective-evidence.ts
+// with the same validation, ordering and shortest-path rules.
+
+/// Representation bounds only. An oversized graph must never yield a partial clearance.
+pub const OBJECTIVE_EVIDENCE_LIMIT_FACTS: u64 = 128
+/// Maximum number of receipts in the caller's durable history.
+pub const OBJECTIVE_EVIDENCE_LIMIT_HISTORY: u64 = 256
+/// Maximum number of built-from inputs on one receipt.
+pub const OBJECTIVE_EVIDENCE_LIMIT_INPUTS: u64 = 32
+/// Maximum identifier length in UTF-16 code units, matching JavaScript String.length.
+pub const OBJECTIVE_EVIDENCE_LIMIT_IDENTIFIER: u64 = 256
+/// The whole-graph validation refusal, matching the TypeScript thrown Error message.
+pub const OBJECTIVE_EVIDENCE_INVALID: str = "invalid_objective_evidence"
+/// ABI refusal for malformed JSON.
+pub const OBJECTIVE_EVIDENCE_MALFORMED: i32 = -2
+/// ABI refusal for an output buffer that is too small.
+pub const OBJECTIVE_EVIDENCE_TOO_SMALL: i32 = -1
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceRevision {
+    id: str
+    revision: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceFact {
+    id: str
+    kind: str
+    revision: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceReceipt {
+    id: str
+    output: ObjectiveEvidenceRevision
+    builtFrom: Vec<ObjectiveEvidenceRevision>
+    source: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceOutput {
+    id: str
+    revision: str
+    receiptID: Option<str>
+    source: str
+    status: str
+    reason: str
+    path: Vec<str>
+    causeReceiptID: Option<str>
+    expectedRevision: Option<str>
+    actualRevision: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceReport {
+    schemaVersion: u64
+    facts: Vec<ObjectiveEvidenceFact>
+    history: Vec<ObjectiveEvidenceReceipt>
+    outputs: Vec<ObjectiveEvidenceOutput>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceAssessOut {
+    ok: bool
+    error: str
+    report: Option<ObjectiveEvidenceReport>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ObjectiveEvidenceSnapshot {
+    facts: Vec<ObjectiveEvidenceFact>
+    history: Vec<ObjectiveEvidenceReceipt>
+}
+
+priv struct EvidenceIssue {
+    reason: str
+    causeReceiptID: Option<str>
+    path: Vec<str>
+    expectedRevision: Option<str>
+    actualRevision: Option<str>
+}
+
+priv struct IssueEntry {
+    id: str
+    issue: EvidenceIssue
+}
+
+priv struct ConsumerEdge {
+    from: str
+    to: str
+}
+
+priv struct EvidenceGraph {
+    consumers: Vec<ConsumerEdge>
+    stale: Vec<IssueEntry>
+    unknown: Vec<IssueEntry>
+}
+
+priv struct EvidenceCandidate {
+    id: str
+    revision: str
+    receiptID: Option<str>
+    source: str
+}
+
+/// Compare two strings in JavaScript UTF-16 code-unit order, as String < String does.
+/// std.text.cmp is UTF-8 byte order (code point order), which differs for
+/// supplementary characters versus BMP characters at or above U+E000.
+pub fn objective_evidence_compare(left: str, right: str) -> Ordering {
+    let left_at: u64 = 0
+    let right_at: u64 = 0
+    while left_at < left.len() && right_at < right.len() {
+        let left_decoded = std.text.decode_char(left, left_at)
+        let right_decoded = std.text.decode_char(right, right_at)
+        let left_char = left_decoded.c
+        let right_char = right_decoded.c
+        let left_supplementary = left_char > 0xFFFF
+        let right_supplementary = right_char > 0xFFFF
+        let left_first: u32 = if left_supplementary {
+            0xD800 + ((left_char - 0x10000) >> 10)
+        } else {
+            left_char
+        }
+        let right_first: u32 = if right_supplementary {
+            0xD800 + ((right_char - 0x10000) >> 10)
+        } else {
+            right_char
+        }
+        if left_first != right_first {
+            return if left_first < right_first { .Less } else { .Greater }
+        }
+        if left_supplementary != right_supplementary {
+            return if left_supplementary { .Greater } else { .Less }
+        }
+        if left_supplementary {
+            let left_second: u32 = 0xDC00 + ((left_char - 0x10000) & 0x3FF)
+            let right_second: u32 = 0xDC00 + ((right_char - 0x10000) & 0x3FF)
+            if left_second != right_second {
+                return if left_second < right_second { .Less } else { .Greater }
+            }
+        }
+        left_at += left_decoded.len
+        right_at += right_decoded.len
+    }
+    if left_at < left.len() { return .Greater }
+    if right_at < right.len() { return .Less }
+    .Equal
+}
+
+/// An identifier: non-empty, at most 256 UTF-16 code units, already trimmed,
+/// and free of Unicode Cc/Cf characters.
+pub fn objective_evidence_identifier(value: str) -> Option<str> {
+    if value.len() == 0 { return .None }
+    if utf16_length(value) > OBJECTIVE_EVIDENCE_LIMIT_IDENTIFIER { return .None }
+    if trim_js(value) != value { return .None }
+    for c in value.chars() {
+        if is_control_or_format(c) { return .None }
+    }
+    .Some(value.clone())
+}
+
+priv fn parse_revision_cursor(cursor: std.json.Cursor) -> Option<ObjectiveEvidenceRevision> {
+    if (cursor.kind() ?? .Null) != .Object { return .None }
+    let id_text = match cursor_string(cursor, "id") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let revision_text = match cursor_string(cursor, "revision") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let id = match objective_evidence_identifier(id_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let revision = match objective_evidence_identifier(revision_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(ObjectiveEvidenceRevision { id, revision })
+}
+
+priv fn parse_fact_cursor(cursor: std.json.Cursor) -> Option<ObjectiveEvidenceFact> {
+    if (cursor.kind() ?? .Null) != .Object { return .None }
+    let kind = match cursor_string(cursor, "kind") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if kind != "input" && kind != "output" { return .None }
+    let id_text = match cursor_string(cursor, "id") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let id = match objective_evidence_identifier(id_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let revision_cursor = match cursor_field(cursor, "revision") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match revision_cursor.kind() ?? .Null {
+        .Null => {
+            if kind != "input" { return .None }
+            .Some(ObjectiveEvidenceFact { id, kind, revision: .None })
+        },
+        .Str => {
+            let revision_text: str = try { revision_cursor.as_str()? } catch {
+                std.json.Bad { .. } => { return .None }
+            }
+            let revision = match objective_evidence_identifier(revision_text) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            .Some(ObjectiveEvidenceFact { id, kind, revision: .Some(revision) })
+        },
+        _ => .None,
+    }
+}
+
+priv fn revision_id_present(list: Vec<ObjectiveEvidenceRevision>, id: str) -> bool {
+    for item in list {
+        if item.id == id { return true }
+    }
+    false
+}
+
+priv fn fact_id_present(list: Vec<ObjectiveEvidenceFact>, id: str) -> bool {
+    for item in list {
+        if item.id == id { return true }
+    }
+    false
+}
+
+priv fn receipt_id_present(list: Vec<ObjectiveEvidenceReceipt>, id: str) -> bool {
+    for item in list {
+        if item.id == id { return true }
+    }
+    false
+}
+
+priv fn parse_receipt_cursor(cursor: std.json.Cursor) -> Option<ObjectiveEvidenceReceipt> {
+    if (cursor.kind() ?? .Null) != .Object { return .None }
+    let source = match cursor_string(cursor, "source") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if source != "declared" && source != "observed" && source != "verified" && source != "unknown" {
+        return .None
+    }
+    let id_text = match cursor_string(cursor, "id") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let id = match objective_evidence_identifier(id_text) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let output_cursor = match cursor_field(cursor, "output") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let output = match parse_revision_cursor(output_cursor) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let built_cursor = match cursor_field(cursor, "builtFrom") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (built_cursor.kind() ?? .Null) != .Array { return .None }
+    let built: Vec<ObjectiveEvidenceRevision> = []
+    let iter: std.json.Cursor = built_cursor
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if built.len() >= OBJECTIVE_EVIDENCE_LIMIT_INPUTS { return .None }
+        let parsed = match parse_revision_cursor(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if revision_id_present(built, parsed.id) { return .None }
+        built.push(parsed)
+    }
+    .Some(ObjectiveEvidenceReceipt { id, output, builtFrom: built, source })
+}
+
+priv fn parse_snapshot_cursor(root: std.json.Cursor) -> Option<ObjectiveEvidenceSnapshot> {
+    if (root.kind() ?? .Null) != .Object { return .None }
+    match cursor_field(root, "schemaVersion") {
+        .Some(field) => {
+            if (field.kind() ?? .Null) != .Number { return .None }
+            let version = match cursor_as_number(field) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if version != 1.0 { return .None }
+        },
+        .None => {}
+    }
+    let facts_cursor = match cursor_field(root, "facts") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (facts_cursor.kind() ?? .Null) != .Array { return .None }
+    let facts: Vec<ObjectiveEvidenceFact> = []
+    let fact_iter: std.json.Cursor = facts_cursor
+    loop {
+        let item = match (fact_iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if facts.len() >= OBJECTIVE_EVIDENCE_LIMIT_FACTS { return .None }
+        let parsed = match parse_fact_cursor(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if fact_id_present(facts, parsed.id) { return .None }
+        facts.push(parsed)
+    }
+    let history_cursor = match cursor_field(root, "history") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if (history_cursor.kind() ?? .Null) != .Array { return .None }
+    let history: Vec<ObjectiveEvidenceReceipt> = []
+    let history_iter: std.json.Cursor = history_cursor
+    loop {
+        let item = match (history_iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break
+        }
+        if history.len() >= OBJECTIVE_EVIDENCE_LIMIT_HISTORY { return .None }
+        let parsed = match parse_receipt_cursor(item) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if receipt_id_present(history, parsed.id) { return .None }
+        history.push(parsed)
+    }
+    facts.sort_by { left, right => objective_evidence_compare(left.id, right.id) }
+    .Some(ObjectiveEvidenceSnapshot { facts, history })
+}
+
+priv fn objective_evidence_failed() -> ObjectiveEvidenceAssessOut {
+    ObjectiveEvidenceAssessOut { ok: false, error: OBJECTIVE_EVIDENCE_INVALID.clone(), report: .None }
+}
+
+priv fn fact_index(facts: Vec<ObjectiveEvidenceFact>, id: str) -> Option<u64> {
+    for i in 0..facts.len() {
+        if facts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn issue_at(issues: Vec<IssueEntry>, id: str) -> Option<EvidenceIssue> {
+    for item in issues {
+        if item.id == id { return .Some(item.issue.clone()) }
+    }
+    .None
+}
+
+priv fn issue_has(issues: Vec<IssueEntry>, id: str) -> bool {
+    issue_at(issues, id).is_some()
+}
+
+priv fn issue_path_length(issues: Vec<IssueEntry>, id: str) -> u64 {
+    for item in issues {
+        if item.id == id { return item.issue.path.len() }
+    }
+    0
+}
+
+/// Only an explicit check of this exact output revision replaces earlier dependency evidence.
+/// A late observation or declaration cannot silently drop a contradicted input.
+priv fn active_records(history: Vec<ObjectiveEvidenceReceipt>, output_id: str) -> Vec<ObjectiveEvidenceReceipt> {
+    let active: Vec<ObjectiveEvidenceReceipt> = []
+    for entry in history {
+        if entry.output.id != output_id { continue }
+        if entry.source == "verified" || active.len() == 0 || active[0].output.revision != entry.output.revision {
+            active.clear()
+        }
+        active.push(entry.clone())
+    }
+    active
+}
+
+priv fn add_consumer(mut graph: EvidenceGraph, input_id: str, output_id: str) {
+    for edge in graph.consumers {
+        if edge.from == input_id && edge.to == output_id { return }
+    }
+    graph.consumers.push(ConsumerEdge { from: input_id.clone(), to: output_id.clone() })
+}
+
+priv fn check_dependency(mut graph: EvidenceGraph, record: ObjectiveEvidenceReceipt,
+    input: ObjectiveEvidenceRevision, facts: Vec<ObjectiveEvidenceFact>) {
+    let output = record.output.id.clone()
+    let path: Vec<str> = [output.clone(), input.id.clone()]
+    match fact_index(facts, input.id) {
+        .None => {
+            if !issue_has(graph.unknown, output) {
+                graph.unknown.push(IssueEntry {
+                    id: output.clone(),
+                    issue: EvidenceIssue {
+                        reason: "input_uncovered",
+                        causeReceiptID: .Some(record.id.clone()),
+                        path,
+                        expectedRevision: .Some(input.revision.clone()),
+                        actualRevision: .None,
+                    },
+                })
+            }
+        },
+        .Some(index) => {
+            let actual_revision: Option<str> = facts[index].revision.clone()
+            let matches = match actual_revision.clone() {
+                .Some(value) => value == input.revision,
+                .None => false,
+            }
+            if !matches {
+                if !issue_has(graph.stale, output) {
+                    let reason: str = match actual_revision {
+                        .None => "input_missing",
+                        .Some(_) => "input_changed",
+                    }
+                    graph.stale.push(IssueEntry {
+                        id: output.clone(),
+                        issue: EvidenceIssue {
+                            reason,
+                            causeReceiptID: .Some(record.id.clone()),
+                            path,
+                            expectedRevision: .Some(input.revision.clone()),
+                            actualRevision: actual_revision,
+                        },
+                    })
+                }
+            } else if facts[index].kind == "output" {
+                add_consumer(mut graph, input.id, output)
+            }
+        },
+    }
+}
+
+priv fn inspect_output(mut graph: EvidenceGraph, output: ObjectiveEvidenceRevision,
+    records: Vec<ObjectiveEvidenceReceipt>, facts: Vec<ObjectiveEvidenceFact>) -> EvidenceCandidate {
+    if records.len() == 0 {
+        let path: Vec<str> = [output.id.clone()]
+        graph.unknown.push(IssueEntry {
+            id: output.id.clone(),
+            issue: EvidenceIssue {
+                reason: "output_uncovered",
+                causeReceiptID: .None,
+                path,
+                expectedRevision: .None,
+                actualRevision: .None,
+            },
+        })
+        return EvidenceCandidate {
+            id: output.id.clone(),
+            revision: output.revision.clone(),
+            receiptID: .None,
+            source: "unknown",
+        }
+    }
+    let last = records.len() - 1
+    let latest_revision = records[last].output.revision.clone()
+    if latest_revision != output.revision {
+        let path: Vec<str> = [output.id.clone()]
+        graph.unknown.push(IssueEntry {
+            id: output.id.clone(),
+            issue: EvidenceIssue {
+                reason: "output_changed",
+                causeReceiptID: .Some(records[last].id.clone()),
+                path,
+                expectedRevision: .Some(latest_revision),
+                actualRevision: .Some(output.revision.clone()),
+            },
+        })
+    } else {
+        for r in 0..records.len() {
+            let inputs = records[r].builtFrom.clone()
+            inputs.sort_by { left, right => objective_evidence_compare(left.id, right.id) }
+            for input in inputs {
+                check_dependency(mut graph, records[r], input, facts)
+            }
+        }
+        let latest_id = records[last].id.clone()
+        let latest_source = records[last].source.clone()
+        if latest_source != "verified" && !issue_has(graph.unknown, output.id) {
+            let path: Vec<str> = [output.id.clone()]
+            graph.unknown.push(IssueEntry {
+                id: output.id.clone(),
+                issue: EvidenceIssue {
+                    reason: "unverified",
+                    causeReceiptID: .Some(latest_id),
+                    path,
+                    expectedRevision: .None,
+                    actualRevision: .None,
+                },
+            })
+        }
+    }
+    EvidenceCandidate {
+        id: output.id.clone(),
+        revision: output.revision.clone(),
+        receiptID: .Some(records[last].id.clone()),
+        source: records[last].source.clone(),
+    }
+}
+
+/// Each dependent is queued at most once per pass, even in a cycle.
+/// Stable insertion sort by path length preserves insertion order for equal paths.
+priv fn propagate_issues(mut issues: Vec<IssueEntry>, consumers: Vec<ConsumerEdge>) {
+    let queue: Vec<str> = []
+    for item in issues { queue.push(item.id.clone()) }
+    for i in 1..queue.len() {
+        let current = queue[i].clone()
+        let current_length = issue_path_length(issues, current)
+        let j: u64 = i
+        while j > 0 && issue_path_length(issues, queue[j - 1]) > current_length {
+            queue[j] = queue[j - 1].clone()
+            j -= 1
+        }
+        queue[j] = current
+    }
+    let index: u64 = 0
+    while index < queue.len() {
+        let current = queue[index].clone()
+        index += 1
+        let cause = match issue_at(issues, current) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        for k in 0..consumers.len() {
+            if consumers[k].from != current { continue }
+            let dependent = consumers[k].to.clone()
+            if issue_has(issues, dependent) { continue }
+            let path: Vec<str> = []
+            path.push(dependent.clone())
+            for part in cause.path { path.push(part.clone()) }
+            issues.push(IssueEntry {
+                id: dependent.clone(),
+                issue: EvidenceIssue {
+                    reason: cause.reason.clone(),
+                    causeReceiptID: cause.causeReceiptID.clone(),
+                    path,
+                    expectedRevision: cause.expectedRevision.clone(),
+                    actualRevision: cause.actualRevision.clone(),
+                },
+            })
+            queue.push(dependent)
+        }
+    }
+}
+
+/// Current means evidence matches supplied revisions. Authenticity, scope and release
+/// checks remain separate. The snapshot must already have been validated.
+pub fn assess_objective_evidence_value(snapshot: ObjectiveEvidenceSnapshot) -> ObjectiveEvidenceReport {
+    let facts = snapshot.facts.clone()
+    let history = snapshot.history.clone()
+    facts.sort_by { left, right => objective_evidence_compare(left.id, right.id) }
+    let graph = EvidenceGraph { consumers: [], stale: [], unknown: [] }
+    let candidates: Vec<EvidenceCandidate> = []
+    for i in 0..facts.len() {
+        if facts[i].kind != "output" { continue }
+        let output_revision: str = match facts[i].revision {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        let output = ObjectiveEvidenceRevision { id: facts[i].id.clone(), revision: output_revision }
+        let records = active_records(history, output.id)
+        candidates.push(inspect_output(mut graph, output, records, facts))
+    }
+    propagate_issues(mut graph.stale, graph.consumers)
+    propagate_issues(mut graph.unknown, graph.consumers)
+    let outputs: Vec<ObjectiveEvidenceOutput> = []
+    for i in 0..candidates.len() {
+        let candidate = candidates[i].clone()
+        let stale = issue_at(graph.stale, candidate.id)
+        let unknown = issue_at(graph.unknown, candidate.id)
+        let status: str = if stale.is_some() {
+            "stale"
+        } else if unknown.is_some() {
+            "unknown"
+        } else {
+            "current"
+        }
+        let issue: EvidenceIssue = match stale {
+            .Some(v) => v,
+            .None => match unknown {
+                .Some(v) => v,
+                .None => EvidenceIssue {
+                    reason: "matched",
+                    causeReceiptID: .None,
+                    path: [],
+                    expectedRevision: .None,
+                    actualRevision: .None,
+                },
+            },
+        }
+        outputs.push(ObjectiveEvidenceOutput {
+            id: candidate.id,
+            revision: candidate.revision,
+            receiptID: candidate.receiptID,
+            source: candidate.source,
+            status,
+            reason: issue.reason,
+            path: issue.path,
+            causeReceiptID: issue.causeReceiptID,
+            expectedRevision: issue.expectedRevision,
+            actualRevision: issue.actualRevision,
+        })
+    }
+    ObjectiveEvidenceReport { schemaVersion: 1, facts, history, outputs }
+}
+
+priv fn assess_valid_json(input: [u8]) -> ObjectiveEvidenceAssessOut {
+    let root = std.json.Cursor.new(input)
+    let snapshot = match parse_snapshot_cursor(root) {
+        .Some(v) => v,
+        .None => { return objective_evidence_failed() }
+    }
+    let report = assess_objective_evidence_value(snapshot)
+    ObjectiveEvidenceAssessOut { ok: true, error: "", report: .Some(report) }
+}
+
+/// Validate and assess one snapshot JSON document. Malformed JSON and an invalid graph
+/// both return ok=false with error "invalid_objective_evidence".
+pub fn assess_objective_evidence_text(input: [u8]) -> ObjectiveEvidenceAssessOut {
+    if read_json(input) is .None { return objective_evidence_failed() }
+    assess_valid_json(input)
+}
+
+/// ABI body of assess_objective_evidence: -2 for malformed JSON, -1 when the output
+/// buffer is too small, otherwise the bytes written (an invalid graph is a well-formed
+/// JSON envelope with ok=false).
+pub fn assess_objective_evidence_abi(input: [u8], mut out: [u8]) -> i32 {
+    if read_json(input) is .None { return OBJECTIVE_EVIDENCE_MALFORMED }
+    let result = assess_objective_evidence_text(input)
+    write_text(std.json.encode<ObjectiveEvidenceAssessOut>(result), mut out)
+}
+
+// ABI:
+// - assess_objective_evidence(input, out) -> bytes written (-1: buffer too small,
+//   -2: malformed UTF-8/JSON). Input is a UTF-8 JSON snapshot:
+//   {"schemaVersion"?:1,"facts":[{"id":str,"kind":str,"revision":str|null}],
+//    "history":[{"id":str,"output":{"id":str,"revision":str},
+//    "builtFrom":[{"id":str,"revision":str}],"source":str}]}.
+//   Output is UTF-8 JSON {ok, error, report}; an invalid graph is ok=false,
+//   error="invalid_objective_evidence", report=null. report has schemaVersion,
+//   facts, history and outputs.
+// - objective_evidence_limit_facts/history/inputs() -> 128, 256, 32.
+@export("objective_evidence_limit_facts")
+pub fn wasm_objective_evidence_limit_facts() -> f64 { OBJECTIVE_EVIDENCE_LIMIT_FACTS.to_f64() }
+
+@export("objective_evidence_limit_history")
+pub fn wasm_objective_evidence_limit_history() -> f64 { OBJECTIVE_EVIDENCE_LIMIT_HISTORY.to_f64() }
+
+@export("objective_evidence_limit_inputs")
+pub fn wasm_objective_evidence_limit_inputs() -> f64 { OBJECTIVE_EVIDENCE_LIMIT_INPUTS.to_f64() }
+
+@export("assess_objective_evidence")
+pub fn wasm_assess_objective_evidence(input: [u8], mut out: [u8]) -> i32 {
+    assess_objective_evidence_abi(input, mut out)
+}

@@ -1,0 +1,746 @@
+namespace aboiteau.backend
+
+priv fn wc_failure() -> str {
+    r#"{"ok":false,"code":"INVALID_WORKSPACE_CHECK","message":"Workspace check metadata is invalid or unsupported.","value":null}"#
+}
+
+priv fn wc_success(value: str) -> str {
+    "{\"ok\":true,\"code\":\"\",\"message\":\"\",\"value\":${value}}"
+}
+
+priv fn wc_commit() -> str { "a".repeat(40) }
+priv fn wc_tree() -> str { "b".repeat(40) }
+priv fn wc_digest() -> str { "c".repeat(64) }
+priv fn wc_image() -> str { "sha256:${"b".repeat(64)}" }
+priv fn wc_request_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wc_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+
+priv fn wc_argv() -> str {
+    "[\"bun\",\"--no-env-file\",\"--no-install\",\"check.ts\"]"
+}
+
+priv fn wc_request_with(commit: str, argv_json: str, image: str, timeout: str, target_field: str) -> str {
+    let text: str = "{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"expectedBindingID\":\"11111111-1111-4111-8111-111111111111\",\"commitOID\":"
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"argv\":")
+    text.push(argv_json)
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout)
+    text.push(target_field)
+    text.push("}")
+    text
+}
+
+priv fn wc_request() -> str {
+    wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", "")
+}
+
+priv fn wc_add_field(object_json: str, fields_json: str) -> str {
+    let end = object_json.len() - 1u64
+    let text: str = object_json[0..end].clone()
+    text.push(",")
+    text.push(fields_json)
+    text.push("}")
+    text
+}
+
+priv fn wc_binding_with(base: str) -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+}
+
+priv fn wc_binding() -> str {
+    wc_binding_with(wc_commit())
+}
+
+priv fn wc_intent_full(request_json: str, binding_json: str, status: str, source_json: str) -> str {
+    let end = request_json.len() - 1u64
+    let body: str = request_json[1..end].clone()
+    let text: str = "{"
+    text.push(body)
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(binding_json)
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":10,\"source\":")
+    text.push(source_json)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn wc_intent() -> str {
+    wc_intent_full(wc_request(), wc_binding(), "requested", "null")
+}
+
+priv fn wc_log() -> str {
+    "{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}"
+}
+
+priv fn wc_receipt_with(
+    request_json: str,
+    binding_json: str,
+    outcome: str,
+    exit_code: str,
+    cleanup: str,
+    before: str,
+    after: str,
+    extra: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(request_json)
+    text.push(",\"binding\":")
+    text.push(binding_json)
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(wc_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(wc_digest()))
+    text.push(",\"platform\":\"linux/amd64\",\"startedAt\":10,\"finishedAt\":20,\"outcome\":")
+    text.push(std.json.encode<str>(outcome))
+    text.push(",\"exitCode\":")
+    text.push(exit_code)
+    text.push(",\"cleanupConfirmed\":")
+    text.push(cleanup)
+    text.push(",\"freshness\":{\"before\":")
+    text.push(std.json.encode<str>(before))
+    text.push(",\"after\":")
+    text.push(std.json.encode<str>(after))
+    text.push("},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(wc_log())
+    text.push(",\"stderr\":")
+    text.push(wc_log())
+    text.push("}")
+    text.push(extra)
+    text.push("}")
+    text
+}
+
+priv fn wc_receipt() -> str {
+    wc_receipt_with(wc_request(), wc_binding(), "passed", "0", "true", "matched", "matched", "")
+}
+
+priv fn wc_same_json(left: str, right: str) -> str {
+    "{\"left\":${left},\"right\":${right}}"
+}
+
+priv fn wc_out_argv(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_parse_argv_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_request(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_parse_request_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_request_from(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_request_from_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_intent(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_parse_intent_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_same(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_same_request_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_receipt(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_parse_local_receipt_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_record(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_record_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_string(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_string_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wc_out_integer(input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = workspace_check_integer_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "workspace_check argv rules, bounds, characters and UTF-16 limits" {
+    let failure = wc_failure()
+    let empty: Vec<str> = []
+    assert wc_out_argv(std.json.encode<Vec<str>>(empty)) == failure
+    let basic: Vec<str> = ["bun"]
+    assert wc_out_argv(std.json.encode<Vec<str>>(basic)) == wc_success("[\"bun\"]")
+    let sh: Vec<str> = ["/bin/sh", "-c", "exit 0"]
+    assert wc_out_argv(std.json.encode<Vec<str>>(sh)) ==
+        wc_success("[\"/bin/sh\",\"-c\",\"exit 0\"]")
+    let empty_second: Vec<str> = ["bun", ""]
+    assert wc_out_argv(std.json.encode<Vec<str>>(empty_second)) == wc_success("[\"bun\",\"\"]")
+    let unicode_args: Vec<str> = ["bun", "é", "😀"]
+    assert wc_out_argv(std.json.encode<Vec<str>>(unicode_args)) ==
+        wc_success(std.json.encode<Vec<str>>(unicode_args.clone()))
+    assert wc_out_argv(r#"["bun","\uFEFF"]"#) != failure
+    assert wc_out_argv(r#"["bun","\ud83d\ude00"]"#) == wc_success("[\"bun\",\"😀\"]")
+    assert wc_out_argv(r#"["bun","\ufffd"]"#) == wc_success("[\"bun\",\"�\"]")
+    assert wc_out_argv(r#"["bun","\\ud800"]"#) != failure
+    assert workspace_check_json_surrogates_valid(std.bytes.of_str(r#""\ud83d\ude00""#))
+    assert !workspace_check_json_surrogates_valid(std.bytes.of_str(r#""\ud800""#))
+    assert !workspace_check_json_surrogates_valid(std.bytes.of_str(r#""\udc00""#))
+    assert workspace_check_json_surrogates_valid(std.bytes.of_str(r#""\\ud800""#))
+
+    let max64: Vec<str> = []
+    for i in 0..64 {
+        max64.push(if i == 0 { "bun" } else { "a" })
+    }
+    assert wc_out_argv(std.json.encode<Vec<str>>(max64.clone())) ==
+        wc_success(std.json.encode<Vec<str>>(max64.clone()))
+    let over64: Vec<str> = []
+    for i in 0..65 {
+        over64.push(if i == 0 { "bun" } else { "a" })
+    }
+    assert wc_out_argv(std.json.encode<Vec<str>>(over64)) == failure
+
+    let exact_bytes: Vec<str> = ["bun", "a".repeat(2048), "a".repeat(2048), "a".repeat(2048), "a".repeat(2045)]
+    assert wc_out_argv(std.json.encode<Vec<str>>(exact_bytes.clone())) ==
+        wc_success(std.json.encode<Vec<str>>(exact_bytes.clone()))
+    let over_bytes: Vec<str> = ["bun", "a".repeat(2048), "a".repeat(2048), "a".repeat(2048), "a".repeat(2046)]
+    assert wc_out_argv(std.json.encode<Vec<str>>(over_bytes)) == failure
+    let six_large: Vec<str> = []
+    for i in 0..6 {
+        six_large.push("x".repeat(2048))
+    }
+    assert wc_out_argv(std.json.encode<Vec<str>>(six_large)) == failure
+
+    let emoji_ok: Vec<str> = ["bun", "😀".repeat(1024)]
+    assert wc_out_argv(std.json.encode<Vec<str>>(emoji_ok.clone())) ==
+        wc_success(std.json.encode<Vec<str>>(emoji_ok.clone()))
+    let emoji_too_long: Vec<str> = ["bun", "😀".repeat(1025)]
+    assert wc_out_argv(std.json.encode<Vec<str>>(emoji_too_long)) == failure
+    let ascii_too_long: Vec<str> = ["bun", "a".repeat(2049)]
+    assert wc_out_argv(std.json.encode<Vec<str>>(ascii_too_long)) == failure
+
+    let invalid_json_values: Vec<str> = [
+        "null",
+        "{}",
+        "true",
+        "1",
+        "\"bun\"",
+        "[\"--eval\",\"x\"]",
+        "[\"\",\"bun\"]",
+        "[\"-\",\"bun\"]",
+        "[\"-bun\"]",
+        "[\"bun\",1]",
+        "[\"bun\",null]",
+        "[\"bun\",{}]",
+        "[\"bun\",\"line\\nbreak\"]",
+        "[\"bun\",\"tab\\t\"]",
+        "[\"bun\",\"\\u0000\"]",
+        "[\"bun\",\"\\u001f\"]",
+        "[\"bun\",\"\\u007f\"]",
+        r#"["bun","\ud800"]"#,
+        r#"["bun","\udc00"]"#,
+        r#"["bun","\ud800\ud800"]"#,
+        r#"["bun","\ud800x"]"#,
+    ]
+    for input in invalid_json_values {
+        assert wc_out_argv(input) == failure
+    }
+}
+
+test "workspace_check request validates identity, argv, image, timeout and exact keys" {
+    let failure = wc_failure()
+    let request = wc_request()
+    assert wc_out_request(request) == wc_success(request)
+
+    let reordered = "{\"timeoutMs\":1000,\"imageID\":\"${wc_image()}\",\"argv\":${wc_argv()},\"commitOID\":\"${wc_commit()}\",\"expectedBindingID\":\"${wc_binding_id()}\",\"requestID\":\"${wc_request_id()}\"}"
+    assert wc_out_request(reordered) == wc_success(request)
+
+    let commit64 = "d".repeat(64)
+    let request64 = wc_request_with(commit64, wc_argv(), wc_image(), "120000", "")
+    assert wc_out_request(request64) == wc_success(request64)
+
+    let mutations: Vec<str> = [
+        wc_request_with("main", wc_argv(), wc_image(), "1000", ""),
+        wc_request_with("-${"a".repeat(39)}", wc_argv(), wc_image(), "1000", ""),
+        wc_request_with("A".repeat(40), wc_argv(), wc_image(), "1000", ""),
+        wc_request_with("a".repeat(39), wc_argv(), wc_image(), "1000", ""),
+        wc_request_with("g".repeat(40), wc_argv(), wc_image(), "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), "checker:latest", "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), "sha256:${"B".repeat(64)}", "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), "sha256:${"b".repeat(63)}", "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), "SHA256:${"b".repeat(64)}", "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "120001", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "0", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1.5", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "-1", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "\"1000\"", ""),
+        wc_request_with(wc_commit(), "[]", wc_image(), "1000", ""),
+        wc_request_with(wc_commit(), "[\"--eval\",\"x\"]", wc_image(), "1000", ""),
+        wc_request_with(wc_commit(), "[\"bun\",\"SECRET\\n\"]", wc_image(), "1000", ""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":null"),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"head\""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"BASE\""),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":1"),
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":{}"),
+        wc_add_field(request, "\"token\":\"SECRET\""),
+        request.replace("\"requestID\":\"22222222-2222-4222-8222-222222222222\"", "\"requestID\":\"22222222-2222-4222-8222-22222222222g\""),
+        request.replace("22222222-2222-4222-8222-222222222222", "22222222-2222-9222-8222-222222222222"),
+        request.replace("11111111-1111-4111-8111-111111111111", "11111111-1111-4111-c111-111111111111"),
+    ]
+    for input in mutations {
+        assert wc_out_request(input) == failure
+    }
+
+    let missing_fields: Vec<str> = [
+        request.replace(",\"argv\":[\"bun\",\"--no-env-file\",\"--no-install\",\"check.ts\"]", ""),
+        request.replace(",\"imageID\":\"${wc_image()}\"", ""),
+        request.replace(",\"timeoutMs\":1000", ""),
+        request.replace(",\"commitOID\":\"${wc_commit()}\"", ""),
+        request.replace(",\"expectedBindingID\":\"${wc_binding_id()}\"", ""),
+        request.replace("\"requestID\":\"${wc_request_id()}\",", ""),
+    ]
+    for input in missing_fields {
+        assert wc_out_request(input) == failure
+    }
+
+    let non_objects: Vec<str> = ["null", "[]", "true", "1", "\"text\""]
+    for input in non_objects {
+        assert wc_out_request(input) == failure
+    }
+}
+
+test "workspace_check bound_base target and binding identity" {
+    let failure = wc_failure()
+    let bound = wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"bound_base\"")
+    let legacy = wc_request()
+    assert wc_out_request(bound) == wc_success(bound)
+    assert wc_out_same(wc_same_json(bound, bound)) == wc_success("true")
+    assert wc_out_same(wc_same_json(bound, legacy)) == wc_success("false")
+
+    let other_commit = "d".repeat(40)
+    let bound_other = wc_request_with(other_commit, wc_argv(), wc_image(), "1000", ",\"target\":\"bound_base\"")
+    assert wc_out_request(bound_other) == wc_success(bound_other)
+
+    let intent = wc_intent_full(bound, wc_binding(), "requested", "null")
+    assert wc_out_intent(intent) == wc_success(intent)
+    assert wc_out_request_from(intent) == wc_success(bound)
+    assert wc_out_intent(wc_intent_full(bound_other, wc_binding(), "requested", "null")) == failure
+
+    let receipt = wc_receipt_with(bound, wc_binding(), "passed", "0", "true", "matched", "matched", "")
+    assert wc_out_receipt(receipt) == wc_success(receipt)
+    let bad_receipt = wc_receipt_with(bound_other, wc_binding(), "passed", "0", "true", "matched", "matched", "")
+    assert wc_out_receipt(bad_receipt) == failure
+
+    // Without target, only bindingID binds the request to the receipt/binding.
+    let other_base_intent = wc_intent_full(legacy, wc_binding_with(other_commit), "requested", "null")
+    assert wc_out_intent(other_base_intent) == wc_success(other_base_intent)
+}
+
+test "workspace_check request_from projects only request identity fields" {
+    let failure = wc_failure()
+    let request = wc_request()
+    assert wc_out_request_from(request) == wc_success(request)
+    let intent = wc_intent()
+    assert wc_out_request_from(intent) == wc_success(request)
+    let with_extra = wc_add_field(request, "\"extra\":{\"nested\":[1,2,3]}")
+    assert wc_out_request_from(with_extra) == wc_success(request)
+    let with_target_extra = wc_add_field(
+        wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"bound_base\""),
+        "\"schemaVersion\":99",
+    )
+    let bound = wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"bound_base\"")
+    assert wc_out_request_from(with_target_extra) == wc_success(bound)
+    assert wc_out_request_from(wc_add_field(request, "\"target\":null")) == failure
+    assert wc_out_request_from("null") == failure
+    assert wc_out_request_from("[]") == failure
+    assert wc_out_request_from("true") == failure
+}
+
+test "workspace_check intent validates server metadata, status and export source" {
+    let failure = wc_failure()
+    let request = wc_request()
+    let intent = wc_intent()
+    assert wc_out_intent(intent) == wc_success(intent)
+
+    let exported_source = "{\"treeOID\":\"${wc_tree()}\",\"sourceSHA256\":\"${wc_digest()}\"}"
+    let exported = wc_intent_full(request, wc_binding(), "exported", exported_source)
+    assert wc_out_intent(exported) == wc_success(exported)
+
+    let other_binding_id = "33333333-3333-4333-8333-333333333333"
+    let bad_binding = wc_binding().replace("11111111-1111-4111-8111-111111111111", other_binding_id)
+    let pending_binding = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"pending\",\"baseCommit\":null}"
+
+    let invalid: Vec<str> = [
+        wc_intent_full(request, wc_binding(), "passed", "null"),
+        wc_intent_full(request, wc_binding(), "REQUESTED", "null"),
+        wc_intent_full(request, wc_binding(), "requested", exported_source),
+        wc_intent_full(request, wc_binding(), "exported", "null"),
+        wc_intent_full(request, wc_binding(), "exported", "{\"treeOID\":\"${wc_tree()}\"}"),
+        wc_intent_full(request, wc_binding(), "exported", "{\"treeOID\":\"${wc_tree()}\",\"sourceSHA256\":\"${wc_digest()}\",\"extra\":true}"),
+        wc_intent_full(request, wc_binding(), "exported", "{\"treeOID\":\"${"b".repeat(64)}\",\"sourceSHA256\":\"${wc_digest()}\"}"),
+        wc_intent_full(request, wc_binding(), "exported", "{\"treeOID\":\"${wc_tree()}\",\"sourceSHA256\":\"${"C".repeat(64)}\"}"),
+        wc_intent_full(request, bad_binding, "requested", "null"),
+        wc_intent_full(request, pending_binding, "requested", "null"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"checksNotRun\":true", "\"checksNotRun\":false"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"checksNotRun\":true", "\"checksNotRun\":1"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"checksNotRun\":true", "\"checksNotRun\":\"true\""),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"mode\":\"committed_only\"", "\"mode\":\"other\""),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"schemaVersion\":1", "\"schemaVersion\":2"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"schemaVersion\":1", "\"schemaVersion\":\"1\""),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"createdAt\":10", "\"createdAt\":-1"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"createdAt\":10", "\"createdAt\":1.5"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"createdAt\":10", "\"createdAt\":\"10\""),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"createdAt\":10", "\"createdAt\":9007199254740992"),
+        wc_intent_full(request, wc_binding(), "requested", "null").replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":\"verified\""),
+        wc_add_field(intent, "\"extra\":true"),
+        wc_add_field(intent, "\"target\":null"),
+    ]
+    for input in invalid {
+        assert wc_out_intent(input) == failure
+    }
+
+    let request_bad_binding = request.replace(wc_binding_id(), other_binding_id)
+    assert wc_out_intent(wc_intent_full(request_bad_binding, wc_binding(), "requested", "null")) == failure
+
+    // 64-bit commit with matching 64-bit exported tree is accepted.
+    let commit64 = "d".repeat(64)
+    let request64 = wc_request_with(commit64, wc_argv(), wc_image(), "1000", "")
+    let exported64 = wc_intent_full(
+        request64,
+        wc_binding(),
+        "exported",
+        "{\"treeOID\":\"${"e".repeat(64)}\",\"sourceSHA256\":\"${wc_digest()}\"}",
+    )
+    assert wc_out_intent(exported64) == wc_success(exported64)
+    let mismatched64 = wc_intent_full(
+        request64,
+        wc_binding(),
+        "exported",
+        "{\"treeOID\":\"${wc_tree()}\",\"sourceSHA256\":\"${wc_digest()}\"}",
+    )
+    assert wc_out_intent(mismatched64) == failure
+}
+
+test "workspace_check local receipt validates provenance, cleanup, freshness and logs" {
+    let failure = wc_failure()
+    let request = wc_request()
+    let receipt = wc_receipt()
+    assert wc_out_receipt(receipt) == wc_success(receipt)
+    assert !wc_out_receipt(receipt).contains("machineExecution")
+
+    let failed_receipt = wc_receipt_with(request, wc_binding(), "failed", "1", "true", "matched", "matched", "")
+    assert wc_out_receipt(failed_receipt) == wc_success(failed_receipt)
+    let timeout_receipt = wc_receipt_with(request, wc_binding(), "timeout", "null", "true", "stale", "unknown", "")
+    assert wc_out_receipt(timeout_receipt) == wc_success(timeout_receipt)
+    let cleanup_unknown = wc_receipt_with(request, wc_binding(), "cleanup_unknown", "null", "false", "unknown", "unknown", "")
+    assert wc_out_receipt(cleanup_unknown) == wc_success(cleanup_unknown)
+    let not_run = wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "unknown", "unknown", "")
+    assert wc_out_receipt(not_run) == wc_success(not_run)
+
+    let bad_log = "{\"sha256\":\"${wc_digest()}\",\"bytes\":1,\"capturedBytes\":0,\"truncated\":false}"
+    let invalid: Vec<str> = [
+        receipt.replace("\"provenance\":\"local_operator\"", "\"provenance\":\"server\""),
+        wc_receipt_with(request, wc_binding(), "passed", "1", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "null", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "false", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "failed", "1", "false", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"baselineChecks\":\"not_run\"", "\"baselineChecks\":\"passed\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"testOrConfigChanges\":\"not_evaluated\"", "\"testOrConfigChanges\":\"none\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"finishedAt\":20", "\"finishedAt\":9"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":\"clean\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace(wc_log(), bad_log),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux/amd64/extra\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"Linux/amd64\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux/AMD64\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"/amd64\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux/\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux/am-d64\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"\""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", "").replace("\"platform\":\"linux/amd64\"", "\"platform\":\"linux/amd64\\n\""),
+        wc_receipt_with(request, wc_binding(), "passed", "-1", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "256", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "1.5", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "\"0\"", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "cancelled", "0", "true", "matched", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "fresh", "matched", ""),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "stale", ",\"extra\":true"),
+        wc_add_field(receipt, "\"extra\":true"),
+    ]
+    for input in invalid {
+        assert wc_out_receipt(input) == failure
+    }
+
+    let bad_logs: Vec<str> = [
+        wc_receipt().replace(wc_log(), "{\"sha256\":\"${wc_digest()}\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":true}"),
+        wc_receipt().replace(wc_log(), "{\"sha256\":\"${wc_digest()}\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false,\"extra\":true}"),
+        wc_receipt().replace(wc_log(), "{\"sha256\":\"${wc_digest()}\",\"bytes\":1,\"capturedBytes\":2,\"truncated\":false}"),
+        wc_receipt().replace(wc_log(), "{\"sha256\":\"${wc_digest()}\",\"bytes\":0,\"capturedBytes\":65537,\"truncated\":false}"),
+        wc_receipt().replace(wc_log(), "{\"sha256\":\"bad\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}"),
+        wc_receipt().replace("\"stdout\":${wc_log()}", "\"stdout\":null"),
+        wc_receipt().replace("\"logs\":{\"stdout\":${wc_log()},\"stderr\":${wc_log()}}", "\"logs\":{\"stdout\":${wc_log()}}"),
+    ]
+    for input in bad_logs {
+        assert wc_out_receipt(input) == failure
+    }
+
+    // 64-bit commit/tree receipt is accepted; a mismatched tree length is refused.
+    let commit64 = "d".repeat(64)
+    let request64 = wc_request_with(commit64, wc_argv(), wc_image(), "1000", "")
+    let receipt64 = wc_receipt_with(request64, wc_binding(), "passed", "0", "true", "matched", "matched", "")
+        .replace("\"treeOID\":\"${wc_tree()}\"", "\"treeOID\":\"${"e".repeat(64)}\"")
+    assert wc_out_receipt(receipt64) == wc_success(receipt64)
+    let bad_tree64 = wc_receipt_with(request64, wc_binding(), "passed", "0", "true", "matched", "matched", "")
+    assert wc_out_receipt(bad_tree64) == failure
+}
+
+test "workspace_check machineExecution validates state, timing, identity and cleanup" {
+    let failure = wc_failure()
+    let request = wc_request()
+    let identity = "e".repeat(64)
+    let receipt_sha = "f".repeat(64)
+    let measured = ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":20,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}"
+    let not_started = ",\"machineExecution\":{\"state\":\"not_started\",\"machineIdentitySHA256\":\"${identity}\"}"
+
+    let measured_receipt = wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", measured)
+    assert wc_out_receipt(measured_receipt) == wc_success(measured_receipt)
+    let not_started_receipt = wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "unknown", "unknown", not_started)
+    assert wc_out_receipt(not_started_receipt) == wc_success(not_started_receipt)
+    let not_started_stale = wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "stale", "unknown", not_started)
+    assert wc_out_receipt(not_started_stale) == wc_success(not_started_stale)
+    let measured_upper = ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":0,\"stoppedAt\":1020,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}"
+    let upper_ok = wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", measured_upper)
+    assert wc_out_receipt(upper_ok) == wc_success(upper_ok)
+
+    let invalid: Vec<str> = [
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":-1,\"stoppedAt\":20,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":1021,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":9,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":20,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"bad\"}"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":20,\"machineIdentitySHA256\":\"bad\",\"receiptSHA256\":\"${receipt_sha}\"}"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"measured\",\"startedAt\":10,\"stoppedAt\":20,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\",\"extra\":true}"),
+        wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "unknown", "unknown", ",\"machineExecution\":{\"state\":\"not_started\",\"machineIdentitySHA256\":\"${identity}\",\"extra\":true}"),
+        wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "matched", "unknown", not_started),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":null"),
+        wc_receipt_with(request, wc_binding(), "passed", "0", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"other\",\"machineIdentitySHA256\":\"${identity}\"}"),
+        wc_receipt_with(request, wc_binding(), "cleanup_unknown", "null", "false", "unknown", "unknown", measured),
+        wc_receipt_with(request, wc_binding(), "not_run", "null", "true", "unknown", "unknown", measured),
+        wc_receipt_with(request, wc_binding(), "failed", "1", "false", "matched", "matched", measured),
+        wc_receipt_with(request, wc_binding(), "failed", "1", "true", "matched", "matched", ",\"machineExecution\":{\"state\":\"not_started\",\"machineIdentitySHA256\":\"${identity}\"}"),
+    ]
+    for input in invalid {
+        assert wc_out_receipt(input) == failure
+    }
+
+    // Lower-bound timing window uses receipt.startedAt - 1000.
+    let shifted = wc_receipt().replace("\"startedAt\":10,\"finishedAt\":20", "\"startedAt\":5000,\"finishedAt\":6000")
+    let lower_ok = wc_add_field(shifted, "\"machineExecution\":{\"state\":\"measured\",\"startedAt\":4000,\"stoppedAt\":6000,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}")
+    assert wc_out_receipt(lower_ok) == wc_success(lower_ok)
+    let lower_bad = wc_add_field(shifted, "\"machineExecution\":{\"state\":\"measured\",\"startedAt\":3999,\"stoppedAt\":6000,\"machineIdentitySHA256\":\"${identity}\",\"receiptSHA256\":\"${receipt_sha}\"}")
+    assert wc_out_receipt(lower_bad) == failure
+}
+
+test "workspace_check same request compares full identity including target presence" {
+    let request = wc_request()
+    let failure = wc_failure()
+    assert wc_out_same(wc_same_json(request, request)) == wc_success("true")
+    assert wc_out_same(wc_same_json(request, wc_request_with(wc_commit(), "[\"bun\",\"other.ts\"]", wc_image(), "1000", ""))) == wc_success("false")
+    assert wc_out_same(wc_same_json(request, wc_request_with(wc_commit(), wc_argv(), wc_image(), "2", ""))) == wc_success("false")
+    assert wc_out_same(wc_same_json(request, wc_request_with(wc_commit(), wc_argv(), "sha256:${"c".repeat(64)}", "1000", ""))) == wc_success("false")
+    assert wc_out_same(wc_same_json(request, wc_request_with("d".repeat(40), wc_argv(), wc_image(), "1000", ""))) == wc_success("false")
+    assert wc_out_same(wc_same_json(request, wc_request_with(wc_commit(), wc_argv(), wc_image(), "1000", ",\"target\":\"bound_base\""))) == wc_success("false")
+    assert wc_out_same(wc_same_json(wc_intent(), request)) == wc_success("true")
+    assert wc_out_same(wc_same_json(wc_add_field(request, "\"extra\":1"), request)) == wc_success("true")
+    let reordered = "{\"timeoutMs\":1000,\"imageID\":\"${wc_image()}\",\"argv\":${wc_argv()},\"commitOID\":\"${wc_commit()}\",\"expectedBindingID\":\"${wc_binding_id()}\",\"requestID\":\"${wc_request_id()}\"}"
+    assert wc_out_same(wc_same_json(reordered, request)) == wc_success("true")
+    assert wc_out_same(wc_same_json("null", request)) == failure
+    assert wc_out_same(wc_same_json(request, "[]")) == failure
+    assert wc_out_same(wc_same_json(request, "{\"requestID\":\"bad\"}")) == failure
+    assert wc_out_same("{}") == failure
+    assert wc_out_same("{\"left\":${request}}") == failure
+    assert wc_out_same("{\"right\":${request}}") == failure
+    assert wc_out_same("null") == failure
+}
+
+test "workspace_check record helper enforces exact closure and returns the record" {
+    let failure = wc_failure()
+    assert wc_out_record("{\"value\":{\"a\":1,\"b\":null},\"required\":[\"a\"],\"optional\":[\"b\",\"c\"]}") ==
+        wc_success("{\"a\":1,\"b\":null}")
+    assert wc_out_record("{\"value\":{\"a\":1},\"required\":[\"a\"]}") == wc_success("{\"a\":1}")
+    assert wc_out_record("{\"value\":{\"a\":1},\"required\":[\"a\"],\"optional\":[]}") == wc_success("{\"a\":1}")
+    assert wc_out_record("{\"value\":{},\"required\":[]}") == wc_success("{}")
+    assert wc_out_record("{\"value\":{\"a\":\"<>&\"},\"required\":[\"a\"]}") == wc_success("{\"a\":\"<>&\"}")
+    assert wc_out_record("{\"value\":{\"a\":1},\"required\":[\"a\"],\"optional\":[\"b\"]}") == wc_success("{\"a\":1}")
+    assert wc_out_record("{\"value\":{\"\\u0061\":1},\"required\":[\"a\"]}") != failure
+    assert wc_out_record("{\"value\":{\"a\":1,\"a\":2},\"required\":[\"a\"]}") != failure
+
+    let invalid: Vec<str> = [
+        "{\"value\":null,\"required\":[]}",
+        "{\"value\":[],\"required\":[]}",
+        "{\"value\":\"text\",\"required\":[]}",
+        "{\"value\":1,\"required\":[]}",
+        "{\"value\":true,\"required\":[]}",
+        "{\"value\":{},\"required\":[\"a\"]}",
+        "{\"value\":{\"a\":1},\"required\":[\"a\",\"b\"]}",
+        "{\"value\":{\"a\":1,\"b\":2},\"required\":[\"a\"]}",
+        "{\"value\":{\"a\":1,\"c\":2},\"required\":[\"a\"],\"optional\":[\"b\"]}",
+        "{\"required\":[\"a\"]}",
+        "{\"value\":{\"a\":1}}",
+        "{\"value\":{\"a\":1},\"required\":\"a\"}",
+        "{\"value\":{\"a\":1},\"required\":[1]}",
+        "{\"value\":{\"a\":1},\"required\":[\"a\"],\"optional\":\"b\"}",
+        "{\"value\":{\"a\":1},\"required\":[\"a\"],\"optional\":[null]}",
+    ]
+    for input in invalid {
+        assert wc_out_record(input) == failure
+    }
+}
+
+test "workspace_check string helper validates named patterns" {
+    let failure = wc_failure()
+    let uuid = "11111111-1111-4111-8111-111111111111"
+    let uuid_nil = "00000000-0000-4000-8000-000000000000"
+    let oid40 = "a".repeat(40)
+    let oid64 = "b".repeat(64)
+    let digest = "c".repeat(64)
+    let image = "sha256:${"d".repeat(64)}"
+
+    assert wc_out_string("{\"value\":\"${uuid}\",\"pattern\":\"uuid\"}") == wc_success("\"${uuid}\"")
+    assert wc_out_string("{\"value\":\"${uuid_nil}\",\"pattern\":\"uuid\"}") == wc_success("\"${uuid_nil}\"")
+    assert wc_out_string("{\"value\":\"${oid40}\",\"pattern\":\"oid\"}") == wc_success("\"${oid40}\"")
+    assert wc_out_string("{\"value\":\"${oid64}\",\"pattern\":\"oid\"}") == wc_success("\"${oid64}\"")
+    assert wc_out_string("{\"value\":\"${digest}\",\"pattern\":\"digest\"}") == wc_success("\"${digest}\"")
+    assert wc_out_string("{\"value\":\"${image}\",\"pattern\":\"image\"}") == wc_success("\"${image}\"")
+
+    let invalid: Vec<str> = [
+        "{\"value\":\"${uuid}\",\"pattern\":\"other\"}",
+        "{\"value\":\"${uuid}\"}",
+        "{\"pattern\":\"uuid\"}",
+        "{\"value\":111,\"pattern\":\"uuid\"}",
+        "{\"value\":null,\"pattern\":\"uuid\"}",
+        "{\"value\":\"11111111-1111-4111-c111-111111111111\",\"pattern\":\"uuid\"}",
+        "{\"value\":\"11111111-1111-9111-8111-111111111111\",\"pattern\":\"uuid\"}",
+        "{\"value\":\"11111111-1111-4111-8111-111111111111 \",\"pattern\":\"uuid\"}",
+        "{\"value\":\"A${"a".repeat(39)}\",\"pattern\":\"oid\"}",
+        "{\"value\":\"${"a".repeat(39)}\",\"pattern\":\"oid\"}",
+        "{\"value\":\"${"a".repeat(65)}\",\"pattern\":\"oid\"}",
+        "{\"value\":\"${"g".repeat(40)}\",\"pattern\":\"oid\"}",
+        "{\"value\":\"${"c".repeat(63)}\",\"pattern\":\"digest\"}",
+        "{\"value\":\"${"C".repeat(64)}\",\"pattern\":\"digest\"}",
+        "{\"value\":\"sha256:${"d".repeat(63)}\",\"pattern\":\"image\"}",
+        "{\"value\":\"SHA256:${"d".repeat(64)}\",\"pattern\":\"image\"}",
+        "{\"value\":\"${"d".repeat(64)}\",\"pattern\":\"image\"}",
+        "{\"value\":\"${image}\",\"pattern\":1}",
+        "null",
+        "[]",
+        "true",
+        "1",
+    ]
+    for input in invalid {
+        assert wc_out_string(input) == failure
+    }
+}
+
+test "workspace_check integer helper enforces safe integer bounds and optional max" {
+    let failure = wc_failure()
+    assert wc_out_integer("{\"value\":0}") == wc_success("0")
+    assert wc_out_integer("{\"value\":1}") == wc_success("1")
+    assert wc_out_integer("{\"value\":9007199254740991}") == wc_success("9007199254740991")
+    assert wc_out_integer("{\"value\":1000,\"max\":120000}") == wc_success("1000")
+    assert wc_out_integer("{\"value\":0,\"max\":120000}") == wc_success("0")
+    assert wc_out_integer("{\"value\":120000,\"max\":120000}") == wc_success("120000")
+    assert wc_out_integer("{\"value\":1,\"max\":1.5}") == wc_success("1")
+
+    let invalid: Vec<str> = [
+        "{}",
+        "{\"value\":-1}",
+        "{\"value\":1.5}",
+        "{\"value\":9007199254740992}",
+        "{\"value\":\"1\"}",
+        "{\"value\":null}",
+        "{\"value\":true}",
+        "{\"value\":[]}",
+        "{\"value\":{}}",
+        "{\"value\":120001,\"max\":120000}",
+        "{\"value\":2,\"max\":1.5}",
+        "{\"value\":0,\"max\":-1}",
+        "{\"value\":1,\"max\":\"120000\"}",
+        "{\"value\":1,\"max\":null}",
+        "{\"value\":1,\"max\":true}",
+        "null",
+        "[]",
+        "true",
+        "1",
+    ]
+    for input in invalid {
+        assert wc_out_integer(input) == failure
+    }
+}
+
+test "workspace_check ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let malformed: Vec<str> = ["{", "", "[1,", "\"unterminated"]
+    for text in malformed {
+        let out: [u8; 64] = [0; 64]
+        assert workspace_check_parse_argv_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_request_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_request_from_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_intent_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_same_request_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_parse_local_receipt_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_record_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_string_abi(std.bytes.of_str(text), mut out) == -2
+        assert workspace_check_integer_abi(std.bytes.of_str(text), mut out) == -2
+    }
+
+    let bad_utf8: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert workspace_check_parse_argv_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_request_abi(bad_utf8, mut out) == -2
+    assert workspace_check_request_from_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_intent_abi(bad_utf8, mut out) == -2
+    assert workspace_check_same_request_abi(bad_utf8, mut out) == -2
+    assert workspace_check_parse_local_receipt_abi(bad_utf8, mut out) == -2
+    assert workspace_check_record_abi(bad_utf8, mut out) == -2
+    assert workspace_check_string_abi(bad_utf8, mut out) == -2
+    assert workspace_check_integer_abi(bad_utf8, mut out) == -2
+
+    let request = wc_request()
+    let intent = wc_intent()
+    let receipt = wc_receipt()
+    let same = wc_same_json(request, request)
+    let args = "[\"bun\"]"
+    let record = "{\"value\":{},\"required\":[]}"
+    let string_input = "{\"value\":\"${wc_binding_id()}\",\"pattern\":\"uuid\"}"
+    let integer_input = "{\"value\":1}"
+    let tiny: [u8; 4] = [0; 4]
+    assert workspace_check_parse_argv_abi(std.bytes.of_str(args), mut tiny) == -1
+    assert workspace_check_parse_request_abi(std.bytes.of_str(request), mut tiny) == -1
+    assert workspace_check_request_from_abi(std.bytes.of_str(intent), mut tiny) == -1
+    assert workspace_check_parse_intent_abi(std.bytes.of_str(intent), mut tiny) == -1
+    assert workspace_check_same_request_abi(std.bytes.of_str(same), mut tiny) == -1
+    assert workspace_check_parse_local_receipt_abi(std.bytes.of_str(receipt), mut tiny) == -1
+    assert workspace_check_record_abi(std.bytes.of_str(record), mut tiny) == -1
+    assert workspace_check_string_abi(std.bytes.of_str(string_input), mut tiny) == -1
+    assert workspace_check_integer_abi(std.bytes.of_str(integer_input), mut tiny) == -1
+}

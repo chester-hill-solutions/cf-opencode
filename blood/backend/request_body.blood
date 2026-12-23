@@ -1,0 +1,140 @@
+namespace aboiteau.backend
+
+// API request body limits from src/request-body.ts.
+
+pub const MAX_JSON_BYTES: f64 = 1_048_576.0
+
+/// canonical = path.replace(/\/+/g, "/").replace(/\/$/, "")
+/// Collapse runs of '/' to one '/', then remove one trailing '/'.
+pub fn canonical_request_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let previous_slash: bool = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' && previous_slash { continue }
+        previous_slash = c == '/'
+        out.push_byte(c)
+    }
+    let bytes = out.view_of()
+    let end: u64 = if bytes.len > 0 && bytes[bytes.len - 1] == '/' { bytes.len - 1 } else { bytes.len }
+    let result: str = try { std.bytes.to_str(bytes[0..end])? } catch {
+        std.Malformed { .. } => { return "" }
+    }
+    result
+}
+
+/// limitFor(path) from src/request-body.ts. Regexes are evaluated in their
+/// original order as exact segment matches on the canonical path.
+pub fn request_body_limit(path: str) -> f64 {
+    let canonical = canonical_request_path(path)
+    if canonical.len() == 0 || canonical.byte(0) != '/' { return MAX_JSON_BYTES }
+    let segments: Vec<str> = []
+    let start: u64 = 1
+    for i in 1..canonical.len() {
+        if canonical.byte(i) == '/' {
+            segments.push(canonical[start..i].clone())
+            start = i + 1
+        }
+    }
+    segments.push(canonical[start..canonical.len()].clone())
+    let n = segments.len()
+    if n == 0 { return MAX_JSON_BYTES }
+
+    // 1. /^\/v1(?:\/|$)/
+    if segments[0] == "v1" { return 65_536.0 }
+
+    // 2. /^\/api\/agent\/provider-keys$/
+    if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "provider-keys" { return 4096.0 }
+
+    // 3. /^\/api\/workspace\/(?:members|invitations(?:\/preview)?|accept)$/
+    if n == 3 && segments[0] == "api" && segments[1] == "workspace" &&
+        (segments[2] == "members" || segments[2] == "invitations" || segments[2] == "accept") {
+        return 4096.0
+    }
+    if n == 4 && segments[0] == "api" && segments[1] == "workspace" &&
+        segments[2] == "invitations" && segments[3] == "preview" {
+        return 4096.0
+    }
+
+    // 4. /^\/api\/tenants\/[^/]+\/workspace\/(?:members|invitations)$/
+    if n == 5 && segments[0] == "api" && segments[1] == "tenants" &&
+        segments[3] == "workspace" &&
+        (segments[4] == "members" || segments[4] == "invitations") {
+        return 4096.0
+    }
+
+    // 5. /^\/api\/agent\/slack-access$/
+    if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "slack-access" { return 16_384.0 }
+
+    // 6. /^\/api\/automations\/webhooks\//
+    // Canonical paths never end in '/', so the required slash after "webhooks"
+    // means at least one further segment must exist.
+    if n >= 4 && segments[0] == "api" && segments[1] == "automations" &&
+        segments[2] == "webhooks" { return 65_536.0 }
+
+    // 7. /^\/api\/conversations\/[^/]+\/workspace\/automation\/webhook$/
+    if n == 6 && segments[0] == "api" && segments[1] == "conversations" &&
+        segments[3] == "workspace" && segments[4] == "automation" &&
+        segments[5] == "webhook" { return 65_536.0 }
+
+    // 8. /^\/api\/agent\/preferences$/
+    if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "preferences" { return 524_288.0 }
+
+    // 9. /^\/api\/agent\/integrations(?:\/|$)/
+    if n >= 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "integrations" { return 12_288.0 }
+
+    // 10. /^\/api\/agent\/commit$/
+    if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "commit" { return 32_768.0 }
+
+    // 11. /^\/api\/agent\/credential-use$/
+    if n == 3 && segments[0] == "api" && segments[1] == "agent" &&
+        segments[2] == "credential-use" { return 307_200.0 }
+
+    // 12. /^\/api\/work-run-transfers(?:\/|$)/
+    if n >= 2 && segments[0] == "api" &&
+        segments[1] == "work-run-transfers" { return 4096.0 }
+
+    // 13. /^\/api\/session\/agent$/
+    if n == 3 && segments[0] == "api" && segments[1] == "session" &&
+        segments[2] == "agent" { return 1024.0 }
+
+    // 14. /^\/api\/tenants\/[^/]+\/agents\/[^/]+\/internet$/
+    if n == 6 && segments[0] == "api" && segments[1] == "tenants" &&
+        segments[3] == "agents" && segments[5] == "internet" { return 16_384.0 }
+
+    // 15. /^\/api\/tenants\/default\/agents\/default\/browser-access$/
+    if n == 6 && segments[0] == "api" && segments[1] == "tenants" &&
+        segments[2] == "default" && segments[3] == "agents" &&
+        segments[4] == "default" && segments[5] == "browser-access" { return 4096.0 }
+
+    // 16. /^\/api\/conversations\/[^/]+\/workspace\/(?:profile|discard|automation\/slack-destination\/verify)$/
+    if n == 5 && segments[0] == "api" && segments[1] == "conversations" &&
+        segments[3] == "workspace" &&
+        (segments[4] == "profile" || segments[4] == "discard") { return 4096.0 }
+    if n == 7 && segments[0] == "api" && segments[1] == "conversations" &&
+        segments[3] == "workspace" && segments[4] == "automation" &&
+        segments[5] == "slack-destination" && segments[6] == "verify" { return 4096.0 }
+
+    // 17. /^\/api\/conversations\/[^/]+\/(?:providers\/repair|workspace\/checks)$/
+    if n == 5 && segments[0] == "api" && segments[1] == "conversations" &&
+        ((segments[3] == "providers" && segments[4] == "repair") ||
+         (segments[3] == "workspace" && segments[4] == "checks")) { return 16_384.0 }
+
+    MAX_JSON_BYTES
+}
+
+@export("max_json_bytes")
+pub fn wasm_max_json_bytes() -> f64 { MAX_JSON_BYTES }
+
+@export("request_body_limit")
+pub fn wasm_request_body_limit(path: [u8]) -> f64 {
+    match read_text(path) {
+        .Some(text) => request_body_limit(text),
+        .None => -1.0,
+    }
+}

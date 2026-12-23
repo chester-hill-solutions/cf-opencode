@@ -1,8 +1,8 @@
+import { backend } from "./blood/backend"
 import type { ConversationState } from "./conversation-state"
 import type { AdmissionFailure, TurnRecord, TurnState } from "./turns"
-import { isTerminalTurn, reconcileLostQueueTurn } from "./turns"
-import { settlementStatus } from "./settlement"
-import { turnRetryStatus } from "./conversation/failure-policy"
+import { settlementStatus, type SettlementStatus } from "./settlement"
+import { turnRetryStatus, type TurnRetryStatus } from "./conversation/failure-policy"
 
 export { settlementStatus }
 export type { SettlementState, SettlementStatus } from "./settlement"
@@ -19,149 +19,33 @@ export interface WorkProgress {
 
 export type WorkAttention = "approval" | "settlement" | "outcome_unknown"
 
-export const workProgressLabel: Record<ProgressKind, string> = {
-  queued: "Request queued",
-  accepted: "Request accepted",
-  dispatched: "Request sent to the runtime",
-  running: "Turn started",
-  step_observed: "Execution step recorded",
-  tool_observed: "Tool activity observed",
-  stop_requested: "Stop requested",
-  stop_confirmed: "Interruption confirmed",
-  stop_settled: "Turn stopped and usage settled",
-  removed_from_queue: "Request removed from queue",
-  retrying: "Transient failure; retrying automatically",
-  completed_unsettled: "Turn completed; usage settlement pending",
-  failed_unsettled: "Turn ended with an error; usage settlement pending",
-  completed: "Turn completed",
-  failed: "Turn failed",
-  cancelled: "Turn cancelled",
-  unknown: "Turn outcome unknown",
-}
+export const workProgressLabel: Record<ProgressKind, string> = backend.workProgressLabels()
 
 /** Next authorized step after an admission failure, shared by Work and Slack (PublicTurn.nextAction wording). */
-export const admissionFailureGuidance: Record<AdmissionFailure, string> = {
-  session_start_retry_limit: "The session could not start after retries. Resolve the startup failure, then submit again with a new key.",
-  queue_entry_lost: "The queued request was lost before it started. Resolve the startup failure, then submit again with a new key.",
-  model_unavailable: "The selected model is unavailable. Choose an available model, then submit again with a new key.",
-}
+export const admissionFailureGuidance: Record<AdmissionFailure, string> = backend.admissionFailureGuidances()
 
-export const workAttentionLabel: Record<WorkAttention, string> = {
-  approval: "Waiting for approval",
-  settlement: "Usage settlement is unresolved. The usage hold remains active.",
-  outcome_unknown: "Turn outcome needs review",
-}
-
-type Milestone = Omit<WorkProgress, "turnID">
-
-function finishedMilestone(turn: TurnRecord, stopped: boolean): Milestone | undefined {
-  if (!isTerminalTurn(turn.state) && turn.state !== "unknown") return undefined
-  const observedAt = turn.finishedAt ?? null
-  if (turn.state !== "cancelled" || !turn.cancellation?.settled) return { kind: turn.state, observedAt }
-  if (stopped) return { kind: "stop_settled", observedAt }
-  return { kind: turn.startedAt === undefined ? "removed_from_queue" : "cancelled", observedAt }
-}
-
-function turnMilestone(turn: TurnRecord): Milestone | undefined {
-  const stop = turn.cancellation
-  const stopped = stop?.verified === true && stop.observedStop
-  const finished = finishedMilestone(turn, stopped)
-  if (finished) return finished
-  if (stopped) return { kind: "stop_confirmed", observedAt: stop.observedAt ?? null }
-  if (stop?.requested) return { kind: "stop_requested", observedAt: stop.requestedAt ?? null }
-  return undefined
-}
-
-/** A retained step belongs to this dispatch only when its session and execution fences match. */
-function observedStep(state: ConversationState, turn: TurnRecord) {
-  if (turn.state !== "running" && turn.state !== "dispatched") return undefined
-  const execution = state.usageExecution
-  if (!execution || state.turnID !== turn.id || execution.sessionID !== turn.sessionID || execution.sessionID !== state.sessionID) return undefined
-  return stepMilestone(execution, turn.executionBaseline)
-}
-
-function stepMilestone(execution: NonNullable<ConversationState["usageExecution"]>, baseline: number | undefined) {
-  if (baseline === undefined || execution.startedSeq <= baseline || execution.latestStepSeq <= execution.startedSeq) return undefined
-  if (execution.terminalSeq > execution.startedSeq && execution.latestStepSeq >= execution.terminalSeq) return undefined
-  return { kind: "step_observed" as const, observedAt: execution.latestStepAt ?? null }
-}
-
-function activeToolTurn(state: ConversationState, turn: TurnRecord): boolean {
-  return (turn.state === "running" || turn.state === "dispatched") && state.turnID === turn.id &&
-    Boolean(turn.sessionID && turn.sessionID === state.sessionID)
-}
-
-function observedActivity(state: ConversationState, turn: TurnRecord): Milestone | undefined {
-  const step = observedStep(state, turn)
-  if (!activeToolTurn(state, turn)) return step
-  const toolAt = turn.lastToolActivityAt
-  if (typeof toolAt !== "number" || !Number.isFinite(toolAt) || (step?.observedAt ?? 0) >= toolAt) return step
-  return { kind: "tool_observed", observedAt: toolAt }
-}
-
-/**
- * A durable completion receipt outlives the accounting that has not caught up.
- * It never outranks an explicit stop or a recorded terminal state.
- */
-function completionMilestone(state: ConversationState, turn: TurnRecord): Milestone | undefined {
-  const completion = state.turnCompletion
-  if (!completion || completion.turnID !== turn.id || isTerminalTurn(turn.state)) return undefined
-  return {
-    kind: completion.outcome === "failed" ? "failed_unsettled" : "completed_unsettled",
-    observedAt: completion.at,
-  }
-}
-
-function retryMilestone(state: ConversationState, turn: TurnRecord): Milestone | undefined {
-  const retry = state.turnRetry
-  if (!retry || retry.turnID !== turn.id) return undefined
-  return { kind: "retrying", observedAt: retry.nextAttemptAt }
-}
+export const workAttentionLabel: Record<WorkAttention, string> = backend.workAttentionLabels()
 
 export function turnProgress(state: ConversationState, turn: TurnRecord): WorkProgress {
-  return {
-    turnID: turn.id,
-    ...(turnMilestone(turn) ?? retryMilestone(state, turn) ?? completionMilestone(state, turn) ?? observedActivity(state, turn) ?? {
-      kind: turn.state,
-      observedAt: acceptanceTime(turn),
-    }),
-  }
+  return backend.turnProgress<WorkProgress>(state, turn)
 }
 
-function acceptanceTime(turn: TurnRecord): number | null {
-  return turn.state === "queued" || turn.state === "accepted" ? turn.acceptedAt : turn.startedAt ?? null
-}
-
-function workAttention(state: ConversationState, pendingApprovals: number, turn?: TurnRecord): WorkAttention | null {
-  if (state.settlementError && state.budgetReservation) return "settlement"
-  if (pendingApprovals > 0) return "approval"
-  return turn?.state === "unknown" ? "outcome_unknown" : null
-}
-
-export function conversationProgress(state: ConversationState) {
-  const pendingApprovals = Object.values(state.pending ?? {}).filter(session => session === state.sessionID).length
-  const stored = state.turns?.find(candidate => candidate.id === state.turnID) ?? state.turns?.at(-1)
-  const turn = stored ? reconcileLostQueueTurn(state, stored) : undefined
-  return {
-    lastProgress: turn ? turnProgress(state, turn) : null,
-    attention: workAttention(state, pendingApprovals, turn),
-    pendingApprovals,
-    settlement: settlementStatus(state),
-    retry: turnRetryStatus(state),
-  }
+export function conversationProgress(state: ConversationState): {
+  lastProgress: WorkProgress | null
+  attention: WorkAttention | null
+  pendingApprovals: number
+  settlement: SettlementStatus | null
+  retry: TurnRetryStatus | null
+} {
+  return backend.conversationProgress(state, Date.now())
 }
 
 export function turnAttention(state: ConversationState, turn: TurnRecord): WorkAttention | null {
   // A turn can be terminal and still own the active reservation: its output
-  // finished while settlement is paused. Keep that attention visible on the
-  // exact turn instead of only on the conversation.
-  const holdsSettlement = Boolean(state.settlementError && state.budgetReservation &&
-    turn.reservationID === state.budgetReservation.reservationID)
-  if (isTerminalTurn(turn.state)) return holdsSettlement ? "settlement" : null
-  if (state.turnID === turn.id) return conversationProgress(state).attention
-  return turn.state === "queued" && state.settlementError && state.budgetReservation ? "settlement" : null
+  // finished while settlement is paused.
+  return backend.turnAttention<WorkAttention | null>(state, turn)
 }
 
 export function waitCanReturn(turn: { state?: string; attention?: WorkAttention | null } | undefined): boolean {
-  return Boolean(turn && (turn.attention || ["completed", "failed", "cancelled", "unknown"].includes(turn.state ?? "")))
+  return backend.waitCanReturn(turn)
 }

@@ -1,15 +1,18 @@
-import { canTransition, type BudgetReservation, type ConversationState, type SlackTarget } from "./conversation-state"
+import { backend } from "./blood/backend"
+import type { BudgetReservation, ConversationState, SlackTarget } from "./conversation-state"
 import type { WorkspaceRevisionBlock, WorkspaceRevisionStatus, WorkspaceRevisionTurn } from "./workspace-revision"
 import type { RepositoryInspectionGrant } from "./repository-inspection"
 import type { NativeCheckGrantRequest, SlackAccessRequester } from "./conversation/requests"
-import { summarizeNativeExecution, type NativeExecutionSummary } from "./native-execution"
+import type { NativeExecutionSummary } from "./native-execution"
 import type { WorkOrder } from "./work-order"
 
 /**
  * Turn records are the caller-facing identity of one accepted request
  * (R1-4a D1). They are bounded and pruned; they carry no prompt text, no
  * credential and no output, so status can be served without reading the
- * workspace.
+ * workspace. All retention, admission and projection decisions run in
+ * blood/backend/turns.blood; TypeScript supplies the clock and UUIDs and
+ * performs the async SHA-256 digest.
  */
 
 /** Caller-facing lifecycle of one accepted request (R1-4a D1). */
@@ -83,35 +86,29 @@ export type TurnBeginResult =
   | { kind: "expired" }
 
 /** Newest turns retained regardless of age. */
-export const TURN_RETENTION_COUNT = 50
+export const TURN_RETENTION_COUNT = backend.turnRetentionCount()
 /** A turn younger than this is retained even when older than the count window. */
-export const TURN_RETENTION_MS = 72 * 60 * 60 * 1000
+export const TURN_RETENTION_MS = backend.turnRetentionMs()
 /** An idempotency key replays its turn for this long, then starts a new turn. */
-export const TURN_KEY_WINDOW_MS = 24 * 60 * 60 * 1000
+export const TURN_KEY_WINDOW_MS = backend.turnKeyWindowMs()
 /** Bounded key map so a burst of distinct keys cannot grow state forever. */
-export const TURN_KEY_LIMIT = 200
+export const TURN_KEY_LIMIT = backend.turnKeyLimit()
 
-export const TERMINAL_TURN_STATES: readonly TurnState[] = ["completed", "failed", "cancelled"]
+export const TERMINAL_TURN_STATES: readonly TurnState[] = backend.terminalTurnStates() as readonly TurnState[]
 
 export function isTerminalTurn(state: TurnState): boolean {
-  return TERMINAL_TURN_STATES.includes(state)
+  return backend.isTerminalTurn(state)
 }
 
 export function hasVerifiedStop(turn: TurnRecord | undefined): boolean {
-  return turn?.cancellation?.verified === true && turn.cancellation.observedStop
+  return backend.hasVerifiedStop(turn)
 }
 
 /** Content digest: the same key with different work is a conflict, not a replay. */
 export async function turnDigest(input: {
   text: string; user?: string; delivery: string; model?: string; nativeCheckGrant?: NativeCheckGrantRequest; workOrder?: WorkOrder
 }): Promise<string> {
-  // Keep the existing digest shape for retained unstructured requests.
-  const grant = typeof input.nativeCheckGrant === "string" ? input.nativeCheckGrant : input.nativeCheckGrant
-    ? JSON.stringify({ scope: input.nativeCheckGrant.scope, paths: [...input.nativeCheckGrant.paths].sort() }) : undefined
-  const order = input.workOrder
-  const body = JSON.stringify([input.user ?? null, input.delivery, input.text,
-    ...(input.model === undefined ? [] : [input.model]), ...(grant ? ["native-check-grant", grant] : []),
-    ...(order ? ["work-order", [order.goal, order.context ?? null, order.constraints ?? null, order.acceptanceCriteria ?? null]] : [])])
+  const body = backend.turnDigestBody(input)
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)
 }
@@ -125,18 +122,11 @@ export function newTurn(input: {
   settingsVersion?: number
   model?: string
 }): TurnRecord {
-  return {
-    id: `turn_${crypto.randomUUID()}`,
-    state: input.state,
-    acceptedAt: input.acceptedAt ?? Date.now(),
-    delivery: input.delivery,
-    digest: input.digest,
-    ...(input.queueID ? { queueID: input.queueID } : {}),
-    ...(input.model ? { requestedModel: input.model } : {}),
-    ...(input.settingsVersion !== undefined
-      ? { configuration: { settingsVersion: input.settingsVersion } }
-      : {}),
-  }
+  return backend.newTurn<TurnRecord>({
+    ...input,
+    id: crypto.randomUUID(),
+    now: Date.now(),
+  })
 }
 
 /**
@@ -149,23 +139,7 @@ export function retainTurns(
   state: Pick<ConversationState, "turns" | "turnKeys" | "turnID" | "queue">,
   now = Date.now(),
 ): { turns: TurnRecord[]; turnKeys: Record<string, TurnKey> } {
-  const turns = state.turns ?? []
-  const referenced = new Set<string>()
-  if (state.turnID) referenced.add(state.turnID)
-  for (const entry of state.queue ?? []) if (entry.turnID) referenced.add(entry.turnID)
-  const newest = new Set(turns.slice(-TURN_RETENTION_COUNT).map((turn) => turn.id))
-  const kept = turns.filter((turn) => referenced.has(turn.id) || pendingGitHubReview(turn) ||
-    newest.has(turn.id) ||
-    now - turn.acceptedAt < TURN_RETENTION_MS)
-  const keys = Object.entries(state.turnKeys ?? {})
-    .filter(([, key]) => now - key.at <= TURN_KEY_WINDOW_MS)
-    .sort(([, left], [, right]) => left.at - right.at)
-    .slice(-TURN_KEY_LIMIT)
-  return { turns: kept, turnKeys: Object.fromEntries(keys) }
-}
-
-function pendingGitHubReview(turn: TurnRecord): boolean {
-  return Boolean(turn.githubReview && (turn.state === "queued" || turn.state === "running"))
+  return backend.retainTurns<{ turns: TurnRecord[]; turnKeys: Record<string, TurnKey> }>({ state, now })
 }
 
 export interface PublicTurn {
@@ -192,74 +166,6 @@ export interface PublicTurn {
   }
 }
 
-function iso(value: number | undefined): string | undefined {
-  return value === undefined ? undefined : new Date(value).toISOString()
-}
-
-/** Held while the turn's own reservation is still the active one; settled once terminal. */
-function turnAccounting(turn: TurnRecord, activeReservationID?: string): PublicTurn["accounting"]["state"] {
-  const held = Boolean(turn.reservationID && activeReservationID && turn.reservationID === activeReservationID)
-  if (held || turn.githubReview?.held) return "held"
-  return isTerminalTurn(turn.state) ? "settled" : "unknown"
-}
-
-function turnTimestamps(turn: TurnRecord): Pick<PublicTurn, "startedAt" | "finishedAt"> {
-  return {
-    ...(turn.startedAt !== undefined ? { startedAt: iso(turn.startedAt) } : {}),
-    ...(turn.finishedAt !== undefined ? { finishedAt: iso(turn.finishedAt) } : {}),
-  }
-}
-
-function turnIdentity(turn: TurnRecord): Pick<PublicTurn, "sessionID" | "runtimeGeneration"> {
-  return {
-    ...(turn.sessionID ? { sessionID: turn.sessionID } : {}),
-    ...(turn.runtimeGeneration ? { runtimeGeneration: turn.runtimeGeneration } : {}),
-  }
-}
-
-function turnRevision(turn: TurnRecord): Pick<PublicTurn, "revision"> {
-  if (!turn.revision) return {}
-  const { sessionID: _expectedSessionID, ...revision } = turn.revision
-  return { revision }
-}
-
-function turnCancellation(turn: TurnRecord): PublicTurn["cancellation"] {
-  return {
-    requested: turn.cancellation?.requested === true,
-    observedStop: turn.cancellation?.verified === true && turn.cancellation.observedStop,
-    settled: turn.cancellation?.settled === true,
-  }
-}
-
-function turnRecovery(turn: TurnRecord): PublicTurn["recovery"] {
-  return {
-    available: turn.recovery?.available === true,
-    fromTurnID: turn.recovery?.fromTurnID ?? null,
-    ...(turn.recovery?.verifiedAt !== undefined ? { verifiedAt: iso(turn.recovery.verifiedAt) } : {}),
-    restored: turn.recovery?.restored === true,
-  }
-}
-
-function completionProjection(
-  turn: TurnRecord,
-  completion?: { at: number; outcome: "completed" | "failed" },
-): { state: TurnState; finishedAt: number } | undefined {
-  if (!completion || isTerminalTurn(turn.state)) return undefined
-  return { state: completion.outcome, finishedAt: completion.at }
-}
-
-function turnConfiguration(turn: TurnRecord): PublicTurn["configuration"] {
-  return {
-    settingsVersion: turn.configuration?.settingsVersion ?? null,
-    fingerprint: turn.configuration?.fingerprint ?? null,
-  }
-}
-
-function turnModel(turn: TurnRecord): Pick<PublicTurn, "model"> {
-  if (!turn.requestedModel) return {}
-  return { model: { requested: turn.requestedModel, applied: turn.appliedModel ?? null } }
-}
-
 /**
  * Caller-facing projection. Never includes the digest, the R2 key, the queue
  * entry id or any internal accounting identifier.
@@ -274,38 +180,7 @@ export function publicTurn(
     completion?: { at: number; outcome: "completed" | "failed" }
   } = {},
 ): PublicTurn {
-  const projected = completionProjection(turn, options.completion)
-  const nativeExecution = options.nativeExecution ?? (turn.nativeExecutionExcluded ? summarizeNativeExecution({ state: "not_started" }) : undefined)
-  return {
-    id: turn.id,
-    state: projected ? projected.state : turn.state,
-    acceptedAt: new Date(turn.acceptedAt).toISOString(),
-    ...turnTimestamps(turn),
-    ...(projected ? { finishedAt: iso(projected.finishedAt) } : {}),
-    ...turnIdentity(turn),
-    ...turnRevision(turn),
-    ...turnAdmission(turn),
-    ...turnModel(turn),
-    ...inspectionReceipt(turn.repositoryInspection),
-    configuration: turnConfiguration(turn),
-    accounting: { state: turnAccounting(turn, options.activeReservationID), ...(nativeExecution && { nativeExecution }) },
-    cancellation: turnCancellation(turn),
-    recovery: turnRecovery(turn),
-  }
-}
-
-function inspectionReceipt(grant: RepositoryInspectionGrant | undefined): Pick<PublicTurn, "repositoryInspection"> {
-  if (!grant) return {}
-  return { repositoryInspection: {
-    expiresAt: new Date(grant.expiresAt).toISOString(), authorized: grant.uses.length,
-    acknowledged: grant.uses.filter(use => use.acknowledgedAt !== undefined).length,
-  } }
-}
-
-function turnAdmission(turn: TurnRecord): Pick<PublicTurn, "admissionFailure" | "nextAction"> {
-  if (!turn.admissionFailure) return {}
-  return { admissionFailure: turn.admissionFailure, nextAction: turn.admissionFailure === "model_unavailable"
-    ? "choose_available_model_then_submit_with_new_key" : "resolve_startup_then_submit_with_new_key" }
+  return backend.publicTurn<PublicTurn>({ turn, options })
 }
 
 /**
@@ -323,19 +198,13 @@ export function waitingKey(
   limit: number,
   digest?: string,
 ): WaitingKeyOutcome | undefined {
-  const queue = state.queue ?? []
-  const position = queue.findIndex((queued) => queued.idempotencyKey === key)
-  const existing = position < 0 ? undefined : queue[position]
-  if (!existing) return undefined
-  const turn = existing.turnID
-    ? (state.turns ?? []).find((candidate) => candidate.id === existing.turnID)
-    : undefined
-  if (!turn) {
-    return { kind: "enqueued", id: existing.id, position: position + 1, depth: queue.length, limit, duplicate: true }
-  }
-  // A waiting entry must not mask reused-key content drift.
-  if (digest !== undefined && digest !== turn.digest) return { kind: "conflict", turnID: turn.id }
-  return { kind: "replayed", turn }
+  const result = backend.waitingKey<WaitingKeyOutcome>({
+    state,
+    key,
+    limit,
+    ...(digest === undefined ? {} : { digest }),
+  })
+  return result ?? undefined
 }
 
 /**
@@ -347,29 +216,12 @@ export function admitTurn(
   turn: TurnRecord,
   options: { key?: string; active?: boolean; now?: number } = {},
 ): { result: TurnBeginResult; next?: ConversationState } {
-  const now = options.now ?? Date.now()
-  const retained = retainTurns(state, now)
-  const replay = options.key ? replayTurnKey(retained, options.key, turn.digest) : undefined
-  if (replay) return { result: replay }
-  const swept = retainTurns({
-    ...state,
-    turns: [...retained.turns, turn],
-    turnKeys: withTurnKey(retained.turnKeys, options.key, turn, now),
-  }, now)
-  return {
-    result: { kind: "created", turn },
-    next: { ...state, ...swept, ...(options.active ? { turnID: turn.id } : {}) },
-  }
-}
-
-/** Turn states a conversation may hold before its first dispatch has started. */
-const UNSENT_TURN_STATES: readonly TurnState[] = ["accepted", "queued"]
-
-function isUnstartedTurn(turn: TurnRecord): boolean {
-  return turn.startedAt === undefined && turn.finishedAt === undefined &&
-    turn.sessionID === undefined && turn.reservationID === undefined &&
-    turn.cancellation === undefined && turn.recovery === undefined &&
-    turn.configuration === undefined && UNSENT_TURN_STATES.includes(turn.state)
+  return backend.admitTurn<{ result: TurnBeginResult; next?: ConversationState }>({
+    state,
+    turn,
+    ...options,
+    now: options.now ?? Date.now(),
+  })
 }
 
 /**
@@ -380,50 +232,25 @@ function isUnstartedTurn(turn: TurnRecord): boolean {
 export function isFreshTurnState(
   state: Pick<ConversationState, "turnID" | "turns" | "turnKeys">,
 ): boolean {
-  const turns = state.turns
-  if (turns === undefined) return state.turnID === undefined && state.turnKeys === undefined
-  if (!Array.isArray(turns) || turns.length !== 1 || turns[0]?.id !== state.turnID) return false
-  const turn = turns[0]
-  if (!turn || !isUnstartedTurn(turn)) return false
-  return Object.values(state.turnKeys ?? {}).every((key) => key.turnID === turn.id)
+  return backend.isFreshTurnState(state)
 }
 
-function replayTurnKey(
-  retained: { turns: TurnRecord[]; turnKeys: Record<string, TurnKey> },
+export function existingTurnKey(
+  state: ConversationState,
   key: string,
   digest: string,
 ): Exclude<TurnBeginResult, { kind: "created" }> | undefined {
-  const existing = retained.turnKeys[key]
-  if (!existing) return undefined
-  if (existing.digest !== digest) return { kind: "conflict", turnID: existing.turnID }
-  const found = retained.turns.find((candidate) => candidate.id === existing.turnID)
-  return found ? { kind: "replayed", turn: found } : { kind: "expired" }
-}
-
-export function existingTurnKey(state: ConversationState, key: string, digest: string) {
-  return replayTurnKey(retainTurns(state), key, digest)
+  return backend.existingTurnKey<Exclude<TurnBeginResult, { kind: "created" }>>({
+    state,
+    key,
+    digest,
+    now: Date.now(),
+  }) ?? undefined
 }
 
 /** Project older retry-limit receipts from committed state without touching in-flight writes. */
 export function reconcileLostQueueTurn(state: ConversationState, turn: TurnRecord): TurnRecord {
-  if (!unresolvedQueueTurn(turn, state.turnID)) return turn
-  if (state.queue?.some(entry => entry.turnID === turn.id || entry.id === turn.queueID)) return turn
-  return { ...turn, state: "failed", admissionFailure: "queue_entry_lost" }
-}
-
-function unresolvedQueueTurn(turn: TurnRecord, activeID: string | undefined): boolean {
-  return turn.state === "queued" && Boolean(turn.queueID) && !turn.githubReview && turn.id !== activeID &&
-    turn.startedAt === undefined && turn.reservationID === undefined
-}
-
-function withTurnKey(
-  turnKeys: Record<string, TurnKey>,
-  key: string | undefined,
-  turn: TurnRecord,
-  now: number,
-): Record<string, TurnKey> {
-  if (!key) return turnKeys
-  return { ...turnKeys, [key]: { turnID: turn.id, digest: turn.digest, at: now } }
+  return backend.reconcileLostQueueTurn<TurnRecord>({ state, turn })
 }
 
 /** Drop a turn whose work never started, and release its key for a retry. */
@@ -432,16 +259,11 @@ export function abandonedTurn(
   id: string,
   key?: string,
 ): ConversationState | undefined {
-  const turns = state.turns ?? []
-  if (!turns.some((turn) => turn.id === id)) return undefined
-  const turnKeys = { ...(state.turnKeys ?? {}) }
-  if (key && turnKeys[key]?.turnID === id) delete turnKeys[key]
-  return {
-    ...state,
-    turns: turns.filter((turn) => turn.id !== id),
-    turnKeys,
-    ...(state.turnID === id ? { turnID: undefined } : {}),
-  }
+  return backend.abandonedTurn<ConversationState>({
+    state,
+    id,
+    ...(key === undefined ? {} : { key }),
+  }) ?? undefined
 }
 
 /** Move one turn forward; a terminal state releases the active pointer. */
@@ -450,83 +272,38 @@ export function transitionedTurn(
   id: string,
   patch: Partial<Omit<TurnRecord, "id" | "acceptedAt" | "digest" | "delivery">>,
 ): { next: ConversationState; turn: TurnRecord } | undefined {
-  const turns = state.turns ?? []
-  const index = turns.findIndex((turn) => turn.id === id)
-  const current = turns[index]
-  if (!current) return undefined
-  const turn: TurnRecord = { ...current, ...patch, id: current.id }
-  const next = [...turns]
-  next[index] = turn
-  const released = isTerminalTurn(turn.state) && state.turnID === id
-  return { next: { ...state, turns: next, ...(released ? { turnID: undefined } : {}) }, turn }
+  return backend.transitionedTurn<{ next: ConversationState; turn: TurnRecord }>(
+    state, id, patch as Record<string, unknown>) ?? undefined
 }
 
 export function turnByID(state: ConversationState, id: string): TurnRecord | undefined {
-  return state.turns?.find((turn) => turn.id === id)
+  return backend.turnById<TurnRecord>({ state, id }) ?? undefined
 }
 
-export function claimedQueuedRevision(state: ConversationState, queueID: string) {
-  const head = state.queue?.[0]
-  if (state.phase !== "admitting" || head?.id !== queueID || !head.turnID) return undefined
-  const turn = turnByID(state, head.turnID)
-  if (turn?.state !== "queued" || !turn.revision) return undefined
-  return { turn, revision: turn.revision }
+export function claimedQueuedRevision(
+  state: ConversationState,
+  queueID: string,
+): { turn: TurnRecord; revision: WorkspaceRevisionTurn } | undefined {
+  return backend.claimedQueuedRevision<{ turn: TurnRecord; revision: WorkspaceRevisionTurn }>({ state, queueID }) ?? undefined
 }
 
-export function blockedQueuedRevision(state: ConversationState, queueID: string, code: WorkspaceRevisionBlock): ConversationState | undefined {
-  const claimed = claimedQueuedRevision(state, queueID)
-  if (!claimed) return undefined
-  const queue = (state.queue ?? []).slice(1)
-  const phase = queue.length ? "queued" : "idle"
-  if (!canTransition(state.phase ?? "idle", phase)) return undefined
-  return transitionedTurn({ ...state, queue, phase }, claimed.turn.id, {
-    state: "failed", finishedAt: Date.now(), revision: { ...claimed.revision, blocked: code },
-  })?.next
+export function blockedQueuedRevision(
+  state: ConversationState,
+  queueID: string,
+  code: WorkspaceRevisionBlock,
+): ConversationState | undefined {
+  return backend.blockedQueuedRevision<ConversationState>({ state, queueID, code, now: Date.now() }) ?? undefined
 }
 
-export function cancelWaitingTurns(state: Pick<ConversationState, "queue" | "turns">): Pick<ConversationState, "turns"> {
-  if (!state.turns) return {}
-  const entries = new Set(state.queue?.map((entry) => entry.turnID))
-  const cancelledAt = Date.now()
-  return { turns: state.turns.map((turn) => turn.state === "queued" && entries.has(turn.id)
-    ? { ...turn, state: "cancelled", finishedAt: cancelledAt, cancellation: { requested: true, observedStop: false, settled: true } }
-    : turn) }
+export function cancelWaitingTurns(
+  state: Pick<ConversationState, "queue" | "turns">,
+): Pick<ConversationState, "turns"> {
+  return backend.cancelWaitingTurns<Pick<ConversationState, "turns">>({ state, now: Date.now() })
 }
 
 /** A prior execution in a reused session cannot confirm this turn's stop. */
 export function hasInterruptionEvidence(state: ConversationState, turn: TurnRecord): boolean {
-  const execution = state.usageExecution
-  return execution?.terminalOutcome === "interrupted" && execution.sessionID === state.sessionID &&
-    execution.sessionID === turn.sessionID && turn.executionBaseline !== undefined &&
-    execution.startedSeq > turn.executionBaseline && execution.terminalSeq > execution.startedSeq
-}
-
-/**
- * The turn a dispatched reservation starts: the head entry's turn while a
- * queue dispatch is in flight, otherwise the active turn.
- */
-function dispatchedTurn(
-  state: Pick<ConversationState, "queue" | "turns" | "turnID" | "sessionID" | "usageCursor">,
-  input: { reservationID: string; dispatchedAt: number; queueID?: string; appliedModel?: string },
-): Pick<ConversationState, "turnID" | "turns"> {
-  const turnID = input.queueID !== undefined ? state.queue?.[0]?.turnID : state.turnID
-  if (!turnID) return { turnID: undefined }
-  const cursor = state.usageCursor
-  const executionBaseline = cursor?.sessionID === state.sessionID ? cursor?.seq : 0
-  return {
-    turnID,
-    turns: (state.turns ?? []).map((turn) => turn.id === turnID
-      ? {
-        ...turn,
-        state: "dispatched" as const,
-        startedAt: turn.startedAt ?? input.dispatchedAt,
-        reservationID: input.reservationID,
-        executionBaseline,
-        ...(input.appliedModel ? { appliedModel: input.appliedModel } : {}),
-        ...(state.sessionID ? { sessionID: state.sessionID } : {}),
-      }
-      : turn),
-  }
+  return backend.hasInterruptionEvidence({ state, turn })
 }
 
 export interface DispatchTurnOptions { queueID?: string; turn?: TurnRecord; appliedModel?: string }
@@ -538,28 +315,18 @@ export function dispatchConversationTurn(
   turnBaseline: string | undefined,
   { queueID, turn, appliedModel }: DispatchTurnOptions,
 ): ConversationState {
-  const dispatchedAt = Date.now()
-  const tracked = turn ? admitTurn(state, turn, { active: true }).next ?? state : state
-  return {
-    ...tracked,
-    phase: "admitting",
-    admissionID: undefined,
-    admissionStartedAt: undefined,
-    budgetReservation: { ...reservation, dispatched: true },
-    runStartedAt: dispatchedAt,
+  return backend.dispatchConversationTurn<ConversationState>({
+    state,
+    reservation,
     turnBaseline,
-    ...dispatchedTurn(tracked, { reservationID: reservation.reservationID, dispatchedAt, queueID, appliedModel }),
-    ...(queueID !== undefined ? { queue: (state.queue ?? []).slice(1) } : {}),
-  }
+    queueID,
+    turn,
+    appliedModel,
+    now: Date.now(),
+  })
 }
 
 /** Remove the queue entry already matched in the same state snapshot. */
 export function withoutQueueEntry(state: ConversationState, index: number): ConversationState {
-  const queue = state.queue ?? []
-  const next = [...queue.slice(0, index), ...queue.slice(index + 1)]
-  return {
-    ...state,
-    queue: next,
-    ...(next.length === 0 && state.phase === "queued" ? { phase: "idle" as const } : {}),
-  }
+  return backend.withoutQueueEntry<ConversationState>({ state, index })
 }
