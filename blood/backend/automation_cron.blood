@@ -1,0 +1,275 @@
+namespace aboiteau.backend
+
+// Five-field local calendar expressions. No seconds, shell command or deployment binding.
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CronRange {
+    first: i64
+    last: i64
+    step: i64
+}
+
+@derive(std.Eq, std.Show)
+pub struct CronFields {
+    minutes: Vec<i64>
+    hours: Vec<i64>
+    days: Vec<i64>
+    months: Vec<i64>
+    week: Vec<i64>
+    either: bool
+}
+
+/// JSON result of parsing one expression; valid=false is the refusal.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CronResult {
+    valid: bool
+    description: str
+    minutes: Vec<i64>
+}
+
+priv fn month_name(input: str) -> Option<i64> {
+    let names: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    for i in 0..12 {
+        if names[i] == input { return .Some((i + 1).to_i64()) }
+    }
+    .None
+}
+
+priv fn weekday_name(input: str) -> Option<i64> {
+    let names: [str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+    for i in 0..7 {
+        if names[i] == input { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+priv fn month_label(n: i64) -> str {
+    let names: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    if n >= 1 && n <= 12 { names[(n - 1).to_u64()].clone() } else { "" }
+}
+
+priv fn weekday_label(n: i64) -> str {
+    let names: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    if n >= 0 && n <= 6 { names[n.to_u64()].clone() } else { "" }
+}
+
+/// One field token: a name, or 1-2 ASCII digits inside [first, last].
+priv fn field_value(input: str, first: i64, last: i64, kind: i64) -> Option<i64> {
+    if kind == 1 {
+        let named = month_name(input)
+        if named is .Some(v) { return .Some(v) }
+    } else if kind == 2 {
+        let named = weekday_name(input)
+        if named is .Some(v) { return .Some(v) }
+    }
+    if input.len() < 1 || input.len() > 2 { return .None }
+    let number: i64 = 0
+    for i in 0..input.len() {
+        let c = input.byte(i)
+        if c < '0' || c > '9' { return .None }
+        number = number * 10 + (c - '0').to_i64()
+    }
+    if number >= first && number <= last { .Some(number) } else { .None }
+}
+
+/// One comma-separated item: a body with optional range and slash-step.
+priv fn field_range(source: str, first: i64, last: i64, kind: i64) -> Option<CronRange> {
+    let parts = source.split("/")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let body = parts[0]
+    if body.len() == 0 { return .None }
+    let step: i64 = 1
+    if parts.len() == 2 {
+        step = match field_value(parts[1], 1, last - first + 1, 0) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+    }
+    if body == "*" { return .Some(CronRange { first, last, step }) }
+    let dash = body.split("-")
+    if dash.len() > 2 { return .None }
+    let start = match field_value(dash[0], first, last, kind) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let end: i64 = start
+    if dash.len() == 2 {
+        end = match field_value(dash[1], first, last, kind) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+    } else if parts.len() == 2 {
+        return .None
+    }
+    if start > end { return .None }
+    .Some(CronRange { first: start, last: end, step })
+}
+
+/// One comma-separated field: unique values sorted ascending, weekday 7 mapped to 0.
+priv fn field(text: str, first: i64, last: i64, kind: i64) -> Option<Vec<i64>> {
+    let values: Vec<i64> = []
+    for item in text.split(",") {
+        let range = match field_range(item, first, last, kind) {
+            .Some(value) => value,
+            .None => { return .None }
+        }
+        let n = range.first
+        while n <= range.last {
+            let mapped = if kind == 2 && n == 7 { 0 } else { n }
+            if !values.contains(mapped) { values.push(mapped) }
+            n += range.step
+        }
+    }
+    values.sort()
+    .Some(move values)
+}
+
+/// Split on runs of spaces and tabs, matching /[ \t]+/ after trimming.
+priv fn split_tokens(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    let in_token: bool = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' {
+            if in_token {
+                tokens.push(text[start..i].clone())
+                in_token = false
+            }
+        } else if !in_token {
+            start = i
+            in_token = true
+        }
+    }
+    if in_token { tokens.push(text[start..text.len()].clone()) }
+    tokens
+}
+
+/// Parse the five fields; None when the expression is invalid.
+pub fn parse_fields(expression: str) -> Option<CronFields> {
+    if utf16_length(expression) > 160 { return .None }
+    let upper = std.text.upper(expression.trim())
+    let tokens = split_tokens(upper)
+    if tokens.len() != 5 { return .None }
+    let minutes = match field(tokens[0], 0, 59, 0) { .Some(v) => v, .None => { return .None } }
+    let hours = match field(tokens[1], 0, 23, 0) { .Some(v) => v, .None => { return .None } }
+    let days = match field(tokens[2], 1, 31, 0) { .Some(v) => v, .None => { return .None } }
+    let months = match field(tokens[3], 1, 12, 1) { .Some(v) => v, .None => { return .None } }
+    let week = match field(tokens[4], 0, 7, 2) { .Some(v) => v, .None => { return .None } }
+    // Traditional cron combines two restricted day fields with OR.
+    let either = !tokens[2].starts_with("*") && !tokens[4].starts_with("*")
+    .Some(CronFields { minutes, hours, days, months, week, either })
+}
+
+priv fn two_digits(n: i64) -> str {
+    let s: str = ""
+    if n < 10 { s.push("0") }
+    s.push_i64(n)
+    s
+}
+
+priv fn formatted(numbers: [i64]) -> str {
+    let out: str = ""
+    for i in 0..numbers.len() {
+        if i > 0 { out.push(", ") }
+        out.push(two_digits(numbers[i]))
+    }
+    out
+}
+
+priv fn clock_description(minutes: [i64], hours: [i64]) -> str {
+    if hours.len() == 1 && minutes.len() == 1 {
+        return "${formatted(hours)}:${formatted(minutes)}"
+    }
+    if minutes.len() == 60 && hours.len() == 24 { return "Every minute" }
+    let period: i64 = if minutes.len() > 1 { minutes[1] } else { 0 }
+    let regular: bool = period > 0 && 60 % period == 0 && minutes.len().to_i64() == 60 / period
+    if regular {
+        for i in 0..minutes.len() {
+            if minutes[i] != i.to_i64() * period {
+                regular = false
+                break
+            }
+        }
+    }
+    let when: str = if regular { "Every ${period} minutes" } else { "At minute ${formatted(minutes)}" }
+    if hours.len() == 24 { "${when} of every hour" } else { "${when} during hours ${formatted(hours)}" }
+}
+
+priv fn day_description(days: [i64], week: [i64], either: bool) -> str {
+    let dow: str = ""
+    if week.len() == 5 && week[0] == 1 && week[4] == 5 {
+        dow = "weekdays"
+    } else {
+        for i in 0..week.len() {
+            if i > 0 { dow.push(", ") }
+            dow.push(weekday_label(week[i]))
+        }
+    }
+    let dom: str = "month days "
+    for i in 0..days.len() {
+        if i > 0 { dom.push(", ") }
+        dom.push_i64(days[i])
+    }
+    if either { return "${dom} or ${dow}" }
+    if days.len() == 31 {
+        return if week.len() == 7 { "every day" } else { dow }
+    }
+    if week.len() == 7 { dom } else { "${dom} on ${dow}" }
+}
+
+/// Parse and describe one five-field cron expression.
+pub fn cron_parse(expression: str) -> CronResult {
+    let fields = match parse_fields(expression) {
+        .Some(value) => value,
+        .None => { return CronResult { valid: false, description: "", minutes: [] } }
+    }
+    let months_text: str = if fields.months.len() == 12 { "" } else {
+        let part: str = " in "
+        for i in 0..fields.months.len() {
+            if i > 0 { part.push(", ") }
+            part.push(month_label(fields.months[i]))
+        }
+        part
+    }
+    let description = "${clock_description(fields.minutes, fields.hours)} · ${day_description(fields.days, fields.week, fields.either)}${months_text}"
+    let minutes: Vec<i64> = []
+    for h in fields.hours {
+        for m in fields.minutes {
+            minutes.push(h * 60 + m)
+        }
+    }
+    CronResult { valid: true, description, minutes }
+}
+
+/// Evaluate one date against parsed fields.
+pub fn matches_fields(fields: CronFields, month: i64, day: i64, weekday: i64) -> bool {
+    if !fields.months.contains(month) { return false }
+    let dom = fields.days.contains(day)
+    let dow = fields.week.contains(weekday)
+    if fields.either { dom || dow } else { dom && dow }
+}
+
+/// Evaluate one date against a cron expression.
+pub fn cron_matches(expression: str, month: i64, day: i64, weekday: i64) -> bool {
+    let fields = match parse_fields(expression) {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    matches_fields(fields, month, day, weekday)
+}
+
+@export("cron_parse")
+pub fn wasm_cron_parse(expression: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(expression) { .Some(t) => t, .None => {
+        return write_text(std.json.encode<CronResult>(CronResult { valid: false, description: "", minutes: [] }), mut out)
+    } }
+    let result = cron_parse(text)
+    write_text(std.json.encode<CronResult>(result), mut out)
+}
+
+@export("cron_matches")
+pub fn wasm_cron_matches(expression: [u8], month: i32, day: i32, weekday: i32) -> bool {
+    let text = match read_text(expression) { .Some(t) => t, .None => { return false } }
+    cron_matches(text, month.to_i64(), day.to_i64(), weekday.to_i64())
+}

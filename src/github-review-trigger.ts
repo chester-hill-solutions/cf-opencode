@@ -1,5 +1,7 @@
 /** Pure parsing and matching for GitHub pull request review-request events. */
 
+import { backend } from "./blood/backend"
+
 export type GitHubReviewer = { kind: "user" | "team"; id: number }
 
 export type GitHubReviewRule = {
@@ -60,146 +62,60 @@ export type ParseGitHubReviewEventResult =
   | { ok: true; event: GitHubReviewEvent }
   | { ok: false; reason: "invalid-payload" | "invalid-sha" | "repository-mismatch" }
 
-const MAX_REPOSITORY_NAME = 256
-const MAX_BRANCH_NAME = 255
-const MAX_LABELS = 100
-const MAX_LABEL_NAME = 100
-const object = (value: unknown): Record<string, unknown> | null =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null
 
-function isID(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+type NonMatchReviewReason = Exclude<GitHubReviewMatchReason, "matched">
+
+const NON_MATCH_REASONS: Record<string, NonMatchReviewReason> = {
+  "wrong-repository": "wrong-repository",
+  "wrong-reviewer": "wrong-reviewer",
+  "wrong-pull-request": "wrong-pull-request",
+  "wrong-base-branch": "wrong-base-branch",
+  "draft": "draft",
+  "closed": "closed",
+  "missing-labels": "missing-labels",
+  "superseded": "superseded",
 }
 
-function repositoryName(value: unknown): string | null {
-  if (typeof value !== "string" || value.length > MAX_REPOSITORY_NAME) return null
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)) return null
-  return value.toLowerCase()
+function nonMatchReason(reason: string): NonMatchReviewReason {
+  const mapped = NON_MATCH_REASONS[reason]
+  if (!mapped) throw new Error(`Unexpected GitHub review match reason: ${reason}`)
+  return mapped
 }
 
-function branchName(value: unknown): string | null {
-  if (typeof value !== "string" || value.length < 1 || value.length > MAX_BRANCH_NAME) return null
-  return value
-}
-
-function validSHA(value: unknown): value is string {
-  return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value)
-}
-
-type ParsedRepository = { repository: string; repositoryID: number; baseRepositoryID: number }
-
-function parseRepositoryIDs(repo: Record<string, unknown> | null, baseRepo: Record<string, unknown> | null): [number, number] | null {
-  if (!repo || !baseRepo) return null
-  const repositoryID = repo.id
-  const baseRepositoryID = baseRepo.id
-  if (!isID(repositoryID) || !isID(baseRepositoryID)) return null
-  if (repositoryID !== baseRepositoryID) return null
-  return [repositoryID, baseRepositoryID]
-}
-
-function baseRepositoryMatches(baseRepo: Record<string, unknown>, repository: string): boolean {
-  if (!Object.hasOwn(baseRepo, "full_name")) return true
-  const baseName = repositoryName(baseRepo.full_name)
-  return baseName === repository
-}
-
-function parseRepository(repositoryValue: unknown, baseRepositoryValue: unknown): ParsedRepository | null {
-  const repo = object(repositoryValue)
-  const baseRepo = object(baseRepositoryValue)
-  const ids = parseRepositoryIDs(repo, baseRepo)
-  if (!ids || !repo || !baseRepo) return null
-  const repository = repositoryName(repo.full_name)
-  if (!repository || !baseRepositoryMatches(baseRepo, repository)) return null
-  return { repository, repositoryID: ids[0], baseRepositoryID: ids[1] }
-}
-
-type ParsedPullRequest = Pick<GitHubReviewEvent,
-  "pullNumber" | "baseBranch" | "headSHA" | "draft" | "labels" | "state"
->
-
-function parseLabels(value: unknown): readonly string[] | null {
-  if (!Array.isArray(value) || value.length > MAX_LABELS) return null
-  const labels: string[] = []
-  for (const raw of value) {
-    const name = object(raw)?.name
-    if (typeof name !== "string" || name.length < 1 || name.length > MAX_LABEL_NAME) return null
-    labels.push(name)
-  }
-  return labels
-}
-
-function parsePullNumber(value: unknown): number | null {
-  if (typeof value !== "number") return null
-  if (!Number.isSafeInteger(value)) return null
-  if (value < 1) return null
-  return value
-}
-
-function parsePRContent(pr: Record<string, unknown>, pullNumberValue: unknown): ParsedPullRequest | null {
-  const base = object(pr.base)
-  const head = object(pr.head)
-  const pullNumber = parsePullNumber(pullNumberValue)
-  const baseBranch = branchName(base?.ref)
-  const headSHA = head?.sha
-  const draft = pr.draft
-  const state = pr.state
-  const labels = parseLabels(pr.labels)
-  if (pullNumber === null) return null
-  if (!baseBranch) return null
-  if (!validSHA(headSHA)) return null
-  if (typeof draft !== "boolean") return null
-  if (state !== "open" && state !== "closed") return null
-  if (!labels) return null
-  return { pullNumber, baseBranch, headSHA: headSHA.toLowerCase(), draft, labels, state }
-}
-
-function parsePullRequest(root: Record<string, unknown>): ParsedPullRequest | null {
-  const pr = object(root.pull_request)
-  if (!pr) return null
-  return parsePRContent(pr, root.number)
-}
-
-function parseReviewer(root: Record<string, unknown>): GitHubReviewer | null {
-  const hasUser = Object.hasOwn(root, "requested_reviewer")
-  const hasTeam = Object.hasOwn(root, "requested_team")
-  if (hasUser === hasTeam) return null
-  const user = object(root.requested_reviewer)
-  const team = object(root.requested_team)
-  if (hasUser && user && isID(user.id)) return { kind: "user", id: user.id }
-  if (hasTeam && team && isID(team.id)) return { kind: "team", id: team.id }
-  return null
+function projectMatch(result: { matched: boolean; reason: string; missingLabels: string[] | null }): GitHubReviewMatch {
+  if (result.matched) return { matched: true, reason: "matched" }
+  const reason = nonMatchReason(result.reason)
+  if (result.missingLabels !== null) return { matched: false, reason, missingLabels: result.missingLabels }
+  return { matched: false, reason }
 }
 
 /** Accepts decoded JSON only. Integration must verify the signature over raw bytes first. */
 export function parseGitHubReviewEvent(payload: unknown): ParseGitHubReviewEventResult {
-  const root = object(payload)
-  if (root?.action !== "review_requested") return { ok: false, reason: "invalid-payload" }
-  const pullRequestObject = object(root.pull_request)
-  const baseObject = object(pullRequestObject?.base)
-  const repository = parseRepository(root.repository, object(baseObject?.repo))
-  if (!repository) return { ok: false, reason: "repository-mismatch" }
-  const pullRequest = parsePullRequest(root)
-  if (!pullRequest) return invalidPullRequestResult(root)
-  const reviewer = parseReviewer(root)
-  if (!reviewer) return { ok: false, reason: "invalid-payload" }
-  return {
-    ok: true,
-    event: {
-      ...repository,
-      ...pullRequest,
-      reviewer,
-    },
+  const result = backend.parseGitHubReviewEvent(payload)
+  if (result.ok) {
+    return {
+      ok: true,
+      event: {
+        repository: result.event.repository,
+        repositoryID: result.event.repositoryID,
+        pullNumber: result.event.pullNumber,
+        baseBranch: result.event.baseBranch,
+        baseRepositoryID: result.event.baseRepositoryID,
+        headSHA: result.event.headSHA,
+        draft: result.event.draft,
+        labels: result.event.labels,
+        state: result.event.state === "closed" ? "closed" : "open",
+        reviewer: {
+          kind: result.event.reviewer.kind === "team" ? "team" : "user",
+          id: result.event.reviewer.id,
+        },
+      },
+    }
   }
-}
-
-function invalidPullRequestResult(root: Record<string, unknown>): ParseGitHubReviewEventResult {
-  const pr = object(root.pull_request)
-  const head = object(pr?.head)
-  return validSHA(head?.sha)
-    ? { ok: false, reason: "invalid-payload" }
-    : { ok: false, reason: "invalid-sha" }
+  const reason = result.reason === "invalid-sha" || result.reason === "repository-mismatch"
+    ? result.reason
+    : "invalid-payload"
+  return { ok: false, reason }
 }
 
 /** Match current PR state and whether the configured reviewer/team is still requested. */
@@ -208,22 +124,11 @@ export function matchGitHubReviewState(
   state: GitHubReviewState,
   requested: boolean,
 ): GitHubReviewMatch {
-  if (rule.repositoryID !== state.repositoryID || rule.repository.toLowerCase() !== state.repository.toLowerCase()) {
-    return { matched: false, reason: "wrong-repository" }
-  }
-  if (!requested) return { matched: false, reason: "wrong-reviewer" }
-  if (rule.baseBranch !== state.baseBranch) return { matched: false, reason: "wrong-base-branch" }
-  if (state.draft) return { matched: false, reason: "draft" }
-  if (state.state === "closed") return { matched: false, reason: "closed" }
-  const labels = new Set(state.labels)
-  const missingLabels = rule.labels.filter(label => !labels.has(label))
-  if (missingLabels.length) return { matched: false, reason: "missing-labels", missingLabels }
-  return { matched: true, reason: "matched" }
+  return projectMatch(backend.matchGitHubReviewState(rule, state, requested))
 }
 
 export function matchGitHubReview(rule: GitHubReviewRule, event: GitHubReviewEvent): GitHubReviewMatch {
-  const requested = rule.reviewer.kind === event.reviewer.kind && rule.reviewer.id === event.reviewer.id
-  return matchGitHubReviewState(rule, event, requested)
+  return projectMatch(backend.matchGitHubReview(rule, event))
 }
 
 export function revalidateGitHubReview(
@@ -232,12 +137,7 @@ export function revalidateGitHubReview(
   currentState: GitHubReviewState,
   requested: boolean,
 ): GitHubReviewMatch {
-  if (currentState.repositoryID !== event.repositoryID || currentState.repository !== event.repository) {
-    return { matched: false, reason: "wrong-repository" }
-  }
-  if (currentState.pullNumber !== event.pullNumber) return { matched: false, reason: "wrong-pull-request" }
-  if (currentState.headSHA !== event.headSHA) return { matched: false, reason: "superseded" }
-  return matchGitHubReviewState(rule, currentState, requested)
+  return projectMatch(backend.revalidateGitHubReview(rule, event, currentState, requested))
 }
 
 /** Stable identity for one rule/repository/PR head, independent of delivery ID. */
@@ -247,10 +147,9 @@ export function githubReviewOccurrenceIdentity(
   pullNumber: number,
   headSHA: string,
 ): string {
-  if (!ruleID || !isID(repositoryID) || !Number.isSafeInteger(pullNumber) || pullNumber < 1 || !validSHA(headSHA)) {
-    throw new TypeError("Invalid GitHub review occurrence identity fields")
-  }
-  return JSON.stringify(["github-review", ruleID, repositoryID, pullNumber, headSHA.toLowerCase()])
+  const identity = backend.githubReviewOccurrenceIdentity(ruleID, repositoryID, pullNumber, headSHA)
+  if (identity === undefined) throw new TypeError("Invalid GitHub review occurrence identity fields")
+  return identity
 }
 
 /** Verify GitHub's X-Hub-Signature-256 value over the exact raw request bytes. */

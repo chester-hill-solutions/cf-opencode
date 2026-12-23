@@ -1,0 +1,82 @@
+namespace aboiteau.backend
+
+priv fn u_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn event_json(with_cost: bool, extra: str) -> str {
+    let base = r#"{"id":"evt-1","type":"session.step.ended","created":1794355200000,"durable":{"seq":4},"data":{"sessionID":"ses_1","assistantMessageID":"msg_1""#
+    let cost = if with_cost { r#","cost":0,"tokens":{"input":0,"output":0}"# } else { "" }
+    "${base}${cost}${extra}}}"
+}
+
+test "durable usage event converts real usage and preserves explicit zeros" {
+    let result = durable_usage_event(u_value(event_json(true, "")), "ses_1")
+    assert result.outcome == "usage" && result.error == ""
+    let report = result.report
+    assert report.sourceID == "evt-1" && report.sessionID == "ses_1" && report.date == "2026-11-11"
+    assert report.costUSD == 0.0 && report.input == 0.0 && report.output == 0.0 && report.seq == 4.0
+    assert report.assistantMessageID == .Some("msg_1")
+    assert iso_date(0.0) == "1970-01-01"
+    assert iso_date(1_794_355_200_000.0) == "2026-11-11"
+    assert iso_date(1_794_355_200_000.0 - 86_400_000.0) == "2026-11-10"
+    // seconds are converted the same way
+    let seconds = durable_usage_event(u_value(r#"{"id":"evt-s","type":"session.step.ended","created":1794355200,"durable":{"seq":1},"data":{"sessionID":"ses_1","cost":1.5,"tokens":{"input":3,"output":4}}}"#), "ses_1")
+    assert seconds.outcome == "usage" && seconds.report.date == "2026-11-11" && seconds.report.costUSD == 1.5 && seconds.report.input == 3.0 && seconds.report.output == 4.0
+    assert seconds.report.assistantMessageID == .None
+}
+
+test "durable usage event ignores snapshots and non-usage rows" {
+    assert durable_usage_event(u_value(r#"{"type":"session.usage.updated"}"#), "ses_1").outcome == "none"
+    assert durable_usage_event(u_value(r#"{"type":"session.execution.succeeded","durable":{"seq":2},"data":{"sessionID":"ses_1"}}"#), "ses_1").outcome == "none"
+    // no usage type on arrays is still a no-op, primitives are unreadable
+    assert durable_usage_event(u_value("[]"), "ses_1").outcome == "none"
+    assert durable_usage_event(u_value("null"), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value("5"), "ses_1").outcome == "error"
+}
+
+test "durable usage event accepts omitted failed-step totals and rejects malformed ones" {
+    let failed = r#"{"id":"evt-1","type":"session.step.failed","created":1794355200000,"durable":{"seq":4},"data":{"sessionID":"ses_1","assistantMessageID":"msg_1""#
+    assert durable_usage_event(u_value("${failed}}}"), "ses_1").outcome == "none"
+    assert durable_usage_event(u_value("${failed},\"cost\":0}}"), "ses_1").outcome == "none"
+    assert durable_usage_event(u_value("${failed},\"cost\":-1}}"), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value("${failed},\"tokens\":{\"input\":1}}}"), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"evt-1","type":"session.step.ended","created":1794355200000,"durable":{"seq":4},"data":{"sessionID":"ses_1"}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value("${failed},\"cost\":0.5}}"), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value("${failed},\"cost\":0.5,\"tokens\":{\"input\":1,\"output\":2}}}"), "ses_1").outcome == "usage"
+}
+
+test "durable usage event rejects malformed identity, sequence and totals" {
+    assert durable_usage_event(u_value(r#"{"id":"","type":"session.step.ended","created":1794355200000,"durable":{"seq":1},"data":{"sessionID":"ses_1","cost":0,"tokens":{"input":0,"output":0}}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":1794355200000,"durable":{"seq":0},"data":{"sessionID":"ses_1","cost":0,"tokens":{"input":0,"output":0}}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":1794355200000,"durable":{"seq":1},"data":{"sessionID":"ses_1","cost":-1,"tokens":{"input":0,"output":0}}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":1794355200000,"durable":{"seq":1},"data":{"sessionID":"ses_other","cost":0,"tokens":{"input":0,"output":0}}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":0,"durable":{"seq":1},"data":{"sessionID":"ses_1","cost":0,"tokens":{"input":0,"output":0}}}"#), "ses_1").outcome == "error"
+    assert durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":1794355200000,"durable":{"seq":1},"data":{"sessionID":"ses_1","cost":0,"tokens":{"input":0,"output":0},"assistantMessageID":""}}"#), "ses_1").outcome == "error"
+    let unknown = durable_usage_event(u_value(r#"{"id":"e","type":"session.step.ended","created":1794355200000,"durable":{"seq":1},"data":{"sessionID":"ses_1","tokens":{"input":0,"output":0}}}"#), "ses_1")
+    assert unknown.outcome == "unknown_price" && unknown.report.sourceID == "e"
+}
+
+test "reconcile usage cost sums by identity, keeps max price and tracks unknowns" {
+    let result = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"step-2","costUSD":0.5},{"sourceID":"step-3","costUSD":0.125}]"#))
+    assert result.error == "" && result.costUSD == .Some(0.875) && result.knownUSD == 0.875 && result.unknownSourceIDs.len() == 0
+    let replay = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"step-2","costUSD":0.5},{"sourceID":"step-3","costUSD":0.125},{"sourceID":"step-1","costUSD":0.25},{"sourceID":"step-2","costUSD":0.5},{"sourceID":"step-3","costUSD":0.125}]"#))
+    assert replay.costUSD == .Some(0.875)
+    let lowered = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"step-2","costUSD":0.5},{"sourceID":"step-3","costUSD":0.125},{"sourceID":"step-2","costUSD":0.4}]"#))
+    assert lowered.costUSD == .Some(0.875)
+
+    let unknown = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"native:turn_1","costUSD":null}]"#))
+    assert unknown.costUSD == .None && unknown.knownUSD == 0.25 && unknown.unknownSourceIDs.len() == 1 && unknown.unknownSourceIDs[0] == "native:turn_1"
+    let replay_unknown = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"native:turn_1","costUSD":null},{"sourceID":"step-1","costUSD":0.25},{"sourceID":"native:turn_1","costUSD":null}]"#))
+    assert replay_unknown.costUSD == .None && replay_unknown.unknownSourceIDs.len() == 1
+    let filled = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"native:turn_1","costUSD":null},{"sourceID":"native:turn_1","costUSD":0.05}]"#))
+    assert filled.costUSD == .Some(0.3) && filled.knownUSD == 0.3 && filled.unknownSourceIDs.len() == 0
+    let later_unknown = reconcile_usage_cost_value(u_value(r#"[{"sourceID":"step-1","costUSD":0.25},{"sourceID":"step-1","costUSD":null}]"#))
+    assert later_unknown.costUSD == .Some(0.25)
+
+    assert reconcile_usage_cost_value(u_value(r#"[{"costUSD":1}]"#)).error == "usage cost part has no source identity"
+    assert reconcile_usage_cost_value(u_value(r#"[{"sourceID":"","costUSD":1}]"#)).error == "usage cost part has no source identity"
+    assert reconcile_usage_cost_value(u_value(r#"[{"sourceID":"a"}]"#)).error == "usage cost part price is unreadable"
+    assert reconcile_usage_cost_value(u_value(r#"[{"sourceID":"a","costUSD":-1}]"#)).error == "usage cost part price is unreadable"
+    assert reconcile_usage_cost_value(u_value(r#"[{"sourceID":"a","costUSD":"x"}]"#)).error == "usage cost part price is unreadable"
+}

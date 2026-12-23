@@ -1,0 +1,151 @@
+namespace aboiteau.backend
+
+test "budgetExceeded caps" {
+    assert !budget_exceeded(10.0, 0.0)
+    assert !budget_exceeded(10.0, -1.0)
+    assert budget_exceeded(5.0, 5.0)
+    assert budget_exceeded(5.01, 5.0)
+    assert !budget_exceeded(4.99, 5.0)
+    assert !budget_exceeded(0.0, 0.01)
+    assert !budget_exceeded(std.f64.from_bits(0x7ff8000000000000), 5.0)
+    assert !budget_exceeded(5.0, std.f64.from_bits(0x7ff8000000000000))
+}
+
+test "nextBudgetReset is just after the next UTC midnight" {
+    let now: f64 = 86_400_000.0 * 10.0 + 12_345.0
+    assert next_budget_reset(now) == 86_400_000.0 * 11.0 + 60_000.0
+    let late: f64 = 86_400_000.0 * 11.0 - 1.0
+    assert next_budget_reset(late) >= late + 60_000.0
+    let exact: f64 = 86_400_000.0 * 11.0 + 60_000.0
+    assert next_budget_reset(exact) == 86_400_000.0 * 12.0 + 60_000.0
+}
+
+test "retryAfterSeconds reads, defaults and caps" {
+    assert retry_after_seconds("7", 30.0) == 7.0
+    assert retry_after_seconds("0", 30.0) == 0.0
+    assert retry_after_seconds("", 30.0) == 1.0
+    assert retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT", 30.0) == 1.0
+    assert retry_after_seconds("-3", 30.0) == 1.0
+    assert retry_after_seconds("3600", 30.0) == 30.0
+    assert retry_after_seconds("3600", 5.0) == 5.0
+    assert retry_after_seconds("0x10", 30.0) == 16.0
+    assert retry_after_seconds(" 7 ", 30.0) == 7.0
+}
+
+test "decideContainerLease grants, refreshes, refuses and ignores expired leases" {
+    let now = 1_000_000.0
+    let ttl = 600_000.0
+    let granted = decide(LeaseRequest { leases: [], id: "a", now, ttlMs: ttl, cap: 2.0 })
+    assert granted.grant && granted.active == 1.0 && granted.refreshed == .Some(false)
+    assert granted.expiresAt == .Some(now + ttl)
+
+    let at_cap: Vec<Lease> = [Lease { id: "a", expiresAt: now + 5.0 }, Lease { id: "b", expiresAt: now + 5.0 }]
+    let refreshed = decide(LeaseRequest { leases: move at_cap, id: "a", now, ttlMs: ttl, cap: 2.0 })
+    assert refreshed.grant && refreshed.active == 2.0 && refreshed.refreshed == .Some(true)
+
+    let full: Vec<Lease> = [Lease { id: "a", expiresAt: now + 300.0 }, Lease { id: "b", expiresAt: now + 100.0 }]
+    let refused = decide(LeaseRequest { leases: move full, id: "c", now, ttlMs: ttl, cap: 2.0 })
+    assert !refused.grant && refused.active == 2.0 && refused.retryAt == .Some(now + 100.0)
+
+    let expired: Vec<Lease> = [Lease { id: "a", expiresAt: now - 1.0 }, Lease { id: "b", expiresAt: now - 2.0 }]
+    let reclaimed = decide(LeaseRequest { leases: move expired, id: "a", now, ttlMs: ttl, cap: 2.0 })
+    assert reclaimed.grant && reclaimed.active == 1.0 && reclaimed.refreshed == .Some(false)
+
+    let one: Vec<Lease> = [Lease { id: "b", expiresAt: now + 1.0 }]
+    let capped = decide(LeaseRequest { leases: move one, id: "a", now, ttlMs: ttl, cap: 0.0 })
+    assert !capped.grant && capped.active == 1.0
+}
+
+test "queue helpers" {
+    assert retry_delay(true, 2.0) == 60_000.0
+    assert retry_delay(false, 2.0) == 2.0
+    assert capacity(10.0) == 10.0
+    assert capacity(1.0) == 1.0
+    assert capacity(100.0) == 100.0
+    assert capacity(0.0) == 10.0
+    assert capacity(2.5) == 10.0
+    assert capacity(101.0) == 10.0
+    assert capacity_rejection("container capacity reached")
+    assert !capacity_rejection("container start failed: 500")
+}
+
+test "archive policy fails closed" {
+    assert !plaintext_allowed(true, "1")
+    assert !encryption_required_policy(true, "1")
+    assert !plaintext_allowed(false, "")
+    assert encryption_required_policy(false, "")
+    assert plaintext_allowed(false, "1")
+    assert !encryption_required_policy(false, "1")
+    assert !plaintext_allowed(false, "true")
+    assert encryption_required_policy(false, "true")
+}
+
+test "slow subscriber threshold" {
+    assert !slow_subscriber(0.0, true)
+    assert !slow_subscriber(-1024.0, true)
+    assert slow_subscriber(-65.0 * 1024.0, true)
+    assert !slow_subscriber(0.0, false)
+}
+
+test "decideSecretRead allows only known keys" {
+    let allowed: Vec<str> = ["github.token", "slack.client_secret"]
+    assert decide_secret_read_text("github.token", 12, allowed) == 2
+    assert decide_secret_read_text("slack.client_secret", 19, allowed) == 2
+    assert decide_secret_read_text("provider:openai:apiKey", 22, allowed) == 1
+    assert decide_secret_read_text("", 0, allowed) == 0
+    assert decide_secret_read_text("github.token", 257, allowed) == 0
+}
+
+test "control auth" {
+    assert constant_time_equal(b"abc", b"abc")
+    assert !constant_time_equal(b"abc", b"abd")
+    assert !constant_time_equal(b"abc", b"abcd")
+    assert constant_time_equal(b"", b"")
+    assert bearer_authorized(b"Bearer secret", b"secret")
+    assert !bearer_authorized(b"Bearer other", b"secret")
+    assert !bearer_authorized(b"secret", b"secret")
+    assert !bearer_authorized(b"", b"secret")
+    assert !bearer_authorized(b"Bearer ", b"")
+    assert !bearer_authorized(b"Bearer anything", b"")
+    let out: [u8; 8] = [0; 8]
+    let n = bytes_to_hex(b"\x00\x0a\xff", mut out)
+    assert n == 6
+    let text = std.text.from_utf8_slice(out[0..6]) ?? ""
+    assert text == "000aff"
+}
+
+test "archive member safety" {
+    assert safe_archive_members_text(".\n./src/index.ts\nsrc/a b.txt\n")
+    assert !safe_archive_members_text("./ok\n/etc/passwd\n")
+    assert !safe_archive_members_text("C:\\Windows\\system.ini\n")
+    assert !safe_archive_members_text("../../etc/passwd\n")
+    assert !safe_archive_members_text("src/../../escape\n")
+    assert !safe_archive_members_text("..\\..\\escape\n")
+    assert safe_relative_link_text("./b")
+    assert safe_relative_link_text("dir/file")
+    assert !safe_relative_link_text("/var/lib/aboiteau/state/data/opencode/auth.json")
+    assert !safe_relative_link_text("../../etc/passwd")
+    assert !safe_relative_link_text("dir/../../escape")
+    assert !safe_relative_link_text("C:\\Windows\\system.ini")
+    assert !safe_relative_link_text("")
+    assert link_stays_inside_text("/workspace", "/workspace/docs/readme.md")
+    assert link_stays_inside_text("/workspace/", "/workspace/docs/readme.md")
+    assert link_stays_inside_text("/workspace", "/workspace")
+    assert !link_stays_inside_text("/workspace", "/var/lib/aboiteau/state/data/opencode/auth.json")
+    assert !link_stays_inside_text("/workspace", "/etc/passwd")
+    assert !link_stays_inside_text("/workspace", "/workspace-evil/file")
+    assert !link_stays_inside_text("/workspace", "")
+}
+
+test "formatSse frames events like JSON.stringify" {
+    let event: std.json.Value = std.json.Value.parse(r#"{"type":"assistant","text":"hi"}"#) ?? .Null
+    assert format_sse_value(event, false, 0.0) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n\n"
+    let permission: std.json.Value = std.json.Value.parse(r#"{"type":"permission","requestID":"req_1","action":"shell","resources":["ls"]}"#) ?? .Null
+    assert format_sse_value(permission, false, 0.0) == "event: permission\ndata: {\"type\":\"permission\",\"requestID\":\"req_1\",\"action\":\"shell\",\"resources\":[\"ls\"]}\n\n"
+    let settled: std.json.Value = std.json.Value.parse(r#"{"type":"settled"}"#) ?? .Null
+    assert format_sse_value(settled, true, 7.0) == "id: 7\nevent: settled\ndata: {\"type\":\"settled\"}\n\n"
+    let reset: std.json.Value = std.json.Value.parse(r#"{"type":"reset"}"#) ?? .Null
+    assert format_sse_value(reset, false, 0.0) == "event: reset\ndata: {\"type\":\"reset\"}\n\n"
+    let escaped: std.json.Value = std.json.Value.parse(r#"{"type":"assistant","text":"quote \" back \\ café 🧪"}"#) ?? .Null
+    assert format_sse_value(escaped, false, 0.0) == "event: assistant\ndata: {\"type\":\"assistant\",\"text\":\"quote \\\" back \\\\ café 🧪\"}\n\n"
+}

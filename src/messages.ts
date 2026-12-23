@@ -1,4 +1,5 @@
-/** Message-shape helpers shared by the reply pump and its tests. */
+/** Message-shape helpers shared by the reply pump and its tests. The parsing and selection run in blood/backend/messages.blood. */
+import { backend } from "./blood/backend"
 
 export interface MessageInfo {
   /** Stable message id; used to find the start of the current turn. */
@@ -19,52 +20,29 @@ export interface MessageInfo {
   tokens?: { input?: number; output?: number }
 }
 
+function query(messages: MessageInfo[], afterID?: string, runStartedAt?: number, now?: number) {
+  return {
+    messages,
+    has_after: afterID !== undefined,
+    after_id: afterID ?? "",
+    has_run_started: runStartedAt !== undefined && Boolean(runStartedAt),
+    run_started_at: now ?? runStartedAt ?? 0,
+  }
+}
+
 /**
  * OpenCode timestamps are documented as milliseconds but some responses use
  * Unix seconds. Normalise before comparing with `Date.now()`.
  */
 export function toMillis(value: number): number {
-  return value < 1e12 ? value * 1000 : value
-}
-
-const MIN_TOOL_ACTIVITY_AT = Date.UTC(2000, 0, 1)
-const TOOL_ACTIVITY_FUTURE_SKEW_MS = 5 * 60_000
-
-function validToolTimestamp(value: unknown, now: number): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
-  const at = toMillis(value)
-  return Number.isFinite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS ? at : undefined
-}
-
-function toolPartActivityAt(part: NonNullable<MessageInfo["content"]>[number], now: number): number | undefined {
-  if (part?.type !== "tool") return undefined
-  let latest: number | undefined
-  for (const value of [part.time?.created, part.time?.ran, part.time?.completed]) {
-    const at = validToolTimestamp(value, now)
-    if (at !== undefined && (latest === undefined || at > latest)) latest = at
-  }
-  return latest
+  return backend.toMillis(value)
 }
 
 /** Most recent bounded timestamp from a tool part in the current turn. */
 export function latestToolActivityAt(messages: MessageInfo[], afterID?: string, now = Date.now()): number | undefined {
-  let latest: number | undefined
-  for (const message of turnMessages(messages, afterID)) {
-    if (message.type !== "assistant") continue
-    for (const part of Array.isArray(message.content) ? message.content : []) {
-      const at = toolPartActivityAt(part, now)
-      if (at !== undefined && (latest === undefined || at > latest)) latest = at
-    }
-  }
-  return latest
+  const at = backend.latestToolActivityAt(query(messages, afterID, undefined, now))
+  return Number.isNaN(at) ? undefined : at
 }
-
-/**
- * Assistant finishes that mean the turn is over. `tool-calls` is deliberately
- * absent: an assistant step that hands off to tools is followed by another
- * assistant step, so settling on it would cut a multi-step turn short.
- */
-const TERMINAL_FINISH = new Set(["stop", "length", "content-filter", "error", "unknown"])
 
 /**
  * The messages that belong to the current turn. When the caller knows the last
@@ -72,59 +50,24 @@ const TERMINAL_FINISH = new Set(["stop", "length", "content-filter", "error", "u
  * Otherwise fall back to everything after the latest user message.
  */
 export function turnMessages(messages: MessageInfo[], afterID?: string): MessageInfo[] {
-  if (afterID) {
-    const index = messages.findIndex((message) => message.id === afterID)
-    if (index >= 0) return messages.slice(index + 1)
-  }
-  let lastUser = -1
-  for (let i = 0; i < messages.length; i++) if (messages[i]?.type === "user") lastUser = i
-  return messages.slice(lastUser + 1)
+  const start = backend.turnMessagesStart(query(messages, afterID))
+  return messages.slice(start)
 }
 
 /** All assistant text emitted during the current turn. */
 export function latestAssistantReply(messages: MessageInfo[], afterID?: string): string {
-  return turnMessages(messages, afterID)
-    .filter((message) => message.type === "assistant")
-    .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
-    .filter((part) => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("\n\n")
-    .trim()
+  return backend.latestAssistantReply(query(messages, afterID))
 }
 
 /** The user prompt and the assistant reply that belong to the latest turn. */
 export function lastTurnPair(messages: MessageInfo[]): { user: string; assistant: string } | undefined {
-  let lastUser = -1
-  for (let i = 0; i < messages.length; i++) if (messages[i]?.type === "user") lastUser = i
-  if (lastUser < 0) return undefined
-  const user = textOf(messages[lastUser])
-  const assistant = messages.slice(lastUser + 1)
-    .filter((message) => message.type === "assistant")
-    .map((message) => textOf(message))
-    .filter((text) => text.length > 0)
-    .join("\n\n")
-    .trim()
-  return user && assistant ? { user, assistant } : undefined
-}
-
-function textOf(message: MessageInfo | undefined): string {
-  const parts = Array.isArray(message?.content) ? message.content : []
-  return parts
-    .filter((part): part is { type?: string; text: string } => part?.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n")
-    .trim()
+  const pair = backend.lastTurnPair(query(messages))
+  return pair.present ? { user: pair.user, assistant: pair.assistant } : undefined
 }
 
 /** A run is settled once the current turn's latest assistant step completed. */
 export function isSettled(messages: MessageInfo[], afterID?: string): boolean {
-  const assistant = turnMessages(messages, afterID)
-    .filter((message) => message.type === "assistant")
-    .at(-1)
-  if (!assistant) return false
-  const completed = Boolean(assistant.time?.completed)
-  if (!completed && !assistant.finish) return false
-  return assistant.finish ? TERMINAL_FINISH.has(assistant.finish) : completed
+  return backend.isSettled(query(messages, afterID))
 }
 
 export interface TurnFailure {
@@ -150,35 +93,16 @@ export function turnFailure(
   afterID?: string,
   runStartedAt?: number,
 ): TurnFailure | undefined {
-  const turn = turnMessages(messages, afterID)
-
-  // A step that failed still produces a terminal assistant message with an
-  // empty body, so settlement succeeds with nothing to deliver. Surface the
-  // attached error instead of going quiet.
-  const assistant = turn
-    .filter((message) => message.type === "assistant" && message.error)
-    .at(-1)
-  if (assistant?.error) {
-    const at = assistant.time?.created
-    if (!runStartedAt || typeof at !== "number" || toMillis(at) >= runStartedAt) {
-      return { message: errorText(assistant.error), at, id: assistant.id }
-    }
+  const result = backend.turnFailure(query(messages, afterID, runStartedAt))
+  if (!result.present) return undefined
+  return {
+    message: result.message,
+    ...(result.at_present ? { at: result.at } : {}),
+    ...(result.id_present ? { id: result.id } : {}),
   }
-
-  const idle = turn.filter((message) => message.type === "idle" && message.error).at(-1)
-  if (!idle?.error) return undefined
-  const at = idle.time?.created
-  if (runStartedAt && typeof at === "number" && toMillis(at) < runStartedAt) return undefined
-  return { message: errorText(idle.error), at, id: idle.id }
-}
-
-function errorText(error: NonNullable<MessageInfo["error"]>): string {
-  const message =
-    typeof error === "string" ? error : (error.message ?? error.type ?? "run failed")
-  return message || "run failed"
 }
 
 /** Stable identity for a failure, so a redelivered poll does not repeat it. */
 export function failureKey(failure: TurnFailure): string {
-  return `${failure.at ?? "unknown"}:${failure.message}`
+  return backend.failureKey(failure.at !== undefined, failure.at ?? 0, failure.message)
 }

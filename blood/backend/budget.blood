@@ -1,0 +1,29 @@
+namespace aboiteau.backend
+
+/// A daily cap of 0 (or less) disables enforcement. Spend equal to the cap
+/// blocks the next turn, because the cap is a ceiling, not a target.
+pub fn budget_exceeded(spent_usd: f64, budget_usd: f64) -> bool {
+    if !std.f64.is_finite(budget_usd) || budget_usd <= 0.0 { return false }
+    if !std.f64.is_finite(spent_usd) { return false }
+    spent_usd >= budget_usd
+}
+
+/// When a blocked turn may try again: just after the next UTC midnight, when
+/// the daily ledger is keyed to a new date. A minute of slack avoids retrying
+/// inside the last second of the old day.
+pub fn next_budget_reset(now: f64) -> f64 {
+    let midnight = std.f64.floor(now / 86_400_000.0) * 86_400_000.0 + 86_400_000.0
+    let candidate = midnight + 60_000.0
+    let floor = now + 60_000.0
+    if candidate > floor { candidate } else { floor }
+}
+
+@export("budget_exceeded")
+pub fn wasm_budget_exceeded(spent_usd: f64, budget_usd: f64) -> bool {
+    budget_exceeded(spent_usd, budget_usd)
+}
+
+@export("next_budget_reset")
+pub fn wasm_next_budget_reset(now: f64) -> f64 {
+    next_budget_reset(now)
+}

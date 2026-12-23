@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+/// Length-independent comparison for bearer tokens.
+pub fn constant_time_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff |= a[i] ^ b[i] }
+    diff == 0
+}
+
+/// True only for "Bearer <token>" with the expected token.
+pub fn bearer_authorized(header: [u8], token: [u8]) -> bool {
+    if token.len() == 0 { return false }
+    if header.len() != token.len() + 7 { return false }
+    let prefix: str = "Bearer "
+    let diff: u8 = 0
+    for i in 0..7 { diff |= header[i] ^ prefix.byte(i) }
+    for i in 0..token.len() { diff |= header[7 + i] ^ token[i] }
+    diff == 0
+}
+
+/// Lowercase hex encoding; returns bytes written or -1 when out is too small.
+pub fn bytes_to_hex(input: [u8], mut out: [u8]) -> i32 {
+    let n = input.len() * 2
+    if out.len() < n { return -1 }
+    let digits: str = "0123456789abcdef"
+    for i in 0..input.len() {
+        let b = input[i]
+        out[i * 2] = digits.byte((b >> 4).to_u64())
+        out[i * 2 + 1] = digits.byte((b & 15).to_u64())
+    }
+    n.to_i32()
+}
+
+@export("constant_time_equal")
+pub fn wasm_constant_time_equal(a: [u8], b: [u8]) -> bool {
+    constant_time_equal(a, b)
+}
+
+@export("bearer_authorized")
+pub fn wasm_bearer_authorized(header: [u8], token: [u8]) -> bool {
+    bearer_authorized(header, token)
+}
+
+@export("bytes_to_hex")
+pub fn wasm_bytes_to_hex(input: [u8], mut out: [u8]) -> i32 {
+    bytes_to_hex(input, mut out)
+}

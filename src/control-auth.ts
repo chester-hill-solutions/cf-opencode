@@ -1,26 +1,22 @@
 /**
  * Control-plane authentication. Shared by the container control server and its
- * tests; no runtime dependencies so it works in Bun and Workers.
+ * tests; no runtime dependencies so it works in Bun and Workers. The token
+ * comparisons and hex encoding run in blood/backend/control_auth.blood.
  */
+import { backend } from "./blood/backend"
 
 /** Length-independent comparison for bearer tokens. */
 export function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let diff = 0
-  for (let index = 0; index < a.length; index++) {
-    diff |= a.charCodeAt(index) ^ b.charCodeAt(index)
-  }
-  return diff === 0
+  return backend.constantTimeEqual(a, b)
 }
 
 /** True only for `Authorization: Bearer <token>` with the expected token. */
 export function bearerAuthorized(header: string | null, token: string): boolean {
-  if (!token) return false
-  return constantTimeEqual(header ?? "", `Bearer ${token}`)
+  return backend.bearerAuthorized(header ?? "", token)
 }
 
 export function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")
+  return backend.bytesToHex(bytes)
 }
 
 export async function sha256Hex(value: string): Promise<string> {

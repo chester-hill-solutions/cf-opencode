@@ -10,6 +10,9 @@
   ],
   "scripts": {
     "dev": "wrangler dev",
+    "build:blood": "bun scripts/build-blood.ts",
+    "test:blood": "cd blood/backend && blood test",
+    "check:blood": "cd blood/backend && blood check && blood lint",
     "build:crab-mcp": "bash scripts/build-crab-mcp.sh",
     "browser:host": "bun scripts/browser-host.ts",
     "build:ui": "bun scripts/build-ui.ts",

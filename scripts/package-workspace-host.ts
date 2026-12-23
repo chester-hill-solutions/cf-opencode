@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { chmod, lstat, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
+import { inlineWasmAssets } from "./lib/inline-wasm"
 
 function fields(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Stow lockfile")
@@ -36,8 +37,9 @@ export async function packageWorkspaceHost(platform: string, archive: string, de
   const root = resolve(import.meta.dir, "..")
   const { binary, release, integrity } = await lockedStowBinary(root, platform, archive)
   const bundle = await Bun.build({ target: "bun", entrypoints: [join(root, "scripts/serve-workspace-import.ts")] })
-  const [host] = bundle.outputs
-  if (!bundle.success || !host || bundle.outputs.length !== 1) throw new AggregateError(bundle.logs, "Could not bundle the workspace host")
+  if (!bundle.success) throw new AggregateError(bundle.logs, "Could not bundle the workspace host")
+  const { source: hostSource } = await inlineWasmAssets(bundle.outputs)
+  const host = new Blob([hostSource])
   const output = resolve(destination)
   if (await lstat(output).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return false

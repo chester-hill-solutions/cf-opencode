@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { chmod, cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
+import { inlineWasmAssets } from "../../../scripts/lib/inline-wasm.ts"
 
 /** Restore a real prepared checkout into the packaged launcher's layout, with no Git credential installed. */
 export async function verifyPackagedImportRecovery({ repo, temporary, host, workspace, service, imported, laterRevision }) {
@@ -9,9 +10,10 @@ export async function verifyPackagedImportRecovery({ repo, temporary, host, work
   const root = join(operator, "scope"), packageDir = join(operator, "package")
   await mkdir(packageDir)
   const build = await Bun.build({ entrypoints: [join(repo, "scripts/serve-workspace-import.ts")], target: "bun", outdir: packageDir })
-  assert.ok(build.success && build.outputs.length === 1, "expected one standalone Bun artifact")
-  const bundle = build.outputs[0]
-  const sha256 = createHash("sha256").update(new Uint8Array(await bundle.arrayBuffer())).digest("hex")
+  assert.ok(build.success, "expected a standalone Bun build")
+  const { entry: bundle, source } = await inlineWasmAssets(build.outputs)
+  await writeFile(bundle.path, source)
+  const sha256 = createHash("sha256").update(new TextEncoder().encode(source)).digest("hex")
   const tenantID = "private-import-proof", conversationID = "restored-workspace"
   const selectionFile = join(operator, "selection.json"), readyFile = join(operator, "ready.json")
   await Promise.all([

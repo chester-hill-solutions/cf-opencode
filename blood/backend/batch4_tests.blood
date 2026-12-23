@@ -1,0 +1,181 @@
+namespace aboiteau.backend
+
+test "printable rejects control characters except tab and newline" {
+    assert printable_text("")
+    assert printable_text("hello world\tline\nnext")
+    assert printable_text("héllo 🧪")
+    assert !printable_text("bad\u{1}")
+    assert !printable_text("bad\u{7f}")
+}
+
+test "turn model references" {
+    assert valid_turn_model_text("opencode/deepseek-v4.1-flash")
+    assert valid_turn_model_text("opencode-go/hy4")
+    assert valid_turn_model_text("openai/gpt-6.1-terra")
+    assert valid_turn_model_text("opencode/a/b#v1.0")
+    assert valid_turn_model_text("a/b:c")
+    assert !valid_turn_model_text("a")
+    assert !valid_turn_model_text("a/")
+    assert !valid_turn_model_text("/a")
+    assert !valid_turn_model_text("a//b")
+    assert !valid_turn_model_text("open:code/x")
+    assert !valid_turn_model_text("a/b#c#d")
+    assert !valid_turn_model_text("a/b#:x")
+    assert !valid_turn_model_text(" a/b")
+    assert !valid_turn_model_text("a/b ")
+    assert !valid_turn_model_text("a".repeat(193))
+}
+
+test "SSE parser emits complete frames and keeps the remainder" {
+    let first = parse_sse("", "id: 3\nevent: assistant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n\n")
+    assert first.rest == ""
+    assert first.messages.len() == 1
+    assert first.messages[0].id == .Some("3")
+    assert first.messages[0].event == .Some("assistant")
+    assert first.messages[0].data == .Some("{\"type\":\"assistant\",\"text\":\"hi\"}")
+
+    let partial = parse_sse("", "event: assis")
+    assert partial.messages.len() == 0 && partial.rest == "event: assis"
+    let middle = parse_sse(partial.rest, "tant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n")
+    assert middle.messages.len() == 0
+    let done = parse_sse(middle.rest, "\n")
+    assert done.messages.len() == 1 && done.messages[0].event == .Some("assistant")
+
+    let several = parse_sse("", "event: assistant\ndata: {}\n\nevent: settled\ndata: {}\n\n")
+    assert several.messages.len() == 2
+    assert several.messages[0].event == .Some("assistant")
+    assert several.messages[1].event == .Some("settled")
+
+    let comments = parse_sse("", ": connected\n\n: heartbeat\n\n")
+    assert comments.messages.len() == 0 && comments.rest == ""
+
+    let data_only = parse_sse("", "data: {\"type\":\"settled\"}\n\n")
+    assert data_only.messages.len() == 1 && data_only.messages[0].data == .Some("{\"type\":\"settled\"}")
+    assert data_only.messages[0].event == .None
+}
+
+priv fn utf16le_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        if c > 0xFFFF {
+            let cp = c - 0x10000
+            let high = (0xD800 + (cp >> 10)).to_u16()
+            let low = (0xDC00 + (cp & 0x3FF)).to_u16()
+            out.push(high.to_u8())
+            out.push((high >> 8).to_u8())
+            out.push(low.to_u8())
+            out.push((low >> 8).to_u8())
+        } else {
+            let unit = c.to_u16()
+            out.push(unit.to_u8())
+            out.push((unit >> 8).to_u8())
+        }
+    }
+    out
+}
+
+test "checkedEditText counts UTF-16 units and UTF-8 bytes" {
+    assert wasm_checked_edit_text_call("abc") == 3
+    assert wasm_checked_edit_text_call("héllo") == 6
+    assert wasm_checked_edit_text_call("🧪") == 4
+    assert wasm_checked_edit_text_call("a".repeat(8192)) == 8192
+    assert wasm_checked_edit_text_call("a".repeat(8193)) == -1
+    assert wasm_checked_edit_text_call("é".repeat(4097)) == -3
+    // Lone surrogate -> invalid Unicode
+    let lone: Vec<u8> = [0x00, 0xD8]
+    assert wasm_checked_edit_text_call_bytes(lone) == -2
+}
+
+priv fn wasm_checked_edit_text_call(text: str) -> i32 {
+    wasm_checked_edit_text_call_bytes(utf16le_of(text))
+}
+
+priv fn wasm_checked_edit_text_call_bytes(bytes: Vec<u8>) -> i32 {
+    // Calls the pure logic behind the export by reimplementing the ABI call?
+    // The export cannot be called from Blood; use a plain wrapper around the
+    // same code instead.
+    checked_edit_text_bytes(bytes)
+}
+
+test "agent tool environment gating" {
+    assert valid_tool_origin("https://aboiteau.example")
+    assert valid_tool_origin("https://a-b.c:8443")
+    assert !valid_tool_origin("http://insecure")
+    assert !valid_tool_origin("https://")
+    assert !valid_tool_origin("https://a:")
+    assert !valid_tool_origin("https://a:12x")
+    assert !valid_tool_origin("https://a/path")
+    assert !valid_tool_origin("https://a b")
+    assert valid_tool_origin("https://A.B-C.123")
+    assert branch_conversation_key("tenant:t1:agent:a1:branch:abc")
+    assert branch_conversation_key("TENANT:T1:AGENT:A1:BRANCH:x")
+    assert branch_conversation_key("tenant:t-1_2:agent:a-1_2:branch:scope:slot")
+    assert !branch_conversation_key("tenant:t1:agent:a1:work-1")
+    assert !branch_conversation_key("tenant::agent:a1:branch:x")
+    assert !branch_conversation_key("tenant:t1:agent::branch:x")
+    assert !branch_conversation_key("tenant:t1:agent:a1:branch")
+    assert status_key_allowed("C0CFT4X2NQG:dm")
+    assert status_key_allowed("D123:1.2")
+    assert status_key_allowed("tenant:x:agent:y:G123:12.0")
+    assert !status_key_allowed("C123:1.2.3")
+    assert !status_key_allowed("C123:abc")
+    assert !status_key_allowed("X123:dm")
+    assert !status_key_allowed("C123")
+    assert !status_key_allowed("C123:dmx")
+    assert agent_tool_allowed("https://aboiteau.example", "ticket-intake, backlog-sweep", "ticket-intake")
+    assert !agent_tool_allowed("https://aboiteau.example", "ticket-intake", "other")
+    assert !agent_tool_allowed("http://insecure", "ticket-intake", "ticket-intake")
+    assert !agent_tool_allowed("https://aboiteau.example", "tenant:t1:agent:a1:branch:x", "tenant:t1:agent:a1:branch:x")
+    assert !agent_tool_allowed("https://aboiteau.example", "", "ticket-intake")
+    assert workspace_status_allowed("https://aboiteau.example", "C0CFT4X2NQG:dm")
+    assert !workspace_status_allowed("http://insecure", "C0CFT4X2NQG:dm")
+    assert !workspace_status_allowed("https://aboiteau.example", "other")
+}
+
+priv fn git_packet(line: str) -> str {
+    let size: u64 = 4 + line.len()
+    return "${std.text.fmt_hex_u64(size, 4)}${line}"
+}
+
+priv fn git_advertised(sha: str, refs: Vec<str>) -> str {
+    let body: str = SERVICE_PREFIX.clone()
+    body.push(git_packet("${sha} HEAD\0multi_ack\n"))
+    for item in refs {
+        body.push(git_packet("${sha} ${item}\n"))
+    }
+    body.push("0000")
+    body
+}
+
+test "public Git advertisement head parsing" {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let refs: Vec<str> = ["refs/heads/aboiteau/task"]
+    let body = git_advertised(sha, refs)
+    let result = parse_advertised_head(std.bytes.of_str(body), "aboiteau/task")
+    assert result.valid && result.found && result.sha == sha
+
+    let longer: Vec<str> = ["refs/heads/aboiteau/task-later"]
+    let only_longer = parse_advertised_head(std.bytes.of_str(git_advertised(sha, longer)), "aboiteau/task")
+    assert only_longer.valid && !only_longer.found
+
+    let unicode_ref: Vec<str> = ["refs/heads/café", "refs/heads/aboiteau/task-later", "refs/heads/aboiteau/task"]
+    let with_unicode = parse_advertised_head(std.bytes.of_str(git_advertised(sha, unicode_ref)), "aboiteau/task")
+    assert with_unicode.valid && with_unicode.found && with_unicode.sha == sha
+
+    let duplicate: Vec<str> = ["refs/heads/aboiteau/task", "refs/heads/aboiteau/task"]
+    let dup = parse_advertised_head(std.bytes.of_str(git_advertised(sha, duplicate)), "aboiteau/task")
+    assert !dup.valid
+
+    let zero = "0000000000000000000000000000000000000000"
+    let zeros = parse_advertised_head(std.bytes.of_str(git_advertised(zero, refs)), "aboiteau/task")
+    assert !zeros.valid
+
+    let full = git_advertised(sha, refs)
+    let truncated = full[0..full.len() - 4].clone()
+    assert !parse_advertised_head(std.bytes.of_str(truncated), "aboiteau/task").valid
+    assert !parse_advertised_head(b"no service marker", "aboiteau/task").valid
+
+    let sha64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let result64 = parse_advertised_head(std.bytes.of_str(git_advertised(sha64, refs)), "aboiteau/task")
+    assert result64.valid && result64.found && result64.sha == sha64
+}

@@ -1,0 +1,5 @@
+namespace aboiteau.backend
+
+/// The Blood backend is a library: the WebAssembly cdylib exports the ABI
+/// functions and the Worker imports them through src/blood/backend.ts.
+pub fn main() {}

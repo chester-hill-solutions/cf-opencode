@@ -1,0 +1,503 @@
+namespace aboiteau.backend
+
+// Pure parsing and matching for GitHub pull request review-request events
+// (src/github-review-trigger.ts). Signature verification stays in TypeScript.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitHubReviewer {
+    kind: str
+    id: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitHubReviewEvent {
+    repository: str
+    repositoryID: f64
+    pullNumber: f64
+    baseBranch: str
+    baseRepositoryID: f64
+    headSHA: str
+    draft: bool
+    labels: Vec<str>
+    state: str
+    reviewer: GitHubReviewer
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitHubReviewRule {
+    repository: str
+    repositoryID: f64
+    reviewer: GitHubReviewer
+    baseBranch: str
+    labels: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitHubReviewState {
+    repository: str
+    repositoryID: f64
+    pullNumber: f64
+    headSHA: str
+    baseBranch: str
+    draft: bool
+    state: str
+    labels: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitHubReviewMatch {
+    matched: bool
+    reason: str
+    missingLabels: Option<Vec<str>>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ParseEventResult {
+    ok: bool
+    reason: str
+    event: GitHubReviewEvent
+}
+
+@derive(std.Json)
+pub struct MatchStateQuery {
+    rule: GitHubReviewRule
+    state: GitHubReviewState
+    requested: bool
+}
+
+@derive(std.Json)
+pub struct MatchQuery {
+    rule: GitHubReviewRule
+    event: GitHubReviewEvent
+}
+
+@derive(std.Json)
+pub struct RevalidateQuery {
+    rule: GitHubReviewRule
+    event: GitHubReviewEvent
+    currentState: GitHubReviewState
+    requested: bool
+}
+
+@derive(std.Json)
+pub struct OccurrenceQuery {
+    ruleID: str
+    repositoryID: f64
+    pullNumber: f64
+    headSHA: str
+}
+
+pub const MAX_REPOSITORY_NAME: u64 = 256
+pub const MAX_BRANCH_NAME: u64 = 255
+pub const MAX_LABELS: u64 = 100
+pub const MAX_LABEL_NAME: u64 = 100
+pub const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn empty_event() -> GitHubReviewEvent {
+    GitHubReviewEvent { repository: "", repositoryID: 0.0, pullNumber: 0.0, baseBranch: "",
+        baseRepositoryID: 0.0, headSHA: "", draft: false, labels: [], state: "",
+        reviewer: GitHubReviewer { kind: "", id: 0.0 } }
+}
+
+priv fn event_invalid(reason: str) -> ParseEventResult {
+    ParseEventResult { ok: false, reason: reason.clone(), event: empty_event() }
+}
+
+priv fn is_id_value(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n && n > 0.0 && n <= MAX_SAFE_INTEGER { .Some(n) } else { .None },
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn repository_name(candidate: Option<std.json.Value>) -> Option<str> {
+    let text: str = match candidate {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    if utf16_length(text) > MAX_REPOSITORY_NAME { return .None }
+    let slash: i64 = -1
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if slash >= 0 { return .None }
+            slash = i.to_i64()
+            continue
+        }
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !allowed { return .None }
+    }
+    if slash <= 0 || slash.to_u64() + 1 >= text.len() { return .None }
+    .Some(std.text.ascii_lower_str(text))
+}
+
+priv fn branch_name(candidate: Option<std.json.Value>) -> Option<str> {
+    match candidate {
+        .Some(v) => match v {
+            .Str { value } => {
+                let length = utf16_length(value)
+                if length < 1 || length > MAX_BRANCH_NAME { .None } else { .Some(value.clone()) }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn valid_sha(candidate: Option<std.json.Value>) -> Option<str> {
+    let text: str = match candidate {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    if text.len() != 40 && text.len() != 64 { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9')
+        if !ok { return .None }
+    }
+    .Some(std.text.ascii_lower_str(text))
+}
+
+priv fn parse_labels(candidate: Option<std.json.Value>) -> Option<Vec<str>> {
+    let items = match candidate {
+        .Some(v) => match v {
+            .List { items } => items,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    if items.len() > MAX_LABELS { return .None }
+    let labels: Vec<str> = []
+    for i in 0..items.len() {
+        let name = match json_property(items[i].clone(), "name") {
+            .Some(v) => match v {
+                .Str { value } => value,
+                _ => { return .None }
+            },
+            .None => { return .None }
+        }
+        let length = utf16_length(name)
+        if length < 1 || length > MAX_LABEL_NAME { return .None }
+        labels.push(name)
+    }
+    .Some(move labels)
+}
+
+priv fn parse_pull_number(candidate: Option<std.json.Value>) -> Option<f64> {
+    match candidate {
+        .Some(v) => match v {
+            .Number { value } => match number_as_f64(value) {
+                .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n && n >= 1.0 && n <= MAX_SAFE_INTEGER { .Some(n) } else { .None },
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn as_object(value: Option<std.json.Value>) -> Option<std.json.Value> {
+    match value {
+        .Some(v) => match v {
+            .Object { .. } => .Some(v.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+@derive(std.Json)
+pub struct ParsedRepository {
+    repository: str
+    repositoryID: f64
+    baseRepositoryID: f64
+}
+
+priv fn parse_repository(root: std.json.Value) -> Option<ParsedRepository> {
+    let repo = match as_object(json_property(root, "repository")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pull_request = match as_object(json_property(root, "pull_request")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base = match as_object(json_property(pull_request, "base")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_repo = match as_object(json_property(base, "repo")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let repository_id = match is_id_value(json_property(repo, "id")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_repository_id = match is_id_value(json_property(base_repo, "id")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if repository_id != base_repository_id { return .None }
+    let repository = match repository_name(json_property(repo, "full_name")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match json_property(base_repo, "full_name") {
+        .Some(value) => {
+            match repository_name(.Some(value)) {
+                .Some(base_name) => if base_name != repository { return .None },
+                .None => { return .None }
+            }
+        },
+        .None => {}
+    }
+    .Some(ParsedRepository { repository, repositoryID: repository_id, baseRepositoryID: base_repository_id })
+}
+
+@derive(std.Json)
+pub struct ParsedPullRequest {
+    pullNumber: f64
+    baseBranch: str
+    headSHA: str
+    draft: bool
+    labels: Vec<str>
+    state: str
+}
+
+priv fn parse_pull_request(root: std.json.Value) -> Option<ParsedPullRequest> {
+    let pr = match as_object(json_property(root, "pull_request")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let pull_number = match parse_pull_number(json_property(root, "number")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base = match as_object(json_property(pr, "base")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_branch = match branch_name(json_property(base, "ref")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let head = match as_object(json_property(pr, "head")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let head_sha = match valid_sha(json_property(head, "sha")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let draft = match json_property(pr, "draft") {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    let state = match json_property(pr, "state") {
+        .Some(v) => match v {
+            .Str { value } => if value == "open" || value == "closed" { value } else { return .None },
+            _ => { return .None }
+        },
+        .None => { return .None }
+    }
+    let labels = match parse_labels(json_property(pr, "labels")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(ParsedPullRequest { pullNumber: pull_number, baseBranch: base_branch, headSHA: head_sha,
+        draft, labels, state })
+}
+
+priv fn parse_reviewer(root: std.json.Value) -> Option<GitHubReviewer> {
+    let user_value = json_property(root, "requested_reviewer")
+    let team_value = json_property(root, "requested_team")
+    let has_user = user_value.is_some()
+    let has_team = team_value.is_some()
+    if has_user == has_team { return .None }
+    if has_user {
+        let user = match as_object(user_value) { .Some(v) => v, .None => { return .None } }
+        let id = match is_id_value(json_property(user, "id")) { .Some(v) => v, .None => { return .None } }
+        return .Some(GitHubReviewer { kind: "user", id })
+    }
+    let team = match as_object(team_value) { .Some(v) => v, .None => { return .None } }
+    let id = match is_id_value(json_property(team, "id")) { .Some(v) => v, .None => { return .None } }
+    .Some(GitHubReviewer { kind: "team", id })
+}
+
+/// Accepts decoded JSON only. Integration must verify the signature over raw bytes first.
+pub fn parse_review_event(payload: std.json.Value) -> ParseEventResult {
+    let root = match as_object(.Some(payload.clone())) {
+        .Some(v) => v,
+        .None => { return event_invalid("invalid-payload") }
+    }
+    let action = match json_property(root, "action") {
+        .Some(v) => match v {
+            .Str { value } => value,
+            _ => { return event_invalid("invalid-payload") }
+        },
+        .None => { return event_invalid("invalid-payload") }
+    }
+    if action != "review_requested" { return event_invalid("invalid-payload") }
+    let repository = match parse_repository(root) {
+        .Some(v) => v,
+        .None => { return event_invalid("repository-mismatch") }
+    }
+    let pull_request = match parse_pull_request(root) {
+        .Some(v) => v,
+        .None => {
+            // A valid head SHA means the pull request was invalid for another reason.
+            let pr: Option<std.json.Value> = as_object(json_property(root, "pull_request"))
+            let head: Option<std.json.Value> = match pr {
+                .Some(value) => as_object(json_property(value, "head")),
+                .None => .None
+            }
+            let head_sha: Option<str> = match head {
+                .Some(value) => valid_sha(json_property(value, "sha")),
+                .None => .None
+            }
+            if head_sha is .Some(_) { return event_invalid("invalid-payload") }
+            return event_invalid("invalid-sha")
+        }
+    }
+    let reviewer = match parse_reviewer(root) {
+        .Some(v) => v,
+        .None => { return event_invalid("invalid-payload") }
+    }
+    ParseEventResult {
+        ok: true,
+        reason: "",
+        event: GitHubReviewEvent {
+            repository: repository.repository,
+            repositoryID: repository.repositoryID,
+            pullNumber: pull_request.pullNumber,
+            baseBranch: pull_request.baseBranch,
+            baseRepositoryID: repository.baseRepositoryID,
+            headSHA: pull_request.headSHA,
+            draft: pull_request.draft,
+            labels: pull_request.labels,
+            state: pull_request.state,
+            reviewer,
+        },
+    }
+}
+
+pub fn match_review_state(rule: GitHubReviewRule, state: GitHubReviewState, requested: bool) -> GitHubReviewMatch {
+    if rule.repositoryID != state.repositoryID || std.text.ascii_lower_str(rule.repository) != std.text.ascii_lower_str(state.repository) {
+        return GitHubReviewMatch { matched: false, reason: "wrong-repository", missingLabels: .None }
+    }
+    if !requested { return GitHubReviewMatch { matched: false, reason: "wrong-reviewer", missingLabels: .None } }
+    if rule.baseBranch != state.baseBranch {
+        return GitHubReviewMatch { matched: false, reason: "wrong-base-branch", missingLabels: .None }
+    }
+    if state.draft { return GitHubReviewMatch { matched: false, reason: "draft", missingLabels: .None } }
+    if state.state == "closed" { return GitHubReviewMatch { matched: false, reason: "closed", missingLabels: .None } }
+    let missing: Vec<str> = []
+    for i in 0..rule.labels.len() {
+        if !state.labels.contains(rule.labels[i]) { missing.push(rule.labels[i].clone()) }
+    }
+    if missing.len() > 0 {
+        return GitHubReviewMatch { matched: false, reason: "missing-labels", missingLabels: .Some(move missing) }
+    }
+    GitHubReviewMatch { matched: true, reason: "matched", missingLabels: .None }
+}
+
+pub fn match_review(rule: GitHubReviewRule, event: GitHubReviewEvent) -> GitHubReviewMatch {
+    let requested = rule.reviewer.kind == event.reviewer.kind && rule.reviewer.id == event.reviewer.id
+    let state = GitHubReviewState {
+        repository: event.repository.clone(),
+        repositoryID: event.repositoryID,
+        pullNumber: event.pullNumber,
+        headSHA: event.headSHA.clone(),
+        baseBranch: event.baseBranch.clone(),
+        draft: event.draft,
+        state: event.state.clone(),
+        labels: event.labels.clone(),
+    }
+    match_review_state(rule, state, requested)
+}
+
+pub fn revalidate_review(rule: GitHubReviewRule, event: GitHubReviewEvent, current: GitHubReviewState, requested: bool) -> GitHubReviewMatch {
+    if current.repositoryID != event.repositoryID || current.repository != event.repository {
+        return GitHubReviewMatch { matched: false, reason: "wrong-repository", missingLabels: .None }
+    }
+    if current.pullNumber != event.pullNumber {
+        return GitHubReviewMatch { matched: false, reason: "wrong-pull-request", missingLabels: .None }
+    }
+    if current.headSHA != event.headSHA {
+        return GitHubReviewMatch { matched: false, reason: "superseded", missingLabels: .None }
+    }
+    match_review_state(rule, current, requested)
+}
+
+/// Stable identity for one rule/repository/PR head, independent of delivery ID.
+pub fn occurrence_identity(rule_id: str, repository_id: f64, pull_number: f64, head_sha: str) -> Option<str> {
+    if rule_id.len() == 0 { return .None }
+    if !std.f64.is_finite(repository_id) || std.f64.floor(repository_id) != repository_id || repository_id <= 0.0 || repository_id > MAX_SAFE_INTEGER { return .None }
+    if !std.f64.is_finite(pull_number) || std.f64.floor(pull_number) != pull_number || pull_number < 1.0 || pull_number > MAX_SAFE_INTEGER { return .None }
+    let sha = match valid_sha(.Some(.Str { value: head_sha.clone() })) { .Some(v) => v, .None => { return .None } }
+    let quoted_rule = std.json.encode<str>(rule_id)
+    let quoted_sha = std.json.encode<str>(sha)
+    .Some("[\"github-review\",${quoted_rule},${format_number(repository_id)},${format_number(pull_number)},${quoted_sha}]")
+}
+
+@export("parse_github_review_event")
+pub fn wasm_parse_github_review_event(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let result = parse_review_event(document)
+    write_text(std.json.encode<ParseEventResult>(result), mut out)
+}
+
+@export("match_github_review_state")
+pub fn wasm_match_github_review_state(input: [u8], mut out: [u8]) -> i32 {
+    let query: MatchStateQuery = try { std.json.decode_bytes<MatchStateQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = match_review_state(query.rule, query.state, query.requested)
+    write_text(std.json.encode<GitHubReviewMatch>(result), mut out)
+}
+
+@export("match_github_review")
+pub fn wasm_match_github_review(input: [u8], mut out: [u8]) -> i32 {
+    let query: MatchQuery = try { std.json.decode_bytes<MatchQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = match_review(query.rule, query.event)
+    write_text(std.json.encode<GitHubReviewMatch>(result), mut out)
+}
+
+@export("revalidate_github_review")
+pub fn wasm_revalidate_github_review(input: [u8], mut out: [u8]) -> i32 {
+    let query: RevalidateQuery = try { std.json.decode_bytes<RevalidateQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = revalidate_review(query.rule, query.event, query.currentState, query.requested)
+    write_text(std.json.encode<GitHubReviewMatch>(result), mut out)
+}
+
+@export("github_review_occurrence_identity")
+pub fn wasm_github_review_occurrence_identity(input: [u8], mut out: [u8]) -> i32 {
+    let query: OccurrenceQuery = try { std.json.decode_bytes<OccurrenceQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = match occurrence_identity(query.ruleID, query.repositoryID, query.pullNumber, query.headSHA) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    write_text(result, mut out)
+}

@@ -1,0 +1,129 @@
+namespace aboiteau.backend
+
+priv fn b3_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "slack actor lists are opt-in and exact" {
+    assert actor_verdict(ActorCheck { team_id: .Some("T1"), user_id: .Some("U1"), channel_id: .Some("C1") }) == 0
+    assert actor_verdict(ActorCheck { user_id: .Some("U2"), allowed_users: .Some("U1, U2") }) == 0
+    assert actor_verdict(ActorCheck { user_id: .Some("U3"), allowed_users: .Some("U1,U2") }) == 2
+    assert actor_verdict(ActorCheck { user_id: .None, allowed_users: .Some("U1") }) == 2
+    assert actor_verdict(ActorCheck { user_id: .Some("U1"), allowed_users: .Some(" , ") }) == 2
+    assert actor_verdict(ActorCheck { team_id: .Some("T9"), allowed_teams: .Some("T1") }) == 1
+    assert actor_verdict(ActorCheck { team_id: .Some("T1"), allowed_teams: .Some("T1") }) == 0
+    assert actor_verdict(ActorCheck { channel_id: .Some("C9"), allowed_channels: .Some("C1,C0CFT4X2NQG") }) == 3
+    assert actor_verdict(ActorCheck { channel_id: .Some("C0CFT4X2NQG"), allowed_channels: .Some("C0CFT4X2NQG") }) == 0
+    assert actor_verdict(ActorCheck {
+        team_id: .Some("T9"), user_id: .Some("U9"), channel_id: .Some("C9"),
+        allowed_teams: .Some("T1"), allowed_users: .Some("U1"), allowed_channels: .Some("C1"),
+    }) == 1
+    assert !channel_allowlisted(.None, .Some("C1"))
+    assert channel_allowlisted(.Some("C1,C2"), .Some("C1"))
+    assert !channel_allowlisted(.Some("C1"), .None)
+    assert !channel_allowlisted(.Some(" , "), .Some("C1"))
+}
+
+test "slack actor JSON wire names decode" {
+    let check: ActorCheck = try {
+        std.json.decode_bytes<ActorCheck>(b"{\"teamId\":\"T1\",\"userId\":\"U1\",\"allowedUsers\":\"U1\"}")?
+    } catch {
+        std.json.Bad { .. } => { ActorCheck { user_id: .Some("bad") } }
+    }
+    assert actor_verdict(check) == 0
+}
+
+test "slack approval verdicts" {
+    let members: Vec<str> = ["U1", "U2"]
+    assert approval_verdict(ApprovalInput { user_id: .Some("U1"), channel_id: .Some("C1"), button_channel: .Some("C1"), members: .Some(members) }) == 0
+    assert approval_verdict(ApprovalInput { user_id: .Some("U9"), channel_id: .Some("C1"), members: .Some(["U1"]) }) == 1
+    assert approval_verdict(ApprovalInput { user_id: .Some("U1"), channel_id: .Some("C1"), button_channel: .Some("C2"), members: .Some(["U1"]) }) == 3
+    assert approval_verdict(ApprovalInput { channel_id: .Some("C1"), members: .Some(["U1"]) }) == 2
+    assert approval_verdict(ApprovalInput { user_id: .Some("U1"), members: .Some(["U1"]) }) == 2
+    assert approval_verdict(ApprovalInput { user_id: .Some("U1"), channel_id: .Some("C1") }) == 2
+}
+
+test "alerts fire once per new counter high-water mark" {
+    assert evaluate_alerts(b3_parse(r#"{"metrics":{},"spendUSD":0,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{}}"#)).len() == 0
+    let first = evaluate_alerts(b3_parse(r#"{"metrics":{"turn.failed":1},"spendUSD":0,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{}}"#))
+    assert first.len() == 1 && first[0].name == "turn.failed" && first[0].message.contains("1 today")
+    let same = evaluate_alerts(b3_parse(r#"{"metrics":{"turn.failed":1},"spendUSD":0,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{"turn.failed":1}}"#))
+    assert same.len() == 0
+    let grown = evaluate_alerts(b3_parse(r#"{"metrics":{"turn.failed":2},"spendUSD":0,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{"turn.failed":1}}"#))
+    assert grown.len() == 1 && grown[0].message.contains("2 today")
+    let at = evaluate_alerts(b3_parse(r#"{"metrics":{},"spendUSD":4,"budgetUSD":5,"leases":{"cap":2,"active":0},"marks":{}}"#))
+    assert at.len() == 1 && at[0].name == "budget" && at[0].message == "Daily spend $4.0000 of $5" && at[0].severity == "escalation"
+    let again = evaluate_alerts(b3_parse(r#"{"metrics":{},"spendUSD":4,"budgetUSD":5,"leases":{"cap":2,"active":0},"marks":{"budget":4}}"#))
+    assert again.len() == 0
+    let no_budget = evaluate_alerts(b3_parse(r#"{"metrics":{},"spendUSD":100,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{}}"#))
+    assert no_budget.len() == 0
+    let severities = evaluate_alerts(b3_parse(r#"{"metrics":{"turn.timedout":1,"settlement.paused":1,"checkpoint.failed":1,"capacity.rejected":1,"turn.failed":1},"spendUSD":0,"budgetUSD":0,"leases":{"cap":2,"active":0},"marks":{}}"#))
+    assert severities.len() == 5
+    assert severities[0].name == "capacity.rejected" && severities[0].severity == "notice"
+    assert severities[1].name == "turn.failed" && severities[1].severity == "notice"
+    assert severities[2].name == "turn.timedout" && severities[2].severity == "escalation"
+    assert severities[3].name == "settlement.paused" && severities[3].severity == "escalation"
+    assert severities[4].name == "checkpoint.failed" && severities[4].severity == "escalation"
+}
+
+test "model catalogue selection" {
+    let models = b3_parse(r#"[
+        {"providerID":"opencode","id":"a","name":"A","ref":"opencode/a","cost":"low","tags":["fast"],"recommended":true},
+        {"providerID":"opencode","id":"b","name":"B","ref":"opencode/b","cost":"free","tags":["fast"]},
+        {"providerID":"openai","id":"c","name":"C","ref":"openai/c","cost":"high","tags":["tools"]}
+    ]"#)
+    assert recommend_index(models) == 0
+    assert recommend_index(b3_parse(r#"[{"providerID":"x","ref":"x/a"},{"providerID":"y","ref":"y/b","recommended":true}]"#)) == 1
+    assert recommend_index(b3_parse("[]")) == -1
+    assert find_index(models, "openai/c") == 2
+    assert find_index(models, "nope/nope") == -1
+    let groups = group_models(models)
+    assert groups.len() == 2
+    assert groups[0].provider == "opencode" && groups[0].indices == [0, 1]
+    assert groups[1].provider == "openai" && groups[1].indices == [2]
+}
+
+test "work order parsing and prompt" {
+    let goal = "Review the queue"
+    let empty = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse("{}"), goal: goal.clone() })
+    assert empty.error == .None && !empty.has_order
+    let absent = parse_work_order_value(WorkOrderInput { present: false, value: .Null, goal: goal.clone() })
+    assert absent.error == .None && !absent.has_order
+    let bad_retain = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":false}"#), goal: goal.clone() })
+    assert bad_retain.error == .Some("invalid_work_order")
+    let long_goal = "a".repeat(2001)
+    let too_long = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":true}"#), goal: long_goal })
+    assert too_long.error == .Some("work_order_goal_too_long")
+    let retain = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":true}"#), goal: goal.clone() })
+    assert retain.has_order && retain.error == .None && retain.goal == .Some("Review the queue")
+
+    let details = parse_work_order_value(WorkOrderInput {
+        present: true,
+        value: b3_parse(r#"{"context":" src","constraints":"  keep tests  ","acceptanceCriteria":"green"}"#),
+        goal: goal.clone(),
+    })
+    assert details.has_order && details.goal == .Some("Review the queue")
+    assert details.context == .Some("src")
+    assert details.constraints == .Some("keep tests")
+    assert details.acceptance_criteria == .Some("green")
+
+    let blank = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"context":"   "}"#), goal: goal.clone() })
+    assert blank.error == .None && !blank.has_order
+    let unknown = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"other":"x"}"#), goal: goal.clone() })
+    assert unknown.error == .Some("invalid_work_order")
+    let wrong_type = parse_work_order_value(WorkOrderInput { present: true, value: b3_parse(r#"{"context":5}"#), goal: goal.clone() })
+    assert wrong_type.error == .Some("invalid_work_order")
+
+    let queued = parse_message_work_order_value(MessageWorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":true}"#), goal: goal.clone(), delivery: b3_parse("\"queue\"") })
+    assert queued.has_order
+    let steered = parse_message_work_order_value(MessageWorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":true}"#), goal: goal.clone(), delivery: b3_parse("\"steer\"") })
+    assert steered.error == .Some("invalid_work_order")
+    let revised = parse_message_work_order_value(MessageWorkOrderInput { present: true, value: b3_parse(r#"{"retainGoal":true}"#), goal: goal.clone(), delivery: b3_parse("\"queue\""), has_revision: true })
+    assert revised.error == .Some("invalid_work_order")
+    let plain = parse_message_work_order_value(MessageWorkOrderInput { present: true, value: b3_parse("{}"), goal: goal.clone(), delivery: b3_parse("\"steer\"") })
+    assert plain.error == .None && !plain.has_order
+
+    let order = b3_parse(r#"{"goal":"Review the queue","context":"src","constraints":"keep tests","acceptanceCriteria":"green"}"#)
+    assert work_order_prompt("Review the queue", order) == "Review the queue\n\nSelected context and source:\nsrc\n\nConstraints:\nkeep tests\n\nAcceptance criteria:\ngreen"
+    assert work_order_prompt("Review the queue", b3_parse(r#"{"goal":"Review the queue"}"#)) == "Review the queue"
+}

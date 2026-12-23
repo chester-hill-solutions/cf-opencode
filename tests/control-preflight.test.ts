@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseWorkspacePreflight } from "../src/workspace-preflight"
@@ -31,6 +31,10 @@ async function controlFixture(inspector?: string) {
   ]) {
     copyFileSync(join(sourceRoot, file), join(app, file))
   }
+  // The control server's ported helpers call into the Blood backend.
+  cpSync(join(sourceRoot, "src/blood"), join(app, "src/blood"), { recursive: true })
+  mkdirSync(join(app, "blood/backend"), { recursive: true })
+  copyFileSync(join(sourceRoot, "blood/backend/aboiteau_backend.wasm"), join(app, "blood/backend/aboiteau_backend.wasm"))
   if (inspector === undefined) copyFileSync(join(sourceRoot, "workspace-preflight.ts"), join(app, "workspace-preflight.ts"))
   else writeFileSync(join(app, "workspace-preflight.ts"), `await Bun.write(${JSON.stringify(join(root, "inspector.pid"))}, String(process.pid));\n${inspector}`)
   // Execute the actual main entrypoint and fetch handler over stdio. This

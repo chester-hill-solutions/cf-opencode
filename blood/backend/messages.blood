@@ -1,0 +1,441 @@
+namespace aboiteau.backend
+
+// Message-shape helpers from src/messages.ts.
+
+@derive(std.Json)
+pub struct MessagesQuery {
+    messages: std.json.Value = .Null
+    has_after: bool = false
+    after_id: str = ""
+    has_run_started: bool = false
+    run_started_at: f64 = 0.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnPair {
+    present: bool
+    user: str
+    assistant: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnFailure {
+    present: bool
+    message: str
+    at_present: bool
+    at: f64
+    id_present: bool
+    id: str
+}
+
+pub const MIN_TOOL_ACTIVITY_AT: f64 = 946_684_800_000.0
+pub const TOOL_ACTIVITY_FUTURE_SKEW_MS: f64 = 300_000.0
+
+pub fn to_millis(value: f64) -> f64 {
+    if value < 1.0e12 { value * 1000.0 } else { value }
+}
+
+/// Property of a JSON object only; primitives and arrays answer None.
+pub fn json_property(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    json_get(value, key)
+}
+
+priv fn prop_string(source: std.json.Value, key: str) -> Option<str> {
+    match source.get_view(key) {
+        .Some(found) => match found {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn message_type(message: std.json.Value) -> Option<str> {
+    prop_string(message, "type")
+}
+
+priv fn message_id(message: std.json.Value) -> Option<str> {
+    prop_string(message, "id")
+}
+
+priv fn content_len(message: std.json.Value) -> u64 {
+    match message.get_view("content") {
+        .Some(found) => match found {
+            .List { items } => items.len(),
+            _ => 0
+        },
+        .None => 0,
+    }
+}
+
+priv fn content_item(message: std.json.Value, index: u64) -> Option<std.json.Value> {
+    match message.get_view("content") {
+        .Some(found) => match found {
+            .List { items } => {
+                if index < items.len() { .Some(items[index].clone()) } else { .None }
+            },
+            _ => .None
+        },
+        .None => .None,
+    }
+}
+
+/// Parse a decoded JSON number the way std.json.Value.as_f64 does.
+pub fn number_as_f64(number: std.json.Number) -> Option<f64> {
+    try { .Some(std.json.decode<f64>(number.text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// JavaScript truthiness for a decoded JSON value.
+pub fn json_truthy(input: std.json.Value) -> bool {
+    match input {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => match number_as_f64(value) {
+            .Some(n) => n != 0.0,
+            .None => true,
+        },
+        .Str { value } => value.len() > 0,
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+priv fn created_at(message: std.json.Value) -> Option<f64> {
+    match json_property(message, "time") {
+        .Some(time) => match json_property(time, "created") {
+            .Some(v) => v.as_f64(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Offset of the first message of the turn; the slot after after_id when present,
+/// otherwise everything after the latest user message.
+pub fn turn_start_items(items: buf<std.json.Value>, has_after: bool, after_id: str) -> u64 {
+    if has_after && after_id.len() > 0 {
+        for i in 0..items.len() {
+            match message_id(items[i]) {
+                .Some(id) => if id == after_id { return i + 1 },
+                .None => {}
+            }
+        }
+    }
+    let last_user: i64 = -1
+    for i in 0..items.len() {
+        match message_type(items[i]) {
+            .Some(kind) => if kind == "user" { last_user = i.to_i64() },
+            .None => {}
+        }
+    }
+    (last_user + 1).to_u64()
+}
+
+pub fn turn_start_query(query: MessagesQuery) -> u64 {
+    match query.messages {
+        .List { items } => turn_start_items(items, query.has_after, query.after_id),
+        _ => 0,
+    }
+}
+
+pub fn latest_assistant_reply_value(messages: std.json.Value, has_after: bool, after_id: str) -> str {
+    match messages {
+        .List { items } => {
+            let start = turn_start_items(items, has_after, after_id)
+            let parts: Vec<str> = []
+            for i in start..items.len() {
+                if message_type(items[i]) != .Some("assistant") { continue }
+                let count = content_len(items[i])
+                for j in 0..count {
+                    let part = match content_item(items[i], j) {
+                        .Some(v) => v,
+                        .None => { continue }
+                    }
+                    if prop_string(part, "type") != .Some("text") { continue }
+                    match prop_string(part, "text") {
+                        .Some(text) => parts.push(text),
+                        .None => {}
+                    }
+                }
+            }
+            std.text.join(parts, "\n\n").trim()
+        },
+        _ => ""
+    }
+}
+
+/// All text parts of one message joined by newlines and trimmed.
+pub fn text_of(message: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let count = content_len(message)
+    for j in 0..count {
+        let part = match content_item(message, j) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if prop_string(part, "type") != .Some("text") { continue }
+        match prop_string(part, "text") {
+            .Some(text) => parts.push(text),
+            .None => {}
+        }
+    }
+    std.text.join(parts, "\n").trim()
+}
+
+pub fn last_turn_pair_value(messages: std.json.Value) -> TurnPair {
+    let empty = TurnPair { present: false, user: "", assistant: "" }
+    let items = match messages {
+        .List { items } => items,
+        _ => { return empty }
+    }
+    let last_user: i64 = -1
+    for i in 0..items.len() {
+        if message_type(items[i]) == .Some("user") { last_user = i.to_i64() }
+    }
+    if last_user < 0 { return empty }
+    let index = last_user.to_u64()
+    let user = text_of(items[index])
+    let assistant_parts: Vec<str> = []
+    for i in index + 1..items.len() {
+        if message_type(items[i]) == .Some("assistant") {
+            let text = text_of(items[i])
+            if text.len() > 0 { assistant_parts.push(text) }
+        }
+    }
+    let assistant = std.text.join(assistant_parts, "\n\n").trim()
+    if user.len() > 0 && assistant.len() > 0 {
+        TurnPair { present: true, user, assistant }
+    } else {
+        empty
+    }
+}
+
+priv fn is_terminal_finish(finish: str) -> bool {
+    finish == "stop" || finish == "length" || finish == "content-filter" || finish == "error" || finish == "unknown"
+}
+
+/// A run is settled once the current turn's latest assistant step completed.
+pub fn is_settled_value(messages: std.json.Value, has_after: bool, after_id: str) -> bool {
+    let items = match messages {
+        .List { items } => items,
+        _ => { return false }
+    }
+    let start = turn_start_items(items, has_after, after_id)
+    let last_assistant: i64 = -1
+    for i in start..items.len() {
+        if message_type(items[i]) == .Some("assistant") { last_assistant = i.to_i64() }
+    }
+    if last_assistant < 0 { return false }
+    let message = items[last_assistant.to_u64()]
+    let completed = match json_property(message, "time") {
+        .Some(time) => match json_property(time, "completed") {
+            .Some(v) => json_truthy(v),
+            .None => false,
+        },
+        .None => false,
+    }
+    let finish: std.json.Value = match json_property(message, "finish") {
+        .Some(v) => v,
+        .None => .Null
+    }
+    if json_truthy(finish) {
+        match finish {
+            .Str { value } => is_terminal_finish(value),
+            _ => false,
+        }
+    } else {
+        completed
+    }
+}
+
+pub fn error_text(error: std.json.Value) -> str {
+    match error {
+        .Str { value } => if value.len() > 0 { value.clone() } else { "run failed" },
+        .Object { .. } => {
+            match json_property(error, "message") {
+                .Some(v) => match v {
+                    .Null => error_type_or_default(error),
+                    .Str { value } => if value.len() > 0 { value.clone() } else { "run failed" },
+                    _ => "run failed",
+                },
+                .None => error_type_or_default(error),
+            }
+        },
+        _ => "run failed",
+    }
+}
+
+priv fn error_type_or_default(error: std.json.Value) -> str {
+    match json_property(error, "type") {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0 { value.clone() } else { "run failed" },
+            _ => "run failed",
+        },
+        .None => "run failed",
+    }
+}
+
+pub fn turn_failure_value(messages: std.json.Value, has_after: bool, after_id: str, has_run_started: bool, run_started_at: f64) -> TurnFailure {
+    let empty = TurnFailure { present: false, message: "", at_present: false, at: 0.0, id_present: false, id: "" }
+    let items = match messages {
+        .List { items } => items,
+        _ => { return empty }
+    }
+    let start = turn_start_items(items, has_after, after_id)
+    let assistant_index: i64 = -1
+    for i in start..items.len() {
+        if message_type(items[i]) != .Some("assistant") { continue }
+        match json_property(items[i].clone(), "error") {
+            .Some(error) => if json_truthy(error) { assistant_index = i.to_i64() },
+            .None => {}
+        }
+    }
+    if assistant_index >= 0 {
+        let message = items[assistant_index.to_u64()]
+        let error = json_property(message, "error") ?? .Null
+        let at = created_at(message.clone())
+        let accepted = !has_run_started || at.is_none() || to_millis(at ?? 0.0) >= run_started_at
+        if accepted {
+            let id = prop_string(message, "id")
+            return TurnFailure {
+                present: true,
+                message: error_text(error),
+                at_present: at.is_some(),
+                at: at ?? 0.0,
+                id_present: id.is_some(),
+                id: id ?? "",
+            }
+        }
+    }
+    let idle_index: i64 = -1
+    for i in start..items.len() {
+        if message_type(items[i]) != .Some("idle") { continue }
+        match json_property(items[i].clone(), "error") {
+            .Some(error) => if json_truthy(error) { idle_index = i.to_i64() },
+            .None => {}
+        }
+    }
+    if idle_index < 0 { return empty }
+    let message = items[idle_index.to_u64()]
+    let at = created_at(message.clone())
+    if has_run_started {
+        if at is .Some(value) {
+            if to_millis(value) < run_started_at { return empty }
+        }
+    }
+    let error = json_property(message, "error") ?? .Null
+    let id = prop_string(message, "id")
+    TurnFailure {
+        present: true,
+        message: error_text(error),
+        at_present: at.is_some(),
+        at: at ?? 0.0,
+        id_present: id.is_some(),
+        id: id ?? "",
+    }
+}
+
+/// Most recent bounded timestamp from a tool part in the current turn; NaN for none.
+pub fn latest_tool_activity_at_value(messages: std.json.Value, has_after: bool, after_id: str, now: f64) -> f64 {
+    let items = match messages {
+        .List { items } => items,
+        _ => { return std.f64.NAN }
+    }
+    let start = turn_start_items(items, has_after, after_id)
+    let latest = std.f64.NAN
+    for i in start..items.len() {
+        if message_type(items[i]) != .Some("assistant") { continue }
+        let count = content_len(items[i])
+        for j in 0..count {
+            let part = match content_item(items[i], j) {
+                .Some(v) => v,
+                .None => { continue }
+            }
+            if prop_string(part, "type") != .Some("tool") { continue }
+            let time = match json_property(part, "time") {
+                .Some(v) => v,
+                .None => { continue }
+            }
+            let fields: [str; 3] = ["created", "ran", "completed"]
+            for field in fields {
+                let raw: Option<f64> = match json_property(time, field) {
+                    .Some(v) => v.as_f64(),
+                    .None => .None
+                }
+                if raw is .Some(value) {
+                    if std.f64.is_finite(value) && value > 0.0 {
+                        let at = to_millis(value)
+                        if std.f64.is_finite(at) && at >= MIN_TOOL_ACTIVITY_AT && at <= now + TOOL_ACTIVITY_FUTURE_SKEW_MS {
+                            if latest.is_nan() || at > latest { latest = at }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    latest
+}
+
+@export("to_millis")
+pub fn wasm_to_millis(value: f64) -> f64 { to_millis(value) }
+
+@export("turn_messages_start")
+pub fn wasm_turn_messages_start(input: [u8]) -> i32 {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    turn_start_query(query).to_i32()
+}
+
+@export("latest_assistant_reply")
+pub fn wasm_latest_assistant_reply(input: [u8], mut out: [u8]) -> i32 {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    let reply = latest_assistant_reply_value(query.messages, query.has_after, query.after_id)
+    write_text(reply, mut out)
+}
+
+@export("last_turn_pair")
+pub fn wasm_last_turn_pair(input: [u8], mut out: [u8]) -> i32 {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    let pair = last_turn_pair_value(query.messages)
+    write_text(std.json.encode<TurnPair>(pair), mut out)
+}
+
+@export("is_settled")
+pub fn wasm_is_settled(input: [u8]) -> bool {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return false }
+    }
+    is_settled_value(query.messages, query.has_after, query.after_id)
+}
+
+@export("turn_failure")
+pub fn wasm_turn_failure(input: [u8], mut out: [u8]) -> i32 {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return -1 }
+    }
+    let failure = turn_failure_value(query.messages, query.has_after, query.after_id, query.has_run_started, query.run_started_at)
+    write_text(std.json.encode<TurnFailure>(failure), mut out)
+}
+
+@export("latest_tool_activity_at")
+pub fn wasm_latest_tool_activity_at(input: [u8]) -> f64 {
+    let query: MessagesQuery = try { std.json.decode_bytes<MessagesQuery>(input)? } catch {
+        std.json.Bad { .. } => { return std.f64.NAN }
+    }
+    latest_tool_activity_at_value(query.messages, query.has_after, query.after_id, query.run_started_at)
+}
+
+pub fn failure_key_text(at_present: bool, at: f64, message: str) -> str {
+    let time_text = if at_present { format_number(at) } else { "unknown" }
+    "${time_text}:${message}"
+}
+
+@export("failure_key")
+pub fn wasm_failure_key(at_present: bool, at: f64, message: [u8], mut out: [u8]) -> i32 {
+    let message_text = match read_text(message) { .Some(t) => t, .None => { return -2 } }
+    write_text(failure_key_text(at_present, at, message_text), mut out)
+}

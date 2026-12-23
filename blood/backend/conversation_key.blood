@@ -1,0 +1,57 @@
+namespace aboiteau.backend
+
+// Tenant-namespaced conversation keys from src/conversation-key.ts.
+
+priv fn hex_digit(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+    else { -1 }
+}
+
+/// Decode %XX escapes and validate UTF-8; None on malformed input, like
+/// decodeURIComponent throwing.
+pub fn safe_decode_text(value: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == '%' {
+            if i + 2 >= value.len() { return .None }
+            let high = hex_digit(value.byte(i + 1))
+            let low = hex_digit(value.byte(i + 2))
+            if high < 0 || low < 0 { return .None }
+            out.push_byte((high * 16 + low).to_u8())
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    if !std.bytes.is_valid_utf8(out.view_of()) { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn is_branch_conversation_text(present: bool, key: str) -> bool {
+    if !present { return false }
+    branch_conversation_key(key)
+}
+
+@export("is_branch_conversation")
+pub fn wasm_is_branch_conversation(key: [u8], present: bool) -> bool {
+    if !present { return false }
+    match read_text(key) {
+        .Some(text) => is_branch_conversation_text(present, text),
+        .None => false,
+    }
+}
+
+@export("safe_decode")
+pub fn wasm_safe_decode(value: [u8], mut out: [u8]) -> i32 {
+    let text = match read_text(value) { .Some(t) => t, .None => { return -2 } }
+    let decoded = match safe_decode_text(text) {
+        .Some(t) => t,
+        .None => { return -2 }
+    }
+    write_text(decoded, mut out)
+}

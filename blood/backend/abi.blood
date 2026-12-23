@@ -1,0 +1,29 @@
+namespace aboiteau.backend
+
+/// Copy UTF-8 text into the caller's output buffer. Returns the byte count,
+/// or -1 when the buffer is too small.
+pub fn write_text(text: str, mut out: [u8]) -> i32 {
+    let n = text.len()
+    if n > out.len() { return -1 }
+    for i in 0..n { out[i] = text.byte(i) }
+    n.to_i32()
+}
+
+/// Decode an exported UTF-8 byte slice into text; None for malformed input.
+pub fn read_text(input: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(input)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Decode a JSON document; None when malformed.
+pub fn read_json(input: [u8]) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_bytes<std.json.Value>(input)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Length in UTF-16 code units, matching JavaScript's String.length.
+pub fn utf16_length(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() {
+        if c > 0xFFFF { n += 2 } else { n += 1 }
+    }
+    n
+}

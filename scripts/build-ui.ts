@@ -147,6 +147,7 @@ const builds = await Promise.all(
       format: "esm",
       splitting: false,
       minify: true,
+      publicPath: "/assets/",
       define: { "process.env.NODE_ENV": JSON.stringify("production") },
     })
   )

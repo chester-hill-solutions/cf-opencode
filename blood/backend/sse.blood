@@ -1,0 +1,70 @@
+namespace aboiteau.backend
+
+// Minimal SSE frame parser (src/sse.ts). The caller keeps the remainder between
+// chunks; this function parses every complete frame in the combined text.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseMessage {
+    event: Option<str>
+    data: Option<str>
+    id: Option<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SseParseResult {
+    messages: Vec<SseMessage>
+    rest: str
+}
+
+priv fn find_byte(s: str, needle: u8) -> i64 {
+    for i in 0..s.len() {
+        if s.byte(i) == needle { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn parse_sse(buffer: str, chunk: str) -> SseParseResult {
+    let rest: str = buffer.clone()
+    rest.push(chunk)
+    let messages: Vec<SseMessage> = []
+    loop {
+        let at: Option<u64> = try { .Some(rest.find("\n\n")?) } catch { NotFound {} => .None }
+        let index = match at {
+            .Some(value) => value,
+            .None => break
+        }
+        let frame = rest[0..index].clone()
+        rest = rest[index + 2..rest.len()].clone()
+        let event: Option<str> = .None
+        let data: Option<str> = .None
+        let id: Option<str> = .None
+        for line in frame.split("\n") {
+            if line.len() == 0 { continue }
+            if line.byte(0) == ':' { continue }
+            let colon = find_byte(line, ':')
+            if colon < 0 { continue }
+            let field = line[0..colon.to_u64()]
+            let value_start: u64 = colon.to_u64() + 1
+            let value: str = if value_start < line.len() && line.byte(value_start) == ' ' {
+                line[value_start + 1..line.len()].clone()
+            } else {
+                line[value_start..line.len()].clone()
+            }
+            if field == "event" { event = .Some(value.clone()) }
+            else if field == "data" { data = .Some(value.clone()) }
+            else if field == "id" { id = .Some(value.clone()) }
+        }
+        if event.is_some() || data.is_some() {
+            messages.push(SseMessage { event, data, id })
+        }
+    }
+    SseParseResult { messages, rest }
+}
+
+@export("sse_parse")
+pub fn wasm_sse_parse(buffer: [u8], chunk: [u8], mut out: [u8]) -> i32 {
+    let left = match read_text(buffer) { .Some(t) => t, .None => { return -2 } }
+    let right = match read_text(chunk) { .Some(t) => t, .None => { return -2 } }
+    let result = parse_sse(left, right)
+    write_text(std.json.encode<SseParseResult>(result), mut out)
+}

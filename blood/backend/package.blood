@@ -1,0 +1,6 @@
+Package {
+    name: "aboiteau_backend"
+    version: "0.1.0"
+    entry: "aboiteau.backend.main"
+    ffi: Ffi { symbols: ["*"] }
+}

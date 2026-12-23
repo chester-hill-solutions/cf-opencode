@@ -1,0 +1,106 @@
+namespace aboiteau.backend
+
+priv fn mq(messages: std.json.Value, after: str) -> MessagesQuery {
+    MessagesQuery {
+        messages: messages.clone(),
+        has_after: after.len() > 0,
+        after_id: after.clone(),
+        has_run_started: false,
+        run_started_at: 0.0,
+    }
+}
+
+priv fn mq_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+test "turn start uses a known baseline or the latest user message" {
+    let messages = mq_value(r#"[{"id":"u1","type":"user"},{"id":"a1","type":"assistant"},{"id":"u2","type":"user"},{"id":"a2","type":"assistant"}]"#)
+    assert turn_start_query(mq(messages, "a1")) == 2
+    assert turn_start_query(mq(messages, "missing")) == 3
+    assert turn_start_query(mq(mq_value(r#"[{"id":"u1","type":"user"}]"#), "")) == 1
+    assert turn_start_query(mq(mq_value("[]"), "")) == 0
+    assert turn_start_query(mq(mq_value("null"), "")) == 0
+}
+
+test "latest assistant reply ignores non-text parts and honours the baseline" {
+    let messages = mq_value(r#"[{"id":"u1","type":"user","content":[{"type":"text","text":"one"}]},{"id":"a1","type":"assistant","content":[{"type":"text","text":"old"}],"time":{"created":1,"completed":2}},{"id":"u2","type":"user","content":[{"type":"text","text":"two"}]},{"id":"a2","type":"assistant","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}]"#)
+    assert latest_assistant_reply_value(messages, false, "") == "b\n\nc"
+    assert latest_assistant_reply_value(messages, true, "a1") == "b\n\nc"
+    assert latest_assistant_reply_value(messages, true, "a2") == ""
+    assert latest_assistant_reply_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[{"type":"reasoning","text":"hidden"},{"type":"text","text":"shown"}]}]"#), false, "") == "shown"
+    assert latest_assistant_reply_value(mq_value(r#"[{"type":"user","content":[{"type":"text","text":"hi"}]}]"#), false, "") == ""
+    assert latest_assistant_reply_value(mq_value("[]"), false, "") == ""
+}
+
+test "last turn pair returns the latest user prompt and assembled assistant reply" {
+    let messages = mq_value(r#"[{"type":"user","content":[{"type":"text","text":"one"}]},{"type":"assistant","content":[{"type":"text","text":"a"}]},{"type":"user","content":[{"type":"text","text":"two"}]},{"type":"assistant","content":[{"type":"text","text":"b"}]},{"type":"assistant","content":[{"type":"text","text":"c"}]}]"#)
+    let pair = last_turn_pair_value(messages)
+    assert pair.present && pair.user == "two" && pair.assistant == "b\n\nc"
+    assert !last_turn_pair_value(mq_value(r#"[{"type":"assistant","content":[]}]"#)).present
+    assert !last_turn_pair_value(mq_value(r#"[{"type":"user","content":[{"type":"text","text":"hi"}]}]"#)).present
+}
+
+test "settled means the latest assistant step completed or finished terminally" {
+    assert !is_settled_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[{"type":"text","text":"working"}]}]"#), false, "")
+    assert is_settled_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[],"time":{"created":1,"completed":2}}]"#), false, "")
+    assert is_settled_value(mq_value(r#"[{"type":"assistant","content":[],"finish":"stop"}]"#), false, "")
+    assert !is_settled_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[],"finish":"tool-calls","time":{"created":1,"completed":2}}]"#), false, "")
+    assert is_settled_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[],"finish":"tool-calls","time":{"created":1,"completed":2}},{"type":"assistant","content":[],"finish":"stop","time":{"created":3,"completed":4}}]"#), false, "")
+    assert !is_settled_value(mq_value(r#"[{"type":"user"},{"type":"assistant","time":{"completed":2}},{"type":"user"}]"#), false, "")
+    assert !is_settled_value(mq_value("[]"), false, "")
+    assert !is_settled_value(mq_value(r#"[{"id":"u1","type":"user"},{"id":"a1","type":"assistant","time":{"completed":2}}]"#), true, "a1")
+    assert !is_settled_value(mq_value(r#"[{"id":"u1","type":"user"},{"id":"a1","type":"assistant","time":{"completed":2}}]"#), true, "a1")
+}
+
+test "turn failure reports idle and assistant errors with time scoping" {
+    let idle = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","time":{"created":20},"error":{"type":"provider.no-route","message":"Model unavailable: opencode/deepseek-v4.1-flash"}}]"#), false, "", false, 0.0)
+    assert idle.present && idle.message == "Model unavailable: opencode/deepseek-v4.1-flash" && idle.at_present && idle.at == 20.0
+
+    let plain = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","time":{"created":5},"error":"boom"}]"#), false, "", false, 0.0)
+    assert plain.present && plain.message == "boom"
+
+    let fallback = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","error":{"type":"rate_limited"}}]"#), false, "", false, 0.0)
+    assert fallback.message == "rate_limited"
+    let generic = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","error":{}}]"#), false, "", false, 0.0)
+    assert generic.message == "run failed"
+    let empty_message = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","time":{"created":1},"error":{"message":""}}]"#), false, "", false, 0.0)
+    assert empty_message.message == "run failed"
+
+    let no_error = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"idle","time":{"created":5}}]"#), false, "", false, 0.0)
+    assert !no_error.present
+
+    let old_messages = mq_value(r#"[{"id":"u1","type":"user"},{"id":"a1","type":"assistant"},{"type":"idle","time":{"created":1699999999990},"error":{"message":"stale"}},{"type":"user"}]"#)
+    let stale = turn_failure_value(old_messages, true, "a1", true, 1_700_000_000_000.0)
+    assert !stale.present
+
+    let fresh_messages = mq_value(r#"[{"id":"u1","type":"user"},{"id":"a1","type":"assistant"},{"type":"idle","time":{"created":1700000000010},"error":{"message":"fresh"}},{"type":"user"}]"#)
+    let fresh = turn_failure_value(fresh_messages, true, "a1", true, 1_700_000_000_000.0)
+    assert fresh.present && fresh.message == "fresh"
+
+    let failed_assistant = turn_failure_value(mq_value(r#"[{"type":"user"},{"id":"a-failed","type":"assistant","content":[],"finish":"error","time":{"created":20,"completed":21},"error":{"type":"provider.error","message":"Model unavailable: opencode/deepseek-v4.1-flash"}}]"#), false, "", false, 0.0)
+    assert failed_assistant.present && failed_assistant.message == "Model unavailable: opencode/deepseek-v4.1-flash"
+    assert failed_assistant.at_present && failed_assistant.at == 20.0
+    assert failed_assistant.id_present && failed_assistant.id == "a-failed"
+
+    let clean = turn_failure_value(mq_value(r#"[{"type":"user"},{"type":"assistant","content":[{"type":"text","text":"done"}],"time":{"created":1,"completed":2},"finish":"stop"}]"#), false, "", false, 0.0)
+    assert !clean.present
+
+    let seconds = 1_700_000_005.0
+    let seconds_messages = mq_value(r#"[{"type":"user"},{"type":"idle","time":{"created":1700000005},"error":{"message":"boom"}}]"#)
+    let seconds_result = turn_failure_value(seconds_messages, false, "", true, 1_700_000_000_000.0)
+    assert seconds_result.present && seconds_result.message == "boom" && seconds_result.at == seconds
+
+    assert to_millis(1_700_000_000.0) == 1_700_000_000_000.0
+    assert to_millis(1_700_000_000_000.0) == 1_700_000_000_000.0
+    assert failure_key_text(true, 20.0, "boom") == "20:boom"
+    assert failure_key_text(false, 0.0, "boom") == "unknown:boom"
+}
+
+test "latest tool activity takes the newest bounded timestamp" {
+    let messages = mq_value(r#"[{"type":"user","content":[{"type":"tool","time":{"created":1700000000}}]},{"type":"assistant","content":[{"type":"text","text":"x"},{"type":"tool","time":{"created":1700000000}},{"type":"tool","time":{"created":1699999999,"completed":1700000001}}]}]"#)
+    assert latest_tool_activity_at_value(messages, false, "", 1_700_000_010_000.0) == 1_700_000_001_000.0
+    assert std.f64.is_nan(latest_tool_activity_at_value(mq_value(r#"[{"type":"assistant","content":[{"type":"tool","time":{"created":100}}]}]"#), false, "", 1_700_000_010_000.0))
+    assert std.f64.is_nan(latest_tool_activity_at_value(mq_value(r#"[{"type":"assistant","content":[{"type":"tool","time":{"created":1700000400000}}]}]"#), false, "", 1_700_000_000_000.0))
+    assert latest_tool_activity_at_value(mq_value(r#"[{"type":"assistant","content":[{"type":"tool","time":{"created":1700000000}}]}]"#), false, "", 1_700_000_010_000.0) == 1_700_000_000_000.0
+}
