@@ -717,4 +717,9 @@ export const workBackend = {
       wasm.provider_normalize_request(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  providerSerializeReply<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.provider_serialize_reply(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

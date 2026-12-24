@@ -1,0 +1,553 @@
+namespace aboiteau.backend
+
+// Pure provider reply construction from src/provider-channel/protocol-replies.ts.
+//
+// ABI export:
+//   provider_serialize_reply(input, out)
+//     {"record": ProviderRecord, "streaming": bool}
+//     -> {"kind":"error","status":n,"code":str,"message":str}
+//        | {"kind":"json","body":object}
+//        | {"kind":"stream","text":str}
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+priv fn pr_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn pr_string(document: std.json.Value, key: str) -> Option<str> {
+    match pr_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn pr_number(value: std.json.Value, key: str) -> Option<f64> {
+    match pr_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn pr_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match pr_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn pr_num_value(number: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(number) } }
+}
+
+priv fn pr_str_value(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn pr_bool_value(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn pr_array(items: Vec<std.json.Value>) -> std.json.Value {
+    let buffer: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { buffer.push(items[i].clone()) }
+    .List { items: buffer }
+}
+
+priv fn pr_error_descriptor(status: f64, code: str, message: str) -> str {
+    "{\"kind\":\"error\",\"status\":${js_number_to_string(status)},\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}"
+}
+
+priv fn pr_json_descriptor(body: std.json.Value) -> str {
+    "{\"kind\":\"json\",\"body\":${std.json.encode<std.json.Value>(body)}}"
+}
+
+priv fn pr_stream_descriptor(text: str) -> str {
+    "{\"kind\":\"stream\",\"text\":${std.json.encode<str>(text)}}"
+}
+
+priv fn pr_result(record: std.json.Value) -> Option<std.json.Value> {
+    match pr_field(record, "result") {
+        .Some(.Object { .. }) => pr_field(record, "result"),
+        _ => .None,
+    }
+}
+
+priv fn pr_result_field(result: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match result {
+        .Some(doc) => pr_field(doc, key),
+        .None => .None,
+    }
+}
+
+priv fn pr_content_value(result: Option<std.json.Value>) -> std.json.Value {
+    match pr_result_field(result, "content") {
+        .Some(.Str { value }) => .Str { value },
+        .Some(.Null) => .Null,
+        .Some(_) => .Null,
+        .None => .Null,
+    }
+}
+
+priv fn pr_finish_reason(result: Option<std.json.Value>) -> str {
+    match pr_result_field(result, "finishReason") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+}
+
+priv fn pr_tool_calls(result: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    match pr_result_field(result, "toolCalls") {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn pr_call_function(call: std.json.Value) -> std.json.Value {
+    match pr_field(call, "function") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+priv fn pr_call_id(call: std.json.Value) -> str {
+    pr_string(call, "id") ?? ""
+}
+
+priv fn pr_call_type(call: std.json.Value) -> str {
+    pr_string(call, "type") ?? "function"
+}
+
+priv fn pr_call_name(call: std.json.Value) -> str {
+    pr_string(pr_call_function(call), "name") ?? ""
+}
+
+priv fn pr_call_args(call: std.json.Value) -> str {
+    pr_string(pr_call_function(call), "arguments") ?? ""
+}
+
+priv fn pr_chat_message(record: std.json.Value, result: Option<std.json.Value>) -> std.json.Value {
+    let message = std.json.object()
+    message.push("role", .Str { value: "assistant" })
+    message.push("content", pr_content_value(result))
+    match pr_tool_calls(result) {
+        .Some(calls) => {
+            let tool_list: Vec<std.json.Value> = []
+            for i in 0..calls.len() {
+                tool_list.push(std.json.Value.parse(std.json.encode<std.json.Value>(calls[i])) ?? .Null)
+            }
+            message.push("tool_calls", pr_array(tool_list))
+        },
+        .None => {}
+    }
+    message.push("refusal", .Null)
+    message.finish()
+}
+
+priv fn pr_chat_json_body(record: std.json.Value, result: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", .Str { value: pr_string(record, "id") ?? "" })
+    o.push("model", .Str { value: pr_string(record, "alias") ?? "" })
+    o.push("created", pr_num_value(pr_number(record, "created") ?? 0.0))
+    o.push("object", .Str { value: "chat.completion" })
+    let message = pr_chat_message(record, result)
+    let choice = std.json.object()
+    choice.push("index", pr_num_value(0.0))
+    choice.push("message", message)
+    choice.push("finish_reason", .Str { value: pr_finish_reason(result) })
+    let choices: Vec<std.json.Value> = [choice.finish()]
+    o.push("choices", pr_array(choices))
+    match pr_result_field(result, "usage") {
+        .Some(usage) => o.push("usage", usage),
+        .None => {}
+    }
+    o.finish()
+}
+
+priv fn pr_chat_chunk(record: std.json.Value, choices: Vec<std.json.Value>, include_usage: bool, tokens: Option<std.json.Value>) -> str {
+    let o = std.json.object()
+    o.push("id", .Str { value: pr_string(record, "id") ?? "" })
+    o.push("model", .Str { value: pr_string(record, "alias") ?? "" })
+    o.push("created", pr_num_value(pr_number(record, "created") ?? 0.0))
+    o.push("object", .Str { value: "chat.completion.chunk" })
+    o.push("choices", pr_array(choices))
+    if include_usage {
+        match tokens {
+            .Some(v) => o.push("usage", v),
+            .None => o.push("usage", .Null)
+        }
+    }
+    "data: ${std.json.encode<std.json.Value>(o.finish())}\n\n"
+}
+
+priv fn pr_chat_stream_text(record: std.json.Value, result: Option<std.json.Value>, include_usage: bool) -> str {
+    let delta = std.json.object()
+    delta.push("role", .Str { value: "assistant" })
+    delta.push("content", pr_content_value(result))
+    match pr_tool_calls(result) {
+        .Some(calls) => {
+            let mapped: Vec<std.json.Value> = []
+            for i in 0..calls.len() {
+                let call = calls[i]
+                let item = std.json.object()
+                item.push("id", .Str { value: pr_call_id(call) })
+                item.push("type", .Str { value: pr_call_type(call) })
+                item.push("function", pr_call_function(call))
+                item.push("index", pr_num_value(i.to_f64()))
+                mapped.push(item.finish())
+            }
+            delta.push("tool_calls", pr_array(mapped))
+        },
+        .None => {}
+    }
+    let delta_value = delta.finish()
+    let empty_delta = std.json.object().finish()
+    let choice1 = std.json.object()
+    choice1.push("index", pr_num_value(0.0))
+    choice1.push("delta", delta_value)
+    choice1.push("finish_reason", .Null)
+    let choice2 = std.json.object()
+    choice2.push("index", pr_num_value(0.0))
+    choice2.push("delta", empty_delta)
+    choice2.push("finish_reason", .Str { value: pr_finish_reason(result) })
+    let text: str = pr_chat_chunk(record, [choice1.finish()], include_usage, .None)
+    text.push(pr_chat_chunk(record, [choice2.finish()], include_usage, .None))
+    match pr_result_field(result, "usage") {
+        .Some(usage) => {
+            if include_usage && json_truthy(usage) {
+                text.push(pr_chat_chunk(record, [], include_usage, .Some(usage)))
+            }
+        },
+        .None => {}
+    }
+    text.push("data: [DONE]\n\n")
+    text
+}
+
+priv fn pr_output_text_part(text: str) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str { value: "output_text" })
+    part.push("text", .Str { value: text.clone() })
+    part.push("annotations", pr_array([]))
+    part.push("logprobs", pr_array([]))
+    part.finish()
+}
+
+priv fn pr_response_output(record: std.json.Value, result: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let id = pr_string(record, "id") ?? ""
+    let status = pr_string(record, "status") ?? ""
+    let calls: Vec<std.json.Value> = []
+    match pr_tool_calls(result) {
+        .Some(items) => {
+            for i in 0..items.len() {
+                let call = items[i]
+                let item = std.json.object()
+                item.push("type", .Str { value: "function_call" })
+                item.push("id", .Str { value: "fc_${id}_${i}" })
+                item.push("call_id", .Str { value: pr_call_id(call) })
+                item.push("status", .Str { value: status.clone() })
+                item.push("name", .Str { value: pr_call_name(call) })
+                item.push("arguments", .Str { value: pr_call_args(call) })
+                calls.push(item.finish())
+            }
+        },
+        .None => {}
+    }
+    let content_is_string = match pr_result_field(result, "content") {
+        .Some(.Str { .. }) => true,
+        _ => false
+    }
+    if !content_is_string { return calls }
+    let text = match pr_result_field(result, "content") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+    let output: Vec<std.json.Value> = []
+    let message = std.json.object()
+    message.push("type", .Str { value: "message" })
+    message.push("id", .Str { value: "msg_${id}" })
+    message.push("status", .Str { value: status.clone() })
+    message.push("role", .Str { value: "assistant" })
+    let content_parts: Vec<std.json.Value> = [pr_output_text_part(text)]
+    message.push("content", pr_array(content_parts))
+    output.push(message.finish())
+    for i in 0..calls.len() { output.push(calls[i].clone()) }
+    output
+}
+
+priv fn pr_response_body(record: std.json.Value, result: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    let id = pr_string(record, "id") ?? ""
+    let alias = pr_string(record, "alias") ?? ""
+    let status = pr_string(record, "status") ?? ""
+    let background = pr_bool(record, "background") ?? false
+    let store = pr_bool(record, "store") ?? false
+    o.push("id", .Str { value: id })
+    o.push("object", .Str { value: "response" })
+    o.push("created_at", pr_num_value(pr_number(record, "created") ?? 0.0))
+    o.push("model", .Str { value: alias })
+    o.push("status", .Str { value: status.clone() })
+    o.push("background", pr_bool_value(background))
+    o.push("store", pr_bool_value(store))
+    o.push("output", pr_array(pr_response_output(record, result)))
+    match pr_field(record, "error") {
+        .Some(error) => o.push("error", error),
+        .None => o.push("error", .Null)
+    }
+    if status == "incomplete" {
+        let reason = if pr_finish_reason(result) == "content_filter" { "content_filter" } else { "max_output_tokens" }
+        let incomplete = std.json.object()
+        incomplete.push("reason", .Str { value: reason })
+        o.push("incomplete_details", incomplete.finish())
+    } else {
+        o.push("incomplete_details", .Null)
+    }
+    let usage_value: std.json.Value = match pr_result_field(result, "usage") {
+        .Some(usage) => if json_truthy(usage) && usage.is_object() {
+            let mapped = std.json.object()
+            mapped.push("input_tokens", pr_num_value(pr_number(usage, "prompt_tokens") ?? 0.0))
+            mapped.push("output_tokens", pr_num_value(pr_number(usage, "completion_tokens") ?? 0.0))
+            mapped.push("total_tokens", pr_num_value(pr_number(usage, "total_tokens") ?? 0.0))
+            mapped.finish()
+        } else { .Null },
+        .None => .Null
+    }
+    o.push("usage", usage_value)
+    o.finish()
+}
+
+priv fn pr_emit(mut frames: Vec<str>, event_type: str, data: std.json.Value) -> bool {
+    let frame = std.json.object()
+    frame.push("type", .Str { value: event_type.clone() })
+    frame.push("sequence_number", pr_num_value(frames.len().to_f64()))
+    match data {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                frame.push(keys[i], values[i])
+            }
+        },
+        _ => { return false }
+    }
+    let payload = "event: ${event_type}\ndata: ${std.json.encode<std.json.Value>(frame.finish())}\n\n"
+    frames.push(payload)
+    true
+}
+
+priv fn pr_item_base_message(id: str, status: str, text: str) -> std.json.Value {
+    let message = std.json.object()
+    message.push("type", .Str { value: "message" })
+    message.push("id", .Str { value: "msg_${id}" })
+    message.push("status", .Str { value: status.clone() })
+    message.push("role", .Str { value: "assistant" })
+    let parts: Vec<std.json.Value> = [pr_output_text_part(text)]
+    message.push("content", pr_array(parts))
+    message.finish()
+}
+
+priv fn pr_emit_message_events(mut frames: Vec<str>, id: str, status: str, text: str, output_index: u64, emit: bool) -> bool {
+    let base = pr_item_base_message(id, status, text)
+    // Build added item with in_progress and empty content.
+    let added = std.json.object()
+    added.push("type", .Str { value: "message" })
+    added.push("id", .Str { value: "msg_${id}" })
+    added.push("status", .Str { value: "in_progress" })
+    added.push("role", .Str { value: "assistant" })
+    added.push("content", pr_array([]))
+    let d_added = std.json.object()
+    d_added.push("output_index", pr_num_value(output_index.to_f64()))
+    d_added.push("item", added.finish())
+    if !pr_emit(mut frames, "response.output_item.added", d_added.finish()) { return false }
+
+    let part = pr_output_text_part(text)
+    let empty_part = std.json.object()
+    empty_part.push("type", .Str { value: "output_text" })
+    empty_part.push("text", .Str { value: "" })
+    empty_part.push("annotations", pr_array([]))
+    empty_part.push("logprobs", pr_array([]))
+    let d_part_added = std.json.object()
+    d_part_added.push("output_index", pr_num_value(output_index.to_f64()))
+    d_part_added.push("item_id", .Str { value: "msg_${id}" })
+    d_part_added.push("content_index", pr_num_value(0.0))
+    d_part_added.push("part", empty_part.finish())
+    if !pr_emit(mut frames, "response.content_part.added", d_part_added.finish()) { return false }
+
+    let d_delta = std.json.object()
+    d_delta.push("output_index", pr_num_value(output_index.to_f64()))
+    d_delta.push("item_id", .Str { value: "msg_${id}" })
+    d_delta.push("content_index", pr_num_value(0.0))
+    d_delta.push("delta", .Str { value: text.clone() })
+    d_delta.push("logprobs", pr_array([]))
+    if !pr_emit(mut frames, "response.output_text.delta", d_delta.finish()) { return false }
+
+    let d_done = std.json.object()
+    d_done.push("output_index", pr_num_value(output_index.to_f64()))
+    d_done.push("item_id", .Str { value: "msg_${id}" })
+    d_done.push("content_index", pr_num_value(0.0))
+    d_done.push("text", .Str { value: text.clone() })
+    d_done.push("logprobs", pr_array([]))
+    if !pr_emit(mut frames, "response.output_text.done", d_done.finish()) { return false }
+
+    let d_part_done = std.json.object()
+    d_part_done.push("output_index", pr_num_value(output_index.to_f64()))
+    d_part_done.push("item_id", .Str { value: "msg_${id}" })
+    d_part_done.push("content_index", pr_num_value(0.0))
+    d_part_done.push("part", part)
+    if !pr_emit(mut frames, "response.content_part.done", d_part_done.finish()) { return false }
+
+    let d_item_done = std.json.object()
+    d_item_done.push("output_index", pr_num_value(output_index.to_f64()))
+    d_item_done.push("item", base)
+    pr_emit(mut frames, "response.output_item.done", d_item_done.finish())
+}
+
+priv fn pr_emit_call_events(mut frames: Vec<str>, id: str, parts: [str; 4], output_index: u64) -> bool {
+    let status = parts[0].clone()
+    let call_id = parts[1].clone()
+    let name = parts[2].clone()
+    let arguments = parts[3].clone()
+    let base = std.json.object()
+    base.push("type", .Str { value: "function_call" })
+    base.push("id", .Str { value: "fc_${id}" })
+    base.push("call_id", .Str { value: call_id.clone() })
+    base.push("status", .Str { value: status })
+    base.push("name", .Str { value: name.clone() })
+    base.push("arguments", .Str { value: arguments.clone() })
+    let base = base.finish()
+    let added = std.json.object()
+    added.push("type", .Str { value: "function_call" })
+    added.push("id", .Str { value: "fc_${id}" })
+    added.push("call_id", .Str { value: call_id.clone() })
+    added.push("status", .Str { value: "in_progress" })
+    added.push("name", .Str { value: name.clone() })
+    added.push("arguments", .Str { value: "" })
+    let d_added = std.json.object()
+    d_added.push("output_index", pr_num_value(output_index.to_f64()))
+    d_added.push("item", added.finish())
+    if !pr_emit(mut frames, "response.output_item.added", d_added.finish()) { return false }
+
+    let d_delta = std.json.object()
+    d_delta.push("output_index", pr_num_value(output_index.to_f64()))
+    d_delta.push("item_id", .Str { value: "fc_${id}" })
+    d_delta.push("delta", .Str { value: arguments.clone() })
+    if !pr_emit(mut frames, "response.function_call_arguments.delta", d_delta.finish()) { return false }
+
+    let d_done = std.json.object()
+    d_done.push("output_index", pr_num_value(output_index.to_f64()))
+    d_done.push("item_id", .Str { value: "fc_${id}" })
+    d_done.push("name", .Str { value: name.clone() })
+    d_done.push("arguments", .Str { value: arguments.clone() })
+    if !pr_emit(mut frames, "response.function_call_arguments.done", d_done.finish()) { return false }
+
+    let d_item_done = std.json.object()
+    d_item_done.push("output_index", pr_num_value(output_index.to_f64()))
+    d_item_done.push("item", base)
+    pr_emit(mut frames, "response.output_item.done", d_item_done.finish())
+}
+
+priv fn pr_response_stream_text(record: std.json.Value, response: std.json.Value, result: Option<std.json.Value>) -> str {
+    let frames: Vec<str> = []
+    let status = pr_string(record, "status") ?? ""
+    let id = pr_string(record, "id") ?? ""
+    let start = std.json.object()
+    start.push("id", .Str { value: id.clone() })
+    start.push("object", .Str { value: "response" })
+    start.push("created_at", pr_num_value(pr_number(record, "created") ?? 0.0))
+    start.push("model", .Str { value: pr_string(record, "alias") ?? "" })
+    start.push("status", .Str { value: "in_progress" })
+    start.push("background", pr_bool_value(pr_bool(record, "background") ?? false))
+    start.push("store", pr_bool_value(pr_bool(record, "store") ?? false))
+    start.push("output", pr_array([]))
+    start.push("error", .Null)
+    start.push("incomplete_details", .Null)
+    start.push("usage", .Null)
+    let start_value = start.finish()
+    let d_created = std.json.object()
+    d_created.push("response", start_value)
+    pr_emit(mut frames, "response.created", d_created.finish())
+    let d_progress = std.json.object()
+    d_progress.push("response", start_value)
+    pr_emit(mut frames, "response.in_progress", d_progress.finish())
+
+    let content_is_string = match pr_result_field(result, "content") {
+        .Some(.Str { .. }) => true,
+        _ => false
+    }
+    if content_is_string {
+        let text = match pr_result_field(result, "content") {
+            .Some(.Str { value }) => value,
+            _ => ""
+        }
+        pr_emit_message_events(mut frames, id, status, text, 0, true)
+    }
+    let output_offset = if content_is_string { 1u64 } else { 0u64 }
+    match pr_tool_calls(result) {
+        .Some(items) => {
+            for i in 0..items.len() {
+                let call = items[i]
+                let call_name = pr_call_name(call)
+                let call_args = pr_call_args(call)
+                let call_id = pr_call_id(call)
+                pr_emit_call_events(mut frames, "${id}_${i}", [status.clone(), call_id, call_name, call_args], output_offset + i)
+            }
+        },
+        .None => {}
+    }
+    let d_final = std.json.object()
+    d_final.push("response", response)
+    pr_emit(mut frames, "response.${status}", d_final.finish())
+
+    std.text.join(frames, "")
+}
+
+pub fn provider_serialize_reply_value(document: std.json.Value) -> Option<str> {
+    let record = match pr_field(document, "record") { .Some(v) => v, .None => { return .None } }
+    if !record.is_object() { return .None }
+    let streaming = match pr_bool(document, "streaming") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let kind = pr_string(record, "kind") ?? ""
+    let status = pr_string(record, "status") ?? ""
+    let is_chat = kind == "chat"
+    if (status == "in_progress" || status == "queued") && (streaming || is_chat) {
+        return .Some(pr_error_descriptor(409.0, "request_in_progress", "This request is still running."))
+    }
+    if status == "cancelled" && (streaming || is_chat) {
+        return .Some(pr_error_descriptor(409.0, "request_cancelled", "This request was cancelled."))
+    }
+    let result = pr_result(record)
+    if is_chat {
+        let has_result = match result { .Some(_) => status != "failed", .None => false }
+        if !has_result {
+            return .Some(pr_error_descriptor(502.0, "generation_failed", "The request failed."))
+        }
+        let include_usage = pr_bool(record, "includeUsage") ?? false
+        if streaming {
+            let text = pr_chat_stream_text(record, result, include_usage)
+            return .Some(pr_stream_descriptor(text))
+        }
+        return .Some(pr_json_descriptor(pr_chat_json_body(record, result)))
+    }
+    let body = pr_response_body(record, result)
+    if streaming {
+        let text = pr_response_stream_text(record, body, result)
+        return .Some(pr_stream_descriptor(text))
+    }
+    .Some(pr_json_descriptor(body))
+}
+
+pub fn provider_serialize_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match provider_serialize_reply_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("provider_serialize_reply")
+pub fn wasm_provider_serialize_reply(input: [u8], mut out: [u8]) -> i32 {
+    provider_serialize_reply_abi(input, mut out)
+}
