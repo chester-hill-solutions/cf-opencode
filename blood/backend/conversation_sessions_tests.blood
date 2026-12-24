@@ -1,0 +1,77 @@
+namespace aboiteau.backend
+
+priv fn cses_test_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = if kind == "parse" { conversation_session_parse_model_ref_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { conversation_session_model_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "matches" { conversation_session_model_matches_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "listed" { conversation_session_model_listed_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "title" { conversation_session_title_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notfound" { conversation_session_not_found_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "baseline" { conversation_session_baseline_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retention" { conversation_session_retention_ok_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reset" { conversation_session_reset_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation_sessions parses model refs and plans model application" {
+    assert cses_test_out("parse", r#"{"ref":"p/id"}"#) == r#"{"providerID":"p","id":"id"}"#
+    assert cses_test_out("parse", r#"{"ref":"p/id#high"}"#) == r#"{"providerID":"p","id":"id","variant":"high"}"#
+    assert cses_test_out("parse", r#"{"ref":"openrouter/anthropic/claude-x#high#ignored"}"#) == r#"{"providerID":"openrouter","id":"anthropic/claude-x","variant":"high"}"#
+    assert cses_test_out("parse", r#"{"ref":"p/id#"}"#) == r#"{"providerID":"p","id":"id"}"#
+    assert cses_test_out("parse", r#"{"ref":"p//"}"#) == r#"{"providerID":"p","id":"/"}"#
+    assert cses_test_out("parse", r#"{"ref":"p/"}"#) == "null"
+    assert cses_test_out("parse", r#"{"ref":"/id"}"#) == "null"
+    assert cses_test_out("parse", r#"{"ref":"p"}"#) == "null"
+    assert cses_test_out("parse", r#"{"ref":""}"#) == "null"
+    assert cses_test_out("parse", r#"{"ref":null}"#) == "null"
+    assert cses_test_out("plan", r#"{"model":"p/id"}"#) == r#"{"kind":"switch","model":{"providerID":"p","id":"id"}}"#
+    assert cses_test_out("plan", r#"{"model":"p/id#high"}"#) == r#"{"kind":"requested","ref":"p/id#high"}"#
+    assert cses_test_out("plan", r#"{"model":"p/id#"}"#) == r#"{"kind":"switch","model":{"providerID":"p","id":"id"}}"#
+    assert cses_test_out("plan", r#"{"model":"bad"}"#) == r#"{"kind":"none"}"#
+    assert cses_test_out("plan", r#"{"model":null}"#) == r#"{"kind":"none"}"#
+}
+
+test "conversation_sessions matches and validates listed models" {
+    assert cses_test_out("matches", r#"{"actual":{"providerID":"p","id":"m"},"requested":{"providerID":"p","id":"m"}}"#) == "true"
+    assert cses_test_out("matches", r#"{"actual":{"providerID":"p","id":"m","variant":"high"},"requested":{"providerID":"p","id":"m","variant":"high"}}"#) == "true"
+    assert cses_test_out("matches", r#"{"actual":{"providerID":"p","id":"m","variant":"low"},"requested":{"providerID":"p","id":"m","variant":"high"}}"#) == "false"
+    assert cses_test_out("matches", r#"{"actual":{"providerID":"p","id":"m"},"requested":{"providerID":"p","id":"m","variant":"high"}}"#) == "false"
+    assert cses_test_out("matches", r#"{"actual":{"providerID":"p","id":"m","variant":"low"},"requested":{"providerID":"p","id":"m"}}"#) == "true"
+    assert cses_test_out("matches", r#"{"actual":null,"requested":{"providerID":"p","id":"m"}}"#) == "false"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m"},"models":[{"providerID":"p","id":"m","enabled":true,"type":"chat"}]}"#) == "true"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m"},"models":[{"providerID":"p","id":"m","enabled":false}]}"#) == "false"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m"},"models":[{"providerID":"p","id":"m","enabled":true,"type":"embedding"}]}"#) == "false"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m"},"models":[{"providerID":"p","id":"m","enabled":true,"type":""}]}"#) == "true"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m","variant":"high"},"models":[{"providerID":"p","id":"m","enabled":true,"variants":[{"id":"low"}]}]}"#) == "false"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m","variant":"high"},"models":[{"providerID":"p","id":"m","enabled":true,"variants":[{"id":"low"},{"id":"high"}]}]}"#) == "true"
+    assert cses_test_out("listed", r#"{"model":{"providerID":"p","id":"m"},"models":[{"providerID":"p","id":"m","enabled":false},{"providerID":"p","id":"m","enabled":true}]}"#) == "false"
+}
+
+test "conversation_sessions normalizes titles and finds baselines" {
+    assert cses_test_out("title", r#"{"text":"  hello \t world\n"}"#) == r#"" hello world ""#
+    assert conversation_session_title_value("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀") == r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d""#
+    assert conversation_session_title_value("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") == r#""bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#
+    assert cses_test_out("baseline", r#"{"messages":[{"id":"u1","type":"user"},{"id":"a1","type":"assistant"},{"id":"u2","type":"user"},{"id":"a2","type":"assistant"},{"id":"u3","type":"user"}]}"#) == r#"{"kind":"ok","id":"a2"}"#
+    assert cses_test_out("baseline", r#"{"messages":[{"id":"a1","type":"assistant"},{"id":"","type":"assistant"},null,{"id":"u1","type":"user"}]}"#) == r#"{"kind":"ok","id":"a1"}"#
+    assert cses_test_out("baseline", r#"{"messages":[]}"#) == r#"{"kind":"ok","id":null}"#
+    assert cses_test_out("baseline", r#"{"messages":{"id":"a1"}}"#) == r#"{"kind":"invalid"}"#
+}
+
+test "conversation_sessions classifies use errors, retention and reset patches" {
+    assert cses_test_out("notfound", r#"{"isError":true,"name":"SessionNotFoundError","hasSessionID":true,"sessionID":"ses_1","target":"ses_1"}"#) == "true"
+    assert cses_test_out("notfound", r#"{"isError":true,"name":"SessionNotFoundError","hasSessionID":true,"sessionID":"ses_2","target":"ses_1"}"#) == "false"
+    assert cses_test_out("notfound", r#"{"isError":true,"name":"SessionNotFoundError","hasSessionID":false,"sessionID":"ses_1","target":"ses_1"}"#) == "false"
+    assert cses_test_out("notfound", r#"{"isError":false,"name":"SessionNotFoundError","hasSessionID":true,"sessionID":"ses_1","target":"ses_1"}"#) == "false"
+    assert cses_test_out("notfound", r#"{"isError":true,"name":"Error","hasSessionID":true,"sessionID":"ses_1","target":"ses_1"}"#) == "false"
+    assert cses_test_out("retention", r#"{"eventPersistence":true,"generation":"g1","eventPersistenceGeneration":"g1"}"#) == "true"
+    assert cses_test_out("retention", r#"{"eventPersistence":false,"generation":"g1","eventPersistenceGeneration":"g1"}"#) == "false"
+    assert cses_test_out("retention", r#"{"eventPersistence":true,"generation":"","eventPersistenceGeneration":""}"#) == "false"
+    assert cses_test_out("retention", r#"{"eventPersistence":true,"generation":"g1","eventPersistenceGeneration":"g2"}"#) == "false"
+    assert cses_test_out("reset", r#"{"sessionID":null}"#) == r#"{"reset":false,"ops":[]}"#
+    let reset = cses_test_out("reset", r#"{"sessionID":"ses_old"}"#)
+    assert reset.contains(r#"{"key":"pending","value":{},"clear":false},{"key":"permissionNotifications","value":null,"clear":true},{"key":"announcedForms","value":[],"clear":false},"#)
+    assert reset.contains(r#"{"key":"usageExecution","value":null,"clear":true},{"key":"usageError","value":null,"clear":true}]}"#)
+}

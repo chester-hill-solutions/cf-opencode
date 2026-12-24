@@ -454,6 +454,15 @@ export interface BloodExports {
   usage_replay_plan(input: number, length: number, out: number, outLength: number): number
   usage_cursor_decision(input: number, length: number, out: number, outLength: number): number
   usage_terminal_proof(input: number, length: number, out: number, outLength: number): number
+  conversation_session_parse_model_ref(input: number, length: number, out: number, outLength: number): number
+  conversation_session_model_plan(input: number, length: number, out: number, outLength: number): number
+  conversation_session_model_matches(input: number, length: number, out: number, outLength: number): number
+  conversation_session_model_listed(input: number, length: number, out: number, outLength: number): number
+  conversation_session_title(input: number, length: number, out: number, outLength: number): number
+  conversation_session_not_found(input: number, length: number, out: number, outLength: number): number
+  conversation_session_baseline(input: number, length: number, out: number, outLength: number): number
+  conversation_session_retention_ok(input: number, length: number, out: number, outLength: number): number
+  conversation_session_reset(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

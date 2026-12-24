@@ -169,6 +169,8 @@ listed decisions are resolved inside Blood.
 | `src/settings-usage-ledger.ts` | `settings_usage_ledger.blood` | usage-date validation, high-water/aggregate/coverage math, source keys, receipt/coverage/update conflict rules, amount predicates and cutover snapshot rows/blockers/legacy rows/hold assembly | storage transactions, bounded list scans, hashing, Zod/Response glue and snapshot ID canonicalization |
 | `src/objective-mailbox.ts` | `objective_mailbox.blood` | receipt classification, access clock/expiry decisions, accept/deliver/incorporate state transitions and conflict ordering | zod schemas, scope equality, digest hashing, authorizer calls and DO transactions |
 | `src/conversation/usage.ts` | `conversation_usage.blood` | execution terminal classification, replay plan/cursor math and terminal proof fencing | OpenCode log streaming, store persistence, settings ledger HTTP, hashing and error classes |
+| `src/env.ts` | `conversation_sessions.blood` | model-reference parsing (`parseModelRef`) | environment constants and Worker/Container bindings |
+| `src/conversation/sessions.ts` | `conversation_sessions.blood` | model plan/match/listing checks, title normalization, session lookup error classification, retention gate, baseline lookup and reset projection | OpenCode HTTP calls, store patches, runtime leases, logging and error classes |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 
@@ -217,11 +219,11 @@ transports. Relative to the open tickets:
   requires brokering credentials and removing strict-mode fallbacks.
 - **#459 / #695 / #802 / #458 / #487 / #803** — usage-ledger conflict/aggregation
   rules, conversation-usage replay decisions, ledger cutover snapshot
-  assembly, objective mailbox operations, agent-name quota, scheduler
-  job/observation policy, provider request normalization and reply/stream
-  construction now run in Blood alongside accounting and reservations; the next
-  ticket-aligned pure module is the remaining conversation session lifecycle
-  decisions.
+  assembly, conversation session lifecycle decisions, objective mailbox
+  operations, agent-name quota, scheduler job/observation policy, provider
+  request normalization and reply/stream construction now run in Blood alongside
+  accounting and reservations; the next ticket-aligned pure module is
+  conversation cleanup-usage decisions.
 
 ## Build and test
 
@@ -247,8 +249,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4471688 bytes -> blood/backend/aboiteau_backend.wasm (sha256 52c3110dd2d1c821846881e3c70c09c82b2a37aeb03beee41d28677836f9e0da)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=561 executed=7 passed=561 failed=0 skipped=0 refused=0 cached=554` (exit 0)
+- `bun run build:blood` — `built 4432572 bytes -> blood/backend/aboiteau_backend.wasm (sha256 7327c0a792c5b053e1d445c097a26f84a05fc06867471a075e8d834ef969f332)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=565 executed=6 passed=565 failed=0 skipped=0 refused=0 cached=559` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -257,8 +259,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 104 domain modules, 166 `.blood` sources, 61 `*_tests.blood` suites,
-447 `@export` wrappers, 561 Blood tests and 55,765 lines of Blood.
+Blood backend totals: 105 domain modules, 168 `.blood` sources, 62 `*_tests.blood` suites,
+456 `@export` wrappers, 565 Blood tests and 56,293 lines of Blood.
 
 ## Performance
 
@@ -665,10 +667,28 @@ Row filtering/normalization, blocker and legacy-row projection, and reservation
 hold validation/assembly now run in Blood; storage scans, canonical snapshot
 hash input and SHA-256 stay in TypeScript.
 
+### Wave added on 2026-12-24 (conversation session lifecycle decisions)
+
+Warmed same-process comparison against the original TypeScript from
+`git archive HEAD`; returned sessions, titles, model calls, state patches and
+created-session calls matched exactly.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `parseModelRef` | 0.202 us | 1.530 us | 7.57x |
+| `ConversationSessions.ensure` (new session) | 3.839 us | 4.732 us | 1.23x |
+| `ConversationSessions.ensure` (reused session) | 1.500 us | 2.425 us | 1.62x |
+
+Model planning/validation, title normalization, session lookup classification,
+retention gating, baseline selection and replacement reset projection now run in
+Blood; OpenCode HTTP calls, storage patches and logging stay in TypeScript. The
+largest relative regression is the tiny model-reference parser (about 1.3 us
+added per call); full `ensure` paths stay under 5 us with mocks.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,471,688 bytes raw, 1,460,818 bytes gzip.
-- Fresh-process import + instantiation: about 40 ms warm (5 runs; 39–42 ms after a 79 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,432,572 bytes raw, 1,336,335 bytes gzip.
+- Fresh-process import + instantiation: about 40 ms warm (5 runs; 39–40 ms after a 73 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

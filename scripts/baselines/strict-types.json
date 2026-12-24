@@ -6,7 +6,6 @@
     "tsconfig.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,
-    "tsconfig.json:src/env.ts:TS18048:'modelPart' is possibly 'undefined'.": 4,
     "tsconfig.json:src/index.ts:TS18048:'checks.apiToken' is possibly 'undefined'.": 1,
     "tsconfig.json:src/index.ts:TS18048:'checks.vault' is possibly 'undefined'.": 1,
     "tsconfig.json:src/settings-do.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 1,
@@ -42,7 +41,6 @@
     "tsconfig.worker-tests.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "tsconfig.worker-tests.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,
-    "tsconfig.worker-tests.json:src/env.ts:TS18048:'modelPart' is possibly 'undefined'.": 4,
     "tsconfig.worker-tests.json:src/index.ts:TS18048:'checks.apiToken' is possibly 'undefined'.": 1,
     "tsconfig.worker-tests.json:src/index.ts:TS18048:'checks.vault' is possibly 'undefined'.": 1,
     "tsconfig.worker-tests.json:src/settings-do.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 1,
@@ -76,7 +74,6 @@
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/event-stream.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/jobs.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'LifecycleCapability<object>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/conversation/scheduler.ts:TS7030:Not all code paths return a value.": 1,
-    "scripts/native-storage-qualification/tsconfig.json:src/env.ts:TS18048:'modelPart' is possibly 'undefined'.": 4,
     "scripts/native-storage-qualification/tsconfig.json:src/settings-do.ts:TS4114:This member must have an 'override' modifier because it overrides a member in the base class 'DurableObject<Env, {}>'.": 1,
     "scripts/native-storage-qualification/tsconfig.json:src/slack-images.ts:TS18048:'file' is possibly 'undefined'.": 5,
     "scripts/native-storage-qualification/tsconfig.json:src/slack-images.ts:TS2345:Argument of type 'SlackFile | undefined' is not assignable to parameter of type 'SlackFile'.   Type 'undefined' is not assignable to type 'SlackFile'.": 1

@@ -744,4 +744,49 @@ export const turnsBackend = {
     jsonForBlood({ authorization, apiToken, mcpToken }))
     return JSON.parse(raw) === true
   },
+  conversationSessionParseModelRef<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_parse_model_ref(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  conversationSessionModelPlan<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_model_plan(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  conversationSessionModelMatches(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_model_matches(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  conversationSessionModelListed(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_model_listed(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  conversationSessionTitle<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_title(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  conversationSessionNotFound(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_not_found(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  conversationSessionBaseline<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_baseline(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  conversationSessionRetentionOk(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_retention_ok(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  conversationSessionReset<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.conversation_session_reset(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

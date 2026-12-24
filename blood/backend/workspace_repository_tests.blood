@@ -217,7 +217,7 @@ test "selection rejects alternate transports, credentials, URL ambiguity and unk
         "https://github.com/owner/repo\n",
     ]
     for repository in repositories {
-        assert workspace_repository_parse_url(repository.clone()) == .None
+        assert workspace_repository_parse_url(repository) == .None
         assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) == wsr_test_failure_json()
     }
 
@@ -337,7 +337,7 @@ test "repository validation enforces owner and repository length limits" {
         "HTTPS://GITHUB.COM/Owner/Repo.GIT//",
     ]
     for repository in invalid {
-        assert workspace_repository_parse_url(repository.clone()) == .None
+        assert workspace_repository_parse_url(repository) == .None
         assert wsr_test_out_selection(wsr_test_selection_input(repository, "main", "aboiteau/task-123")) == wsr_test_failure_json()
     }
 }
