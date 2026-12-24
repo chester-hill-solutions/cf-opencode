@@ -1,0 +1,168 @@
+namespace aboiteau.backend
+
+// Pure conversation scheduler policy from src/conversation/scheduler.ts.
+//
+// ABI exports:
+//   job_failure_reason(input, out)
+//     JSON string error message -> raw bounded reason text
+//   scheduler_observation_retry(input, out)
+//     {"kind": str, "reason": str, "state": any} -> JSON true | false
+//   scheduler_owned_work(input, out)
+//     ConversationState -> {"queueDepth", "prompts", "checkpointPending"}
+//   scheduler_needs_observation(input, out)
+//     ConversationState -> JSON true | false
+//   scheduler_observation_has_work(input, out)
+//     ConversationState | null -> JSON true | false
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+priv fn cs_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn cs_text(document: std.json.Value, key: str) -> Option<str> {
+    match cs_field(document, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn cs_lower(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c >= 0x41 && c <= 0x5A { out.push_scalar(c + 32) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn cs_contains(text: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if text.len() < needle.len() { return false }
+    for i in 0..(text.len() - needle.len() + 1) {
+        let matched = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn job_failure_reason_text(message: str) -> str {
+    let lower = cs_lower(message)
+    if cs_contains(lower, "session not found") { return "session_missing" }
+    if cs_contains(lower, "capacity") { return "lease_capacity" }
+    if cs_contains(lower, "lease authority") { return "lease_authority" }
+    if cs_contains(lower, "stow") || cs_contains(lower, "native workspace") || cs_contains(lower, "before readiness") {
+        return "workspace_unavailable"
+    }
+    if cs_contains(lower, "quiescen") { return "quiescence_unproven" }
+    if cs_contains(lower, "not terminal") { return "execution_not_terminal" }
+    if cs_contains(lower, "usage") || cs_contains(lower, "ledger") || cs_contains(lower, "accounting") {
+        return "accounting_refused"
+    }
+    if cs_contains(lower, "timeout") || cs_contains(lower, "timed out") { return "timeout" }
+    "unclassified"
+}
+
+pub fn scheduler_observation_has_work_value(state_value: std.json.Value) -> bool {
+    if !state_value.is_object() { return false }
+    let phase = match cs_field(state_value, "phase") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "idle",
+        .None => "idle",
+        _ => ""
+    }
+    let dispatched = match cs_field(state_value, "budgetReservation") {
+        .Some(reservation) => match cs_field(reservation, "dispatched") {
+            .Some(.Bool { value }) => value,
+            _ => false
+        },
+        .None => false
+    }
+    dispatched || phase == "running" || phase == "settling"
+}
+
+pub fn scheduler_needs_observation_value(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    if match cs_field(state, "closedTurn") { .Some(v) => json_truthy(v), .None => false } { return false }
+    if match cs_field(state, "settlementError") { .Some(v) => json_truthy(v), .None => false } { return false }
+    scheduler_observation_has_work_value(state)
+}
+
+pub fn scheduler_owned_work_value(state: std.json.Value) -> Option<str> {
+    if !state.is_object() { return .None }
+    let queue_depth: u64 = match cs_field(state, "queue") {
+        .Some(.List { items }) => items.len(),
+        _ => 0
+    }
+    let prompts: u64 = match cs_field(state, "pending") {
+        .Some(.Object { keys, .. }) => keys.len(),
+        _ => 0
+    }
+    let pending = match cs_field(state, "checkpointPending") {
+        .Some(.Bool { value }) => value,
+        _ => false
+    }
+    .Some("{\"queueDepth\":${queue_depth},\"prompts\":${prompts},\"checkpointPending\":${if pending { "true" } else { "false" }}}")
+}
+
+pub fn scheduler_observation_retry_value(kind: str, reason: str, state: std.json.Value) -> bool {
+    if reason == "session_missing" { return false }
+    if kind == "turn:observe" && !scheduler_observation_has_work_value(state) { return false }
+    true
+}
+
+pub fn job_failure_reason_abi(input: [u8], mut out: [u8]) -> i32 {
+    let message = match json_string_value(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(job_failure_reason_text(message), mut out)
+}
+
+pub fn scheduler_observation_retry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let kind = match cs_text(document, "kind") { .Some(v) => v, .None => { return -2 } }
+    let reason = match cs_text(document, "reason") { .Some(v) => v, .None => { return -2 } }
+    let state = cs_field(document, "state") ?? .Null
+    write_text(if scheduler_observation_retry_value(kind, reason, state) { "true" } else { "false" }, mut out)
+}
+
+pub fn scheduler_owned_work_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let work = match scheduler_owned_work_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(work, mut out)
+}
+
+pub fn scheduler_needs_observation_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if scheduler_needs_observation_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn scheduler_observation_has_work_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if scheduler_observation_has_work_value(document) { "true" } else { "false" }, mut out)
+}
+
+@export("job_failure_reason")
+pub fn wasm_job_failure_reason(input: [u8], mut out: [u8]) -> i32 {
+    job_failure_reason_abi(input, mut out)
+}
+
+@export("scheduler_observation_retry")
+pub fn wasm_scheduler_observation_retry(input: [u8], mut out: [u8]) -> i32 {
+    scheduler_observation_retry_abi(input, mut out)
+}
+
+@export("scheduler_owned_work")
+pub fn wasm_scheduler_owned_work(input: [u8], mut out: [u8]) -> i32 {
+    scheduler_owned_work_abi(input, mut out)
+}
+
+@export("scheduler_needs_observation")
+pub fn wasm_scheduler_needs_observation(input: [u8], mut out: [u8]) -> i32 {
+    scheduler_needs_observation_abi(input, mut out)
+}
+
+@export("scheduler_observation_has_work")
+pub fn wasm_scheduler_observation_has_work(input: [u8], mut out: [u8]) -> i32 {
+    scheduler_observation_has_work_abi(input, mut out)
+}

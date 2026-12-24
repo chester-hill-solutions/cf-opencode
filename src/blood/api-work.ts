@@ -586,4 +586,38 @@ export const workBackend = {
   exceedsObjectiveBudget(admitted: number, limit: number): boolean {
     return bool(wasm.exceeds_objective_budget(admitted, limit))
   },
+  agentNameQuotaView<T>(stored: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.agent_name_quota_view(p, l, o, ol), jsonForBlood(stored))
+    return JSON.parse(raw) as T
+  },
+  agentNameQuotaMutate<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.agent_name_quota_mutate(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  jobFailureReason(message: string): string {
+    return callText((p, l, o, ol) =>
+      wasm.job_failure_reason(p, l, o, ol), jsonForBlood(message))
+  },
+  schedulerObservationRetry(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.scheduler_observation_retry(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as boolean
+  },
+  schedulerOwnedWork<T>(state: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.scheduler_owned_work(p, l, o, ol), jsonForBlood(state))
+    return JSON.parse(raw) as T
+  },
+  schedulerNeedsObservation(state: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.scheduler_needs_observation(p, l, o, ol), jsonForBlood(state))
+    return JSON.parse(raw) as boolean
+  },
+  schedulerObservationHasWork(state: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.scheduler_observation_has_work(p, l, o, ol), jsonForBlood(state))
+    return JSON.parse(raw) as boolean
+  },
 }

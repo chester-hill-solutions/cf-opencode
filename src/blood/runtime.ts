@@ -420,6 +420,13 @@ export interface BloodExports {
   objective_budget_reason(input: number, length: number, out: number, outLength: number): number
   objective_decision(input: number, length: number, out: number, outLength: number): number
   exceeds_objective_budget(admitted: number, limit: number): number
+  agent_name_quota_view(input: number, length: number, out: number, outLength: number): number
+  agent_name_quota_mutate(input: number, length: number, out: number, outLength: number): number
+  job_failure_reason(input: number, length: number, out: number, outLength: number): number
+  scheduler_observation_retry(input: number, length: number, out: number, outLength: number): number
+  scheduler_owned_work(input: number, length: number, out: number, outLength: number): number
+  scheduler_needs_observation(input: number, length: number, out: number, outLength: number): number
+  scheduler_observation_has_work(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

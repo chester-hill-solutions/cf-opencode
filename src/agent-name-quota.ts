@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { backend } from "./blood/backend"
 import { liveModelHeader, providerRevisionHeader } from "./agent-provider-route"
 import type { HarnessSettings } from "./settings"
 import { settingsAgent } from "./vault"
@@ -26,22 +27,17 @@ const dayMs = 86_400_000
 const fail = (status: number) => new Response(null, { status })
 
 function view(stored: State): Policy {
-  return { version: stored.version, model: stored.model, limit: stored.limit, used: stored.count, resetAt: (stored.day + 1) * dayMs }
+  return backend.agentNameQuotaView<Policy>(stored)
 }
 
+type QuotaMutation = { status: number; body: Policy | null; next_state: State | null }
+
 async function mutate(txn: DurableObjectTransaction, stored: State, input: Edit, approved: boolean) {
-  if (stored.version !== input.expectedVersion) return fail(409)
-  if ("limit" in input) {
-    // Even during a catalogue outage an owner can lower or disable spending.
-    if (!approved && (stored.model !== input.model || input.limit > stored.limit)) return fail(503)
-    const next = { ...stored, model: input.model, limit: input.limit, version: stored.version + 1 }
-    await txn.put(quotaKey, next)
-    return Response.json(view(next))
-  }
-  if (!approved || stored.model !== input.model) return fail(409)
-  if (stored.count >= stored.limit) return fail(429)
-  await txn.put(quotaKey, { ...stored, count: stored.count + 1 })
-  return new Response(null, { status: 204 })
+  const result = backend.agentNameQuotaMutate<QuotaMutation>({ stored, input, approved })
+  if (result.next_state !== null) await txn.put(quotaKey, result.next_state)
+  if (result.status === 204) return new Response(null, { status: 204 })
+  if (result.body !== null) return Response.json(result.body)
+  return fail(result.status)
 }
 
 async function parseAction(request: Request) {

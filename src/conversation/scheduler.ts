@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import { isContainerIdleRecord } from "./idle-state"
 import type { RecoverySchedulerEvidence } from "../recovery"
 import type { MemoryLimitContext, LifecycleJobOutcome } from "agents/lifecycle"
@@ -486,17 +487,6 @@ export class ConversationScheduler {
   }
 }
 
-const FAILURE_REASONS: Array<[RegExp, string]> = [
-  [/session not found/i, "session_missing"],
-  [/capacity/i, "lease_capacity"],
-  [/lease authority/i, "lease_authority"],
-  [/stow|native workspace|before readiness/i, "workspace_unavailable"],
-  [/quiescen/i, "quiescence_unproven"],
-  [/not terminal/i, "execution_not_terminal"],
-  [/usage|ledger|accounting/i, "accounting_refused"],
-  [/timeout|timed out/i, "timeout"],
-]
-
 /**
  * When a failed job may run again.
  *
@@ -509,18 +499,18 @@ export function failureRetryAt(
   failure: unknown,
   state: ConversationState | undefined,
 ): number | undefined {
-  if (jobFailureReason(failure) === "session_missing") return undefined
-  if (kind === "turn:observe" && !observationHasWork(state)) return undefined
+  const retry = backend.schedulerObservationRetry({
+    kind,
+    reason: jobFailureReason(failure),
+    state: state ?? null,
+  })
+  if (!retry) return undefined
   return Date.now() + 30_000
 }
 
 /** What the state still owns, independent of the phase that reports it. */
 function ownedWork(state: ConversationState): { queueDepth: number; prompts: number; checkpointPending: boolean } {
-  return {
-    queueDepth: state.queue?.length ?? 0,
-    prompts: Object.keys(state.pending ?? {}).length,
-    checkpointPending: state.checkpointPending === true,
-  }
+  return backend.schedulerOwnedWork<{ queueDepth: number; prompts: number; checkpointPending: boolean }>(state)
 }
 
 /**
@@ -537,22 +527,12 @@ async function repairQueuedPhase(store: ConversationStore, state: ConversationSt
  * renewal is enough) would otherwise re-arm the settlement it just performed.
  */
 function needsObservation(state: ConversationState): boolean {
-  if (state.closedTurn || state.settlementError) return false
-  const phase = state.phase ?? "idle"
-  return state.budgetReservation?.dispatched === true || phase === "running" || phase === "settling"
-}
-
-/** A turn is observable only while it is dispatched, running or settling. */
-function observationHasWork(state: ConversationState | undefined): boolean {
-  if (!state) return false
-  const phase = state.phase ?? "idle"
-  return state.budgetReservation?.dispatched === true || phase === "running" || phase === "settling"
+  return backend.schedulerNeedsObservation(state)
 }
 
 /** A bounded reason for a failed job: never the raw message. */
 export function jobFailureReason(error: unknown): string {
-  const message = displayError(error)
-  return FAILURE_REASONS.find(([pattern]) => pattern.test(message))?.[1] ?? "unclassified"
+  return backend.jobFailureReason(displayError(error))
 }
 
 function displayError(error: unknown): string {

@@ -164,6 +164,8 @@ listed decisions are resolved inside Blood.
 | `src/provider-channel/protocol-messages.ts` | `provider_protocol.blood` | response item/message conversion, tool-call history validation and agent prompt history assembly | zod request schemas, provider protocol normalization and Responses |
 | `src/objective-context-message.ts` | `objective_context_message.blood` | delivery timeline validation and canonical mailbox SHA-256 digest | zod schemas, deadline/current-time gate and mailbox storage |
 | `src/objective-authority.ts` | `objective_authority.blood` | identity/grant/narrowing reason ordering, budget headroom and final decision projection | zod validation, live branch slot recomputation and contract fingerprint hashing |
+| `src/agent-name-quota.ts` | `agent_name_quota.blood` | quota view/reset projection and mutation decisions (version, approval/outage, daily limit, next state) | zod schemas, Request parsing, DO transaction/storage and Responses |
+| `src/conversation/scheduler.ts` | `conversation_scheduler.blood` | bounded failure-reason table, retry eligibility, owned-work and observation predicates | lifecycle/storage orchestration, clocks, logging/telemetry and error message extraction |
 
 ## What remains in TypeScript
 
@@ -208,10 +210,11 @@ transports. Relative to the open tickets:
   tenancy, approval, workspace checks and Slack/workspace command decisions
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
-- **#803 / #695** — provider protocol message conversion, objective delivery
-  timeline/digest and objective authority reasons/budget/decision now run in
-  Blood; the next ticket-aligned pure modules are agent-name quota (#802),
-  mailbox operations, and the remaining usage/scheduler policy.
+- **#802 / #458 / #487** — agent-name quota decisions and scheduler job/observation
+  policy now run in Blood alongside accounting and reservations; the next
+  ticket-aligned pure modules are mailbox operations (#695), the remaining
+  usage-ledger/conversation-usage policy (#459) and provider normalization/replies
+  (#803).
 
 ## Build and test
 
@@ -237,8 +240,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4130709 bytes -> blood/backend/aboiteau_backend.wasm (sha256 7674ed529df1d4d87bef682d463920dc84f0eb16c4f04c9c873b68a9c3c5aae9)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=542 executed=7 passed=542 failed=0 skipped=0 refused=0 cached=535` (exit 0)
+- `bun run build:blood` — `built 4167321 bytes -> blood/backend/aboiteau_backend.wasm (sha256 cb56ca28882e9237e72edb5bc21bb342cf0d5a26258e33ddd3c79f06a740c976)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=546 executed=9 passed=546 failed=0 skipped=0 refused=0 cached=537` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -247,8 +250,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 97 domain modules, 152 `.blood` sources, 54 `*_tests.blood` suites,
-413 `@export` wrappers, 542 Blood tests and 52,790 lines of Blood.
+Blood backend totals: 99 domain modules, 156 `.blood` sources, 56 `*_tests.blood` suites,
+420 `@export` wrappers, 546 Blood tests and 53,161 lines of Blood.
 
 ## Performance
 
@@ -541,10 +544,30 @@ same branch/fingerprint work, with pure reasons and budget rules in Blood; the
 mailbox digest avoids WebCrypto setup overhead inside Blood and is about 1.8x
 faster.
 
+### Wave added on 2026-12-23 (agent-name quota, scheduler policy)
+
+These two TypeScript modules could not be imported in a Bun benchmark because
+the old scheduler pulls `cloudflare:workers` telemetry and the old quota route
+pulls Worker/DO host types at module load. The Blood calls were measured directly
+against the same wasm module (warmed, 2,000 iterations):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `agentNameQuotaView` | 17.890 us |
+| `agentNameQuotaMutate` | 12.418 us |
+| `jobFailureReason` | 4.530 us |
+| `schedulerObservationRetry` | 3.260 us |
+| `schedulerOwnedWork` | 7.659 us |
+| `schedulerNeedsObservation` | 2.440 us |
+| `schedulerObservationHasWork` | 1.901 us |
+
+All are low-frequency decision calls well below 0.02 ms. The pure paths are now
+importable without hosting them on a Worker.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,130,709 bytes raw, 1,342,002 bytes gzip.
-- Fresh-process import + instantiation: about 38 ms warm (5 runs, 38–39 ms).
+- `blood/backend/aboiteau_backend.wasm`: 4,167,321 bytes raw, 1,353,181 bytes gzip.
+- Fresh-process import + instantiation: about 38 ms warm (5 runs; 37–38 ms after a 72 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
