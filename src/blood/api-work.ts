@@ -772,4 +772,19 @@ export const workBackend = {
       wasm.cleanup_usage_error(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  idleCloseParseMs<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.idle_close_parse_ms(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  idleCloseIneligibleReason(input: unknown): string {
+    const raw = callText((p, l, o, ol) =>
+      wasm.idle_close_ineligible_reason(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as string
+  },
+  idleCloseDeadline<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.idle_close_deadline(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

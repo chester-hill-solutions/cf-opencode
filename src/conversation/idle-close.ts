@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import { makeClient, portFetch } from "../opencode"
 import { emitConversationTelemetry } from "./telemetry"
 import type { ConversationState } from "../state"
@@ -23,10 +24,7 @@ const IDLE_CLOSE_PENDING_MESSAGE = "container idle close is pending; wait for st
  * stay deterministic; `wrangler.jsonc` sets the production value.
  */
 export function parseIdleCloseMs(value: string | undefined): number | undefined {
-  if (value === undefined || value.trim() === "") return undefined
-  const seconds = Number(value)
-  if (!Number.isFinite(seconds) || seconds < 30 || seconds > 3_600) return undefined
-  return Math.round(seconds * 1000)
+  return backend.idleCloseParseMs<number>({ value: value ?? null }) ?? undefined
 }
 
 export interface IdleCloseJobPayload {
@@ -78,40 +76,22 @@ export interface ConversationIdleCloseOptions {
  */
 /** The single state dimension a deferred close is waiting on, as an allowlisted code. */
 export function ineligibleReason(state: ConversationState): string {
-  const phase = state.phase ?? "idle"
-  if (phase !== "idle") return `not_idle_${phase}`
-  // A closed turn keeps only an accounting record and a queue nothing may admit
-  // until an operator decides; neither of those needs a running container.
-  if (!state.closedTurn) {
-    if ((state.queue?.length ?? 0) > 0) return "queued"
-    if (state.budgetReservation) return "reserved"
-  }
-  return runtimeWorkBlocker(state) ?? "ineligible"
-}
-
-/** Work that genuinely needs the runtime to stay up. */
-function runtimeWorkBlocker(state: ConversationState): string | undefined {
-  if (state.checkpointPending) return "checkpoint_pending"
-  if (Object.keys(state.pending ?? {}).length > 0) return "pending_work"
-  return undefined
+  return backend.idleCloseIneligibleReason({ state })
 }
 
 /**
  * The next close deadline: postponed by each use, but never past the ceiling, so
  * a background job that keeps touching the runtime cannot pin the slot forever.
  */
+type IdleDeadline = Pick<ContainerIdleRecord, "id" | "createdAt" | "dueAt">
+
 function nextIdleDeadline(
   prior: ContainerIdleRecord | undefined,
   now: number,
   waitMs: number,
-): Pick<ContainerIdleRecord, "id" | "createdAt" | "dueAt"> {
-  const createdAt = prior?.createdAt ?? now
-  const capped = now - createdAt >= Math.max(2 * waitMs, 10 * 60_000)
-  return {
-    id: prior?.id ?? crypto.randomUUID(),
-    createdAt,
-    dueAt: capped && prior ? Math.min(prior.dueAt, now) : now + waitMs,
-  }
+): IdleDeadline {
+  const newID = prior?.id ?? crypto.randomUUID()
+  return backend.idleCloseDeadline<IdleDeadline>({ prior: prior ?? null, now, waitMs, newID })
 }
 
 export class ConversationIdleClose {

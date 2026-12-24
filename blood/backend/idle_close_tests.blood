@@ -1,0 +1,54 @@
+namespace aboiteau.backend
+
+priv fn idc_test_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = if kind == "ms" { idle_close_parse_ms_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reason" { idle_close_ineligible_reason_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deadline" { idle_close_deadline_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "idle_close parses deployment seconds with JavaScript number semantics" {
+    assert idc_test_out("ms", r#"{"value":"300"}"#) == "300000"
+    assert idc_test_out("ms", r#"{"value":"30"}"#) == "30000"
+    assert idc_test_out("ms", r#"{"value":"3600"}"#) == "3600000"
+    assert idc_test_out("ms", r#"{"value":" 30 "}"#) == "30000"
+    assert idc_test_out("ms", r#"{"value":"30.0005"}"#) == "30001"
+    assert idc_test_out("ms", r#"{"value":"1e2"}"#) == "100000"
+    assert idc_test_out("ms", r#"{"value":"0x1e"}"#) == "30000"
+    assert idc_test_out("ms", r#"{"value":"29.999"}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":"3600.0001"}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":"not-a-number"}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":"NaN"}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":"Infinity"}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":""}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":"   "}"#) == "null"
+    assert idc_test_out("ms", r#"{"value":null}"#) == "null"
+}
+
+test "idle_close reports the first state eligibility blocker" {
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","seen":[],"pending":{}}}"#) == r#""ineligible""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","seen":[],"pending":{},"queue":[{"id":"q1"}]}}"#) == r#""queued""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","seen":[],"pending":{},"budgetReservation":{"reservationID":"r1"}}}"#) == r#""reserved""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","seen":[],"pending":{},"queue":[{"id":"q1"}],"budgetReservation":{"reservationID":"r1"},"closedTurn":{"at":1,"reason":"settlement_expired"}}}"#) == r#""ineligible""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","pending":{},"closedTurn":{"at":1},"checkpointPending":true}}"#) == r#""checkpoint_pending""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"idle","pending":{"perm":"ses_x"},"closedTurn":{"at":1}}}"#) == r#""pending_work""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"running","seen":[],"pending":{}}}"#) == r#""not_idle_running""#
+    assert idc_test_out("reason", r#"{"state":{"phase":"queued","seen":[],"pending":{}}}"#) == r#""not_idle_queued""#
+    assert idc_test_out("reason", r#"{"state":{"phase":null,"seen":[],"pending":{}}}"#) == r#""ineligible""#
+}
+
+test "idle_close computes capped deadlines and keeps the close intent identity" {
+    assert idc_test_out("deadline", r#"{"prior":null,"now":1000,"waitMs":30000,"newID":"new-1"}"#) ==
+        r#"{"id":"new-1","createdAt":1000,"dueAt":31000}"#
+    assert idc_test_out("deadline", r#"{"prior":{"version":1,"id":"old-1","generation":"g1","dueAt":31000,"phase":"waiting","createdAt":1000},"now":2000,"waitMs":30000,"newID":"unused"}"#) ==
+        r#"{"id":"old-1","createdAt":1000,"dueAt":32000}"#
+    assert idc_test_out("deadline", r#"{"prior":{"version":1,"id":"old-1","generation":"g1","dueAt":31000,"phase":"waiting","createdAt":1000},"now":601000,"waitMs":30000,"newID":"unused"}"#) ==
+        r#"{"id":"old-1","createdAt":1000,"dueAt":31000}"#
+    assert idc_test_out("deadline", r#"{"prior":{"version":1,"id":"old-1","generation":"g1","dueAt":900000,"phase":"waiting","createdAt":1000},"now":601000,"waitMs":30000,"newID":"unused"}"#) ==
+        r#"{"id":"old-1","createdAt":1000,"dueAt":601000}"#
+    assert idc_test_out("deadline", r#"{"prior":{"version":1,"id":"old-1","generation":"g1","dueAt":900000,"phase":"waiting","createdAt":1000},"now":701000,"waitMs":400000,"newID":"unused"}"#) ==
+        r#"{"id":"old-1","createdAt":1000,"dueAt":1101000}"#
+}

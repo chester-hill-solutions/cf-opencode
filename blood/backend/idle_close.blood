@@ -1,0 +1,152 @@
+namespace aboiteau.backend
+
+// Pure container idle-close policy from src/conversation/idle-close.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   idle_close_parse_ms {"value": str|null} -> number|null
+//   idle_close_ineligible_reason {"state": ConversationState} -> JSON string
+//   idle_close_deadline {"prior": ContainerIdleRecord|null, "now": number,
+//     "waitMs": number, "newID": str} -> {"id": str, "createdAt": number, "dueAt": number}
+
+priv fn idc_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn idc_string(document: std.json.Value, key: str) -> Option<str> {
+    match idc_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn idc_number(document: std.json.Value, key: str) -> Option<f64> {
+    match idc_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn idc_truthy_field(document: std.json.Value, key: str) -> bool {
+    match idc_field(document, key) {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn idc_max2(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) { return std.f64.NAN }
+    if left > right { left } else { right }
+}
+
+priv fn idc_min2(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) { return std.f64.NAN }
+    if left < right { left } else { right }
+}
+
+pub fn idle_close_parse_ms_value(document: std.json.Value) -> str {
+    let text = match idc_field(document, "value") {
+        .Some(.Str { value }) => value,
+        _ => { return "null" }
+    }
+    if trim_js(text).len() == 0 { return "null" }
+    let seconds = js_number(text)
+    if !std.f64.is_finite(seconds) || seconds < 30.0 || seconds > 3600.0 { return "null" }
+    let ms = std.f64.floor(seconds * 1000.0 + 0.5)
+    js_number_to_string(ms)
+}
+
+pub fn idle_close_ineligible_reason_value(document: std.json.Value) -> Option<str> {
+    let state = match idc_field(document, "state") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !state.is_object() { return .None }
+    let phase = match idc_field(state, "phase") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "idle",
+        .None => "idle",
+        _ => { return .None }
+    }
+    if phase != "idle" { return .Some("not_idle_${phase}") }
+    if !idc_truthy_field(state, "closedTurn") {
+        let queued = match idc_field(state, "queue") {
+            .Some(.List { items }) => items.len() > 0,
+            .Some(.Str { value }) => value.len() > 0,
+            _ => false,
+        }
+        if queued { return .Some("queued") }
+        if idc_truthy_field(state, "budgetReservation") { return .Some("reserved") }
+    }
+    if idc_truthy_field(state, "checkpointPending") { return .Some("checkpoint_pending") }
+    let pending_count = match idc_field(state, "pending") {
+        .Some(.Object { keys, .. }) => keys.len(),
+        _ => 0,
+    }
+    if pending_count > 0 { return .Some("pending_work") }
+    .Some("ineligible")
+}
+
+pub fn idle_close_deadline_value(document: std.json.Value) -> Option<str> {
+    let now = match idc_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let wait_ms = match idc_number(document, "waitMs") { .Some(v) => v, .None => { return .None } }
+    let new_id = match idc_string(document, "newID") { .Some(v) => v, .None => { return .None } }
+    let prior = idc_field(document, "prior") ?? .Null
+    let has_prior = prior.is_object()
+    let prior_id: Option<str> = if has_prior { idc_string(prior, "id") } else { .None }
+    let prior_created: Option<f64> = if has_prior { idc_number(prior, "createdAt") } else { .None }
+    let prior_due: Option<f64> = if has_prior { idc_number(prior, "dueAt") } else { .None }
+
+    let id = match prior_id {
+        .Some(v) => v,
+        .None => new_id,
+    }
+    let created_at = match prior_created {
+        .Some(v) => v,
+        .None => now,
+    }
+    let ceiling = idc_max2(2.0 * wait_ms, 600000.0)
+    let capped = now - created_at >= ceiling
+    let due_at = if capped && has_prior {
+        let prior_due_at = prior_due ?? now
+        idc_min2(prior_due_at, now)
+    } else {
+        now + wait_ms
+    }
+    .Some("{\"id\":${std.json.encode<str>(id)},\"createdAt\":${js_number_to_string(created_at)},\"dueAt\":${js_number_to_string(due_at)}}")
+}
+
+pub fn idle_close_parse_ms_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(idle_close_parse_ms_value(document), mut out)
+}
+
+pub fn idle_close_ineligible_reason_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let reason = match idle_close_ineligible_reason_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<str>(reason), mut out)
+}
+
+pub fn idle_close_deadline_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match idle_close_deadline_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("idle_close_parse_ms")
+pub fn wasm_idle_close_parse_ms(input: [u8], mut out: [u8]) -> i32 {
+    idle_close_parse_ms_abi(input, mut out)
+}
+
+@export("idle_close_ineligible_reason")
+pub fn wasm_idle_close_ineligible_reason(input: [u8], mut out: [u8]) -> i32 {
+    idle_close_ineligible_reason_abi(input, mut out)
+}
+
+@export("idle_close_deadline")
+pub fn wasm_idle_close_deadline(input: [u8], mut out: [u8]) -> i32 {
+    idle_close_deadline_abi(input, mut out)
+}
