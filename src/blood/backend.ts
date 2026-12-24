@@ -16,6 +16,7 @@
  * native-check grant decisions.
  */
 import { accountingCutoverBackend } from "./api-accounting-cutover.js"
+import { conversationRuntimeUpgradesBackend } from "./api-conversation-runtime-upgrades.js"
 import { baseBackend } from "./api-base.js"
 import { budgetReservationsBackend } from "./api-budget-reservations.js"
 import { conversationTurnObservationBackend } from "./api-conversation-turn-observation.js"
@@ -31,4 +32,4 @@ import { workspaceSyncBackend } from "./api-workspace-sync.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend }

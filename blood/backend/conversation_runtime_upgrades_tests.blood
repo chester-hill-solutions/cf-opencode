@@ -1,0 +1,443 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_runtime_upgrades.blood.
+
+priv fn crt_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n: i32 = if kind == "pendingLookup" { conversation_runtime_upgrade_pending_lookup_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "hasPending" { conversation_runtime_upgrade_has_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "liveGate" { conversation_runtime_upgrade_live_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "previewPending" { conversation_runtime_upgrade_preview_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resumeBlocked" { conversation_runtime_upgrade_resume_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "planBlockers" { conversation_runtime_upgrade_plan_blockers_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "snapshot" { conversation_runtime_upgrade_local_snapshot_payload_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "planCore" { conversation_runtime_upgrade_plan_core_payload_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { conversation_runtime_upgrade_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "proofCheck" { conversation_runtime_upgrade_proof_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "availability" { conversation_runtime_upgrade_runtime_availability_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "quiescenceGate" { conversation_runtime_upgrade_quiescence_proof_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "afterCheckpointGate" { conversation_runtime_upgrade_after_checkpoint_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "previewDraft" { conversation_runtime_upgrade_preview_draft_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "previewError" { conversation_runtime_upgrade_preview_error_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorResponse" { conversation_runtime_upgrade_error_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyPlan" { conversation_runtime_upgrade_apply_plan_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyReplay" { conversation_runtime_upgrade_apply_replay_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyPending" { conversation_runtime_upgrade_apply_pending_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyContainer" { conversation_runtime_upgrade_apply_container_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyReceipt" { conversation_runtime_upgrade_apply_receipt_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyError" { conversation_runtime_upgrade_apply_error_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checkpointGate" { conversation_runtime_upgrade_checkpoint_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "quiescenceFailure" { conversation_runtime_upgrade_quiescence_failure_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn crt_small(kind: str, input: str) -> i32 {
+    let out: [u8; 2] = [0; 2]
+    if kind == "hasPending" { return conversation_runtime_upgrade_has_pending_abi(std.bytes.of_str(input), mut out) }
+    if kind == "liveGate" { return conversation_runtime_upgrade_live_gate_abi(std.bytes.of_str(input), mut out) }
+    conversation_runtime_upgrade_checkpoint_gate_abi(std.bytes.of_str(input), mut out)
+}
+
+priv fn crt_digest() -> str { "a".repeat(64) }
+priv fn crt_image() -> str { "registry.example/runtime@sha256:${"b".repeat(64)}" }
+priv fn crt_manifest() -> str {
+    r#"{"workspace":{"key":"preview/workspace.tar.gz","size":1,"encrypted":true},"state":{"key":"preview/state.tar.gz","size":1,"encrypted":true},"createdAt":1}"#
+}
+
+priv fn crt_pending_with_digest(plan: str, conv: str, session: str, image: str, digest: str) -> str {
+    "{\"planID\":${std.json.encode<str>(plan)},\"conversationID\":${std.json.encode<str>(conv)},\"sessionID\":${std.json.encode<str>(session)},\"contextDigest\":\"${digest}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(image)},\"checkpointManifest\":${crt_manifest()},\"startedAt\":2}"
+}
+
+priv fn crt_pending_fields(plan: str, conv: str, session: str, image: str) -> str {
+    crt_pending_with_digest(plan, conv, session, image, crt_digest())
+}
+
+priv fn crt_plan_input(now_json: str, central: str) -> str {
+    "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\",${central}\"planID\":\"${crt_digest()}\",\"now\":${now_json}}"
+}
+
+priv fn crt_pending(plan: str) -> str {
+    crt_pending_fields(plan, "conv_1", "ses_1", crt_image())
+}
+
+priv fn crt_ledger_ok() -> str {
+    r#"{"conversationID":"conv_1","snapshotID":"snapshot_1","holds":[],"blockers":[]}"#
+}
+
+priv fn crt_state_ok() -> str {
+    r#"{"sessionID":"ses_1","phase":"idle"}"#
+}
+
+priv fn crt_blockers_input(
+    state: str,
+    live_admitting: str,
+    live_pumping: str,
+    recovery: str,
+    evented: str,
+    variant: str,
+    ledger_available: str,
+    ledger: str,
+) -> str {
+    "{\"conversationID\":\"conv_1\",\"state\":${state},\"live\":{\"admitting\":${live_admitting},\"pumping\":${live_pumping}},\"recoveryActive\":${recovery},\"eventedImage\":${evented},\"containerImageVariant\":${variant},\"ledgerAvailable\":${ledger_available},\"ledger\":${ledger}}"
+}
+
+test "conversation runtime upgrades pending lookup reports none, malformed, ownership and normalized pending" {
+    assert crt_out("pendingLookup", r#"{"present":false,"conversationID":"conv_1"}"#) == r#"{"kind":"none"}"#
+    assert crt_out("pendingLookup", r#"{"present":false,"raw":null,"conversationID":"conv_1"}"#) == r#"{"kind":"none"}"#
+    let raw_pending = crt_pending("plan_1")
+    let valid = "{\"present\":true,\"raw\":${raw_pending},\"conversationID\":\"conv_1\"}"
+    let expected: str = "{\"kind\":\"pending\",\"pending\":${raw_pending}}"
+    assert crt_out("pendingLookup", valid) == expected
+    assert crt_out("pendingLookup", r#"{"present":true,"raw":null,"conversationID":"conv_1"}"#) ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent is malformed","parse":true}"#
+    assert crt_out("pendingLookup", r#"{"present":true,"raw":{},"conversationID":"conv_1"}"#) ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent is malformed","parse":true}"#
+    let wrong_digest = crt_pending_with_digest("plan_1", "conv_1", "ses_1", crt_image(), "z".repeat(64))
+    assert crt_out("pendingLookup", "{\"present\":true,\"raw\":${wrong_digest},\"conversationID\":\"conv_1\"}") ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent is malformed","parse":true}"#
+    assert crt_out("pendingLookup", "{\"present\":true,\"raw\":${raw_pending},\"conversationID\":\"conv_other\"}") ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent belongs to another conversation","parse":false}"#
+    // Ownership is checked after parse validity: malformed raw wins over ownership.
+    assert crt_out("pendingLookup", "{\"present\":true,\"raw\":{},\"conversationID\":\"conv_other\"}") ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent is malformed","parse":true}"#
+    // Unpaired surrogates stay refused by the shared pending parser.
+    assert crt_out("pendingLookup", r#"{"present":true,"raw":{"planID":"\ud800"},"conversationID":"conv_1"}"#) ==
+        r#"{"kind":"invalid","message":"runtime upgrade intent is malformed","parse":true}"#
+    assert crt_out("pendingLookup", "{") == "REFUSED:-2"
+    assert crt_out("pendingLookup", "[]") == "REFUSED:-2"
+    assert crt_out("pendingLookup", r#"{"conversationID":"conv_1"}"#) == "REFUSED:-2"
+    assert crt_out("pendingLookup", r#"{"present":"false","conversationID":"conv_1"}"#) == "REFUSED:-2"
+    assert crt_out("pendingLookup", r#"{"present":true,"conversationID":"conv_1"}"#) == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades hasPending and live gate decisions" {
+    assert crt_out("hasPending", r#"{"present":true}"#) == "true"
+    assert crt_out("hasPending", r#"{"present":false}"#) == "false"
+    assert crt_small("hasPending", r#"{"present":true}"#) == -1
+    assert crt_out("hasPending", r#"{"present":1}"#) == "REFUSED:-2"
+    assert crt_out("hasPending", "{}") == "REFUSED:-2"
+    let live_blocked = r#"{"blocked":true,"status":409,"body":{"error":"conversation has a live local operation"}}"#
+    assert crt_out("liveGate", r#"{"admitting":true,"pumping":false,"recoveryActive":false}"#) == live_blocked
+    assert crt_out("liveGate", r#"{"admitting":false,"pumping":true,"recoveryActive":false}"#) == live_blocked
+    assert crt_out("liveGate", r#"{"admitting":false,"pumping":false,"recoveryActive":true}"#) == live_blocked
+    assert crt_out("liveGate", r#"{"admitting":true,"pumping":true,"recoveryActive":true}"#) == live_blocked
+    assert crt_out("liveGate", r#"{"admitting":false,"pumping":false,"recoveryActive":false}"#) ==
+        r#"{"blocked":false,"status":0,"body":null}"#
+    assert crt_out("liveGate", r#"{"admitting":false,"pumping":false}"#) == "REFUSED:-2"
+    assert crt_out("liveGate", "null") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades preview pending returns exact resume response and blocks every changed state" {
+    let pending = crt_pending("plan_abc")
+    let ok_input = "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}"
+    assert crt_out("previewPending", ok_input) ==
+        r#"{"status":200,"body":{"pending":true,"canApply":true,"planID":"plan_abc","sessionID":"ses_1","targetImage":"registry.example/runtime@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
+    let blocked = r#"{"status":409,"body":{"pending":true,"canApply":false,"error":"runtime upgrade resume is blocked by changed work or usage state"}}"#
+    let cases = [
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":false,\"ledger\":${crt_ledger_ok()}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":null}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":{\"conversationID\":\"conv_2\",\"holds\":[],\"blockers\":[]}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":{\"conversationID\":\"conv_1\",\"holds\":[{}],\"blockers\":[]}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":{\"conversationID\":\"conv_1\",\"holds\":[],\"blockers\":[{}]}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_other\",\"phase\":\"idle\"},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"idle\",\"queue\":[{}]},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"idle\",\"budgetReservation\":{}},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"idle\",\"checkpointPending\":true},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}",
+        "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"running\"},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}",
+    ]
+    for input in cases {
+        assert crt_out("previewPending", input) == blocked
+    }
+    // Nullish/missing phase defaults to idle; empty queue/no reservation are idle.
+    let idle_defaults = "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_1\",\"queue\":[],\"budgetReservation\":false,\"checkpointPending\":0},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()}}"
+    assert crt_out("previewPending", idle_defaults).contains("\"status\":200")
+    assert crt_out("previewPending", "{}") == "REFUSED:-2"
+    assert crt_out("previewPending", "{\"conversationID\":\"conv_1\",\"pending\":null,\"state\":{},\"ledgerAvailable\":true}") == "REFUSED:-2"
+    assert crt_out("previewPending", "{") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades resume blocked adds live admission and pumping blockers" {
+    let pending = crt_pending("plan_abc")
+    let base = "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":false,\"livePumping\":false}"
+    assert crt_out("resumeBlocked", base) == r#"{"blocked":false,"status":0,"body":null}"#
+    let blocked = r#"{"blocked":true,"status":409,"body":{"error":"runtime upgrade resume is blocked by changed work or usage state"}}"#
+    assert crt_out("resumeBlocked", "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":true,\"livePumping\":false}") == blocked
+    assert crt_out("resumeBlocked", "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":false,\"livePumping\":true}") == blocked
+    assert crt_out("resumeBlocked", "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":false,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":false,\"livePumping\":false}") == blocked
+    let changed_state = "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":{\"sessionID\":\"ses_other\"},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":false,\"livePumping\":false}"
+    assert crt_out("resumeBlocked", changed_state) == blocked
+    assert crt_out("resumeBlocked", "{\"conversationID\":\"conv_1\",\"pending\":${pending},\"state\":${crt_state_ok()},\"ledgerAvailable\":true,\"ledger\":${crt_ledger_ok()},\"liveAdmitting\":false}") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades plan blockers preserve exact order, status and ledger precedence" {
+    let ok = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", crt_ledger_ok())
+    assert crt_out("planBlockers", ok) == r#"{"ok":true,"status":0,"error":"","blockers":[]}"#
+    let all_state = r#"{"sessionID":"","phase":"running","queue":[{}],"budgetReservation":{},"checkpointPending":true}"#
+    let all = crt_blockers_input(all_state, "true", "true", "false", "null", "\"evented\"", "false", "null")
+    assert crt_out("planBlockers", all) ==
+        r#"{"ok":false,"status":503,"error":"runtime upgrade is blocked","blockers":["original_session_required","conversation_not_idle","queued_work","local_usage_hold","checkpoint_pending","live_local_operation","pinned_evented_image_unavailable","runtime_already_evented","central_usage_authority_unavailable"]}"#
+    // Missing phase defaults to idle; empty queue and falsy holds are clear.
+    let minimal = crt_blockers_input(r#"{"sessionID":"s","queue":[],"checkpointPending":null}"#, "false", "false", "true", std.json.encode<str>(crt_image()), "\"base\"", "true", crt_ledger_ok())
+    assert crt_out("planBlockers", minimal) == r#"{"ok":true,"status":0,"error":"","blockers":[]}"#
+    // Every non-authority blocker yields 409 even alongside other blockers.
+    let state_only = crt_blockers_input(r#"{"sessionID":"s","phase":"idle","queue":[]}"#, "false", "true", "true", std.json.encode<str>(crt_image()), "null", "true", crt_ledger_ok())
+    assert crt_out("planBlockers", state_only) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["live_local_operation"]}"#
+    let ledger_hold = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", r#"{"conversationID":"conv_1","holds":[1],"blockers":[]}"#)
+    assert crt_out("planBlockers", ledger_hold) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["central_usage_hold_or_ledger_blocker"]}"#
+    let ledger_blocker = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", r#"{"conversationID":"conv_1","holds":[],"blockers":[1]}"#)
+    assert crt_out("planBlockers", ledger_blocker) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["central_usage_hold_or_ledger_blocker"]}"#
+    let ledger_other = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", r#"{"conversationID":"conv_other","holds":[],"blockers":[]}"#)
+    assert crt_out("planBlockers", ledger_other) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["central_usage_hold_or_ledger_blocker"]}"#
+    let ledger_null = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", "null")
+    assert crt_out("planBlockers", ledger_null) ==
+        r#"{"ok":false,"status":503,"error":"runtime upgrade is blocked","blockers":["central_usage_authority_unavailable"]}"#
+    let ledger_primitive = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", "\"primitive\"")
+    assert crt_out("planBlockers", ledger_primitive) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["central_usage_hold_or_ledger_blocker"]}"#
+    let ledger_missing_holds = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", r#"{"conversationID":"conv_1","blockers":[]}"#)
+    assert crt_out("planBlockers", ledger_missing_holds) ==
+        r#"{"ok":false,"status":503,"error":"runtime upgrade is blocked","blockers":["central_usage_authority_unavailable"]}"#
+    let ledger_blockers_short_circuit = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "null", "true", r#"{"conversationID":"conv_1","blockers":[1]}"#)
+    assert crt_out("planBlockers", ledger_blockers_short_circuit) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["central_usage_hold_or_ledger_blocker"]}"#
+}
+
+test "conversation runtime upgrades pinned evented image regex has no 2048 length cap in plan blockers" {
+    let long_image: str = "${"a".repeat(2100)}@sha256:${"c".repeat(64)}"
+    let long_ok = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(long_image), "null", "true", crt_ledger_ok())
+    assert crt_out("planBlockers", long_ok) == r#"{"ok":true,"status":0,"error":"","blockers":[]}"#
+    let bad_cases = [
+        "\"registry.example/runtime:latest\"",
+        "\"registry.example/runtime@sha256:${"A".repeat(64)}\"",
+        "\"registry.example/runtime@sha256:${"c".repeat(63)}\"",
+        "\"@sha256:${"c".repeat(64)}\"",
+        "\"registry.example/runtime@sha256:${"c".repeat(64)}x\"",
+        "\"registry example/runtime@sha256:${"c".repeat(64)}\"",
+        "null",
+    ]
+    for bad in bad_cases {
+        let input = crt_blockers_input(crt_state_ok(), "false", "false", "true", bad, "null", "true", crt_ledger_ok())
+        assert crt_out("planBlockers", input) ==
+            r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["pinned_evented_image_unavailable"]}"#
+    }
+    // Escaped JSON string still decodes to evented variant and is pinned.
+    let escaped = crt_blockers_input(crt_state_ok(), "false", "false", "true", std.json.encode<str>(crt_image()), "\"\\u0065vented\"", "true", crt_ledger_ok())
+    assert crt_out("planBlockers", escaped) ==
+        r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["runtime_already_evented"]}"#
+    assert crt_out("planBlockers", "{\"conversationID\":\"conv_1\",\"state\":${crt_state_ok()},\"live\":{\"admitting\":false},\"recoveryActive\":true,\"ledgerAvailable\":true}") == "REFUSED:-2"
+    assert crt_out("planBlockers", "[]") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades local snapshot preserves field order, defaults and queue summary" {
+    let state = r#"{"sessionID":"ses_1","phase":"idle","queue":[{"id":"q1","source":"http","enqueuedAt":10,"attempts":2,"nextAttemptAt":20,"lastError":"x"}],"budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true},"checkpointPending":{"id":"c"},"checkpointManifest":{"workspace":{"key":"w","size":1,"encrypted":true},"createdAt":5},"checkpointKey":"ck","settingsVersion":7,"operatorReconciliation":{"kind":"ack"},"usageCursor":{"seq":9}}"#
+    let input = "{\"state\":${state},\"containerImageVariant\":\"base\"}"
+    let expected = r#"{"sessionID":"ses_1","phase":"idle","queue":{"depth":1,"head":{"id":"q1","source":"http","enqueuedAt":10,"attempts":2,"nextAttemptAt":20,"lastError":"x"}},"budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true},"checkpointPending":{"id":"c"},"checkpointManifest":{"workspace":{"key":"w","size":1,"encrypted":true},"createdAt":5},"checkpointKey":"ck","settingsVersion":7,"operatorReconciliation":{"kind":"ack"},"containerImageVariant":"base"}"#
+    assert crt_out("snapshot", input) == expected
+    let sparse = r#"{"state":{},"containerImageVariant":null}"#
+    assert crt_out("snapshot", sparse) ==
+        r#"{"sessionID":null,"phase":"idle","queue":{"depth":0,"head":null},"budgetReservation":null,"checkpointPending":null,"checkpointManifest":null,"checkpointKey":null,"settingsVersion":null,"operatorReconciliation":null,"containerImageVariant":null}"#
+    let missing_variant = r#"{"state":{"phase":null}}"#
+    assert crt_out("snapshot", missing_variant).contains(r#""phase":"idle""#)
+    assert crt_out("snapshot", missing_variant).contains(r#""containerImageVariant":null"#)
+    assert crt_out("snapshot", r#"{"state":[]}"#) == "REFUSED:-2"
+    assert crt_out("snapshot", "{") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades plan core and plan assembly preserve exact key order and timestamp floor" {
+    let core_input = "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\",\"centralSnapshotID\":\"snapshot_1\"}"
+    let core_expected = "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\",\"centralSnapshotID\":\"snapshot_1\"}"
+    assert crt_out("planCore", core_input) == core_expected
+    let no_central = "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\"}"
+    assert crt_out("planCore", no_central) ==
+        "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\"}"
+    let null_central = "{\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"localSnapshotID\":\"${crt_digest()}\",\"centralSnapshotID\":null}"
+    assert crt_out("planCore", null_central).contains(r#","centralSnapshotID":null}"#)
+    assert crt_out("planCore", r#"{"conversationID":"conv_1"}"#) == "REFUSED:-2"
+    let plan_input = crt_plan_input("0", "\"centralSnapshotID\":\"snapshot_1\",")
+    let pending_expected = "\"pending\":{\"planID\":\"${crt_digest()}\",\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"contextDigest\":\"${crt_digest()}\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"checkpointManifest\":${crt_manifest()},\"startedAt\":1}"
+    let body_expected = "\"body\":{\"canApply\":true,\"planID\":\"${crt_digest()}\",\"conversationID\":\"conv_1\",\"sessionID\":\"ses_1\",\"sourceGeneration\":\"gen_old\",\"targetImage\":${std.json.encode<str>(crt_image())},\"contextDigest\":\"${crt_digest()}\",\"localSnapshotID\":\"${crt_digest()}\",\"centralSnapshotID\":\"snapshot_1\",\"checkpointParts\":[\"workspace\",\"state\"],\"note\":\"Applying checkpoints and verifies the saved session before switching this conversation to the evented runtime.\"}"
+    assert crt_out("plan", plan_input) == "{${pending_expected},${body_expected}}"
+    let plan_now = crt_plan_input("1234", "\"centralSnapshotID\":\"snapshot_1\",")
+    assert crt_out("plan", plan_now).contains("\"startedAt\":1234")
+    let plan_no_central = crt_plan_input("5", "")
+    assert !crt_out("plan", plan_no_central).contains("centralSnapshotID")
+    assert crt_out("plan", crt_plan_input("\"5\"", "\"centralSnapshotID\":\"snapshot_1\",")) == "REFUSED:-2"
+    assert crt_out("plan", "{") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades proof check mirrors runtime generation proof validation" {
+    let unavailable = r#"{"ok":false,"error":"runtime proof unavailable","generation":null,"recordPersistence":false}"#
+    let invalid = r#"{"ok":false,"error":"runtime generation proof invalid","generation":null,"recordPersistence":false}"#
+    assert crt_out("proofCheck", r#"{"responseOk":false,"proof":null}"#) == unavailable
+    assert crt_out("proofCheck", r#"{"responseOk":false,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) == unavailable
+    assert crt_out("proofCheck", r#"{"responseOk":true}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":null}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":[]}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":false,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":"true","accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"other","opencodeGeneration":"g"}}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":""}}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":5}}"#) == invalid
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen_1"}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen_1","recordPersistence":false}"#
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen_1","eventPersistence":true}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen_1","recordPersistence":true}"#
+    assert crt_out("proofCheck", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen_1","eventPersistence":"yes"}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen_1","recordPersistence":false}"#
+    assert crt_out("proofCheck", "{}") == "REFUSED:-2"
+    assert crt_out("proofCheck", "{") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades runtime availability and proof gates" {
+    assert crt_out("availability", r#"{"portPresent":true,"generation":"gen"}"#) == r#"{"ok":true,"error":""}"#
+    let unavailable = r#"{"ok":false,"error":"runtime generation unavailable"}"#
+    assert crt_out("availability", r#"{"portPresent":false,"generation":"gen"}"#) == unavailable
+    assert crt_out("availability", r#"{"portPresent":true,"generation":""}"#) == unavailable
+    assert crt_out("availability", r#"{"portPresent":true,"generation":0}"#) == unavailable
+    assert crt_out("availability", r#"{"portPresent":true,"generation":false}"#) == unavailable
+    assert crt_out("availability", r#"{"portPresent":true,"generation":null}"#) == unavailable
+    assert crt_out("availability", r#"{"portPresent":true}"#) == unavailable
+    assert crt_out("availability", r#"{"generation":"gen"}"#) == "REFUSED:-2"
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":"ses_1","proofRuntimeGeneration":"gen_old","sessionID":"ses_1","sourceGeneration":"gen_old"}"#) ==
+        r#"{"ok":true,"error":""}"#
+    let failed = r#"{"ok":false,"error":"runtime changed during quiescence proof"}"#
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":"ses_2","proofRuntimeGeneration":"gen_old","sessionID":"ses_1","sourceGeneration":"gen_old"}"#) == failed
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":"ses_1","proofRuntimeGeneration":"gen_new","sessionID":"ses_1","sourceGeneration":"gen_old"}"#) == failed
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":null,"proofRuntimeGeneration":"gen_old","sessionID":"ses_1","sourceGeneration":"gen_old"}"#) == failed
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":"ses_1","sessionID":"ses_1","sourceGeneration":"gen_old"}"#) == failed
+    assert crt_out("quiescenceGate", r#"{"proofSessionID":"ses_1","proofRuntimeGeneration":"gen_old","sessionID":"ses_1"}"#) == "REFUSED:-2"
+    assert crt_out("afterCheckpointGate", r#"{"proofContextDigest":"d","proofRuntimeGeneration":"g","contextDigest":"d","sourceGeneration":"g"}"#) ==
+        r#"{"blocked":false,"status":0,"body":null}"#
+    let blocked = r#"{"blocked":true,"status":409,"body":{"error":"session changed after checkpoint; current runtime was kept"}}"#
+    assert crt_out("afterCheckpointGate", r#"{"proofContextDigest":"x","proofRuntimeGeneration":"g","contextDigest":"d","sourceGeneration":"g"}"#) == blocked
+    assert crt_out("afterCheckpointGate", r#"{"proofContextDigest":"d","proofRuntimeGeneration":"x","contextDigest":"d","sourceGeneration":"g"}"#) == blocked
+    assert crt_out("afterCheckpointGate", r#"{"proofContextDigest":null,"proofRuntimeGeneration":"g","contextDigest":"d","sourceGeneration":"g"}"#) == blocked
+    assert crt_out("afterCheckpointGate", r#"{"contextDigest":"d","sourceGeneration":"g"}"#) == blocked
+    assert crt_out("afterCheckpointGate", r#"{"contextDigest":"d"}"#) == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades preview and quiescence response envelopes" {
+    let draft_ok = r#"{"ok":true,"status":200,"body":{"canApply":true,"planID":"p"}}"#
+    assert crt_out("previewDraft", draft_ok) == r#"{"status":200,"body":{"canApply":true,"planID":"p"}}"#
+    assert crt_out("previewDraft", r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":["b1","b2"]}"#) ==
+        r#"{"status":409,"body":{"canApply":false,"blockers":["b1","b2"],"error":"runtime upgrade is blocked"}}"#
+    assert crt_out("previewDraft", r#"{"ok":false,"status":503,"error":"e","blockers":[]}"#) ==
+        r#"{"status":503,"body":{"canApply":false,"blockers":[],"error":"e"}}"#
+    assert crt_out("previewDraft", r#"{"ok":false,"status":"409","error":"e","blockers":[]}"#) == "REFUSED:-2"
+    assert crt_out("previewDraft", r#"{"ok":false,"status":409,"error":"e","blockers":[1]}"#) == "REFUSED:-2"
+    assert crt_out("previewDraft", "{}") == "REFUSED:-2"
+    assert crt_out("previewError", "{}") ==
+        r#"{"status":503,"body":{"error":"runtime upgrade preview could not be verified","retryable":true}}"#
+    assert crt_out("previewError", "null") == "REFUSED:-2"
+    assert crt_out("quiescenceFailure", "{}") ==
+        r#"{"ok":false,"status":503,"error":"runtime upgrade quiescence could not be verified","blockers":["runtime_or_session_unavailable"]}"#
+    assert crt_out("quiescenceFailure", "[]") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades fixed error response table has exact statuses and messages" {
+    let cases = [
+        ["live_operation", "409", "conversation has a live local operation"],
+        ["resume_blocked", "409", "runtime upgrade resume is blocked by changed work or usage state"],
+        ["plan_changed", "409", "runtime upgrade plan changed; review a fresh preview"],
+        ["checkpoint_failed", "503", "checkpoint failed; current runtime was kept"],
+        ["split_checkpoint_required", "503", "a published split checkpoint is required; current runtime was kept"],
+        ["port_changed", "409", "runtime port changed after checkpoint; current runtime was kept"],
+        ["session_changed", "409", "session changed after checkpoint; current runtime was kept"],
+        ["another_pending", "409", "another runtime upgrade is pending"],
+        ["stream_not_drained", "503", "native stream did not drain; runtime was kept"],
+        ["container_unavailable", "503", "container binding unavailable; upgrade remains pending"],
+        ["target_changed", "409", "configured evented image changed; upgrade remains pending"],
+        ["stop_unconfirmed", "503", "container stop was not confirmed; upgrade remains pending"],
+        ["lease_pending", "503", "container lease release is pending; upgrade remains pending"],
+        ["restored_incomplete", "503", "restored runtime proof is incomplete; upgrade remains pending"],
+    ]
+    for entry in cases {
+        let code = entry[0]
+        let status = entry[1]
+        let message = entry[2]
+        let input = "{\"code\":\"${code}\"}"
+        let expected = "{\"status\":${status},\"body\":{\"error\":\"${message}\"}}"
+        assert crt_out("errorResponse", input) == expected
+    }
+    assert crt_out("errorResponse", r#"{"code":"unknown"}"#) == "REFUSED:-2"
+    assert crt_out("errorResponse", "{}") == "REFUSED:-2"
+    assert crt_out("errorResponse", "{") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades apply plan, pending, replay and container decisions" {
+    let failure_input = r#"{"ok":false,"status":503,"error":"runtime upgrade is blocked","blockers":["b1"],"expectedPlanID":"plan_1"}"#
+    assert crt_out("applyPlan", failure_input) ==
+        r#"{"action":"respond","status":503,"body":{"error":"runtime upgrade is blocked","blockers":["b1"]}}"#
+    assert crt_out("applyPlan", r#"{"ok":false,"status":409,"error":"runtime upgrade is blocked","blockers":[],"expectedPlanID":"plan_1"}"#) ==
+        r#"{"action":"respond","status":409,"body":{"error":"runtime upgrade is blocked","blockers":[]}}"#
+    assert crt_out("applyPlan", r#"{"ok":true,"planID":"plan_1","expectedPlanID":"plan_1"}"#) == r#"{"action":"continue"}"#
+    let changed = r#"{"action":"respond","status":409,"body":{"error":"runtime upgrade plan changed; review a fresh preview"}}"#
+    assert crt_out("applyPlan", r#"{"ok":true,"planID":"plan_2","expectedPlanID":"plan_1"}"#) == changed
+    assert crt_out("applyPlan", r#"{"ok":true,"expectedPlanID":"plan_1"}"#) == changed
+    assert crt_out("applyPlan", r#"{"ok":false,"error":"e","blockers":[],"expectedPlanID":"plan_1"}"#) == "REFUSED:-2"
+    // Replay matches both planID and conversationID and preserves receipt field order.
+    let receipt = r#"{"planID":"plan_1","conversationID":"conv_1","sessionID":"ses_1","targetGeneration":"gen_new","completedAt":99}"#
+    let replay_input = "{\"expectedPlanID\":\"plan_1\",\"conversationID\":\"conv_1\",\"completed\":${receipt}}"
+    assert crt_out("applyReplay", replay_input) ==
+        "{\"action\":\"replay\",\"status\":200,\"body\":{\"ok\":true,\"completed\":true,\"replayed\":true,\"receipt\":${receipt}}}"
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1","conversationID":"conv_1","completed":null}"#) == r#"{"action":"continue"}"#
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1","conversationID":"conv_1"}"#) == r#"{"action":"continue"}"#
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1","conversationID":"conv_1","completed":"text"}"#) == r#"{"action":"continue"}"#
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1","conversationID":"conv_1","completed":{"planID":"plan_1","conversationID":"conv_2"}}"#) == r#"{"action":"continue"}"#
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1","conversationID":"conv_1","completed":{"planID":"plan_2","conversationID":"conv_1"}}"#) == r#"{"action":"continue"}"#
+    assert crt_out("applyReplay", r#"{"expectedPlanID":"plan_1"}"#) == "REFUSED:-2"
+    let pending = crt_pending("plan_1")
+    assert crt_out("applyPending", "{\"pending\":${pending},\"expectedPlanID\":\"plan_1\"}") == r#"{"action":"continue"}"#
+    let another = r#"{"action":"respond","status":409,"body":{"error":"another runtime upgrade is pending"}}"#
+    assert crt_out("applyPending", "{\"pending\":${pending},\"expectedPlanID\":\"plan_2\"}") == another
+    assert crt_out("applyPending", r#"{"pending":{"planID":5},"expectedPlanID":"plan_1"}"#) == another
+    assert crt_out("applyPending", r#"{"pending":null,"expectedPlanID":"plan_1"}"#) == "REFUSED:-2"
+    assert crt_out("applyPending", r#"{"pending":{"planID":"plan_1"}}"#) == "REFUSED:-2"
+    assert crt_out("applyContainer", r#"{"containerPresent":false,"eventedImage":null,"targetImage":"img"}"#) ==
+        r#"{"action":"respond","status":503,"body":{"error":"container binding unavailable; upgrade remains pending"}}"#
+    assert crt_out("applyContainer", r#"{"containerPresent":true,"eventedImage":"img","targetImage":"img"}"#) == r#"{"action":"continue"}"#
+    let target_changed = r#"{"action":"respond","status":409,"body":{"error":"configured evented image changed; upgrade remains pending"}}"#
+    assert crt_out("applyContainer", r#"{"containerPresent":true,"eventedImage":"other","targetImage":"img"}"#) == target_changed
+    assert crt_out("applyContainer", r#"{"containerPresent":true,"eventedImage":null,"targetImage":"img"}"#) == target_changed
+    assert crt_out("applyContainer", r#"{"containerPresent":true,"targetImage":"img"}"#) == target_changed
+    assert crt_out("applyContainer", r#"{"containerPresent":true,"eventedImage":"img"}"#) == "REFUSED:-2"
+    assert crt_out("applyContainer", "[]") == "REFUSED:-2"
+}
+
+test "conversation runtime upgrades apply receipt, error and checkpoint gate decisions" {
+    let incomplete = r#"{"action":"respond","status":503,"body":{"error":"restored runtime proof is incomplete; upgrade remains pending"}}"#
+    assert crt_out("applyReceipt", r#"{"receipt":null,"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":false,"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":0,"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":"","expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":"text","expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":[],"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":{"planID":"plan_2"},"expectedPlanID":"plan_1"}"#) == incomplete
+    let receipt = r#"{"planID":"plan_1","conversationID":"conv_1","startedAt":2,"completedAt":99}"#
+    assert crt_out("applyReceipt", "{\"receipt\":${receipt},\"expectedPlanID\":\"plan_1\"}") ==
+        "{\"action\":\"complete\",\"status\":200,\"body\":{\"ok\":true,\"completed\":true,\"receipt\":${receipt}}}"
+    assert crt_out("applyReceipt", r#"{"receipt":{"planID":"plan_1"},"expectedPlanID":"plan_1"}"#) ==
+        r#"{"action":"complete","status":200,"body":{"ok":true,"completed":true,"receipt":{"planID":"plan_1"}}}"#
+    assert crt_out("applyReceipt", r#"{"expectedPlanID":"plan_1"}"#) == incomplete
+    assert crt_out("applyReceipt", r#"{"receipt":{}}"#) == "REFUSED:-2"
+    assert crt_out("applyError", r#"{"error":"boom"}"#) ==
+        r#"{"status":503,"body":{"error":"boom","pending":true,"retryable":true}}"#
+    assert crt_out("applyError", r#"{"error":""}"#) ==
+        r#"{"status":503,"body":{"error":"","pending":true,"retryable":true}}"#
+    assert crt_out("applyError", r#"{"error":5}"#) == "REFUSED:-2"
+    assert crt_out("applyError", "{}") == "REFUSED:-2"
+    assert crt_out("checkpointGate", r#"{"hasWorkspace":true,"hasState":true}"#) == r#"{"ok":true,"error":""}"#
+    let missing = r#"{"ok":false,"error":"pending runtime upgrade checkpoint parts are unavailable"}"#
+    assert crt_out("checkpointGate", r#"{"hasWorkspace":false,"hasState":true}"#) == missing
+    assert crt_out("checkpointGate", r#"{"hasWorkspace":true,"hasState":false}"#) == missing
+    assert crt_out("checkpointGate", r#"{"hasWorkspace":false,"hasState":false}"#) == missing
+    assert crt_small("checkpointGate", r#"{"hasWorkspace":true,"hasState":true}"#) == -1
+    assert crt_out("checkpointGate", r#"{"hasWorkspace":1,"hasState":true}"#) == "REFUSED:-2"
+}

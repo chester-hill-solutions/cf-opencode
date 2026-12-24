@@ -275,9 +275,8 @@ priv fn runtime_upgrade_image_prefix_char(c: u8) -> bool {
         c == '.' || c == '_' || c == ':' || c == '/' || c == '-'
 }
 
-/// ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ with String.length <= 2048.
-pub fn runtime_upgrade_pinned_image_text(text: str) -> bool {
-    if utf16_length(text) > RUNTIME_UPGRADE_IMAGE_LIMIT { return false }
+/// ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ without a length bound.
+pub fn runtime_upgrade_pinned_image_matches(text: str) -> bool {
     if text.len() < 73u64 { return false }
     let at: i64 = -1
     for i in 0..text.len() {
@@ -302,6 +301,12 @@ pub fn runtime_upgrade_pinned_image_text(text: str) -> bool {
         if !std.enc.is_lower_hex_byte(c) { return false }
     }
     true
+}
+
+/// ^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ with String.length <= 2048.
+pub fn runtime_upgrade_pinned_image_text(text: str) -> bool {
+    if utf16_length(text) > RUNTIME_UPGRADE_IMAGE_LIMIT { return false }
+    runtime_upgrade_pinned_image_matches(text)
 }
 
 /// Number.isSafeInteger(value) && value > 0.

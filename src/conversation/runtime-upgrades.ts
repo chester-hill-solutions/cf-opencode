@@ -1,18 +1,21 @@
 import { makeClient, portFetch } from "../opencode"
 import type { ContainerPort } from "../opencode"
-import { ConversationStore, type CheckpointManifest } from "../state"
+import { ConversationStore, type CheckpointManifest, type ConversationState } from "../state"
 import type { ConversationUsage, UsageCutoverLedger } from "./usage"
 import type { ConversationRecoveryActions } from "./recovery-actions"
 import type { ConversationRuntime } from "./runtime"
 import type { ConversationImages } from "./images"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationLease } from "./lease"
-import { ACCOUNTING_POLICY_ID, verifyAccountingPolicy } from "../accounting-policy"
-import { recoveryQueueSummary } from "../recovery"
+import { verifyAccountingPolicy } from "../accounting-policy"
 import { type ArchivePolicyEnv } from "../archive-policy"
+import { backend } from "../blood/backend"
+import type { ConversationRuntimeUpgradeErrorCode, ConversationRuntimeUpgradePlanJson } from "../blood/api-conversation-runtime-upgrades"
+import { errorMessage } from "./mutation"
 import { proveRuntimeQuiescence } from "../runtime-quiescence"
 import {
   parseRuntimeUpgradePending,
+  RuntimeUpgradeError,
   type RuntimeUpgradeCompletion,
   type RuntimeUpgradePending,
 } from "../runtime-upgrade"
@@ -31,6 +34,26 @@ interface RuntimeUpgradePlanFailure {
   status: number
   error: string
   blockers: string[]
+}
+
+type RuntimeUpgradePlanGate =
+  | { blocked: true; failure: RuntimeUpgradePlanFailure }
+  | { blocked: false; centralSnapshotID?: unknown }
+
+interface RuntimeUpgradePlanBuildInput {
+  owned: boolean
+  sessionID?: string
+  targetImage: string
+  centralSnapshotID?: unknown
+}
+
+interface RuntimeUpgradePlanAssemblyInput {
+  sessionID: string
+  contextDigest: string
+  sourceGeneration: string
+  targetImage: string
+  localSnapshotID: string
+  centralSnapshotID?: unknown
 }
 
 export interface ConversationRuntimeUpgradesOptions {
@@ -71,157 +94,214 @@ export class ConversationRuntimeUpgrades {
 
   async pending(): Promise<RuntimeUpgradePending | undefined> {
     const raw = await this.options.storage.get<unknown>("runtimeUpgradePending")
-    if (raw === undefined) return undefined
-    const pending = parseRuntimeUpgradePending(raw)
-    if (pending.conversationID !== this.options.id) {
-      throw new Error("runtime upgrade intent belongs to another conversation")
+    const lookup = backend.conversationRuntimeUpgradePendingLookup({
+      present: raw !== undefined,
+      raw,
+      conversationID: this.options.id,
+    })
+    if (lookup.kind === "none") return undefined
+    if (lookup.kind === "invalid") {
+      if (lookup.parse) throw new RuntimeUpgradeError(lookup.message)
+      throw new Error(lookup.message)
     }
-    return pending
+    return lookup.pending as RuntimeUpgradePending
   }
 
   async hasPending(): Promise<boolean> {
-    return (await this.options.storage.get<unknown>("runtimeUpgradePending")) !== undefined
+    const raw = await this.options.storage.get<unknown>("runtimeUpgradePending")
+    return backend.conversationRuntimeUpgradeHasPending({ present: raw !== undefined })
   }
 
   async preview(): Promise<Response> {
-    return this.options.withAdmissionLock(async () => {
-      const live = this.options.live()
-      if (live.admitting || live.pumping || this.options.recoveryActions.active) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
-      try {
-        return await this.options.recoveryActions.runAction(() => this.options.usage.serialize(async () => {
-          const pending = await this.pending()
-          if (pending) {
-            const state = await this.options.store.get()
-            const ledger = await this.options.usage.ledger().catch(() => undefined)
-            if (!ledger || ledger.conversationID !== this.options.id || ledger.holds.length || ledger.blockers.length ||
-              state.sessionID !== pending.sessionID || (state.queue?.length ?? 0) > 0 || state.budgetReservation || state.checkpointPending ||
-              (state.phase ?? "idle") !== "idle") {
-              return Response.json({ pending: true, canApply: false, error: "runtime upgrade resume is blocked by changed work or usage state" }, { status: 409 })
-            }
-            return Response.json({ pending: true, canApply: true, planID: pending.planID, sessionID: pending.sessionID, targetImage: pending.targetImage })
-          }
-          const draft = await this.buildPlan()
-          if (!draft.ok) return Response.json({ canApply: false, blockers: draft.blockers, error: draft.error }, { status: draft.status })
-          return Response.json(draft.body)
-        }))
-      } catch {
-        return Response.json({ error: "runtime upgrade preview could not be verified", retryable: true }, { status: 503 })
-      }
+    return this.options.withAdmissionLock(() => this.previewLocked())
+  }
+
+  private async previewLocked(): Promise<Response> {
+    const live = this.options.live()
+    const gate = backend.conversationRuntimeUpgradeLiveGate({
+      admitting: live.admitting,
+      pumping: live.pumping,
+      recoveryActive: this.options.recoveryActions.active,
     })
+    if (gate.blocked) return Response.json(gate.body, { status: gate.status })
+    try {
+      const result = await this.options.recoveryActions.runAction(
+        () => this.options.usage.serialize(() => this.previewSerialized()),
+      )
+      return result
+    } catch {
+      const response = backend.conversationRuntimeUpgradePreviewErrorResponse({})
+      return Response.json(response.body, { status: response.status })
+    }
+  }
+
+  private async previewSerialized(): Promise<Response> {
+    const pending = await this.pending()
+    if (pending) return this.previewPendingResponse(pending)
+    const draft = await this.buildPlan()
+    const response = backend.conversationRuntimeUpgradePreviewDraftResponse(draft)
+    return Response.json(response.body, { status: response.status })
+  }
+
+  private async previewPendingResponse(pending: RuntimeUpgradePending): Promise<Response> {
+    const state = await this.options.store.get()
+    const decision = await this.previewPendingDecision(pending, state)
+    return Response.json(decision.body, { status: decision.status })
+  }
+
+  private async previewPendingDecision(pending: RuntimeUpgradePending, state: ConversationState) {
+    const ledger = await this.readLedgerState()
+    return backend.conversationRuntimeUpgradePreviewPending({
+      conversationID: this.options.id,
+      pending,
+      state,
+      ledgerAvailable: ledger.available,
+      ledger: ledger.value ?? null,
+    })
+  }
+
+  private async readLedgerState(): Promise<{ available: boolean; value?: UsageCutoverLedger }> {
+    let value: UsageCutoverLedger | undefined
+    let available = true
+    try {
+      value = await this.options.usage.ledger()
+    } catch {
+      available = false
+    }
+    return { available, value }
+  }
+
+  private respondError(code: ConversationRuntimeUpgradeErrorCode): Response {
+    const response = backend.conversationRuntimeUpgradeErrorResponse({ code })
+    return Response.json(response.body, { status: response.status })
   }
 
   private async buildPlan(owned = false): Promise<RuntimeUpgradePlanSuccess | RuntimeUpgradePlanFailure> {
     const state = await this.options.store.get()
-    const sessionID = state.sessionID
-    const blockers: string[] = []
     const live = this.options.live()
-    if (!sessionID) blockers.push("original_session_required")
-    if ((state.phase ?? "idle") !== "idle") blockers.push("conversation_not_idle")
-    if ((state.queue?.length ?? 0) > 0) blockers.push("queued_work")
-    if (state.budgetReservation) blockers.push("local_usage_hold")
-    if (state.checkpointPending) blockers.push("checkpoint_pending")
-    if (live.admitting || live.pumping || !this.options.recoveryActions.active) blockers.push("live_local_operation")
-    const target = this.options.container()?.images?.evented
-    const targetImage = typeof target === "string" ? target : ""
-    if (!/^[a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$/.test(targetImage)) blockers.push("pinned_evented_image_unavailable")
-    if ((await this.options.storage.get<unknown>("containerImageVariant")) === "evented") blockers.push("runtime_already_evented")
-    let ledger: UsageCutoverLedger | undefined
+    const recoveryActive = this.options.recoveryActions.active
+    const eventedImage = this.options.container()?.images?.evented
+    const targetImage = typeof eventedImage === "string" ? eventedImage : ""
+    const gate = await this.planBlockerGate(state, live, recoveryActive, targetImage)
+    if (gate.blocked) return gate.failure
     try {
-      ledger = await this.options.usage.ledger()
-      if (ledger.conversationID !== this.options.id || ledger.blockers.length || ledger.holds.length) {
-        blockers.push("central_usage_hold_or_ledger_blocker")
-      }
+      const plan = await this.inspectPlan({
+        owned, sessionID: state.sessionID, targetImage, centralSnapshotID: gate.centralSnapshotID,
+      })
+      return plan
     } catch {
-      blockers.push("central_usage_authority_unavailable")
-    }
-    if (blockers.length) {
-      return {
-        ok: false,
-        status: blockers.includes("central_usage_authority_unavailable") ? 503 : 409,
-        error: "runtime upgrade is blocked",
-        blockers,
-      }
-    }
-    try {
-      const inspect = async (): Promise<RuntimeUpgradePlanSuccess> => {
-        if (owned) await this.options.prepareOwned()
-        const port = this.options.runtime.apiPort
-        const generation = this.options.runtime.generation
-        if (!port || !generation) throw new Error("runtime generation unavailable")
-        const client = makeClient(portFetch(port))
-        await verifyAccountingPolicy(client)
-        const quiescent = await this.proveSession(client, sessionID!)
-        if (quiescent.proof.sessionID !== sessionID || quiescent.proof.runtimeGeneration !== generation) {
-          throw new Error("runtime changed during quiescence proof")
-        }
-        const localSnapshot = await this.runtimeUpgradeLocalSnapshot()
-        const localSnapshotID = await this.sha256(JSON.stringify(localSnapshot))
-        const sourceGeneration = generation
-        const planCore = {
-          conversationID: this.options.id,
-          sessionID,
-          contextDigest: quiescent.proof.contextDigest,
-          sourceGeneration,
-          targetImage,
-          localSnapshotID,
-          centralSnapshotID: ledger!.snapshotID,
-        }
-        const planID = await this.sha256(JSON.stringify(planCore))
-        const manifest: CheckpointManifest = {
-          workspace: { key: "preview/workspace.tar.gz", size: 1, encrypted: true },
-          state: { key: "preview/state.tar.gz", size: 1, encrypted: true },
-          createdAt: 1,
-        }
-        const intent: RuntimeUpgradePending = {
-          planID,
-          conversationID: this.options.id,
-          sessionID: sessionID!,
-          contextDigest: quiescent.proof.contextDigest,
-          sourceGeneration,
-          targetImage,
-          checkpointManifest: manifest,
-          startedAt: Math.max(1, Date.now()),
-        }
-        return {
-          ok: true,
-          pending: intent,
-          body: {
-            canApply: true,
-            planID,
-            conversationID: this.options.id,
-            sessionID,
-            sourceGeneration,
-            targetImage,
-            contextDigest: quiescent.proof.contextDigest,
-            localSnapshotID,
-            centralSnapshotID: ledger!.snapshotID,
-            checkpointParts: ["workspace", "state"],
-            note: "Applying checkpoints and verifies the saved session before switching this conversation to the evented runtime.",
-          },
-        }
-      }
-      return owned ? await inspect() : await this.options.withRuntimeUse(inspect)
-    } catch {
-      return { ok: false, status: 503, error: "runtime upgrade quiescence could not be verified", blockers: ["runtime_or_session_unavailable"] }
+      return backend.conversationRuntimeUpgradeQuiescenceFailure<RuntimeUpgradePlanFailure>({})
     }
   }
 
-  private async runtimeUpgradeLocalSnapshot(): Promise<UnknownRecord> {
-    const state = await this.options.store.get()
-    return {
-      sessionID: state.sessionID ?? null,
-      phase: state.phase ?? "idle",
-      queue: recoveryQueueSummary(state),
-      budgetReservation: state.budgetReservation ?? null,
-      checkpointPending: state.checkpointPending ?? null,
-      checkpointManifest: state.checkpointManifest ?? null,
-      checkpointKey: state.checkpointKey ?? null,
-      settingsVersion: state.settingsVersion ?? null,
-      operatorReconciliation: state.operatorReconciliation ?? null,
-      containerImageVariant: await this.options.storage.get<unknown>("containerImageVariant") ?? null,
+  private async planBlockerGate(
+    state: ConversationState,
+    live: { admitting: boolean; pumping: boolean },
+    recoveryActive: boolean,
+    targetImage: string,
+  ): Promise<RuntimeUpgradePlanGate> {
+    const read = {
+      containerImageVariant: (await this.options.storage.get<unknown>("containerImageVariant")) ?? null,
+      ledger: await this.readLedgerState(),
     }
+    const blocked = backend.conversationRuntimeUpgradePlanBlockers({
+      conversationID: this.options.id,
+      state,
+      live,
+      recoveryActive,
+      eventedImage: targetImage,
+      containerImageVariant: read.containerImageVariant,
+      ledgerAvailable: read.ledger.available,
+      ledger: read.ledger.value ?? null,
+    })
+    if (blocked.ok) return { blocked: false, centralSnapshotID: read.ledger.value?.snapshotID }
+    return {
+      blocked: true,
+      failure: { ok: false, status: blocked.status, error: blocked.error, blockers: blocked.blockers },
+    }
+  }
+
+  private async inspectPlan(input: RuntimeUpgradePlanBuildInput): Promise<RuntimeUpgradePlanSuccess> {
+    if (input.owned) {
+      const ownedPlan = await this.buildPlanSuccess(input)
+      return ownedPlan
+    }
+    const sharedPlan = await this.options.withRuntimeUse(() => this.buildPlanSuccess(input))
+    return sharedPlan
+  }
+
+  private async buildPlanSuccess(input: RuntimeUpgradePlanBuildInput): Promise<RuntimeUpgradePlanSuccess> {
+    if (input.owned) await this.options.prepareOwned()
+    const port = this.options.runtime.apiPort
+    const generation = this.options.runtime.generation
+    const availability = backend.conversationRuntimeUpgradeRuntimeAvailability({
+      portPresent: Boolean(port),
+      generation: generation ?? null,
+    })
+    if (!availability.ok || !port || !generation) throw new Error(availability.error)
+    const client = makeClient(portFetch(port))
+    await verifyAccountingPolicy(client)
+    const planSessionID = input.sessionID ?? ""
+    const quiescent = await this.proveSession(client, planSessionID)
+    this.assertQuiescenceProof(quiescent.proof, planSessionID, generation)
+    const localSnapshotID = await this.hashLocalSnapshot()
+    const plan = await this.assemblePlan({
+      sessionID: planSessionID,
+      contextDigest: quiescent.proof.contextDigest,
+      sourceGeneration: generation,
+      targetImage: input.targetImage,
+      localSnapshotID,
+      centralSnapshotID: input.centralSnapshotID,
+    })
+    return { ok: true, body: { ...plan.body }, pending: plan.pending as RuntimeUpgradePending }
+  }
+
+  private assertQuiescenceProof(
+    proof: { sessionID: unknown; runtimeGeneration: unknown },
+    sessionID: string,
+    sourceGeneration: string,
+  ): void {
+    const gate = backend.conversationRuntimeUpgradeQuiescenceProofGate({
+      proofSessionID: proof.sessionID,
+      proofRuntimeGeneration: proof.runtimeGeneration,
+      sessionID,
+      sourceGeneration,
+    })
+    if (!gate.ok) throw new Error(gate.error)
+  }
+
+  private async hashLocalSnapshot(): Promise<string> {
+    const localState = await this.options.store.get()
+    const localSnapshotJSON = backend.conversationRuntimeUpgradeLocalSnapshotPayload({
+      state: localState,
+      containerImageVariant: (await this.options.storage.get<unknown>("containerImageVariant")) ?? null,
+    })
+    return this.sha256(localSnapshotJSON)
+  }
+
+  private async assemblePlan(input: RuntimeUpgradePlanAssemblyInput): Promise<ConversationRuntimeUpgradePlanJson> {
+    const central = input.centralSnapshotID === undefined ? {} : { centralSnapshotID: input.centralSnapshotID }
+    const planCoreJSON = backend.conversationRuntimeUpgradePlanCorePayload({
+      conversationID: this.options.id,
+      sessionID: input.sessionID,
+      contextDigest: input.contextDigest,
+      sourceGeneration: input.sourceGeneration,
+      targetImage: input.targetImage,
+      localSnapshotID: input.localSnapshotID,
+      ...central,
+    })
+    const planID = await this.sha256(planCoreJSON)
+    return backend.conversationRuntimeUpgradePlan({
+      conversationID: this.options.id,
+      sessionID: input.sessionID,
+      contextDigest: input.contextDigest,
+      sourceGeneration: input.sourceGeneration,
+      targetImage: input.targetImage,
+      localSnapshotID: input.localSnapshotID,
+      ...central,
+      planID,
+      now: Date.now(),
+    })
   }
 
   private async sha256(value: string): Promise<string> {
@@ -239,14 +319,15 @@ export class ConversationRuntimeUpgrades {
       getRuntimeGeneration: async (signal) => {
         const control = await this.options.runtime.port(CONTROL_PORT)
         const response = await control.fetch("http://container/start", { method: "POST", signal })
-        if (!response.ok) throw new Error("runtime proof unavailable")
-        const proof = await response.json() as UnknownRecord
-        if (proof.ok !== true || proof.accountingPolicy !== ACCOUNTING_POLICY_ID ||
-          typeof proof.opencodeGeneration !== "string" || !proof.opencodeGeneration) {
-          throw new Error("runtime generation proof invalid")
+        if (!response.ok) {
+          const checked = backend.conversationRuntimeUpgradeProofCheck({ responseOk: false, proof: null })
+          throw new Error(checked.error)
         }
-        this.options.runtime.recordProof(proof.opencodeGeneration, proof.eventPersistence === true)
-        return proof.opencodeGeneration
+        const proof: unknown = await response.json()
+        const checked = backend.conversationRuntimeUpgradeProofCheck({ responseOk: true, proof })
+        if (!checked.ok) throw new Error(checked.error)
+        this.options.runtime.recordProof(checked.generation, checked.recordPersistence)
+        return checked.generation
       },
     })
   }
@@ -256,82 +337,135 @@ export class ConversationRuntimeUpgrades {
   }
 
   async apply(expectedPlanID: string): Promise<Response> {
-    return this.options.withAdmissionLock(async () => {
-      const live = this.options.live()
-      if (live.admitting || live.pumping || this.options.recoveryActions.active) {
-        return Response.json({ error: "conversation has a live local operation" }, { status: 409 })
-      }
-      try {
-        return await this.options.recoveryActions.runAction(async () => {
-          if (!await this.options.stopStream()) return Response.json({ error: "native stream did not drain; runtime was kept" }, { status: 503 })
-          return this.options.usage.serialize(() => this.options.withRuntimeExclusive(async () => {
-            const completed = await this.options.storage.get<RuntimeUpgradeCompletion>("runtimeUpgradeCompletion")
-            if (completed?.planID === expectedPlanID && completed.conversationID === this.options.id) {
-              return Response.json({ ok: true, completed: true, replayed: true, receipt: completed })
-            }
-            let pending = await this.pending()
-            if (!pending) {
-              const plan = await this.buildPlan(true)
-              if (!plan.ok) return Response.json({ error: plan.error, blockers: plan.blockers }, { status: plan.status })
-              if (plan.pending.planID !== expectedPlanID) return Response.json({ error: "runtime upgrade plan changed; review a fresh preview" }, { status: 409 })
-              if (!await this.options.checkpoints.captureOwned()) return Response.json({ error: "checkpoint failed; current runtime was kept" }, { status: 503 })
-              const latestState = await this.options.store.get()
-              const manifest = latestState.checkpointManifest
-              if (!manifest) return Response.json({ error: "a published split checkpoint is required; current runtime was kept" }, { status: 503 })
-              await this.validateRuntimeUpgradeArchive(manifest)
-              if (!this.options.runtime.apiPort) return Response.json({ error: "runtime port changed after checkpoint; current runtime was kept" }, { status: 409 })
-              const afterCheckpoint = await this.proveSession(
-                makeClient(portFetch(this.options.runtime.apiPort)),
-                plan.pending.sessionID,
-              )
-              if (afterCheckpoint.proof.contextDigest !== plan.pending.contextDigest ||
-                afterCheckpoint.proof.runtimeGeneration !== plan.pending.sourceGeneration) {
-                return Response.json({ error: "session changed after checkpoint; current runtime was kept" }, { status: 409 })
-              }
-              pending = parseRuntimeUpgradePending({ ...plan.pending, checkpointManifest: manifest })
-              await this.options.storage.transaction(async (txn) => {
-                await txn.put("runtimeUpgradePending", pending!)
-                await txn.put("containerImageVariant", "evented")
-              })
-            } else if (pending.planID !== expectedPlanID) {
-              return Response.json({ error: "another runtime upgrade is pending" }, { status: 409 })
-            }
-            const current = await this.options.store.get()
-            const ledger = await this.options.usage.ledger().catch(() => undefined)
-            const currentLive = this.options.live()
-            if (!ledger || ledger.conversationID !== this.options.id || ledger.holds.length || ledger.blockers.length ||
-              current.sessionID !== pending.sessionID || (current.queue?.length ?? 0) > 0 || current.budgetReservation || current.checkpointPending ||
-              (current.phase ?? "idle") !== "idle" || currentLive.admitting || currentLive.pumping) {
-              return Response.json({ error: "runtime upgrade resume is blocked by changed work or usage state" }, { status: 409 })
-            }
-            await this.validateRuntimeUpgradeArchive(pending.checkpointManifest)
-            const container = this.options.container()
-            if (!container) return Response.json({ error: "container binding unavailable; upgrade remains pending" }, { status: 503 })
-            if (container.images?.evented !== pending.targetImage) {
-              return Response.json({ error: "configured evented image changed; upgrade remains pending" }, { status: 409 })
-            }
-            if (!(await this.options.runtime.stop())) {
-              return Response.json({ error: "container stop was not confirmed; upgrade remains pending" }, { status: 503 })
-            }
-            if (!(await this.options.leases.releaseAfterStop())) {
-              return Response.json({ error: "container lease release is pending; upgrade remains pending" }, { status: 503 })
-            }
-            this.runtimeUpgradeResuming = true
-            try {
-              await this.options.prepareOwned()
-            } finally {
-              this.runtimeUpgradeResuming = false
-            }
-            const receipt = await this.options.storage.get<RuntimeUpgradeCompletion>("runtimeUpgradeCompletion")
-            if (!receipt || receipt.planID !== expectedPlanID) {
-              return Response.json({ error: "restored runtime proof is incomplete; upgrade remains pending" }, { status: 503 })
-            }
-            return Response.json({ ok: true, completed: true, receipt })
-          }))
-        })
-      } catch (error) {
-        return Response.json({ error: errorMessage(error), pending: true, retryable: true }, { status: 503 })
-      }
+    return this.options.withAdmissionLock(() => this.applyLocked(expectedPlanID))
+  }
+
+  private async applyLocked(expectedPlanID: string): Promise<Response> {
+    const live = this.options.live()
+    const gate = backend.conversationRuntimeUpgradeLiveGate({
+      admitting: live.admitting,
+      pumping: live.pumping,
+      recoveryActive: this.options.recoveryActions.active,
+    })
+    if (gate.blocked) return Response.json(gate.body, { status: gate.status })
+    try {
+      const result = await this.options.recoveryActions.runAction(() => this.applyAction(expectedPlanID))
+      return result
+    } catch (error) {
+      const response = backend.conversationRuntimeUpgradeApplyErrorResponse({ error: errorMessage(error) })
+      return Response.json(response.body, { status: response.status })
+    }
+  }
+
+  private async applyAction(expectedPlanID: string): Promise<Response> {
+    if (!await this.options.stopStream()) return this.respondError("stream_not_drained")
+    return this.options.usage.serialize(
+      () => this.options.withRuntimeExclusive(() => this.applyExclusive(expectedPlanID)),
+    )
+  }
+
+  private async applyExclusive(expectedPlanID: string): Promise<Response> {
+    const completed = await this.options.storage.get<RuntimeUpgradeCompletion>("runtimeUpgradeCompletion")
+    const replay = backend.conversationRuntimeUpgradeApplyReplay({
+      expectedPlanID,
+      conversationID: this.options.id,
+      completed: completed ?? null,
+    })
+    if (replay.action === "replay") return Response.json(replay.body, { status: replay.status })
+    let pending = await this.pending()
+    if (!pending) {
+      const prepared = await this.preparePending(expectedPlanID)
+      if (prepared instanceof Response) return prepared
+      pending = prepared
+    } else {
+      const decision = backend.conversationRuntimeUpgradeApplyPendingDecision({ pending, expectedPlanID })
+      if (decision.action === "respond") return Response.json(decision.body, { status: decision.status })
+    }
+    return this.finishApply(pending, expectedPlanID)
+  }
+
+  private async preparePending(expectedPlanID: string): Promise<RuntimeUpgradePending | Response> {
+    const draft = await this.buildPlan(true)
+    if (!draft.ok) {
+      const failure = backend.conversationRuntimeUpgradeApplyPlanDecision({
+        ok: false, status: draft.status, error: draft.error, blockers: draft.blockers, expectedPlanID,
+      })
+      if (failure.action === "respond") return Response.json(failure.body, { status: failure.status })
+      return this.respondError("plan_changed")
+    }
+    const decision = backend.conversationRuntimeUpgradeApplyPlanDecision({
+      ok: true, planID: draft.pending.planID, expectedPlanID,
+    })
+    if (decision.action === "respond") return Response.json(decision.body, { status: decision.status })
+    if (!await this.options.checkpoints.captureOwned()) return this.respondError("checkpoint_failed")
+    const latestState = await this.options.store.get()
+    const manifest = latestState.checkpointManifest
+    if (!manifest) return this.respondError("split_checkpoint_required")
+    await this.validateRuntimeUpgradeArchive(manifest)
+    const afterPort = this.options.runtime.apiPort
+    if (!afterPort) return this.respondError("port_changed")
+    const afterCheckpoint = await this.proveSession(makeClient(portFetch(afterPort)), draft.pending.sessionID)
+    const proofGate = backend.conversationRuntimeUpgradeAfterCheckpointGate({
+      proofContextDigest: afterCheckpoint.proof.contextDigest,
+      proofRuntimeGeneration: afterCheckpoint.proof.runtimeGeneration,
+      contextDigest: draft.pending.contextDigest,
+      sourceGeneration: draft.pending.sourceGeneration,
+    })
+    if (proofGate.blocked) return Response.json(proofGate.body, { status: proofGate.status })
+    return this.persistPending(draft.pending, manifest)
+  }
+
+  private async persistPending(
+    planPending: RuntimeUpgradePending,
+    manifest: CheckpointManifest,
+  ): Promise<RuntimeUpgradePending> {
+    const nextPending = parseRuntimeUpgradePending({ ...planPending, checkpointManifest: manifest })
+    await this.options.storage.transaction(async (txn) => {
+      await txn.put("runtimeUpgradePending", nextPending)
+      await txn.put("containerImageVariant", "evented")
+    })
+    return nextPending
+  }
+
+  private async finishApply(pending: RuntimeUpgradePending, expectedPlanID: string): Promise<Response> {
+    const current = await this.options.store.get()
+    const resumeGate = await this.applyResumeGate(pending, current)
+    if (resumeGate.blocked) return Response.json(resumeGate.body, { status: resumeGate.status })
+    await this.validateRuntimeUpgradeArchive(pending.checkpointManifest)
+    const container = this.options.container()
+    const containerGate = backend.conversationRuntimeUpgradeApplyContainerGate({
+      containerPresent: Boolean(container),
+      eventedImage: container?.images?.evented ?? null,
+      targetImage: pending.targetImage,
+    })
+    if (containerGate.action === "respond") return Response.json(containerGate.body, { status: containerGate.status })
+    if (!(await this.options.runtime.stop())) return this.respondError("stop_unconfirmed")
+    if (!(await this.options.leases.releaseAfterStop())) return this.respondError("lease_pending")
+    this.runtimeUpgradeResuming = true
+    try {
+      await this.options.prepareOwned()
+    } finally {
+      this.runtimeUpgradeResuming = false
+    }
+    const receipt = await this.options.storage.get<RuntimeUpgradeCompletion>("runtimeUpgradeCompletion")
+    const receiptDecision = backend.conversationRuntimeUpgradeApplyReceipt({
+      receipt: receipt ?? null,
+      expectedPlanID,
+    })
+    return Response.json(receiptDecision.body, { status: receiptDecision.status })
+  }
+
+  private async applyResumeGate(pending: RuntimeUpgradePending, current: ConversationState) {
+    const ledger = await this.readLedgerState()
+    const currentLive = this.options.live()
+    return backend.conversationRuntimeUpgradeResumeBlocked({
+      conversationID: this.options.id,
+      pending,
+      state: current,
+      ledgerAvailable: ledger.available,
+      ledger: ledger.value ?? null,
+      liveAdmitting: currentLive.admitting,
+      livePumping: currentLive.pumping,
     })
   }
 
@@ -341,18 +475,19 @@ export class ConversationRuntimeUpgrades {
     split: true
   }> {
     await this.validateRuntimeUpgradeArchive(pending.checkpointManifest)
+    const stateManifest = pending.checkpointManifest.state
+    const manifestGate = backend.conversationRuntimeUpgradeCheckpointGate({
+      hasWorkspace: true,
+      hasState: stateManifest !== undefined,
+    })
+    if (!manifestGate.ok || !stateManifest) throw new Error(manifestGate.error)
     const workspace = await this.options.archives.bucket.get(pending.checkpointManifest.workspace.key)
-    const state = await this.options.archives.bucket.get(pending.checkpointManifest.state!.key)
-    if (!workspace || !state) throw new Error("pending runtime upgrade checkpoint parts are unavailable")
+    const state = await this.options.archives.bucket.get(stateManifest.key)
+    const partsGate = backend.conversationRuntimeUpgradeCheckpointGate({
+      hasWorkspace: Boolean(workspace),
+      hasState: Boolean(state),
+    })
+    if (!partsGate.ok || !workspace || !state) throw new Error(partsGate.error)
     return { workspace, state, split: true }
-  }
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
   }
 }
