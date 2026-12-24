@@ -1,6 +1,209 @@
 namespace aboiteau.backend
 
-// Runtime request guards from src/workspace-sync.ts.
+// Runtime request guards and conversation workspace-sync decisions from
+// src/workspace-sync.ts and src/conversation/workspace-sync.ts.
+//
+// Route/method decisions, default/manual/keep-synced status selection and
+// bindingID scoping, mode validation, manual/automatic eligibility and busy/warm
+// gates, outcome/record/syncedAt selection, schedule/cancel control plans,
+// control-request descriptors and error envelopes live here. Storage reads and
+// writes, locks, clocks, network/control calls, token retrieval, AbortSignal
+// timers and Response construction stay in TypeScript.
+
+pub const WS_STORAGE_KEY: str = "workspaceBranchSync"
+pub const WS_INTERVAL_MS: f64 = 60_000.0
+pub const WS_MODE_SCHEDULE_MS: f64 = 1_000.0
+pub const WS_CONTROL_TIMEOUT_MS: f64 = 150_000.0
+pub const WS_METHOD_MESSAGE: str = "method not allowed"
+pub const WS_ALLOW: str = "GET, PUT, POST"
+pub const WS_MODE_ERROR: str = "Choose Manual Sync or Keep synced."
+pub const WS_UNBOUND_ERROR: str = "Bind a repository before setting its branch sync mode."
+pub const WS_MANUAL_ERROR: str = "Open a running workspace with a bound repository before syncing."
+pub const WS_BUSY_ERROR: str = "Wait for the current work and queued turns to finish before syncing."
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsConstantsOut {
+    storageKey: str
+    intervalMs: f64
+    modeScheduleMs: f64
+    controlTimeoutMs: f64
+    methodMessage: str
+    allow: str
+    invalidModeMessage: str
+    unboundMessage: str
+    manualUnavailableMessage: str
+    manualBusyMessage: str
+}
+
+@derive(std.Json)
+pub struct WsStatusIn {
+    stored: std.json.Value = .Null
+    bindingID: str = ""
+}
+
+@derive(std.Json)
+pub struct WsStatusOut {
+    mode: str
+    result: std.json.Value
+    syncedAt: std.json.Value
+}
+
+@derive(std.Json)
+pub struct WsStoredOut {
+    mode: str
+    result: std.json.Value
+    syncedAt: std.json.Value
+    bindingID: str
+}
+
+@derive(std.Json)
+pub struct WsStoreIn {
+    status: WsStatusOut
+    bindingID: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsRouteIn {
+    method: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsRouteOut {
+    kind: str
+    status: f64
+    message: str
+    allow: str
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsBindingPresentIn {
+    bindingPresent: bool
+}
+
+@derive(std.Json)
+pub struct WsGetPlanOut {
+    read: bool
+    status: WsStatusOut
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsModeParseOut {
+    ok: bool
+    mode: str
+    status: f64
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsGateOut {
+    ok: bool
+    status: f64
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsModeIn {
+    mode: str
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsWarmGateIn {
+    bindingPresent: bool = false
+    warm: bool = false
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsBusyIn {
+    busy: bool
+}
+
+@derive(std.Json)
+pub struct WsStatusModeIn {
+    status: WsStatusOut
+    mode: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsEffectIn {
+    mode: str
+    warm: bool
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsEffectOut {
+    schedule: bool
+    delayMs: f64
+    cancel: bool
+}
+
+@derive(std.Json)
+pub struct WsArmPlanIn {
+    status: WsStatusOut
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsArmPlanOut {
+    schedule: bool
+    delayMs: f64
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsAutomaticResultOut {
+    reschedule: bool
+    delayMs: f64
+}
+
+@derive(std.Json)
+pub struct WsRecordUpdateIn {
+    status: WsStatusOut
+    outcome: Option<str> = .None
+    at: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsAfterTargetIn {
+    target: Option<str> = .None
+    headCommit: str
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WsAfterControlIn {
+    ok: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsDecisionOut {
+    done: bool
+    outcome: str
+    cancelBody: bool
+}
+
+@derive(std.Json)
+pub struct WsResponseOutcomeIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsOutcomeOut {
+    outcome: str
+}
+
+@derive(std.Json)
+pub struct WsControlIn {
+    binding: std.json.Value
+    expected: str
+    target: str
+    token: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WsControlOut {
+    method: str
+    contentType: str
+    body: str
+    redirect: str
+    timeoutMs: f64
+}
 
 pub fn valid_sync_mode(text: str) -> bool {
     text == "manual" || text == "keep-synced"
@@ -14,6 +217,433 @@ pub fn valid_sync_commit(text: str) -> bool {
 pub fn valid_sync_outcome(text: str) -> bool {
     text == "synced" || text == "current" || text == "no-branch" || text == "local-ahead" ||
         text == "diverged" || text == "dirty" || text == "changed" || text == "unavailable"
+}
+
+priv fn ws_manual_default() -> WsStatusOut {
+    WsStatusOut { mode: "manual", result: .Null, syncedAt: .Null }
+}
+
+pub fn workspace_sync_constants_value() -> WsConstantsOut {
+    WsConstantsOut {
+        storageKey: WS_STORAGE_KEY.clone(),
+        intervalMs: WS_INTERVAL_MS,
+        modeScheduleMs: WS_MODE_SCHEDULE_MS,
+        controlTimeoutMs: WS_CONTROL_TIMEOUT_MS,
+        methodMessage: WS_METHOD_MESSAGE.clone(),
+        allow: WS_ALLOW.clone(),
+        invalidModeMessage: WS_MODE_ERROR.clone(),
+        unboundMessage: WS_UNBOUND_ERROR.clone(),
+        manualUnavailableMessage: WS_MANUAL_ERROR.clone(),
+        manualBusyMessage: WS_BUSY_ERROR.clone(),
+    }
+}
+
+/// Status selection: stored record applies only when its bindingID matches and
+/// its mode is valid; otherwise the explicit manual default is returned.
+pub fn workspace_sync_status_value(input: WsStatusIn) -> WsStatusOut {
+    if !input.stored.is_object() { return ws_manual_default() }
+    let binding = match json_property(input.stored, "bindingID") {
+        .Some(.Str { value }) => value,
+        _ => { return ws_manual_default() }
+    }
+    if binding != input.bindingID { return ws_manual_default() }
+    let mode = match json_property(input.stored, "mode") {
+        .Some(.Str { value }) => value,
+        _ => { return ws_manual_default() }
+    }
+    if !valid_sync_mode(mode) { return ws_manual_default() }
+    let result = match json_property(input.stored, "result") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let synced_at = match json_property(input.stored, "syncedAt") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    WsStatusOut { mode, result, syncedAt: synced_at }
+}
+
+pub fn workspace_sync_stored_value(input: WsStoreIn) -> WsStoredOut {
+    WsStoredOut {
+        mode: input.status.mode.clone(),
+        result: input.status.result.clone(),
+        syncedAt: input.status.syncedAt.clone(),
+        bindingID: input.bindingID.clone(),
+    }
+}
+
+pub fn workspace_sync_route_value(input: WsRouteIn) -> WsRouteOut {
+    if input.method == "GET" {
+        return WsRouteOut { kind: "get", status: 200.0, message: "", allow: "" }
+    }
+    if input.method == "POST" {
+        return WsRouteOut { kind: "post", status: 200.0, message: "", allow: "" }
+    }
+    if input.method == "PUT" {
+        return WsRouteOut { kind: "put", status: 200.0, message: "", allow: "" }
+    }
+    WsRouteOut {
+        kind: "method_not_allowed",
+        status: 405.0,
+        message: WS_METHOD_MESSAGE.clone(),
+        allow: WS_ALLOW.clone(),
+    }
+}
+
+pub fn workspace_sync_get_plan_value(input: WsBindingPresentIn) -> WsGetPlanOut {
+    WsGetPlanOut { read: input.bindingPresent, status: ws_manual_default() }
+}
+
+/// Mode input validation: only an object with a valid mode string is accepted.
+pub fn workspace_sync_parse_mode_value(document: std.json.Value) -> WsModeParseOut {
+    let value = match json_property(document, "value") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if !value.is_object() {
+        return WsModeParseOut { ok: false, mode: "", status: 400.0, error: WS_MODE_ERROR.clone() }
+    }
+    let mode = match json_property(value, "mode") {
+        .Some(.Str { value: text }) => text,
+        _ => {
+            return WsModeParseOut { ok: false, mode: "", status: 400.0, error: WS_MODE_ERROR.clone() }
+        }
+    }
+    if !valid_sync_mode(mode) {
+        return WsModeParseOut { ok: false, mode: "", status: 400.0, error: WS_MODE_ERROR.clone() }
+    }
+    WsModeParseOut { ok: true, mode, status: 0.0, error: "" }
+}
+
+pub fn workspace_sync_mode_binding_value(input: WsBindingPresentIn) -> WsGateOut {
+    if input.bindingPresent {
+        return WsGateOut { ok: true, status: 0.0, error: "" }
+    }
+    WsGateOut { ok: false, status: 409.0, error: WS_UNBOUND_ERROR.clone() }
+}
+
+pub fn workspace_sync_status_mode_value(input: WsStatusModeIn) -> WsStatusOut {
+    WsStatusOut {
+        mode: input.mode.clone(),
+        result: input.status.result.clone(),
+        syncedAt: input.status.syncedAt.clone(),
+    }
+}
+
+pub fn workspace_sync_mode_warm_value(input: WsModeIn) -> bool {
+    input.mode == "keep-synced"
+}
+
+pub fn workspace_sync_mode_effects_value(input: WsEffectIn) -> WsEffectOut {
+    WsEffectOut {
+        schedule: input.mode == "keep-synced" && input.warm,
+        delayMs: WS_MODE_SCHEDULE_MS,
+        cancel: input.mode == "manual",
+    }
+}
+
+pub fn workspace_sync_manual_eligibility_value(input: WsWarmGateIn) -> WsGateOut {
+    if input.bindingPresent && input.warm {
+        return WsGateOut { ok: true, status: 0.0, error: "" }
+    }
+    WsGateOut { ok: false, status: 409.0, error: WS_MANUAL_ERROR.clone() }
+}
+
+pub fn workspace_sync_manual_busy_value(input: WsBusyIn) -> WsGateOut {
+    if input.busy {
+        return WsGateOut { ok: false, status: 409.0, error: WS_BUSY_ERROR.clone() }
+    }
+    WsGateOut { ok: true, status: 0.0, error: "" }
+}
+
+pub fn workspace_sync_automatic_gate_value(input: WsWarmGateIn) -> bool {
+    input.bindingPresent && input.warm
+}
+
+pub fn workspace_sync_automatic_mode_value(document: std.json.Value) -> bool {
+    let status = match json_property(document, "status") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !status.is_object() { return false }
+    match json_property(status, "mode") {
+        .Some(.Str { value }) => value == "keep-synced",
+        _ => false,
+    }
+}
+
+pub fn workspace_sync_automatic_record_value(document: std.json.Value) -> bool {
+    match json_property(document, "busy") {
+        .Some(.Bool { value }) => !value,
+        _ => false,
+    }
+}
+
+pub fn workspace_sync_arm_read_value(document: std.json.Value) -> bool {
+    match json_property(document, "bindingPresent") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+pub fn workspace_sync_arm_plan_value(input: WsArmPlanIn) -> WsArmPlanOut {
+    WsArmPlanOut {
+        schedule: input.status.mode == "keep-synced",
+        delayMs: WS_INTERVAL_MS,
+    }
+}
+
+pub fn workspace_sync_automatic_result_value() -> WsAutomaticResultOut {
+    WsAutomaticResultOut { reschedule: true, delayMs: WS_INTERVAL_MS }
+}
+
+/// Record update: thrown sync failures become unavailable; result always
+/// replaces the prior result and syncedAt advances only on synced.
+pub fn workspace_sync_record_update_value(input: WsRecordUpdateIn) -> WsStatusOut {
+    let outcome = match input.outcome {
+        .Some(text) => if valid_sync_outcome(text) { text } else { "unavailable" },
+        .None => "unavailable",
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("outcome")
+    values.push(.Str { value: outcome.clone() })
+    keys.push("at")
+    values.push(provider_catalog_number_value(input.at))
+    let result = std.json.Value.Object { keys, values }
+    let synced_at = if outcome == "synced" {
+        provider_catalog_number_value(input.at)
+    } else {
+        input.status.syncedAt.clone()
+    }
+    WsStatusOut { mode: input.status.mode.clone(), result, syncedAt: synced_at }
+}
+
+pub fn workspace_sync_after_head_value(input: WsBindingPresentIn) -> WsDecisionOut {
+    if !input.bindingPresent {
+        return WsDecisionOut { done: true, outcome: "unavailable", cancelBody: false }
+    }
+    WsDecisionOut { done: false, outcome: "", cancelBody: false }
+}
+
+pub fn workspace_sync_after_target_value(input: WsAfterTargetIn) -> WsDecisionOut {
+    let target = match input.target {
+        .Some(value) => value,
+        .None => { return WsDecisionOut { done: true, outcome: "no-branch", cancelBody: false } }
+    }
+    if input.headCommit == target {
+        return WsDecisionOut { done: true, outcome: "current", cancelBody: false }
+    }
+    WsDecisionOut { done: false, outcome: "", cancelBody: false }
+}
+
+pub fn workspace_sync_control_plan_value(input: WsControlIn) -> WsControlOut {
+    let body: str = "{\"workspaceRepository\":"
+    body.push(std.json.encode<std.json.Value>(input.binding.clone()))
+    body.push(",\"expected\":")
+    body.push(std.json.encode<str>(input.expected.clone()))
+    body.push(",\"target\":")
+    body.push(std.json.encode<str>(input.target.clone()))
+    match input.token {
+        .Some(token) => {
+            body.push(",\"token\":")
+            body.push(std.json.encode<str>(token))
+        },
+        .None => {}
+    }
+    body.push("}")
+    WsControlOut {
+        method: "POST",
+        contentType: "application/json",
+        body,
+        redirect: "manual",
+        timeoutMs: WS_CONTROL_TIMEOUT_MS,
+    }
+}
+
+pub fn workspace_sync_after_control_value(input: WsAfterControlIn) -> WsDecisionOut {
+    if !input.ok {
+        return WsDecisionOut { done: true, outcome: "unavailable", cancelBody: true }
+    }
+    WsDecisionOut { done: false, outcome: "", cancelBody: false }
+}
+
+pub fn workspace_sync_response_outcome_value(input: WsResponseOutcomeIn) -> WsOutcomeOut {
+    match input.value {
+        .Str { value } => {
+            let outcome = value.clone()
+            if valid_sync_outcome(outcome) {
+                WsOutcomeOut { outcome }
+            } else {
+                WsOutcomeOut { outcome: "unavailable" }
+            }
+        },
+        _ => WsOutcomeOut { outcome: "unavailable" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers: JSON in -> JSON out; malformed input returns -2.
+
+pub fn workspace_sync_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WsConstantsOut>(workspace_sync_constants_value()), mut out)
+}
+
+pub fn workspace_sync_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let value = match cursor_field(root, "workspaceRepository") {
+        .Some(cursor) => cursor,
+        .None => {
+            return write_text("{\"kind\":\"none\",\"binding\":null}", mut out)
+        }
+    }
+    if (value.kind() ?? .Null) != .Object {
+        return write_text("{\"kind\":\"none\",\"binding\":null}", mut out)
+    }
+    if cursor_string(value, "status") != .Some("bound") {
+        return write_text("{\"kind\":\"none\",\"binding\":null}", mut out)
+    }
+    match workspace_repository_parse_receipt_cursor(value) {
+        .Some(binding) => {
+            let text: str = "{\"kind\":\"bound\",\"binding\":"
+            text.push(workspace_repository_binding_json(binding))
+            text.push("}")
+            write_text(text, mut out)
+        },
+        .None => write_text("{\"kind\":\"invalid\",\"binding\":null}", mut out),
+    }
+}
+
+pub fn workspace_sync_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsStatusIn = try { std.json.decode_bytes<WsStatusIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsStatusOut>(workspace_sync_status_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_stored_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsStoreIn = try { std.json.decode_bytes<WsStoreIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsStoredOut>(workspace_sync_stored_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsRouteIn = try { std.json.decode_bytes<WsRouteIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsRouteOut>(workspace_sync_route_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_get_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsBindingPresentIn = try { std.json.decode_bytes<WsBindingPresentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsGetPlanOut>(workspace_sync_get_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_parse_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<WsModeParseOut>(workspace_sync_parse_mode_value(document)), mut out)
+}
+
+pub fn workspace_sync_mode_binding_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsBindingPresentIn = try { std.json.decode_bytes<WsBindingPresentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsGateOut>(workspace_sync_mode_binding_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_status_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsStatusModeIn = try { std.json.decode_bytes<WsStatusModeIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsStatusOut>(workspace_sync_status_mode_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_mode_effects_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsEffectIn = try { std.json.decode_bytes<WsEffectIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsEffectOut>(workspace_sync_mode_effects_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_manual_eligibility_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsWarmGateIn = try { std.json.decode_bytes<WsWarmGateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsGateOut>(workspace_sync_manual_eligibility_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_manual_busy_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsBusyIn = try { std.json.decode_bytes<WsBusyIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsGateOut>(workspace_sync_manual_busy_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_arm_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsArmPlanIn = try { std.json.decode_bytes<WsArmPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsArmPlanOut>(workspace_sync_arm_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_automatic_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<WsAutomaticResultOut>(workspace_sync_automatic_result_value()), mut out)
+}
+
+pub fn workspace_sync_record_update_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsRecordUpdateIn = try { std.json.decode_bytes<WsRecordUpdateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsStatusOut>(workspace_sync_record_update_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_after_head_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsBindingPresentIn = try { std.json.decode_bytes<WsBindingPresentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsDecisionOut>(workspace_sync_after_head_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_after_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsAfterTargetIn = try { std.json.decode_bytes<WsAfterTargetIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsDecisionOut>(workspace_sync_after_target_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_control_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsControlIn = try { std.json.decode_bytes<WsControlIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsControlOut>(workspace_sync_control_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_after_control_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsAfterControlIn = try { std.json.decode_bytes<WsAfterControlIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsDecisionOut>(workspace_sync_after_control_value(parsed)), mut out)
+}
+
+pub fn workspace_sync_response_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WsResponseOutcomeIn = try { std.json.decode_bytes<WsResponseOutcomeIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WsOutcomeOut>(workspace_sync_response_outcome_value(parsed)), mut out)
 }
 
 @export("workspace_sync_mode")
@@ -38,4 +668,146 @@ pub fn wasm_workspace_sync_outcome(input: [u8]) -> bool {
         .Some(text) => valid_sync_outcome(text),
         .None => false,
     }
+}
+
+@export("workspace_sync_constants")
+pub fn wasm_workspace_sync_constants(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_constants_abi(input, mut out)
+}
+
+@export("workspace_sync_binding")
+pub fn wasm_workspace_sync_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_binding_abi(input, mut out)
+}
+
+@export("workspace_sync_status")
+pub fn wasm_workspace_sync_status(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_status_abi(input, mut out)
+}
+
+@export("workspace_sync_stored")
+pub fn wasm_workspace_sync_stored(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_stored_abi(input, mut out)
+}
+
+@export("workspace_sync_route")
+pub fn wasm_workspace_sync_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_route_abi(input, mut out)
+}
+
+@export("workspace_sync_get_plan")
+pub fn wasm_workspace_sync_get_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_get_plan_abi(input, mut out)
+}
+
+@export("workspace_sync_parse_mode")
+pub fn wasm_workspace_sync_parse_mode(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_parse_mode_abi(input, mut out)
+}
+
+@export("workspace_sync_mode_binding")
+pub fn wasm_workspace_sync_mode_binding(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_mode_binding_abi(input, mut out)
+}
+
+@export("workspace_sync_status_mode")
+pub fn wasm_workspace_sync_status_mode(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_status_mode_abi(input, mut out)
+}
+
+@export("workspace_sync_mode_warm")
+pub fn wasm_workspace_sync_mode_warm(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    let mode = match json_property(document, "mode") {
+        .Some(.Str { value }) => value,
+        _ => return false,
+    }
+    workspace_sync_mode_warm_value(WsModeIn { mode })
+}
+
+@export("workspace_sync_mode_effects")
+pub fn wasm_workspace_sync_mode_effects(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_mode_effects_abi(input, mut out)
+}
+
+@export("workspace_sync_manual_eligibility")
+pub fn wasm_workspace_sync_manual_eligibility(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_manual_eligibility_abi(input, mut out)
+}
+
+@export("workspace_sync_manual_busy")
+pub fn wasm_workspace_sync_manual_busy(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_manual_busy_abi(input, mut out)
+}
+
+@export("workspace_sync_automatic_gate")
+pub fn wasm_workspace_sync_automatic_gate(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    let binding = match json_property(document, "bindingPresent") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let warm = match json_property(document, "warm") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    workspace_sync_automatic_gate_value(WsWarmGateIn { bindingPresent: binding, warm })
+}
+
+@export("workspace_sync_automatic_mode")
+pub fn wasm_workspace_sync_automatic_mode(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    workspace_sync_automatic_mode_value(document)
+}
+
+@export("workspace_sync_automatic_record")
+pub fn wasm_workspace_sync_automatic_record(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    workspace_sync_automatic_record_value(document)
+}
+
+@export("workspace_sync_arm_read")
+pub fn wasm_workspace_sync_arm_read(input: [u8]) -> bool {
+    let document = match read_json(input) { .Some(v) => v, .None => { return false } }
+    workspace_sync_arm_read_value(document)
+}
+
+@export("workspace_sync_arm_plan")
+pub fn wasm_workspace_sync_arm_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_arm_plan_abi(input, mut out)
+}
+
+@export("workspace_sync_automatic_result")
+pub fn wasm_workspace_sync_automatic_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_automatic_result_abi(input, mut out)
+}
+
+@export("workspace_sync_record_update")
+pub fn wasm_workspace_sync_record_update(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_record_update_abi(input, mut out)
+}
+
+@export("workspace_sync_after_head")
+pub fn wasm_workspace_sync_after_head(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_after_head_abi(input, mut out)
+}
+
+@export("workspace_sync_after_target")
+pub fn wasm_workspace_sync_after_target(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_after_target_abi(input, mut out)
+}
+
+@export("workspace_sync_control_plan")
+pub fn wasm_workspace_sync_control_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_control_plan_abi(input, mut out)
+}
+
+@export("workspace_sync_after_control")
+pub fn wasm_workspace_sync_after_control(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_after_control_abi(input, mut out)
+}
+
+@export("workspace_sync_response_outcome")
+pub fn wasm_workspace_sync_response_outcome(input: [u8], mut out: [u8]) -> i32 {
+    workspace_sync_response_outcome_abi(input, mut out)
 }

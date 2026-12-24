@@ -1,0 +1,256 @@
+namespace aboiteau.backend
+
+// Tests for src/conversation/workspace-sync.ts ported to
+// blood/backend/workspace_sync.blood.
+
+priv fn ws_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { workspace_sync_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "binding" { workspace_sync_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { workspace_sync_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stored" { workspace_sync_stored_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { workspace_sync_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "get_plan" { workspace_sync_get_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse_mode" { workspace_sync_parse_mode_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "mode_binding" { workspace_sync_mode_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status_mode" { workspace_sync_status_mode_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "mode_effects" { workspace_sync_mode_effects_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "manual_eligibility" { workspace_sync_manual_eligibility_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "manual_busy" { workspace_sync_manual_busy_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "arm_plan" { workspace_sync_arm_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "automatic_result" { workspace_sync_automatic_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "record_update" { workspace_sync_record_update_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "after_head" { workspace_sync_after_head_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "after_target" { workspace_sync_after_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "control_plan" { workspace_sync_control_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "after_control" { workspace_sync_after_control_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "response_outcome" { workspace_sync_response_outcome_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ws_doc(input: str) -> std.json.Value {
+    std.json.Value.parse(input) ?? std.json.Value.Null
+}
+
+priv fn ws_bool_field(document: std.json.Value, key: str) -> bool {
+    match json_property(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn ws_bool(kind: str, input: str) -> bool {
+    if kind == "mode" {
+        let text = json_string_value(std.bytes.of_str(input)) ?? ""
+        return valid_sync_mode(text)
+    }
+    if kind == "commit" {
+        let text = json_string_value(std.bytes.of_str(input)) ?? ""
+        return valid_sync_commit(text)
+    }
+    if kind == "outcome" {
+        let text = json_string_value(std.bytes.of_str(input)) ?? ""
+        return valid_sync_outcome(text)
+    }
+    let document = ws_doc(input)
+    if kind == "mode_warm" {
+        let mode = match json_property(document, "mode") {
+            .Some(.Str { value }) => value,
+            _ => "",
+        }
+        return workspace_sync_mode_warm_value(WsModeIn { mode })
+    }
+    if kind == "automatic_gate" {
+        return workspace_sync_automatic_gate_value(WsWarmGateIn {
+            bindingPresent: ws_bool_field(document, "bindingPresent"),
+            warm: ws_bool_field(document, "warm"),
+        })
+    }
+    if kind == "automatic_mode" { return workspace_sync_automatic_mode_value(document) }
+    if kind == "automatic_record" { return workspace_sync_automatic_record_value(document) }
+    if kind == "arm_read" { return workspace_sync_arm_read_value(document) }
+    false
+}
+
+priv fn ws_id() -> str { "1de2c038-ee27-4e12-926f-31f95902c277" }
+priv fn ws_other_id() -> str { "2de2c038-ee27-4e12-926f-31f95902c277" }
+priv fn ws_local() -> str { "a".repeat(40) }
+priv fn ws_remote() -> str { "b".repeat(40) }
+priv fn ws_binding_text() -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"bound\",\"baseCommit\":\"${ws_local()}\"}"
+}
+priv fn ws_binding_value() -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"bound\",\"baseCommit\":\"${ws_local()}\"}"
+}
+
+test "workspace_sync guards, constants, routes and default get plan" {
+    assert ws_bool("mode", "\"manual\"")
+    assert ws_bool("mode", "\"keep-synced\"")
+    assert !ws_bool("mode", "\"automatic\"")
+    assert !ws_bool("mode", "null")
+    assert ws_bool("outcome", "\"synced\"")
+    assert ws_bool("outcome", "\"no-branch\"")
+    assert ws_bool("outcome", "\"local-ahead\"")
+    assert !ws_bool("outcome", "\"unknown\"")
+    assert ws_bool("commit", "\"${ws_local()}\"")
+    assert !ws_bool("commit", "\"BAD\"")
+    assert ws_out("constants", "") ==
+        r#"{"storageKey":"workspaceBranchSync","intervalMs":60000.0,"modeScheduleMs":1000.0,"controlTimeoutMs":150000.0,"methodMessage":"method not allowed","allow":"GET, PUT, POST","invalidModeMessage":"Choose Manual Sync or Keep synced.","unboundMessage":"Bind a repository before setting its branch sync mode.","manualUnavailableMessage":"Open a running workspace with a bound repository before syncing.","manualBusyMessage":"Wait for the current work and queued turns to finish before syncing."}"#
+    assert ws_out("route", "{\"method\":\"GET\"}") ==
+        r#"{"kind":"get","status":200.0,"message":"","allow":""}"#
+    assert ws_out("route", "{\"method\":\"POST\"}") ==
+        r#"{"kind":"post","status":200.0,"message":"","allow":""}"#
+    assert ws_out("route", "{\"method\":\"PUT\"}") ==
+        r#"{"kind":"put","status":200.0,"message":"","allow":""}"#
+    assert ws_out("route", "{\"method\":\"DELETE\"}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"GET, PUT, POST"}"#
+    assert ws_out("get_plan", "{\"bindingPresent\":false}") ==
+        r#"{"read":false,"status":{"mode":"manual","result":null,"syncedAt":null}}"#
+    assert ws_out("get_plan", "{\"bindingPresent\":true}") ==
+        r#"{"read":true,"status":{"mode":"manual","result":null,"syncedAt":null}}"#
+}
+
+test "workspace_sync binding receipt decisions preserve none, invalid and bound shapes" {
+    assert ws_out("binding", "{\"workspaceRepository\":null}") == r#"{"kind":"none","binding":null}"#
+    let pending = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"pending\",\"baseCommit\":null}"
+    assert ws_out("binding", "{\"workspaceRepository\":${pending}}") == r#"{"kind":"none","binding":null}"#
+    let mismatch = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"main\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"bound\",\"baseCommit\":\"${ws_local()}\"}"
+    assert ws_out("binding", "{\"workspaceRepository\":${mismatch}}") == r#"{"kind":"invalid","binding":null}"#
+    assert ws_out("binding", "{\"workspaceRepository\":${ws_binding_value()}}") ==
+        "{\"kind\":\"bound\",\"binding\":${ws_binding_text()}}"
+    // Pinned receipts must carry an expectedBaseCommit equal to their bound baseCommit.
+    let pinned = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"expectedBaseCommit\":\"${ws_local()}\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"bound\",\"baseCommit\":\"${ws_local()}\"}"
+    assert ws_out("binding", "{\"workspaceRepository\":${pinned}}") ==
+        "{\"kind\":\"bound\",\"binding\":{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"expectedBaseCommit\":\"${ws_local()}\",\"schemaVersion\":1,\"bindingID\":\"${ws_id()}\",\"status\":\"bound\",\"baseCommit\":\"${ws_local()}\"}}"
+    assert ws_out("binding", "{") == "REFUSED:-2"
+}
+
+test "workspace_sync status selection scopes by bindingID and falls back to manual default" {
+    let keep = "{\"mode\":\"keep-synced\",\"result\":{\"outcome\":\"synced\",\"at\":50},\"syncedAt\":50,\"bindingID\":\"${ws_id()}\"}"
+    assert ws_out("status", "{\"stored\":${keep},\"bindingID\":\"${ws_id()}\"}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"synced","at":50},"syncedAt":50}"#
+    let manual = "{\"mode\":\"manual\",\"result\":null,\"syncedAt\":null,\"bindingID\":\"${ws_id()}\"}"
+    assert ws_out("status", "{\"stored\":${manual},\"bindingID\":\"${ws_id()}\"}") ==
+        r#"{"mode":"manual","result":null,"syncedAt":null}"#
+    // Another binding or corrupt stored modes never leak the old status.
+    assert ws_out("status", "{\"stored\":${keep},\"bindingID\":\"${ws_other_id()}\"}") ==
+        r#"{"mode":"manual","result":null,"syncedAt":null}"#
+    let bad_mode = "{\"mode\":\"automatic\",\"result\":{\"outcome\":\"synced\",\"at\":50},\"syncedAt\":50,\"bindingID\":\"${ws_id()}\"}"
+    assert ws_out("status", "{\"stored\":${bad_mode},\"bindingID\":\"${ws_id()}\"}") ==
+        r#"{"mode":"manual","result":null,"syncedAt":null}"#
+    assert ws_out("status", "{\"stored\":null,\"bindingID\":\"${ws_id()}\"}") ==
+        r#"{"mode":"manual","result":null,"syncedAt":null}"#
+    assert ws_out("status", "{\"stored\":\"legacy\",\"bindingID\":\"${ws_id()}\"}") ==
+        r#"{"mode":"manual","result":null,"syncedAt":null}"#
+    assert ws_out("stored", "{\"status\":{\"mode\":\"keep-synced\",\"result\":{\"outcome\":\"synced\",\"at\":50},\"syncedAt\":50},\"bindingID\":\"${ws_id()}\"}") ==
+        "{\"mode\":\"keep-synced\",\"result\":{\"outcome\":\"synced\",\"at\":50},\"syncedAt\":50,\"bindingID\":\"${ws_id()}\"}"
+    assert ws_out("status", "{") == "REFUSED:-2"
+}
+
+test "workspace_sync mode input validation and set-mode decisions preserve error precedence" {
+    assert ws_out("parse_mode", "{\"value\":{\"mode\":\"manual\"}}") ==
+        r#"{"ok":true,"mode":"manual","status":0.0,"error":""}"#
+    assert ws_out("parse_mode", "{\"value\":{\"mode\":\"keep-synced\",\"extra\":true}}") ==
+        r#"{"ok":true,"mode":"keep-synced","status":0.0,"error":""}"#
+    let invalid = r#"{"ok":false,"mode":"","status":400.0,"error":"Choose Manual Sync or Keep synced."}"#
+    assert ws_out("parse_mode", "{\"value\":{\"mode\":\"other\"}}") == invalid
+    assert ws_out("parse_mode", "{\"value\":{\"mode\":null}}") == invalid
+    assert ws_out("parse_mode", "{\"value\":{\"mode\":1}}") == invalid
+    assert ws_out("parse_mode", "{\"value\":{}}") == invalid
+    assert ws_out("parse_mode", "{\"value\":\"manual\"}") == invalid
+    assert ws_out("parse_mode", "{\"value\":null}") == invalid
+    assert ws_out("parse_mode", "{\"value\":[]}") == invalid
+    assert ws_out("parse_mode", "{\"value\":1}") == invalid
+    // Binding check follows validation: bound proceeds, unbound is the 409 error.
+    assert ws_out("mode_binding", "{\"bindingPresent\":true}") ==
+        r#"{"ok":true,"status":0.0,"error":""}"#
+    assert ws_out("mode_binding", "{\"bindingPresent\":false}") ==
+        r#"{"ok":false,"status":409.0,"error":"Bind a repository before setting its branch sync mode."}"#
+    // Next status keeps result/syncedAt while replacing only mode.
+    let prior = r#"{"mode":"manual","result":{"outcome":"current","at":5},"syncedAt":7}"#
+    assert ws_out("status_mode", "{\"status\":${prior},\"mode\":\"keep-synced\"}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"current","at":5},"syncedAt":7}"#
+    assert ws_bool("mode_warm", r#"{"mode":"keep-synced"}"#)
+    assert !ws_bool("mode_warm", r#"{"mode":"manual"}"#)
+    assert ws_out("mode_effects", r#"{"mode":"keep-synced","warm":true}"#) ==
+        r#"{"schedule":true,"delayMs":1000.0,"cancel":false}"#
+    assert ws_out("mode_effects", r#"{"mode":"keep-synced","warm":false}"#) ==
+        r#"{"schedule":false,"delayMs":1000.0,"cancel":false}"#
+    assert ws_out("mode_effects", r#"{"mode":"manual","warm":true}"#) ==
+        r#"{"schedule":false,"delayMs":1000.0,"cancel":true}"#
+}
+
+test "workspace_sync manual and automatic eligibility, busy, warm and arm plans" {
+    let manual_error = r#"{"ok":false,"status":409.0,"error":"Open a running workspace with a bound repository before syncing."}"#
+    assert ws_out("manual_eligibility", r#"{"bindingPresent":false,"warm":true}"#) == manual_error
+    assert ws_out("manual_eligibility", r#"{"bindingPresent":true,"warm":false}"#) == manual_error
+    assert ws_out("manual_eligibility", r#"{"bindingPresent":false,"warm":false}"#) == manual_error
+    assert ws_out("manual_eligibility", r#"{"bindingPresent":true,"warm":true}"#) ==
+        r#"{"ok":true,"status":0.0,"error":""}"#
+    assert ws_out("manual_busy", r#"{"busy":true}"#) ==
+        r#"{"ok":false,"status":409.0,"error":"Wait for the current work and queued turns to finish before syncing."}"#
+    assert ws_out("manual_busy", r#"{"busy":false}"#) == r#"{"ok":true,"status":0.0,"error":""}"#
+    assert ws_bool("automatic_gate", r#"{"bindingPresent":true,"warm":true}"#)
+    assert !ws_bool("automatic_gate", r#"{"bindingPresent":true,"warm":false}"#)
+    assert !ws_bool("automatic_gate", r#"{"bindingPresent":false,"warm":true}"#)
+    assert ws_bool("automatic_mode", "{\"status\":{\"mode\":\"keep-synced\",\"result\":null,\"syncedAt\":null}}")
+    assert !ws_bool("automatic_mode", "{\"status\":{\"mode\":\"manual\",\"result\":null,\"syncedAt\":null}}")
+    assert ws_bool("automatic_record", r#"{"busy":false}"#)
+    assert !ws_bool("automatic_record", r#"{"busy":true}"#)
+    assert ws_out("automatic_result", "{}") == r#"{"reschedule":true,"delayMs":60000.0}"#
+    assert ws_bool("arm_read", r#"{"bindingPresent":true}"#)
+    assert !ws_bool("arm_read", r#"{"bindingPresent":false}"#)
+    assert ws_out("arm_plan", "{\"status\":{\"mode\":\"keep-synced\",\"result\":null,\"syncedAt\":null}}") ==
+        r#"{"schedule":true,"delayMs":60000.0}"#
+    assert ws_out("arm_plan", "{\"status\":{\"mode\":\"manual\",\"result\":null,\"syncedAt\":null}}") ==
+        r#"{"schedule":false,"delayMs":60000.0}"#
+}
+
+test "workspace_sync outcomes, control plan and syncedAt retention" {
+    assert ws_out("after_head", r#"{"bindingPresent":false}"#) ==
+        r#"{"done":true,"outcome":"unavailable","cancelBody":false}"#
+    assert ws_out("after_head", r#"{"bindingPresent":true}"#) ==
+        r#"{"done":false,"outcome":"","cancelBody":false}"#
+    assert ws_out("after_target", "{\"target\":null,\"headCommit\":\"${ws_local()}\"}") ==
+        r#"{"done":true,"outcome":"no-branch","cancelBody":false}"#
+    assert ws_out("after_target", "{\"target\":\"${ws_local()}\",\"headCommit\":\"${ws_local()}\"}") ==
+        r#"{"done":true,"outcome":"current","cancelBody":false}"#
+    assert ws_out("after_target", "{\"target\":\"${ws_remote()}\",\"headCommit\":\"${ws_local()}\"}") ==
+        r#"{"done":false,"outcome":"","cancelBody":false}"#
+    assert ws_out("after_control", r#"{"ok":false}"#) ==
+        r#"{"done":true,"outcome":"unavailable","cancelBody":true}"#
+    assert ws_out("after_control", r#"{"ok":true}"#) ==
+        r#"{"done":false,"outcome":"","cancelBody":false}"#
+    assert ws_out("response_outcome", r#"{"value":"synced"}"#) == r#"{"outcome":"synced"}"#
+    assert ws_out("response_outcome", r#"{"value":"local-ahead"}"#) == r#"{"outcome":"local-ahead"}"#
+    assert ws_out("response_outcome", r#"{"value":"weird"}"#) == r#"{"outcome":"unavailable"}"#
+    assert ws_out("response_outcome", r#"{"value":null}"#) == r#"{"outcome":"unavailable"}"#
+    assert ws_out("response_outcome", r#"{"value":4}"#) == r#"{"outcome":"unavailable"}"#
+    let plan = ws_out("control_plan", "{\"binding\":${ws_binding_value()},\"expected\":\"${ws_local()}\",\"target\":\"${ws_remote()}\",\"token\":\"github_pat_secret\"}")
+    let body = "{\"workspaceRepository\":${ws_binding_text()},\"expected\":\"${ws_local()}\",\"target\":\"${ws_remote()}\",\"token\":\"github_pat_secret\"}"
+    assert plan ==
+        "{\"method\":\"POST\",\"contentType\":\"application/json\",\"body\":${std.json.encode<str>(body)},\"redirect\":\"manual\",\"timeoutMs\":150000.0}"
+    // An absent token omits the property exactly like JSON.stringify.
+    let no_token = ws_out("control_plan", "{\"binding\":${ws_binding_value()},\"expected\":\"${ws_local()}\",\"target\":\"${ws_remote()}\",\"token\":null}")
+    let no_token_body = "{\"workspaceRepository\":${ws_binding_text()},\"expected\":\"${ws_local()}\",\"target\":\"${ws_remote()}\"}"
+    assert no_token ==
+        "{\"method\":\"POST\",\"contentType\":\"application/json\",\"body\":${std.json.encode<str>(no_token_body)},\"redirect\":\"manual\",\"timeoutMs\":150000.0}"
+    // synced advances syncedAt; current retains the earlier timestamp.
+    let initial = r#"{"mode":"keep-synced","result":null,"syncedAt":null}"#
+    assert ws_out("record_update", "{\"status\":${initial},\"outcome\":\"synced\",\"at\":1000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"synced","at":1000},"syncedAt":1000}"#
+    let synced = r#"{"mode":"keep-synced","result":{"outcome":"synced","at":1000},"syncedAt":1000}"#
+    assert ws_out("record_update", "{\"status\":${synced},\"outcome\":\"current\",\"at\":2000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"current","at":2000},"syncedAt":1000}"#
+    assert ws_out("record_update", "{\"status\":${synced},\"outcome\":\"no-branch\",\"at\":3000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"no-branch","at":3000},"syncedAt":1000}"#
+    // Thrown sync failures (outcome null) and unknown outcomes become unavailable.
+    assert ws_out("record_update", "{\"status\":${synced},\"outcome\":null,\"at\":4000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"unavailable","at":4000},"syncedAt":1000}"#
+    assert ws_out("record_update", "{\"status\":${initial},\"outcome\":\"unavailable\",\"at\":5000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"unavailable","at":5000},"syncedAt":null}"#
+    assert ws_out("record_update", "{\"status\":${initial},\"outcome\":\"bogus\",\"at\":6000}") ==
+        r#"{"mode":"keep-synced","result":{"outcome":"unavailable","at":6000},"syncedAt":null}"#
+}

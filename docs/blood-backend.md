@@ -188,6 +188,7 @@ listed decisions are resolved inside Blood.
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 | `src/conversation/workspace-lifecycle.ts` | `workspace_lifecycle.blood` | profile update/expected-tuple/name/retention validation, legacy-cleanup schema and intent checks, discard request/pending/current/alias/completion conflict decisions, ordered record and profile descriptors, route/method and error envelopes | storage reads/writes/transactions, clocks and random UUIDs, initial profile SHA-256 derivation, `cleanupOwned` calls and `Response` construction |
+| `src/conversation/workspace-sync.ts` | `workspace_sync.blood` | route/method decisions, stored status selection and bindingID scoping, mode input validation and response envelopes, manual/automatic eligibility/busy/warm gates, outcome/record/syncedAt selection, arm/schedule/cancel and control-request plans, exact error strings | storage reads/writes, locks, clocks, token retrieval, GitHub/public head fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel and `Response` construction |
 
 ## What remains in TypeScript
 
@@ -240,12 +241,12 @@ transports. Relative to the open tickets:
   proof-store reference decisions, recovery/missing-session policy,
   native-check grant/admission and grant-request parsing policy, objective
   mailbox operations, agent-name quota, scheduler job/observation policy,
-  provider request normalization, reply/stream construction and workspace
-  lifecycle profile/discard/legacy-cleanup decisions now run in Blood alongside
-  accounting and reservations; the next ticket-aligned candidate is
-  `src/conversation/workspace-sync.ts` route/status/manual/record decisions,
-  alongside the remaining conversation maintenance admission/replay and
-  settings/usage route decisions.
+  provider request normalization, reply/stream construction, workspace
+  lifecycle profile/discard/legacy-cleanup decisions and workspace-sync
+  route/status/manual/record decisions now run in Blood alongside accounting and
+  reservations; the next ticket-aligned candidate is `turn-replies`, alongside
+  the remaining conversation maintenance admission/replay and settings/usage
+  route decisions.
 
 ## Build and test
 
@@ -271,8 +272,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 5270256 bytes -> blood/backend/aboiteau_backend.wasm (sha256 68cafb0de5b4ce1424e34b5064e83a4195f08c92911e918089425a8ba60f155f)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=611 executed=6 passed=611 failed=0 skipped=0 refused=0 cached=605` (exit 0)
+- `bun run build:blood` — `built 5450054 bytes -> blood/backend/aboiteau_backend.wasm (sha256 46c091b0576d9cac46a2abe138ae9ebcf83ce3d12df6a538dfda0393c71a1873)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=617 executed=6 passed=617 failed=0 skipped=0 refused=0 cached=611` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -281,8 +282,8 @@ Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 117 domain modules, 191 `.blood` sources, 73 `*_tests.blood` suites,
-550 `@export` wrappers, 611 Blood tests and 63,507 lines of Blood.
+Blood backend totals: 117 domain modules, 192 `.blood` sources, 74 `*_tests.blood` suites,
+575 `@export` wrappers, 617 Blood tests and 64,535 lines of Blood.
 
 ## Performance
 
@@ -947,10 +948,50 @@ digest, `cleanupOwned` orchestration and `Response` construction stay in
 TypeScript. The full mocked request path crosses the boundary several times,
 which is the measured 1.5–2.9x overhead for work that completes in under 42 us.
 
+### Wave added on 2026-12-24 (workspace sync decisions)
+
+Warmed same-process comparison against the original TypeScript archived from
+`git archive HEAD` with identical mocked storage, state, lock, busy/warm, head,
+control, token and schedule/cancel seams, a fixed clock and mocked GitHub
+fetches. A 37-scenario differential run (unbound/malformed GET and default
+status, binding mismatch and corrupt stored mode, keep-synced warm/cold, manual
+from keep-synced, malformed/null/array mode bodies, unbound PUT, busy/cold
+manual, current/synced/no-branch/head-null/control-failure/weird-outcome/
+thrown-fetch syncs, DELETE 405, automatic binding/cold/manual/busy/current,
+arm/clear, invalid receipt, pinned binding control body and token-absent
+public/private paths) matched exactly, including response status/headers/body,
+storage contents and key order, host-call order and exact control request
+bodies.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| GET `/workspace/sync` (bound manual) | 6.889 us | 10.571 us | 1.53x |
+| GET `/workspace/sync` (unbound default) | 0.596 us | 2.717 us | 4.56x |
+| PUT `/workspace/sync` keep-synced (warm) | 8.659 us | 17.296 us | 2.00x |
+| POST `/workspace/sync` manual (synced) | 14.295 us | 27.383 us | 1.92x |
+| POST `/workspace/sync` manual (current) | 14.056 us | 25.951 us | 1.85x |
+| `automatic()` keep-synced current | 12.232 us | 24.912 us | 2.04x |
+| `arm()` keep-synced | 6.243 us | 10.509 us | 1.68x |
+
+Direct warmed wasm timings (20,000 iterations): `workspaceSyncRoute` 1.286 us;
+`workspaceSyncStatus` 2.588 us; `workspaceSyncParseMode` 0.936 us valid /
+0.903 us invalid; `workspaceSyncRecordUpdate` 2.539 us;
+`workspaceSyncControlPlan` 4.367 us; `workspaceSyncAfterTarget` current
+1.268 us.
+
+Route/method, stored status selection and bindingID scoping, mode input
+validation, manual/automatic eligibility, busy/warm records, control request
+construction, outcome/record/syncedAt selection and error envelopes now run in
+Blood; storage reads/writes, locks, clocks, token retrieval, GitHub/public head
+fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel effects and
+`Response` construction stay in TypeScript. The unbound GET default crosses
+the boundary twice without storage I/O; full request paths cross several times
+and remain under 28 us with mocked dependencies.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 5,270,256 bytes raw, 1,558,198 bytes gzip.
-- Fresh-process import + instantiation: about 46.6 ms warm (10 runs; 44.8–47.1 ms, median 46.5 ms).
+- `blood/backend/aboiteau_backend.wasm`: 5,450,054 bytes raw, 1,598,645 bytes gzip (sha256 `46c091b0576d9cac46a2abe138ae9ebcf83ce3d12df6a538dfda0393c71a1873`).
+- Fresh-process import + instantiation: about 50.2 ms warm (10 runs; 47.9–66.4 ms, median 50.2 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

@@ -335,18 +335,6 @@ export const policyBackend = {
     const encoded = writeText(jsonForBlood(input))
     return wasm.stale_action(encoded.pointer, encoded.length)
   },
-  workspaceSyncMode(value: unknown): boolean {
-    const encoded = writeText(jsonForBlood(value))
-    return bool(wasm.workspace_sync_mode(encoded.pointer, encoded.length))
-  },
-  workspaceSyncCommit(value: unknown): boolean {
-    const encoded = writeText(jsonForBlood(value))
-    return bool(wasm.workspace_sync_commit(encoded.pointer, encoded.length))
-  },
-  workspaceSyncOutcome(value: unknown): boolean {
-    const encoded = writeText(jsonForBlood(value))
-    return bool(wasm.workspace_sync_outcome(encoded.pointer, encoded.length))
-  },
   isOnboardingProxyPath(path: string, method: string): boolean {
     const pair = writePair(path, method)
     return bool(wasm.is_onboarding_proxy_path(pair.firstPointer, pair.firstLength, pair.secondPointer, pair.secondLength))

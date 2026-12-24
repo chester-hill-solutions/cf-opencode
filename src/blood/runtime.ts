@@ -100,6 +100,31 @@ export interface BloodExports {
   workspace_sync_mode(input: number, length: number): number
   workspace_sync_commit(input: number, length: number): number
   workspace_sync_outcome(input: number, length: number): number
+  workspace_sync_constants(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_binding(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_status(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_stored(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_route(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_get_plan(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_parse_mode(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_mode_binding(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_status_mode(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_mode_warm(input: number, length: number): number
+  workspace_sync_mode_effects(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_manual_eligibility(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_manual_busy(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_automatic_gate(input: number, length: number): number
+  workspace_sync_automatic_mode(input: number, length: number): number
+  workspace_sync_automatic_record(input: number, length: number): number
+  workspace_sync_arm_read(input: number, length: number): number
+  workspace_sync_arm_plan(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_automatic_result(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_record_update(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_after_head(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_after_target(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_control_plan(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_after_control(input: number, length: number, out: number, outLength: number): number
+  workspace_sync_response_outcome(input: number, length: number, out: number, outLength: number): number
   is_onboarding_proxy_path(path: number, pathLength: number, method: number, methodLength: number): number
   has_connected_provider(input: number, length: number): number
   summarize_native_execution(input: number, length: number, out: number, outLength: number): number
@@ -726,6 +751,14 @@ export function callText(invoke: (input: number, length: number, out: number, ou
 
 export function bool(value: number): boolean {
   return value !== 0
+}
+
+/** Calls a JSON-in/JSON-out Blood export and decodes its JSON response. */
+export function callJson<T>(
+  input: unknown,
+  invoke: (input: number, length: number, out: number, outLength: number) => number,
+): T {
+  return JSON.parse(callText(invoke, jsonForBlood(input))) as T
 }
 
 /** JSON for Blood, keeping non-finite numbers visible instead of turning them into null. */

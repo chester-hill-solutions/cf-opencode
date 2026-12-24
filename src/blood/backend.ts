@@ -21,8 +21,9 @@ import { policyBackend } from "./api-policy.js"
 import { turnsBackend } from "./api-turns.js"
 import { workBackend } from "./api-work.js"
 import { workspaceLifecycleBackend } from "./api-workspace-lifecycle.js"
+import { workspaceSyncBackend } from "./api-workspace-sync.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend }
