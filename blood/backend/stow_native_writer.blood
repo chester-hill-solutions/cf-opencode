@@ -1,0 +1,439 @@
+namespace aboiteau.backend
+
+// Pure Stow native writer host decisions from
+// src/conversation/stow-native-writer.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   stow_native_writer_config_valid {"collectorID": any, "machineIdentityHash": any} -> bool
+//   stow_native_writer_valid_nonce {"value": any} -> bool
+//   stow_native_writer_same_claim {"left": any, "right": any} -> bool
+//   stow_native_writer_pinned_machine {"value": any, "hash": str} -> bool
+//   stow_native_writer_reservation {"job": Job, "machine": str}
+//     -> {"ok":true,"reservation":Reservation} | {"ok":false}
+//   stow_native_writer_parse_owner {"slot": any, "expected": Reservation}
+//     -> {"ok":true,"owner":Owner} | {"ok":false,"error":str}
+//   stow_native_writer_matches_unverified_claim {"row": Row, "claim": any,
+//     "nonce": str, "collectorID": str} -> bool
+//   stow_native_writer_complete {"observation": any} -> bool
+//   stow_native_writer_unresolved {"row": Row} -> Observation|null
+//   stow_native_writer_matches_machine_receipt {"proof": any, "bundle": Bundle} -> bool
+//   stow_native_writer_can_settle {"observation": any, "decision": str} -> bool
+//   stow_native_writer_can_cancel_prepared {"row": Row, "claim": Claim} -> bool
+//   stow_native_writer_cancellation_claim {"row": Row, "handoff": any,
+//     "collectorID": str} -> Claim|null
+//   stow_native_writer_cancelled_post {"response": any} -> bool
+
+priv fn snw_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn snw_string(document: std.json.Value, key: str) -> Option<str> {
+    match snw_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn snw_truthy(document: std.json.Value, key: str) -> bool {
+    match snw_field(document, key) {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn snw_same_optional_string(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+priv fn snw_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                std.f64.abs(n) <= 9_007_199_254_740_991.0 { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn snw_claim_fields(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    match snw_string(value, "collectorID") { .Some(_) => {}, .None => { return false } }
+    match snw_string(value, "claimNonce") { .Some(_) => {}, .None => { return false } }
+    match snw_string(value, "identityHash") { .Some(_) => {}, .None => { return false } }
+    true
+}
+
+priv fn snw_same_claim(left: std.json.Value, right: std.json.Value) -> bool {
+    if !snw_claim_fields(left) || !snw_claim_fields(right) { return false }
+    snw_same_optional_string(snw_string(left, "collectorID"), snw_string(right, "collectorID")) &&
+        snw_same_optional_string(snw_string(left, "claimNonce"), snw_string(right, "claimNonce")) &&
+        snw_same_optional_string(snw_string(left, "identityHash"), snw_string(right, "identityHash"))
+}
+
+pub fn stow_native_writer_config_valid_value(document: std.json.Value) -> bool {
+    let collector = match snw_string(document, "collectorID") { .Some(v) => v, .None => { return false } }
+    let hash = match snw_string(document, "machineIdentityHash") { .Some(v) => v, .None => { return false } }
+    workspace_check_uuid_text(collector) && runtime_upgrade_sha256_text(hash)
+}
+
+pub fn stow_native_writer_valid_nonce_value(document: std.json.Value) -> bool {
+    let value = match snw_string(document, "value") { .Some(v) => v, .None => { return false } }
+    turn_native_writer_nonce_text(value)
+}
+
+pub fn stow_native_writer_same_claim_value(document: std.json.Value) -> bool {
+    let left = match snw_field(document, "left") { .Some(v) => v, .None => { return false } }
+    let right = match snw_field(document, "right") { .Some(v) => v, .None => { return false } }
+    snw_same_claim(left, right)
+}
+
+pub fn stow_native_writer_pinned_machine_value(document: std.json.Value) -> bool {
+    let value = match snw_field(document, "value") { .Some(v) => v, .None => { return false } }
+    if !value.is_object() { return false }
+    let version = match snw_field(value, "schemaVersion") { .Some(v) => v, .None => { return false } }
+    let version_one = match version {
+        .Number { value: number } => match number_as_f64(number) { .Some(n) => n == 1.0, .None => false },
+        _ => false,
+    }
+    if !version_one { return false }
+    if (snw_string(value, "profile") ?? "") != "offline-qemu-arm64-v1" { return false }
+    if (snw_string(value, "accelerator") ?? "") != "hvf" { return false }
+    match snw_string(value, "imageID") { .Some(_) => {}, .None => { return false } }
+    let hash = match snw_string(document, "hash") { .Some(v) => v, .None => { return false } }
+    snw_same_optional_string(snw_string(value, "identityHash"), .Some(hash))
+}
+
+pub fn stow_native_writer_reservation_value(document: std.json.Value) -> Option<str> {
+    let job = match snw_field(document, "job") { .Some(v) => v, .None => { return .None } }
+    let machine = match snw_string(document, "machine") { .Some(v) => v, .None => { return .None } }
+    let request_id = snw_string(job, "requestID") ?? ""
+    let input_revision = snw_string(job, "inputRevision") ?? ""
+    let candidate = snw_string(job, "candidateRevision") ?? ""
+    let snapshot = snw_string(job, "snapshotSHA256") ?? ""
+    let paths = snw_field(job, "paths") ?? .Null
+    let request = snw_field(job, "request") ?? .Null
+    let intent = match native_writer_intent_sha256_text(input_revision, candidate, request, machine, snapshot, paths) {
+        .Some(v) => v,
+        .None => { return .Some("{\"ok\":false}") }
+    }
+    .Some("{\"ok\":true,\"reservation\":{\"jobID\":${std.json.encode<str>(request_id)},\"expectedRevision\":${std.json.encode<str>(input_revision)},\"candidateRevisionID\":${std.json.encode<str>(candidate)},\"intentSHA256\":${std.json.encode<str>(intent)}}}")
+}
+
+pub fn stow_native_writer_parse_owner_value(document: std.json.Value) -> Option<str> {
+    let slot = snw_field(document, "slot") ?? .Null
+    let expected = snw_field(document, "expected") ?? .Null
+    if !slot.is_object() || (snw_string(slot, "status") ?? "") != "owner" || !expected.is_object() {
+        return .Some("{\"ok\":false,\"error\":\"Workspace writer reservation is unavailable\"}")
+    }
+    let owner_slot = match snw_field(slot, "owner") {
+        .Some(v) => if v.is_object() { v } else { return .Some("{\"ok\":false,\"error\":\"Workspace writer reservation is unavailable\"}") }
+        .None => { return .Some("{\"ok\":false,\"error\":\"Workspace writer reservation is unavailable\"}") }
+    }
+    let fence = match snw_safe_integer(snw_field(owner_slot, "fence") ?? .Null) {
+        .Some(v) => v,
+        .None => { return .Some("{\"ok\":false,\"error\":\"Workspace writer fence differs from the issued job\"}") }
+    }
+    if (snw_string(owner_slot, "kind") ?? "") != "native" || fence < 1.0 {
+        return .Some("{\"ok\":false,\"error\":\"Workspace writer fence differs from the issued job\"}")
+    }
+    let job_id = snw_string(expected, "jobID")
+    let input_revision = snw_string(expected, "expectedRevision")
+    let candidate = snw_string(expected, "candidateRevisionID")
+    let intent = snw_string(expected, "intentSHA256")
+    if !snw_same_optional_string(snw_string(owner_slot, "jobID"), job_id) ||
+        !snw_same_optional_string(snw_string(owner_slot, "expectedRevision"), input_revision) ||
+        !snw_same_optional_string(snw_string(owner_slot, "candidateRevisionID"), candidate) ||
+        !snw_same_optional_string(snw_string(owner_slot, "intentSHA256"), intent) {
+        return .Some("{\"ok\":false,\"error\":\"Workspace writer fence differs from the issued job\"}")
+    }
+    let owner = "{\"jobID\":${std.json.encode<str>(job_id ?? "")},\"expectedRevision\":${std.json.encode<str>(input_revision ?? "")},\"candidateRevisionID\":${std.json.encode<str>(candidate ?? "")},\"intentSHA256\":${std.json.encode<str>(intent ?? "")},\"kind\":\"native\",\"fence\":${js_number_to_string(fence)}}"
+    .Some("{\"ok\":true,\"owner\":${owner}}")
+}
+
+pub fn stow_native_writer_matches_unverified_claim_value(document: std.json.Value) -> bool {
+    let row = match snw_field(document, "row") { .Some(v) => v, .None => { return false } }
+    let claim = snw_field(document, "claim") ?? .Null
+    if !json_truthy(claim) || !claim.is_object() { return false }
+    let nonce = snw_string(document, "nonce") ?? ""
+    let collector = snw_string(document, "collectorID") ?? ""
+    if (snw_string(claim, "claimNonce") ?? "") != nonce ||
+        (snw_string(claim, "collectorID") ?? "") != collector ||
+        !snw_same_optional_string(snw_string(claim, "identityHash"), snw_string(row, "machineIdentityHash")) {
+        return false
+    }
+    let row_claim = match snw_field(row, "claimIdentity") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    json_truthy(row_claim) && snw_same_claim(row_claim, claim)
+}
+
+pub fn stow_native_writer_complete_value(document: std.json.Value) -> bool {
+    let observation = match snw_field(document, "observation") { .Some(v) => v, .None => { return false } }
+    if !observation.is_object() { return false }
+    let status = snw_string(observation, "status") ?? ""
+    status == "published" || status == "discarded" || status == "conflict"
+}
+
+pub fn stow_native_writer_unresolved_value(document: std.json.Value) -> Option<str> {
+    let row = match snw_field(document, "row") { .Some(v) => v, .None => { return .None } }
+    if !row.is_object() { return .None }
+    if snw_truthy(row, "result") {
+        let result = snw_field(row, "result") ?? .Null
+        return .Some(std.json.encode<std.json.Value>(result))
+    }
+    if !snw_truthy(row, "proof") {
+        if snw_truthy(row, "outcomeUnknown") { return .Some(r#"{"status":"unknown"}"#) }
+        if (snw_string(row, "status") ?? "") == "queued" { return .Some(r#"{"status":"queued"}"#) }
+        return .Some(r#"{"status":"running"}"#)
+    }
+    if !snw_truthy(row, "outcome") { return .Some(r#"{"status":"running"}"#) }
+    .Some("null")
+}
+
+pub fn stow_native_writer_matches_machine_receipt_value(document: std.json.Value) -> bool {
+    let proof = match snw_field(document, "proof") { .Some(v) => v, .None => { return false } }
+    let bundle = match snw_field(document, "bundle") { .Some(v) => v, .None => { return false } }
+    if !proof.is_object() || !bundle.is_object() { return false }
+    let facts = match snw_field(proof, "facts") {
+        .Some(v) => if v.is_object() { v } else { proof }
+        .None => proof
+    }
+    if !facts.is_object() { return false }
+    let identity = match snw_field(facts, "identity") {
+        .Some(v) => if v.is_object() { v } else { return false }
+        .None => { return false }
+    }
+    let claim_identity = match snw_field(bundle, "claimIdentity") { .Some(v) => v, .None => { return false } }
+    if !snw_same_optional_string(snw_string(identity, "identityHash"), snw_string(claim_identity, "identityHash")) {
+        return false
+    }
+    let report = match snw_field(proof, "publication") {
+        .Some(.Null) => snw_field(proof, "failure") ?? .Null,
+        .Some(v) => v,
+        .None => snw_field(proof, "failure") ?? .Null,
+    }
+    if !report.is_object() { return false }
+    let owner = match snw_field(bundle, "owner") { .Some(v) => v, .None => { return false } }
+    if !snw_same_optional_string(snw_string(report, "intentSHA256"), snw_string(owner, "intentSHA256")) {
+        return false
+    }
+    let report_fence = match snw_field(report, "fence") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => { return false } },
+        _ => { return false }
+    }
+    let owner_fence = match snw_field(owner, "fence") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => { return false } },
+        _ => { return false }
+    }
+    report_fence == owner_fence
+}
+
+pub fn stow_native_writer_can_settle_value(document: std.json.Value) -> bool {
+    let observation = match snw_field(document, "observation") { .Some(v) => v, .None => { return false } }
+    if !observation.is_object() { return false }
+    let status = snw_string(observation, "status") ?? ""
+    if status == "stopped" { return true }
+    if status != "settling" { return false }
+    let decision = snw_string(document, "decision") ?? ""
+    (snw_string(observation, "decision") ?? "") == decision
+}
+
+pub fn stow_native_writer_can_cancel_prepared_value(document: std.json.Value) -> bool {
+    let row = match snw_field(document, "row") { .Some(v) => v, .None => { return false } }
+    let claim = match snw_field(document, "claim") { .Some(v) => v, .None => { return false } }
+    if !row.is_object() { return false }
+    if snw_truthy(row, "proof") || snw_truthy(row, "result") { return false }
+    let row_claim = snw_field(row, "claimIdentity") ?? .Null
+    if json_truthy(row_claim) && !snw_same_claim(row_claim, claim) { return false }
+    let bundle = snw_field(row, "bundle") ?? .Null
+    if json_truthy(bundle) {
+        if (snw_string(row, "status") ?? "") != "claimed" || !bundle.is_object() { return false }
+        let bundle_claim = snw_field(bundle, "claimIdentity") ?? .Null
+        return json_truthy(bundle_claim) && snw_same_claim(bundle_claim, claim)
+    }
+    (snw_string(row, "status") ?? "") == "queued"
+}
+
+pub fn stow_native_writer_cancellation_claim_value(document: std.json.Value) -> Option<str> {
+    let row = match snw_field(document, "row") { .Some(v) => v, .None => { return .None } }
+    let handoff = match snw_field(document, "handoff") { .Some(v) => v, .None => { return .None } }
+    let collector = match snw_string(document, "collectorID") { .Some(v) => v, .None => { return .None } }
+    if !row.is_object() || !handoff.is_object() { return .Some("null") }
+    let handoff_collector = snw_string(handoff, "collectorID") ?? ""
+    let nonce = snw_string(handoff, "claimNonce") ?? ""
+    if handoff_collector != collector || !turn_native_writer_nonce_text(nonce) { return .Some("null") }
+    let identity_hash = snw_string(row, "machineIdentityHash") ?? ""
+    let claim = "{\"collectorID\":${std.json.encode<str>(handoff_collector)},\"claimNonce\":${std.json.encode<str>(nonce)},\"identityHash\":${std.json.encode<str>(identity_hash)}}"
+    if snw_truthy(row, "cancelled") {
+        let row_claim = snw_field(row, "claimIdentity") ?? .Null
+        if !json_truthy(row_claim) { return .Some("null") }
+        let parsed = std.json.Value.parse(claim) ?? .Null
+        if !snw_same_claim(row_claim, parsed) { return .Some("null") }
+    }
+    .Some(claim)
+}
+
+pub fn stow_native_writer_cancelled_post_value(document: std.json.Value) -> bool {
+    let response = match snw_field(document, "response") { .Some(v) => v, .None => { return false } }
+    if !response.is_object() { return false }
+    let key_count = match response { .Object { keys, .. } => keys.len(), _ => { return false } }
+    if key_count != 1 { return false }
+    (snw_string(response, "status") ?? "") == "cancelled"
+}
+
+pub fn stow_native_writer_config_valid_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_config_valid_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_valid_nonce_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_valid_nonce_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_same_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_same_claim_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_pinned_machine_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_pinned_machine_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_reservation_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match stow_native_writer_reservation_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn stow_native_writer_parse_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match stow_native_writer_parse_owner_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn stow_native_writer_matches_unverified_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_matches_unverified_claim_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_complete_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_complete_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_unresolved_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match stow_native_writer_unresolved_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn stow_native_writer_matches_machine_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_matches_machine_receipt_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_can_settle_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_can_settle_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_can_cancel_prepared_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_can_cancel_prepared_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn stow_native_writer_cancellation_claim_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match stow_native_writer_cancellation_claim_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn stow_native_writer_cancelled_post_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if stow_native_writer_cancelled_post_value(document) { "true" } else { "false" }, mut out)
+}
+
+@export("stow_native_writer_config_valid")
+pub fn wasm_stow_native_writer_config_valid(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_config_valid_abi(input, mut out)
+}
+
+@export("stow_native_writer_valid_nonce")
+pub fn wasm_stow_native_writer_valid_nonce(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_valid_nonce_abi(input, mut out)
+}
+
+@export("stow_native_writer_same_claim")
+pub fn wasm_stow_native_writer_same_claim(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_same_claim_abi(input, mut out)
+}
+
+@export("stow_native_writer_pinned_machine")
+pub fn wasm_stow_native_writer_pinned_machine(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_pinned_machine_abi(input, mut out)
+}
+
+@export("stow_native_writer_reservation")
+pub fn wasm_stow_native_writer_reservation(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_reservation_abi(input, mut out)
+}
+
+@export("stow_native_writer_parse_owner")
+pub fn wasm_stow_native_writer_parse_owner(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_parse_owner_abi(input, mut out)
+}
+
+@export("stow_native_writer_matches_unverified_claim")
+pub fn wasm_stow_native_writer_matches_unverified_claim(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_matches_unverified_claim_abi(input, mut out)
+}
+
+@export("stow_native_writer_complete")
+pub fn wasm_stow_native_writer_complete(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_complete_abi(input, mut out)
+}
+
+@export("stow_native_writer_unresolved")
+pub fn wasm_stow_native_writer_unresolved(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_unresolved_abi(input, mut out)
+}
+
+@export("stow_native_writer_matches_machine_receipt")
+pub fn wasm_stow_native_writer_matches_machine_receipt(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_matches_machine_receipt_abi(input, mut out)
+}
+
+@export("stow_native_writer_can_settle")
+pub fn wasm_stow_native_writer_can_settle(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_can_settle_abi(input, mut out)
+}
+
+@export("stow_native_writer_can_cancel_prepared")
+pub fn wasm_stow_native_writer_can_cancel_prepared(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_can_cancel_prepared_abi(input, mut out)
+}
+
+@export("stow_native_writer_cancellation_claim")
+pub fn wasm_stow_native_writer_cancellation_claim(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_cancellation_claim_abi(input, mut out)
+}
+
+@export("stow_native_writer_cancelled_post")
+pub fn wasm_stow_native_writer_cancelled_post(input: [u8], mut out: [u8]) -> i32 {
+    stow_native_writer_cancelled_post_abi(input, mut out)
+}

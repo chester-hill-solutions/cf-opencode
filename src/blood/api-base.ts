@@ -289,4 +289,74 @@ export const baseBackend = {
     const input = writeText(jsonForBlood(value))
     return wasm.validate_publication_boolean(input.pointer, input.length)
   },
+  stowNativeWriterConfigValid(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_config_valid(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterValidNonce(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_valid_nonce(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterSameClaim(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_same_claim(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterPinnedMachine(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_pinned_machine(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterReservation<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_reservation(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  stowNativeWriterParseOwner<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_parse_owner(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  stowNativeWriterMatchesUnverifiedClaim(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_matches_unverified_claim(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterComplete(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_complete(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterUnresolved<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_unresolved(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  stowNativeWriterMatchesMachineReceipt(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_matches_machine_receipt(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterCanSettle(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_can_settle(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterCanCancelPrepared(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_can_cancel_prepared(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  stowNativeWriterCancellationClaim<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_cancellation_claim(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  stowNativeWriterCancelledPost(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.stow_native_writer_cancelled_post(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
 }

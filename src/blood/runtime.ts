@@ -497,6 +497,20 @@ export interface BloodExports {
   turn_native_writer_pinned_unresolved(input: number, length: number, out: number, outLength: number): number
   turn_native_writer_stopped_decision(input: number, length: number, out: number, outLength: number): number
   turn_native_writer_observed(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_config_valid(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_valid_nonce(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_same_claim(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_pinned_machine(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_reservation(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_parse_owner(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_matches_unverified_claim(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_complete(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_unresolved(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_matches_machine_receipt(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_can_settle(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_can_cancel_prepared(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_cancellation_claim(input: number, length: number, out: number, outLength: number): number
+  stow_native_writer_cancelled_post(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport
