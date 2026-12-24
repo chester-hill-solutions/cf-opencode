@@ -31,6 +31,8 @@ from harbor.models.agent.context import AgentContext, ModelUsage
 class AboiteauAgent(BaseAgent):
     capabilities = AgentCapabilities()
     SOURCE_DIR = "/app"
+    RUNNER_FILE = "aboiteau_runner.ts"
+    ARM_NAME = "aboiteau-local-control"
 
     @staticmethod
     @override
@@ -62,8 +64,8 @@ class AboiteauAgent(BaseAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        if not os.environ.get("SUBQ_API_KEY"):
-            raise RuntimeError("SUBQ_API_KEY is required for the Aboiteau benchmark arm")
+        if not any(os.environ.get(name) for name in ("MODEL_API_KEY", "OPENROUTER_API_KEY", "SUBQ_API_KEY")):
+            raise RuntimeError("MODEL_API_KEY, OPENROUTER_API_KEY or SUBQ_API_KEY is required for the Aboiteau benchmark arm")
 
         logs_dir = self.logs_dir.resolve()
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -78,7 +80,7 @@ class AboiteauAgent(BaseAgent):
         await environment.download_dir(self.SOURCE_DIR, workspace_in)
 
         container_name = "aboiteau-harbor-" + uuid.uuid4().hex[:12]
-        runner = Path(__file__).resolve().with_name("aboiteau_runner.ts")
+        runner = Path(__file__).resolve().with_name(self.RUNNER_FILE)
         timeout_ms = int(os.environ.get("ABOITEAU_TURN_TIMEOUT_MS", "840000"))
         command = [
             "bun", "run", str(runner),
@@ -134,6 +136,8 @@ class AboiteauAgent(BaseAgent):
         if cleanup.return_code != 0:
             raise RuntimeError("could not clear task /app before restoring Aboiteau workspace")
         await environment.upload_dir(workspace_out, self.SOURCE_DIR)
+        shutil.rmtree(workspace_in, ignore_errors=True)
+        shutil.rmtree(workspace_out, ignore_errors=True)
 
         stats = result.get("stats") if isinstance(result.get("stats"), dict) else {}
         tokens = stats.get("tokens") if isinstance(stats.get("tokens"), dict) else {}
@@ -158,7 +162,7 @@ class AboiteauAgent(BaseAgent):
         }
         tools = stats.get("tools") if isinstance(stats.get("tools"), dict) else {}
         context.metadata = {
-            "arm": "aboiteau-local-control",
+            "arm": self.ARM_NAME,
             "adapter": result.get("adapter"),
             "containerImage": result.get("containerImage"),
             "sessionID": result.get("sessionID"),

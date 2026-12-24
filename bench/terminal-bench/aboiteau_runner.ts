@@ -27,8 +27,12 @@ const model = arg("model", "subq/subq-savant-1.4");
 const timeoutMs = Number(arg("timeout-ms", "840000"));
 const image = process.env.ABOITEAU_IMAGE ?? "aboiteau:bench-app-mount";
 const dockerBin = process.env.DOCKER ?? "docker";
-const apiKey = process.env.SUBQ_API_KEY;
-if (!apiKey) throw new Error("SUBQ_API_KEY is required");
+const apiKey = process.env.MODEL_API_KEY ?? process.env.OPENROUTER_API_KEY ?? process.env.SUBQ_API_KEY;
+if (!apiKey) throw new Error("MODEL_API_KEY, OPENROUTER_API_KEY or SUBQ_API_KEY is required");
+const separator = model.indexOf("/");
+const provider = separator > 0 ? model.slice(0, separator) : "subq";
+const modelId = separator > 0 ? model.slice(separator + 1) : model;
+const modelBaseUrl = process.env.MODEL_API_BASE_URL ?? (provider === "openrouter" ? "https://openrouter.ai/api/v1" : provider === "opencode" ? "https://opencode.ai/inference/openai/v1" : "https://api.subq.ai/v1");
 const instruction = await Bun.file(instructionFile).text();
 const containerName = arg("container-name", "aboiteau-harbor-" + crypto.randomUUID().slice(0, 12));
 const controlToken = "bench-" + crypto.randomUUID();
@@ -84,13 +88,13 @@ const config = JSON.parse(fs.readFileSync(file, "utf8"));
 config.model = input.model;
 config.providers = {
   ...(config.providers ?? {}),
-  subq: {
-    name: "SubQ",
+  [input.provider]: {
+    name: input.provider,
     package: "@opencode/ai/providers/openai-compatible",
-    settings: { baseURL: "https://api.subq.ai/v1", apiKey: input.key },
+    settings: { baseURL: input.baseUrl, apiKey: input.key },
     models: {
-      "subq-savant-1.4": {
-        name: "SubQ Savant 1.4",
+      [input.modelId]: {
+        name: input.modelId,
         limit: { context: 131072, output: 16384 },
       },
     },
@@ -136,7 +140,7 @@ try {
 
   await runDocker(
     ["exec", "-i", containerName, "bun", "-e", configScript],
-    JSON.stringify({ model, key: apiKey }),
+    JSON.stringify({ model, key: apiKey, provider, modelId, baseUrl: modelBaseUrl }),
   );
 
   const startedResponse = await control("/start", { method: "POST", signal: AbortSignal.timeout(120000) });

@@ -1,0 +1,7 @@
+FROM aboiteau:bench-app-mount
+
+# Scientific ablation: same control server, Stow, permissions and OpenCode
+# 2.6.4 server, with the Aboiteau inspection plugins (startup brief and
+# repository-inspection) disabled.
+RUN sed -i 's/inspection: env\.WORKSPACE === "\/workspace"/inspection: false/' /opt/aboiteau/runtime/opencode/options.ts \
+ && grep -q 'inspection: false' /opt/aboiteau/runtime/opencode/options.ts

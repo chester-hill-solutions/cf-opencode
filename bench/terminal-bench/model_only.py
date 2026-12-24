@@ -66,6 +66,8 @@ class ModelOnlyAgent(BaseAgent):
         api_key = (
             self.model_connection.env.get("OPENAI_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("OPENROUTER_API_KEY")
+            or os.environ.get("MODEL_API_KEY")
         )
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required for model-only")
@@ -83,6 +85,7 @@ class ModelOnlyAgent(BaseAgent):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                "User-Agent": "opencode-benchmark/1.0",
             },
         )
         with urllib.request.urlopen(request, timeout=timeout_sec) as response:
