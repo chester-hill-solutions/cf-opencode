@@ -17,3 +17,13 @@ export function mutateConversation<Jobs, T>(
 ): Promise<T> {
   return host.storage.transaction(storage => run({ storage, store: new ConversationStore(storage), jobs: host.jobs(storage) }))
 }
+
+/** Extract an operator-readable message from thrown errors and plain failures. */
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  try {
+    return JSON.stringify(error)
+  } catch {
+    return String(error)
+  }
+}

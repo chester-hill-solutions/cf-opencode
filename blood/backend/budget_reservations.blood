@@ -1,0 +1,474 @@
+namespace aboiteau.backend
+
+// Pure conversation budget reservation policy from
+// src/conversation/budget-reservations.ts.
+//
+// Acquire ownership checks, reserve request payload, denial normalization and
+// message formatting, conflict/unavailable/unreadable decisions, response
+// validation, save decisions and granted reservation projection live here.
+// Dispatch date/observation plans and release ownership/request/retirement
+// validation also live here. Reuses recovery.blood for the exact reservation
+// date grammar and reusable number formatting for dollar messages. Store and
+// storage reads/writes, Settings fetch, crypto.randomUUID, clocks, error
+// message extraction, WorkspaceRevisionBlocked handling and orchestration stay
+// in TypeScript.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; malformed JSON or invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   budget_reservation_acquire_plan
+//     {"conversationID": str, "proposed": BudgetReservation}
+//     -> {"action":"already-dispatched","message":str,"reservation":record}
+//        | {"action":"reserve","request":{conversationID,reservationID,costUSD}}
+//   budget_reservation_acquire_response
+//     {"proposed": BudgetReservation, "status": number, "ok": bool,
+//      "unreadable": bool, "body": any}
+//     -> {"action":"denied","clearDenied":bool,"result":Denied}
+//        | {"action":"conflict","clearDenied":bool,"result":Conflict}
+//        | {"action":"unavailable","result":Unavailable}
+//        | {"action":"save","reservationID":str,"date":str}
+//   budget_reservation_acquire_saved
+//     {"reservationID": str, "date": str, "saved": bool}
+//     -> {"kind":"granted","reservation":BudgetReservation}
+//        | {"kind":"unavailable","message":str}
+//   budget_reservation_mark_dispatched_plan
+//     {"reservation": BudgetReservation}
+//     -> {"proceed": false} | {"proceed": true, "date": str}
+//   budget_reservation_mark_dispatched_observe
+//     {"reservation": BudgetReservation, "queueID": any,
+//      "sessionID": any, "now": number}
+//     -> {"at": number, "hasSessionID": bool,
+//         "payload": {reservationID,reservationDate,sessionID,reason}}
+//   budget_reservation_release_plan
+//     {"conversationID": str, "reservation": BudgetReservation,
+//      "current"?: BudgetReservation|null}
+//     -> {"action":"skip"}
+//        | {"action":"need-current"}
+//        | {"action":"release","request":{conversationID,reservationID,date}}
+//   budget_reservation_release_response
+//     {"conversationID": str, "reservation": BudgetReservation,
+//      "ok": bool, "unreadable": bool, "body": any}
+//     -> {"action":"clear"} | {"action":"skip"}
+
+const BR_POLL_MS: f64 = 2_000.0
+const BR_ALREADY_DISPATCHED_MESSAGE: str = "this conversation already has a dispatched reservation"
+const BR_UNREADABLE_MESSAGE: str = "budget authority returned an unreadable response"
+const BR_CONFLICT_MESSAGE: str = "budget reservation ownership conflict"
+const BR_INVALID_REFERENCE_MESSAGE: str = "budget authority returned an invalid reservation reference"
+const BR_OWNERSHIP_CHANGED_MESSAGE: str = "local reservation ownership changed"
+
+priv fn bdr_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn bdr_string(document: std.json.Value, key: str) -> Option<str> {
+    match bdr_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn bdr_number(document: std.json.Value, key: str) -> Option<f64> {
+    match bdr_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn bdr_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match bdr_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn bdr_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(item) => json_truthy(item),
+        .None => false,
+    }
+}
+
+priv fn bdr_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn bdr_finite_budget(value: Option<std.json.Value>) -> f64 {
+    match value {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => if std.f64.is_finite(parsed) && parsed >= 0.0 { parsed } else { 0.0 },
+            .None => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn bdr_fixed2(value: f64) -> str {
+    if value == 0.0 { return "0.00" }
+    if value >= 1.0e21 { return js_number_to_string(value) }
+    std.text.fmt_f64_fixed(value, 2)
+}
+
+priv fn bdr_number_json(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+pub fn budget_reservation_acquire_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let conversation_id = match bdr_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let proposed = match bdr_field(document, "proposed") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    if bdr_truthy_option(bdr_field(proposed, "dispatched")) {
+        let reservation_json = std.json.encode<std.json.Value>(proposed)
+        return .Some("{\"action\":\"already-dispatched\",\"message\":\"${BR_ALREADY_DISPATCHED_MESSAGE}\",\"reservation\":${reservation_json}}")
+    }
+    let reservation_id = match bdr_string(proposed, "reservationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some("{\"action\":\"reserve\",\"request\":{\"conversationID\":${std.json.encode<str>(conversation_id)},\"reservationID\":${std.json.encode<str>(reservation_id)},\"costUSD\":0.1}}")
+}
+
+priv fn bdr_unavailable(message: str) -> str {
+    "{\"action\":\"unavailable\",\"result\":{\"kind\":\"unavailable\",\"message\":${std.json.encode<str>(message)}}}"
+}
+
+pub fn budget_reservation_acquire_response_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let proposed = match bdr_field(document, "proposed") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let status = match bdr_number(document, "status") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let ok = match bdr_bool(document, "ok") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let unreadable = bdr_bool(document, "unreadable") ?? false
+    if unreadable {
+        return .Some(bdr_unavailable(BR_UNREADABLE_MESSAGE.clone()))
+    }
+    let body = match bdr_field(document, "body") {
+        .Some(value) if value.is_object() => value,
+        _ => std.json.Value.Null
+    }
+    if status == 429.0 {
+        let spent = bdr_finite_budget(bdr_field(body, "spentUSD"))
+        let reserved = bdr_finite_budget(bdr_field(body, "reservedUSD"))
+        let budget = bdr_finite_budget(bdr_field(body, "budgetUSD"))
+        let message = "daily budget reached ($$${bdr_fixed2(spent)} spent + $$${bdr_fixed2(reserved)} reserved of $$${bdr_fixed2(budget)})"
+        let result = "{\"kind\":\"denied\",\"message\":${std.json.encode<str>(message)},\"spentUSD\":${bdr_number_json(spent)},\"reservedUSD\":${bdr_number_json(reserved)},\"budgetUSD\":${bdr_number_json(budget)}}"
+        return .Some("{\"action\":\"denied\",\"clearDenied\":true,\"result\":${result}}")
+    }
+    if status == 409.0 {
+        let code = bdr_string(body, "code")
+        let clear = match code {
+            .Some(value) => value == "legacy_usage_requires_migration" || value == "reservation_retired",
+            .None => false,
+        }
+        let message = match bdr_field(body, "error") {
+            .Some(.Str { value }) => value,
+            _ => BR_CONFLICT_MESSAGE.clone(),
+        }
+        let result = "{\"kind\":\"conflict\",\"message\":${std.json.encode<str>(message)}}"
+        return .Some("{\"action\":\"conflict\",\"clearDenied\":${bdr_bool_text(clear)},\"result\":${result}}")
+    }
+    if !ok {
+        let message = match bdr_field(body, "error") {
+            .Some(.Str { value }) => value,
+            _ => "budget authority returned ${js_number_to_string(status)}",
+        }
+        let result = "{\"kind\":\"unavailable\",\"message\":${std.json.encode<str>(message)}}"
+        return .Some("{\"action\":\"unavailable\",\"result\":${result}}")
+    }
+    let proposed_id = match bdr_string(proposed, "reservationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let body_ok = match bdr_field(body, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let body_id_matches = bdr_field(body, "reservationID") == .Some(.Str { value: proposed_id.clone() })
+    let has_date_text = match bdr_field(body, "date") {
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+    let body_date = match bdr_field(body, "date") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+    if !body_ok || !body_id_matches || !has_date_text || !valid_reservation_date_text(body_date) {
+        return .Some(bdr_unavailable(BR_INVALID_REFERENCE_MESSAGE.clone()))
+    }
+    .Some("{\"action\":\"save\",\"reservationID\":${std.json.encode<str>(proposed_id)},\"date\":${std.json.encode<str>(body_date)}}")
+}
+
+pub fn budget_reservation_acquire_saved_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let reservation_id = match bdr_string(document, "reservationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let date = match bdr_string(document, "date") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let saved = match bdr_bool(document, "saved") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if saved {
+        return .Some("{\"kind\":\"granted\",\"reservation\":{\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(date)},\"dispatched\":false}}")
+    }
+    .Some("{\"kind\":\"unavailable\",\"message\":\"${BR_OWNERSHIP_CHANGED_MESSAGE}\"}")
+}
+
+pub fn budget_reservation_mark_dispatched_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let reservation = match bdr_field(document, "reservation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    if !bdr_truthy_option(bdr_field(reservation, "date")) {
+        return .Some("{\"proceed\":false}")
+    }
+    let date = match bdr_string(reservation, "date") {
+        .Some(value) => value,
+        .None => { return .Some("{\"proceed\":false}") }
+    }
+    .Some("{\"proceed\":true,\"date\":${std.json.encode<str>(date)}}")
+}
+
+pub fn budget_reservation_mark_dispatched_observe_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let reservation = match bdr_field(document, "reservation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let reservation_id = match bdr_string(reservation, "reservationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reservation_date = match bdr_string(reservation, "date") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let now = match bdr_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reason = if bdr_truthy_option(bdr_field(document, "queueID")) {
+        "queued-prompt-dispatched"
+    } else {
+        "prompt-dispatched"
+    }
+    let has_session = match bdr_field(document, "sessionID") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let session_json = match bdr_field(document, "sessionID") {
+        .Some(value) => std.json.encode<std.json.Value>(value),
+        .None => "null",
+    }
+    let at = now + BR_POLL_MS
+    let payload = "{\"reservationID\":${std.json.encode<str>(reservation_id)},\"reservationDate\":${std.json.encode<str>(reservation_date)},\"sessionID\":${session_json},\"reason\":\"${reason}\"}"
+    .Some("{\"at\":${js_number_to_string(at)},\"hasSessionID\":${bdr_bool_text(has_session)},\"payload\":${payload}}")
+}
+
+pub fn budget_reservation_release_plan_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let conversation_id = match bdr_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reservation = match bdr_field(document, "reservation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    if !bdr_truthy_option(bdr_field(reservation, "date")) {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    let current = match bdr_field(document, "current") {
+        .Some(value) => value,
+        .None => { return .Some("{\"action\":\"need-current\"}") }
+    }
+    if !json_truthy(current) {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    let same_id = bdr_field(current, "reservationID") == bdr_field(reservation, "reservationID")
+    let same_date = bdr_field(current, "date") == bdr_field(reservation, "date")
+    if !same_id || !same_date {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    let reservation_id = match bdr_string(reservation, "reservationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let date = match bdr_string(reservation, "date") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some("{\"action\":\"release\",\"request\":{\"conversationID\":${std.json.encode<str>(conversation_id)},\"reservationID\":${std.json.encode<str>(reservation_id)},\"date\":${std.json.encode<str>(date)}}}")
+}
+
+pub fn budget_reservation_release_response_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let conversation_id = match bdr_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reservation = match bdr_field(document, "reservation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let ok = match bdr_bool(document, "ok") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let unreadable = bdr_bool(document, "unreadable") ?? false
+    if !ok || unreadable {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    let body = match bdr_field(document, "body") {
+        .Some(value) => value,
+        .None => { return .Some("{\"action\":\"skip\"}") }
+    }
+    if !body.is_object() {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    if bdr_field(body, "ok") != .Some(.Bool { value: true }) {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    match bdr_field(body, "released") {
+        .Some(.Bool { .. }) => {}
+        _ => { return .Some("{\"action\":\"skip\"}") }
+    }
+    let retirement = match bdr_field(body, "retirement") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .Some("{\"action\":\"skip\"}") }
+    }
+    if bdr_field(retirement, "conversationID") != .Some(.Str { value: conversation_id }) {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    if bdr_field(retirement, "reservationID") != bdr_field(reservation, "reservationID") {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    if bdr_field(retirement, "reason") != .Some(.Str { value: "released" }) {
+        return .Some("{\"action\":\"skip\"}")
+    }
+    match bdr_field(retirement, "retiredAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(retired_at) => if !std.f64.is_finite(retired_at) { return .Some("{\"action\":\"skip\"}") },
+            .None => { return .Some("{\"action\":\"skip\"}") }
+        },
+        _ => { return .Some("{\"action\":\"skip\"}") }
+    }
+    match bdr_field(retirement, "date") {
+        .None => {}
+        .Some(.Str { value: date }) => {
+            let reservation_date = bdr_field(reservation, "date")
+            let reservation_date_present = match reservation_date {
+                .Some(_) => true,
+                .None => false,
+            }
+            if reservation_date_present && reservation_date != .Some(.Str { value: date }) {
+                return .Some("{\"action\":\"skip\"}")
+            }
+        }
+        .Some(_) => { return .Some("{\"action\":\"skip\"}") }
+    }
+    .Some("{\"action\":\"clear\"}")
+}
+
+pub fn budget_reservation_acquire_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_acquire_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_acquire_plan")
+pub fn wasm_budget_reservation_acquire_plan(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_acquire_plan_abi(input, mut out)
+}
+
+pub fn budget_reservation_acquire_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_acquire_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_acquire_response")
+pub fn wasm_budget_reservation_acquire_response(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_acquire_response_abi(input, mut out)
+}
+
+pub fn budget_reservation_acquire_saved_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_acquire_saved_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_acquire_saved")
+pub fn wasm_budget_reservation_acquire_saved(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_acquire_saved_abi(input, mut out)
+}
+
+pub fn budget_reservation_mark_dispatched_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_mark_dispatched_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_mark_dispatched_plan")
+pub fn wasm_budget_reservation_mark_dispatched_plan(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_mark_dispatched_plan_abi(input, mut out)
+}
+
+pub fn budget_reservation_mark_dispatched_observe_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_mark_dispatched_observe_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_mark_dispatched_observe")
+pub fn wasm_budget_reservation_mark_dispatched_observe(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_mark_dispatched_observe_abi(input, mut out)
+}
+
+pub fn budget_reservation_release_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_release_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_release_plan")
+pub fn wasm_budget_reservation_release_plan(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_release_plan_abi(input, mut out)
+}
+
+pub fn budget_reservation_release_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match budget_reservation_release_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("budget_reservation_release_response")
+pub fn wasm_budget_reservation_release_response(input: [u8], mut out: [u8]) -> i32 {
+    budget_reservation_release_response_abi(input, mut out)
+}
