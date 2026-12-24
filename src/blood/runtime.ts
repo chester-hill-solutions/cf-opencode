@@ -447,6 +447,10 @@ export interface BloodExports {
   objective_mailbox_incorporate(input: number, length: number, out: number, outLength: number): number
   provider_normalize_request(input: number, length: number, out: number, outLength: number): number
   provider_serialize_reply(input: number, length: number, out: number, outLength: number): number
+  usage_execution_terminal(input: number, length: number, out: number, outLength: number): number
+  usage_replay_plan(input: number, length: number, out: number, outLength: number): number
+  usage_cursor_decision(input: number, length: number, out: number, outLength: number): number
+  usage_terminal_proof(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

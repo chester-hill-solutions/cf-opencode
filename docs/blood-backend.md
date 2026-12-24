@@ -168,6 +168,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/scheduler.ts` | `conversation_scheduler.blood` | bounded failure-reason table, retry eligibility, owned-work and observation predicates | lifecycle/storage orchestration, clocks, logging/telemetry and error message extraction |
 | `src/settings-usage-ledger.ts` | `settings_usage_ledger.blood` | usage-date validation, high-water/aggregate/coverage math, source keys, receipt/coverage/update conflict rules and amount predicates | storage transactions, bounded list scans, hashing, Zod/Response glue and cutover snapshot assembly |
 | `src/objective-mailbox.ts` | `objective_mailbox.blood` | receipt classification, access clock/expiry decisions, accept/deliver/incorporate state transitions and conflict ordering | zod schemas, scope equality, digest hashing, authorizer calls and DO transactions |
+| `src/conversation/usage.ts` | `conversation_usage.blood` | execution terminal classification, replay plan/cursor math and terminal proof fencing | OpenCode log streaming, store persistence, settings ledger HTTP, hashing and error classes |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 
@@ -215,10 +216,10 @@ transports. Relative to the open tickets:
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
 - **#459 / #695 / #802 / #458 / #487 / #803** — usage-ledger conflict/aggregation
-  rules, objective mailbox operations, agent-name quota, scheduler
-  job/observation policy, provider request normalization and reply/stream
-  construction now run in Blood alongside accounting and reservations; the next
-  ticket-aligned pure modules are conversation-usage replay decisions and the
+  rules, conversation-usage replay decisions, objective mailbox operations,
+  agent-name quota, scheduler job/observation policy, provider request
+  normalization and reply/stream construction now run in Blood alongside
+  accounting and reservations; the next ticket-aligned pure module is the
   remaining ledger cutover snapshot assembly.
 
 ## Build and test
@@ -245,8 +246,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4389231 bytes -> blood/backend/aboiteau_backend.wasm (sha256 cbd4f0be32e37a13146f5352a5a760c67cac6443c3fbd866521556eb64169213)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=556 executed=6 passed=556 failed=0 skipped=0 refused=0 cached=550` (exit 0)
+- `bun run build:blood` — `built 4415340 bytes -> blood/backend/aboiteau_backend.wasm (sha256 21e9b96b95a3333ba59e04320b2c635079e5d20584bb33b9faf3ffe9067604a7)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=559 executed=6 passed=559 failed=0 skipped=0 refused=0 cached=553` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -255,8 +256,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 103 domain modules, 164 `.blood` sources, 60 `*_tests.blood` suites,
-440 `@export` wrappers, 556 Blood tests and 55,161 lines of Blood.
+Blood backend totals: 104 domain modules, 166 `.blood` sources, 61 `*_tests.blood` suites,
+444 `@export` wrappers, 559 Blood tests and 55,430 lines of Blood.
 
 ## Performance
 
@@ -632,10 +633,26 @@ Chat completion and sequenced Responses event streams are constructed in Blood;
 the response-body text is byte-identical. The wrapper still owns Response
 headers/status and network transport.
 
+### Wave added on 2026-12-24 (conversation-usage replay decisions)
+
+The old usage module is coupled to the OpenCode client/store/settings host, so
+the Blood calls were measured directly against the wasm module (warmed, 2,000
+iterations):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `usageExecutionTerminal` | 9.634 us |
+| `usageReplayPlan` | 23.535 us |
+| `usageCursorDecision` | 6.523 us |
+| `usageTerminalProof` | 2.978 us |
+
+All replay decisions stay below 0.025 ms; the class still owns network/log
+iteration, storage patches, report requests and error classes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,389,231 bytes raw, 1,428,860 bytes gzip.
-- Fresh-process import + instantiation: about 38 ms warm (5 runs; 37–39 ms after a 74 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,415,340 bytes raw, 1,439,092 bytes gzip.
+- Fresh-process import + instantiation: about 40 ms warm (5 runs; 39–42 ms after a 78 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

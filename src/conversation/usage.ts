@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import { isBrokerTurn } from "../provider-channel/broker-key"
 import { ConversationStore, type ConversationState } from "../state"
 import { durableUsageEvent } from "../usage"
@@ -55,12 +56,20 @@ function executionTerminal(
   type: unknown,
   reason: unknown,
 ): Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome"> | undefined {
-  switch (type) {
-    case "session.execution.succeeded": return { terminalOutcome: "succeeded" }
-    case "session.execution.failed": return { terminalOutcome: "failed" }
-    case "session.execution.interrupted": return { terminalOutcome: reason === "user" ? "interrupted" : undefined }
-    default: return undefined
-  }
+  return backend.usageExecutionTerminal<Pick<NonNullable<ConversationState["usageExecution"]>, "terminalOutcome">>({
+    type: type === undefined ? null : type,
+    reason: reason === undefined ? null : reason,
+  }) ?? undefined
+}
+
+type UsageReplayPlan = {
+  previousCursor: number
+  receiptBaseline: number
+  receiptThroughSeq: number
+  reconstructing: boolean
+  replayAfter: number
+  requiredWatermark: number
+  execution: NonNullable<ConversationState["usageExecution"]>
 }
 
 /**
@@ -216,22 +225,13 @@ export class ConversationUsage {
     const state = await this.options.store.get()
     const ledger = await this.ledger()
     const receipt = ledger.receipt
-    const sessionReceipt = receipt?.sessionID === sessionID ? receipt : undefined
-    const previousCursor = state.usageCursor?.sessionID === sessionID ? state.usageCursor.seq : 0
-    const storedExecution = state.usageExecution?.sessionID === sessionID ? state.usageExecution : undefined
-    const receiptBaseline = sessionReceipt && (!storedExecution || sessionReceipt.throughSeq > previousCursor)
-      ? sessionReceipt.throughSeq
-      : 0
-    const reconstructing = storedExecution === undefined || receiptBaseline > 0
-    const replayAfter = storedExecution
-      ? Math.max(previousCursor, sessionReceipt?.throughSeq ?? 0)
-      : receiptBaseline
-    const requiredWatermark = Math.max(previousCursor, sessionReceipt?.throughSeq ?? 0)
-    const execution: NonNullable<ConversationState["usageExecution"]> = receiptBaseline > 0
-      ? { sessionID, startedSeq: 0, terminalSeq: receiptBaseline, latestStepSeq: 0 }
-      : storedExecution
-        ? { ...storedExecution }
-        : { sessionID, startedSeq: 0, terminalSeq: 0, latestStepSeq: 0 }
+    const plan = backend.usageReplayPlan<UsageReplayPlan>({ state, receipt: receipt ?? null, sessionID })
+    const previousCursor = plan.previousCursor
+    const receiptThroughSeq = plan.receiptThroughSeq
+    const reconstructing = plan.reconstructing
+    const replayAfter = plan.replayAfter
+    const requiredWatermark = plan.requiredWatermark
+    const execution: NonNullable<ConversationState["usageExecution"]> = plan.execution
     let latestStepUsage: ConversationState["usageTerminal"]
     let synced = false
     let logWatermark = replayAfter
@@ -298,7 +298,7 @@ export class ConversationUsage {
         }
         if (!reconstructing) {
           await this.options.store.patch({
-            usageCursor: { sessionID, seq: Math.max(previousCursor, seq, sessionReceipt?.throughSeq ?? 0) },
+            usageCursor: { sessionID, seq: Math.max(previousCursor, seq, receiptThroughSeq) },
             usageExecution: execution,
             ...(isStep ? { usageTerminal: latestStepUsage } : {}),
             usageError: undefined,
@@ -308,13 +308,13 @@ export class ConversationUsage {
       }
       if (!synced) unreplayable("durable session log ended without log.synced")
       if (logWatermark < requiredWatermark) unreplayable("durable log watermark fell behind the acknowledged cursor")
-      const acknowledgedCursor = Math.max(logWatermark, latestSeq, previousCursor, sessionReceipt?.throughSeq ?? 0)
       const currentState = await this.options.store.get()
-      if (reconstructing || acknowledgedCursor > (currentState.usageCursor?.sessionID === sessionID
-        ? currentState.usageCursor.seq
-        : 0)) {
+      const cursorDecision = backend.usageCursorDecision<{ cursor: number; patch: boolean }>({
+        logWatermark, latestSeq, previousCursor, receiptThroughSeq, reconstructing, currentState, sessionID,
+      })
+      if (cursorDecision.patch) {
         await this.options.store.patch({
-          usageCursor: { sessionID, seq: acknowledgedCursor },
+          usageCursor: { sessionID, seq: cursorDecision.cursor },
           usageExecution: execution,
           ...(reconstructing ? { usageTerminal: latestStepUsage } : {}),
           usageError: undefined,
@@ -322,11 +322,7 @@ export class ConversationUsage {
       }
       if (!terminalMessageID) return
       const latest = await this.options.store.get()
-      const terminal = latest.usageTerminal
-      const fences = latest.usageExecution
-      if (terminal?.sessionID !== sessionID || terminal.assistantMessageID !== terminalMessageID ||
-        terminal.seq !== fences?.latestStepSeq || fences.sessionID !== sessionID ||
-        fences.terminalSeq <= terminal.seq || fences.startedSeq > fences.terminalSeq) {
+      if (!backend.usageTerminalProof({ latest, sessionID, terminalMessageID })) {
         throw new Error("terminal assistant usage is not acknowledged in the durable log")
       }
     }

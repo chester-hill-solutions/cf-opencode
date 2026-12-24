@@ -722,4 +722,24 @@ export const workBackend = {
       wasm.provider_serialize_reply(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  usageExecutionTerminal<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.usage_execution_terminal(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  usageReplayPlan<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.usage_replay_plan(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  usageCursorDecision<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.usage_cursor_decision(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  usageTerminalProof(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.usage_terminal_proof(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as boolean
+  },
 }
