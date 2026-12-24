@@ -691,4 +691,44 @@ export const policyBackend = {
       wasm.native_execution_charge(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  nativeWriterIntentSha256<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_intent_sha256(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterValidateProof<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_validate_proof(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterUsageSample<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_usage_sample(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterInspectSetup<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_inspect_setup(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterInspectResult<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_inspect_result(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterSettleSetup<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_settle_setup(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterPublished<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_published(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeWriterDiscarded<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_writer_discarded(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

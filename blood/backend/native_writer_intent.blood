@@ -1,0 +1,66 @@
+namespace aboiteau.backend
+
+// Canonical native writer intent digest from src/native-writer-intent.ts.
+//
+// ABI export:
+//   native_writer_intent_sha256 {expectedRevision,candidateRevisionID,request,
+//     machine,snapshotSHA256,allowedPaths} -> {"ok":true,"value":hex}
+//     | {"ok":false}
+
+priv fn nwi_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn nwi_string(document: std.json.Value, key: str) -> Option<str> {
+    match nwi_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn native_writer_intent_sha256_text(
+    expected_revision: str,
+    candidate_revision: str,
+    request: std.json.Value,
+    machine: str,
+    snapshot_sha256: str,
+    allowed_paths: std.json.Value,
+) -> Option<str> {
+    let request_text = std.json.encode<std.json.Value>(request)
+    let root = std.json.Cursor.new(std.bytes.of_str(request_text))
+    let parsed = match parse_workspace_check_request_cursor(root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request_json = workspace_check_request_json(parsed)
+    let paths_json = std.json.encode<std.json.Value>(allowed_paths)
+    let record = "{\"expectedRevision\":${std.json.encode<str>(expected_revision)},\"candidateRevisionID\":${std.json.encode<str>(candidate_revision)},\"request\":${request_json},\"machine\":${std.json.encode<str>(machine)},\"snapshotSHA256\":${std.json.encode<str>(snapshot_sha256)},\"allowedPaths\":${paths_json}}"
+    let digest = std.crypto.sha256(std.bytes.of_str(record))
+    .Some(std.enc.hex_32(digest))
+}
+
+pub fn native_writer_intent_sha256_value(document: std.json.Value) -> Option<str> {
+    let expected = match nwi_string(document, "expectedRevision") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    let candidate = match nwi_string(document, "candidateRevisionID") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    let request = match nwi_field(document, "request") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    let machine = match nwi_string(document, "machine") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    let snapshot = match nwi_string(document, "snapshotSHA256") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    let paths = match nwi_field(document, "allowedPaths") { .Some(v) => v, .None => { return .Some("{\"ok\":false}") } }
+    match native_writer_intent_sha256_text(expected, candidate, request, machine, snapshot, paths) {
+        .Some(value) => .Some("{\"ok\":true,\"value\":${std.json.encode<str>(value)}}"),
+        .None => .Some("{\"ok\":false}"),
+    }
+}
+
+pub fn native_writer_intent_sha256_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_intent_sha256_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("native_writer_intent_sha256")
+pub fn wasm_native_writer_intent_sha256(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_intent_sha256_abi(input, mut out)
+}

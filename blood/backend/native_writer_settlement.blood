@@ -1,0 +1,637 @@
+namespace aboiteau.backend
+
+// Pure native writer settlement proof/edit/observation decisions from
+// src/conversation/native-writer-settlement.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   native_writer_validate_proof {"job": Job, "proof": any}
+//     -> {"ok":true,"outcome":"passed"|"failed"} | {"ok":false,"error":str}
+//   native_writer_usage_sample {"job": Job, "proof": any,
+//     "expectedMachineIdentitySHA256": str}
+//     -> {"ok":true,"sample":Sample|null} | {"ok":false,"error":str}
+//   native_writer_inspect_setup {"job": Job, "proof": any}
+//     -> {"ok":true,"passed":bool,"payload":object,"digest":str}
+//     | {"ok":false,"error":str}
+//   native_writer_inspect_result {"job": Job, "passed": bool,
+//     "decision": str, "receipt": any, "digest": str} -> Observation
+//   native_writer_settle_setup {"job": Job, "proof": any, "decision": str}
+//     -> {"ok":true,"operation":str,"payload":object,"digest":str}
+//     | {"ok":false,"error":str}
+//   native_writer_published {"job": Job, "receipt": any} -> Observation
+//   native_writer_discarded {"job": Job, "receipt": any, "digest": str}
+//     -> Observation
+
+const NWS_MAX_FILE_BYTES: u64 = 262144
+const NWS_MAX_TOTAL_BYTES: u64 = 1048576
+const NWS_MAX_CHANGES: u64 = 32
+
+struct NwsProofResult {
+    ok: bool
+    error: str
+    passed: bool
+    edits: std.json.Value
+    facts: std.json.Value
+    payload_json: str
+    digest: str
+}
+
+struct NwsEditsResult {
+    ok: bool
+    error: str
+    edits_json: str
+}
+
+@derive(Copy)
+struct NwsTimestampResult {
+    ok: bool
+    ms: f64
+}
+
+priv fn nws_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn nws_string(document: std.json.Value, key: str) -> Option<str> {
+    match nws_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn nws_hash64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn nws_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                std.f64.abs(n) <= 9_007_199_254_740_991.0 { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn nws_same_optional_string(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+priv fn nws_is_true(document: std.json.Value, key: str) -> bool {
+    match nws_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn nws_error(reason: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(reason)}}"
+}
+
+priv fn nws_pinned_fail(reason: str) -> NwsProofResult {
+    NwsProofResult { ok: false, error: reason.clone(), passed: false, edits: .Null, facts: .Null, payload_json: "", digest: "" }
+}
+
+priv fn nws_facts_of(proof: std.json.Value) -> std.json.Value {
+    match nws_field(proof, "facts") {
+        .Some(v) => if v.is_object() { v } else { proof },
+        .None => proof,
+    }
+}
+
+priv fn nws_machine_matches(job: std.json.Value, proof: std.json.Value, facts: std.json.Value) -> bool {
+    let identity = match nws_field(facts, "identity") {
+        .Some(.Object { .. }) => nws_field(facts, "identity") ?? .Null,
+        _ => { return false }
+    }
+    let job_request = match nws_field(job, "request") { .Some(v) => v, .None => { return false } }
+    if !job_request.is_object() { return false }
+    let identity_image = nws_string(identity, "imageID")
+    let job_image = nws_string(job_request, "imageID")
+    if !nws_same_optional_string(identity_image, job_image) { return false }
+    let identity_hash = match nws_string(identity, "identityHash") { .Some(v) => v, .None => { return false } }
+    if !nws_hash64(identity_hash) { return false }
+    let facts_tree = nws_string(facts, "inputTree")
+    let job_tree = nws_string(job, "treeOID")
+    if !nws_same_optional_string(facts_tree, job_tree) { return false }
+    let facts_snapshot = nws_string(facts, "snapshotSHA256")
+    let job_snapshot = nws_string(job, "snapshotSHA256")
+    nws_same_optional_string(facts_snapshot, job_snapshot)
+}
+
+pub fn nws_pinned_proof(job: std.json.Value, proof: std.json.Value) -> NwsProofResult {
+    if !proof.is_object() {
+        return nws_pinned_fail("Native machine proof differs from the pinned input")
+    }
+    let facts = nws_facts_of(proof)
+    if !facts.is_object() {
+        return nws_pinned_fail("Native machine facts are unavailable")
+    }
+    if !nws_machine_matches(job, proof, facts) {
+        return nws_pinned_fail("Native machine proof differs from the pinned input")
+    }
+    let passed = nws_field(proof, "publication") is .Some(_)
+    let row = match nws_field(proof, if passed { "publication" } else { "failure" }) {
+        .Some(v) => if v.is_object() { v } else { return nws_pinned_fail("Invalid native machine settlement proof") }
+        .None => { return nws_pinned_fail("Invalid native machine settlement proof") }
+    }
+    if passed && (nws_field(proof, "failure") is .Some(_)) {
+        return nws_pinned_fail("Invalid native machine settlement proof")
+    }
+    if !passed {
+        let outcome = nws_string(row, "outcome") ?? ""
+        if outcome != "failed" || (nws_field(row, "edits") is .Some(_)) {
+            return nws_pinned_fail("Invalid native machine settlement proof")
+        }
+    }
+    let identity = match nws_field(facts, "identity") {
+        .Some(v) => if v.is_object() { v } else { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+        .None => { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+    }
+    let identity_hash = match nws_string(identity, "identityHash") {
+        .Some(v) => v,
+        .None => { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+    }
+    if !nws_hash64(identity_hash) {
+        return nws_pinned_fail("Native writer stop proof does not match its reservation")
+    }
+    let job_request_id = nws_string(job, "requestID")
+    let job_input_revision = nws_string(job, "inputRevision")
+    let job_candidate = nws_string(job, "candidateRevision")
+    let job_snapshot = nws_string(job, "snapshotSHA256")
+    let job_paths = nws_field(job, "paths") ?? .Null
+    let job_request = nws_field(job, "request") ?? .Null
+    let row_job_id = nws_string(row, "jobID")
+    let row_expected = nws_string(row, "expectedRevision")
+    let row_candidate = nws_string(row, "candidateRevisionID")
+    let row_fence = match nws_safe_integer(nws_field(row, "fence") ?? .Null) {
+        .Some(v) => v,
+        .None => { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+    }
+    if row_fence <= 0.0 {
+        return nws_pinned_fail("Native writer stop proof does not match its reservation")
+    }
+    let row_intent = nws_string(row, "intentSHA256")
+    let expected_intent = native_writer_intent_sha256_text(
+        job_input_revision ?? "", job_candidate ?? "", job_request, identity_hash, job_snapshot ?? "", job_paths,
+    )
+    let intent_ok = match expected_intent {
+        .Some(expected) => nws_same_optional_string(row_intent, .Some(expected)),
+        .None => false,
+    }
+    if !nws_same_optional_string(row_job_id, job_request_id) ||
+        !nws_same_optional_string(row_expected, job_input_revision) ||
+        !nws_same_optional_string(row_candidate, job_candidate) || !intent_ok {
+        return nws_pinned_fail("Native writer stop proof does not match its reservation")
+    }
+    let stop = match nws_field(row, "verifiedStopEvidence") {
+        .Some(v) => if v.is_object() { v } else { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+        .None => { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+    }
+    if !nws_is_true(stop, "verified") || !nws_is_true(stop, "vmStarted") ||
+        !nws_is_true(stop, "qemuStopped") || !nws_is_true(stop, "cleanupConfirmed") ||
+        !nws_same_optional_string(nws_string(stop, "jobID"), job_request_id) ||
+        !nws_same_optional_string(nws_string(stop, "expectedRevision"), job_input_revision) ||
+        !nws_same_optional_string(nws_string(stop, "candidateRevisionID"), job_candidate) {
+        return nws_pinned_fail("Native writer stop proof does not match its reservation")
+    }
+    let stop_fence_ok = match nws_field(stop, "fence") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v == row_fence,
+            .None => false,
+        },
+        _ => false,
+    }
+    let stop_digest = match nws_string(stop, "identitySHA256") {
+        .Some(v) => v,
+        .None => { return nws_pinned_fail("Native writer stop proof does not match its reservation") }
+    }
+    if !stop_fence_ok || !nws_hash64(stop_digest) {
+        return nws_pinned_fail("Native writer stop proof does not match its reservation")
+    }
+    let payload_json = "{\"jobID\":${std.json.encode<str>(row_job_id ?? "")},\"expectedRevision\":${std.json.encode<str>(row_expected ?? "")},\"candidateRevisionID\":${std.json.encode<str>(row_candidate ?? "")},\"intentSHA256\":${std.json.encode<str>(row_intent ?? "")},\"fence\":${js_number_to_string(row_fence)},\"verifiedStopEvidence\":${std.json.encode<std.json.Value>(stop)}}"
+    let edits_value = nws_field(row, "edits") ?? .Null
+    NwsProofResult {
+        ok: true, error: "", passed,
+        edits: edits_value, facts, payload_json, digest: stop_digest,
+    }
+}
+
+priv fn nws_edits_fail(reason: str) -> NwsEditsResult {
+    NwsEditsResult { ok: false, error: reason.clone(), edits_json: "" }
+}
+
+priv fn nws_byte_file(edit: std.json.Value) -> bool {
+    if !edit.is_object() { return false }
+    let key_count = match nws_field(edit, "path") {
+        .Some(.Str { .. }) => match edit { .Object { keys, .. } => keys.len(), _ => { return false } },
+        _ => { return false }
+    }
+    if key_count != 3 { return false }
+    match nws_field(edit, "executable") {
+        .Some(.Bool { .. }) => {},
+        _ => { return false }
+    }
+    let data = match nws_field(edit, "data") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    if data.len() > NWS_MAX_FILE_BYTES { return false }
+    for i in 0..data.len() {
+        match data[i] {
+            .Number { value: number } => match number_as_f64(number) {
+                .Some(n) => if !std.f64.is_finite(n) || std.f64.floor(n) != n || n < 0.0 || n > 255.0 { return false },
+                .None => { return false }
+            },
+            _ => { return false }
+        }
+    }
+    true
+}
+
+pub fn nws_granted_edits(job: std.json.Value, edits_value: std.json.Value) -> NwsEditsResult {
+    let paths = match nws_field(job, "paths") {
+        .Some(.List { items }) => items,
+        _ => { return nws_edits_fail("Native change count exceeds the workspace grant") }
+    }
+    let items = match edits_value {
+        .List { items } => items,
+        _ => { return nws_edits_fail("Native change count exceeds the workspace grant") }
+    }
+    if items.len() > paths.len() || items.len() > NWS_MAX_CHANGES {
+        return nws_edits_fail("Native change count exceeds the workspace grant")
+    }
+    let seen: Vec<str> = []
+    let parts: Vec<str> = []
+    let bytes: u64 = 0
+    for i in 0..items.len() {
+        let edit = items[i]
+        if !edit.is_object() {
+            return nws_edits_fail("Native change is outside the workspace grant")
+        }
+        let path = match nws_string(edit, "path") {
+            .Some(v) => v,
+            .None => { return nws_edits_fail("Native change is outside the workspace grant") }
+        }
+        let allowed = false
+        for j in 0..paths.len() {
+            match paths[j] {
+                .Str { value } => if value == path { allowed = true },
+                _ => {}
+            }
+        }
+        if !allowed || seen.contains(path) {
+            return nws_edits_fail("Native change is outside the workspace grant")
+        }
+        seen.push(path.clone())
+        let is_delete = match nws_field(edit, "delete") {
+            .Some(.Bool { value: true }) => true,
+            _ => false,
+        }
+        if is_delete {
+            let key_count = match edit { .Object { keys, .. } => keys.len(), _ => 0 }
+            if key_count == 2 {
+                parts.push("{\"path\":${std.json.encode<str>(path)},\"delete\":true}")
+                continue
+            }
+        }
+        if !nws_byte_file(edit) {
+            return nws_edits_fail("Invalid native file output")
+        }
+        let data = match nws_field(edit, "data") {
+            .Some(v) => v,
+            .None => { return nws_edits_fail("Invalid native file output") }
+        }
+        let data_len = match data {
+            .List { items } => items.len(),
+            _ => { return nws_edits_fail("Invalid native file output") }
+        }
+        bytes += data_len
+        if bytes > NWS_MAX_TOTAL_BYTES {
+            return nws_edits_fail("Native output exceeds the workspace limit")
+        }
+        let executable = nws_is_true(edit, "executable")
+        let data_json = std.json.encode<std.json.Value>(data)
+        parts.push("{\"path\":${std.json.encode<str>(path)},\"data\":${data_json},\"executable\":${if executable { "true" } else { "false" }}}")
+    }
+    let out: str = "["
+    for i in 0..parts.len() {
+        if i > 0 { out.push(",") }
+        out.push(parts[i])
+    }
+    out.push("]")
+    NwsEditsResult { ok: true, error: "", edits_json: out }
+}
+
+priv fn nws_digits(text: str, start: u64, count: u64) -> Option<i64> {
+    let value: i64 = 0
+    for i in 0..count {
+        let at = start + i
+        if at >= text.len() { return .None }
+        let c = text.byte(at)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn nws_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    31
+}
+
+priv fn nws_timestamp(candidate: std.json.Value) -> NwsTimestampResult {
+    let invalid = NwsTimestampResult { ok: false, ms: 0.0 }
+    let text = match candidate {
+        .Str { value } => value,
+        _ => { return invalid }
+    }
+    if text.len() != 24 { return invalid }
+    if text.byte(4) != '-' || text.byte(7) != '-' || text.byte(10) != 'T' ||
+        text.byte(13) != ':' || text.byte(16) != ':' || text.byte(19) != '.' ||
+        text.byte(23) != 'Z' {
+        return invalid
+    }
+    let year = match nws_digits(text, 0, 4) { .Some(v) => v, .None => { return invalid } }
+    let month = match nws_digits(text, 5, 2) { .Some(v) => v, .None => { return invalid } }
+    let day = match nws_digits(text, 8, 2) { .Some(v) => v, .None => { return invalid } }
+    let hour = match nws_digits(text, 11, 2) { .Some(v) => v, .None => { return invalid } }
+    let minute = match nws_digits(text, 14, 2) { .Some(v) => v, .None => { return invalid } }
+    let second = match nws_digits(text, 17, 2) { .Some(v) => v, .None => { return invalid } }
+    let milli = match nws_digits(text, 20, 3) { .Some(v) => v, .None => { return invalid } }
+    if month < 1 || month > 12 || day < 1 || day > nws_days_in_month(year, month) ||
+        hour > 23 || minute > 59 || second > 59 {
+        return invalid
+    }
+    let y = year - (if month <= 2 { 1 } else { 0 })
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let mp = month + (if month > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let ms_i = days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1000 + milli
+    if ms_i < 0 { return invalid }
+    let ms = ms_i.to_f64()
+    if !std.f64.is_finite(ms) || std.f64.floor(ms) != ms { return invalid }
+    if review_summary_instant_number(ms) != text { return invalid }
+    NwsTimestampResult { ok: true, ms }
+}
+
+priv fn nws_published_observation(job: std.json.Value, receipt: std.json.Value) -> str {
+    if !receipt.is_object() { return r#"{"status":"unknown"}"# }
+    let job_input = nws_string(job, "inputRevision")
+    if !nws_same_optional_string(nws_string(receipt, "parentRevision"), job_input) {
+        return r#"{"status":"unknown"}"#
+    }
+    let job_candidate = nws_string(job, "candidateRevision")
+    let status = nws_string(receipt, "status") ?? ""
+    if status == "committed" && nws_same_optional_string(nws_string(receipt, "revisionID"), job_candidate) {
+        return "{\"status\":\"published\",\"revisionID\":${std.json.encode<str>(job_candidate ?? "")}}"
+    }
+    if status == "conflict" &&
+        nws_same_optional_string(nws_string(receipt, "candidateRevision"), job_candidate) {
+        let head = match nws_string(receipt, "headRevision") {
+            .Some(v) => v,
+            .None => { return r#"{"status":"unknown"}"# }
+        }
+        if workspace_check_uuid_text(head) {
+            return "{\"status\":\"conflict\",\"candidateRevision\":${std.json.encode<str>(job_candidate ?? "")}}"
+        }
+    }
+    r#"{"status":"unknown"}"#
+}
+
+priv fn nws_discarded_observation(job: std.json.Value, receipt: std.json.Value, digest: Option<str>) -> str {
+    if !receipt.is_object() { return r#"{"status":"unknown"}"# }
+    if (nws_string(receipt, "status") ?? "") != "failed" { return r#"{"status":"unknown"}"# }
+    if !nws_same_optional_string(nws_string(receipt, "candidateRevision"), nws_string(job, "candidateRevision")) {
+        return r#"{"status":"unknown"}"#
+    }
+    if !nws_same_optional_string(nws_string(receipt, "parentRevision"), nws_string(job, "inputRevision")) {
+        return r#"{"status":"unknown"}"#
+    }
+    if !nws_same_optional_string(nws_string(receipt, "identitySHA256"), digest) {
+        return r#"{"status":"unknown"}"#
+    }
+    r#"{"status":"discarded"}"#
+}
+
+pub fn native_writer_validate_proof_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let proof = nws_field(document, "proof") ?? .Null
+    let pinned = nws_pinned_proof(job, proof)
+    if !pinned.ok { return .Some(nws_error(pinned.error)) }
+    if pinned.passed {
+        let edits = nws_granted_edits(job, pinned.edits)
+        if !edits.ok { return .Some(nws_error(edits.error)) }
+    }
+    .Some("{\"ok\":true,\"outcome\":\"${if pinned.passed { "passed" } else { "failed" }}\"}")
+}
+
+pub fn native_writer_usage_sample_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let proof = nws_field(document, "proof") ?? .Null
+    let expected = nws_string(document, "expectedMachineIdentitySHA256")
+    let pinned = nws_pinned_proof(job, proof)
+    if !pinned.ok { return .Some(nws_error(pinned.error)) }
+    let facts = pinned.facts
+    let identity = match nws_field(facts, "identity") {
+        .Some(v) => if v.is_object() { v } else { return .Some(nws_error("Native writer meter identity differs from its pinned machine")) }
+        .None => { return .Some(nws_error("Native writer meter identity differs from its pinned machine")) }
+    }
+    let identity_hash = match nws_string(identity, "identityHash") {
+        .Some(v) => v,
+        .None => { return .Some(nws_error("Native writer meter identity differs from its pinned machine")) }
+    }
+    let expected_ok = match expected { .Some(v) => v == identity_hash, .None => false }
+    if !expected_ok {
+        return .Some(nws_error("Native writer meter identity differs from its pinned machine"))
+    }
+    let has_start = nws_field(facts, "startedAt") is .Some(_)
+    let has_stop = nws_field(facts, "stoppedAt") is .Some(_)
+    if !has_start && !has_stop {
+        return .Some(r#"{"ok":true,"sample":null}"#)
+    }
+    if has_start != has_stop {
+        return .Some(nws_error("Native writer timing evidence is incomplete"))
+    }
+    let started_raw = nws_field(facts, "startedAt") ?? .Null
+    let stopped_raw = nws_field(facts, "stoppedAt") ?? .Null
+    let started = nws_timestamp(started_raw)
+    if !started.ok { return .Some(nws_error("Native writer timing evidence is invalid")) }
+    let stopped = nws_timestamp(stopped_raw)
+    if !stopped.ok { return .Some(nws_error("Native writer timing evidence is invalid")) }
+    if stopped.ms < started.ms {
+        return .Some(nws_error("Native writer stop precedes its start"))
+    }
+    let expected_text = expected ?? ""
+    .Some("{\"ok\":true,\"sample\":{\"state\":\"measured\",\"startedAt\":${js_number_to_string(started.ms)},\"stoppedAt\":${js_number_to_string(stopped.ms)},\"machineIdentitySHA256\":${std.json.encode<str>(expected_text)},\"receiptSHA256\":${std.json.encode<str>(pinned.digest)}}}")
+}
+
+pub fn native_writer_inspect_setup_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let proof = nws_field(document, "proof") ?? .Null
+    let pinned = nws_pinned_proof(job, proof)
+    if !pinned.ok { return .Some(nws_error(pinned.error)) }
+    .Some("{\"ok\":true,\"passed\":${if pinned.passed { "true" } else { "false" }},\"payload\":${pinned.payload_json},\"digest\":${std.json.encode<str>(pinned.digest)}}")
+}
+
+pub fn native_writer_inspect_result_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let passed = nws_is_true(document, "passed")
+    let decision = nws_string(document, "decision") ?? ""
+    let receipt = nws_field(document, "receipt") ?? .Null
+    let digest = nws_string(document, "digest")
+    if !receipt.is_object() {
+        return .Some(r#"{"status":"unknown"}"#)
+    }
+    let status = nws_string(receipt, "status") ?? ""
+    if status == "stopped" {
+        return .Some("{\"status\":\"stopped\",\"outcome\":\"${if passed { "passed" } else { "failed" }}\"}")
+    }
+    if status == "publishing" && decision == "publish" {
+        return .Some(r#"{"status":"settling","decision":"publish"}"#)
+    }
+    if status == "discarding" && decision == "discard" {
+        return .Some(r#"{"status":"settling","decision":"discard"}"#)
+    }
+    if decision == "publish" {
+        return .Some(nws_published_observation(job, receipt))
+    }
+    .Some(nws_discarded_observation(job, receipt, digest))
+}
+
+pub fn native_writer_settle_setup_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let proof = nws_field(document, "proof") ?? .Null
+    let decision = nws_string(document, "decision") ?? ""
+    let pinned = nws_pinned_proof(job, proof)
+    if !pinned.ok { return .Some(nws_error(pinned.error)) }
+    if decision == "discard" {
+        let base = pinned.payload_json[0..pinned.payload_json.len() - 1]
+        let payload = "${base},\"outcome\":\"failed\"}"
+        return .Some("{\"ok\":true,\"operation\":\"workspace-abort-native-writer\",\"payload\":${payload},\"digest\":${std.json.encode<str>(pinned.digest)}}")
+    }
+    if !pinned.passed {
+        return .Some(nws_error("Cannot publish failed native output"))
+    }
+    let edits = nws_granted_edits(job, pinned.edits)
+    if !edits.ok { return .Some(nws_error(edits.error)) }
+    let base = pinned.payload_json[0..pinned.payload_json.len() - 1]
+    let payload = "${base},\"edits\":${edits.edits_json}}"
+    .Some("{\"ok\":true,\"operation\":\"workspace-publish-native-edits\",\"payload\":${payload},\"digest\":${std.json.encode<str>(pinned.digest)}}")
+}
+
+pub fn native_writer_published_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let receipt = nws_field(document, "receipt") ?? .Null
+    .Some(nws_published_observation(job, receipt))
+}
+
+pub fn native_writer_discarded_value(document: std.json.Value) -> Option<str> {
+    let job = nws_field(document, "job") ?? .Null
+    let receipt = nws_field(document, "receipt") ?? .Null
+    let digest = nws_string(document, "digest")
+    .Some(nws_discarded_observation(job, receipt, digest))
+}
+
+pub fn native_writer_validate_proof_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_validate_proof_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_usage_sample_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_usage_sample_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_inspect_setup_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_inspect_setup_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_inspect_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_inspect_result_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_settle_setup_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_settle_setup_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_published_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_published_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_writer_discarded_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_writer_discarded_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("native_writer_validate_proof")
+pub fn wasm_native_writer_validate_proof(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_validate_proof_abi(input, mut out)
+}
+
+@export("native_writer_usage_sample")
+pub fn wasm_native_writer_usage_sample(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_usage_sample_abi(input, mut out)
+}
+
+@export("native_writer_inspect_setup")
+pub fn wasm_native_writer_inspect_setup(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_inspect_setup_abi(input, mut out)
+}
+
+@export("native_writer_inspect_result")
+pub fn wasm_native_writer_inspect_result(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_inspect_result_abi(input, mut out)
+}
+
+@export("native_writer_settle_setup")
+pub fn wasm_native_writer_settle_setup(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_settle_setup_abi(input, mut out)
+}
+
+@export("native_writer_published")
+pub fn wasm_native_writer_published(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_published_abi(input, mut out)
+}
+
+@export("native_writer_discarded")
+pub fn wasm_native_writer_discarded(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_discarded_abi(input, mut out)
+}

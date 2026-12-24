@@ -480,6 +480,14 @@ export interface BloodExports {
   native_execution_turn_ids(input: number, length: number, out: number, outLength: number): number
   native_execution_read(input: number, length: number, out: number, outLength: number): number
   native_execution_charge(input: number, length: number, out: number, outLength: number): number
+  native_writer_intent_sha256(input: number, length: number, out: number, outLength: number): number
+  native_writer_validate_proof(input: number, length: number, out: number, outLength: number): number
+  native_writer_usage_sample(input: number, length: number, out: number, outLength: number): number
+  native_writer_inspect_setup(input: number, length: number, out: number, outLength: number): number
+  native_writer_inspect_result(input: number, length: number, out: number, outLength: number): number
+  native_writer_settle_setup(input: number, length: number, out: number, outLength: number): number
+  native_writer_published(input: number, length: number, out: number, outLength: number): number
+  native_writer_discarded(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport
