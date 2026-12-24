@@ -1,4 +1,5 @@
 import type { SettingsDefaults } from "./settings"
+import { backend } from "./blood/backend"
 import {
   handleSettingsReservationRequest,
   reservationRetirementKey,
@@ -108,27 +109,19 @@ export function validUsageDate(value: unknown, now = Date.now()): value is strin
   if (!isStoredUsageDate(value)) return false
   const today = new Date(now).toISOString().slice(0, 10)
   const cutoff = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
-  return value <= today && value >= cutoff
+  return backend.settingsUsageValidDate(value, today, cutoff)
 }
 
 export function highWaterUsage(current: Partial<UsageAmounts> | undefined, next: UsageAmounts): UsageAmounts {
-  return {
-    costUSD: Math.max(current?.costUSD ?? 0, next.costUSD),
-    input: Math.max(current?.input ?? 0, next.input),
-    output: Math.max(current?.output ?? 0, next.output),
-  }
+  return backend.settingsUsageHighWater<UsageAmounts>(current ?? null, next)
 }
 
 export function usageCutoverReceiptKey(conversationID: string): string {
-  return `usage-cutover:${conversationID}`
+  return backend.settingsUsageReceiptKey(conversationID)
 }
 
 export function usageActualKey(key: string): { date: string; conversationID: string } | undefined {
-  const match = /^usage:(\d{4}-\d{2}-\d{2}):(.*)$/.exec(key)
-  const date = match?.[1]
-  const conversationID = match?.[2]
-  if (!isStoredUsageDate(date) || conversationID === undefined) return undefined
-  return { date, conversationID }
+  return backend.settingsUsageActualKey<{ date: string; conversationID: string }>(key) ?? undefined
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -460,20 +453,16 @@ type SourcedUpdate = {
 }
 
 function sourcedKeys(input: SourcedInput): SourcedKeys {
-  return {
-    sourceKey: `usage-source:${JSON.stringify([input.conversationID, input.sessionID, input.sourceID])}`,
-    aggregateKey: `usage:${input.date}:${input.conversationID}`,
-  }
+  return backend.settingsUsageKeys<SourcedKeys>({
+    conversationID: input.conversationID,
+    sessionID: input.sessionID,
+    sourceID: input.sourceID,
+    date: input.date,
+  })
 }
 
 function receiptOutcome(input: SourcedInput, receipt?: UsageCutoverReceipt): SourcedResult | undefined {
-  if (!receipt) return undefined
-  const seq = input.body.seq
-  if (input.body.cutoverID !== receipt.cutoverID || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
-    return { conflict: "epoch" }
-  }
-  if (input.sessionID === receipt.sessionID && seq <= receipt.throughSeq) return { covered: true }
-  return undefined
+  return backend.settingsUsageReceiptOutcome<SourcedResult>(input, receipt ?? null) ?? undefined
 }
 
 function getCoverage(
@@ -512,9 +501,11 @@ function sourcedUpdateConflict(
   previous: UsageSource | undefined,
   coverage: OperatorCoverage | undefined,
 ): string | undefined {
-  if (!previous && current?.sourced !== true && positiveUsageAmounts(current)) return "legacy"
-  if (coverage && previous && previous.assistantMessageID === undefined) return "coverage-identity"
-  return undefined
+  return backend.settingsUsageUpdateConflict<string>({
+    current: current ?? null,
+    previous: previous ?? null,
+    coverage: coverage ?? null,
+  }) ?? undefined
 }
 
 function makeUsageSource(input: {
@@ -551,11 +542,18 @@ function checkCoverage(input: {
   date: string; sourceID: string; messageID: unknown
 }): string | undefined {
   const { coverage, previous, date, sourceID, messageID } = input
-  if (!coverage) return undefined
-  if (coverage.date !== date) return "coverage-date"
-  if (coverage.linkedSourceID && coverage.linkedSourceID !== sourceID) return "coverage-source"
-  if (previous && previous.assistantMessageID !== messageID) return "coverage-identity"
-  return undefined
+  const previousAssistant = previous?.assistantMessageID
+  const previousAssistantPresent = typeof previousAssistant === "string"
+  return backend.settingsUsageCoverageConflict<string>({
+    coverage: coverage ?? null,
+    previous: previous ?? null,
+    date,
+    sourceID,
+    messageIDPresent: messageID !== undefined,
+    messageID: typeof messageID === "string" ? messageID : null,
+    previousAssistantPresent,
+    previousAssistant: previousAssistantPresent ? previousAssistant : null,
+  }) ?? undefined
 }
 
 async function hasOperatorOverlap(
@@ -568,33 +566,16 @@ async function hasOperatorOverlap(
 }
 
 function usageAfterCoverage(totals: UsageAmounts, coverage?: OperatorCoverage): UsageAmounts {
-  if (!coverage) return totals
-  return {
-    costUSD: Math.max(0, totals.costUSD - coverage.costUSD),
-    input: Math.max(0, totals.input - coverage.input),
-    output: Math.max(0, totals.output - coverage.output),
-  }
+  return backend.settingsUsageAfterCoverage<UsageAmounts>(totals, coverage ?? null)
 }
 
 function aggregateUsage(current: UsageRow | undefined, next: UsageAmounts, previous: UsageSource | undefined): UsageRow {
-  return {
-    ...current,
-    costUSD: aggregateAmount(current?.costUSD, next.costUSD, previous?.costUSD),
-    input: aggregateAmount(current?.input, next.input, previous?.input),
-    output: aggregateAmount(current?.output, next.output, previous?.output),
-  }
-}
-
-function aggregateAmount(current: number | undefined, next: number, previous: number | undefined): number {
-  return (current ?? 0) + next - (previous ?? 0)
+  const amounts = backend.settingsUsageAggregate<UsageAmounts>(current ?? null, next, previous ?? null)
+  return { ...(current ?? {}), ...amounts }
 }
 
 function validTotals(value: UsageAmounts): boolean {
-  return [value.costUSD, value.input, value.output].every(Number.isFinite)
-}
-
-function positiveUsageAmounts(value: Partial<UsageAmounts> | undefined): boolean {
-  return (value?.costUSD ?? 0) > 0 || (value?.input ?? 0) > 0 || (value?.output ?? 0) > 0
+  return backend.settingsUsageValidTotals(value)
 }
 
 function sourcedUsageResponse(result: SourcedResult): Response {

@@ -166,6 +166,7 @@ listed decisions are resolved inside Blood.
 | `src/objective-authority.ts` | `objective_authority.blood` | identity/grant/narrowing reason ordering, budget headroom and final decision projection | zod validation, live branch slot recomputation and contract fingerprint hashing |
 | `src/agent-name-quota.ts` | `agent_name_quota.blood` | quota view/reset projection and mutation decisions (version, approval/outage, daily limit, next state) | zod schemas, Request parsing, DO transaction/storage and Responses |
 | `src/conversation/scheduler.ts` | `conversation_scheduler.blood` | bounded failure-reason table, retry eligibility, owned-work and observation predicates | lifecycle/storage orchestration, clocks, logging/telemetry and error message extraction |
+| `src/settings-usage-ledger.ts` | `settings_usage_ledger.blood` | usage-date validation, high-water/aggregate/coverage math, source keys, receipt/coverage/update conflict rules and amount predicates | storage transactions, bounded list scans, hashing, Zod/Response glue and cutover snapshot assembly |
 
 ## What remains in TypeScript
 
@@ -210,11 +211,11 @@ transports. Relative to the open tickets:
   tenancy, approval, workspace checks and Slack/workspace command decisions
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
-- **#802 / #458 / #487** — agent-name quota decisions and scheduler job/observation
-  policy now run in Blood alongside accounting and reservations; the next
-  ticket-aligned pure modules are mailbox operations (#695), the remaining
-  usage-ledger/conversation-usage policy (#459) and provider normalization/replies
-  (#803).
+- **#459 / #802 / #458 / #487** — usage-ledger conflict/aggregation rules,
+  agent-name quota decisions and scheduler job/observation policy now run in
+  Blood alongside accounting and reservations; the next ticket-aligned pure
+  modules are mailbox operations (#695), conversation-usage replay decisions and
+  provider normalization/replies (#803).
 
 ## Build and test
 
@@ -240,8 +241,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4167321 bytes -> blood/backend/aboiteau_backend.wasm (sha256 cb56ca28882e9237e72edb5bc21bb342cf0d5a26258e33ddd3c79f06a740c976)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=546 executed=9 passed=546 failed=0 skipped=0 refused=0 cached=537` (exit 0)
+- `bun run build:blood` — `built 4207548 bytes -> blood/backend/aboiteau_backend.wasm (sha256 79603ae6b01a826234d155c9bc0921f8098bb6dbc95013082106c4902dee3e9e)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=549 executed=6 passed=549 failed=0 skipped=0 refused=0 cached=543` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -250,8 +251,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 99 domain modules, 156 `.blood` sources, 56 `*_tests.blood` suites,
-420 `@export` wrappers, 546 Blood tests and 53,161 lines of Blood.
+Blood backend totals: 100 domain modules, 158 `.blood` sources, 57 `*_tests.blood` suites,
+432 `@export` wrappers, 549 Blood tests and 53,707 lines of Blood.
 
 ## Performance
 
@@ -564,10 +565,28 @@ against the same wasm module (warmed, 2,000 iterations):
 All are low-frequency decision calls well below 0.02 ms. The pure paths are now
 importable without hosting them on a Worker.
 
+### Wave added on 2026-12-23 (usage-ledger decisions)
+
+Same method: warmed, same process, Blood via wasm versus the original TypeScript
+from `git archive HEAD` (the fork commit before this wave). Outputs matched with
+deep equality. Ratios above 1 mean Blood is slower; the absolute cost is the
+wasm JSON boundary.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `validUsageDate` | 1.242 us | 1.915 us | 1.54x |
+| `highWaterUsage` | 0.190 us | 2.666 us | 14.04x |
+| `usageCutoverReceiptKey` | 0.036 us | 0.428 us | 11.84x |
+| `usageActualKey` | 1.299 us | 1.040 us | 0.80x |
+
+The hot sourced-usage path now keeps all conflict, coverage and aggregate
+decisions in Blood; the wrapper still owns the storage reads and bounded list
+checks in their original order.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,167,321 bytes raw, 1,353,181 bytes gzip.
-- Fresh-process import + instantiation: about 38 ms warm (5 runs; 37–38 ms after a 72 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,207,548 bytes raw, 1,367,070 bytes gzip.
+- Fresh-process import + instantiation: about 38 ms warm (5 runs; 38–39 ms after a 73 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

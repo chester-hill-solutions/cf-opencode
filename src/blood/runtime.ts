@@ -427,6 +427,18 @@ export interface BloodExports {
   scheduler_owned_work(input: number, length: number, out: number, outLength: number): number
   scheduler_needs_observation(input: number, length: number, out: number, outLength: number): number
   scheduler_observation_has_work(input: number, length: number, out: number, outLength: number): number
+  settings_usage_valid_date(input: number, length: number, out: number, outLength: number): number
+  settings_usage_high_water(input: number, length: number, out: number, outLength: number): number
+  settings_usage_receipt_key(input: number, length: number, out: number, outLength: number): number
+  settings_usage_actual_key(input: number, length: number, out: number, outLength: number): number
+  settings_usage_keys(input: number, length: number, out: number, outLength: number): number
+  settings_usage_receipt_outcome(input: number, length: number, out: number, outLength: number): number
+  settings_usage_coverage_conflict(input: number, length: number, out: number, outLength: number): number
+  settings_usage_update_conflict(input: number, length: number, out: number, outLength: number): number
+  settings_usage_after_coverage(input: number, length: number, out: number, outLength: number): number
+  settings_usage_aggregate(input: number, length: number, out: number, outLength: number): number
+  settings_usage_valid_totals(input: number, length: number, out: number, outLength: number): number
+  settings_usage_positive_amounts(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

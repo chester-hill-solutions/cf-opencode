@@ -620,4 +620,66 @@ export const workBackend = {
       wasm.scheduler_observation_has_work(p, l, o, ol), jsonForBlood(state))
     return JSON.parse(raw) as boolean
   },
+  settingsUsageValidDate(value: unknown, today: string, cutoff: string): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_valid_date(p, l, o, ol), jsonForBlood({ value, today, cutoff }))
+    return JSON.parse(raw) as boolean
+  },
+  settingsUsageHighWater<T>(current: unknown, next: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_high_water(p, l, o, ol), jsonForBlood({ current: current ?? null, next }))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageReceiptKey(conversationID: string): string {
+    return callText((p, l, o, ol) =>
+      wasm.settings_usage_receipt_key(p, l, o, ol), jsonForBlood(conversationID))
+  },
+  settingsUsageActualKey<T>(key: string): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_actual_key(p, l, o, ol), jsonForBlood(key))
+    return JSON.parse(raw) as T | null
+  },
+  settingsUsageKeys<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_keys(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageReceiptOutcome<T>(input: unknown, receipt: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_receipt_outcome(p, l, o, ol),
+    jsonForBlood({ input, receipt: receipt ?? null }))
+    return JSON.parse(raw) as T | null
+  },
+  settingsUsageCoverageConflict<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_coverage_conflict(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  settingsUsageUpdateConflict<T>(input: unknown): T | null {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_update_conflict(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T | null
+  },
+  settingsUsageAfterCoverage<T>(totals: unknown, coverage: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_after_coverage(p, l, o, ol),
+    jsonForBlood({ totals, coverage: coverage ?? null }))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageAggregate<T>(current: unknown, next: unknown, previous: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_aggregate(p, l, o, ol),
+    jsonForBlood({ current: current ?? null, next, previous: previous ?? null }))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageValidTotals(value: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_valid_totals(p, l, o, ol), jsonForBlood(value))
+    return JSON.parse(raw) as boolean
+  },
+  settingsUsagePositiveAmounts(value: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_positive_amounts(p, l, o, ol), jsonForBlood(value ?? null))
+    return JSON.parse(raw) as boolean
+  },
 }

@@ -1,0 +1,474 @@
+namespace aboiteau.backend
+
+// Pure portable usage-ledger decisions from src/settings-usage-ledger.ts.
+//
+// ABI exports:
+//   settings_usage_valid_date(input, out)
+//     {"value": any, "today": str, "cutoff": str} -> JSON true | false
+//   settings_usage_high_water(input, out)
+//     {"current": any, "next": Amounts} -> Amounts
+//   settings_usage_receipt_key(input, out)
+//     JSON string conversationID -> raw "usage-cutover:<id>" text
+//   settings_usage_actual_key(input, out)
+//     JSON string key -> {"date","conversationID"} | null
+//   settings_usage_keys(input, out)
+//     {conversationID,sessionID,sourceID,date} -> {"sourceKey","aggregateKey"}
+//   settings_usage_receipt_outcome(input, out)
+//     {"input": SourcedInput, "receipt": any} -> {conflict:"epoch"}|{covered:true}|null
+//   settings_usage_coverage_conflict(input, out)
+//     {"coverage": any, "previous": any, "date": str, "sourceID": str,
+//      "messageIDPresent": bool, "messageID": str|null,
+//      "previousAssistantPresent": bool, "previousAssistant": str|null}
+//     -> JSON string | null
+//   settings_usage_update_conflict(input, out)
+//     {"current": any, "previous": any, "coverage": any} -> JSON string | null
+//   settings_usage_after_coverage(input, out)
+//     {"totals": Amounts, "coverage": any} -> Amounts
+//   settings_usage_aggregate(input, out)
+//     {"current": any, "next": Amounts, "previous": any} -> Amounts
+//   settings_usage_valid_totals(input, out)
+//     Amounts -> JSON true | false
+//   settings_usage_positive_amounts(input, out)
+//     any -> JSON true | false
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct SettingsUsageAmountsOut {
+    costUSD: f64
+    input: f64
+    output: f64
+}
+
+priv fn sul_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn sul_string(document: std.json.Value, key: str) -> Option<str> {
+    match sul_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn sul_number(value: std.json.Value, key: str) -> Option<f64> {
+    match sul_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn sul_bool(document: std.json.Value, key: str) -> bool {
+    match sul_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false
+    }
+}
+
+priv fn sul_record(value: std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn sul_stored_date_text(text: str) -> bool {
+    if text.len() != 10 { return false }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return false }
+    let digits: [u64; 8] = [0, 1, 2, 3, 5, 6, 8, 9]
+    for i in 0..8u64 {
+        let c = text.byte(digits[i])
+        if c < '0' || c > '9' { return false }
+    }
+    let year = (text.byte(0) - '0').to_i64() * 1000 + (text.byte(1) - '0').to_i64() * 100 +
+        (text.byte(2) - '0').to_i64() * 10 + (text.byte(3) - '0').to_i64()
+    let month = (text.byte(5) - '0').to_i64() * 10 + (text.byte(6) - '0').to_i64()
+    let day = (text.byte(8) - '0').to_i64() * 10 + (text.byte(9) - '0').to_i64()
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+    let days: i64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    day <= days
+}
+
+priv fn sul_stored_date_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => sul_stored_date_text(text),
+        _ => false,
+    }
+}
+
+priv fn sul_has_line_terminator(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029 { return true }
+    }
+    false
+}
+
+priv fn sul_optional_number(value: std.json.Value, key: str) -> f64 {
+    match sul_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+priv fn sul_amount(value: std.json.Value, key: str) -> f64 {
+    match sul_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+priv fn sul_js_max(left: f64, right: f64) -> f64 {
+    if std.f64.is_nan(left) || std.f64.is_nan(right) { return std.f64.NAN }
+    if left > right { left } else { right }
+}
+
+pub fn settings_usage_valid_date_value(document: std.json.Value) -> Option<bool> {
+    let value = sul_field(document, "value") ?? .Null
+    if !sul_stored_date_value(value) { return .Some(false) }
+    let today = match sul_string(document, "today") { .Some(v) => v, .None => { return .None } }
+    let cutoff = match sul_string(document, "cutoff") { .Some(v) => v, .None => { return .None } }
+    let text = match value { .Str { value } => value, _ => { return .Some(false) } }
+    .Some(text <= today && text >= cutoff)
+}
+
+pub fn settings_usage_high_water_value(current: std.json.Value, next: std.json.Value) -> Option<SettingsUsageAmountsOut> {
+    if !sul_record(next) { return .None }
+    let next_cost = sul_amount(next, "costUSD")
+    let next_input = sul_amount(next, "input")
+    let next_output = sul_amount(next, "output")
+    let current_cost = sul_optional_number(current, "costUSD")
+    let current_input = sul_optional_number(current, "input")
+    let current_output = sul_optional_number(current, "output")
+    .Some(SettingsUsageAmountsOut {
+        costUSD: sul_js_max(current_cost, next_cost),
+        input: sul_js_max(current_input, next_input),
+        output: sul_js_max(current_output, next_output),
+    })
+}
+
+pub fn settings_usage_actual_key_value(key: str) -> Option<str> {
+    if key.len() < 18 { return .None }
+    if key[0..6] != "usage:" || key.byte(16) != ':' { return .None }
+    let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+    for i in 0..8u64 {
+        let c = key.byte(digits[i])
+        if c < '0' || c > '9' { return .None }
+    }
+    if key.byte(10) != '-' || key.byte(13) != '-' { return .None }
+    let date = key[6..16]
+    if !sul_stored_date_text(date) { return .None }
+    let conversation = key[17..key.len()]
+    if sul_has_line_terminator(conversation) { return .None }
+    .Some("{\"date\":${std.json.encode<str>(date)},\"conversationID\":${std.json.encode<str>(conversation)}}")
+}
+
+pub fn settings_usage_keys_value(document: std.json.Value) -> Option<str> {
+    let conversation = match sul_string(document, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let session = match sul_string(document, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let source = match sul_string(document, "sourceID") { .Some(v) => v, .None => { return .None } }
+    let date = match sul_string(document, "date") { .Some(v) => v, .None => { return .None } }
+    let array = "[${std.json.encode<str>(conversation)},${std.json.encode<str>(session)},${std.json.encode<str>(source)}]"
+    let source_key = "usage-source:${array}"
+    let aggregate_key = "usage:${date}:${conversation}"
+    .Some("{\"sourceKey\":${std.json.encode<str>(source_key)},\"aggregateKey\":${std.json.encode<str>(aggregate_key)}}")
+}
+
+pub fn settings_usage_receipt_outcome_value(source_input: std.json.Value, receipt: std.json.Value) -> Option<str> {
+    if !json_truthy(receipt) { return .Some("null") }
+    if !sul_record(source_input) || !sul_record(receipt) { return .None }
+    let body = match sul_field(source_input, "body") {
+        .Some(v) => v,
+        .None => std.json.Value.Null
+    }
+    let receipt_id = match sul_string(receipt, "cutoverID") { .Some(v) => v, .None => { return .None } }
+    let body_id = match sul_field(body, "cutoverID") {
+        .Some(.Str { value }) => value,
+        _ => { return .Some("{\"conflict\":\"epoch\"}") }
+    }
+    if body_id != receipt_id { return .Some("{\"conflict\":\"epoch\"}") }
+    let seq_field = sul_field(body, "seq")
+    let seq = match seq_field {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => { return .Some("{\"conflict\":\"epoch\"}") }
+        },
+        _ => { return .Some("{\"conflict\":\"epoch\"}") }
+    }
+    if !std.f64.is_finite(seq) || std.f64.floor(seq) != seq || seq < 1.0 ||
+        seq > 9_007_199_254_740_991.0 {
+        return .Some("{\"conflict\":\"epoch\"}")
+    }
+    let session = match sul_string(source_input, "sessionID") { .Some(v) => v, .None => { return .None } }
+    let receipt_session = match sul_string(receipt, "sessionID") { .Some(v) => v, .None => { return .None } }
+    if session == receipt_session {
+        let through = match sul_number(receipt, "throughSeq") { .Some(v) => v, .None => { return .None } }
+        if seq <= through { return .Some("{\"covered\":true}") }
+    }
+    .Some("null")
+}
+
+pub fn settings_usage_coverage_conflict_value(document: std.json.Value) -> Option<str> {
+    let coverage = sul_field(document, "coverage") ?? .Null
+    if !json_truthy(coverage) { return .Some("null") }
+    if !sul_record(coverage) { return .None }
+    let date = match sul_string(document, "date") { .Some(v) => v, .None => { return .None } }
+    let source_id = match sul_string(document, "sourceID") { .Some(v) => v, .None => { return .None } }
+    let coverage_date = match sul_string(coverage, "date") { .Some(v) => v, .None => { return .Some("\"coverage-date\"") } }
+    if coverage_date != date { return .Some("\"coverage-date\"") }
+    match sul_field(coverage, "linkedSourceID") {
+        .Some(.Str { value }) => if value.len() > 0 && value != source_id { return .Some("\"coverage-source\"") },
+        _ => {}
+    }
+    let previous = sul_field(document, "previous") ?? .Null
+    if json_truthy(previous) {
+        if !sul_record(previous) { return .None }
+        let message_present = sul_bool(document, "messageIDPresent")
+        let message = match sul_field(document, "messageID") {
+            .Some(.Str { value }) => value,
+            _ => ""
+        }
+        let prev_present = sul_bool(document, "previousAssistantPresent")
+        let prev_assistant = match sul_field(previous, "assistantMessageID") {
+            .Some(.Str { value }) => value,
+            _ => ""
+        }
+        if message_present != prev_present || (message_present && message != prev_assistant) {
+            return .Some("\"coverage-identity\"")
+        }
+    }
+    .Some("null")
+}
+
+pub fn settings_usage_update_conflict_value(document: std.json.Value) -> Option<str> {
+    let current = sul_field(document, "current") ?? .Null
+    let previous = sul_field(document, "previous") ?? .Null
+    let coverage = sul_field(document, "coverage") ?? .Null
+    let prev_truthy = json_truthy(previous)
+    let sourced = match sul_field(current, "sourced") {
+        .Some(.Bool { value }) => value,
+        _ => false
+    }
+    if !prev_truthy && !sourced && settings_usage_positive_amounts_value(current) {
+        return .Some("\"legacy\"")
+    }
+    if json_truthy(coverage) && prev_truthy && sul_record(previous) {
+        match sul_field(previous, "assistantMessageID") {
+            .None => { return .Some("\"coverage-identity\"") }
+            _ => {}
+        }
+    }
+    .Some("null")
+}
+
+priv fn sul_zero_clamp(value: f64) -> f64 {
+    if value > 0.0 { value } else { 0.0 }
+}
+
+pub fn settings_usage_after_coverage_value(totals: std.json.Value, coverage: std.json.Value) -> Option<SettingsUsageAmountsOut> {
+    if !sul_record(totals) { return .None }
+    let cost = sul_amount(totals, "costUSD")
+    let input = sul_amount(totals, "input")
+    let output = sul_amount(totals, "output")
+    if !json_truthy(coverage) {
+        return .Some(SettingsUsageAmountsOut { costUSD: cost, input, output })
+    }
+    if !sul_record(coverage) { return .None }
+    let coverage_cost = sul_amount(coverage, "costUSD")
+    let coverage_input = sul_amount(coverage, "input")
+    let coverage_output = sul_amount(coverage, "output")
+    .Some(SettingsUsageAmountsOut {
+        costUSD: sul_zero_clamp(cost - coverage_cost),
+        input: sul_zero_clamp(input - coverage_input),
+        output: sul_zero_clamp(output - coverage_output),
+    })
+}
+
+pub fn settings_usage_aggregate_value(current: std.json.Value, next: std.json.Value, previous: std.json.Value) -> Option<SettingsUsageAmountsOut> {
+    if !sul_record(next) { return .None }
+    let next_cost = sul_amount(next, "costUSD")
+    let next_input = sul_amount(next, "input")
+    let next_output = sul_amount(next, "output")
+    let current_cost = sul_optional_number(current, "costUSD")
+    let current_input = sul_optional_number(current, "input")
+    let current_output = sul_optional_number(current, "output")
+    let previous_cost = sul_optional_number(previous, "costUSD")
+    let previous_input = sul_optional_number(previous, "input")
+    let previous_output = sul_optional_number(previous, "output")
+    .Some(SettingsUsageAmountsOut {
+        costUSD: current_cost + next_cost - previous_cost,
+        input: current_input + next_input - previous_input,
+        output: current_output + next_output - previous_output,
+    })
+}
+
+pub fn settings_usage_valid_totals_value(value: std.json.Value) -> bool {
+    if !sul_record(value) { return false }
+    for key in ["costUSD", "input", "output"] {
+        let v = match sul_number(value, key) {
+            .Some(n) => n,
+            .None => { return false }
+        }
+        if !std.f64.is_finite(v) { return false }
+    }
+    true
+}
+
+pub fn settings_usage_positive_amounts_value(value: std.json.Value) -> bool {
+    for key in ["costUSD", "input", "output"] {
+        let v = sul_optional_number(value, key)
+        if v > 0.0 { return true }
+    }
+    false
+}
+
+pub fn settings_usage_valid_date_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_valid_date_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(if result { "true" } else { "false" }, mut out)
+}
+
+pub fn settings_usage_high_water_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let current = sul_field(document, "current") ?? .Null
+    let next = match sul_field(document, "next") { .Some(v) => v, .None => { return -2 } }
+    let amounts = match settings_usage_high_water_value(current, next) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SettingsUsageAmountsOut>(amounts), mut out)
+}
+
+pub fn settings_usage_receipt_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let conversation = match json_string_value(input) { .Some(v) => v, .None => { return -2 } }
+    write_text("usage-cutover:${conversation}", mut out)
+}
+
+pub fn settings_usage_actual_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let key = match json_string_value(input) { .Some(v) => v, .None => { return -2 } }
+    match settings_usage_actual_key_value(key) {
+        .Some(v) => write_text(v, mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn settings_usage_keys_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_keys_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_receipt_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let source_input = match sul_field(document, "input") { .Some(v) => v, .None => { return -2 } }
+    let receipt = sul_field(document, "receipt") ?? .Null
+    let result = match settings_usage_receipt_outcome_value(source_input, receipt) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_coverage_conflict_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_coverage_conflict_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_update_conflict_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_update_conflict_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_after_coverage_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let totals = match sul_field(document, "totals") { .Some(v) => v, .None => { return -2 } }
+    let coverage = sul_field(document, "coverage") ?? .Null
+    let amounts = match settings_usage_after_coverage_value(totals, coverage) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SettingsUsageAmountsOut>(amounts), mut out)
+}
+
+pub fn settings_usage_aggregate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let current = sul_field(document, "current") ?? .Null
+    let next = match sul_field(document, "next") { .Some(v) => v, .None => { return -2 } }
+    let previous = sul_field(document, "previous") ?? .Null
+    let amounts = match settings_usage_aggregate_value(current, next, previous) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<SettingsUsageAmountsOut>(amounts), mut out)
+}
+
+pub fn settings_usage_valid_totals_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if settings_usage_valid_totals_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn settings_usage_positive_amounts_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(if settings_usage_positive_amounts_value(document) { "true" } else { "false" }, mut out)
+}
+
+@export("settings_usage_valid_date")
+pub fn wasm_settings_usage_valid_date(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_valid_date_abi(input, mut out)
+}
+
+@export("settings_usage_high_water")
+pub fn wasm_settings_usage_high_water(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_high_water_abi(input, mut out)
+}
+
+@export("settings_usage_receipt_key")
+pub fn wasm_settings_usage_receipt_key(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_receipt_key_abi(input, mut out)
+}
+
+@export("settings_usage_actual_key")
+pub fn wasm_settings_usage_actual_key(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_actual_key_abi(input, mut out)
+}
+
+@export("settings_usage_keys")
+pub fn wasm_settings_usage_keys(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_keys_abi(input, mut out)
+}
+
+@export("settings_usage_receipt_outcome")
+pub fn wasm_settings_usage_receipt_outcome(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_receipt_outcome_abi(input, mut out)
+}
+
+@export("settings_usage_coverage_conflict")
+pub fn wasm_settings_usage_coverage_conflict(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_coverage_conflict_abi(input, mut out)
+}
+
+@export("settings_usage_update_conflict")
+pub fn wasm_settings_usage_update_conflict(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_update_conflict_abi(input, mut out)
+}
+
+@export("settings_usage_after_coverage")
+pub fn wasm_settings_usage_after_coverage(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_after_coverage_abi(input, mut out)
+}
+
+@export("settings_usage_aggregate")
+pub fn wasm_settings_usage_aggregate(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_aggregate_abi(input, mut out)
+}
+
+@export("settings_usage_valid_totals")
+pub fn wasm_settings_usage_valid_totals(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_valid_totals_abi(input, mut out)
+}
+
+@export("settings_usage_positive_amounts")
+pub fn wasm_settings_usage_positive_amounts(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_positive_amounts_abi(input, mut out)
+}

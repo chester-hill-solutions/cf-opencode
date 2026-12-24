@@ -1,0 +1,72 @@
+namespace aboiteau.backend
+
+priv fn sulv(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn sul_num_out(text: str, key: str) -> f64 {
+    match json_get(sulv(text), key) {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn sul_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = if kind == "date" { settings_usage_valid_date_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "high" { settings_usage_high_water_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "actual" { settings_usage_actual_key_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "keys" { settings_usage_keys_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "receipt" { settings_usage_receipt_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "coverage" { settings_usage_coverage_conflict_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "update" { settings_usage_update_conflict_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "after" { settings_usage_after_coverage_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "aggregate" { settings_usage_aggregate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "totals" { settings_usage_valid_totals_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "positive" { settings_usage_positive_amounts_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "settings_usage_ledger validates dates, keys and high-water amounts" {
+    assert sul_out("date", r#"{"value":"2026-12-24","today":"2026-12-24","cutoff":"2026-11-24"}"#) == "true"
+    assert sul_out("date", r#"{"value":"2026-12-25","today":"2026-12-24","cutoff":"2026-11-24"}"#) == "false"
+    assert sul_out("date", r#"{"value":"2026-02-30","today":"2026-12-24","cutoff":"2026-11-24"}"#) == "false"
+    assert sul_out("actual", std.json.encode<str>("usage:2026-12-24:conv-1")) == r#"{"date":"2026-12-24","conversationID":"conv-1"}"#
+    assert sul_out("actual", std.json.encode<str>("usage:2026-02-30:conv-1")) == "null"
+    let keys = sulv(sul_out("keys", r#"{"conversationID":"c","sessionID":"s","sourceID":"src","date":"2026-12-24"}"#))
+    assert std.json.encode<std.json.Value>(keys) == r#"{"sourceKey":"usage-source:[\"c\",\"s\",\"src\"]","aggregateKey":"usage:2026-12-24:c"}"#
+    let high = sul_out("high", r#"{"current":{"costUSD":0.2,"input":10},"next":{"costUSD":0.1,"input":20,"output":5}}"#)
+    assert sul_num_out(high, "costUSD") == 0.2 && sul_num_out(high, "input") == 20.0 && sul_num_out(high, "output") == 5.0
+}
+
+test "settings_usage_ledger receipt, coverage and update conflict decisions" {
+    let base_input = r#"{"conversationID":"c","sessionID":"s","sourceID":"src","date":"2026-12-24","body":{"cutoverID":"cut","seq":5}}"#
+    assert sul_out("receipt", "{\"input\":${base_input},\"receipt\":null}") == "null"
+    let conflict = sul_out("receipt", "{\"input\":${base_input},\"receipt\":{\"cutoverID\":\"other\",\"sessionID\":\"s\",\"throughSeq\":3}}")
+    assert conflict == r#"{"conflict":"epoch"}"#
+    let covered = sul_out("receipt", "{\"input\":${base_input},\"receipt\":{\"cutoverID\":\"cut\",\"sessionID\":\"s\",\"throughSeq\":5}}")
+    assert covered == r#"{"covered":true}"#
+    let continued = sul_out("receipt", "{\"input\":${base_input},\"receipt\":{\"cutoverID\":\"cut\",\"sessionID\":\"s\",\"throughSeq\":3}}")
+    assert continued == "null"
+    let coverage_conflict = sul_out("coverage", r#"{"coverage":{"date":"2026-12-23","linkedSourceID":null},"previous":null,"date":"2026-12-24","sourceID":"src","messageIDPresent":true,"messageID":"m","previousAssistantPresent":false,"previousAssistant":null}"#)
+    assert coverage_conflict == "\"coverage-date\""
+    let coverage_ok = sul_out("coverage", r#"{"coverage":{"date":"2026-12-24","linkedSourceID":null},"previous":{"assistantMessageID":"m"},"date":"2026-12-24","sourceID":"src","messageIDPresent":true,"messageID":"m","previousAssistantPresent":true,"previousAssistant":"m"}"#)
+    assert coverage_ok == "null"
+    let update_legacy = sul_out("update", r#"{"current":{"costUSD":0.1},"previous":null,"coverage":null}"#)
+    assert update_legacy == "\"legacy\""
+    let update_ok = sul_out("update", r#"{"current":{"costUSD":0.1,"sourced":true},"previous":null,"coverage":null}"#)
+    assert update_ok == "null"
+}
+
+test "settings_usage_ledger coverage subtraction, aggregate math and finite totals" {
+    let after = sul_out("after", r#"{"totals":{"costUSD":0.1,"input":10,"output":5},"coverage":{"costUSD":0.2,"input":3,"output":2}}"#)
+    assert sul_num_out(after, "costUSD") == 0.0 && sul_num_out(after, "input") == 7.0 && sul_num_out(after, "output") == 3.0
+    let aggregate = sul_out("aggregate", r#"{"current":{"costUSD":0.3,"input":10,"output":4,"sourced":true},"next":{"costUSD":0.1,"input":5,"output":2},"previous":{"costUSD":0.2,"input":4,"output":1}}"#)
+    assert sul_num_out(aggregate, "costUSD") == 0.2 && sul_num_out(aggregate, "input") == 11.0 && sul_num_out(aggregate, "output") == 5.0
+    assert sul_out("totals", r#"{"costUSD":0.1,"input":1,"output":1}"#) == "true"
+    assert sul_out("totals", r#"{"costUSD":0.1,"input":1}"#) == "false"
+    assert sul_out("positive", r#"{"costUSD":0,"input":0.5,"output":0}"#) == "true"
+    assert sul_out("positive", r#"{"costUSD":0,"input":0,"output":0}"#) == "false"
+}
