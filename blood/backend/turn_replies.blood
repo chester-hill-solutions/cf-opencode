@@ -1,0 +1,965 @@
+namespace aboiteau.backend
+
+// Turn identity receipts and passive route decisions from
+// src/conversation/turn-replies.ts.
+//
+// Queue entry projection and receipt fragments, replay/conflict/expired
+// response plans, queue refusal/acceptance bodies, cancel response plans,
+// turn output availability/replay classification, turn status completion/
+// settlement/retry ownership, decoded-id validation, passive route
+// classification, transfer-source eligibility and reply-fit decisions live
+// here. Request/Response construction, URL decode/JSON parse, store/usage/
+// work-order calls, hashing, publicTurn/turnProgress/turnAttention/
+// settlementStatus/turnRetryStatus calls and transport orchestration stay in
+// TypeScript.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; malformed JSON or invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   turn_queue_entry            {"queue": QueuedMessage[], "index": number}
+//                               -> {id, position, depth} | null
+//   turn_queue_receipt          {"entry": QueuedEntry | null}
+//                               -> {} | {queued, delivery, queue}
+//   turn_receipt_plan           {"kind", "turnID"?, "engaged"?}
+//                               -> {status, json, body}
+//   turn_refused_plan           {"kind", "turnID"?}
+//                               -> {action, status, json, body}
+//   turn_replay_plan            {"state", "turn", "current", "observed"}
+//                               -> {kind, status, body}
+//   turn_queue_refusal          queue refusal result -> {status, json, body}
+//   turn_queue_accepted         {"result", "publicTurn", "workOrderPresent", "workOrder"}
+//                               -> {status, json, body}
+//   turn_cancel_plan            delivery cancel result -> {status, json, body}
+//   turn_reply_plan             {"found", "turn", "replyLength"}
+//                               -> {found, status, body, output}
+//   turn_id_plan                {"kind", "decoded", "decodeFailed"}
+//                               -> {ok, id, status, error}
+//   turn_status_projection      {"state", "turn", "hasOutput"}
+//                               -> {completion, ownsSettlement, ownsRetry, output}
+//   turn_route_plan             {"method", "pathname", "transferPrefix", "slackEngagementPath"}
+//                               -> {kind, id}
+//   turn_transfer_reply_fits    JSON value -> bool
+//   turn_transfer_source_plan   {"retained", "state", "turn", "reply", "replyFits"}
+//                               -> {ok, status, body, source}
+
+pub const TR_TRANSFER_REPLY_LIMIT: u64 = 65_536
+
+@derive(std.Json)
+pub struct TrQueuedEntryIn {
+    queue: std.json.Value = .Null
+    index: f64 = -1.0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrQueuedEntry {
+    id: str
+    position: f64
+    depth: f64
+}
+
+@derive(std.Json)
+pub struct TrQueuedEntryReceiptIn {
+    entry: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct TrResponsePlan {
+    status: f64
+    json: bool
+    body: std.json.Value
+}
+
+@derive(std.Json)
+pub struct TrReceiptIn {
+    kind: str = ""
+    turnID: Option<str> = .None
+    engaged: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct TrRefusedIn {
+    kind: str = ""
+    turnID: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TrRefusedOut {
+    action: str
+    status: f64
+    json: bool
+    body: std.json.Value
+}
+
+@derive(std.Json)
+pub struct TrReplayIn {
+    state: std.json.Value = .Null
+    turn: std.json.Value = .Null
+    current: std.json.Value = .Null
+    observed: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct TrReplayOut {
+    kind: str
+    status: f64
+    body: std.json.Value
+}
+
+@derive(std.Json)
+pub struct TrQueueAcceptedIn {
+    result: std.json.Value = .Null
+    publicTurn: std.json.Value = .Null
+    workOrderPresent: bool = false
+    workOrder: std.json.Value = .Null
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrOutput {
+    available: bool
+    replay: str
+}
+
+@derive(std.Json)
+pub struct TrReplyIn {
+    found: bool = false
+    turn: std.json.Value = .Null
+    replyLength: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct TrReplyOut {
+    found: bool
+    status: f64
+    body: std.json.Value
+    output: TrOutput
+}
+
+@derive(std.Json)
+pub struct TrIdIn {
+    kind: str = ""
+    decoded: str = ""
+    decodeFailed: bool = false
+}
+
+@derive(std.Json)
+pub struct TrIdOut {
+    ok: bool
+    id: str
+    status: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct TrStatusIn {
+    state: std.json.Value = .Null
+    turn: std.json.Value = .Null
+    hasOutput: bool = false
+}
+
+@derive(std.Json)
+pub struct TrStatusOut {
+    completion: std.json.Value
+    ownsSettlement: bool
+    ownsRetry: bool
+    output: TrOutput
+}
+
+@derive(std.Json)
+pub struct TrRouteIn {
+    method: str = ""
+    pathname: str = ""
+    transferPrefix: str = ""
+    slackEngagementPath: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrRouteOut {
+    kind: str
+    id: str
+}
+
+@derive(std.Json)
+pub struct TrTransferIn {
+    retained: bool = false
+    state: std.json.Value = .Null
+    turn: std.json.Value = .Null
+    reply: std.json.Value = .Null
+    replyFits: bool = false
+}
+
+@derive(std.Json)
+pub struct TrTransferOut {
+    ok: bool
+    status: f64
+    body: std.json.Value
+    source: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn tr_empty_object() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .Object { keys, values }
+}
+
+/// JavaScript object property assignment: overwrite in place, otherwise append.
+priv fn tr_object_set(base: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let replaced: bool = false
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                if !replaced && old_keys[i] == key {
+                    keys.push(key.clone())
+                    values.push(field.clone())
+                    replaced = true
+                } else {
+                    keys.push(old_keys[i].clone())
+                    values.push(old_values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    if !replaced {
+        keys.push(key.clone())
+        values.push(field.clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn tr_field(source: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !source.is_object() { return .None }
+    json_get(source, key)
+}
+
+priv fn tr_string(source: std.json.Value, key: str) -> Option<str> {
+    match tr_field(source, key) {
+        .Some(value) => match value {
+            .Str { value: text } => .Some(text),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn tr_bool_field(source: std.json.Value, key: str) -> bool {
+    match tr_field(source, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn tr_number(source: std.json.Value, key: str) -> Option<f64> {
+    match tr_field(source, key) {
+        .Some(value) => match value {
+            .Number { value: number } => number_as_f64(number),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn tr_present(source: std.json.Value, key: str) -> bool {
+    tr_field(source, key).is_some()
+}
+
+priv fn tr_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => right.is_none(),
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => match l {
+                .Null => r is .Null,
+                .Bool { value: a } => match r { .Bool { value: b } => a == b, _ => false },
+                .Str { value: a } => match r { .Str { value: b } => a == b, _ => false },
+                .Number { value: a } => match r {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+    }
+}
+
+priv fn tr_copy_value(source: std.json.Value, key: str, fallback: Option<std.json.Value>) -> Option<std.json.Value> {
+    match tr_field(source, key) {
+        .Some(value) => .Some(value),
+        .None => fallback,
+    }
+}
+
+priv fn tr_response(status: f64, body: std.json.Value) -> TrResponsePlan {
+    TrResponsePlan { status, json: true, body: body.clone() }
+}
+
+priv fn tr_error_body(message: str) -> std.json.Value {
+    let body = tr_empty_object()
+    tr_object_set(body, "error", .Str { value: message.clone() })
+}
+
+priv fn tr_error_status(status: f64, message: str) -> TrResponsePlan {
+    tr_response(status, tr_error_body(message))
+}
+
+priv fn tr_slice_between(text: str, start: u64, suffix_len: u64) -> str {
+    if start >= text.len() || suffix_len > text.len() || start >= text.len() - suffix_len { return "" }
+    text[start..text.len() - suffix_len].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Queue entry projection and receipt fragment
+
+pub fn tr_queue_entry_value(input: TrQueuedEntryIn) -> Option<TrQueuedEntry> {
+    let items = match input.queue {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if !std.f64.is_finite(input.index) || input.index < 0.0 ||
+        std.f64.floor(input.index) != input.index || input.index >= items.len().to_f64() {
+        return .None
+    }
+    let index: u64 = input.index.to_i64().to_u64()
+    let entry = items[index].clone()
+    .Some(TrQueuedEntry {
+        id: tr_string(entry, "id") ?? "",
+        position: (index + 1u64).to_f64(),
+        depth: items.len().to_f64(),
+    })
+}
+
+pub fn tr_queue_entry_by_id(queue: std.json.Value, queue_id: Option<str>) -> Option<TrQueuedEntry> {
+    let id = match queue_id {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let items = match queue {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        if !entry.is_object() { continue }
+        match tr_string(entry, "id") {
+            .Some(candidate) => if candidate == id {
+                return .Some(TrQueuedEntry {
+                    id: candidate,
+                    position: (i + 1u64).to_f64(),
+                    depth: items.len().to_f64(),
+                })
+            },
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn tr_queued_entry_value(entry: TrQueuedEntry) -> std.json.Value {
+    let value = tr_empty_object()
+    let value = tr_object_set(value, "id", .Str { value: entry.id.clone() })
+    let value = tr_object_set(value, "position", provider_catalog_number_value(entry.position))
+    tr_object_set(value, "depth", provider_catalog_number_value(entry.depth))
+}
+
+pub fn tr_queue_entry_receipt_value(entry: std.json.Value) -> std.json.Value {
+    if !json_truthy(entry) { return tr_empty_object() }
+    let receipt = tr_empty_object()
+    let receipt = tr_object_set(receipt, "queued", .Bool { value: true })
+    let receipt = tr_object_set(receipt, "delivery", .Str { value: "queue" })
+    tr_object_set(receipt, "queue", entry)
+}
+
+// ---------------------------------------------------------------------------
+// Static receipts, refused decisions and replay response prefix
+
+pub fn tr_receipt_plan_value(input: TrReceiptIn) -> TrResponsePlan {
+    if input.kind == "expired" {
+        let body = tr_empty_object()
+        let body = tr_object_set(body, "ok", .Bool { value: false })
+        let body = tr_object_set(body, "error", .Str { value: "turn_expired" })
+        return tr_response(410.0, body)
+    }
+    if input.kind == "conflict" {
+        let body = tr_empty_object()
+        let body = tr_object_set(body, "ok", .Bool { value: false })
+        let body = tr_object_set(body, "error", .Str { value: "idempotency_conflict" })
+        let body = match input.turnID {
+            .Some(turn_id) => tr_object_set(body, "turnID", .Str { value: turn_id.clone() }),
+            .None => body,
+        }
+        return tr_response(409.0, body)
+    }
+    if input.kind == "unknown" { return tr_error_status(404.0, "unknown_turn") }
+    if input.kind == "slack_engagement" {
+        let status = if json_truthy(input.engaged) { 204.0 } else { 404.0 }
+        return TrResponsePlan { status, json: false, body: .Null }
+    }
+    if input.kind == "transfer_source_not_settled" { return tr_error_status(409.0, "transfer_source_not_settled") }
+    if input.kind == "transfer_reply_unavailable" { return tr_error_status(409.0, "transfer_reply_unavailable") }
+    if input.kind == "invalid_turn_id" { return tr_error_status(400.0, "invalid turn id") }
+    if input.kind == "invalid_question_id" { return tr_error_status(400.0, "invalid question id") }
+    TrResponsePlan { status: 500.0, json: false, body: .Null }
+}
+
+pub fn tr_refused_plan_value(input: TrRefusedIn) -> TrRefusedOut {
+    if input.kind == "conflict" {
+        let plan = tr_receipt_plan_value(TrReceiptIn { kind: "conflict", turnID: input.turnID.clone(), engaged: .Null })
+        return TrRefusedOut { action: "conflict", status: plan.status, json: plan.json, body: plan.body }
+    }
+    if input.kind == "expired" {
+        let plan = tr_receipt_plan_value(TrReceiptIn { kind: "expired", turnID: .None, engaged: .Null })
+        return TrRefusedOut { action: "expired", status: plan.status, json: plan.json, body: plan.body }
+    }
+    TrRefusedOut { action: "replay", status: 0.0, json: false, body: .Null }
+}
+
+pub fn tr_replay_plan_value(input: TrReplayIn) -> TrReplayOut {
+    let turn_state = tr_string(input.turn, "state") ?? ""
+    let current_truthy = json_truthy(input.current)
+    let current_state = tr_string(input.current, "state") ?? ""
+    if turn_state == "accepted" && (!current_truthy || current_state == "accepted") {
+        let body = tr_empty_object()
+        let body = tr_object_set(body, "ok", .Bool { value: false })
+        let body = tr_object_set(body, "error", .Str { value: "admission_in_progress" })
+        return TrReplayOut { kind: "in_progress", status: 409.0, body }
+    }
+    let observed = input.observed
+    let observed_queue_id = tr_string(observed, "queueID")
+    let queue: std.json.Value = match tr_field(input.state, "queue") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let entry = tr_queue_entry_by_id(queue, observed_queue_id)
+    let session: Option<std.json.Value> = .None
+    match tr_field(observed, "sessionID") {
+        .Some(value) => if !(value is .Null) { session = .Some(value) },
+        .None => {}
+    }
+    if session.is_none() {
+        match tr_field(input.state, "sessionID") {
+            .Some(value) => session = .Some(value),
+            .None => {}
+        }
+    }
+    let body = tr_empty_object()
+    let body = tr_object_set(body, "ok", .Bool { value: true })
+    let body = tr_object_set(body, "replayed", .Bool { value: true })
+    let body = tr_object_set(body, "duplicate", .Bool { value: true })
+    let body = match session {
+        .Some(value) => tr_object_set(body, "sessionID", value),
+        .None => body,
+    }
+    let body = match entry {
+        .Some(value) => {
+            let receipt = tr_queue_entry_receipt_value(tr_queued_entry_value(value))
+            let built = body
+            match receipt {
+                .Object { keys, values } => {
+                    let limit = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..limit {
+                        built = tr_object_set(built, keys[i].clone(), values[i].clone())
+                    }
+                },
+                _ => {}
+            }
+            built
+        },
+        .None => body,
+    }
+    TrReplayOut { kind: "replay", status: 200.0, body }
+}
+
+// ---------------------------------------------------------------------------
+// Queue refusal and acceptance response plans
+
+pub fn tr_queue_refusal_value(result: std.json.Value) -> TrResponsePlan {
+    let kind = tr_string(result, "kind") ?? ""
+    let status = if kind == "queue_full" { 429.0 } else if kind == "admission_in_progress" { 409.0 } else { 503.0 }
+    let body = tr_empty_object()
+    let body = tr_object_set(body, "ok", .Bool { value: false })
+    let body = match tr_field(result, "kind") {
+        .Some(value) => tr_object_set(body, "error", value),
+        .None => body,
+    }
+    let body = match result {
+        .Object { keys, values } => {
+            let built = body
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                built = tr_object_set(built, keys[i].clone(), values[i].clone())
+            }
+            built
+        },
+        _ => body,
+    }
+    tr_response(status, body)
+}
+
+pub fn tr_queue_accepted_value(input: TrQueueAcceptedIn) -> TrResponsePlan {
+    let result = input.result
+    let duplicate = tr_bool_field(result, "duplicate")
+    let queue = tr_empty_object()
+    let queue = match tr_field(result, "id") {
+        .Some(value) => tr_object_set(queue, "id", value),
+        .None => queue,
+    }
+    let queue = match tr_field(result, "position") {
+        .Some(value) => tr_object_set(queue, "position", value),
+        .None => queue,
+    }
+    let queue = match tr_field(result, "depth") {
+        .Some(value) => tr_object_set(queue, "depth", value),
+        .None => queue,
+    }
+    let queue = match tr_field(result, "limit") {
+        .Some(value) => tr_object_set(queue, "limit", value),
+        .None => queue,
+    }
+    let queue = if duplicate {
+        tr_object_set(queue, "duplicate", .Bool { value: true })
+    } else {
+        queue
+    }
+    let turn = if input.publicTurn.is_object() { input.publicTurn.clone() } else { tr_empty_object() }
+    let turn = if input.workOrderPresent {
+        tr_object_set(turn, "workOrder", input.workOrder)
+    } else {
+        turn
+    }
+    let turn = if !duplicate {
+        match tr_field(result, "position") {
+            .Some(value) => tr_object_set(turn, "queuePosition", value),
+            .None => turn,
+        }
+    } else {
+        turn
+    }
+    let body = tr_empty_object()
+    let body = tr_object_set(body, "ok", .Bool { value: true })
+    let body = tr_object_set(body, "replayed", .Bool { value: false })
+    let body = tr_object_set(body, "queued", .Bool { value: true })
+    let body = tr_object_set(body, "delivery", .Str { value: "queue" })
+    let body = tr_object_set(body, "queue", queue)
+    let body = tr_object_set(body, "turn", turn)
+    tr_response(202.0, body)
+}
+
+pub fn tr_cancel_plan_value(result: std.json.Value) -> TrResponsePlan {
+    let ok = tr_bool_field(result, "ok")
+    let status = tr_number(result, "status") ?? 0.0
+    let error = tr_field(result, "error")
+    if !ok && status == 404.0 {
+        let body = tr_empty_object()
+        let body = match error {
+            .Some(value) => tr_object_set(body, "error", value),
+            .None => body,
+        }
+        return tr_response(404.0, body)
+    }
+    if !ok {
+        let resolved: std.json.Value = match error {
+            .Some(.Null) => std.json.Value.Str { value: "cannot_target" },
+            .Some(value) => value,
+            .None => std.json.Value.Str { value: "cannot_target" },
+        }
+        let body = tr_empty_object()
+        let body = tr_object_set(body, "ok", .Bool { value: false })
+        let body = tr_object_set(body, "error", resolved)
+        return tr_response(status, body)
+    }
+    let cancellation = tr_empty_object()
+    let cancellation = tr_object_set(cancellation, "requested", .Bool { value: true })
+    let queued_cleared = tr_field(result, "queuedCleared")
+    let cancellation = match queued_cleared.clone() {
+        .Some(value) => tr_object_set(cancellation, "queuedCleared", value),
+        .None => cancellation,
+    }
+    let cancellation = tr_object_set(cancellation, "observedStop", .Bool { value: false })
+    let cancellation = match queued_cleared {
+        .Some(value) => tr_object_set(cancellation, "settled", value),
+        .None => cancellation,
+    }
+    let body = tr_empty_object()
+    let body = tr_object_set(body, "ok", .Bool { value: true })
+    let body = tr_object_set(body, "cancellation", cancellation)
+    tr_response(202.0, body)
+}
+
+// ---------------------------------------------------------------------------
+// Output availability, reply and status projections
+
+pub fn tr_output_value(turn: std.json.Value, retained: bool) -> TrOutput {
+    if retained { return TrOutput { available: true, replay: "retained" } }
+    let started_truthy = match tr_field(turn, "startedAt") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    TrOutput { available: false, replay: if started_truthy { "expired" } else { "none" } }
+}
+
+pub fn tr_reply_plan_value(input: TrReplyIn) -> TrReplyOut {
+    if !input.found {
+        return TrReplyOut {
+            found: false,
+            status: 404.0,
+            body: tr_error_body("unknown_turn"),
+            output: TrOutput { available: false, replay: "" },
+        }
+    }
+    TrReplyOut {
+        found: true,
+        status: 200.0,
+        body: .Null,
+        output: tr_output_value(input.turn, input.replyLength > 0.0),
+    }
+}
+
+pub fn tr_id_plan_value(input: TrIdIn) -> TrIdOut {
+    if input.decodeFailed || input.decoded.len() == 0 {
+        if input.kind == "question" {
+            return TrIdOut { ok: false, id: "", status: 400.0, error: "invalid question id" }
+        }
+        return TrIdOut { ok: false, id: "", status: 400.0, error: "invalid turn id" }
+    }
+    TrIdOut { ok: true, id: input.decoded.clone(), status: 0.0, error: "" }
+}
+
+priv fn tr_owns_settlement(state: std.json.Value, turn: std.json.Value) -> bool {
+    let turn_reservation = tr_field(turn, "reservationID")
+    let reserved_truthy = match turn_reservation.clone() {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    if !reserved_truthy { return false }
+    let state_reservation: Option<std.json.Value> = match tr_field(state, "budgetReservation") {
+        .Some(budget) => if budget.is_object() { tr_field(budget, "reservationID") } else { .None },
+        .None => .None,
+    }
+    tr_strict_equal(turn_reservation, state_reservation)
+}
+
+priv fn tr_owns_retry(state: std.json.Value, turn: std.json.Value) -> bool {
+    let retry: std.json.Value = match tr_field(state, "turnRetry") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let retry_turn: Option<std.json.Value> = if retry.is_object() { tr_field(retry, "turnID") } else { .None }
+    let turn_id = tr_field(turn, "id")
+    tr_strict_equal(retry_turn, turn_id)
+}
+
+priv fn tr_github_review_held(turn: std.json.Value) -> bool {
+    let review = match tr_field(turn, "githubReview") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    if !review.is_object() { return false }
+    match tr_field(review, "held") {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+pub fn tr_status_projection_value(input: TrStatusIn) -> TrStatusOut {
+    let completion: std.json.Value = .Null
+    let source: std.json.Value = match tr_field(input.state, "turnCompletion") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if json_truthy(source) {
+        let completion_turn: Option<std.json.Value> = if source.is_object() { tr_field(source, "turnID") } else { .None }
+        let turn_id = tr_field(input.turn, "id")
+        if tr_strict_equal(completion_turn, turn_id) {
+            let projected = tr_empty_object()
+            let projected = match tr_field(source, "at") {
+                .Some(value) => tr_object_set(projected, "at", value),
+                .None => projected,
+            }
+            let projected = match tr_field(source, "outcome") {
+                .Some(value) => tr_object_set(projected, "outcome", value),
+                .None => projected,
+            }
+            completion = projected
+        }
+    }
+    TrStatusOut {
+        completion,
+        ownsSettlement: tr_owns_settlement(input.state, input.turn),
+        ownsRetry: tr_owns_retry(input.state, input.turn),
+        output: tr_output_value(input.turn, input.hasOutput),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passive route classification and decoded-id validation
+
+pub fn tr_route_plan_value(input: TrRouteIn) -> TrRouteOut {
+    let pathname = input.pathname
+    if input.method == "POST" && pathname.starts_with("/turns/") && pathname.ends_with("/cancel") {
+        return TrRouteOut { kind: "cancel", id: tr_slice_between(pathname, 7u64, 7u64) }
+    }
+    if input.method == "POST" && pathname.starts_with("/questions/") {
+        let start: u64 = 11u64
+        return TrRouteOut { kind: "question_answer", id: pathname[start..pathname.len()].clone() }
+    }
+    if input.method != "GET" { return TrRouteOut { kind: "none", id: "" } }
+    if input.transferPrefix.len() > 0 && pathname.starts_with(input.transferPrefix) {
+        let start = input.transferPrefix.len()
+        return TrRouteOut { kind: "transfer_source", id: pathname[start..pathname.len()].clone() }
+    }
+    if input.slackEngagementPath.len() > 0 && pathname == input.slackEngagementPath {
+        return TrRouteOut { kind: "slack_engagement", id: "" }
+    }
+    if pathname == "/questions" { return TrRouteOut { kind: "questions", id: "" } }
+    if pathname == "/branch-receipt" { return TrRouteOut { kind: "branch_receipt", id: "" } }
+    if pathname == "/turns" { return TrRouteOut { kind: "turns", id: "" } }
+    if pathname.starts_with("/turns/") && pathname.ends_with("/reply") {
+        return TrRouteOut { kind: "turn_reply", id: tr_slice_between(pathname, 7u64, 6u64) }
+    }
+    if pathname.starts_with("/turns/") {
+        let start: u64 = 7u64
+        return TrRouteOut { kind: "turn_status", id: pathname[start..pathname.len()].clone() }
+    }
+    TrRouteOut { kind: "none", id: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer source eligibility and reply fit
+
+/// Pure reply fit: nonblank after JavaScript whitespace trim and at most
+/// 65,536 UTF-8 bytes. Surrogate validity is checked at the JSON boundary.
+pub fn tr_transfer_reply_fits_text(text: str) -> bool {
+    if text.len() > TR_TRANSFER_REPLY_LIMIT { return false }
+    trim_js(text).len() > 0
+}
+
+pub fn tr_transfer_reply_fits_json(input: [u8]) -> bool {
+    let cursor = std.json.Cursor.new(input)
+    let kind: std.json.Kind = try { cursor.kind()? } catch { std.json.Bad { .. } => { return false } }
+    if kind != .Str { return false }
+    let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => { return false } }
+    if !workspace_check_json_surrogates_valid(raw) { return false }
+    let text: str = try { cursor.as_str()? } catch { std.json.Bad { .. } => { return false } }
+    tr_transfer_reply_fits_text(text)
+}
+
+pub fn tr_transfer_source_plan_value(input: TrTransferIn) -> TrTransferOut {
+    if !input.retained {
+        return TrTransferOut {
+            ok: false,
+            status: 404.0,
+            body: tr_error_body("unknown_turn"),
+            source: .Null,
+        }
+    }
+    let turn = input.turn
+    let state = input.state
+    let completed = (tr_string(turn, "state") ?? "") == "completed"
+    let finished = tr_field(turn, "finishedAt")
+    let finished_defined = finished.is_some()
+    if !completed || !finished_defined || tr_owns_settlement(state, turn) || tr_github_review_held(turn) {
+        return TrTransferOut {
+            ok: false,
+            status: 409.0,
+            body: tr_error_body("transfer_source_not_settled"),
+            source: .Null,
+        }
+    }
+    let reply_is_string = match input.reply {
+        .Str { .. } => true,
+        _ => false,
+    }
+    if !reply_is_string || !input.replyFits {
+        return TrTransferOut {
+            ok: false,
+            status: 409.0,
+            body: tr_error_body("transfer_reply_unavailable"),
+            source: .Null,
+        }
+    }
+    let source = tr_empty_object()
+    let source = match tr_field(turn, "id") {
+        .Some(value) => tr_object_set(source, "turnID", value),
+        .None => source,
+    }
+    let source = match finished {
+        .Some(value) => tr_object_set(source, "finishedAt", value),
+        .None => source,
+    }
+    TrTransferOut { ok: true, status: 200.0, body: .Null, source }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn turn_queue_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueuedEntryIn = try { std.json.decode_bytes<TrQueuedEntryIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    match tr_queue_entry_value(parsed) {
+        .Some(value) => write_text(std.json.encode<TrQueuedEntry>(value), mut out),
+        .None => write_text("null", mut out),
+    }
+}
+
+pub fn turn_queue_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueuedEntryReceiptIn = try { std.json.decode_bytes<TrQueuedEntryReceiptIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(tr_queue_entry_receipt_value(parsed.entry)), mut out)
+}
+
+pub fn turn_receipt_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReceiptIn = try { std.json.decode_bytes<TrReceiptIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrResponsePlan>(tr_receipt_plan_value(parsed)), mut out)
+}
+
+pub fn turn_refused_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrRefusedIn = try { std.json.decode_bytes<TrRefusedIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrRefusedOut>(tr_refused_plan_value(parsed)), mut out)
+}
+
+pub fn turn_replay_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReplayIn = try { std.json.decode_bytes<TrReplayIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrReplayOut>(tr_replay_plan_value(parsed)), mut out)
+}
+
+pub fn turn_queue_refusal_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<TrResponsePlan>(tr_queue_refusal_value(document)), mut out)
+}
+
+pub fn turn_queue_accepted_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrQueueAcceptedIn = try { std.json.decode_bytes<TrQueueAcceptedIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrResponsePlan>(tr_queue_accepted_value(parsed)), mut out)
+}
+
+pub fn turn_cancel_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<TrResponsePlan>(tr_cancel_plan_value(document)), mut out)
+}
+
+pub fn turn_reply_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrReplyIn = try { std.json.decode_bytes<TrReplyIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrReplyOut>(tr_reply_plan_value(parsed)), mut out)
+}
+
+pub fn turn_id_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrIdIn = try { std.json.decode_bytes<TrIdIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrIdOut>(tr_id_plan_value(parsed)), mut out)
+}
+
+pub fn turn_status_projection_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrStatusIn = try { std.json.decode_bytes<TrStatusIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrStatusOut>(tr_status_projection_value(parsed)), mut out)
+}
+
+pub fn turn_route_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrRouteIn = try { std.json.decode_bytes<TrRouteIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrRouteOut>(tr_route_plan_value(parsed)), mut out)
+}
+
+pub fn turn_transfer_source_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: TrTransferIn = try { std.json.decode_bytes<TrTransferIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<TrTransferOut>(tr_transfer_source_plan_value(parsed)), mut out)
+}
+
+@export("turn_queue_entry")
+pub fn wasm_turn_queue_entry(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_entry_abi(input, mut out)
+}
+
+@export("turn_queue_receipt")
+pub fn wasm_turn_queue_receipt(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_receipt_abi(input, mut out)
+}
+
+@export("turn_receipt_plan")
+pub fn wasm_turn_receipt_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_receipt_plan_abi(input, mut out)
+}
+
+@export("turn_refused_plan")
+pub fn wasm_turn_refused_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_refused_plan_abi(input, mut out)
+}
+
+@export("turn_replay_plan")
+pub fn wasm_turn_replay_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_replay_plan_abi(input, mut out)
+}
+
+@export("turn_queue_refusal")
+pub fn wasm_turn_queue_refusal(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_refusal_abi(input, mut out)
+}
+
+@export("turn_queue_accepted")
+pub fn wasm_turn_queue_accepted(input: [u8], mut out: [u8]) -> i32 {
+    turn_queue_accepted_abi(input, mut out)
+}
+
+@export("turn_cancel_plan")
+pub fn wasm_turn_cancel_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_cancel_plan_abi(input, mut out)
+}
+
+@export("turn_reply_plan")
+pub fn wasm_turn_reply_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_reply_plan_abi(input, mut out)
+}
+
+@export("turn_id_plan")
+pub fn wasm_turn_id_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_id_plan_abi(input, mut out)
+}
+
+@export("turn_status_projection")
+pub fn wasm_turn_status_projection(input: [u8], mut out: [u8]) -> i32 {
+    turn_status_projection_abi(input, mut out)
+}
+
+@export("turn_route_plan")
+pub fn wasm_turn_route_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_route_plan_abi(input, mut out)
+}
+
+@export("turn_transfer_reply_fits")
+pub fn wasm_turn_transfer_reply_fits(input: [u8]) -> bool {
+    tr_transfer_reply_fits_json(input)
+}
+
+@export("turn_transfer_source_plan")
+pub fn wasm_turn_transfer_source_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_transfer_source_plan_abi(input, mut out)
+}

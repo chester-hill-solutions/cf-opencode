@@ -1,5 +1,6 @@
 import { branchReceipt } from "./branch-receipt"
-import type { ConversationState, ConversationStore, QueuedMessage } from "../state"
+import { backend } from "../blood/backend"
+import type { ConversationStore, QueuedMessage } from "../state"
 import { SLACK_ENGAGEMENT_PATH } from "../adapters/slack"
 import { publicTurn, reconcileLostQueueTurn, turnByID, type TurnRecord } from "../turns"
 import { settlementStatus, turnAttention, turnProgress, turnRetryStatus } from "../work-progress"
@@ -10,24 +11,29 @@ import { turnList } from "./turn-list"
 import type { NativeExecutionUsage } from "./native-execution-usage"
 import type { WorkOrder } from "../work-order"
 import { sha256Hex } from "../control-auth"
-import { WORK_RUN_TRANSFER_SOURCE_PATH, workRunTransferReplyFits, type WorkRunTransferSnapshot } from "../work-run-transfer"
+import { WORK_RUN_TRANSFER_SOURCE_PATH, type WorkRunTransferSnapshot } from "../work-run-transfer"
 
 type UsageReader = Pick<NativeExecutionUsage, "get" | "getMany">
+
+function respond(plan: { status: number; json: boolean; body: unknown }): Response {
+  return plan.json ? Response.json(plan.body, { status: plan.status }) : new Response(null, { status: plan.status })
+}
 
 /**
  * HTTP answers for turn identity (R1-4a). Every receipt is built here so the
  * message pipeline only decides which answer applies, and status never projects
- * more than the stored turn holds.
+ * more than the stored turn holds. Decision plans live in
+ * blood/backend/turn_replies.blood.
  */
 
 /** A key whose turn was pruned: never a 500, never a resurrected turn. */
 export function turnExpiredReceipt(): Response {
-  return Response.json({ ok: false, error: "turn_expired" }, { status: 410 })
+  return respond(backend.turnReceiptPlan({ kind: "expired", turnID: null, engaged: null }))
 }
 
 /** The same key with different content is a conflict, not a replay. */
 export function turnConflictReceipt(turnID: string): Response {
-  return Response.json({ ok: false, error: "idempotency_conflict", turnID }, { status: 409 })
+  return respond(backend.turnReceiptPlan({ kind: "conflict", turnID, engaged: null }))
 }
 
 /** The waiting queue entry behind a key, if it is still queued. */
@@ -41,33 +47,30 @@ export function queuedEntry(
   queue: readonly QueuedMessage[],
   matches: (entry: QueuedMessage) => boolean,
 ): QueuedEntry | undefined {
-  const position = queue.findIndex(matches)
-  const entry = position < 0 ? undefined : queue[position]
-  return entry ? { id: entry.id, position: position + 1, depth: queue.length } : undefined
+  const index = queue.findIndex(matches)
+  return backend.turnQueuedEntry({ queue, index }) ?? undefined
 }
 
 /** The queue receipt fields every replay answer shares. */
 export function queuedEntryReceipt(entry: QueuedEntry | undefined): Record<string, unknown> {
-  return entry ? { queued: true, delivery: "queue", queue: entry } : {}
+  return backend.turnQueuedEntryReceipt({ entry: entry ?? null })
 }
 
 /** A repeated key answers with the turn it already started. */
 export async function turnReplayReceipt(store: ConversationStore, turn: TurnRecord, usage?: UsageReader): Promise<Response> {
   const state = await store.get()
   const current = turnByID(state, turn.id)
-  if (turn.state === "accepted" && (!current || current.state === "accepted")) {
-    return Response.json({ ok: false, error: "admission_in_progress" }, { status: 409 })
-  }
-  const queue = state.queue ?? []
   const observed = reconcileLostQueueTurn(state, current ?? turn)
-  const entry = queuedEntry(queue, (candidate) => candidate.id === observed.queueID)
+  const plan = backend.turnReplayPlan({
+    state,
+    turn,
+    current: current ?? null,
+    observed,
+  })
+  if (plan.kind === "in_progress") return Response.json(plan.body, { status: plan.status })
   const [nativeExecution, workOrder] = await Promise.all([usage?.get(observed.id), store.turnWorkOrder(observed)])
   return Response.json({
-    ok: true,
-    replayed: true,
-    duplicate: true,
-    sessionID: observed.sessionID ?? state.sessionID,
-    ...queuedEntryReceipt(entry),
+    ...plan.body,
     turn: { ...publicTurn(observed, { activeReservationID: state.budgetReservation?.reservationID, nativeExecution }), workOrder },
   })
 }
@@ -83,15 +86,17 @@ export async function refusedTurnReceipt(
   result: RefusedTurn,
   usage?: UsageReader,
 ): Promise<Response> {
-  if (result.kind === "conflict") return turnConflictReceipt(result.turnID)
-  if (result.kind === "expired") return turnExpiredReceipt()
-  return turnReplayReceipt(store, result.turn, usage)
+  const plan = backend.turnRefusedPlan({
+    kind: result.kind,
+    turnID: result.kind === "conflict" ? result.turnID : null,
+  })
+  if (plan.action === "replay" && result.kind === "replayed") return turnReplayReceipt(store, result.turn, usage)
+  return respond(plan)
 }
 
 /** Nothing was queued: the caller gets the refusal, never a turn id. */
 export function queueRefusalReceipt(result: Exclude<QueueAdmissionOutcome, { kind: "enqueued" }>): Response {
-  const status = result.kind === "queue_full" ? 429 : result.kind === "admission_in_progress" ? 409 : 503
-  return Response.json({ ok: false, error: result.kind, ...result }, { status })
+  return respond(backend.turnQueueRefusal(result))
 }
 
 /** Accepted and waiting: the turn exists now, but its work has not started. */
@@ -100,24 +105,13 @@ export function queueAcceptedReceipt(
   fallback: TurnRecord,
   workOrder?: WorkOrder,
 ): Response {
-  return Response.json({
-    ok: true,
-    replayed: false,
-    queued: true,
-    delivery: "queue",
-    queue: {
-      id: result.id,
-      position: result.position,
-      depth: result.depth,
-      limit: result.limit,
-      ...(result.duplicate ? { duplicate: true } : {}),
-    },
-    turn: {
-      ...publicTurn(result.turn ?? fallback),
-      workOrder,
-      ...(result.duplicate ? {} : { queuePosition: result.position }),
-    },
-  }, { status: 202 })
+  const projected = publicTurn(result.turn ?? fallback)
+  return respond(backend.turnQueueAccepted({
+    result,
+    publicTurn: projected,
+    workOrderPresent: workOrder !== undefined,
+    workOrder: workOrder ?? null,
+  }))
 }
 
 /** Cancel exactly one waiting entry or request interruption of a running turn. */
@@ -126,36 +120,24 @@ export async function cancelTurn(
   turnID: string,
 ): Promise<Response> {
   const result = await delivery.cancel(turnID)
-  if (!result.ok && result.status === 404) return Response.json({ error: result.error }, { status: 404 })
-  if (!result.ok) return Response.json({ ok: false, error: result.error ?? "cannot_target" }, { status: result.status })
-  const { queuedCleared } = result
-  return Response.json({
-    ok: true,
-    cancellation: { requested: true, queuedCleared, observedStop: false, settled: queuedCleared },
-  }, { status: 202 })
+  return respond(backend.turnCancelPlan(result))
 }
 
 /** `GET /turns/:id/reply`: the assistant text this conversation still retains. */
 export async function turnReplyReceipt(store: ConversationStore, turnID: string): Promise<Response> {
   const snapshot = await store.readTurnOutput(turnID)
-  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const { cursor, turn, reply = "" } = snapshot
+  const found = Boolean(snapshot)
+  const reply = snapshot ? (snapshot.reply === undefined ? "" : snapshot.reply) : ""
+  const plan = backend.turnReplyPlan({
+    found,
+    turn: snapshot?.turn ?? null,
+    replyLength: reply.length,
+  })
+  if (!snapshot || !plan.found) return Response.json(plan.body, { status: plan.status })
+  const { cursor } = snapshot
   return Response.json({
-    reply, ...turnOutput(turn, reply.length > 0),
+    reply, ...plan.output,
   }, { headers: { [WORK_REPLY_CURSOR_HEADER]: String(cursor), "cache-control": "no-store" } })
-}
-
-function replyTarget(pathname: string): string | undefined {
-  if (!pathname.startsWith("/turns/") || !pathname.endsWith("/reply")) return undefined
-  return decodeURIComponent(pathname.slice("/turns/".length, -"/reply".length))
-}
-
-/** `POST /turns/:id/cancel`, or undefined for any other request. */
-function cancelTarget(request: Request, pathname: string): string | undefined {
-  if (request.method !== "POST" || !pathname.startsWith("/turns/") || !pathname.endsWith("/cancel")) {
-    return undefined
-  }
-  return decodeURIComponent(pathname.slice("/turns/".length, -"/cancel".length))
 }
 
 /**
@@ -175,99 +157,108 @@ export async function passiveReadRoute(
   control: TurnControl,
 ): Promise<Response | undefined> {
   const pathname = new URL(request.url).pathname
-  const cancelID = cancelTarget(request, pathname)
-  if (cancelID !== undefined) {
-    return cancelID ? control.cancel(cancelID) : Response.json({ error: "invalid turn id" }, { status: 400 })
+  const route = backend.turnRoutePlan({
+    method: request.method,
+    pathname,
+    transferPrefix: WORK_RUN_TRANSFER_SOURCE_PATH,
+    slackEngagementPath: SLACK_ENGAGEMENT_PATH,
+  })
+  if (route.kind === "cancel") {
+    const cancelID = decodeURIComponent(route.id)
+    const decision = backend.turnIdPlan({ kind: "cancel", decoded: cancelID, decodeFailed: false })
+    if (!decision.ok) return Response.json({ error: decision.error }, { status: decision.status })
+    return control.cancel(decision.id)
   }
-  if (request.method === "POST" && pathname.startsWith("/questions/")) {
-    const requestID = decodeURIComponent(pathname.slice("/questions/".length))
-    if (!requestID) return Response.json({ error: "invalid question id" }, { status: 400 })
-    return control.answer(requestID, await request.json().catch(() => undefined))
+  if (route.kind === "question_answer") {
+    const requestID = decodeURIComponent(route.id)
+    const decision = backend.turnIdPlan({ kind: "question", decoded: requestID, decodeFailed: false })
+    if (!decision.ok) return Response.json({ error: decision.error }, { status: decision.status })
+    return control.answer(decision.id, await request.json().catch(() => undefined))
   }
-  if (request.method !== "GET") return undefined
-  return passiveGetRoute(pathname, store, control)
+  if (route.kind === "none") return undefined
+  return passiveGetRoute(route, store, control)
 }
 
-async function passiveGetRoute(pathname: string, store: ConversationStore, control: TurnControl) {
-  if (pathname.startsWith(WORK_RUN_TRANSFER_SOURCE_PATH)) return transferSource(store, pathname.slice(WORK_RUN_TRANSFER_SOURCE_PATH.length))
-  const directRoutes: Record<string, () => Promise<Response>> = {
-    [SLACK_ENGAGEMENT_PATH]: async () => new Response(null, { status: (await store.get()).slackEngaged ? 204 : 404 }),
-    "/questions": () => control.questions(),
-    "/branch-receipt": async () => Response.json(branchReceipt(await store.get())),
-  }
-  const directRoute = directRoutes[pathname]
-  if (directRoute) return directRoute()
-  if (pathname === "/turns") {
-    const list = turnList(await store.get())
-    const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))
-    for (const turn of list.turns) {
-      turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
-    }
-    return Response.json(list)
-  }
-  const replyID = replyTarget(pathname)
-  if (replyID !== undefined) return turnReplyReceipt(store, replyID)
-  if (pathname.startsWith("/turns/")) return turnStatusReceipt(store, pathname.slice("/turns/".length), control.nativeUsage)
+async function passiveGetRoute(
+  route: { kind: string; id: string },
+  store: ConversationStore,
+  control: TurnControl,
+): Promise<Response | undefined> {
+  if (route.kind === "transfer_source") return transferSource(store, route.id)
+  if (route.kind === "slack_engagement") return slackEngagementReceipt(store)
+  if (route.kind === "questions") return control.questions()
+  if (route.kind === "branch_receipt") return Response.json(branchReceipt(await store.get()))
+  if (route.kind === "turns") return turnListReceipt(store, control)
+  if (route.kind === "turn_reply") return turnReplyReceipt(store, decodeURIComponent(route.id))
+  if (route.kind === "turn_status") return turnStatusReceipt(store, route.id, control.nativeUsage)
   return undefined
+}
+
+async function slackEngagementReceipt(store: ConversationStore): Promise<Response> {
+  const state = await store.get()
+  return respond(backend.turnReceiptPlan({ kind: "slack_engagement", turnID: null, engaged: state.slackEngaged ?? null }))
+}
+
+async function turnListReceipt(store: ConversationStore, control: TurnControl): Promise<Response> {
+  const list = turnList(await store.get())
+  const usage = await control.nativeUsage?.getMany(list.turns.map(turn => turn.id))
+  for (const turn of list.turns) {
+    turn.accounting.nativeExecution = usage?.get(turn.id) ?? turn.accounting.nativeExecution
+  }
+  return Response.json(list)
+}
+
+type RetainedOutput = NonNullable<Awaited<ReturnType<ConversationStore["readTurnOutput"]>>>
+
+function retainedReplyValue(retained: RetainedOutput | undefined): unknown {
+  return retained && retained.reply !== undefined ? retained.reply : null
 }
 
 async function transferSource(store: ConversationStore, turnID: string): Promise<Response> {
   const retained = await store.readTurnOutput(turnID)
-  if (!retained) return Response.json({ error: "unknown_turn" }, { status: 404 })
-  const { turn, state, reply } = retained
-  if (turn.state !== "completed" || turn.finishedAt === undefined || ownsSettlement(state, turn) || turn.githubReview?.held) {
-    return Response.json({ error: "transfer_source_not_settled" }, { status: 409 })
-  }
-  if (typeof reply !== "string" || !workRunTransferReplyFits(reply)) return Response.json({ error: "transfer_reply_unavailable" }, { status: 409 })
-  return Response.json({ source: { turnID: turn.id, finishedAt: turn.finishedAt, replySHA256: await sha256Hex(reply) }, reply } satisfies WorkRunTransferSnapshot,
+  const replyValue = retainedReplyValue(retained)
+  const plan = backend.turnTransferSourcePlan({
+    retained: Boolean(retained),
+    state: retained ? retained.state : null,
+    turn: retained ? retained.turn : null,
+    reply: replyValue,
+    replyFits: backend.turnTransferReplyFits(replyValue),
+  })
+  if (!plan.ok || plan.source === null) return Response.json(plan.body, { status: plan.status })
+  const replyText = typeof replyValue === "string" ? replyValue : ""
+  return Response.json({ source: { ...plan.source, replySHA256: await sha256Hex(replyText) }, reply: replyText } satisfies WorkRunTransferSnapshot,
     { headers: { "cache-control": "no-store" } })
 }
 
-function turnOutput(turn: TurnRecord, retained: boolean) {
-  if (retained) return { available: true, replay: "retained" as const }
-  return { available: false, replay: turn.startedAt ? "expired" as const : "none" as const }
-}
-
 export async function turnStatusReceipt(store: ConversationStore, rawID: string, usage?: UsageReader): Promise<Response> {
-  let id: string
+  let decoded = ""
+  let decodeFailed = false
   try {
-    id = decodeURIComponent(rawID)
+    decoded = decodeURIComponent(rawID)
   } catch {
-    return Response.json({ error: "invalid turn id" }, { status: 400 })
+    decodeFailed = true
   }
-  if (!id) return Response.json({ error: "invalid turn id" }, { status: 400 })
-  const snapshot = await store.readTurnOutput(id, true)
-  if (!snapshot) return Response.json({ error: "unknown_turn" }, { status: 404 })
+  const decision = backend.turnIdPlan({ kind: "status", decoded, decodeFailed })
+  if (!decision.ok) return Response.json({ error: decision.error }, { status: decision.status })
+  const snapshot = await store.readTurnOutput(decision.id, true)
+  if (!snapshot) return respond(backend.turnReceiptPlan({ kind: "unknown", turnID: null, engaged: null }))
   const { state, turn: stored, hasOutput, workOrder } = snapshot
   const turn = reconcileLostQueueTurn(state, stored)
+  const plan = backend.turnStatusProjection({ state, turn, hasOutput })
+  const completionOption = plan.completion === null ? {} : { completion: plan.completion }
   return Response.json({
     turn: {
       ...publicTurn(turn, {
         activeReservationID: state.budgetReservation?.reservationID,
         nativeExecution: await usage?.get(turn.id),
-        ...completionOption(state, turn),
+        ...completionOption,
       }),
       workOrder,
       progress: turnProgress(state, turn),
       attention: turnAttention(state, turn),
-      settlement: ownsSettlement(state, turn) ? settlementStatus(state) : null,
-      retry: state.turnRetry?.turnID === turn.id ? turnRetryStatus(state) : null,
-      output: turnOutput(turn, hasOutput),
+      settlement: plan.ownsSettlement ? settlementStatus(state) : null,
+      retry: plan.ownsRetry ? turnRetryStatus(state) : null,
+      output: plan.output,
     },
   })
-}
-
-/** Completion evidence belongs only to the turn it names. */
-function completionOption(
-  state: ConversationState,
-  turn: TurnRecord,
-): { completion?: { at: number; outcome: "completed" | "failed" } } {
-  const completion = state.turnCompletion
-  if (!completion || completion.turnID !== turn.id) return {}
-  return { completion: { at: completion.at, outcome: completion.outcome } }
-}
-
-/** Settlement belongs to the reservation owner, not to every retained turn. */
-function ownsSettlement(state: ConversationState, turn: TurnRecord): boolean {
-  return Boolean(turn.reservationID && turn.reservationID === state.budgetReservation?.reservationID)
 }

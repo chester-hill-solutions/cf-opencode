@@ -588,6 +588,20 @@ export interface BloodExports {
   workspace_lifecycle_fetch_error(input: number, length: number, out: number, outLength: number): number
   workspace_lifecycle_legacy_error(input: number, length: number, out: number, outLength: number): number
   workspace_lifecycle_route(input: number, length: number, out: number, outLength: number): number
+  turn_queue_entry(input: number, length: number, out: number, outLength: number): number
+  turn_queue_receipt(input: number, length: number, out: number, outLength: number): number
+  turn_receipt_plan(input: number, length: number, out: number, outLength: number): number
+  turn_refused_plan(input: number, length: number, out: number, outLength: number): number
+  turn_replay_plan(input: number, length: number, out: number, outLength: number): number
+  turn_queue_refusal(input: number, length: number, out: number, outLength: number): number
+  turn_queue_accepted(input: number, length: number, out: number, outLength: number): number
+  turn_cancel_plan(input: number, length: number, out: number, outLength: number): number
+  turn_reply_plan(input: number, length: number, out: number, outLength: number): number
+  turn_id_plan(input: number, length: number, out: number, outLength: number): number
+  turn_status_projection(input: number, length: number, out: number, outLength: number): number
+  turn_route_plan(input: number, length: number, out: number, outLength: number): number
+  turn_transfer_reply_fits(input: number, length: number): number
+  turn_transfer_source_plan(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport
