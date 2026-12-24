@@ -159,9 +159,9 @@ pub fn settings_usage_actual_key_value(key: str) -> Option<str> {
         if c < '0' || c > '9' { return .None }
     }
     if key.byte(10) != '-' || key.byte(13) != '-' { return .None }
-    let date = key[6..16]
+    let date = key[6..16].clone()
     if !sul_stored_date_text(date) { return .None }
-    let conversation = key[17..key.len()]
+    let conversation = key[17..key.len()].clone()
     if sul_has_line_terminator(conversation) { return .None }
     .Some("{\"date\":${std.json.encode<str>(date)},\"conversationID\":${std.json.encode<str>(conversation)}}")
 }
@@ -471,4 +471,309 @@ pub fn wasm_settings_usage_valid_totals(input: [u8], mut out: [u8]) -> i32 {
 @export("settings_usage_positive_amounts")
 pub fn wasm_settings_usage_positive_amounts(input: [u8], mut out: [u8]) -> i32 {
     settings_usage_positive_amounts_abi(input, mut out)
+}
+// --- Cutover snapshot assembly (readUsageCutoverSnapshot pure parts) ---
+
+struct SulActualKeyParts {
+    date: str
+    conversation: str
+}
+
+priv fn sul_actual_parts(key: str) -> Option<SulActualKeyParts> {
+    if key.len() < 18 { return .None }
+    if key[0..6] != "usage:" || key.byte(16) != ':' { return .None }
+    let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+    for i in 0..8u64 {
+        let c = key.byte(digits[i])
+        if c < '0' || c > '9' { return .None }
+    }
+    if key.byte(10) != '-' || key.byte(13) != '-' { return .None }
+    let date = key[6..16].clone()
+    if !sul_stored_date_text(date) { return .None }
+    let conversation = key[17..key.len()].clone()
+    if sul_has_line_terminator(conversation) { return .None }
+    .Some(SulActualKeyParts { date, conversation })
+}
+
+priv fn sul_legacy_owner_defined(key: str) -> bool {
+    if key.len() < 25 { return false }
+    if key[0..6] != "usage:" || key[16..25] != ":reserve:" { return false }
+    let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+    for i in 0..8u64 {
+        let c = key.byte(digits[i])
+        if c < '0' || c > '9' { return false }
+    }
+    if key.byte(10) != '-' || key.byte(13) != '-' { return false }
+    let rest = key[25..key.len()]
+    !sul_has_line_terminator(rest)
+}
+
+priv fn sul_valid_amount_value(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(v) => std.f64.is_finite(v) && v >= 0.0,
+            .None => false
+        },
+        _ => false
+    }
+}
+
+priv fn sul_positive_amount_value(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(v) => std.f64.is_finite(v) && v > 0.0,
+            .None => false
+        },
+        _ => false
+    }
+}
+
+priv fn sul_bounded_id_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => trim_js(text).len() > 0 && utf16_length(text) <= 256,
+        _ => false
+    }
+}
+
+priv fn sul_zero_value() -> std.json.Value {
+    .Number { value: std.json.Number { text: "0" } }
+}
+
+priv fn sul_row_amount(row: std.json.Value, key: str) -> std.json.Value {
+    match sul_field(row, key) {
+        .Some(v) => v,
+        .None => sul_zero_value(),
+    }
+}
+
+priv fn sul_array_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let buffer: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { buffer.push(items[i].clone()) }
+    .List { items: buffer }
+}
+
+priv fn sul_snapshot_row_value(date: str, row: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("date", .Str { value: date.clone() })
+    o.push("costUSD", sul_row_amount(row, "costUSD"))
+    o.push("input", sul_row_amount(row, "input"))
+    o.push("output", sul_row_amount(row, "output"))
+    match sul_field(row, "sourced") {
+        .Some(.Bool { value: true }) => o.push("sourced", .Bool { value: true }),
+        _ => {}
+    }
+    match sul_field(row, "legacyOpening") {
+        .Some(v) => if json_truthy(v) { o.push("legacyOpening", v) },
+        .None => {}
+    }
+    match sul_field(row, "cutoverID") {
+        .Some(v) => if json_truthy(v) { o.push("cutoverID", v) },
+        .None => {}
+    }
+    match sul_field(row, "updatedAt") {
+        .Some(.Number { value: number }) => o.push("updatedAt", .Number { value: number }),
+        _ => {}
+    }
+    o.finish()
+}
+
+pub fn settings_usage_snapshot_rows_value(document: std.json.Value) -> Option<str> {
+    let conversation_id = match sul_string(document, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let cutoff = match sul_string(document, "cutoffDate") { .Some(v) => v, .None => { return .None } }
+    let input_rows = match sul_field(document, "rows") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..input_rows.len() {
+        let item = input_rows[i]
+        let key = match sul_string(item, "key") { .Some(v) => v, .None => { continue } }
+        let row = sul_field(item, "row") ?? .Null
+        let parts = match sul_actual_parts(key) { .Some(v) => v, .None => { continue } }
+        if parts.conversation != conversation_id || parts.date < cutoff ||
+            sul_legacy_owner_defined(key) { continue }
+        match sul_field(row, "reserved") {
+            .Some(.Bool { value: true }) => { continue }
+            _ => {}
+        }
+        rows.push(sul_snapshot_row_value(parts.date, row))
+    }
+    rows.sort_by { left, right => {
+        let ld = match sul_string(left, "date") { .Some(v) => v, .None => "" }
+        let rd = match sul_string(right, "date") { .Some(v) => v, .None => "" }
+        objective_evidence_compare(ld, rd)
+    } }
+
+    let blockers: Vec<std.json.Value> = []
+    let legacy_rows: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let sourced = match sul_field(row, "sourced") { .Some(.Bool { value: true }) => true, _ => false }
+        if !sourced {
+            let fields: Vec<std.json.Value> = []
+            for name in ["costUSD", "input", "output"] {
+                let value = sul_field(row, name) ?? .Null
+                if !sul_valid_amount_value(value) { fields.push(.Str { value: name.clone() }) }
+            }
+            if fields.len() > 0 {
+                let blocker = std.json.object()
+                blocker.push("date", .Str { value: match sul_string(row, "date") { .Some(v) => v, .None => "" } })
+                blocker.push("invalidFields", sul_array_value(fields))
+                blockers.push(blocker.finish())
+            }
+            let positive = sul_positive_amount_value(sul_field(row, "costUSD") ?? .Null) ||
+                sul_positive_amount_value(sul_field(row, "input") ?? .Null) ||
+                sul_positive_amount_value(sul_field(row, "output") ?? .Null)
+            if positive { legacy_rows.push(rows[i].clone()) }
+        }
+    }
+    let out = std.json.object()
+    out.push("rows", sul_array_value(rows))
+    out.push("blockers", sul_array_value(blockers))
+    out.push("legacyRows", sul_array_value(legacy_rows))
+    .Some(std.json.encode<std.json.Value>(out.finish()))
+}
+
+pub fn settings_usage_new_hold_value(document: std.json.Value) -> Option<str> {
+    let raw = sul_field(document, "newHold") ?? .Null
+    let conversation_id = match sul_string(document, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let invalid_fields: Vec<str> = []
+    match sul_field(raw, "conversationID") {
+        .Some(.Str { value }) => if value != conversation_id { invalid_fields.push("conversationID") },
+        _ => invalid_fields.push("conversationID")
+    }
+    let reservation_raw = sul_field(raw, "reservationID") ?? .Null
+    if !sul_bounded_id_value(reservation_raw) { invalid_fields.push("reservationID") }
+    let date_raw = sul_field(raw, "date") ?? .Null
+    if !sul_stored_date_value(date_raw) { invalid_fields.push("date") }
+    let cost_raw = sul_field(raw, "costUSD") ?? .Null
+    if !sul_valid_amount_value(cost_raw) { invalid_fields.push("costUSD") }
+
+    let o = std.json.object()
+    o.push("key", .Str { value: "reservation:${conversation_id}" })
+    o.push("kind", .Str { value: "reservation" })
+    match sul_field(raw, "conversationID") {
+        .Some(.Str { value }) => o.push("conversationID", .Str { value }),
+        _ => o.push("conversationID", .Null)
+    }
+    match sul_field(raw, "reservationID") {
+        .Some(.Str { value }) => o.push("reservationID", .Str { value }),
+        _ => o.push("reservationID", .Null)
+    }
+    if sul_stored_date_value(date_raw) {
+        o.push("date", date_raw)
+    } else { o.push("date", .Null) }
+    if sul_valid_amount_value(cost_raw) {
+        o.push("costUSD", cost_raw)
+    } else { o.push("costUSD", .Null) }
+    match sul_field(raw, "updatedAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => if std.f64.is_finite(v) { o.push("updatedAt", .Number { value: number }) } else { o.push("updatedAt", .Null) },
+            .None => o.push("updatedAt", .Null)
+        },
+        _ => o.push("updatedAt", .Null)
+    }
+    if invalid_fields.len() > 0 {
+        let arr: Vec<std.json.Value> = []
+        for i in 0..invalid_fields.len() { arr.push(.Str { value: invalid_fields[i].clone() }) }
+        o.push("invalidFields", sul_array_value(arr))
+    }
+    .Some(std.json.encode<std.json.Value>(o.finish()))
+}
+
+pub fn settings_usage_legacy_hold_value(document: std.json.Value) -> Option<str> {
+    let key = match sul_string(document, "key") { .Some(v) => v, .None => { return .None } }
+    let value = sul_field(document, "value") ?? .Null
+    let conversation_id = match sul_string(document, "conversationID") { .Some(v) => v, .None => { return .None } }
+    let actual_reserved = match sul_field(document, "actualReserved") { .Some(.Bool { value }) => value, _ => false }
+    let actual_date: Option<str> = match sul_field(document, "actualDate") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None
+    }
+    let raw_date = sul_field(value, "date") ?? .Null
+    let legacy_date: Option<str> = if sul_stored_date_value(raw_date) {
+        match raw_date { .Str { value } => .Some(value), _ => .None }
+    } else if key.len() >= 25 && key[0..6] == "usage:" && key[16..25] == ":reserve:" &&
+        key.byte(10) == '-' && key.byte(13) == '-' {
+        let candidate = key[6..16].clone()
+        let mut_date_valid = sul_stored_date_text(candidate)
+        let digits: [u64; 8] = [6, 7, 8, 9, 11, 12, 14, 15]
+        for i in 0..8u64 {
+            let c = key.byte(digits[i])
+            if c < '0' || c > '9' { mut_date_valid = false }
+        }
+        if mut_date_valid { .Some(candidate) } else if actual_reserved { actual_date } else { .None }
+    } else if actual_reserved { actual_date } else { .None }
+
+    let cost_raw = sul_field(value, "costUSD") ?? .Null
+    let invalid_fields: Vec<str> = []
+    if legacy_date is .None { invalid_fields.push("date") }
+    if !sul_valid_amount_value(cost_raw) { invalid_fields.push("costUSD") }
+
+    let o = std.json.object()
+    o.push("key", .Str { value: key })
+    o.push("kind", .Str { value: "legacy-reservation" })
+    o.push("conversationID", .Str { value: conversation_id })
+    match sul_field(value, "reservationID") {
+        .Some(.Str { value }) => o.push("reservationID", .Str { value }),
+        _ => o.push("reservationID", .Null)
+    }
+    match legacy_date {
+        .Some(v) => o.push("date", .Str { value: v }),
+        .None => o.push("date", .Null)
+    }
+    if sul_valid_amount_value(cost_raw) {
+        o.push("costUSD", cost_raw)
+    } else { o.push("costUSD", .Null) }
+    let reserved = match sul_field(value, "reserved") { .Some(.Bool { value: true }) => true, _ => false }
+    o.push("reserved", .Bool { value: reserved })
+    match sul_field(value, "updatedAt") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => if std.f64.is_finite(v) { o.push("updatedAt", .Number { value: number }) } else { o.push("updatedAt", .Null) },
+            .None => o.push("updatedAt", .Null)
+        },
+        _ => o.push("updatedAt", .Null)
+    }
+    if invalid_fields.len() > 0 {
+        let arr: Vec<std.json.Value> = []
+        for i in 0..invalid_fields.len() { arr.push(.Str { value: invalid_fields[i].clone() }) }
+        o.push("invalidFields", sul_array_value(arr))
+    }
+    .Some(std.json.encode<std.json.Value>(o.finish()))
+}
+
+pub fn settings_usage_snapshot_rows_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_snapshot_rows_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_new_hold_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_new_hold_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn settings_usage_legacy_hold_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match settings_usage_legacy_hold_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("settings_usage_snapshot_rows")
+pub fn wasm_settings_usage_snapshot_rows(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_snapshot_rows_abi(input, mut out)
+}
+
+@export("settings_usage_new_hold")
+pub fn wasm_settings_usage_new_hold(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_new_hold_abi(input, mut out)
+}
+
+@export("settings_usage_legacy_hold")
+pub fn wasm_settings_usage_legacy_hold(input: [u8], mut out: [u8]) -> i32 {
+    settings_usage_legacy_hold_abi(input, mut out)
 }

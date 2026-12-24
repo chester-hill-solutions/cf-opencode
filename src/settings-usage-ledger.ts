@@ -145,9 +145,16 @@ export async function readUsageCutoverSnapshot(
 ): Promise<UsageCutoverSnapshot> {
   const cutoffDate = new Date(now - SETTINGS_USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10)
   const allUsage = await boundedList<UsageRow>(transaction, "usage:")
-  const rows = snapshotRows(allUsage, conversationID, cutoffDate)
-  const blockers = rows.flatMap(row => row.sourced === true ? [] : invalidAmounts(row))
-  const legacyRows = rows.filter(row => row.sourced !== true && positiveUsage(row))
+  const snapshot = backend.settingsUsageSnapshotRows<{
+    rows: UsageCutoverRow[]
+    blockers: UsageCutoverBlocker[]
+    legacyRows: UsageCutoverRow[]
+  }>({
+    conversationID,
+    cutoffDate,
+    rows: [...allUsage].map(([key, row]) => ({ key, row })),
+  })
+  const { rows, blockers, legacyRows } = snapshot
   const [holds, receipt, retirement] = await Promise.all([
     cutoverHolds(transaction, allUsage, conversationID),
     transaction.get<UsageCutoverReceipt>(usageCutoverReceiptKey(conversationID)),
@@ -179,48 +186,6 @@ export async function readUsageCutoverSnapshot(
   }
 }
 
-function snapshotRows(allUsage: Map<string, UsageRow>, conversationID: string, cutoffDate: string): UsageCutoverRow[] {
-  const rows: UsageCutoverRow[] = []
-  for (const [key, row] of allUsage) {
-    const snapshotRow = usageSnapshotRow(key, row, conversationID, cutoffDate)
-    if (snapshotRow) rows.push(snapshotRow)
-  }
-  return rows.sort((a, b) => a.date.localeCompare(b.date))
-}
-
-function usageSnapshotRow(
-  key: string,
-  row: UsageRow,
-  conversationID: string,
-  cutoffDate: string,
-): UsageCutoverRow | undefined {
-  const parsed = usageActualKey(key)
-  if (!parsed || !snapshotRowMatches({ key, row, parsed, conversationID, cutoffDate })) return undefined
-  return makeUsageSnapshotRow(parsed.date, row)
-}
-
-function snapshotRowMatches(input: {
-  key: string; row: UsageRow; parsed: { date: string; conversationID: string }
-  conversationID: string; cutoffDate: string
-}): boolean {
-  const { key, row, parsed, conversationID, cutoffDate } = input
-  return parsed.conversationID === conversationID && parsed.date >= cutoffDate &&
-    legacyUsageReservationOwner(key) === undefined && row?.reserved !== true
-}
-
-function makeUsageSnapshotRow(date: string, row: UsageRow): UsageCutoverRow {
-  return {
-    date,
-    costUSD: row.costUSD === undefined ? 0 : row.costUSD,
-    input: row.input === undefined ? 0 : row.input,
-    output: row.output === undefined ? 0 : row.output,
-    ...(row.sourced === true ? { sourced: true } : {}),
-    ...(row.legacyOpening ? { legacyOpening: row.legacyOpening } : {}),
-    ...(row.cutoverID ? { cutoverID: row.cutoverID } : {}),
-    ...(typeof row.updatedAt === "number" ? { updatedAt: row.updatedAt } : {}),
-  }
-}
-
 async function boundedList<T>(transaction: SettingsReservationTransaction, prefix: string): Promise<Map<string, T>> {
   let entries: Map<string, T>
   try { entries = await transaction.list<T>({ prefix, limit: SNAPSHOT_LIST_LIMIT }) }
@@ -232,15 +197,6 @@ async function boundedList<T>(transaction: SettingsReservationTransaction, prefi
   return entries
 }
 
-function invalidAmounts(row: UsageCutoverRow): UsageCutoverBlocker[] {
-  const invalidFields = (["costUSD", "input", "output"] as const).filter(field => !validAmount(row[field]))
-  return invalidFields.length ? [{ date: row.date, invalidFields }] : []
-}
-
-function positiveUsage(row: UsageCutoverRow): boolean {
-  return [row.costUSD, row.input, row.output].some(amount => typeof amount === "number" && Number.isFinite(amount) && amount > 0)
-}
-
 async function cutoverHolds(
   transaction: SettingsReservationTransaction,
   allUsage: Map<string, UsageRow>,
@@ -248,78 +204,20 @@ async function cutoverHolds(
 ): Promise<UsageCutoverHold[]> {
   const holds: UsageCutoverHold[] = []
   const newHold = await transaction.get<UsageHoldRecord>(`reservation:${conversationID}`)
-  if (newHold) holds.push(newReservationHold(newHold, conversationID))
+  if (newHold) {
+    holds.push(backend.settingsUsageNewHold<UsageCutoverHold>({ newHold, conversationID }))
+  }
   for (const [key, value] of allUsage) {
     const legacyOwner = legacyUsageReservationOwner(key)
     const actual = usageActualKey(key)
     const actualReserved = legacyOwner === undefined && actual?.conversationID === conversationID && value?.reserved === true
     if (legacyOwner !== conversationID && !actualReserved) continue
-    holds.push(legacyReservationHold({ key, value, conversationID, actualReserved, actualDate: actual?.date }))
+    holds.push(backend.settingsUsageLegacyHold<UsageCutoverHold>({
+      key, value, conversationID, actualReserved, actualDate: actual?.date,
+    }))
   }
   holds.sort((a, b) => a.key.localeCompare(b.key))
   return holds
-}
-
-function newReservationHold(newHold: UsageHoldRecord, conversationID: string): UsageCutoverHold {
-  const invalidFields = invalidReservationHoldFields(newHold, conversationID)
-  return {
-    key: `reservation:${conversationID}`, kind: "reservation",
-    conversationID: typeof newHold.conversationID === "string" ? newHold.conversationID : null,
-    reservationID: typeof newHold.reservationID === "string" ? newHold.reservationID : null,
-    date: isStoredUsageDate(newHold.date) ? newHold.date : null,
-    costUSD: validAmount(newHold.costUSD) ? newHold.costUSD : null,
-    updatedAt: typeof newHold.updatedAt === "number" && Number.isFinite(newHold.updatedAt) ? newHold.updatedAt : null,
-    ...(invalidFields.length ? { invalidFields } : {}),
-  }
-}
-
-function invalidReservationHoldFields(newHold: UsageHoldRecord, conversationID: string): string[] {
-  return [
-    ...(newHold.conversationID !== conversationID ? ["conversationID"] : []),
-    ...(!boundedID(newHold.reservationID) ? ["reservationID"] : []),
-    ...(!isStoredUsageDate(newHold.date) ? ["date"] : []),
-    ...(!validAmount(newHold.costUSD) ? ["costUSD"] : []),
-  ]
-}
-
-function legacyReservationHold(input: {
-  key: string; value: UsageRow; conversationID: string; actualReserved: boolean; actualDate?: string
-}): UsageCutoverHold {
-  const { key, value, conversationID, actualReserved, actualDate } = input
-  const legacyDate = legacyHoldDate(key, value, actualReserved, actualDate)
-  const invalidFields = legacyHoldInvalidFields(value, legacyDate)
-  return {
-    key, kind: "legacy-reservation", conversationID,
-    reservationID: holdReservationID(value),
-    date: legacyDate,
-    costUSD: holdCost(value),
-    reserved: value?.reserved === true,
-    updatedAt: holdUpdatedAt(value),
-    ...(invalidFields.length ? { invalidFields } : {}),
-  }
-}
-
-function legacyHoldDate(key: string, value: UsageRow, actualReserved: boolean, actualDate?: string): string | null {
-  if (isStoredUsageDate(value?.date)) return value.date
-  const matchDate = /^usage:(\d{4}-\d{2}-\d{2}):reserve:/.exec(key)?.[1]
-  if (isStoredUsageDate(matchDate)) return matchDate
-  return actualReserved ? actualDate ?? null : null
-}
-
-function legacyHoldInvalidFields(value: UsageRow, date: string | null): string[] {
-  return [...(date === null ? ["date"] : []), ...(!validAmount(value?.costUSD) ? ["costUSD"] : [])]
-}
-
-function holdReservationID(value: UsageRow): string | null {
-  return typeof value?.reservationID === "string" ? value.reservationID : null
-}
-
-function holdCost(value: UsageRow): number | null {
-  return validAmount(value?.costUSD) ? value.costUSD : null
-}
-
-function holdUpdatedAt(value: UsageRow): number | null {
-  return typeof value?.updatedAt === "number" && Number.isFinite(value.updatedAt) ? value.updatedAt : null
 }
 
 /** Portable POST /usage and GET /usage/cutover routes used by both Settings hosts. */

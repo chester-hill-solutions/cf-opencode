@@ -166,7 +166,7 @@ listed decisions are resolved inside Blood.
 | `src/objective-authority.ts` | `objective_authority.blood` | identity/grant/narrowing reason ordering, budget headroom and final decision projection | zod validation, live branch slot recomputation and contract fingerprint hashing |
 | `src/agent-name-quota.ts` | `agent_name_quota.blood` | quota view/reset projection and mutation decisions (version, approval/outage, daily limit, next state) | zod schemas, Request parsing, DO transaction/storage and Responses |
 | `src/conversation/scheduler.ts` | `conversation_scheduler.blood` | bounded failure-reason table, retry eligibility, owned-work and observation predicates | lifecycle/storage orchestration, clocks, logging/telemetry and error message extraction |
-| `src/settings-usage-ledger.ts` | `settings_usage_ledger.blood` | usage-date validation, high-water/aggregate/coverage math, source keys, receipt/coverage/update conflict rules and amount predicates | storage transactions, bounded list scans, hashing, Zod/Response glue and cutover snapshot assembly |
+| `src/settings-usage-ledger.ts` | `settings_usage_ledger.blood` | usage-date validation, high-water/aggregate/coverage math, source keys, receipt/coverage/update conflict rules, amount predicates and cutover snapshot rows/blockers/legacy rows/hold assembly | storage transactions, bounded list scans, hashing, Zod/Response glue and snapshot ID canonicalization |
 | `src/objective-mailbox.ts` | `objective_mailbox.blood` | receipt classification, access clock/expiry decisions, accept/deliver/incorporate state transitions and conflict ordering | zod schemas, scope equality, digest hashing, authorizer calls and DO transactions |
 | `src/conversation/usage.ts` | `conversation_usage.blood` | execution terminal classification, replay plan/cursor math and terminal proof fencing | OpenCode log streaming, store persistence, settings ledger HTTP, hashing and error classes |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
@@ -216,11 +216,12 @@ transports. Relative to the open tickets:
   share one implementation across clients and hosts; hosted isolation still
   requires brokering credentials and removing strict-mode fallbacks.
 - **#459 / #695 / #802 / #458 / #487 / #803** — usage-ledger conflict/aggregation
-  rules, conversation-usage replay decisions, objective mailbox operations,
-  agent-name quota, scheduler job/observation policy, provider request
-  normalization and reply/stream construction now run in Blood alongside
-  accounting and reservations; the next ticket-aligned pure module is the
-  remaining ledger cutover snapshot assembly.
+  rules, conversation-usage replay decisions, ledger cutover snapshot
+  assembly, objective mailbox operations, agent-name quota, scheduler
+  job/observation policy, provider request normalization and reply/stream
+  construction now run in Blood alongside accounting and reservations; the next
+  ticket-aligned pure module is the remaining conversation session lifecycle
+  decisions.
 
 ## Build and test
 
@@ -246,8 +247,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4415340 bytes -> blood/backend/aboiteau_backend.wasm (sha256 21e9b96b95a3333ba59e04320b2c635079e5d20584bb33b9faf3ffe9067604a7)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=559 executed=6 passed=559 failed=0 skipped=0 refused=0 cached=553` (exit 0)
+- `bun run build:blood` — `built 4471688 bytes -> blood/backend/aboiteau_backend.wasm (sha256 52c3110dd2d1c821846881e3c70c09c82b2a37aeb03beee41d28677836f9e0da)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=561 executed=7 passed=561 failed=0 skipped=0 refused=0 cached=554` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -257,7 +258,7 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
 Blood backend totals: 104 domain modules, 166 `.blood` sources, 61 `*_tests.blood` suites,
-444 `@export` wrappers, 559 Blood tests and 55,430 lines of Blood.
+447 `@export` wrappers, 561 Blood tests and 55,765 lines of Blood.
 
 ## Performance
 
@@ -649,10 +650,25 @@ iterations):
 All replay decisions stay below 0.025 ms; the class still owns network/log
 iteration, storage patches, report requests and error classes.
 
+### Wave added on 2026-12-24 (ledger cutover snapshot assembly)
+
+Warmed same-process comparison against the original TypeScript from
+`git archive HEAD` using an identical mock transaction and fixed clock; the
+returned snapshot (rows, blockers, legacy rows, holds and snapshot ID) matched
+exactly.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `readUsageCutoverSnapshot` | 50.282 us | 55.739 us | 1.11x |
+
+Row filtering/normalization, blocker and legacy-row projection, and reservation
+hold validation/assembly now run in Blood; storage scans, canonical snapshot
+hash input and SHA-256 stay in TypeScript.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,415,340 bytes raw, 1,439,092 bytes gzip.
-- Fresh-process import + instantiation: about 40 ms warm (5 runs; 39–42 ms after a 78 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,471,688 bytes raw, 1,460,818 bytes gzip.
+- Fresh-process import + instantiation: about 40 ms warm (5 runs; 39–42 ms after a 79 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

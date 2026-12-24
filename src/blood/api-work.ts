@@ -682,6 +682,21 @@ export const workBackend = {
       wasm.settings_usage_positive_amounts(p, l, o, ol), jsonForBlood(value ?? null))
     return JSON.parse(raw) as boolean
   },
+  settingsUsageSnapshotRows<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_snapshot_rows(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageNewHold<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_new_hold(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  settingsUsageLegacyHold<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.settings_usage_legacy_hold(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
   objectiveMailboxReceipt<T>(scope: unknown, entry: unknown): T {
     const raw = callText((p, l, o, ol) =>
       wasm.objective_mailbox_receipt(p, l, o, ol), jsonForBlood({ scope, entry }))

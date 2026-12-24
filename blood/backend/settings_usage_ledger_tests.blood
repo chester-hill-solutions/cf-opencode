@@ -24,6 +24,9 @@ priv fn sul_out(kind: str, input: str) -> str {
     else if kind == "aggregate" { settings_usage_aggregate_abi(std.bytes.of_str(input), mut out) }
     else if kind == "totals" { settings_usage_valid_totals_abi(std.bytes.of_str(input), mut out) }
     else if kind == "positive" { settings_usage_positive_amounts_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "snapshot" { settings_usage_snapshot_rows_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "newhold" { settings_usage_new_hold_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacyhold" { settings_usage_legacy_hold_abi(std.bytes.of_str(input), mut out) }
     else { return "UNKNOWN" }
     if n < 0 { return "REFUSED:${n}" }
     std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
@@ -69,4 +72,31 @@ test "settings_usage_ledger coverage subtraction, aggregate math and finite tota
     assert sul_out("totals", r#"{"costUSD":0.1,"input":1}"#) == "false"
     assert sul_out("positive", r#"{"costUSD":0,"input":0.5,"output":0}"#) == "true"
     assert sul_out("positive", r#"{"costUSD":0,"input":0,"output":0}"#) == "false"
+}
+
+test "settings_usage_ledger snapshot rows, blockers and legacy rows" {
+    let input = r#"{"conversationID":"c","cutoffDate":"2026-12-01","rows":[{"key":"usage:2026-12-24:c","row":{"costUSD":1,"input":2,"output":3,"sourced":true,"cutoverID":"cut","updatedAt":5}},{"key":"usage:2026-12-23:c","row":{"costUSD":0,"input":0,"output":0.5,"legacyOpening":{"costUSD":0.1}}},{"key":"usage:2026-12-24:c","row":{"costUSD":-1,"input":0,"output":0}},{"key":"usage:2026-12-24:reserve:c","row":{"costUSD":9,"input":9,"output":9}},{"key":"usage:2026-12-24:c","row":{"costUSD":1,"input":1,"output":1,"reserved":true}},{"key":"usage:2026-11-30:c","row":{"costUSD":1,"input":1,"output":1}},{"key":"usage:2026-12-24:other","row":{"costUSD":1,"input":1,"output":1}}]}"#
+    let result = sul_out("snapshot", input)
+    let parsed = sulv(result)
+    assert json_get(parsed, "rows") is .Some(_)
+    assert result.contains("\"date\":\"2026-12-23\",\"costUSD\":0,\"input\":0,\"output\":0.5,\"legacyOpening\":{\"costUSD\":0.1}")
+    assert result.contains("\"date\":\"2026-12-24\",\"costUSD\":1,\"input\":2,\"output\":3,\"sourced\":true,\"cutoverID\":\"cut\",\"updatedAt\":5")
+    assert result.contains("\"blockers\":[{\"date\":\"2026-12-24\",\"invalidFields\":[\"costUSD\"]}]")
+    assert result.contains("\"legacyRows\":[{\"date\":\"2026-12-23\",\"costUSD\":0,\"input\":0,\"output\":0.5,\"legacyOpening\":{\"costUSD\":0.1}}]")
+    assert !result.contains("reserve:")
+    assert !result.contains("2026-11-30")
+    assert !result.contains("other")
+}
+
+test "settings_usage_ledger assembles reservation holds" {
+    let fresh = sul_out("newhold", r#"{"conversationID":"c","newHold":{"conversationID":"c","reservationID":"r1","date":"2026-12-24","costUSD":1.5,"updatedAt":10}}"#)
+    assert fresh == r#"{"key":"reservation:c","kind":"reservation","conversationID":"c","reservationID":"r1","date":"2026-12-24","costUSD":1.5,"updatedAt":10}"#
+    let invalid = sul_out("newhold", r#"{"conversationID":"c","newHold":{"conversationID":"x","reservationID":" ","date":"2026-02-30","costUSD":-1}}"#)
+    assert invalid.contains(r#""conversationID":"x","reservationID":" ","date":null,"costUSD":null,"updatedAt":null,"invalidFields":["conversationID","reservationID","date","costUSD"]"#)
+    let legacy = sul_out("legacyhold", r#"{"key":"usage:2026-12-24:reserve:c","value":{"costUSD":2,"reserved":true,"updatedAt":7},"conversationID":"c","actualReserved":false}"#)
+    assert legacy == r#"{"key":"usage:2026-12-24:reserve:c","kind":"legacy-reservation","conversationID":"c","reservationID":null,"date":"2026-12-24","costUSD":2,"reserved":true,"updatedAt":7}"#
+    let fallback = sul_out("legacyhold", r#"{"key":"reservation:c","value":{"date":"2026-12-23","costUSD":0.5},"conversationID":"c","actualReserved":true,"actualDate":"2026-12-23"}"#)
+    assert fallback.contains(r#""date":"2026-12-23","costUSD":0.5,"reserved":false"#)
+    let missing = sul_out("legacyhold", r#"{"key":"reservation:c","value":{"costUSD":null},"conversationID":"c","actualReserved":false}"#)
+    assert missing.contains(r#""date":null,"costUSD":null,"reserved":false,"updatedAt":null,"invalidFields":["date","costUSD"]"#)
 }

@@ -439,6 +439,9 @@ export interface BloodExports {
   settings_usage_aggregate(input: number, length: number, out: number, outLength: number): number
   settings_usage_valid_totals(input: number, length: number, out: number, outLength: number): number
   settings_usage_positive_amounts(input: number, length: number, out: number, outLength: number): number
+  settings_usage_snapshot_rows(input: number, length: number, out: number, outLength: number): number
+  settings_usage_new_hold(input: number, length: number, out: number, outLength: number): number
+  settings_usage_legacy_hold(input: number, length: number, out: number, outLength: number): number
   objective_mailbox_receipt(input: number, length: number, out: number, outLength: number): number
   objective_mailbox_access(input: number, length: number, out: number, outLength: number): number
   objective_mailbox_accept(input: number, length: number, out: number, outLength: number): number
