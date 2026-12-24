@@ -1,0 +1,353 @@
+namespace aboiteau.backend
+
+// Tests for src/conversation/workspace-lifecycle.ts ported to
+// blood/backend/workspace_lifecycle.blood.
+
+priv fn wl_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { lc_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse_update" { lc_parse_update_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "update" { lc_update_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "profile_check" { lc_profile_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "new_profile" { lc_new_profile_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "profile_view" { lc_profile_view_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse_discard" { lc_parse_discard_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse_legacy" { lc_parse_legacy_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacy_intent" { lc_legacy_intent_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacy_check" { lc_legacy_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "canonical" { lc_canonical_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "record" { lc_record_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending_id" { lc_pending_id_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending_record" { lc_pending_record_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "get_plan" { lc_discard_get_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "previous" { lc_discard_previous_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "current" { lc_discard_current_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacy_present" { lc_discard_legacy_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "new_record" { lc_discard_record_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending" { lc_discard_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "before" { lc_before_cleanup_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "saved" { lc_saved_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "completion" { lc_discard_completion_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "alias_completion" { lc_alias_completion_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending_matches" { lc_pending_value_matches_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending_fence" { lc_pending_fence_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending_guard" { lc_discard_pending_guard_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "fetch_error" { lc_fetch_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacy_error" { lc_legacy_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { lc_route_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wl_profile(id: str, revision: f64, retention: str, name_json: str, status: str) -> str {
+    "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"profileID\":\"${id}\",\"revision\":${std.json.encode<f64>(revision)},\"retention\":\"${retention}\",\"name\":${name_json},\"status\":\"${status}\"}"
+}
+
+priv fn wl_discard(
+    request_id: str,
+    profile_id: str,
+    revision: f64,
+    status: str,
+    created_at: f64,
+    completed_json: str,
+) -> str {
+    "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"requestID\":\"${request_id}\",\"expectedProfileID\":\"${profile_id}\",\"expectedRevision\":${std.json.encode<f64>(revision)},\"status\":\"${status}\",\"createdAt\":${std.json.encode<f64>(created_at)},\"completedAt\":${completed_json}}"
+}
+
+priv fn wl_alias(
+    request_id: str,
+    canonical_id: str,
+    profile_id: str,
+    revision: f64,
+    status: str,
+    created_at: f64,
+    completed_json: str,
+) -> str {
+    "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"requestID\":\"${request_id}\",\"expectedProfileID\":\"${profile_id}\",\"expectedRevision\":${std.json.encode<f64>(revision)},\"status\":\"${status}\",\"createdAt\":${std.json.encode<f64>(created_at)},\"completedAt\":${completed_json},\"canonicalRequestID\":\"${canonical_id}\"}"
+}
+
+priv fn wl_id_a() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wl_id_b() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wl_id_c() -> str { "33333333-3333-4333-8333-333333333333" }
+
+test "workspace_lifecycle constants, new profiles, active check and status view" {
+    assert wl_out("constants", "") ==
+        r#"{"pendingKey":"workspaceLifecycle:pendingDiscard","legacyKey":"workspaceLifecycle:legacyCleanup"}"#
+    assert wl_out("new_profile", "{\"profileID\":\"${wl_id_a()}\"}") ==
+        wl_profile(wl_id_a(), 1.0, "persistent", "null", "active")
+    let active = wl_profile(wl_id_a(), 2.0, "disposable", "\"Draft\"", "active")
+    assert wl_out("profile_check", "{\"profile\":${active}}") == r#"{"ok":true,"code":"","status":0.0}"#
+    let discarding = wl_profile(wl_id_a(), 2.0, "disposable", "\"Draft\"", "discarding")
+    assert wl_out("profile_check", "{\"profile\":${discarding}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0}"#
+    assert wl_out("profile_view", "{\"profile\":${active},\"pending\":true}") ==
+        wl_profile(wl_id_a(), 2.0, "disposable", "\"Draft\"", "discarding")
+    assert wl_out("profile_view", "{\"profile\":${discarding},\"pending\":false}") == active
+}
+
+test "workspace_lifecycle profile update body validation rejects malformed fields" {
+    let base = "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0,\"retention\":\"disposable\""
+    assert wl_out("parse_update", "${base},\"name\":\"  Scratch  \"}") ==
+        r#"{"ok":true,"code":"","status":0.0,"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"disposable","keepName":false,"name":"Scratch"}"#
+    assert wl_out("parse_update", "${base},\"name\":null}") ==
+        r#"{"ok":true,"code":"","status":0.0,"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"disposable","keepName":false,"name":null}"#
+    assert wl_out("parse_update", "${base}}") ==
+        r#"{"ok":true,"code":"","status":0.0,"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"disposable","keepName":true,"name":null}"#
+    let invalid = r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"expectedProfileID":"","expectedRevision":0.0,"retention":"","keepName":true,"name":null}"#
+    assert wl_out("parse_update", "${base},\"name\":\"   \"}") == invalid
+    assert wl_out("parse_update", "${base},\"name\":\"${"a".repeat(81)}\"}") == invalid
+    assert wl_out("parse_update", "${base},\"name\":\"bad\\nname\"}") == invalid
+    assert wl_out("parse_update", "${base},\"name\":\"bad\\u0000name\"}") == invalid
+    assert wl_out("parse_update", "${base},\"name\":\"bad\\u007fname\"}") == invalid
+    assert wl_out("parse_update", "${base},\"name\":4}") == invalid
+    assert wl_out("parse_update", "${base},\"extra\":true}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"BAD\",\"expectedRevision\":2.0,\"retention\":\"disposable\"}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":0.0,\"retention\":\"disposable\"}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":1.5,\"retention\":\"disposable\"}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":\"2\",\"retention\":\"disposable\"}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0,\"retention\":\"forever\"}") == invalid
+    assert wl_out("parse_update", "{\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0}") == invalid
+    assert wl_out("parse_update", "[]") == invalid
+    assert wl_out("parse_update", "null") == invalid
+    assert wl_out("parse_update", "\"text\"") == invalid
+    // UTF-16 limit: 40 astral pairs = 80 units accepted, 41 pairs = 82 rejected.
+    assert wl_out("parse_update", "${base},\"name\":\"${"😀".repeat(40)}\"}") != invalid
+    assert wl_out("parse_update", "${base},\"name\":\"${"😀".repeat(41)}\"}") == invalid
+}
+
+test "workspace_lifecycle profile update decisions preserve conflict and unchanged ordering" {
+    let request = r#"{"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"disposable","keepName":false,"name":"Draft"}"#
+    let pending = wl_profile(wl_id_a(), 2.0, "persistent", "null", "active")
+    assert wl_out("update", "{\"request\":${request},\"pending\":true,\"current\":${pending}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_PENDING","status":409.0,"kind":"","workspace":{"schemaVersion":0.0,"profileID":"","revision":0.0,"retention":"","name":null,"status":""}}"#
+    let same = wl_profile(wl_id_a(), 7.0, "disposable", "\"Draft\"", "active")
+    assert wl_out("update", "{\"request\":${request},\"pending\":false,\"current\":${same}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"unchanged\",\"workspace\":${same}}"
+    let wrong_id = wl_profile(wl_id_b(), 2.0, "disposable", "\"Draft\"", "active")
+    assert wl_out("update", "{\"request\":${request},\"pending\":false,\"current\":${wrong_id}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_PROFILE_CONFLICT","status":409.0,"kind":"","workspace":{"schemaVersion":0.0,"profileID":"","revision":0.0,"retention":"","name":null,"status":""}}"#
+    let stale = wl_profile(wl_id_a(), 1.0, "persistent", "null", "active")
+    assert wl_out("update", "{\"request\":${request},\"pending\":false,\"current\":${stale}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_PROFILE_CONFLICT","status":409.0,"kind":"","workspace":{"schemaVersion":0.0,"profileID":"","revision":0.0,"retention":"","name":null,"status":""}}"#
+    assert wl_out("update", "{\"request\":${request},\"pending\":false,\"current\":${pending}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"updated\",\"workspace\":${wl_profile(wl_id_a(), 3.0, "disposable", "\"Draft\"", "active")}}"
+    let keep_request = r#"{"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"persistent","keepName":true,"name":null}"#
+    let named = wl_profile(wl_id_a(), 2.0, "disposable", "\"Draft\"", "active")
+    assert wl_out("update", "{\"request\":${keep_request},\"pending\":false,\"current\":${named}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"updated\",\"workspace\":${wl_profile(wl_id_a(), 3.0, "persistent", "\"Draft\"", "active")}}"
+    let clear_request = r#"{"expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0,"retention":"disposable","keepName":false,"name":null}"#
+    assert wl_out("update", "{\"request\":${clear_request},\"pending\":false,\"current\":${named}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"updated\",\"workspace\":${wl_profile(wl_id_a(), 3.0, "disposable", "null", "active")}}"
+    assert wl_out("update", "{bad") == "REFUSED:-2"
+}
+
+test "workspace_lifecycle discard request validation checks expected tuple before exact keys" {
+    assert wl_out("parse_discard", "{\"requestID\":\"${wl_id_c()}\",\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0}") ==
+        r#"{"ok":true,"code":"","status":0.0,"requestID":"33333333-3333-4333-8333-333333333333","expectedProfileID":"11111111-1111-4111-8111-111111111111","expectedRevision":2.0}"#
+    assert wl_out("parse_discard", "{\"requestID\":\"${wl_id_c()}\",\"expectedProfileID\":\"BAD\",\"expectedRevision\":2.0}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+    assert wl_out("parse_discard", "{\"requestID\":\"${wl_id_c()}\",\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":0.0}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+    assert wl_out("parse_discard", "{\"requestID\":\"${wl_id_c()}\",\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0,\"extra\":1}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_DISCARD","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+    assert wl_out("parse_discard", "{\"requestID\":\"${wl_id_c()}\",\"expectedProfileID\":\"${wl_id_a()}\"}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+    assert wl_out("parse_discard", "{\"requestID\":\"BAD\",\"expectedProfileID\":\"${wl_id_a()}\",\"expectedRevision\":2.0}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_DISCARD","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+    assert wl_out("parse_discard", "[]") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0}"#
+}
+
+test "workspace_lifecycle legacy cleanup schema validation and matching" {
+    let valid = "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"reset\",\"profileID\":\"${wl_id_a()}\",\"revision\":3.0}"
+    assert wl_out("parse_legacy", valid) ==
+        r#"{"ok":true,"code":"","status":0.0,"record":{"schemaVersion":1.0,"operation":"reset","profileID":"11111111-1111-4111-8111-111111111111","revision":3.0}}"#
+    assert wl_out("parse_legacy", "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"delete\",\"profileID\":\"${wl_id_a()}\",\"revision\":3.0}") ==
+        r#"{"ok":true,"code":"","status":0.0,"record":{"schemaVersion":1.0,"operation":"delete","profileID":"11111111-1111-4111-8111-111111111111","revision":3.0}}"#
+    assert wl_out("parse_legacy", "[]") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"record":{"schemaVersion":0.0,"operation":"","profileID":"","revision":0.0}}"#
+    assert wl_out("parse_legacy", "null") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_PROFILE","status":400.0,"record":{"schemaVersion":0.0,"operation":"","profileID":"","revision":0.0}}"#
+    let invalid = r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"record":{"schemaVersion":0.0,"operation":"","profileID":"","revision":0.0}}"#
+    assert wl_out("parse_legacy", "{\"schemaVersion\":2.0,\"operation\":\"reset\",\"profileID\":\"${wl_id_a()}\",\"revision\":3.0}") == invalid
+    assert wl_out("parse_legacy", "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"clear\",\"profileID\":\"${wl_id_a()}\",\"revision\":3.0}") == invalid
+    assert wl_out("parse_legacy", "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"reset\",\"profileID\":\"BAD\",\"revision\":3.0}") == invalid
+    assert wl_out("parse_legacy", "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"reset\",\"profileID\":\"${wl_id_a()}\",\"revision\":0.0}") == invalid
+    assert wl_out("parse_legacy", "{\"schemaVersion\":${std.json.encode<f64>(1.0)},\"operation\":\"reset\",\"profileID\":\"${wl_id_a()}\",\"revision\":3.0,\"extra\":true}") == invalid
+    let profile = wl_profile(wl_id_a(), 3.0, "disposable", "null", "active")
+    assert wl_out("legacy_intent", "{\"operation\":\"delete\",\"profile\":${profile}}") ==
+        r#"{"ok":true,"code":"","status":0.0,"record":{"schemaVersion":1.0,"operation":"delete","profileID":"11111111-1111-4111-8111-111111111111","revision":3.0}}"#
+    let record = r#"{"schemaVersion":1.0,"operation":"reset","profileID":"11111111-1111-4111-8111-111111111111","revision":3.0}"#
+    assert wl_out("legacy_check", "{\"operation\":\"reset\",\"profile\":${profile},\"record\":${record}}") == r#"{"ok":true,"code":"","status":0.0}"#
+    assert wl_out("legacy_check", "{\"operation\":\"delete\",\"profile\":${profile},\"record\":${record}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_CLEANUP_PENDING","status":409.0}"#
+    let other = wl_profile(wl_id_b(), 3.0, "disposable", "null", "active")
+    assert wl_out("legacy_check", "{\"operation\":\"reset\",\"profile\":${other},\"record\":${record}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_CLEANUP_PENDING","status":409.0}"#
+}
+
+test "workspace_lifecycle canonical, discard record and pending checks" {
+    let a = wl_id_a()
+    let b = wl_id_b()
+    let c = wl_id_c()
+    assert wl_out("canonical", "{\"id\":\"${a}\",\"hasAlias\":false,\"alias\":null}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"canonical\":\"${a}\"}"
+    let alias = wl_alias(a, b, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("canonical", "{\"id\":\"${a}\",\"hasAlias\":true,\"alias\":${alias}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"canonical\":\"${b}\"}"
+    let wrong_alias = wl_alias(c, b, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("canonical", "{\"id\":\"${a}\",\"hasAlias\":true,\"alias\":${wrong_alias}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"canonical":""}"#
+    let record = wl_discard(b, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("record", "{\"id\":\"${b}\",\"canonical\":\"${b}\",\"hasRecord\":false,\"record\":null,\"hasAlias\":false,\"alias\":null}") ==
+        r#"{"ok":true,"code":"","status":0.0,"present":false,"record":{"schemaVersion":1.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0,"status":"","createdAt":0.0,"completedAt":null}}"#
+    assert wl_out("record", "{\"id\":\"${b}\",\"canonical\":\"${b}\",\"hasRecord\":true,\"record\":${record},\"hasAlias\":false,\"alias\":null}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"present\":true,\"record\":${record}}"
+    let mismatched_record = wl_discard(a, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("record", "{\"id\":\"${b}\",\"canonical\":\"${b}\",\"hasRecord\":true,\"record\":${mismatched_record},\"hasAlias\":false,\"alias\":null}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"present":false,"record":{"schemaVersion":1.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0,"status":"","createdAt":0.0,"completedAt":null}}"#
+    let alias_pending = wl_alias(a, b, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("record", "{\"id\":\"${a}\",\"canonical\":\"${b}\",\"hasRecord\":true,\"record\":${record},\"hasAlias\":true,\"alias\":${alias_pending}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"present\":true,\"record\":${wl_discard(a, a, 1.0, "pending", 100.0, "null")}}"
+    let alias_bad = wl_alias(a, b, a, 2.0, "pending", 100.0, "null")
+    assert wl_out("record", "{\"id\":\"${a}\",\"canonical\":\"${b}\",\"hasRecord\":true,\"record\":${record},\"hasAlias\":true,\"alias\":${alias_bad}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"present":false,"record":{"schemaVersion":1.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0,"status":"","createdAt":0.0,"completedAt":null}}"#
+    assert wl_out("pending_id", "{\"present\":false,\"value\":null}") == r#"{"ok":true,"code":"","status":0.0,"candidate":false}"#
+    assert wl_out("pending_id", "{\"present\":true,\"value\":\"${a}\"}") == r#"{"ok":true,"code":"","status":0.0,"candidate":true}"#
+    assert wl_out("pending_id", "{\"present\":true,\"value\":\"BAD\"}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"candidate":false}"#
+    assert wl_out("pending_id", "{\"present\":true,\"value\":4}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"candidate":false}"#
+    assert wl_out("pending_record", "{\"present\":false,\"record\":null}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0}"#
+    assert wl_out("pending_record", "{\"present\":true,\"record\":${record}}") == r#"{"ok":true,"code":"","status":0.0}"#
+    let complete = wl_discard(b, a, 1.0, "complete", 100.0, "120.0")
+    assert wl_out("pending_record", "{\"present\":true,\"record\":${complete}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0}"#
+}
+
+test "workspace_lifecycle discard query, previous, current and legacy guards" {
+    let a = wl_id_a()
+    let c = wl_id_c()
+    assert wl_out("get_plan", "{\"queryPresent\":true,\"queryID\":\"${c}\",\"pendingPresent\":false,\"pendingValue\":null}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"hasSelection\":true,\"selection\":\"${c}\"}"
+    assert wl_out("get_plan", "{\"queryPresent\":true,\"queryID\":\"BAD\",\"pendingPresent\":false,\"pendingValue\":null}") ==
+        r#"{"ok":false,"code":"INVALID_WORKSPACE_DISCARD","status":400.0,"hasSelection":false,"selection":""}"#
+    assert wl_out("get_plan", "{\"queryPresent\":false,\"queryID\":\"\",\"pendingPresent\":true,\"pendingValue\":\"${c}\"}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"hasSelection\":true,\"selection\":\"${c}\"}"
+    assert wl_out("get_plan", "{\"queryPresent\":false,\"queryID\":\"\",\"pendingPresent\":false,\"pendingValue\":null}") ==
+        r#"{"ok":true,"code":"","status":0.0,"hasSelection":false,"selection":""}"#
+    assert wl_out("get_plan", "{\"queryPresent\":false,\"queryID\":\"\",\"pendingPresent\":true,\"pendingValue\":\"\"}") ==
+        r#"{"ok":true,"code":"","status":0.0,"hasSelection":false,"selection":""}"#
+    let request = "{\"requestID\":\"${c}\",\"expectedProfileID\":\"${a}\",\"expectedRevision\":2.0}"
+    assert wl_out("previous", "{\"request\":${request},\"hasPrevious\":false,\"previous\":null}") ==
+        r#"{"ok":true,"code":"","status":0.0,"kind":"continue","previous":null}"#
+    let prepared = wl_discard(c, a, 2.0, "prepared", 100.0, "null")
+    assert wl_out("previous", "{\"request\":${request},\"hasPrevious\":true,\"previous\":${prepared}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"continue\",\"previous\":${prepared}}"
+    let complete = wl_discard(c, a, 2.0, "complete", 100.0, "120.0")
+    assert wl_out("previous", "{\"request\":${request},\"hasPrevious\":true,\"previous\":${complete}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"complete\",\"previous\":${complete}}"
+    let conflicting = wl_discard(c, a, 1.0, "prepared", 100.0, "null")
+    assert wl_out("previous", "{\"request\":${request},\"hasPrevious\":true,\"previous\":${conflicting}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_REQUEST_CONFLICT","status":409.0,"kind":"","previous":null}"#
+    let disposable = wl_profile(a, 2.0, "disposable", "null", "active")
+    assert wl_out("current", "{\"request\":${request},\"current\":${disposable}}") == r#"{"ok":true,"code":"","status":0.0}"#
+    let persistent = wl_profile(a, 2.0, "persistent", "null", "active")
+    assert wl_out("current", "{\"request\":${request},\"current\":${persistent}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_CONFLICT","status":409.0}"#
+    let stale = wl_profile(a, 1.0, "disposable", "null", "active")
+    assert wl_out("current", "{\"request\":${request},\"current\":${stale}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_CONFLICT","status":409.0}"#
+    assert wl_out("legacy_present", "{\"present\":false}") == r#"{"ok":true,"code":"","status":0.0}"#
+    assert wl_out("legacy_present", "{\"present\":true}") ==
+        r#"{"ok":false,"code":"WORKSPACE_CLEANUP_PENDING","status":409.0}"#
+    assert wl_out("pending_guard", "{\"present\":false}") == r#"{"ok":true,"code":"","status":0.0}"#
+    assert wl_out("pending_guard", "{\"present\":true}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_PENDING","status":409.0}"#
+}
+
+test "workspace_lifecycle discard pending selection, before-cleanup plan and records" {
+    let a = wl_id_a()
+    let b = wl_id_b()
+    let c = wl_id_c()
+    let request = "{\"requestID\":\"${c}\",\"expectedProfileID\":\"${a}\",\"expectedRevision\":2.0}"
+    assert wl_out("new_record", "{\"requestID\":\"${c}\",\"expectedProfileID\":\"${a}\",\"expectedRevision\":2.0,\"status\":\"prepared\",\"createdAt\":100.0,\"completedAt\":null}") ==
+        wl_discard(c, a, 2.0, "prepared", 100.0, "null")
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":null,\"pendingRecordPresent\":false,\"pending\":null}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"canonicalID\":\"${c}\",\"pendingActive\":false}"
+    let pending_record = wl_discard(b, a, 2.0, "pending", 100.0, "null")
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":\"${b}\",\"pendingRecordPresent\":true,\"pending\":${pending_record}}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"canonicalID\":\"${b}\",\"pendingActive\":true}"
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":\"${b}\",\"pendingRecordPresent\":false,\"pending\":null}") ==
+        "{\"ok\":false,\"code\":\"WORKSPACE_DISCARD_PENDING_CHANGED\",\"status\":409.0,\"canonicalID\":\"${b}\",\"pendingActive\":true}"
+    let stale_pending = wl_discard(b, a, 1.0, "pending", 100.0, "null")
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":\"${b}\",\"pendingRecordPresent\":true,\"pending\":${stale_pending}}") ==
+        "{\"ok\":false,\"code\":\"WORKSPACE_DISCARD_PENDING_CHANGED\",\"status\":409.0,\"canonicalID\":\"${b}\",\"pendingActive\":true}"
+    let complete_pending = wl_discard(b, a, 2.0, "complete", 100.0, "120.0")
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":\"${b}\",\"pendingRecordPresent\":true,\"pending\":${complete_pending}}") ==
+        "{\"ok\":false,\"code\":\"WORKSPACE_DISCARD_PENDING_CHANGED\",\"status\":409.0,\"canonicalID\":\"${b}\",\"pendingActive\":true}"
+    assert wl_out("pending", "{\"request\":${request},\"pendingIDValue\":12,\"pendingRecordPresent\":false,\"pending\":null}") ==
+        r#"{"ok":false,"code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0,"canonicalID":"","pendingActive":false}"#
+    assert wl_out("before", "{\"requestID\":\"${c}\",\"pendingActive\":false,\"pending\":null,\"canonicalID\":\"${c}\",\"hasCanonicalOfRequest\":false,\"canonicalOfRequest\":\"\"}") ==
+        r#"{"ok":true,"code":"","status":0.0,"kind":"new","alias":null}"#
+    assert wl_out("before", "{\"requestID\":\"${b}\",\"pendingActive\":true,\"pending\":${pending_record},\"canonicalID\":\"${b}\",\"hasCanonicalOfRequest\":false,\"canonicalOfRequest\":\"\"}") ==
+        r#"{"ok":true,"code":"","status":0.0,"kind":"none","alias":null}"#
+    assert wl_out("before", "{\"requestID\":\"${c}\",\"pendingActive\":true,\"pending\":${pending_record},\"canonicalID\":\"${b}\",\"hasCanonicalOfRequest\":true,\"canonicalOfRequest\":\"${b}\"}") ==
+        r#"{"ok":true,"code":"","status":0.0,"kind":"none","alias":null}"#
+    let alias_expected = wl_alias(c, b, a, 2.0, "pending", 100.0, "null")
+    assert wl_out("before", "{\"requestID\":\"${c}\",\"pendingActive\":true,\"pending\":${pending_record},\"canonicalID\":\"${b}\",\"hasCanonicalOfRequest\":true,\"canonicalOfRequest\":\"${c}\"}") ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"kind\":\"alias\",\"alias\":${alias_expected}}"
+}
+
+test "workspace_lifecycle completion, alias completion and pending value fence" {
+    let a = wl_id_a()
+    let b = wl_id_b()
+    let c = wl_id_c()
+    let pending_record = wl_discard(b, a, 2.0, "pending", 100.0, "null")
+    assert wl_out("saved", "{\"present\":false,\"record\":null}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_PENDING_CHANGED","status":409.0}"#
+    let complete_record = wl_discard(b, a, 2.0, "complete", 100.0, "120.0")
+    assert wl_out("saved", "{\"present\":true,\"record\":${complete_record}}") ==
+        r#"{"ok":false,"code":"WORKSPACE_DISCARD_PENDING_CHANGED","status":409.0}"#
+    assert wl_out("saved", "{\"present\":true,\"record\":${pending_record}}") == r#"{"ok":true,"code":"","status":0.0}"#
+    let completion = wl_out("completion", "{\"saved\":${pending_record},\"requestID\":\"${c}\",\"completedAt\":200.0,\"profileID\":\"${a}\"}")
+    assert completion ==
+        "{\"ok\":true,\"code\":\"\",\"status\":0.0,\"complete\":${wl_discard(b, a, 2.0, "complete", 100.0, "200.0")},\"responseDiscard\":${wl_discard(c, a, 2.0, "complete", 100.0, "200.0")},\"successor\":${wl_profile(a, 1.0, "persistent", "null", "active")}}"
+    let alias = wl_alias(c, b, a, 2.0, "pending", 100.0, "null")
+    assert wl_out("alias_completion", "{\"alias\":${alias},\"canonicalID\":\"${b}\",\"completedAt\":200.0}") ==
+        "{\"updated\":true,\"alias\":${wl_alias(c, b, a, 2.0, "complete", 100.0, "200.0")}}"
+    assert wl_out("alias_completion", "{\"alias\":${alias},\"canonicalID\":\"${a}\",\"completedAt\":200.0}") ==
+        r#"{"updated":false,"alias":{"schemaVersion":1.0,"requestID":"","expectedProfileID":"","expectedRevision":0.0,"status":"","createdAt":0.0,"completedAt":null,"canonicalRequestID":""}}"#
+    assert wl_out("pending_matches", "{\"value\":\"${b}\",\"canonicalID\":\"${b}\"}") == "true"
+    assert wl_out("pending_matches", "{\"value\":\"${c}\",\"canonicalID\":\"${b}\"}") == "false"
+    assert wl_out("pending_matches", "{\"value\":null,\"canonicalID\":\"${b}\"}") == "false"
+    assert wl_out("pending_fence", "{\"value\":\"${b}\",\"canonicalID\":\"${b}\"}") == r#"{"ok":true,"code":"","status":0.0}"#
+    assert wl_out("pending_fence", "{\"value\":\"${c}\",\"canonicalID\":\"${b}\"}") == r#"{"ok":false,"code":"WORKSPACE_DISCARD_PENDING_CHANGED","status":409.0}"#
+}
+
+test "workspace_lifecycle routes and error response envelopes" {
+    assert wl_out("route", "{\"pathname\":\"/workspace/profile\",\"method\":\"GET\"}") ==
+        r#"{"kind":"profile_get","status":200.0,"message":"","allow":"","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/profile\",\"method\":\"PUT\"}") ==
+        r#"{"kind":"profile_put","status":200.0,"message":"","allow":"","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/profile\",\"method\":\"DELETE\"}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"GET, PUT","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/discard\",\"method\":\"GET\"}") ==
+        r#"{"kind":"discard_get","status":200.0,"message":"","allow":"","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/discard\",\"method\":\"POST\"}") ==
+        r#"{"kind":"discard_post","status":200.0,"message":"","allow":"","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/discard\",\"method\":\"PUT\"}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"GET, POST","jsonError":""}"#
+    assert wl_out("route", "{\"pathname\":\"/workspace/other\",\"method\":\"GET\"}") ==
+        r#"{"kind":"not_found","status":404.0,"message":"","allow":"","jsonError":"not found"}"#
+    assert wl_out("fetch_error", "{\"lifecycle\":true,\"code\":\"WORKSPACE_PROFILE_CONFLICT\",\"status\":409.0}") ==
+        r#"{"error":"Workspace lifecycle operation was refused or remains pending.","code":"WORKSPACE_PROFILE_CONFLICT","status":409.0}"#
+    assert wl_out("fetch_error", "{\"lifecycle\":false,\"code\":\"\",\"status\":0.0}") ==
+        r#"{"error":"Workspace lifecycle operation was refused or remains pending.","code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0}"#
+    assert wl_out("legacy_error", "{\"lifecycle\":true,\"code\":\"WORKSPACE_CLEANUP_PENDING\",\"status\":409.0}") ==
+        r#"{"error":"Workspace cleanup is pending or unavailable.","code":"WORKSPACE_CLEANUP_PENDING","status":409.0}"#
+    assert wl_out("legacy_error", "{\"lifecycle\":false,\"code\":\"\",\"status\":0.0}") ==
+        r#"{"error":"Workspace cleanup is pending or unavailable.","code":"WORKSPACE_LIFECYCLE_UNAVAILABLE","status":503.0}"#
+}

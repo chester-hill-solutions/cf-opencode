@@ -533,6 +533,36 @@ export interface BloodExports {
   native_check_grant_current_owner(input: number, length: number, out: number, outLength: number): number
   native_check_grant_revoke_target(input: number, length: number, out: number, outLength: number): number
   native_check_grant_revoke(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_constants(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_parse_update(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_update_decision(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_profile_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_new_profile(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_profile_view(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_parse_discard(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_parse_legacy(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_legacy_intent(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_legacy_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_canonical_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_record_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_pending_id_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_has_pending_record_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_get_plan(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_previous(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_current_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_legacy_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_record(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_pending(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_before_cleanup(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_saved_check(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_completion(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_alias_completion(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_pending_value_matches(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_pending_fence(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_discard_pending_guard(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_fetch_error(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_legacy_error(input: number, length: number, out: number, outLength: number): number
+  workspace_lifecycle_route(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport
