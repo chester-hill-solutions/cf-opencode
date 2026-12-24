@@ -28,6 +28,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turn-retry.ts` | Same-turn retry active/resume/gate/schedule/delivery decision methods |
 | `src/blood/api-conversation-turn-observation.ts` | Conversation turn-observation active/fresh/expectation, skip/busy/resume, stale/settlement/timeout, poll/cadence, branch and stop-observation methods |
 | `src/blood/api-budget-reservations.ts` | Conversation budget-reservation acquire plan/response/saved, dispatch plan/observation and release plan/response decision methods |
+| `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
@@ -197,6 +198,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/turn-retry.ts` | `turn_retry.blood` | active same-turn retry selection, resume/backoff/baseline decisions, retry eligibility gates (retryable failure, turnID present, cancellation ownership), schedule plans (attempt limit/exhausted suffix, after-message selection, attempt increment, reason, nextAttemptAt backoff, patch/job/counter/event/log fields), delivery prompt plans (missing session skip, prompt text, reservation metadata input) and success/failure patch plans (promptedAt, promptFailures, slow retry, attempt-limit error event) | store patches/getTurn lookup, runtime `withClient`/session prompt/startup metadata, delivery count/event, `jobs.schedule`, `logEvent`, clocks (`Date.now`), error message extraction/truncation and orchestration |
 | `src/conversation/turn-observation.ts` | `conversation_turn_observation.blood` (distinct from `src/turn-observation.ts` / `turn_observation.blood`) | active observation turn selection (phase/turnID/sessionID/turn state and session), fresh tool-activity predicate and observation-age cutoff extension, provider-outcome expectation (closedTurn, dispatched reservation, observed phases), payload staleness/fence/skip precedence, busy and resume-dispatched decisions, stale/settlement/timeout plans (duration log fields, running patch or idle advance, timeout report/count/log, pause message, finish failure), settled-outcome and pump/run-error branches, pending-retry backoff and streaming/settings poll cadence plans with settings fallback, and stop-observation current/requested/observedStop/settled projection | store/storage reads and writes, runtime upgrades/scheduler fences, admissions/runtime pump and deferred-stop calls, timers and clocks (`Date.now`), `logEvent`, counters, missing-session settlement and orchestration |
 | `src/conversation/budget-reservations.ts` | `budget_reservations.blood` | acquire already-dispatched projection, reserve request payload, 429 finite amount normalization and denial message/field ordering, 409 legacy/retired clear decision and error fallback, non-OK/unreadable messages, success reference validation (ok, reservation ID, YYYY-MM-DD grammar), save result and granted projection; dispatch date check and observation plan (poll offset, payload/reason/session); release date/ownership check, request payload, non-OK/unreadable skip and retirement response validation/clear decision | store/storage reads and writes, Settings fetch, `crypto.randomUUID`, clocks (`Date.now`), error message extraction, `WorkspaceRevisionBlocked` rethrow, `mutateConversation` and orchestration |
+| `src/conversation/accounting-cutover.ts` | `accounting_cutover.blood` | preview local blockers (session, non-idle phase, queued message, reservation), ledger blockers (unavailable, holds, ledger blockers, receipt), runtime proof validation (response ok, proof ok, policy id, non-empty generation, persistence bool), durable log state machine (unreadable rows, single sync marker, aggregateID, safe-integer/monotonic/missing watermark, row id/created/seq/owner validation, execution fence, started/terminal/step sequence tracking, finish without sync), inspect timing/execution/step/backward-cursor blockers and runtime/log status projection, ordered unique blocker list, canonical snapshot assembly with row projection/stable date sort and exact field order, plan response, preview 200/503 response plan, apply recovered/different receipt, blocked/changed plan, cutover request payload, response passthrough and 503 envelope | store/usage/runtime reads, log streaming, runtime port and `recordProof`, `verifyAccountingPolicy`, WebCrypto SHA-256/`TextEncoder`, admission/usage locks, settings fetch, clocks/timeouts, error message extraction and orchestration |
 
 ## What remains in TypeScript
 
@@ -253,9 +255,13 @@ transports. Relative to the open tickets:
   lifecycle profile/discard/legacy-cleanup decisions, workspace-sync
   route/status/manual/record decisions, turn-reply/queue/cancel/status/route/
   transfer-source decisions, same-turn retry decisions, conversation
-  turn-observation decisions and conversation budget-reservation
-  acquire/dispatch/release decisions now run in Blood alongside accounting and
-  reservations; the next ticket-aligned candidate is `accounting-cutover`,
+  turn-observation decisions, conversation budget-reservation
+  acquire/dispatch/release decisions and conversation accounting-cutover
+  preview/proof/log/inspection/snapshot/plan/apply decisions now run in Blood
+  alongside accounting and reservations; `recovery-actions` is already covered
+  by `recovery_actions.blood`. The next high-value ticket-aligned candidate is
+  `src/conversation/runtime-upgrades.ts` (pending/resume gates, pinned image
+  validation, preflight blockers, plan/request shapes and route outcomes),
   alongside the remaining conversation maintenance admission/replay and
   settings/usage route decisions.
 
@@ -283,18 +289,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 5798958 bytes -> blood/backend/aboiteau_backend.wasm (sha256 8c53db5b0a77a9d9d09675269d1b682f9fdc99f6af92dffb019f9c7eab012423)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=657 executed=6 passed=657 failed=0 skipped=0 refused=0 cached=651` (exit 0)
+- `bun run build:blood` — `built 5950203 bytes -> blood/backend/aboiteau_backend.wasm (sha256 694a477264b661f8fb630a2bb465399c5730aeb1e094ec46066228ea17c4b031)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=672 executed=7 passed=672 failed=0 skipped=0 refused=0 cached=665` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
-- `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
+- `bun run test:workers` — `161 test files passed, 1171 tests passed` in 223.42 s (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet, strict types, DRY, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 121 domain modules, 200 `.blood` sources, 78 `*_tests.blood` suites,
-621 `@export` wrappers, 657 Blood tests and 68,390 lines of Blood.
+Blood backend totals: 122 domain modules, 202 `.blood` sources, 79 `*_tests.blood` suites,
+632 `@export` wrappers, 672 Blood tests and 70,299 lines of Blood.
 
 ## Performance
 
@@ -1177,10 +1183,57 @@ WorkspaceRevisionBlocked handling, mutateConversation and orchestration stay in
 TypeScript. Acquire/release cross the boundary up to three times and
 markDispatched twice; the async paths remain under 15 us with mocked I/O.
 
+### Wave added on 2026-12-24 (conversation accounting cutover decisions)
+
+Warmed same-process comparison against the original TypeScript archived from
+`git archive HEAD` with identical mocked store, usage ledger, runtime port,
+proof/recordProof, runtime client log stream, Settings fetch and policy/config
+seams. A 73-scenario differential run (happy previews and preview responses,
+all local/ledger/inspect blockers, missing session skipping the client, ledger
+failure/holds/blockers/receipt truthiness, partial/null/falsy reservations,
+every proof failure and persistence flag, proof fetch/client/policy/session/log
+failures, timing/execution/step/backward-cursor combinations, marker-ahead and
+marker-without-rows watermarks, 26 malformed row/fence/sync/watermark/ordering
+log errors, mixed/null/missing date sorting, store failure 503, recovered/
+different/primitive receipts, blocked/changed plans, fixed/sequence ledger
+changes, forward requests, unreadable response bodies, Settings failure and
+ledger failure 503s) matched exactly: preview objects and SHA-256 planIDs,
+snapshot field order and hashes, blockers/order/uniqueness, host-call order,
+proof records, Settings request bodies, response statuses/bodies and error
+messages.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `previewData` (mocked I/O) | 104.80 us | 166.42 us | 1.59x |
+| `apply` forwarded (mocked I/O) | 80.10 us | 228.45 us | 2.85x |
+
+Direct warmed wasm timings (5,000 iterations):
+`accountingCutoverProofCheck` 6.524 us;
+`accountingCutoverLogRow` 8.659 us;
+`accountingCutoverLogFinish` 4.209 us;
+`accountingCutoverInspectDecide` 7.979 us;
+`accountingCutoverPreviewBuild` (2 rows) 37.086 us;
+`accountingCutoverPreviewPlan` 19.671 us;
+`accountingCutoverPreviewResponse` 1.303 us;
+`accountingCutoverApplyLedger` 1.873 us;
+`accountingCutoverApplyPlan` 21.050 us;
+`accountingCutoverApplyResponse` 2.197 us;
+`accountingCutoverErrorResponse` 0.992 us.
+
+Preview local/ledger blockers, runtime proof validation, the durable log state
+machine, session inspection blockers/status projection, ordered unique
+blockers, snapshot/row projection/sorting, plan and response shapes, apply
+receipt/plan decisions, cutover request payload, response passthrough and 503
+envelopes now run in Blood; store/usage/runtime reads, log streaming, proof
+fetch/verification/recordProof, WebCrypto SHA-256/`TextEncoder`, locks,
+clocks/timeouts, Settings fetch and orchestration stay in TypeScript. Preview
+crosses the boundary once per streamed row plus four fixed calls and apply
+crosses up to six, staying under 250 us with mocked I/O.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 5,798,958 bytes raw, 1,686,421 bytes gzip (sha256 `8c53db5b0a77a9d9d09675269d1b682f9fdc99f6af92dffb019f9c7eab012423`).
-- Fresh-process import + instantiation: about 59.0 ms warm (10 runs after a cold first run; 52.2–82.3 ms, median 59.0 ms; cold first run 63.9 ms).
+- `blood/backend/aboiteau_backend.wasm`: 5,950,203 bytes raw, 1,747,715 bytes gzip (sha256 `694a477264b661f8fb630a2bb465399c5730aeb1e094ec46066228ea17c4b031`).
+- Fresh-process import + instantiation: about 75.8 ms warm (10 runs after a cold first run; 64.7–125.5 ms, median 75.8 ms; cold first run 129.7 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

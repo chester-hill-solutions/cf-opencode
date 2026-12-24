@@ -1,0 +1,597 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/accounting_cutover.blood.
+
+priv fn act_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let n: i32 = if kind == "proof" { accounting_cutover_proof_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "logRow" { accounting_cutover_log_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "logFinish" { accounting_cutover_log_finish_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "inspect" { accounting_cutover_inspect_decide_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "build" { accounting_cutover_preview_build_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { accounting_cutover_preview_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "previewResponse" { accounting_cutover_preview_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyLedger" { accounting_cutover_apply_ledger_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyPlan" { accounting_cutover_apply_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "applyResponse" { accounting_cutover_apply_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorResponse" { accounting_cutover_error_response_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn act_value(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn act_string_field(document: std.json.Value, key: str) -> str {
+    match json_get(document, key) {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn act_bool_field(document: std.json.Value, key: str) -> bool {
+    match json_get(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn act_number_field(document: std.json.Value, key: str) -> f64 {
+    match json_get(document, key) {
+        .Some(.Number { value }) => number_as_f64(value) ?? -1.0,
+        _ => -1.0,
+    }
+}
+
+priv fn act_row(session_id: str, seq: str, row_type: str, data: str) -> str {
+    "{\"id\":\"evt-${seq}\",\"created\":1000,\"type\":\"${row_type}\",\"durable\":{\"aggregateID\":\"${session_id}\",\"seq\":${seq}},\"data\":${data}}"
+}
+
+priv fn act_row_input(session_id: str, state: str, row: str) -> str {
+    "{\"sessionID\":\"${session_id}\",\"state\":${state},\"row\":${row}}"
+}
+
+priv fn act_log(session_id: str, rows: str) -> str {
+    let state = "null"
+    let text = rows
+    let out = account_cutover_test_row_loop(session_id, state, text)
+    out
+}
+
+// Process a JSON array of rows through the log state machine, returning the
+// final raw row result or error envelope as text.
+priv fn account_cutover_test_row_loop(session_id: str, initial_state: str, rows_json: str) -> str {
+    let parsed = act_value(rows_json)
+    let items = match parsed {
+        .List { items } => items,
+        _ => return "NO_ROWS"
+    }
+    let state = initial_state.clone()
+    for i in 0..items.len() {
+        let row_json = std.json.encode<std.json.Value>(items[i].clone())
+        let input = act_row_input(session_id, state, row_json)
+        let result = act_out("logRow", input)
+        let result_value = act_value(result)
+        if !act_bool_field(result_value, "ok") { return result }
+        state = match json_get(result_value, "state") {
+            .Some(state_value) => std.json.encode<std.json.Value>(state_value),
+            .None => "null"
+        }
+    }
+    "{\"ok\":true,\"state\":${state}}"
+}
+
+test "accounting_cutover proof check validates refresh, policy, generation and persistence" {
+    assert act_out("proof", r#"{"responseOk":false,"proof":null}"#) ==
+        r#"{"ok":false,"error":"runtime proof could not be refreshed","generation":null,"recordPersistence":false}"#
+    assert act_out("proof", r#"{"responseOk":false,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) ==
+        r#"{"ok":false,"error":"runtime proof could not be refreshed","generation":null,"recordPersistence":false}"#
+    let unavailable = r#"{"ok":false,"error":"runtime generation proof is unavailable","generation":null,"recordPersistence":false}"#
+    assert act_out("proof", r#"{"responseOk":true}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":null}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":[]}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":false,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":"true","accountingPolicy":"foreground-usage-v1","opencodeGeneration":"g"}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"other","opencodeGeneration":"g"}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":""}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":5}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1"}}"#) == unavailable
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen-1"}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen-1","recordPersistence":false}"#
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen-1","eventPersistence":true}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen-1","recordPersistence":true}"#
+    assert act_out("proof", r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen-1","eventPersistence":"yes"}}"#) ==
+        r#"{"ok":true,"error":"","generation":"gen-1","recordPersistence":false}"#
+    assert act_out("proof", "{") == "REFUSED:-2"
+    assert act_out("proof", "[]") == "REFUSED:-2"
+    assert act_out("proof", r#"{"responseOk":true}"#) == unavailable
+    assert act_out("proof", r#"{"proof":null}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover log row rejects unreadable rows and validates the first event row" {
+    let unreadable = r#"{"ok":false,"error":"durable session log is unreadable"}"#
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null}"#) == unreadable
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":null}"#) == unreadable
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":false}"#) == unreadable
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":0}"#) == unreadable
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":""}"#) == unreadable
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":"text"}"#) == unreadable
+    // Arrays are objects in JavaScript and reach row validation instead.
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":[]}"#) ==
+        r#"{"ok":false,"error":"durable session log row is invalid"}"#
+    let valid = r#"{"ok":true,"state":{"latestSeq":1,"latestStartedSeq":1,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    assert act_out("logRow", "{\"sessionID\":\"ses\",\"state\":null,\"row\":${act_row("ses", "1", "session.execution.started", r#"{"sessionID":"ses"}"#)}}") == valid
+    // Fractional positive created timestamps are accepted; seq must be a safe integer.
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":{"id":"e","created":0.5,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}}"#) ==
+        r#"{"ok":true,"state":{"latestSeq":1,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    // A session.created row at sequence zero is rejected because seq must advance beyond the initial watermark.
+    assert act_out("logRow", "{\"sessionID\":\"ses\",\"state\":null,\"row\":${act_row("ses", "0", "session.created", r#"{"sessionID":"ses"}"#)}}") ==
+        r#"{"ok":false,"error":"durable session log row is invalid"}"#
+}
+
+test "accounting_cutover log row rejects malformed identity, timestamp, sequence and owner fields" {
+    let invalid = r#"{"ok":false,"error":"durable session log row is invalid"}"#
+    let base = r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#
+    assert act_out("logRow", "{\"sessionID\":\"ses\",\"state\":null,\"row\":${base}}") ==
+        r#"{"ok":true,"state":{"latestSeq":1,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    for bad in [
+        r#"{"created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":5,"created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":0,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":-1,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":"1000","type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":null,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":{"__aboiteauNonFiniteNumber__":true},"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":null,"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":[],"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses"},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1.5},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":9007199254740992},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":"1"},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"other","seq":1},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"seq":1},"data":{}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{"sessionID":"other"}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{"sessionID":null}}"#,
+        r#"{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":{"sessionID":5}}"#,
+    ] {
+        assert act_out("logRow", "{\"sessionID\":\"ses\",\"state\":null,\"row\":${bad}}") == invalid
+    }
+    // Non-object data is ignored rather than treated as a mismatched owner.
+    assert act_out("logRow", r#"{"sessionID":"ses","state":null,"row":{"id":"e","created":1000,"type":"x","durable":{"aggregateID":"ses","seq":1},"data":[]}}"#) ==
+        r#"{"ok":true,"state":{"latestSeq":1,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    // Sequence must advance strictly beyond the stored watermark.
+    let state = r#"{"latestSeq":3,"latestStartedSeq":3,"latestExecutionTerminalSeq":3,"latestStepSeq":3,"synced":false,"markerPresent":false,"markerSeq":0}"#
+    assert act_out("logRow", act_row_input("ses", state, act_row("ses", "3", "x", r#"{"sessionID":"ses"}"#))) == invalid
+    assert act_out("logRow", act_row_input("ses", state, act_row("ses", "2", "x", r#"{"sessionID":"ses"}"#))) == invalid
+}
+
+test "accounting_cutover log row enforces execution fences and tracks sequence classes" {
+    let fence = r#"{"ok":false,"error":"durable execution fence has no matching session id"}"#
+    for event_type in [
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    ] {
+        assert act_out("logRow", act_row_input("ses", "null", act_row("ses", "1", event_type, "{}"))) == fence
+        assert act_out("logRow", act_row_input("ses", "null", act_row("ses", "1", event_type, r#"{"sessionID":"other"}"#))) ==
+            r#"{"ok":false,"error":"durable session log row is invalid"}"#
+        let ok_row = act_row("ses", "1", event_type, r#"{"sessionID":"ses"}"#)
+        assert act_out("logRow", act_row_input("ses", "null", ok_row)) != fence
+    }
+    // Unknown types do not need a session identity in data.
+    assert act_out("logRow", act_row_input("ses", "null", act_row("ses", "1", "session.other", "{}"))) ==
+        r#"{"ok":true,"state":{"latestSeq":1,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    // Started advances only latestStartedSeq.
+    assert act_out("logRow", act_row_input("ses", r#"{"latestSeq":5,"latestStartedSeq":5,"latestExecutionTerminalSeq":5,"latestStepSeq":5,"synced":false,"markerPresent":false,"markerSeq":0}"#, act_row("ses", "6", "session.execution.started", r#"{"sessionID":"ses"}"#))) ==
+        r#"{"ok":true,"state":{"latestSeq":6,"latestStartedSeq":6,"latestExecutionTerminalSeq":5,"latestStepSeq":5,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    // Step terminal events advance only latestStepSeq.
+    for event_type in ["session.step.ended", "session.step.failed"] {
+        assert act_out("logRow", act_row_input("ses", r#"{"latestSeq":5,"latestStartedSeq":5,"latestExecutionTerminalSeq":5,"latestStepSeq":5,"synced":false,"markerPresent":false,"markerSeq":0}"#, act_row("ses", "6", event_type, r#"{"sessionID":"ses"}"#))) ==
+            r#"{"ok":true,"state":{"latestSeq":6,"latestStartedSeq":5,"latestExecutionTerminalSeq":5,"latestStepSeq":6,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    }
+    // Every execution terminal variant advances latestExecutionTerminalSeq.
+    for event_type in ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] {
+        assert act_out("logRow", act_row_input("ses", r#"{"latestSeq":5,"latestStartedSeq":5,"latestExecutionTerminalSeq":5,"latestStepSeq":5,"synced":false,"markerPresent":false,"markerSeq":0}"#, act_row("ses", "6", event_type, r#"{"sessionID":"ses"}"#))) ==
+            r#"{"ok":true,"state":{"latestSeq":6,"latestStartedSeq":5,"latestExecutionTerminalSeq":6,"latestStepSeq":5,"synced":false,"markerPresent":false,"markerSeq":0}}"#
+    }
+}
+
+test "accounting_cutover log row validates log.synced markers and watermarks" {
+    let sync_invalid = r#"{"ok":false,"error":"durable log sync marker is invalid"}"#
+    let watermark_invalid = r#"{"ok":false,"error":"durable log watermark is invalid"}"#
+    let watermark_missing = r#"{"ok":false,"error":"durable log watermark is missing"}"#
+    let rows_after = r#"{"ok":false,"error":"durable session log has rows after log.synced"}"#
+    let no_rows = r#"{"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":false,"markerPresent":false,"markerSeq":0}"#
+    let after_rows = r#"{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":false,"markerPresent":false,"markerSeq":0}"#
+    // Marker without seq is valid only before any rows have been observed.
+    assert act_out("logRow", act_row_input("ses", "null", r#"{"type":"log.synced","aggregateID":"ses"}"#)) ==
+        r#"{"ok":true,"state":{"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":true,"markerPresent":false,"markerSeq":0}}"#
+    assert act_out("logRow", act_row_input("ses", no_rows, r#"{"type":"log.synced","aggregateID":"ses"}"#)) ==
+        r#"{"ok":true,"state":{"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":true,"markerPresent":false,"markerSeq":0}}"#
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","aggregateID":"ses"}"#)) == watermark_missing
+    // Marker with seq must be a safe integer at or above the last row sequence.
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","aggregateID":"ses","seq":3}"#)) ==
+        r#"{"ok":true,"state":{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":true,"markerPresent":true,"markerSeq":3}}"#
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","aggregateID":"ses","seq":5}"#)) ==
+        r#"{"ok":true,"state":{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":true,"markerPresent":true,"markerSeq":5}}"#
+    assert act_out("logRow", act_row_input("ses", "null", r#"{"type":"log.synced","aggregateID":"ses","seq":0}"#)) ==
+        r#"{"ok":true,"state":{"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":true,"markerPresent":true,"markerSeq":0}}"#
+    for bad in [
+        r#"{"type":"log.synced","aggregateID":"ses","seq":2}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":-1}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":null}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":"3"}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":true}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":1.5}"#,
+        r#"{"type":"log.synced","aggregateID":"ses","seq":9007199254740992}"#,
+    ] {
+        assert act_out("logRow", act_row_input("ses", after_rows, bad)) == watermark_invalid
+    }
+    // Foreign, missing or duplicate markers are invalid.
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","aggregateID":"other","seq":3}"#)) == sync_invalid
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","seq":3}"#)) == sync_invalid
+    assert act_out("logRow", act_row_input("ses", after_rows, r#"{"type":"log.synced","aggregateID":5,"seq":3}"#)) == sync_invalid
+    let already_synced = r#"{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":true,"markerPresent":true,"markerSeq":3}"#
+    assert act_out("logRow", act_row_input("ses", already_synced, r#"{"type":"log.synced","aggregateID":"ses","seq":3}"#)) == sync_invalid
+    // Any row after log.synced is rejected before row validation.
+    assert act_out("logRow", act_row_input("ses", already_synced, act_row("ses", "4", "x", r#"{"sessionID":"ses"}"#))) == rows_after
+    assert act_out("logRow", act_row_input("ses", already_synced, "{}")) == rows_after
+    assert act_out("logRow", act_row_input("ses", already_synced, "[]")) == rows_after
+    // Finish requires a sync marker and uses it as the watermark when present.
+    assert act_out("logFinish", r#"{"state":null}"#) ==
+        r#"{"ok":false,"error":"durable session log ended without log.synced"}"#
+    assert act_out("logFinish", "{\"state\":${after_rows}}") ==
+        r#"{"ok":false,"error":"durable session log ended without log.synced"}"#
+    assert act_out("logFinish", "{\"state\":${already_synced}}") ==
+        r#"{"ok":true,"error":"","throughSeq":3,"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2}"#
+    let marker_without_rows = r#"{"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0,"synced":true,"markerPresent":false,"markerSeq":0}"#
+    assert act_out("logFinish", "{\"state\":${marker_without_rows}}") ==
+        r#"{"ok":true,"error":"","throughSeq":0,"latestSeq":0,"latestStartedSeq":0,"latestExecutionTerminalSeq":0,"latestStepSeq":0}"#
+    let marker_ahead = r#"{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":true,"markerPresent":true,"markerSeq":5}"#
+    assert act_out("logFinish", "{\"state\":${marker_ahead}}") ==
+        r#"{"ok":true,"error":"","throughSeq":5,"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2}"#
+}
+
+test "accounting_cutover log state machine streams rows through to finish" {
+    let rows = r#"[
+        {"id":"evt-1","created":1000,"type":"session.execution.started","durable":{"aggregateID":"ses","seq":1},"data":{"sessionID":"ses"}},
+        {"id":"evt-2","created":1000,"type":"session.step.ended","durable":{"aggregateID":"ses","seq":2},"data":{"sessionID":"ses","assistantMessageID":"m"}},
+        {"id":"evt-3","created":1000,"type":"session.execution.succeeded","durable":{"aggregateID":"ses","seq":3},"data":{"sessionID":"ses"}},
+        {"type":"log.synced","aggregateID":"ses","seq":3}
+    ]"#
+    let chained = act_log("ses", rows)
+    assert chained ==
+        r#"{"ok":true,"state":{"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"synced":true,"markerPresent":true,"markerSeq":3}}"#
+    let state_text = "{\"latestSeq\":3,\"latestStartedSeq\":1,\"latestExecutionTerminalSeq\":3,\"latestStepSeq\":2,\"synced\":true,\"markerPresent\":true,\"markerSeq\":3}"
+    assert act_out("logFinish", "{\"state\":${state_text}}") ==
+        r#"{"ok":true,"error":"","throughSeq":3,"latestSeq":3,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2}"#
+    // Streaming stops with the first error envelope.
+    let broken = r#"[
+        {"id":"evt-1","created":1000,"type":"session.execution.started","durable":{"aggregateID":"ses","seq":1},"data":{"sessionID":"ses"}},
+        {"id":"evt-2","created":1000,"type":"session.execution.started","durable":{"aggregateID":"ses","seq":2},"data":{}},
+        {"type":"log.synced","aggregateID":"ses","seq":2}
+    ]"#
+    assert act_log("ses", broken) ==
+        r#"{"ok":false,"error":"durable execution fence has no matching session id"}"#
+}
+
+test "accounting_cutover inspect decides timing, execution, step and cursor blockers in order" {
+    let log = r#"{"throughSeq":4,"latestSeq":4,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2}"#
+    let idle_time = r#"{"busy":100,"idle":200}"#
+    let input = "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":${log},\"runtimeGeneration\":\"gen-1\"}"
+    assert act_out("inspect", input) ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"gen-1","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":false,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":[]}"#
+    // timingBusy: busy present and idle not a number or busy > idle.
+    let busy_time = r#"{"busy":300,"idle":200}"#
+    let busy_out = act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${busy_time},\"log\":${log},\"runtimeGeneration\":\"gen-1\"}")
+    let busy_value = act_value(busy_out)
+    assert act_bool_field(busy_value, "timingBusy")
+    assert act_bool_field(json_get(busy_value, "runtimeStatus") ?? .Null, "timeBusy")
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"busy\":300},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":true,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":["provider_session_busy"]}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"busy\":100,\"idle\":\"200\"},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":true,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":["provider_session_busy"]}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"busy\":100,\"idle\":null},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":true,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":["provider_session_busy"]}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"busy\":100,\"idle\":100},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":false,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":[]}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"idle\":0},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":false,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":[]}"#
+    // String conversion follows JavaScript relational comparison for busy > idle.
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":{\"busy\":\"150\",\"idle\":100},\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":true,"executionBusy":false,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":["provider_session_busy"]}"#
+    // executionBusy and missingStepTerminal.
+    let started_log = r#"{"throughSeq":4,"latestSeq":4,"latestStartedSeq":5,"latestExecutionTerminalSeq":3,"latestStepSeq":2}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":${started_log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":5,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"latestSeq":4,"timingBusy":false,"executionBusy":true,"missingStepTerminal":false,"sessionExists":true,"latestStartedSeq":5,"latestExecutionTerminalSeq":3,"latestStepSeq":2,"blockers":["provider_session_busy"]}"#
+    let step_log = r#"{"throughSeq":4,"latestSeq":4,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":5}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":${step_log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":5},"throughSeq":4,"latestSeq":4,"timingBusy":false,"executionBusy":false,"missingStepTerminal":true,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":5,"blockers":["terminal_execution_missing_after_last_step"]}"#
+    // Backward local cursor blocks only for the same session with a greater seq.
+    let all_input = "{\"sessionID\":\"ses\",\"usageCursor\":{\"sessionID\":\"ses\",\"seq\":9},\"sessionTime\":{\"busy\":300,\"idle\":200},\"log\":${step_log},\"runtimeGeneration\":\"g\"}"
+    assert act_out("inspect", all_input) ==
+        r#"{"ok":true,"error":"","runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"g","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":5},"throughSeq":4,"latestSeq":4,"timingBusy":true,"executionBusy":false,"missingStepTerminal":true,"sessionExists":true,"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":5,"blockers":["provider_log_behind_local_cursor","provider_session_busy","terminal_execution_missing_after_last_step"]}"#
+    for cursor in [
+        r#"{"sessionID":"other","seq":9}"#,
+        r#"{"sessionID":"ses","seq":4}"#,
+        r#"{"sessionID":"ses","seq":3}"#,
+        r#"{"sessionID":"ses"}"#,
+        r#"{"seq":9}"#,
+        r#"null"#,
+        r#"[]"#,
+    ] {
+        let out = act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":${cursor},\"sessionTime\":${idle_time},\"log\":${log},\"runtimeGeneration\":\"g\"}")
+        let value = act_value(out)
+        let blockers = match json_get(value, "blockers") {
+            .Some(.List { items }) => items.len(),
+            _ => 99
+        }
+        assert blockers == 0
+    }
+    // Session time must be an object; malformed wrapper fields refuse.
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":null,\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":false,"error":"session time is unreadable"}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"log\":${log},\"runtimeGeneration\":\"g\"}") ==
+        r#"{"ok":false,"error":"session time is unreadable"}"#
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":${log}}") == "REFUSED:-2"
+    assert act_bool_field(act_value(act_out("inspect", "{\"sessionID\":\"ses\",\"sessionTime\":${idle_time},\"log\":${log},\"runtimeGeneration\":\"g\"}")), "ok")
+    assert act_out("inspect", "{\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":${log},\"runtimeGeneration\":\"g\"}") == "REFUSED:-2"
+    assert act_out("inspect", "{\"sessionID\":\"ses\",\"usageCursor\":null,\"sessionTime\":${idle_time},\"log\":null,\"runtimeGeneration\":\"g\"}") == "REFUSED:-2"
+}
+
+test "accounting_cutover preview build computes blockers, deduplicates and assembles the snapshot" {
+    let state = r#"{"sessionID":"ses","phase":"idle","queue":[],"usageCursor":null,"usageTerminal":null,"usageExecution":null}"#
+    let ledger = r#"{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"blockers":[],"receipt":null}"#
+    let input = "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${ledger}}"
+    let build = act_out("build", input)
+    assert build ==
+        r#"{"canApply":true,"blockers":[],"conversationID":"C1","sessionID":"ses","accountingPolicy":"foreground-usage-v1","opencodeGeneration":null,"throughSeq":null,"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"blockers":[],"receipt":null},"historicalUsageUnreconciled":true,"snapshotJSON":"{\"conversationID\":\"C1\",\"local\":{\"sessionID\":\"ses\",\"phase\":\"idle\",\"queue\":{\"depth\":0,\"head\":null},\"reservation\":null,\"usageCursor\":null,\"usageTerminal\":null,\"usageExecution\":null},\"runtime\":{\"policy\":\"foreground-usage-v1\",\"generation\":null,\"status\":null},\"log\":{\"throughSeq\":null,\"execution\":null},\"ledger\":{\"snapshotID\":\"snap\",\"rows\":[],\"legacyRows\":[],\"holds\":[],\"receipt\":null}}"}"#
+    // Missing session, non-idle phase, queued messages, reservation, ledger
+    // failure and inspect blockers keep order and uniqueness.
+    let busy_state = r#"{"phase":"running","queue":[{"id":"q1","source":"user","enqueuedAt":5,"attempts":0,"nextAttemptAt":null,"lastError":null}],"budgetReservation":{"reservationID":"r1","date":"2026-12-24","dispatched":true}}"#
+    let inspect = r#"{"runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"gen","sessionExists":true,"timeBusy":true},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"blockers":["provider_session_busy","provider_session_busy","terminal_execution_missing_after_last_step","provider_log_behind_local_cursor"]}"#
+    let combined = act_out("build", "{\"conversationID\":\"C1\",\"state\":${busy_state},\"ledgerAvailable\":false,\"ledger\":${ledger},\"runtimeGeneration\":\"gen\",\"inspect\":${inspect}}")
+    assert combined ==
+        r#"{"canApply":false,"blockers":["current_session_missing","conversation_not_idle","queued_message_present","budget_reservation_present","settings_ledger_unavailable","provider_session_busy","terminal_execution_missing_after_last_step","provider_log_behind_local_cursor"],"conversationID":"C1","sessionID":null,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen","throughSeq":4,"ledger":null,"historicalUsageUnreconciled":true,"snapshotJSON":"{\"conversationID\":\"C1\",\"local\":{\"sessionID\":null,\"phase\":\"running\",\"queue\":{\"depth\":1,\"head\":{\"id\":\"q1\",\"source\":\"user\",\"enqueuedAt\":5,\"attempts\":0,\"nextAttemptAt\":null,\"lastError\":null}},\"reservation\":{\"reservationID\":\"r1\",\"date\":\"2026-12-24\",\"dispatched\":true},\"usageCursor\":null,\"usageTerminal\":null,\"usageExecution\":null},\"runtime\":{\"policy\":\"foreground-usage-v1\",\"generation\":\"gen\",\"status\":{\"accountingPolicy\":\"foreground-usage-v1\",\"generation\":\"gen\",\"sessionExists\":true,\"timeBusy\":true}},\"log\":{\"throughSeq\":4,\"execution\":{\"latestStartedSeq\":1,\"latestExecutionTerminalSeq\":3,\"latestStepSeq\":2}},\"ledger\":null}"}"#
+    // Ledger holds, invalid blockers and a truthy receipt are reported in order.
+    let held_ledger = r#"{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[{"key":"k"}],"blockers":[{"date":"2026-12-24"}],"receipt":{"cutoverID":"c"}}"#
+    let held = act_value(act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${held_ledger}}"))
+    let held_blockers = match json_get(held, "blockers") {
+        .Some(blockers) => std.json.encode<std.json.Value>(blockers),
+        .None => ""
+    }
+    assert held_blockers == r#"["budget_holds_present","settings_ledger_invalid","cutover_already_applied"]"#
+    // Empty holds/blockers and a null receipt do not block.
+    let empty_ledger = r#"{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"blockers":[],"receipt":null}"#
+    assert act_bool_field(act_value(act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")), "canApply")
+    // Phase null defaults to idle; reservation false/null/0 is absent; {} is present.
+    let null_phase = r#"{"sessionID":"ses","phase":null,"queue":[],"budgetReservation":null}"#
+    assert act_bool_field(act_value(act_out("build", "{\"conversationID\":\"C1\",\"state\":${null_phase},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")), "canApply")
+    let null_phase_build = act_out("build", "{\"conversationID\":\"C1\",\"state\":${null_phase},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")
+    let snapshot = act_string_field(act_value(null_phase_build), "snapshotJSON")
+    assert snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}"#
+    let falsy_reservation = r#"{"sessionID":"ses","phase":"idle","queue":[],"budgetReservation":false}"#
+    assert act_bool_field(act_value(act_out("build", "{\"conversationID\":\"C1\",\"state\":${falsy_reservation},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")), "canApply")
+    let empty_reservation = r#"{"sessionID":"ses","phase":"idle","queue":[],"budgetReservation":{}}"#
+    let empty_reservation_out = act_out("build", "{\"conversationID\":\"C1\",\"state\":${empty_reservation},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")
+    let empty_reservation_value = act_value(empty_reservation_out)
+    assert act_bool_field(empty_reservation_value, "canApply") == false
+    let empty_snapshot = act_string_field(empty_reservation_value, "snapshotJSON")
+    assert empty_snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":{},"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}"#
+    // Reservation projection keeps property order and omits missing properties.
+    let partial_reservation = r#"{"sessionID":"ses","phase":"idle","queue":[],"budgetReservation":{"dispatched":false,"date":"2026-12-24","reservationID":"r1","extra":1}}"#
+    let partial_out = act_out("build", "{\"conversationID\":\"C1\",\"state\":${partial_reservation},\"ledgerAvailable\":true,\"ledger\":${empty_ledger}}")
+    let partial_snapshot = act_string_field(act_value(partial_out), "snapshotJSON")
+    assert partial_snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":{"reservationID":"r1","date":"2026-12-24","dispatched":false},"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}"#
+    // A failed host inspection appends the foreground blocker after ledger blockers.
+    let failed_inspect = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":false,\"inspectFailed\":true}")
+    let failed_inspect_value = act_value(failed_inspect)
+    assert act_bool_field(failed_inspect_value, "canApply") == false
+    let failed_inspect_blockers = match json_get(failed_inspect_value, "blockers") {
+        .Some(blockers) => std.json.encode<std.json.Value>(blockers),
+        .None => ""
+    }
+    assert failed_inspect_blockers ==
+        r#"["settings_ledger_unavailable","foreground_runtime_or_log_unavailable"]"#
+    let failed_inspect_ledger = act_value(act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${empty_ledger},\"inspectFailed\":true}"))
+    let failed_inspect_ledger_blockers = match json_get(failed_inspect_ledger, "blockers") {
+        .Some(blockers) => std.json.encode<std.json.Value>(blockers),
+        .None => ""
+    }
+    assert failed_inspect_ledger_blockers == r#"["foreground_runtime_or_log_unavailable"]"#
+    // Generation set before a later inspection failure is still reported.
+    let partial_proof = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${empty_ledger},\"runtimeGeneration\":\"gen-partial\",\"inspect\":null}")
+    let partial_proof_value = act_value(partial_proof)
+    assert act_string_field(partial_proof_value, "opencodeGeneration") == "gen-partial"
+    assert act_string_field(partial_proof_value, "throughSeq") == ""
+    assert act_string_field(partial_proof_value, "snapshotJSON") ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":"gen-partial","status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}"#
+    assert act_out("build", r#"{"conversationID":"C1"}"#) == "REFUSED:-2"
+    assert act_out("build", r#"{"conversationID":"C1","state":null,"ledgerAvailable":true}"#) == "REFUSED:-2"
+    assert act_out("build", "{\"conversationID\":\"C1\",\"state\":${state}}" ) == "REFUSED:-2"
+    assert act_out("build", "{\"state\":${state},\"ledgerAvailable\":true}") == "REFUSED:-2"
+}
+
+test "accounting_cutover preview snapshot sorts projected rows stably and preserves ledger values" {
+    let state = r#"{"sessionID":"ses","phase":"idle","queue":[]}"#
+    let ledger = r#"{"snapshotID":"snap","rows":[
+        {"date":"2026-12-24","costUSD":0.2,"input":2,"output":1,"updatedAt":9,"sourced":true,"extra":"drop"},
+        {"date":"2026-12-23","costUSD":0.1,"legacyOpening":{"costUSD":0.1},"cutoverID":"x"},
+        {"date":"2026-12-24","costUSD":0.3,"input":3,"sourced":false},
+        {"date":"2026-12-24","costUSD":0.25}
+    ],"legacyRows":[
+        {"date":"2026-12-24","costUSD":0.2,"input":2,"output":1},
+        {"date":"2026-12-23","costUSD":0.1,"input":1,"output":0}
+    ],"holds":[{"key":"reservation:C1"}],"blockers":[],"receipt":{"cutoverID":"c1","throughSeq":3}}"#
+    let out = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${ledger}}")
+    let value = act_value(out)
+    assert !act_bool_field(value, "canApply")
+    let snapshot = act_string_field(value, "snapshotJSON")
+    assert snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[{"date":"2026-12-23","costUSD":0.1,"legacyOpening":{"costUSD":0.1},"cutoverID":"x"},{"date":"2026-12-24","costUSD":0.2,"input":2,"output":1,"sourced":true},{"date":"2026-12-24","costUSD":0.3,"input":3,"sourced":false},{"date":"2026-12-24","costUSD":0.25}],"legacyRows":[{"date":"2026-12-23","costUSD":0.1,"input":1,"output":0},{"date":"2026-12-24","costUSD":0.2,"input":2,"output":1}],"holds":[{"key":"reservation:C1"}],"receipt":{"cutoverID":"c1","throughSeq":3}}}"#
+    // Non-string date values use JavaScript String() for sorting; missing dates sort as "undefined".
+    let mixed_rows = r#"{"snapshotID":"snap","rows":[
+        {"date":"2026-12-24","costUSD":1},
+        {"costUSD":2},
+        {"date":null,"costUSD":3},
+        {"date":"2025-01-01","costUSD":4},
+        {"date":"2026-12-24","costUSD":5},
+        {"costUSD":6}
+    ],"legacyRows":[],"holds":[],"receipt":null}"#
+    let mixed = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${mixed_rows}}")
+    let mixed_snapshot = act_string_field(act_value(mixed), "snapshotJSON")
+    assert mixed_snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[{"date":"2025-01-01","costUSD":4},{"date":"2026-12-24","costUSD":1},{"date":"2026-12-24","costUSD":5},{"date":null,"costUSD":3},{"costUSD":2},{"costUSD":6}],"legacyRows":[],"holds":[],"receipt":null}}"#
+    // Rows missing/null default to empty arrays.
+    let sparse_ledger = r#"{"snapshotID":"snap","holds":[],"receipt":null}"#
+    let sparse_out = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${sparse_ledger}}")
+    let sparse_snapshot = act_string_field(act_value(sparse_out), "snapshotJSON")
+    assert sparse_snapshot ==
+        r#"{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}"#
+}
+
+test "accounting_cutover preview plan injects planID, preserves field order and embeds snapshot raw" {
+    let state = r#"{"sessionID":"ses","phase":"idle","queue":[]}"#
+    let ledger = r#"{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}"#
+    let build = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${ledger}}")
+    let plan = act_out("plan", "{\"planID\":\"abc123\",\"build\":${build}}")
+    assert plan ==
+        r#"{"planID":"abc123","canApply":true,"blockers":[],"conversationID":"C1","sessionID":"ses","accountingPolicy":"foreground-usage-v1","opencodeGeneration":null,"throughSeq":null,"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null},"historicalUsageUnreconciled":true,"snapshot":{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":null,"status":null},"log":{"throughSeq":null,"execution":null},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}}"#
+    // Plan response uses the build's throughSeq and raw ledger object order.
+    let inspect = r#"{"runtimeStatus":{"accountingPolicy":"foreground-usage-v1","generation":"gen","sessionExists":true,"timeBusy":false},"logState":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2},"throughSeq":4,"blockers":[]}"#
+    let build2 = act_out("build", "{\"conversationID\":\"C1\",\"state\":${state},\"ledgerAvailable\":true,\"ledger\":${ledger},\"runtimeGeneration\":\"gen\",\"inspect\":${inspect}}")
+    assert act_out("plan", "{\"planID\":\"pid\",\"build\":${build2}}") ==
+        r#"{"planID":"pid","canApply":true,"blockers":[],"conversationID":"C1","sessionID":"ses","accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen","throughSeq":4,"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null},"historicalUsageUnreconciled":true,"snapshot":{"conversationID":"C1","local":{"sessionID":"ses","phase":"idle","queue":{"depth":0,"head":null},"reservation":null,"usageCursor":null,"usageTerminal":null,"usageExecution":null},"runtime":{"policy":"foreground-usage-v1","generation":"gen","status":{"accountingPolicy":"foreground-usage-v1","generation":"gen","sessionExists":true,"timeBusy":false}},"log":{"throughSeq":4,"execution":{"latestStartedSeq":1,"latestExecutionTerminalSeq":3,"latestStepSeq":2}},"ledger":{"snapshotID":"snap","rows":[],"legacyRows":[],"holds":[],"receipt":null}}}"#
+    assert act_out("plan", r#"{"planID":"pid"}"#) == "REFUSED:-2"
+    assert act_out("plan", r#"{"build":{}}"#) == "REFUSED:-2"
+    assert act_out("plan", r#"{"planID":"pid","build":{}}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover preview response plans success and 503 envelopes" {
+    let plan = r#"{"planID":"pid","canApply":true,"blockers":[],"conversationID":"C1"}"#
+    assert act_out("previewResponse", "{\"ok\":true,\"plan\":${plan}}") ==
+        r#"{"status":200,"body":{"planID":"pid","canApply":true,"blockers":[],"conversationID":"C1"}}"#
+    assert act_out("previewResponse", r#"{"ok":false,"error":"boom"}"#) ==
+        r#"{"status":503,"body":{"error":"boom"}}"#
+    assert act_out("previewResponse", r#"{"ok":false}"#) ==
+        r#"{"status":503,"body":{"error":""}}"#
+    assert act_out("previewResponse", r#"{"ok":false,"error":"quote \"x\""}"#) ==
+        r#"{"status":503,"body":{"error":"quote \"x\""}}"#
+    assert act_out("previewResponse", r#"{}"#) == "REFUSED:-2"
+    assert act_out("previewResponse", r#"{"ok":"true"}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover apply ledger recovers matching receipts and conflicts otherwise" {
+    let receipt = r#"{"cutoverID":"pid","sessionID":"ses","throughSeq":3,"expectedSnapshotID":"snap","historicalUsageUnreconciled":true}"#
+    assert act_out("applyLedger", "{\"expectedPlanID\":\"pid\",\"ledger\":{\"snapshotID\":\"snap\",\"receipt\":${receipt}}}") ==
+        "{\"action\":\"respond\",\"status\":200,\"body\":{\"ok\":true,\"recovered\":true,\"receipt\":${receipt}}}"
+    assert act_out("applyLedger", "{\"expectedPlanID\":\"other\",\"ledger\":{\"snapshotID\":\"snap\",\"receipt\":${receipt}}}") ==
+        "{\"action\":\"respond\",\"status\":409,\"body\":{\"error\":\"a different usage cutover has already been applied\",\"receipt\":${receipt}}}"
+    assert act_out("applyLedger", r#"{"expectedPlanID":"pid","ledger":{"receipt":{}}}"#) ==
+        r#"{"action":"respond","status":409,"body":{"error":"a different usage cutover has already been applied","receipt":{}}}"#
+    assert act_out("applyLedger", r#"{"expectedPlanID":"pid","ledger":{"receipt":{"cutoverID":5}}}"#) ==
+        r#"{"action":"respond","status":409,"body":{"error":"a different usage cutover has already been applied","receipt":{"cutoverID":5}}}"#
+    assert act_out("applyLedger", r#"{"expectedPlanID":"pid","ledger":{"receipt":"text"}}"#) ==
+        r#"{"action":"respond","status":409,"body":{"error":"a different usage cutover has already been applied","receipt":"text"}}"#
+    for ledger in [
+        r#"{"snapshotID":"snap"}"#,
+        r#"{"snapshotID":"snap","receipt":null}"#,
+        r#"{"snapshotID":"snap","receipt":false}"#,
+        r#"{"snapshotID":"snap","receipt":0}"#,
+        r#"{"snapshotID":"snap","receipt":""}"#,
+    ] {
+        assert act_out("applyLedger", "{\"expectedPlanID\":\"pid\",\"ledger\":${ledger}}") == r#"{"action":"preview"}"#
+    }
+    assert act_out("applyLedger", r#"{"expectedPlanID":"pid","ledger":null}"#) == r#"{"action":"preview"}"#
+    assert act_out("applyLedger", r#"{"expectedPlanID":"pid"}"#) == r#"{"action":"preview"}"#
+    assert act_out("applyLedger", r#"{"ledger":{}}"#) == "REFUSED:-2"
+    assert act_out("applyLedger", r#"{"expectedPlanID":5,"ledger":{}}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover apply plan blocks, detects plan changes and builds the request payload" {
+    let plan = r#"{"planID":"pid","canApply":true,"sessionID":"ses","throughSeq":4,"accountingPolicy":"foreground-usage-v1"}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"snapshotID\":\"snap\",\"plan\":${plan}}") ==
+        r#"{"action":"forward","request":{"conversationID":"C1","cutoverID":"pid","expectedSnapshotID":"snap","sessionID":"ses","throughSeq":4}}"#
+    // Missing optional plan/ledger values disappear from the JSON payload.
+    let sparse = r#"{"planID":"pid","canApply":true}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"plan\":${sparse}}") ==
+        r#"{"action":"forward","request":{"conversationID":"C1","cutoverID":"pid"}}"#
+    // Explicit null values are preserved.
+    let nulls = r#"{"planID":"pid","canApply":true,"sessionID":null,"throughSeq":null}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"snapshotID\":null,\"plan\":${nulls}}") ==
+        r#"{"action":"forward","request":{"conversationID":"C1","cutoverID":"pid","expectedSnapshotID":null,"sessionID":null,"throughSeq":null}}"#
+    // Blocked plan wins over a changed plan ID.
+    let blocked = r#"{"planID":"other","canApply":false,"blockers":["current_session_missing"]}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"plan\":${blocked}}") ==
+        r#"{"action":"respond","status":409,"body":{"error":"usage cutover is blocked","plan":{"planID":"other","canApply":false,"blockers":["current_session_missing"]}}}"#
+    for false_plan in [
+        r#"{"planID":"pid"}"#,
+        r#"{"planID":"pid","canApply":false}"#,
+        r#"{"planID":"pid","canApply":1}"#,
+        r#"{"planID":"pid","canApply":"true"}"#,
+    ] {
+        assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"plan\":${false_plan}}") ==
+            "{\"action\":\"respond\",\"status\":409,\"body\":{\"error\":\"usage cutover is blocked\",\"plan\":${false_plan}}}"
+    }
+    let changed = r#"{"planID":"other","canApply":true,"extra":1}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"plan\":${changed}}") ==
+        r#"{"action":"respond","status":409,"body":{"error":"usage cutover plan changed","plan":{"planID":"other","canApply":true,"extra":1}}}"#
+    let missing_id = r#"{"canApply":true}"#
+    assert act_out("applyPlan", "{\"expectedPlanID\":\"pid\",\"conversationID\":\"C1\",\"plan\":${missing_id}}") ==
+        r#"{"action":"respond","status":409,"body":{"error":"usage cutover plan changed","plan":{"canApply":true}}}"#
+    assert act_out("applyPlan", r#"{"expectedPlanID":"pid","conversationID":"C1"}"#) == "REFUSED:-2"
+    assert act_out("applyPlan", r#"{"expectedPlanID":"pid","plan":{}}"#) == "REFUSED:-2"
+    assert act_out("applyPlan", r#"{"conversationID":"C1","plan":{}}"#) == "REFUSED:-2"
+    assert act_out("applyPlan", r#"{"expectedPlanID":"pid","conversationID":"C1","plan":[]}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover apply response passes status/body and error response is 503" {
+    assert act_out("applyResponse", r#"{"status":200,"unreadable":false,"body":{"ok":true,"cutoverID":"pid"}}"#) ==
+        r#"{"status":200,"body":{"ok":true,"cutoverID":"pid"}}"#
+    assert act_out("applyResponse", r#"{"status":409,"unreadable":false,"body":{"error":"x","extra":[1]}}"#) ==
+        r#"{"status":409,"body":{"error":"x","extra":[1]}}"#
+    assert act_out("applyResponse", r#"{"status":502,"unreadable":false,"body":null}"#) ==
+        r#"{"status":502,"body":null}"#
+    assert act_out("applyResponse", r#"{"status":500,"unreadable":false,"body":"text"}"#) ==
+        r#"{"status":500,"body":"text"}"#
+    assert act_out("applyResponse", r#"{"status":200,"unreadable":true,"body":{"ignored":true}}"#) ==
+        r#"{"status":200,"body":{}}"#
+    assert act_out("applyResponse", r#"{"status":200,"body":{"ok":true}}"#) ==
+        r#"{"status":200,"body":{"ok":true}}"#
+    assert act_out("applyResponse", r#"{"status":200}"#) ==
+        r#"{"status":200,"body":null}"#
+    assert act_out("applyResponse", r#"{"status":"200","body":{}}"#) == "REFUSED:-2"
+    assert act_out("applyResponse", r#"{"body":{}}"#) == "REFUSED:-2"
+    assert act_out("errorResponse", r#"{"error":"boom"}"#) ==
+        r#"{"status":503,"body":{"error":"boom"}}"#
+    assert act_out("errorResponse", r#"{"error":"quote \"x\""}"#) ==
+        r#"{"status":503,"body":{"error":"quote \"x\""}}"#
+    assert act_out("errorResponse", r#"{}"#) == "REFUSED:-2"
+    assert act_out("errorResponse", r#"{"error":5}"#) == "REFUSED:-2"
+}
+
+test "accounting_cutover ABI refuses malformed JSON, wrong shape and small output buffers" {
+    for kind in [
+        "proof", "logRow", "logFinish", "inspect", "build", "plan",
+        "previewResponse", "applyLedger", "applyPlan", "applyResponse", "errorResponse",
+    ] {
+        assert act_out(kind, "{") == "REFUSED:-2"
+        assert act_out(kind, "[]") == "REFUSED:-2"
+        assert act_out(kind, "null") == "REFUSED:-2"
+    }
+    assert act_out("logRow", r#"{"sessionID":"ses"}"#) == r#"{"ok":false,"error":"durable session log is unreadable"}"#
+    assert act_out("logRow", r#"{"state":null,"row":{}}"#) == "REFUSED:-2"
+    assert act_out("logFinish", r#"{}"#) == r#"{"ok":false,"error":"durable session log ended without log.synced"}"#
+    let tiny: [u8; 2] = [0; 2]
+    assert accounting_cutover_proof_check_abi(std.bytes.of_str(r#"{"responseOk":true,"proof":{"ok":true,"accountingPolicy":"foreground-usage-v1","opencodeGeneration":"gen"}}"#), mut tiny) == -1
+    assert accounting_cutover_preview_build_abi(std.bytes.of_str("{"), mut tiny) == -2
+}

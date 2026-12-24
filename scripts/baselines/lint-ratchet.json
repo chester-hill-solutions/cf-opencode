@@ -402,8 +402,6 @@
       "src/conversation.ts:complexity:Async method 'processRecoveryWake' has a complexity of 29. Maximum allowed is 10.#1",
       "src/conversation.ts:complexity:Async method 'routeRequest' has a complexity of 83. Maximum allowed is 10.#1",
       "src/conversation.ts:complexity:Async method 'withClient' has a complexity of 15. Maximum allowed is 10.#1",
-      "src/conversation/accounting-cutover.ts:complexity:Async arrow function has a complexity of 52. Maximum allowed is 10.#1",
-      "src/conversation/accounting-cutover.ts:complexity:Async method 'previewData' has a complexity of 39. Maximum allowed is 10.#1",
       "src/conversation/admissions.ts:complexity:Async arrow function has a complexity of 16. Maximum allowed is 10.#1",
       "src/conversation/admissions.ts:complexity:Async method 'recordAccepted' has a complexity of 12. Maximum allowed is 10.#1",
       "src/conversation/checkpoints.ts:complexity:Async method 'latest' has a complexity of 11. Maximum allowed is 10.#1",
@@ -679,7 +677,6 @@
       "web/ui-kit/navigation.tsx:gold/lifecycle-state:Navigation: react-initial-state menuStatus=\"No action yet\"; use an explicit event reducer or transition table#1"
     ],
     "gold/type-escape": [
-      "src/conversation/accounting-cutover.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
       "src/conversation/images.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
       "src/conversation/images.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#2",
       "src/conversation/provider-repair.ts:gold/type-escape:Avoid as unknown as; narrow the value or model the boundary type.#1",
@@ -776,8 +773,6 @@
       "control-server.ts:max-lines-per-function:Async method 'fetch' has too many lines (303). Maximum allowed is 80.#1",
       "src/conversation.ts:max-lines-per-function:Async method 'routeRequest' has too many lines (128). Maximum allowed is 80.#1",
       "src/conversation.ts:max-lines-per-function:Constructor has too many lines (466). Maximum allowed is 80.#1",
-      "src/conversation/accounting-cutover.ts:max-lines-per-function:Async arrow function has too many lines (82). Maximum allowed is 80.#1",
-      "src/conversation/accounting-cutover.ts:max-lines-per-function:Async method 'previewData' has too many lines (177). Maximum allowed is 80.#1",
       "src/conversation/readiness.ts:max-lines-per-function:Async method 'prepare' has too many lines (187). Maximum allowed is 80.#1",
       "src/conversation/reconciliation.ts:max-lines-per-function:Async method 'buildDraft' has too many lines (260). Maximum allowed is 80.#1",
       "src/conversation/recovery-actions.ts:max-lines-per-function:Async arrow function has too many lines (137). Maximum allowed is 80.#1",
