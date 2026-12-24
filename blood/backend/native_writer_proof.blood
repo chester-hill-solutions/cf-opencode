@@ -1,0 +1,99 @@
+namespace aboiteau.backend
+
+// Pure native writer proof reference validation from
+// src/conversation/native-writer-proof-store.ts.
+//
+// ABI export:
+//   native_writer_proof_parse_ref {"requestID": any, "value": any}
+//     -> {"ok":true,"ref":{schemaVersion,requestID,sha256,byteLength,chunkCount}}
+//     | {"ok":false,"error":"Invalid native writer proof reference"}
+
+const NP_MAX_PROOF_BYTES: f64 = 6_291_456.0
+const NP_CHUNK_BYTES: f64 = 49_152.0
+const NP_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv fn np_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn np_string(document: std.json.Value, key: str) -> Option<str> {
+    match np_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn np_number(document: std.json.Value, key: str) -> Option<f64> {
+    match np_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn np_safe_integer(value: f64) -> bool {
+    std.f64.is_finite(value) && std.f64.floor(value) == value && std.f64.abs(value) <= NP_MAX_SAFE_INTEGER
+}
+
+priv fn np_proof_size(byte_length: f64, chunk_count: f64) -> bool {
+    if !np_safe_integer(byte_length) || byte_length < 1.0 || byte_length > NP_MAX_PROOF_BYTES { return false }
+    if !np_safe_integer(chunk_count) { return false }
+    let expected = std.f64.floor((byte_length + NP_CHUNK_BYTES - 1.0) / NP_CHUNK_BYTES)
+    chunk_count == expected
+}
+
+priv fn np_is_one(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => n == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn np_is_proof_ref(value: std.json.Value, request_id: str) -> bool {
+    if !value.is_object() { return false }
+    let key_count = match value {
+        .Object { keys, .. } => keys.len(),
+        _ => { return false }
+    }
+    if key_count != 5 { return false }
+    if !np_is_one(np_field(value, "schemaVersion") ?? .Null) { return false }
+    if !(np_same_string(np_string(value, "requestID"), request_id)) { return false }
+    let sha = match np_string(value, "sha256") { .Some(v) => v, .None => { return false } }
+    if !runtime_upgrade_sha256_text(sha) { return false }
+    let byte_length = match np_number(value, "byteLength") { .Some(v) => v, .None => { return false } }
+    let chunk_count = match np_number(value, "chunkCount") { .Some(v) => v, .None => { return false } }
+    np_proof_size(byte_length, chunk_count)
+}
+
+priv fn np_same_string(left: Option<str>, right: str) -> bool {
+    match left {
+        .Some(v) => v == right,
+        .None => false,
+    }
+}
+
+pub fn native_writer_proof_parse_ref_value(document: std.json.Value) -> str {
+    let error = "{\"ok\":false,\"error\":\"Invalid native writer proof reference\"}"
+    let request_id = match np_string(document, "requestID") { .Some(v) => v, .None => { return error } }
+    if !workspace_check_uuid_text(request_id) { return error }
+    let value = np_field(document, "value") ?? .Null
+    if !np_is_proof_ref(value, request_id) { return error }
+    let sha = np_string(value, "sha256") ?? ""
+    let byte_length = np_number(value, "byteLength") ?? 0.0
+    let chunk_count = np_number(value, "chunkCount") ?? 0.0
+    "{\"ok\":true,\"ref\":{\"schemaVersion\":1,\"requestID\":${std.json.encode<str>(request_id)},\"sha256\":${std.json.encode<str>(sha)},\"byteLength\":${js_number_to_string(byte_length)},\"chunkCount\":${js_number_to_string(chunk_count)}}}"
+}
+
+pub fn native_writer_proof_parse_ref_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(native_writer_proof_parse_ref_value(document), mut out)
+}
+
+@export("native_writer_proof_parse_ref")
+pub fn wasm_native_writer_proof_parse_ref(input: [u8], mut out: [u8]) -> i32 {
+    native_writer_proof_parse_ref_abi(input, mut out)
+}

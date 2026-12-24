@@ -1,10 +1,9 @@
-import { CHECK_UUID } from "../workspace-check-dispatch"
+import { backend } from "../blood/backend"
 import type { KeyValueStorage } from "../state"
 
 const PREFIX = "nativeWriterProof:v1:"
 const CHUNK_BYTES = 48 * 1024
 const MAX_PROOF_BYTES = 6 * 1024 * 1024
-const HASH = /^[a-f0-9]{64}$/
 
 export interface NativeWriterProofRef {
   schemaVersion: 1
@@ -26,25 +25,14 @@ function chunkKey(requestID: string, sha256: string, index: number): string {
   return `${PREFIX}${requestID}:${sha256}:${index}`
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
-
-function isProofSize(byteLength: unknown, chunkCount: unknown): boolean {
-  return typeof byteLength === "number" && Number.isSafeInteger(byteLength) && byteLength >= 1 && byteLength <= MAX_PROOF_BYTES &&
-    typeof chunkCount === "number" && Number.isSafeInteger(chunkCount) && chunkCount === Math.ceil(byteLength / CHUNK_BYTES)
-}
-
-function isProofRef(value: unknown, requestID: string): value is NativeWriterProofRef {
-  if (!isRecord(value) || Object.keys(value).length !== 5) return false
-  const { schemaVersion, requestID: storedID, sha256, byteLength, chunkCount } = value
-  return schemaVersion === 1 && storedID === requestID && typeof sha256 === "string" && HASH.test(sha256) &&
-    isProofSize(byteLength, chunkCount)
-}
+type ParseRefResult =
+  | { ok: true; ref: NativeWriterProofRef }
+  | { ok: false; error: string }
 
 function parseRef(requestID: string, value: unknown): NativeWriterProofRef {
-  if (!CHECK_UUID.test(requestID) || !isProofRef(value, requestID)) throw new Error("Invalid native writer proof reference")
-  return value
+  const result = backend.nativeWriterProofParseRef<ParseRefResult>({ requestID, value: value ?? null })
+  if (!result.ok) throw new Error(result.error)
+  return result.ref
 }
 
 function bytesValue(value: unknown): Uint8Array | undefined {
@@ -113,7 +101,7 @@ export async function saveNativeWriterProof(
   requestID: string,
   proof: unknown,
 ): Promise<NativeWriterProofRef> {
-  if (!CHECK_UUID.test(requestID)) throw new Error("Invalid native writer proof request")
+  if (!backend.turnNativeWriterRequestIdValid({ id: requestID })) throw new Error("Invalid native writer proof request")
   const bytes = serializeProof(proof)
   const sha256 = await digest(bytes)
   const chunkCount = await storeChunks(storage, requestID, sha256, bytes)

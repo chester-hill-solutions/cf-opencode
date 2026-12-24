@@ -511,6 +511,7 @@ export interface BloodExports {
   stow_native_writer_can_cancel_prepared(input: number, length: number, out: number, outLength: number): number
   stow_native_writer_cancellation_claim(input: number, length: number, out: number, outLength: number): number
   stow_native_writer_cancelled_post(input: number, length: number, out: number, outLength: number): number
+  native_writer_proof_parse_ref(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

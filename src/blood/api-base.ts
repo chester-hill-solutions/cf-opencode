@@ -359,4 +359,9 @@ export const baseBackend = {
       wasm.stow_native_writer_cancelled_post(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) === true
   },
+  nativeWriterProofParseRef<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.native_writer_proof_parse_ref(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }
