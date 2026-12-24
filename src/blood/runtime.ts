@@ -76,6 +76,13 @@ export interface BloodExports {
   turn_retry_reason(message: number, messageLength: number, out: number, outLength: number): number
   is_retryable_turn_failure(message: number, messageLength: number): number
   turn_retry_status(input: number, length: number, out: number, outLength: number): number
+  turn_retry_active(input: number, length: number, out: number, outLength: number): number
+  turn_retry_resume_plan(input: number, length: number, out: number, outLength: number): number
+  turn_retry_gate(input: number, length: number, out: number, outLength: number): number
+  turn_retry_schedule_plan(input: number, length: number, out: number, outLength: number): number
+  turn_retry_delivery_plan(input: number, length: number, out: number, outLength: number): number
+  turn_retry_delivery_success_plan(input: number, length: number, out: number, outLength: number): number
+  turn_retry_delivery_failure_plan(input: number, length: number, out: number, outLength: number): number
   parse_operator_reconciliation_proposal(input: number, length: number, out: number, outLength: number): number
   canonical_operator_quiescence_proof(input: number, length: number, out: number, outLength: number): number
   canonical_operator_reconciliation_proposal(input: number, length: number, out: number, outLength: number): number

@@ -1,0 +1,161 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/turn_retry.blood.
+
+priv fn trt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "active" { turn_retry_active_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resume" { turn_retry_resume_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "gate" { turn_retry_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "schedule" { turn_retry_schedule_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "delivery" { turn_retry_delivery_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "success" { turn_retry_delivery_success_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failure" { turn_retry_delivery_failure_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn trt_retry() -> str {
+    "{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\"}"
+}
+
+priv fn trt_retry_with_prompt_failures() -> str {
+    "{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\",\"promptFailures\":2}"
+}
+
+test "turn_retry active selects only the current turn retry record" {
+    let matching = "{\"state\":{\"turnID\":\"turn-1\",\"turnRetry\":${trt_retry()}}}"
+    assert trt_out("active", matching) == trt_retry()
+    assert trt_out("active", "{\"state\":{\"turnID\":\"turn-2\",\"turnRetry\":${trt_retry()}}}") == "null"
+    assert trt_out("active", "{\"state\":{\"turnID\":\"turn-1\"}}") == "null"
+    assert trt_out("active", "{\"state\":{\"turnID\":\"turn-1\",\"turnRetry\":null}}") == "null"
+    assert trt_out("active", "{") == "REFUSED:-2"
+}
+
+test "turn_retry resume waits for due backoff, delivers when due and selects baseline" {
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnBaseline\":\"b0\",\"turnRetry\":${trt_retry()}},\"now\":999}") ==
+        "{\"action\":\"wait\",\"retry\":${trt_retry()},\"baseline\":\"a1\"}"
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnBaseline\":\"b0\",\"turnRetry\":${trt_retry()}},\"now\":1000}") ==
+        "{\"action\":\"deliver\",\"retry\":${trt_retry()},\"baseline\":\"a1\"}"
+    let prompted = "{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":999999,\"reason\":\"Service unavailable\",\"promptedAt\":900}"
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnBaseline\":\"b0\",\"turnRetry\":${prompted}},\"now\":901}") ==
+        "{\"action\":\"resume\",\"retry\":${prompted},\"baseline\":\"a1\"}"
+    // A mismatched turn retry is ignored and the state baseline applies.
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-2\",\"turnBaseline\":\"b0\",\"turnRetry\":${trt_retry()}},\"now\":2000}") ==
+        "{\"action\":\"resume\",\"retry\":null,\"baseline\":\"b0\"}"
+    // Without an active retry afterMessageID, turnBaseline is the fallback.
+    let no_after = "{\"turnID\":\"turn-1\",\"attempts\":1,\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\"}"
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnBaseline\":\"b0\",\"turnRetry\":${no_after}},\"now\":2000}") ==
+        "{\"action\":\"deliver\",\"retry\":${no_after},\"baseline\":\"b0\"}"
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnRetry\":${no_after}},\"now\":2000}") ==
+        "{\"action\":\"deliver\",\"retry\":${no_after},\"baseline\":null}"
+    assert trt_out("resume", "{\"state\":{\"turnID\":\"turn-1\",\"turnBaseline\":\"b0\"},\"now\":2000}") ==
+        "{\"action\":\"resume\",\"retry\":null,\"baseline\":\"b0\"}"
+}
+
+test "turn_retry gate requires retryable failure and turn id" {
+    assert trt_out("gate", "{\"state\":{\"turnID\":\"turn-1\"},\"failure\":{\"message\":\"Service unavailable\"}}") ==
+        "{\"proceed\":true,\"turnID\":\"turn-1\"}"
+    assert trt_out("gate", "{\"state\":{\"turnID\":\"turn-1\"},\"failure\":{\"message\":\"Insufficient balance\"}}") ==
+        "{\"proceed\":false,\"turnID\":\"turn-1\"}"
+    assert trt_out("gate", "{\"state\":{},\"failure\":{\"message\":\"Service unavailable\"}}") ==
+        "{\"proceed\":false,\"turnID\":null}"
+    assert trt_out("gate", "{\"state\":{\"turnID\":\"\"},\"failure\":{\"message\":\"Service unavailable\"}}") ==
+        "{\"proceed\":false,\"turnID\":null}"
+}
+
+test "turn_retry schedule refuses terminal, missing-id, cancelled and missing-turn failures" {
+    let terminal = "{\"message\":\"Insufficient balance. Top up at https://opencode.ai\",\"at\":10,\"id\":\"a1\"}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"failure\":${terminal},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${terminal},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    let retryable = "{\"message\":\"Service unavailable\",\"at\":10,\"id\":\"a1\"}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"failure\":${retryable},\"messages\":[],\"cancellationRequested\":true,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${retryable},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"sessionID\":\"ses_1\"},\"failure\":${retryable},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${retryable},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    // No failure id and no message ids leaves nothing to fence the retry.
+    let no_id = "{\"message\":\"Service unavailable\"}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"failure\":${no_id},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${no_id},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"failure\":${no_id},\"messages\":[{\"id\":\"m1\"},{}],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${no_id},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    // An empty explicit failure id is not replaced by the last message id.
+    let empty_id = "{\"message\":\"Service unavailable\",\"id\":\"\"}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"failure\":${empty_id},\"messages\":[{\"id\":\"m1\"}],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":${empty_id},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+}
+
+test "turn_retry schedule plans patch, events, log and job payload" {
+    let failure = "{\"message\":\"Service unavailable   extra detail\",\"at\":10,\"id\":\"a1\"}"
+    let state = "{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\",\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-24\"}}"
+    let expected = "{\"action\":\"schedule\",\"failure\":null,\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":25000,\"reason\":\"Service unavailable extra detail\"}},\"nextAttemptAt\":25000,\"counter\":\"turn.retry\",\"event\":{\"type\":\"error\",\"message\":\"Transient failure; retrying automatically (1/3).\"},\"log\":{\"event\":\"turn.retry\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\",\"attempt\":1,\"nextAttemptAt\":25000}},\"job\":{\"kind\":\"turn:observe\",\"at\":25000,\"payload\":{\"reservationID\":\"res-1\",\"reservationDate\":\"2026-12-24\",\"sessionID\":\"ses_1\",\"reason\":\"turn-retry\"}}}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${state},\"failure\":${failure},\"messages\":[{\"id\":\"m1\"}],\"cancellationRequested\":false,\"now\":20000}") == expected
+
+    // Last message id is used when the failure has no id.
+    let no_id = "{\"message\":\"fetch failed\",\"at\":10}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${state},\"failure\":${no_id},\"messages\":[{\"id\":\"m1\"},{\"id\":\"m2\"}],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"schedule\",\"failure\":null,\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"m2\",\"nextAttemptAt\":25000,\"reason\":\"fetch failed\"}},\"nextAttemptAt\":25000,\"counter\":\"turn.retry\",\"event\":{\"type\":\"error\",\"message\":\"Transient failure; retrying automatically (1/3).\"},\"log\":{\"event\":\"turn.retry\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\",\"attempt\":1,\"nextAttemptAt\":25000}},\"job\":{\"kind\":\"turn:observe\",\"at\":25000,\"payload\":{\"reservationID\":\"res-1\",\"reservationDate\":\"2026-12-24\",\"sessionID\":\"ses_1\",\"reason\":\"turn-retry\"}}}"
+
+    // Attempt increment and delay table use the active same-turn attempts.
+    let second_state = "{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\",\"turnRetry\":${trt_retry()}}"
+    let second = trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${second_state},\"failure\":${failure},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}")
+    assert second.contains("\"attempts\":2,\"afterMessageID\":\"a1\",\"nextAttemptAt\":35000") &&
+        second.contains("retrying automatically (2/3)") && second.contains("\"attempt\":2,\"nextAttemptAt\":35000")
+    let third_state = "{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\",\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":2,\"afterMessageID\":\"a0\",\"nextAttemptAt\":1000,\"reason\":\"x\"}}"
+    let third = trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${third_state},\"failure\":${failure},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}")
+    assert third.contains("\"attempts\":3,\"afterMessageID\":\"a1\",\"nextAttemptAt\":65000") &&
+        third.contains("retrying automatically (3/3)") && third.contains("\"attempt\":3,\"nextAttemptAt\":65000")
+
+    // No reservation or session yields null payload fields and log fields.
+    let bare_state = "{\"turnID\":\"turn-1\"}"
+    let bare = trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${bare_state},\"failure\":${failure},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}")
+    assert bare.contains("\"log\":{\"event\":\"turn.retry\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":null,\"attempt\":1,\"nextAttemptAt\":25000}}")
+    assert bare.contains("\"payload\":{\"reservationID\":null,\"reservationDate\":null,\"sessionID\":null,\"reason\":\"turn-retry\"}")
+}
+
+test "turn_retry schedule exhausts at the attempt limit and ignores stale retry attempts" {
+    let failure = "{\"message\":\"Service unavailable   extra detail\",\"at\":10,\"id\":\"a1\"}"
+    let exhausted_state = "{\"turnID\":\"turn-1\",\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":3,\"afterMessageID\":\"a0\",\"nextAttemptAt\":1,\"reason\":\"old\",\"promptedAt\":5}}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${exhausted_state},\"failure\":${failure},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":{\"message\":\"Service unavailable extra detail (automatic retries exhausted)\",\"at\":10,\"id\":\"a1\"},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+    // Attempts from another turn do not count toward this turn's limit.
+    let stale_state = "{\"turnID\":\"turn-2\",\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":3,\"afterMessageID\":\"a0\",\"nextAttemptAt\":1,\"reason\":\"old\"}}"
+    let stale = trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${stale_state},\"failure\":${failure},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}")
+    assert stale.contains("\"action\":\"schedule\"") && stale.contains("\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":25000")
+    // Exhausted failure preserves missing optional fields and message order.
+    let minimal = "{\"message\":\"upstream timed out\"}"
+    assert trt_out("schedule", "{\"conversationID\":\"c1\",\"state\":${exhausted_state},\"failure\":${minimal},\"messages\":[],\"cancellationRequested\":false,\"now\":20000}") ==
+        "{\"action\":\"fail\",\"failure\":{\"message\":\"upstream timed out (automatic retries exhausted)\"},\"patch\":null,\"nextAttemptAt\":null,\"counter\":null,\"event\":null,\"log\":null,\"job\":null}"
+}
+
+test "turn_retry delivery skips missing sessions and builds the prompt" {
+    assert trt_out("delivery", "{\"state\":{\"turnID\":\"turn-1\"},\"retry\":${trt_retry()}}") ==
+        "{\"action\":\"skip\",\"sessionID\":null,\"reservationID\":null,\"text\":null,\"delivery\":null}"
+    assert trt_out("delivery", "{\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"\"},\"retry\":${trt_retry()}}") ==
+        "{\"action\":\"skip\",\"sessionID\":null,\"reservationID\":null,\"text\":null,\"delivery\":null}"
+    let prompt = trt_out("delivery", "{\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\",\"budgetReservation\":{\"reservationID\":\"res-1\"}},\"retry\":${trt_retry()}}")
+    assert prompt == "{\"action\":\"prompt\",\"sessionID\":\"ses_1\",\"reservationID\":\"res-1\",\"text\":\"The previous step ended with a transient failure (Service unavailable). Continue the original task from where it stopped. Do not repeat completed work.\",\"delivery\":\"queue\"}"
+    let no_reservation = trt_out("delivery", "{\"state\":{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"},\"retry\":${trt_retry()}}")
+    assert no_reservation.contains("\"reservationID\":\"\",\"text\":\"The previous step ended with a transient failure (Service unavailable).")
+}
+
+test "turn_retry delivery patches success and failure plans with limit event" {
+    assert trt_out("success", "{\"retry\":${trt_retry()},\"now\":5000}") ==
+        "{\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\",\"promptedAt\":5000}}}"
+    // Existing promptFailures keeps its spread position before the appended promptedAt.
+    assert trt_out("success", "{\"retry\":${trt_retry_with_prompt_failures()},\"now\":5000}") ==
+        "{\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\",\"promptFailures\":2,\"promptedAt\":5000}}}"
+
+    let state = "{\"turnID\":\"turn-1\",\"sessionID\":\"ses_1\"}"
+    assert trt_out("failure", "{\"conversationID\":\"c1\",\"state\":${state},\"retry\":${trt_retry()},\"now\":5000}") ==
+        "{\"promptFailures\":1,\"limitReached\":false,\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":305000,\"reason\":\"Service unavailable\",\"promptFailures\":1}},\"event\":null,\"log\":{\"event\":\"turn.retry.delivery_failed\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\",\"attempts\":1}}}"
+    let two_failures = "{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\",\"promptFailures\":2}"
+    assert trt_out("failure", "{\"conversationID\":\"c1\",\"state\":${state},\"retry\":${two_failures},\"now\":5000}") ==
+        "{\"promptFailures\":3,\"limitReached\":true,\"patch\":{\"turnRetry\":{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":305000,\"reason\":\"Service unavailable\",\"promptFailures\":3}},\"event\":{\"type\":\"error\",\"message\":\"The turn could not be resumed after a transient failure; its reservation is retained for an operator.\"},\"log\":{\"event\":\"turn.retry.delivery_failed\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\",\"attempts\":3}}}"
+    // The error event fires only at exactly the limit.
+    let past_limit = "{\"turnID\":\"turn-1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":1000,\"reason\":\"Service unavailable\",\"promptFailures\":3}"
+    let past = trt_out("failure", "{\"conversationID\":\"c1\",\"state\":${state},\"retry\":${past_limit},\"now\":5000}")
+    assert past.contains("\"promptFailures\":4,\"limitReached\":false") && past.contains("\"event\":null")
+    assert trt_out("failure", "{") == "REFUSED:-2"
+}
