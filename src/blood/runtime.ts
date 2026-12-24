@@ -463,6 +463,9 @@ export interface BloodExports {
   conversation_session_baseline(input: number, length: number, out: number, outLength: number): number
   conversation_session_retention_ok(input: number, length: number, out: number, outLength: number): number
   conversation_session_reset(input: number, length: number, out: number, outLength: number): number
+  cleanup_usage_replay_plan(input: number, length: number, out: number, outLength: number): number
+  cleanup_usage_execution_unsafe(input: number, length: number, out: number, outLength: number): number
+  cleanup_usage_error(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

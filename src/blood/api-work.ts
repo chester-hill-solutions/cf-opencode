@@ -757,4 +757,19 @@ export const workBackend = {
       wasm.usage_terminal_proof(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as boolean
   },
+  cleanupUsageReplayPlan<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.cleanup_usage_replay_plan(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  cleanupUsageExecutionUnsafe(input: unknown): boolean {
+    const raw = callText((p, l, o, ol) =>
+      wasm.cleanup_usage_execution_unsafe(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  cleanupUsageError<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.cleanup_usage_error(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

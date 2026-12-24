@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import type { ConversationStore } from "../state"
 import type { ConversationUsage } from "./usage"
 import { emitConversationTelemetry } from "./telemetry"
@@ -9,6 +10,18 @@ export interface CleanupUsageDeps {
   conversationID: string
   errorMessage(error: unknown): string
 }
+
+type CleanupReplayPlan =
+  | { replay: true; sessionID: string }
+  | { replay: false; sessionID: null }
+type CleanupError =
+  | { kind: "missing" }
+  | {
+    kind: "failed"
+    usageError: string
+    body: { ok: false; error: string; retryable: true }
+    status: number
+  }
 
 /**
  * Settle usage before a destructive lifecycle step. A session the runtime no
@@ -23,18 +36,24 @@ export function withCleanupUsage(
   return deps.usage.serialize(async () => {
     try {
       const state = await deps.store.get()
-      if (state.sessionID && !cleanupAlreadyFenced) {
-        await deps.usage.replayLogLocked(state.sessionID)
+      const plan = backend.cleanupUsageReplayPlan<CleanupReplayPlan>({
+        sessionID: state.sessionID ?? null,
+        cleanupAlreadyFenced,
+      })
+      if (plan.replay) {
+        await deps.usage.replayLogLocked(plan.sessionID)
         const refreshed = await deps.store.get()
-        const execution = refreshed.usageExecution
-        if (execution?.sessionID === state.sessionID &&
-          (execution.startedSeq > execution.terminalSeq || execution.latestStepSeq > execution.terminalSeq)) {
+        if (backend.cleanupUsageExecutionUnsafe({
+          execution: refreshed.usageExecution ?? null,
+          sessionID: plan.sessionID,
+        })) {
           throw new Error("provider execution is not terminal; lifecycle cleanup is unsafe")
         }
       }
     } catch (error) {
       const message = deps.errorMessage(error)
-      if (/session not found/i.test(message)) {
+      const failure = backend.cleanupUsageError<CleanupError>({ message })
+      if (failure.kind === "missing") {
         emitConversationTelemetry({
           event: "usage.replay.missing_session",
           conversationID: deps.conversationID,
@@ -43,8 +62,8 @@ export function withCleanupUsage(
         })
         return deps.exclusive(cleanup)
       }
-      await deps.store.patch({ usageError: message }).catch(() => {})
-      return Response.json({ ok: false, error: `usage replay failed: ${message}`, retryable: true }, { status: 503 })
+      await deps.store.patch({ usageError: failure.usageError }).catch(() => {})
+      return Response.json(failure.body, { status: failure.status })
     }
     return deps.exclusive(cleanup)
   })

@@ -1,0 +1,37 @@
+namespace aboiteau.backend
+
+priv fn clu_test_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let n = if kind == "plan" { cleanup_usage_replay_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unsafe" { cleanup_usage_execution_unsafe_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "error" { cleanup_usage_error_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "cleanup_usage plans replay only for an unfenced stored session" {
+    assert clu_test_out("plan", r#"{"sessionID":"ses_1","cleanupAlreadyFenced":false}"#) == r#"{"replay":true,"sessionID":"ses_1"}"#
+    assert clu_test_out("plan", r#"{"sessionID":"ses_1","cleanupAlreadyFenced":true}"#) == r#"{"replay":false,"sessionID":null}"#
+    assert clu_test_out("plan", r#"{"sessionID":"","cleanupAlreadyFenced":false}"#) == r#"{"replay":false,"sessionID":null}"#
+    assert clu_test_out("plan", r#"{"sessionID":null,"cleanupAlreadyFenced":false}"#) == r#"{"replay":false,"sessionID":null}"#
+}
+
+test "cleanup_usage detects nonterminal provider execution fences" {
+    assert clu_test_out("unsafe", r#"{"execution":{"sessionID":"s","startedSeq":5,"terminalSeq":4,"latestStepSeq":2},"sessionID":"s"}"#) == "true"
+    assert clu_test_out("unsafe", r#"{"execution":{"sessionID":"s","startedSeq":1,"terminalSeq":4,"latestStepSeq":5},"sessionID":"s"}"#) == "true"
+    assert clu_test_out("unsafe", r#"{"execution":{"sessionID":"s","startedSeq":1,"terminalSeq":4,"latestStepSeq":4},"sessionID":"s"}"#) == "false"
+    assert clu_test_out("unsafe", r#"{"execution":{"sessionID":"other","startedSeq":5,"terminalSeq":4,"latestStepSeq":2},"sessionID":"s"}"#) == "false"
+    assert clu_test_out("unsafe", r#"{"execution":null,"sessionID":"s"}"#) == "false"
+    assert clu_test_out("unsafe", r#"{"execution":{"sessionID":"s"},"sessionID":"s"}"#) == "false"
+}
+
+test "cleanup_usage classifies missing sessions and failed replay bodies" {
+    assert clu_test_out("error", r#"{"message":"Session not found"}"#) == r#"{"kind":"missing"}"#
+    assert clu_test_out("error", r#"{"message":"runtime: SESSION NOT FOUND (ses_1)"}"#) == r#"{"kind":"missing"}"#
+    let failed = clu_test_out("error", r#"{"message":"usage report was rejected: 500"}"#)
+    assert failed == r#"{"kind":"failed","usageError":"usage report was rejected: 500","body":{"ok":false,"error":"usage replay failed: usage report was rejected: 500","retryable":true},"status":503}"#
+    let quoted = clu_test_out("error", r#"{"message":"bad \"quote\"\nline"}"#)
+    assert quoted.contains(r#""usageError":"bad \"quote\"\nline""#)
+    assert quoted.contains(r#""error":"usage replay failed: bad \"quote\"\nline""#)
+}

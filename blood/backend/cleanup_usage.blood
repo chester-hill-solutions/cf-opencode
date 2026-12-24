@@ -1,0 +1,132 @@
+namespace aboiteau.backend
+
+// Pure lifecycle cleanup usage decisions from src/conversation/cleanup-usage.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   cleanup_usage_replay_plan {"sessionID": str|null, "cleanupAlreadyFenced": bool}
+//     -> {"replay":true,"sessionID":str} | {"replay":false,"sessionID":null}
+//   cleanup_usage_execution_unsafe {"execution": any, "sessionID": str} -> bool
+//   cleanup_usage_error {"message": str} -> {"kind":"missing"}
+//     | {"kind":"failed","usageError":str,
+//        "body":{"ok":false,"error":str,"retryable":true},"status":503}
+
+priv fn clu_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn clu_string(document: std.json.Value, key: str) -> Option<str> {
+    match clu_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn clu_number(document: std.json.Value, key: str) -> Option<f64> {
+    match clu_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+pub fn cleanup_usage_replay_plan_value(document: std.json.Value) -> str {
+    let fenced = match clu_field(document, "cleanupAlreadyFenced") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let session_raw = clu_field(document, "sessionID") ?? .Null
+    let session_id: Option<str> = match session_raw {
+        .Str { value } => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    if fenced { return r#"{"replay":false,"sessionID":null}"# }
+    match session_id {
+        .Some(id) => "{\"replay\":true,\"sessionID\":${std.json.encode<str>(id)}}",
+        .None => r#"{"replay":false,"sessionID":null}"#,
+    }
+}
+
+pub fn cleanup_usage_execution_unsafe_value(document: std.json.Value) -> bool {
+    let session_id = match clu_string(document, "sessionID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let execution = match clu_field(document, "execution") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !execution.is_object() { return false }
+    let execution_session = match clu_string(execution, "sessionID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if execution_session != session_id { return false }
+    let terminal = match clu_number(execution, "terminalSeq") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match clu_number(execution, "startedSeq") {
+        .Some(started) => if started > terminal { return true },
+        .None => {}
+    }
+    match clu_number(execution, "latestStepSeq") {
+        .Some(latest) => if latest > terminal { return true },
+        .None => {}
+    }
+    false
+}
+
+pub fn cleanup_usage_error_value(document: std.json.Value) -> Option<str> {
+    let message = match clu_string(document, "message") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let lower = std.text.lower(message)
+    if lower.contains("session not found") {
+        return .Some(r#"{"kind":"missing"}"#)
+    }
+    let body = std.json.object()
+    body.push("ok", .Bool { value: false })
+    body.push("error", .Str { value: "usage replay failed: ${message}" })
+    body.push("retryable", .Bool { value: true })
+    let out = std.json.object()
+    out.push("kind", .Str { value: "failed" })
+    out.push("usageError", .Str { value: message })
+    out.push("body", body.finish())
+    out.push("status", .Number { value: std.json.Number { text: "503" } })
+    .Some(std.json.encode<std.json.Value>(out.finish()))
+}
+
+pub fn cleanup_usage_replay_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(cleanup_usage_replay_plan_value(document), mut out)
+}
+
+pub fn cleanup_usage_execution_unsafe_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if cleanup_usage_execution_unsafe_value(document) { "true" } else { "false" }, mut out)
+}
+
+pub fn cleanup_usage_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match cleanup_usage_error_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("cleanup_usage_replay_plan")
+pub fn wasm_cleanup_usage_replay_plan(input: [u8], mut out: [u8]) -> i32 {
+    cleanup_usage_replay_plan_abi(input, mut out)
+}
+
+@export("cleanup_usage_execution_unsafe")
+pub fn wasm_cleanup_usage_execution_unsafe(input: [u8], mut out: [u8]) -> i32 {
+    cleanup_usage_execution_unsafe_abi(input, mut out)
+}
+
+@export("cleanup_usage_error")
+pub fn wasm_cleanup_usage_error(input: [u8], mut out: [u8]) -> i32 {
+    cleanup_usage_error_abi(input, mut out)
+}
