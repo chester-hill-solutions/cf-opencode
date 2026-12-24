@@ -1,0 +1,63 @@
+namespace aboiteau.backend
+
+priv fn pnt(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? .Null
+}
+
+priv fn pn_out(input: str) -> std.json.Value {
+    pnt(provider_normalize_request_value(pnt(input)) ?? "null")
+}
+
+priv fn pn_f(result: std.json.Value, key: str) -> std.json.Value {
+    json_get(result, key) ?? .Null
+}
+
+priv fn pn_str_field(document: std.json.Value, key: str) -> str {
+    match json_get(document, key) {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+}
+
+priv fn pn_num_field(value: std.json.Value, key: str) -> f64 {
+    match json_get(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number) ?? -1.0,
+        _ => -1.0
+    }
+}
+
+test "provider_normalization fixes model options and agent prompt behavior" {
+    let model = pn_out(r#"{"kind":"chat","value":{"model":"alias","messages":[{"role":"user","content":"Hello"}],"stream":true,"max_tokens":16,"stream_options":{"include_usage":true}},"target":{"mode":"model","alias":"alias"}}"#)
+    assert json_get(model, "ok") == .Some(.Bool { value: true })
+    let value = pn_f(model, "value")
+    assert json_get(value, "stream") == .Some(.Bool { value: true })
+    assert json_get(value, "store") == .Some(.Bool { value: false })
+    assert json_get(value, "includeUsage") == .Some(.Bool { value: true })
+    let upstream = pn_f(value, "upstream")
+    assert pn_str_field(upstream, "model") == "gpt-6-luna"
+    assert pn_num_field(upstream, "max_completion_tokens") == 16.0
+    let agent = pn_out(r#"{"kind":"responses","value":{"model":"agent-alias","input":"Plain","background":true,"parallel_tool_calls":null},"target":{"mode":"agent","alias":"agent-alias"}}"#)
+    // parallel_tool_calls null is rejected by zod in the wrapper; Blood itself rejects agent options here.
+    assert json_get(agent, "ok") == .Some(.Bool { value: false })
+    let prompt = pn_out(r#"{"kind":"responses","value":{"model":"agent-alias","input":"Plain","background":true},"target":{"mode":"agent","alias":"agent-alias"}}"#)
+    assert json_get(prompt, "ok") == .Some(.Bool { value: true })
+    assert pn_str_field(pn_f(prompt, "value"), "prompt") == "Plain"
+    assert json_get(pn_f(prompt, "value"), "background") == .Some(.Bool { value: true })
+}
+
+test "provider_normalization enforces protocol errors without echoing values" {
+    let alias = pn_out(r#"{"kind":"responses","value":{"model":"other","input":"Hello"},"target":{"mode":"model","alias":"alias"}}"#)
+    assert json_get(alias, "ok") == .Some(.Bool { value: false })
+    assert pn_str_field(alias, "code") == "model_not_found"
+    let background = pn_out(r#"{"kind":"responses","value":{"model":"alias","input":"Hello","background":true,"store":false},"target":{"mode":"model","alias":"alias"}}"#)
+    assert json_get(background, "ok") == .Some(.Bool { value: false })
+    assert pn_str_field(background, "message") == "Background runs require storage and cannot stream."
+    let streaming = pn_out(r#"{"kind":"chat","value":{"model":"alias","messages":[{"role":"user","content":"Hello"}],"stream":false,"stream_options":{"include_usage":true}},"target":{"mode":"model","alias":"alias"}}"#)
+    assert pn_str_field(streaming, "message") == "Streaming options require stream=true."
+    let history = pn_out(r#"{"kind":"responses","value":{"model":"alias","input":[{"type":"function_call","call_id":"a","name":"f","arguments":"{}"}]},"target":{"mode":"model","alias":"alias"}}"#)
+    assert pn_str_field(history, "message") == "Check function declarations, call IDs and matching results."
+    let agent_options = pn_out(r#"{"kind":"responses","value":{"model":"alias","input":"hello","max_output_tokens":25},"target":{"mode":"agent","alias":"alias"}}"#)
+    assert pn_str_field(agent_options, "message") == "Agent runs use the agent’s own tools and generation settings."
+    let agent_prompt = pn_out(r#"{"kind":"responses","value":{"model":"alias","input":"   "},"target":{"mode":"agent","alias":"alias"}}"#)
+    assert pn_str_field(agent_prompt, "message") == "Agent runs accept text history ending in a user message."
+}

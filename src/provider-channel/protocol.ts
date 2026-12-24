@@ -1,8 +1,9 @@
 import { z } from "zod"
-import { channelModel, providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
+import { backend } from "../blood/backend"
+import { providerError, type ProviderInput, type ProviderKind, type ProviderTarget } from "./types"
 import {
-  agentPrompt, chatChoice, chatMessages, chatTools, completeHistory, responseChoice,
-  responseInput, responseMessages, responseTools,
+  chatChoice, chatMessages, chatTools,
+  responseChoice, responseInput, responseTools,
 } from "./protocol-messages"
 export { serializeProviderReply } from "./protocol-replies"
 
@@ -32,73 +33,11 @@ const responses = z.strictObject({
   truncation: z.literal("disabled").optional(),
 })
 
-type Chat = z.infer<typeof chat>
-type Request = Chat | z.infer<typeof responses>
+type NormalizedProvider =
+  | { ok: true; value: ProviderInput }
+  | { ok: false; status: number; code: string; message: string }
+
 const invalid = (message: string) => providerError(400, "invalid_request", message)
-
-function options(request: Request): ProviderInput {
-  if ("messages" in request) {
-    return { stream: request.stream, store: false, background: false, includeUsage: request.stream_options?.include_usage ?? false }
-  }
-  return { stream: request.stream, background: request.background, store: request.store }
-}
-
-function modelOptions(request: Request) {
-  if ("messages" in request) return {
-    tools: request.tools, choice: request.tool_choice, format: request.response_format,
-    limit: request.max_completion_tokens ?? request.max_tokens,
-  }
-  return {
-    tools: request.tools?.map(({ type, ...fn }) => ({ type, function: fn })),
-    choice: typeof request.tool_choice === "object"
-      ? { type: "function" as const, function: { name: request.tool_choice.name } } : request.tool_choice,
-    format: request.text?.format, limit: request.max_output_tokens,
-  }
-}
-
-function validTools({ tools, choice }: ReturnType<typeof modelOptions>) {
-  const names = new Set(tools?.map(tool => tool.function.name))
-  if (!names.size) return !choice || choice === "none" || choice === "auto"
-  if (names.size !== tools?.length) return false
-  return typeof choice !== "object" || names.has(choice.function.name)
-}
-
-function agentOptionsAllowed(request: Request) {
-  const { tools, choice, format, limit } = modelOptions(request)
-  return !tools?.length && (!choice || choice === "none") && !limit && (!format || format.type === "text") &&
-    request.parallel_tool_calls === undefined
-}
-
-function forModel(request: Request, messages: Chat["messages"]) {
-  const settings = modelOptions(request)
-  if (!validTools(settings) || !completeHistory(messages)) return invalid("Check function declarations, call IDs and matching results.")
-  const { tools, choice, format, limit } = settings
-  const upstream = {
-    model: channelModel, reasoning_effort: "none", service_tier: "default", stream: false, store: false,
-    n: 1, max_completion_tokens: limit ?? 4096, messages,
-    ...(format && { response_format: format }),
-    ...(tools?.length && { tools, tool_choice: choice, parallel_tool_calls: request.parallel_tool_calls }),
-  }
-  return { ...options(request), upstream }
-}
-
-function checkStreaming(request: Request, flags: ProviderInput) {
-  if (flags.background && (flags.stream || !flags.store)) return invalid("Background runs require storage and cannot stream.")
-  if ("messages" in request && request.stream_options && !flags.stream) return invalid("Streaming options require stream=true.")
-  return undefined
-}
-
-function normalize(request: Request, target: ProviderTarget): ProviderInput | Response {
-  if (request.model !== target.alias) return providerError(404, "model_not_found", "Choose a model listed for this key.")
-  const flags = options(request)
-  const error = checkStreaming(request, flags)
-  if (error) return error
-  const messages = "messages" in request ? request.messages : responseMessages(request.input, request.instructions)
-  if (target.mode === "model") return forModel(request, messages)
-  if (!agentOptionsAllowed(request)) return invalid("Agent runs use the agent’s own tools and generation settings.")
-  const prompt = agentPrompt(messages)
-  return prompt ? { ...flags, prompt } : invalid("Agent runs accept text history ending in a user message.")
-}
 
 function withinLimit(value: unknown) {
   try {
@@ -112,6 +51,8 @@ export function normalizeProviderRequest(kind: ProviderKind, body: unknown, targ
   if (!withinLimit(body)) return providerError(413, "request_too_large", "Limit the request to 64 KiB.")
   const parsed = (kind === "chat" ? chat : responses).safeParse(body)
   if (!parsed.success) return invalid("Expected text input, optional function tools and a maximum of 4096 output tokens. Unsupported fields are rejected.")
-  const value = normalize(parsed.data, target)
-  return withinLimit(value) ? value : providerError(413, "request_too_large", "Limit the normalized input to 64 KiB.")
+  const result = backend.providerNormalizeRequest<NormalizedProvider>({ kind, value: parsed.data, target })
+  if (!result.ok) return providerError(result.status, result.code, result.message)
+  return withinLimit(result.value) ? result.value : providerError(413, "request_too_large", "Limit the normalized input to 64 KiB.")
 }
+

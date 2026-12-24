@@ -712,4 +712,9 @@ export const workBackend = {
       wasm.objective_mailbox_incorporate(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  providerNormalizeRequest<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.provider_normalize_request(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

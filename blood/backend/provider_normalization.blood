@@ -1,0 +1,427 @@
+namespace aboiteau.backend
+
+// Pure provider request normalization from src/provider-channel/protocol.ts.
+//
+// ABI export:
+//   provider_normalize_request(input, out)
+//     {"kind": "chat"|"responses", "value": parsed request, "target": ProviderTarget}
+//     -> {"ok": true, "value": ProviderInput}
+//        | {"ok": false, "status": number, "code": str, "message": str}
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+pub const PROVIDER_CHANNEL_MODEL: str = "gpt-6-luna"
+
+priv fn pn_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn pn_string(document: std.json.Value, key: str) -> Option<str> {
+    match pn_field(document, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn pn_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match pn_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn pn_number(value: std.json.Value, key: str) -> Option<f64> {
+    match pn_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn pn_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn pn_fail(status: f64, code: str, message: str) -> str {
+    "{\"ok\":false,\"status\":${js_number_to_string(status)},\"code\":${std.json.encode<str>(code)},\"message\":${std.json.encode<str>(message)}}"
+}
+
+priv fn pn_success(value_json: str) -> str {
+    "{\"ok\":true,\"value\":${value_json}}"
+}
+
+priv fn pn_fail_invalid(message: str) -> str {
+    pn_fail(400.0, "invalid_request", message)
+}
+
+priv fn pn_tools_list(request: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match pn_field(request, "tools") {
+        .Some(.List { items }) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        .Some(.Null) => .None,
+        .Some(_) => .None,
+        .None => .None,
+    }
+}
+
+priv fn pn_tool_names(tools: Vec<std.json.Value>, is_chat: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        let tool = tools[i]
+        let name_opt: Option<str> = if is_chat {
+            match pn_field(tool, "function") {
+                .Some(fn_value) => pn_string(fn_value, "name"),
+                .None => .None
+            }
+        } else {
+            pn_string(tool, "name")
+        }
+        match name_opt {
+            .Some(name) => names.push(name),
+            .None => {}
+        }
+    }
+    names
+}
+
+priv fn pn_string_list_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn pn_choice_present(request: std.json.Value) -> bool {
+    match pn_field(request, "tool_choice") {
+        .Some(.Null) => false,
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn pn_choice_text(request: std.json.Value) -> str {
+    match pn_field(request, "tool_choice") {
+        .Some(.Str { value }) => value,
+        _ => ""
+    }
+}
+
+priv fn pn_choice_name(request: std.json.Value, is_chat: bool) -> Option<str> {
+    let choice = match pn_field(request, "tool_choice") {
+        .Some(.Object { .. }) => match pn_field(request, "tool_choice") { .Some(v) => v, .None => { return .None } },
+        _ => { return .None }
+    }
+    if is_chat {
+        match pn_field(choice, "function") {
+            .Some(fn_value) => pn_string(fn_value, "name"),
+            .None => .None,
+        }
+    } else {
+        pn_string(choice, "name")
+    }
+}
+
+priv fn pn_valid_tools(request: std.json.Value, is_chat: bool) -> bool {
+    let tools = pn_tools_list(request)
+    let raw_count: u64 = match tools {
+        .Some(list) => list.len(),
+        .None => 0
+    }
+    let choice_present = pn_choice_present(request)
+    let choice_text = pn_choice_text(request)
+    let choice_is_string = match pn_field(request, "tool_choice") {
+        .Some(.Str { .. }) => true,
+        _ => false
+    }
+    let choice_is_object = match pn_field(request, "tool_choice") {
+        .Some(.Object { .. }) => true,
+        _ => false
+    }
+    if raw_count == 0 {
+        if !choice_present { return true }
+        return choice_is_string && (choice_text == "none" || choice_text == "auto")
+    }
+    let names = match tools {
+        .Some(list) => pn_tool_names(list, is_chat),
+        .None => []
+    }
+    // Count distinct names; any missing name or duplicate invalidates the tool set.
+    let distinct: Vec<str> = []
+    for i in 0..names.len() {
+        if !pn_string_list_contains(distinct, names[i]) { distinct.push(names[i].clone()) }
+    }
+    if distinct.len() != raw_count { return false }
+    if !choice_is_object { return true }
+    let choice_name = match pn_choice_name(request, is_chat) { .Some(v) => v, .None => { return false } }
+    pn_string_list_contains(distinct, choice_name)
+}
+
+priv fn pn_limit(request: std.json.Value, is_chat: bool) -> Option<f64> {
+    if is_chat {
+        match pn_number(request, "max_completion_tokens") {
+            .Some(v) => .Some(v),
+            .None => pn_number(request, "max_tokens"),
+        }
+    } else {
+        pn_number(request, "max_output_tokens")
+    }
+}
+
+priv fn pn_response_format(request: std.json.Value, is_chat: bool) -> Option<std.json.Value> {
+    if is_chat {
+        match pn_field(request, "response_format") {
+            .Some(.Object { .. }) => pn_field(request, "response_format"),
+            _ => .None
+        }
+    } else {
+        match pn_field(request, "text") {
+            .Some(text) => match pn_field(text, "format") {
+                .Some(.Object { .. }) => pn_field(text, "format"),
+                _ => .None
+            },
+            .None => .None
+        }
+    }
+}
+
+priv fn pn_response_tools_json(request: std.json.Value) -> Option<str> {
+    let tools = match pn_tools_list(request) {
+        .Some(items) => items,
+        .None => []
+    }
+    if tools.len() == 0 { return .Some("[]") }
+    let out: str = "["
+    for i in 0..tools.len() {
+        if i > 0 { out.push(",") }
+        let tool = tools[i]
+        let name = match pn_string(tool, "name") { .Some(v) => v, .None => { return .None } }
+        let fn_obj: str = "{\"name\":${std.json.encode<str>(name)}"
+        match pn_field(tool, "description") {
+            .Some(.Str { value }) => {
+                fn_obj.push(",\"description\":")
+                fn_obj.push(std.json.encode<str>(value))
+            },
+            .Some(.Null) => fn_obj.push(",\"description\":null"),
+            _ => {}
+        }
+        match pn_field(tool, "parameters") {
+            .Some(v) => {
+                fn_obj.push(",\"parameters\":")
+                fn_obj.push(std.json.encode<std.json.Value>(v))
+            },
+            .None => {}
+        }
+        match pn_field(tool, "strict") {
+            .Some(.Bool { value }) => {
+                fn_obj.push(",\"strict\":")
+                fn_obj.push(pn_bool_text(value))
+            },
+            .Some(.Null) => fn_obj.push(",\"strict\":null"),
+            _ => {}
+        }
+        fn_obj.push("}")
+        out.push("{\"type\":\"function\",\"function\":${fn_obj}}")
+    }
+    out.push("]")
+    .Some(out)
+}
+
+priv fn pn_chat_tools_json(request: std.json.Value) -> Option<str> {
+    let items = match pn_tools_list(request) {
+        .Some(v) => v,
+        .None => []
+    }
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode<std.json.Value>(items[i]))
+    }
+    out.push("]")
+    .Some(out)
+}
+
+priv fn pn_choice_json(request: std.json.Value, is_chat: bool) -> str {
+    match pn_field(request, "tool_choice") {
+        .Some(.Str { value }) => std.json.encode<str>(value),
+        .Some(.Object { .. }) => {
+            if is_chat {
+                match pn_field(request, "tool_choice") {
+                    .Some(v) => std.json.encode<std.json.Value>(v),
+                    .None => "null"
+                }
+            } else {
+                let name = match pn_choice_name(request, false) { .Some(v) => v, .None => "" }
+                "{\"type\":\"function\",\"function\":{\"name\":${std.json.encode<str>(name)}}}"
+            }
+        },
+        _ => "null"
+    }
+}
+
+priv fn pn_parallel_json(request: std.json.Value) -> Option<str> {
+    match pn_bool(request, "parallel_tool_calls") {
+        .Some(flag) => .Some(pn_bool_text(flag)),
+        .None => .None
+    }
+}
+
+priv fn pn_agent_options_allowed(request: std.json.Value, is_chat: bool) -> bool {
+    let tools = pn_tools_list(request)
+    let tool_count: u64 = match tools {
+        .Some(items) => items.len(),
+        .None => 0
+    }
+    if tool_count > 0 { return false }
+    let choice_ok = match pn_field(request, "tool_choice") {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(.Str { value }) => value == "none",
+        .Some(_) => false,
+    }
+    if !choice_ok { return false }
+    if pn_limit(request, is_chat) is .Some(_) { return false }
+    let format_ok = match pn_response_format(request, is_chat) {
+        .None => true,
+        .Some(format) => match pn_string(format, "type") {
+            .Some(kind) => kind == "text",
+            .None => false
+        }
+    }
+    if !format_ok { return false }
+    if pn_field(request, "parallel_tool_calls") is .Some(_) { return false }
+    true
+}
+
+priv fn pn_messages_value(request: std.json.Value, is_chat: bool) -> Option<std.json.Value> {
+    if is_chat {
+        match pn_field(request, "messages") {
+            .Some(.List { .. }) => pn_field(request, "messages"),
+            _ => .None
+        }
+    } else {
+        let input_value = match pn_field(request, "input") { .Some(v) => v, .None => { return .None } }
+        let instructions = pn_field(request, "instructions") ?? .Null
+        let text = match provider_response_messages_value(input_value, instructions) { .Some(v) => v, .None => { return .None } }
+        .Some(std.json.Value.parse(text) ?? .Null)
+    }
+}
+
+priv fn pn_flags_body(request: std.json.Value, is_chat: bool) -> str {
+    if is_chat {
+        let stream = pn_bool(request, "stream") ?? false
+        let include_usage = match pn_field(request, "stream_options") {
+            .Some(options) => match pn_bool(options, "include_usage") { .Some(v) => v, .None => false },
+            .None => false
+        }
+        "\"stream\":${pn_bool_text(stream)},\"store\":false,\"background\":false,\"includeUsage\":${pn_bool_text(include_usage)}"
+    } else {
+        let stream = pn_bool(request, "stream") ?? false
+        let background = pn_bool(request, "background") ?? false
+        let store = match pn_bool(request, "store") {
+            .Some(v) => v,
+            .None => true
+        }
+        "\"stream\":${pn_bool_text(stream)},\"background\":${pn_bool_text(background)},\"store\":${pn_bool_text(store)}"
+    }
+}
+
+priv fn pn_streaming_error(request: std.json.Value, is_chat: bool, flags: std.json.Value) -> Option<str> {
+    let background = match pn_bool(flags, "background") { .Some(v) => v, .None => false }
+    let stream = match pn_bool(flags, "stream") { .Some(v) => v, .None => false }
+    let store = match pn_bool(flags, "store") { .Some(v) => v, .None => true }
+    if background && (stream || !store) {
+        return .Some(pn_fail_invalid("Background runs require storage and cannot stream."))
+    }
+    if is_chat && pn_field(request, "stream_options") is .Some(v) && json_truthy(v) && !stream {
+        return .Some(pn_fail_invalid("Streaming options require stream=true."))
+    }
+    .None
+}
+
+pub fn provider_normalize_request_value(document: std.json.Value) -> Option<str> {
+    let kind = match pn_string(document, "kind") { .Some(v) => v, .None => { return .None } }
+    let request = match pn_field(document, "value") { .Some(v) => v, .None => { return .None } }
+    if !request.is_object() { return .None }
+    let target = match pn_field(document, "target") { .Some(v) => v, .None => { return .None } }
+    let alias = match pn_string(target, "alias") { .Some(v) => v, .None => { return .None } }
+    let mode = match pn_string(target, "mode") { .Some(v) => v, .None => { return .None } }
+    let is_chat = kind == "chat"
+    let model_value = match pn_string(request, "model") { .Some(v) => v, .None => { return .None } }
+    if model_value != alias {
+        return .Some(pn_fail(404.0, "model_not_found", "Choose a model listed for this key."))
+    }
+    let flags_body = pn_flags_body(request, is_chat)
+    // Parse the flags we already rendered for the streaming checks.
+    let flags_obj = std.json.Value.parse("{${flags_body}}") ?? .Null
+    match pn_streaming_error(request, is_chat, flags_obj) {
+        .Some(error) => { return .Some(error) }
+        .None => {}
+    }
+    let messages_value = match pn_messages_value(request, is_chat) { .Some(v) => v, .None => { return .Some(pn_fail_invalid("Check function declarations, call IDs and matching results.")) } }
+    if mode == "model" {
+        if !pn_valid_tools(request, is_chat) ||
+            !provider_complete_history_value(messages_value) {
+            return .Some(pn_fail_invalid("Check function declarations, call IDs and matching results."))
+        }
+        let tools = pn_tools_list(request)
+        let tool_count: u64 = match tools {
+            .Some(items) => items.len(),
+            .None => 0
+        }
+        let limit = pn_limit(request, is_chat)
+        let limit_value = match limit { .Some(v) => v, .None => 4096.0 }
+        let messages_json = std.json.encode<std.json.Value>(messages_value)
+        let upstream: str = "{\"model\":\"${PROVIDER_CHANNEL_MODEL}\",\"reasoning_effort\":\"none\",\"service_tier\":\"default\",\"stream\":false,\"store\":false,\"n\":1,\"max_completion_tokens\":${js_number_to_string(limit_value)},\"messages\":${messages_json}"
+        match pn_response_format(request, is_chat) {
+            .Some(format) => {
+                upstream.push(",\"response_format\":")
+                upstream.push(std.json.encode<std.json.Value>(format))
+            },
+            .None => {}
+        }
+        if tool_count > 0 {
+            let tools_json = if is_chat {
+                match pn_chat_tools_json(request) { .Some(v) => v, .None => "[]" }
+            } else {
+                match pn_response_tools_json(request) { .Some(v) => v, .None => "[]" }
+            }
+            upstream.push(",\"tools\":")
+            upstream.push(tools_json)
+            if pn_choice_present(request) {
+                upstream.push(",\"tool_choice\":")
+                upstream.push(pn_choice_json(request, is_chat))
+            }
+            match pn_parallel_json(request) {
+                .Some(flag) => {
+                    upstream.push(",\"parallel_tool_calls\":")
+                    upstream.push(flag)
+                },
+                .None => {}
+            }
+        }
+        upstream.push("}")
+        return .Some(pn_success("{${flags_body},\"upstream\":${upstream}}"))
+    }
+    if !pn_agent_options_allowed(request, is_chat) {
+        return .Some(pn_fail_invalid("Agent runs use the agent’s own tools and generation settings."))
+    }
+    let prompt = match provider_agent_prompt_value(messages_value) {
+        .Some(v) => v,
+        .None => { return .Some(pn_fail_invalid("Agent runs accept text history ending in a user message.")) }
+    }
+    .Some(pn_success("{${flags_body},\"prompt\":${std.json.encode<str>(prompt)}}"))
+}
+
+pub fn provider_normalize_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match provider_normalize_request_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("provider_normalize_request")
+pub fn wasm_provider_normalize_request(input: [u8], mut out: [u8]) -> i32 {
+    provider_normalize_request_abi(input, mut out)
+}
