@@ -1,0 +1,1268 @@
+namespace aboiteau.backend
+
+// Pure native-check grant and admission policy from
+// src/conversation/native-check-grants.ts and the grant parser in
+// src/conversation/requests.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   native_check_grant_constants(out) -> constants JSON
+//   native_check_grant_key(input, out) JSON string -> grant storage key
+//   native_check_grant_parse(input, out) any -> {"ok":true,"value":...}|{"ok":false}
+//   native_check_grant_has_admission(input, out) -> bool
+//   native_check_grant_pinned_request(input, out)
+//     -> {"ok":true,"requestID":str|null}|{"ok":false,"error":str}
+//   native_check_grant_reserve_request(input, out)
+//     -> {"ok":true,"request":...}|{"ok":false,"error":str}
+//   native_check_grant_admission(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_reserve(input, out)
+//     -> {"ok":true,"replay":bool,"grant":Grant?}|{"ok":false,"error":str}
+//   native_check_grant_access_precheck(input, out)
+//     -> {"ok":true,"key":str}|{"ok":false,"error":str}
+//   native_check_grant_assert(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_assert_action(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_pin_owner(input, out)
+//     -> {"ok":true,"alreadyPinned":bool}|{"ok":false,"error":str}
+//   native_check_grant_source_check(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_pin_reusable(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_current_owner(input, out)
+//     -> {"ok":true}|{"ok":false,"error":str}
+//   native_check_grant_revoke_target(input, out)
+//     -> {"ok":true,"key":str}|{"ok":false}
+//   native_check_grant_revoke(input, out)
+//     -> {"ok":false}|{"ok":true,"stamp":bool}
+
+const NG_TEST_SCOPE: str = "workspace-test-v1"
+const NG_WRITE_SCOPE: str = "workspace-write-v1"
+const NG_PREFIX: str = "operatorNativeCheckGrant:"
+const NG_LIFETIME_MS: f64 = 1_800_000.0
+const NG_PATH_LIMIT: u64 = 64
+const NG_PATH_BYTES: u64 = 240
+const NG_MAX_DEPTH: u64 = 32
+const NG_DENIED: str = "Operator check grant unavailable"
+const NG_ADMISSION_CONFLICT: str = "Operator check grant admission conflict"
+const NG_GRANT_CONFLICT: str = "Operator check grant conflict"
+const NG_MALFORMED_STATE: str = "Native writer grant state is malformed"
+const NG_MALFORMED_PIN: str = "Native writer grant pin is malformed"
+const NG_INVALID_REQUEST: str = "Invalid operator check request"
+const NG_OWNER_CONFLICT: str = "Operator check grant owner conflict"
+const NG_SOURCE_CHANGED: str = "Operator check grant source changed"
+const NG_ALREADY_USED: str = "Operator check grant already used"
+const NG_PUBLICATION_CONFLICT: str = "Operator check publication authority conflict"
+
+// ---------------------------------------------------------------------------
+// Basic JSON helpers
+
+priv fn ng_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn ng_present(document: std.json.Value, key: str) -> bool {
+    match ng_field(document, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ng_string(document: std.json.Value, key: str) -> Option<str> {
+    match ng_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn ng_number(document: std.json.Value, key: str) -> Option<f64> {
+    match ng_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn ng_truthy_field(document: std.json.Value, key: str) -> bool {
+    match ng_field(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn ng_property_string_equals(document: std.json.Value, key: str, expected: str) -> bool {
+    match ng_field(document, key) {
+        .Some(.Str { value }) => value == expected,
+        _ => false,
+    }
+}
+
+priv fn ng_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn ng_ok() -> str {
+    "{\"ok\":true}"
+}
+
+priv fn ng_error(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript strict equality for JSON values (properties may be absent)
+
+priv fn ng_strict_equal_option(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => right is .None,
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => match l {
+                .Null => r is .Null,
+                .Bool { value: a } => match r {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match r {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .Str { value: a } => match r {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+    }
+}
+
+priv fn ng_strict_property_equal(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    if !left.is_object() || !right.is_object() { return false }
+    ng_strict_equal_option(ng_field(left, key), ng_field(right, key))
+}
+
+priv fn ng_strict_pair_equal(left: std.json.Value, left_key: str, right: std.json.Value, right_key: str) -> bool {
+    if !left.is_object() || !right.is_object() { return false }
+    ng_strict_equal_option(ng_field(left, left_key), ng_field(right, right_key))
+}
+
+priv fn ng_option_str_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => right is .None,
+    }
+}
+
+priv fn ng_json_stringify_option(value: Option<std.json.Value>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(std.json.encode<std.json.Value>(v)),
+        .None => .None,
+    }
+}
+
+priv fn ng_strings_json_list(values: Vec<str>) -> str {
+    let text: str = "["
+    for i in 0..values.len() {
+        if i > 0u64 { text.push(",") }
+        text.push(std.json.encode<str>(values[i].clone()))
+    }
+    text.push("]")
+    text
+}
+
+priv fn ng_collect_strings(value: std.json.Value) -> Option<Vec<str>> {
+    let items = match value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let values: Vec<str> = []
+    for i in 0..items.len() {
+        match items[i].clone() {
+            .Str { value: text } => values.push(text),
+            _ => { return .None }
+        }
+    }
+    .Some(values)
+}
+
+// ---------------------------------------------------------------------------
+// Workspace path and grant request parsing
+
+/// validateWorkspaceRevisionPath from src/workspace-revision-snapshot.ts.
+pub fn native_check_grant_valid_path_text(value: str) -> bool {
+    if value.len() == 0u64 || value.len() > NG_PATH_BYTES { return false }
+    if value.byte(0) == '/' || value.byte(value.len() - 1u64) == '/' { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-' || c == '/') { return false }
+    }
+    if value.contains("//") { return false }
+    let parts = value.split("/")
+    if parts.len() > NG_MAX_DEPTH { return false }
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." || part.len() > 255u64 { return false }
+        let lower = std.text.ascii_lower_str(part)
+        if lower == ".git" || lower == ".stow" || lower == ".ssh" || lower == ".state" ||
+            lower == "node_modules" || lower.starts_with(".env") { return false }
+    }
+    true
+}
+
+priv fn ng_parse_write_paths(paths_value: std.json.Value) -> Option<Vec<str>> {
+    let items = match paths_value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if items.len() < 1u64 || items.len() > NG_PATH_LIMIT { return .None }
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        let text = match items[i].clone() {
+            .Str { value } => value,
+            _ => { return .None }
+        }
+        if !native_check_grant_valid_path_text(text) { return .None }
+        paths.push(text)
+    }
+    for i in 0..paths.len() {
+        let lower_i = std.text.ascii_lower_str(paths[i].clone())
+        for j in (i + 1u64)..paths.len() {
+            if lower_i == std.text.ascii_lower_str(paths[j].clone()) { return .None }
+        }
+    }
+    for i in 0..paths.len() {
+        let parts = paths[i].clone().split("/")
+        if parts.len() > 1u64 {
+            let prefix: str = ""
+            for j in 0..(parts.len() - 1u64) {
+                if j > 0u64 { prefix.push("/") }
+                prefix.push(parts[j].clone())
+                let lower_prefix = std.text.ascii_lower_str(prefix)
+                for k in 0..paths.len() {
+                    if lower_prefix == std.text.ascii_lower_str(paths[k].clone()) { return .None }
+                }
+            }
+        }
+    }
+    paths.sort_by { left, right => objective_evidence_compare(left, right) }
+    .Some(paths)
+}
+
+priv fn ng_exact_grant_object(document: std.json.Value) -> bool {
+    match document {
+        .Object { keys, values: _values } => {
+            let seen_scope = false
+            let seen_paths = false
+            let other = false
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key == "scope" { seen_scope = true }
+                else if key == "paths" { seen_paths = true }
+                else { other = true }
+            }
+            keys.len() == 2u64 && !other && seen_scope && seen_paths
+        },
+        _ => false,
+    }
+}
+
+priv fn ng_canonical_grant_json(document: std.json.Value) -> Option<str> {
+    match document {
+        .Str { value } => if value == NG_TEST_SCOPE { .Some(std.json.encode<str>(NG_TEST_SCOPE)) } else { .None },
+        .Object { .. } => {
+            if !ng_exact_grant_object(document) { return .None }
+            let scope = match ng_string(document, "scope") { .Some(v) => v, .None => { return .None } }
+            if scope != NG_WRITE_SCOPE { return .None }
+            let paths_value = match ng_field(document, "paths") { .Some(v) => v, .None => { return .None } }
+            let paths = match ng_parse_write_paths(paths_value) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            .Some("{\"scope\":${std.json.encode<str>(NG_WRITE_SCOPE)},\"paths\":${ng_strings_json_list(paths)}}")
+        },
+        _ => .None,
+    }
+}
+
+pub fn native_check_grant_parse_value(document: std.json.Value) -> str {
+    match ng_canonical_grant_json(document) {
+        .Some(json) => "{\"ok\":true,\"value\":${json}}",
+        .None => "{\"ok\":false}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grant shape, identity and binding matching
+
+priv fn ng_schema_one(grant: std.json.Value) -> bool {
+    if !grant.is_object() { return false }
+    match ng_field(grant, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn ng_same_selection(left: std.json.Value, right: std.json.Value) -> bool {
+    if !left.is_object() || !right.is_object() { return false }
+    if !ng_strict_property_equal(left, right, "bindingID") { return false }
+    workspace_repository_same_selection_values(left, right)
+}
+
+priv fn ng_same_binding(left: std.json.Value, right: std.json.Value) -> bool {
+    if !ng_same_selection(left, right) { return false }
+    if !ng_property_string_equals(left, "status", "bound") { return false }
+    if !ng_property_string_equals(right, "status", "bound") { return false }
+    ng_strict_property_equal(left, right, "baseCommit")
+}
+
+priv fn ng_same_admission_binding(left: std.json.Value, right: std.json.Value) -> bool {
+    if !ng_same_selection(left, right) { return false }
+    if ng_property_string_equals(left, "status", "pending") { return true }
+    if ng_property_string_equals(right, "status", "pending") { return true }
+    ng_strict_property_equal(left, right, "baseCommit")
+}
+
+priv fn ng_valid_stored_grant_paths(grant: std.json.Value) -> bool {
+    if !grant.is_object() { return false }
+    let scope = match ng_string(grant, "scope") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if scope == NG_TEST_SCOPE { return !ng_present(grant, "paths") }
+    if scope != NG_WRITE_SCOPE { return false }
+    let paths_value = match ng_field(grant, "paths") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let parsed = match ng_parse_write_paths(paths_value) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let original = match ng_json_stringify_option(ng_field(grant, "paths")) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    original == ng_strings_json_list(parsed)
+}
+
+priv fn ng_same_grant_request(grant: std.json.Value, requested: std.json.Value) -> bool {
+    if !grant.is_object() { return false }
+    let scope = match ng_string(grant, "scope") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    match requested {
+        .Str { value: _ } => scope == NG_TEST_SCOPE,
+        .Object { .. } => {
+            if scope != NG_WRITE_SCOPE { return false }
+            let requested_paths = match ng_field(requested, "paths") {
+                .Some(v) => v,
+                .None => { return false }
+            }
+            let paths = match ng_collect_strings(requested_paths) {
+                .Some(v) => v,
+                .None => { return false }
+            }
+            paths.sort_by { left, right => objective_evidence_compare(left, right) }
+            let actual = match ng_json_stringify_option(ng_field(grant, "paths")) {
+                .Some(v) => v,
+                .None => { return false }
+            }
+            actual == ng_strings_json_list(paths)
+        },
+        _ => false,
+    }
+}
+
+priv fn ng_same_grant_paths(left: std.json.Value, right: std.json.Value) -> bool {
+    if !left.is_object() || !right.is_object() { return false }
+    if !ng_strict_property_equal(left, right, "scope") { return false }
+    let scope = match ng_string(left, "scope") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if scope == NG_TEST_SCOPE { return true }
+    if scope != NG_WRITE_SCOPE { return false }
+    ng_option_str_equal(
+        ng_json_stringify_option(ng_field(left, "paths")),
+        ng_json_stringify_option(ng_field(right, "paths")),
+    )
+}
+
+priv fn ng_turn_id_text(turn_id: str) -> bool {
+    if !turn_id.starts_with("turn_") { return false }
+    workspace_check_uuid_text(turn_id[5..turn_id.len()].clone())
+}
+
+priv fn ng_admission_key_text(key: str) -> bool {
+    if key.len() < 1u64 || key.len() > 128u64 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == ':' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Admission state validation
+
+priv fn ng_find_turn(state: std.json.Value, turn_id: str) -> Option<std.json.Value> {
+    let turns = match ng_field(state, "turns") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let items = match turns {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item.is_object() && ng_property_string_equals(item, "id", turn_id) {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+priv fn ng_unstarted_accepted(turn: Option<std.json.Value>) -> bool {
+    let value = match turn {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !value.is_object() { return false }
+    if !ng_property_string_equals(value, "state", "accepted") { return false }
+    if ng_truthy_field(value, "sessionID") { return false }
+    if ng_truthy_field(value, "reservationID") { return false }
+    true
+}
+
+priv fn ng_length_truthy(state: std.json.Value, key: str) -> bool {
+    match ng_field(state, key) {
+        .None => false,
+        .Some(.Null) => false,
+        .Some(.List { items }) => items.len() > 0u64,
+        .Some(.Str { value }) => utf16_length(value) > 0u64,
+        .Some(value) => if value.is_object() { ng_truthy_field(value, "length") } else { false },
+    }
+}
+
+priv fn ng_idle_without_hold(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    if ng_truthy_field(state, "budgetReservation") { return false }
+    if ng_length_truthy(state, "queue") { return false }
+    match ng_field(state, "phase") {
+        .None => true,
+        .Some(.Str { value }) => value == "idle",
+        _ => false,
+    }
+}
+
+priv fn ng_admission_key_matches(state: std.json.Value, turn_id: str, key: str) -> bool {
+    let turn_keys = match ng_field(state, "turnKeys") {
+        .Some(v) => if v.is_object() { v } else { return false },
+        .None => { return false }
+    }
+    let entry = match ng_field(turn_keys, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !entry.is_object() { return false }
+    ng_property_string_equals(entry, "turnID", turn_id)
+}
+
+priv fn ng_valid_admission_identity(turn_id: str, key: str) -> bool {
+    ng_turn_id_text(turn_id) && ng_admission_key_text(key)
+}
+
+priv fn ng_valid_admission(identity_ok: bool, state: std.json.Value, turn_id: str, key: str) -> bool {
+    if !identity_ok { return false }
+    if !state.is_object() { return false }
+    if !ng_property_string_equals(state, "turnID", turn_id) { return false }
+    if !ng_unstarted_accepted(ng_find_turn(state, turn_id)) { return false }
+    if !ng_idle_without_hold(state) { return false }
+    ng_admission_key_matches(state, turn_id, key)
+}
+
+// ---------------------------------------------------------------------------
+// Active turn / publication authority matching
+
+priv fn ng_active_turn_matches(state: std.json.Value, owner: std.json.Value) -> bool {
+    if !state.is_object() || !owner.is_object() { return false }
+    if !ng_strict_property_equal(state, owner, "turnID") { return false }
+    if !ng_strict_property_equal(state, owner, "sessionID") { return false }
+    ng_property_string_equals(state, "phase", "running")
+}
+
+priv fn ng_active_reservation_matches(state: std.json.Value, owner: std.json.Value) -> bool {
+    if !state.is_object() || !owner.is_object() { return false }
+    let budget = match ng_field(state, "budgetReservation") {
+        .Some(v) => if v.is_object() { v } else { return false },
+        .None => { return false }
+    }
+    if !ng_strict_pair_equal(budget, "reservationID", owner, "operationID") { return false }
+    match ng_field(budget, "dispatched") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+}
+
+priv fn ng_turn_matches(state: std.json.Value, owner: std.json.Value) -> bool {
+    if !state.is_object() || !owner.is_object() { return false }
+    let owner_turn = match ng_string(owner, "turnID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let turn = match ng_find_turn(state, owner_turn) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !ng_strict_property_equal(turn, owner, "sessionID") { return false }
+    if !ng_strict_pair_equal(turn, "reservationID", owner, "operationID") { return false }
+    let state_text = match ng_string(turn, "state") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !(state_text == "dispatched" || state_text == "running") { return false }
+    match ng_field(turn, "cancellation") {
+        .Some(cancellation) => {
+            if cancellation.is_object() && ng_truthy_field(cancellation, "requested") { return false }
+        },
+        .None => {}
+    }
+    true
+}
+
+priv fn ng_current_admission_matches(state: std.json.Value, grant: std.json.Value, owner: std.json.Value) -> bool {
+    if !state.is_object() || !grant.is_object() || !owner.is_object() { return false }
+    if !ng_active_turn_matches(state, owner) { return false }
+    if !ng_active_reservation_matches(state, owner) { return false }
+    if !ng_turn_matches(state, owner) { return false }
+    let key = match ng_string(grant, "idempotencyKey") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let turn_keys = match ng_field(state, "turnKeys") {
+        .Some(v) => if v.is_object() { v } else { return false },
+        .None => { return false }
+    }
+    let entry = match ng_field(turn_keys, key) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !entry.is_object() { return false }
+    ng_strict_equal_option(ng_field(entry, "turnID"), ng_field(owner, "turnID"))
+}
+
+// ---------------------------------------------------------------------------
+// Grant validity and assertions
+
+priv fn ng_valid_grant_core(
+    grant: std.json.Value,
+    conversation_id: str,
+    owner: std.json.Value,
+    binding: std.json.Value,
+    now: f64,
+) -> bool {
+    if !ng_schema_one(grant) { return false }
+    if !ng_valid_stored_grant_paths(grant) { return false }
+    if !ng_property_string_equals(grant, "conversationID", conversation_id) { return false }
+    if !ng_strict_property_equal(grant, owner, "turnID") { return false }
+    if ng_present(grant, "revokedAt") { return false }
+    let expires = match ng_number(grant, "expiresAt") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !(expires > now) { return false }
+    let grant_binding = match ng_field(grant, "binding") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    ng_same_admission_binding(grant_binding, binding)
+}
+
+priv fn ng_use_field_matches(grant: std.json.Value, field: str, expected: Option<std.json.Value>) -> bool {
+    match ng_field(grant, field) {
+        .None => true,
+        .Some(value) => {
+            if !json_truthy(value) { return true }
+            ng_strict_equal_option(.Some(value), expected)
+        },
+    }
+}
+
+priv fn ng_valid_grant_use(grant: std.json.Value, owner: std.json.Value, request_id: str) -> bool {
+    let request_ok = ng_use_field_matches(grant, "requestID", .Some(.Str { value: request_id.clone() }))
+    let revision_ok = ng_use_field_matches(grant, "revisionID", ng_field(owner, "revisionID"))
+    request_ok && revision_ok
+}
+
+priv fn ng_assert_grant(
+    grant: std.json.Value,
+    conversation_id: str,
+    owner: std.json.Value,
+    binding: std.json.Value,
+    request_id: str,
+    now: f64,
+) -> bool {
+    if !ng_valid_grant_core(grant, conversation_id, owner, binding, now) { return false }
+    ng_valid_grant_use(grant, owner, request_id)
+}
+
+priv fn ng_is_replay_grant(
+    existing: std.json.Value,
+    conversation_id: str,
+    turn_id: str,
+    key: str,
+    request: std.json.Value,
+    binding: std.json.Value,
+    now: f64,
+) -> bool {
+    if !ng_schema_one(existing) { return false }
+    if !ng_property_string_equals(existing, "conversationID", conversation_id) { return false }
+    if !ng_property_string_equals(existing, "turnID", turn_id) { return false }
+    if !ng_property_string_equals(existing, "idempotencyKey", key) { return false }
+    if !ng_same_grant_request(existing, request) { return false }
+    let existing_binding = match ng_field(existing, "binding") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !ng_same_admission_binding(existing_binding, binding) { return false }
+    if ng_present(existing, "revokedAt") { return false }
+    let expires = match ng_number(existing, "expiresAt") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    expires > now
+}
+
+// ---------------------------------------------------------------------------
+// Method value functions
+
+pub fn native_check_grant_constants_value() -> str {
+    "{\"testScope\":\"workspace-test-v1\",\"writeScope\":\"workspace-write-v1\",\"prefix\":\"operatorNativeCheckGrant:\",\"lifetimeMs\":1800000,\"writePathLimit\":64,\"pathBytes\":240,\"maxPathDepth\":32,\"defaultArgv\":[\"bun\",\"test\"],\"deniedError\":\"Operator check grant unavailable\"}"
+}
+
+pub fn native_check_grant_key_text(turn_id: str) -> str {
+    "${NG_PREFIX}${turn_id}"
+}
+
+pub fn native_check_grant_has_admission_value(document: std.json.Value) -> Option<str> {
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let key = match ng_string(document, "idempotencyKey") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request = match ng_field(document, "request") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let matches = json_truthy(grant) && ng_schema_one(grant) && ng_valid_stored_grant_paths(grant) &&
+        ng_property_string_equals(grant, "conversationID", conversation_id) &&
+        ng_property_string_equals(grant, "turnID", turn_id) &&
+        ng_property_string_equals(grant, "idempotencyKey", key) &&
+        ng_same_grant_request(grant, request)
+    .Some(ng_bool(matches))
+}
+
+pub fn native_check_grant_pinned_request_value(document: std.json.Value) -> Option<str> {
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !json_truthy(grant) { return .Some("{\"ok\":true,\"requestID\":null}") }
+    if !ng_schema_one(grant) || !ng_property_string_equals(grant, "conversationID", conversation_id) ||
+        !ng_property_string_equals(grant, "turnID", turn_id) || !ng_valid_stored_grant_paths(grant) {
+        return .Some(ng_error(NG_MALFORMED_STATE))
+    }
+    if !ng_present(grant, "requestID") { return .Some("{\"ok\":true,\"requestID\":null}") }
+    let request_id = match ng_string(grant, "requestID") {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_MALFORMED_PIN)) }
+    }
+    let revision_ok = match ng_field(grant, "revisionID") {
+        .Some(.Str { value }) => workspace_check_uuid_text(value),
+        .Some(.Null) => false,
+        _ => false,
+    }
+    if !workspace_check_uuid_text(request_id) || !revision_ok {
+        return .Some(ng_error(NG_MALFORMED_PIN))
+    }
+    .Some("{\"ok\":true,\"requestID\":${std.json.encode<str>(request_id)}}")
+}
+
+pub fn native_check_grant_reserve_request_value(document: std.json.Value) -> str {
+    let request = match ng_field(document, "request") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let write_available = ng_truthy_field(document, "writeAvailable")
+    let canonical = ng_canonical_grant_json(request)
+    let is_string = match request {
+        .Str { value } => value == NG_TEST_SCOPE,
+        _ => false,
+    }
+    match canonical {
+        .Some(json) => {
+            if !is_string && !write_available { return ng_error(NG_ADMISSION_CONFLICT) }
+            "{\"ok\":true,\"request\":${json}}"
+        },
+        .None => ng_error(NG_ADMISSION_CONFLICT),
+    }
+}
+
+pub fn native_check_grant_admission_value(document: std.json.Value) -> str {
+    let state = match ng_field(document, "state") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return ng_error(NG_ADMISSION_CONFLICT) }
+    }
+    let key = match ng_string(document, "idempotencyKey") {
+        .Some(v) => v,
+        .None => { return ng_error(NG_ADMISSION_CONFLICT) }
+    }
+    let identity_ok = ng_valid_admission_identity(turn_id, key)
+    if ng_valid_admission(identity_ok, state, turn_id, key) {
+        ng_ok()
+    } else {
+        ng_error(NG_ADMISSION_CONFLICT)
+    }
+}
+
+pub fn native_check_grant_reserve_value(document: std.json.Value) -> Option<str> {
+    let request = match ng_field(document, "request") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let key = match ng_string(document, "idempotencyKey") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let binding = match ng_field(document, "binding") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let now = match ng_number(document, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let is_write = match request {
+        .Object { .. } => true,
+        .Str { value } => if value == NG_TEST_SCOPE { false } else { return .None },
+        _ => { return .None }
+    }
+    let existing = match ng_field(document, "existing") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if json_truthy(existing) {
+        if ng_is_replay_grant(existing, conversation_id, turn_id, key, request, binding, now) {
+            return .Some("{\"ok\":true,\"replay\":true}")
+        }
+        return .Some(ng_error(NG_GRANT_CONFLICT))
+    }
+    let claim_fields: str = if is_write {
+        let paths_value = match ng_field(request, "paths") {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let paths = match ng_collect_strings(paths_value) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        paths.sort_by { left, right => objective_evidence_compare(left, right) }
+        "\"scope\":${std.json.encode<str>(NG_WRITE_SCOPE)},\"paths\":${ng_strings_json_list(paths)}"
+    } else {
+        "\"scope\":${std.json.encode<str>(NG_TEST_SCOPE)}"
+    }
+    let grant = "{\"schemaVersion\":1,${claim_fields},\"conversationID\":${std.json.encode<str>(conversation_id)},\"turnID\":${std.json.encode<str>(turn_id)},\"idempotencyKey\":${std.json.encode<str>(key)},\"binding\":${std.json.encode<std.json.Value>(binding)},\"issuedAt\":${js_number_to_string(now)},\"expiresAt\":${js_number_to_string(now + NG_LIFETIME_MS)}}"
+    .Some("{\"ok\":true,\"replay\":false,\"grant\":${grant}}")
+}
+
+pub fn native_check_grant_access_precheck_value(document: std.json.Value) -> Option<str> {
+    let action = match ng_string(document, "action") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if action != "command" && action != "writeGrant" && action != "assertPublication" && action != "assertWritePublication" {
+        return .None
+    }
+    let write_available = ng_truthy_field(document, "writeAvailable")
+    if (action == "writeGrant" || action == "assertWritePublication") && !write_available {
+        return .Some(ng_error(NG_DENIED))
+    }
+    let request_id = match ng_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_INVALID_REQUEST)) }
+    }
+    if !workspace_check_uuid_text(request_id) { return .Some(ng_error(NG_INVALID_REQUEST)) }
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some("{\"ok\":true,\"key\":${std.json.encode<str>(native_check_grant_key_text(turn_id))}}")
+}
+
+pub fn native_check_grant_assert_value(document: std.json.Value) -> Option<str> {
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner = match ng_field(document, "owner") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let binding = match ng_field(document, "binding") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request_id = match ng_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let now = match ng_number(document, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if ng_assert_grant(grant, conversation_id, owner, binding, request_id, now) {
+        .Some(ng_ok())
+    } else {
+        .Some(ng_error(NG_DENIED))
+    }
+}
+
+pub fn native_check_grant_assert_action_value(document: std.json.Value) -> Option<str> {
+    let action = match ng_string(document, "action") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if action != "command" && action != "writeGrant" && action != "assertPublication" && action != "assertWritePublication" {
+        return .None
+    }
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner = match ng_field(document, "owner") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let binding = match ng_field(document, "binding") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request_id = match ng_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let now = match ng_number(document, "now") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !ng_assert_grant(grant, conversation_id, owner, binding, request_id, now) {
+        return .Some(ng_error(NG_DENIED))
+    }
+    let scope = match ng_string(grant, "scope") {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_DENIED)) }
+    }
+    if action == "command" {
+        if scope != NG_TEST_SCOPE { return .Some(ng_error(NG_DENIED)) }
+        return .Some(ng_ok())
+    }
+    if action == "writeGrant" {
+        if scope != NG_WRITE_SCOPE { return .Some(ng_error(NG_DENIED)) }
+        return .Some(ng_ok())
+    }
+    if action == "assertPublication" {
+        if scope != NG_TEST_SCOPE { return .Some(ng_error(NG_DENIED)) }
+        if !ng_property_string_equals(grant, "requestID", request_id) { return .Some(ng_error(NG_DENIED)) }
+        if !ng_strict_property_equal(grant, owner, "revisionID") { return .Some(ng_error(NG_DENIED)) }
+        return .Some(ng_ok())
+    }
+    // assertWritePublication
+    if scope != NG_WRITE_SCOPE { return .Some(ng_error(NG_DENIED)) }
+    let supplied_value = match ng_field(document, "paths") {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_DENIED)) }
+    }
+    let supplied = match ng_parse_write_paths(supplied_value) {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_DENIED)) }
+    }
+    let grant_paths = match ng_json_stringify_option(ng_field(grant, "paths")) {
+        .Some(v) => v,
+        .None => { return .Some(ng_error(NG_DENIED)) }
+    }
+    if grant_paths != ng_strings_json_list(supplied) { return .Some(ng_error(NG_DENIED)) }
+    if !ng_property_string_equals(grant, "requestID", request_id) { return .Some(ng_error(NG_DENIED)) }
+    if !ng_strict_property_equal(grant, owner, "revisionID") { return .Some(ng_error(NG_DENIED)) }
+    .Some(ng_ok())
+}
+
+pub fn native_check_grant_pin_owner_value(document: std.json.Value) -> Option<str> {
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let current_binding = match ng_field(document, "currentBinding") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let binding = match ng_field(document, "binding") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let state = match ng_field(document, "state") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner = match ng_field(document, "owner") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let grant_binding = match ng_field(grant, "binding") {
+        .Some(v) => v,
+        .None => std.json.Value.Null
+    }
+    if !ng_same_binding(current_binding, binding) { return .Some(ng_error(NG_OWNER_CONFLICT)) }
+    if !ng_same_selection(grant_binding, current_binding) { return .Some(ng_error(NG_OWNER_CONFLICT)) }
+    if !ng_current_admission_matches(state, grant, owner) { return .Some(ng_error(NG_OWNER_CONFLICT)) }
+    let already = ng_truthy_field(grant, "requestID")
+    .Some("{\"ok\":true,\"alreadyPinned\":${ng_bool(already)}}")
+}
+
+pub fn native_check_grant_source_check_value(document: std.json.Value) -> Option<str> {
+    let head_revision = match ng_field(document, "headRevisionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner_revision = match ng_field(document, "ownerRevisionID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if ng_strict_equal_option(.Some(head_revision), .Some(owner_revision)) {
+        .Some(ng_ok())
+    } else {
+        .Some(ng_error(NG_SOURCE_CHANGED))
+    }
+}
+
+pub fn native_check_grant_pin_reusable_value(document: std.json.Value) -> Option<str> {
+    let current = match ng_field(document, "current") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let prior = match ng_field(document, "prior") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let request_id = match ng_string(document, "requestID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner = match ng_field(document, "owner") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !json_truthy(current) { return .Some(ng_error(NG_ALREADY_USED)) }
+    if !ng_strict_property_equal(current, prior, "scope") { return .Some(ng_error(NG_ALREADY_USED)) }
+    if !ng_same_grant_paths(current, prior) { return .Some(ng_error(NG_ALREADY_USED)) }
+    if ng_truthy_field(current, "requestID") {
+        if !ng_property_string_equals(current, "requestID", request_id) { return .Some(ng_error(NG_ALREADY_USED)) }
+        if !ng_strict_property_equal(current, owner, "revisionID") { return .Some(ng_error(NG_ALREADY_USED)) }
+    }
+    .Some(ng_ok())
+}
+
+pub fn native_check_grant_current_owner_value(document: std.json.Value) -> Option<str> {
+    let state = match ng_field(document, "state") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let owner = match ng_field(document, "owner") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if ng_current_admission_matches(state, grant, owner) {
+        .Some(ng_ok())
+    } else {
+        .Some(ng_error(NG_PUBLICATION_CONFLICT))
+    }
+}
+
+pub fn native_check_grant_revoke_target_value(document: std.json.Value) -> Option<str> {
+    let turn_id = match ng_string(document, "turnID") {
+        .Some(v) => v,
+        .None => { return .Some("{\"ok\":false}") }
+    }
+    if !ng_turn_id_text(turn_id) { return .Some("{\"ok\":false}") }
+    .Some("{\"ok\":true,\"key\":${std.json.encode<str>(native_check_grant_key_text(turn_id))}}")
+}
+
+pub fn native_check_grant_revoke_value(document: std.json.Value) -> Option<str> {
+    let grant = match ng_field(document, "grant") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let conversation_id = match ng_string(document, "conversationID") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !json_truthy(grant) || !grant.is_object() { return .Some("{\"ok\":false}") }
+    if !ng_property_string_equals(grant, "conversationID", conversation_id) { return .Some("{\"ok\":false}") }
+    let stamp = !ng_present(grant, "revokedAt")
+    .Some("{\"ok\":true,\"stamp\":${ng_bool(stamp)}}")
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers (tests call these directly; @export wraps them)
+
+pub fn native_check_grant_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let turn_id = match json_string_value(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(native_check_grant_key_text(turn_id), mut out)
+}
+
+pub fn native_check_grant_parse_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(native_check_grant_parse_value(document), mut out)
+}
+
+pub fn native_check_grant_has_admission_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_has_admission_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_pinned_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_pinned_request_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_reserve_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(native_check_grant_reserve_request_value(document), mut out)
+}
+
+pub fn native_check_grant_admission_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(native_check_grant_admission_value(document), mut out)
+}
+
+pub fn native_check_grant_reserve_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_reserve_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_access_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_access_precheck_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_assert_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_assert_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_assert_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_assert_action_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_pin_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_pin_owner_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_source_check_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_source_check_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_pin_reusable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_pin_reusable_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_current_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_current_owner_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_revoke_target_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_revoke_target_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_check_grant_revoke_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_check_grant_revoke_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("native_check_grant_constants")
+pub fn wasm_native_check_grant_constants(mut out: [u8]) -> i32 {
+    write_text(native_check_grant_constants_value(), mut out)
+}
+
+@export("native_check_grant_key")
+pub fn wasm_native_check_grant_key(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_key_abi(input, mut out)
+}
+
+@export("native_check_grant_parse")
+pub fn wasm_native_check_grant_parse(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_parse_abi(input, mut out)
+}
+
+@export("native_check_grant_has_admission")
+pub fn wasm_native_check_grant_has_admission(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_has_admission_abi(input, mut out)
+}
+
+@export("native_check_grant_pinned_request")
+pub fn wasm_native_check_grant_pinned_request(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_pinned_request_abi(input, mut out)
+}
+
+@export("native_check_grant_reserve_request")
+pub fn wasm_native_check_grant_reserve_request(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_reserve_request_abi(input, mut out)
+}
+
+@export("native_check_grant_admission")
+pub fn wasm_native_check_grant_admission(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_admission_abi(input, mut out)
+}
+
+@export("native_check_grant_reserve")
+pub fn wasm_native_check_grant_reserve(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_reserve_abi(input, mut out)
+}
+
+@export("native_check_grant_access_precheck")
+pub fn wasm_native_check_grant_access_precheck(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_access_precheck_abi(input, mut out)
+}
+
+@export("native_check_grant_assert")
+pub fn wasm_native_check_grant_assert(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_assert_abi(input, mut out)
+}
+
+@export("native_check_grant_assert_action")
+pub fn wasm_native_check_grant_assert_action(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_assert_action_abi(input, mut out)
+}
+
+@export("native_check_grant_pin_owner")
+pub fn wasm_native_check_grant_pin_owner(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_pin_owner_abi(input, mut out)
+}
+
+@export("native_check_grant_source_check")
+pub fn wasm_native_check_grant_source_check(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_source_check_abi(input, mut out)
+}
+
+@export("native_check_grant_pin_reusable")
+pub fn wasm_native_check_grant_pin_reusable(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_pin_reusable_abi(input, mut out)
+}
+
+@export("native_check_grant_current_owner")
+pub fn wasm_native_check_grant_current_owner(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_current_owner_abi(input, mut out)
+}
+
+@export("native_check_grant_revoke_target")
+pub fn wasm_native_check_grant_revoke_target(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_revoke_target_abi(input, mut out)
+}
+
+@export("native_check_grant_revoke")
+pub fn wasm_native_check_grant_revoke(input: [u8], mut out: [u8]) -> i32 {
+    native_check_grant_revoke_abi(input, mut out)
+}

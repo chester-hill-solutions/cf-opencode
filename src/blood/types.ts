@@ -1,3 +1,16 @@
+/** Native-check grant constants and default command returned by Blood. */
+export interface NativeCheckGrantConstantsJson {
+  testScope: "workspace-test-v1"
+  writeScope: "workspace-write-v1"
+  prefix: string
+  lifetimeMs: number
+  writePathLimit: number
+  pathBytes: number
+  maxPathDepth: number
+  defaultArgv: string[]
+  deniedError: string
+}
+
 /** JSON result and query types shared by the Blood loader and backend modules. */
 export interface LeaseDecisionInput {
   leases: { id: string; expiresAt: number }[]

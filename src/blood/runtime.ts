@@ -516,6 +516,23 @@ export interface BloodExports {
   recovery_missing_session_constants(input: number, length: number, out: number, outLength: number): number
   recovery_missing_session_plan(input: number, length: number, out: number, outLength: number): number
   recovery_missing_session_report(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_constants(out: number, outLength: number): number
+  native_check_grant_key(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_parse(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_has_admission(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_pinned_request(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_reserve_request(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_admission(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_reserve(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_access_precheck(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_assert(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_assert_action(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_pin_owner(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_source_check(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_pin_reusable(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_current_owner(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_revoke_target(input: number, length: number, out: number, outLength: number): number
+  native_check_grant_revoke(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

@@ -1,0 +1,322 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/native_check_grants.blood.
+
+priv fn ng_turn_id() -> str {
+    "turn_11111111-1111-4111-8111-111111111111"
+}
+
+priv fn ng_request_id() -> str {
+    "22222222-2222-4222-8222-222222222222"
+}
+
+priv fn ng_revision_id() -> str {
+    "33333333-3333-4333-8333-333333333333"
+}
+
+priv fn ng_binding_id() -> str {
+    "44444444-4444-4444-8444-444444444444"
+}
+
+priv fn ng_binding() -> str {
+    "{\"repository\":\"https://github.com/example/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"task/check\",\"schemaVersion\":1,\"bindingID\":\"${ng_binding_id()}\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+}
+
+priv fn ng_pending_binding() -> str {
+    "{\"repository\":\"https://github.com/example/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"task/check\",\"schemaVersion\":1,\"bindingID\":\"${ng_binding_id()}\",\"status\":\"pending\",\"baseCommit\":null}"
+}
+
+priv fn ng_other_binding() -> str {
+    "{\"repository\":\"https://github.com/example/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"task/check\",\"schemaVersion\":1,\"bindingID\":\"55555555-5555-4555-8555-555555555555\",\"status\":\"bound\",\"baseCommit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+}
+
+priv fn ng_owner() -> str {
+    "{\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\",\"revisionID\":\"${ng_revision_id()}\"}"
+}
+
+priv fn ng_idle_state() -> str {
+    "{\"phase\":\"idle\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\",\"at\":1000}},\"workspaceRepository\":${ng_binding()}}"
+}
+
+priv fn ng_active_state() -> str {
+    "{\"phase\":\"running\",\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"reservationID\":\"op_1\",\"state\":\"dispatched\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\",\"at\":1000}},\"budgetReservation\":{\"reservationID\":\"op_1\",\"dispatched\":true},\"workspaceRepository\":${ng_binding()}}"
+}
+
+priv fn ng_read_grant() -> str {
+    "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+}
+
+priv fn ng_write_grant() -> str {
+    "{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+}
+
+priv fn ng_pinned_read_grant() -> str {
+    "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"${ng_request_id()}\",\"revisionID\":\"${ng_revision_id()}\"}"
+}
+
+priv fn ng_pinned_write_grant() -> str {
+    "{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"${ng_request_id()}\",\"revisionID\":\"${ng_revision_id()}\"}"
+}
+
+priv fn ng_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = if kind == "key" { native_check_grant_key_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse" { native_check_grant_parse_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "has" { native_check_grant_has_admission_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pinned" { native_check_grant_pinned_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "req" { native_check_grant_reserve_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "admit" { native_check_grant_admission_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reserve" { native_check_grant_reserve_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pre" { native_check_grant_access_precheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "assert" { native_check_grant_assert_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "action" { native_check_grant_assert_action_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pinowner" { native_check_grant_pin_owner_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "source" { native_check_grant_source_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reuse" { native_check_grant_pin_reusable_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owner" { native_check_grant_current_owner_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revoketarget" { native_check_grant_revoke_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revoke" { native_check_grant_revoke_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "native_check_grant constants and key" {
+    assert native_check_grant_constants_value() == "{\"testScope\":\"workspace-test-v1\",\"writeScope\":\"workspace-write-v1\",\"prefix\":\"operatorNativeCheckGrant:\",\"lifetimeMs\":1800000,\"writePathLimit\":64,\"pathBytes\":240,\"maxPathDepth\":32,\"defaultArgv\":[\"bun\",\"test\"],\"deniedError\":\"Operator check grant unavailable\"}"
+    assert ng_out("key", "\"${ng_turn_id()}\"") == "operatorNativeCheckGrant:${ng_turn_id()}"
+    assert ng_out("key", "123") == "REFUSED:-2"
+}
+
+test "native_check_grant parses canonical requests and path boundaries" {
+    assert ng_out("parse", "\"workspace-test-v1\"") == "{\"ok\":true,\"value\":\"workspace-test-v1\"}"
+    assert ng_out("parse", "\"workspace-write-v1\"") == "{\"ok\":false}"
+    assert ng_out("parse", "{\"scope\":\"workspace-write-v1\",\"paths\":[\"z.ts\",\"a.ts\"]}") == "{\"ok\":true,\"value\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"a.ts\",\"z.ts\"]}}"
+    assert ng_out("parse", "{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"]}") == "{\"ok\":true,\"value\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"]}}"
+    for bad in [
+        "null", "true", "[]", "{}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"../secret\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\".git/config\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\".GIT/config\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\".stow/data\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"node_modules/x\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\".env\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\".env.local\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"src/a.ts\",\"src/a.ts\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"Readme.md\",\"readme.md\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"src\",\"src/a.ts\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"src/a.ts\",\"src\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"src/../a.ts\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"/abs\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"a/\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"a//b\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"a b\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[1]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"a.ts\"],\"extra\":1}",
+        "{\"scope\":\"workspace-test-v1\",\"paths\":[\"a.ts\"]}",
+        "{\"scope\":\"other\",\"paths\":[\"a.ts\"]}",
+        "{\"scope\":\"workspace-write-v1\",\"paths\":[\"\\ud800\"]}",
+    ] {
+        assert ng_out("parse", bad) == "{\"ok\":false}"
+    }
+    // 64 paths is the inclusive limit; 65 is refused.
+    let sixty_four: str = "{\"scope\":\"workspace-write-v1\",\"paths\":["
+    for i in 0..64u64 {
+        if i > 0u64 { sixty_four.push(",") }
+        sixty_four.push(std.json.encode<str>("p${i}"))
+    }
+    sixty_four.push("]}")
+    assert ng_out("parse", sixty_four).contains("\"ok\":true")
+    let sixty_five: str = "{\"scope\":\"workspace-write-v1\",\"paths\":["
+    for i in 0..65u64 {
+        if i > 0u64 { sixty_five.push(",") }
+        sixty_five.push(std.json.encode<str>("p${i}"))
+    }
+    sixty_five.push("]}")
+    assert ng_out("parse", sixty_five) == "{\"ok\":false}"
+    // 240 bytes and 32 segments are inclusive boundaries.
+    let path_240: str = ""
+    for _i in 0..240u64 { path_240.push("a") }
+    assert native_check_grant_valid_path_text(path_240)
+    let path_241: str = ""
+    for _i in 0..241u64 { path_241.push("a") }
+    assert !native_check_grant_valid_path_text(path_241)
+    let depth_32: str = "a"
+    for _i in 1..32u64 { depth_32.push("/a") }
+    assert native_check_grant_valid_path_text(depth_32)
+    let depth_33: str = depth_32.clone()
+    depth_33.push("/a")
+    assert !native_check_grant_valid_path_text(depth_33)
+    let long_part: str = "a"
+    for _i in 1..256u64 { long_part.push("a") }
+    assert !native_check_grant_valid_path_text(long_part)
+}
+
+test "native_check_grant has admission identity and ignores revocation and expiry" {
+    let base = "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":\"workspace-test-v1\"}"
+    assert ng_out("has", base) == "true"
+    assert ng_out("has", "{\"grant\":null,\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":\"workspace-test-v1\"}") == "false"
+    assert ng_out("has", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_2\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":\"workspace-test-v1\"}") == "false"
+    assert ng_out("has", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"other\",\"request\":\"workspace-test-v1\"}") == "false"
+    assert ng_out("has", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"]}}") == "false"
+    let write_base = "{\"grant\":${ng_write_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"src/index.ts\",\"README.md\"]}}"
+    assert ng_out("has", write_base) == "true"
+    let revoked = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1,\"revokedAt\":2}"
+    assert ng_out("has", "{\"grant\":${revoked},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":\"workspace-test-v1\"}") == "true"
+    let malformed_paths = "{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"src/index.ts\",\"README.md\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+    assert ng_out("has", "{\"grant\":${malformed_paths},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"]}}") == "false"
+    assert ng_out("has", "not-json") == "REFUSED:-2"
+}
+
+test "native_check_grant pins request ids and reports malformed states in order" {
+    assert ng_out("pinned", "{\"grant\":null,\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"requestID\":null}"
+    assert ng_out("pinned", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"requestID\":null}"
+    assert ng_out("pinned", "{\"grant\":${ng_pinned_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"requestID\":\"${ng_request_id()}\"}"
+    let wrong_version = "{\"schemaVersion\":2,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"bad\"}"
+    assert ng_out("pinned", "{\"grant\":${wrong_version},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Native writer grant state is malformed\"}"
+    let bad_paths = "{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"src/index.ts\",\"README.md\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"bad\"}"
+    assert ng_out("pinned", "{\"grant\":${bad_paths},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Native writer grant state is malformed\"}"
+    let missing_revision = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"${ng_request_id()}\"}"
+    assert ng_out("pinned", "{\"grant\":${missing_revision},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Native writer grant pin is malformed\"}"
+    let bad_request = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"bad\",\"revisionID\":\"${ng_revision_id()}\"}"
+    assert ng_out("pinned", "{\"grant\":${bad_request},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Native writer grant pin is malformed\"}"
+    let wrong_conv = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_2\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"requestID\":\"${ng_request_id()}\",\"revisionID\":\"${ng_revision_id()}\"}"
+    assert ng_out("pinned", "{\"grant\":${wrong_conv},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Native writer grant state is malformed\"}"
+}
+
+test "native_check_grant reserve request and admission validation" {
+    assert ng_out("req", "{\"request\":\"workspace-test-v1\",\"writeAvailable\":false}") == "{\"ok\":true,\"request\":\"workspace-test-v1\"}"
+    assert ng_out("req", "{\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"]},\"writeAvailable\":false}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    assert ng_out("req", "{\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"..\"]},\"writeAvailable\":false}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    assert ng_out("req", "{\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"]},\"writeAvailable\":true}") == "{\"ok\":true,\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"]}}"
+    assert ng_out("req", "{}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let valid = "{\"state\":${ng_idle_state()},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}"
+    assert ng_out("admit", valid) == "{\"ok\":true}"
+    let no_phase = "{\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${no_phase},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":true}"
+    assert ng_out("admit", "{\"state\":${ng_idle_state()},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"wrong-key\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    assert ng_out("admit", "{\"state\":${ng_idle_state()},\"turnID\":\"turn_short\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    assert ng_out("admit", "{\"state\":${ng_idle_state()},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"bad key\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let started = "{\"phase\":\"idle\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\",\"sessionID\":\"ses\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${started},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let reserved = "{\"phase\":\"idle\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\",\"reservationID\":\"op\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${reserved},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let held = "{\"phase\":\"idle\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\"}],\"budgetReservation\":{\"reservationID\":\"op\"},\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${held},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let queued = "{\"phase\":\"idle\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\"}],\"queue\":[1],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${queued},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+    let running = "{\"phase\":\"running\",\"turnID\":\"${ng_turn_id()}\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"state\":\"accepted\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}}}"
+    assert ng_out("admit", "{\"state\":${running},\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\"}") == "{\"ok\":false,\"error\":\"Operator check grant admission conflict\"}"
+}
+
+test "native_check_grant reserve builds canonical grants and detects replays" {
+    let read_out = ng_out("reserve", "{\"existing\":null,\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}")
+    let expected_read = "{\"ok\":true,\"replay\":false,\"grant\":{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}}"
+    assert read_out == expected_read
+    let write_out = ng_out("reserve", "{\"existing\":null,\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"src/index.ts\",\"README.md\"]}}")
+    let expected_write = "{\"ok\":true,\"replay\":false,\"grant\":{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\",\"src/index.ts\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}}"
+    assert write_out == expected_write
+    // Replay requires identical identity, request, admission binding, no revocation and expiresAt > now.
+    let replay = ng_out("reserve", "{\"existing\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}")
+    assert replay == "{\"ok\":true,\"replay\":true}"
+    let expires_now = ng_out("reserve", "{\"existing\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1801000.0,\"request\":\"workspace-test-v1\"}")
+    assert expires_now == "{\"ok\":false,\"error\":\"Operator check grant conflict\"}"
+    let revoked_replay = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"revokedAt\":null}"
+    assert ng_out("reserve", "{\"existing\":${revoked_replay},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}") == "{\"ok\":false,\"error\":\"Operator check grant conflict\"}"
+    assert ng_out("reserve", "{\"existing\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":{\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"]}}") == "{\"ok\":false,\"error\":\"Operator check grant conflict\"}"
+    assert ng_out("reserve", "{\"existing\":${ng_read_grant()},\"conversationID\":\"conv_2\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}") == "{\"ok\":false,\"error\":\"Operator check grant conflict\"}"
+    // Pending selection is allowed until pinned; pending on either side ignores baseCommit.
+    let pending_grant = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_pending_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+    assert ng_out("reserve", "{\"existing\":${pending_grant},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}") == "{\"ok\":true,\"replay\":true}"
+    let other_base = "{\"repository\":\"https://github.com/example/repo\",\"baseBranch\":\"main\",\"workingBranch\":\"task/check\",\"schemaVersion\":1,\"bindingID\":\"${ng_binding_id()}\",\"status\":\"bound\",\"baseCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}"
+    assert ng_out("reserve", "{\"existing\":${ng_read_grant()},\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${other_base},\"now\":1000.0,\"request\":\"workspace-test-v1\"}") == "{\"ok\":false,\"error\":\"Operator check grant conflict\"}"
+    // Falsy stored rows behave as absent.
+    let created = ng_out("reserve", "{\"existing\":false,\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"now\":1000.0,\"request\":\"workspace-test-v1\"}")
+    assert created == expected_read
+}
+
+test "native_check_grant access checks enforce availability, request validation and scopes" {
+    assert ng_out("pre", "{\"action\":\"writeGrant\",\"writeAvailable\":false,\"requestID\":\"bad\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("pre", "{\"action\":\"assertWritePublication\",\"writeAvailable\":false,\"requestID\":\"${ng_request_id()}\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("pre", "{\"action\":\"command\",\"writeAvailable\":false,\"requestID\":\"bad\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Invalid operator check request\"}"
+    assert ng_out("pre", "{\"action\":\"command\",\"writeAvailable\":true,\"requestID\":\"${ng_request_id()}\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"key\":\"operatorNativeCheckGrant:${ng_turn_id()}\"}"
+    assert ng_out("pre", "{\"action\":\"writeGrant\",\"writeAvailable\":true,\"requestID\":\"${ng_request_id()}\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"key\":\"operatorNativeCheckGrant:${ng_turn_id()}\"}"
+    assert ng_out("pre", "{\"action\":\"command\",\"writeAvailable\":true,\"requestID\":\"AAAAAAAA-0000-4000-8000-000000000001\",\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":false,\"error\":\"Invalid operator check request\"}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":true}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1801000.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    let revoked = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"revokedAt\":null}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${revoked}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_other_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_pinned_read_grant()}}") == "{\"ok\":true}"
+    let other_request = "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"66666666-6666-4666-8666-666666666666\",\"now\":1500.0,\"grant\":${ng_pinned_read_grant()}}"
+    assert ng_out("assert", other_request) == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    let other_owner = "{\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\",\"revisionID\":\"77777777-7777-4777-8777-777777777777\"}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${other_owner},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_pinned_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("assert", "{\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":null}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+}
+
+test "native_check_grant asserts command, write and publication scopes" {
+    assert ng_out("action", "{\"action\":\"command\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":true}"
+    assert ng_out("action", "{\"action\":\"writeGrant\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"command\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_write_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"writeGrant\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_write_grant()}}") == "{\"ok\":true}"
+    // Publication requires the pinned request and revision.
+    assert ng_out("action", "{\"action\":\"assertPublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"assertPublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_pinned_read_grant()}}") == "{\"ok\":true}"
+    assert ng_out("action", "{\"action\":\"assertPublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"grant\":${ng_pinned_write_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"assertWritePublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"paths\":[\"src/index.ts\",\"README.md\"],\"grant\":${ng_pinned_write_grant()}}") == "{\"ok\":true}"
+    assert ng_out("action", "{\"action\":\"assertWritePublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"paths\":[\"README.md\"],\"grant\":${ng_pinned_write_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"assertWritePublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"paths\":[\"src/index.ts\",\"README.md\"],\"grant\":${ng_pinned_read_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"assertWritePublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1801000.0,\"paths\":[\"README.md\",\"src/index.ts\"],\"grant\":${ng_pinned_write_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+    assert ng_out("action", "{\"action\":\"assertWritePublication\",\"conversationID\":\"conv_1\",\"owner\":${ng_owner()},\"binding\":${ng_binding()},\"requestID\":\"${ng_request_id()}\",\"now\":1500.0,\"paths\":[\"a.ts\",\"a.ts\"],\"grant\":${ng_pinned_write_grant()}}") == "{\"ok\":false,\"error\":\"Operator check grant unavailable\"}"
+}
+
+test "native_check_grant pin owner, source, reuse and current-owner decisions" {
+    let pin_base = "{\"grant\":${ng_read_grant()},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}"
+    assert ng_out("pinowner", pin_base) == "{\"ok\":true,\"alreadyPinned\":false}"
+    assert ng_out("pinowner", "{\"grant\":${ng_pinned_read_grant()},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}") == "{\"ok\":true,\"alreadyPinned\":true}"
+    let pending_grant = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_pending_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+    assert ng_out("pinowner", "{\"grant\":${pending_grant},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}") == "{\"ok\":true,\"alreadyPinned\":false}"
+    assert ng_out("pinowner", "{\"grant\":${ng_read_grant()},\"currentBinding\":${ng_binding()},\"binding\":${ng_other_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant owner conflict\"}"
+    let foreign_grant = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_other_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+    assert ng_out("pinowner", "{\"grant\":${foreign_grant},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant owner conflict\"}"
+    assert ng_out("pinowner", "{\"grant\":${ng_read_grant()},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${ng_idle_state()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant owner conflict\"}"
+    let cancelled = "{\"phase\":\"running\",\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"reservationID\":\"op_1\",\"state\":\"running\",\"cancellation\":{\"requested\":true}}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}},\"budgetReservation\":{\"reservationID\":\"op_1\",\"dispatched\":true}}"
+    assert ng_out("pinowner", "{\"grant\":${ng_read_grant()},\"currentBinding\":${ng_binding()},\"binding\":${ng_binding()},\"state\":${cancelled},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant owner conflict\"}"
+    let dispatch_only = "{\"phase\":\"running\",\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"turns\":[{\"id\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"reservationID\":\"op_1\",\"state\":\"running\"}],\"turnKeys\":{\"native-check:fixture:1\":{\"turnID\":\"${ng_turn_id()}\"}},\"budgetReservation\":{\"reservationID\":\"op_1\",\"dispatched\":false}}"
+    assert ng_out("pinowner", "{\"grant\":${ng_read_grant()},\"currentBinding\":\"bad\",\"binding\":${ng_binding()},\"state\":${ng_active_state()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant owner conflict\"}"
+    assert ng_out("source", "{\"headRevisionID\":\"${ng_revision_id()}\",\"ownerRevisionID\":\"${ng_revision_id()}\"}") == "{\"ok\":true}"
+    assert ng_out("source", "{\"headRevisionID\":\"66666666-6666-4666-8666-666666666666\",\"ownerRevisionID\":\"${ng_revision_id()}\"}") == "{\"ok\":false,\"error\":\"Operator check grant source changed\"}"
+    assert ng_out("source", "{\"headRevisionID\":null,\"ownerRevisionID\":\"${ng_revision_id()}\"}") == "{\"ok\":false,\"error\":\"Operator check grant source changed\"}"
+    let reuse_base = "{\"current\":${ng_read_grant()},\"prior\":${ng_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}"
+    assert ng_out("reuse", reuse_base) == "{\"ok\":true}"
+    assert ng_out("reuse", "{\"current\":${ng_write_grant()},\"prior\":${ng_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant already used\"}"
+    // sameGrantPaths checks only scope for read grants; an unpinned current row stays reusable.
+    assert ng_out("reuse", "{\"current\":${ng_read_grant()},\"prior\":${ng_pinned_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}") == "{\"ok\":true}"
+    let shorter_write = "{\"schemaVersion\":1,\"scope\":\"workspace-write-v1\",\"paths\":[\"README.md\"],\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000}"
+    assert ng_out("reuse", "{\"current\":${shorter_write},\"prior\":${ng_write_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant already used\"}"
+    assert ng_out("reuse", "{\"current\":${ng_pinned_read_grant()},\"prior\":${ng_pinned_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}") == "{\"ok\":true}"
+    assert ng_out("reuse", "{\"current\":${ng_pinned_read_grant()},\"prior\":${ng_pinned_read_grant()},\"requestID\":\"66666666-6666-4666-8666-666666666666\",\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant already used\"}"
+    let other_owner = "{\"turnID\":\"${ng_turn_id()}\",\"sessionID\":\"ses_1\",\"operationID\":\"op_1\",\"revisionID\":\"77777777-7777-4777-8777-777777777777\"}"
+    assert ng_out("reuse", "{\"current\":${ng_pinned_read_grant()},\"prior\":${ng_pinned_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${other_owner}}") == "{\"ok\":false,\"error\":\"Operator check grant already used\"}"
+    assert ng_out("reuse", "{\"current\":null,\"prior\":${ng_read_grant()},\"requestID\":\"${ng_request_id()}\",\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check grant already used\"}"
+    assert ng_out("owner", "{\"state\":${ng_active_state()},\"grant\":${ng_read_grant()},\"owner\":${ng_owner()}}") == "{\"ok\":true}"
+    assert ng_out("owner", "{\"state\":${ng_idle_state()},\"grant\":${ng_read_grant()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check publication authority conflict\"}"
+    assert ng_out("owner", "{\"state\":${dispatch_only},\"grant\":${ng_read_grant()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check publication authority conflict\"}"
+    assert ng_out("owner", "{\"state\":${cancelled},\"grant\":${ng_read_grant()},\"owner\":${ng_owner()}}") == "{\"ok\":false,\"error\":\"Operator check publication authority conflict\"}"
+}
+
+test "native_check_grant revoke validates turn ids and stamp decisions" {
+    assert ng_out("revoketarget", "{\"turnID\":\"${ng_turn_id()}\"}") == "{\"ok\":true,\"key\":\"operatorNativeCheckGrant:${ng_turn_id()}\"}"
+    assert ng_out("revoketarget", "{\"turnID\":\"turn_AAAAAAAA-1111-4111-8111-111111111111\"}") == "{\"ok\":false}"
+    assert ng_out("revoketarget", "{\"turnID\":\"turn_11111111-1111-0111-8111-111111111111\"}") == "{\"ok\":false}"
+    assert ng_out("revoketarget", "{\"turnID\":1}") == "{\"ok\":false}"
+    assert ng_out("revoke", "{\"grant\":null,\"conversationID\":\"conv_1\"}") == "{\"ok\":false}"
+    assert ng_out("revoke", "{\"grant\":false,\"conversationID\":\"conv_1\"}") == "{\"ok\":false}"
+    assert ng_out("revoke", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_1\"}") == "{\"ok\":true,\"stamp\":true}"
+    assert ng_out("revoke", "{\"grant\":${ng_read_grant()},\"conversationID\":\"conv_2\"}") == "{\"ok\":false}"
+    let stamped_null = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"revokedAt\":null}"
+    assert ng_out("revoke", "{\"grant\":${stamped_null},\"conversationID\":\"conv_1\"}") == "{\"ok\":true,\"stamp\":false}"
+    let stamped = "{\"schemaVersion\":1,\"scope\":\"workspace-test-v1\",\"conversationID\":\"conv_1\",\"turnID\":\"${ng_turn_id()}\",\"idempotencyKey\":\"native-check:fixture:1\",\"binding\":${ng_binding()},\"issuedAt\":1000,\"expiresAt\":1801000,\"revokedAt\":1234}"
+    assert ng_out("revoke", "{\"grant\":${stamped},\"conversationID\":\"conv_1\"}") == "{\"ok\":true,\"stamp\":false}"
+}

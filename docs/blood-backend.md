@@ -20,6 +20,7 @@ messages) live in `blood/backend/`.
 | `scripts/lib/inline-wasm.ts` | Inlines the emitted wasm asset as a `data:` URL for bundlers that embed one JS string (provider-egress probe, packaged workspace host) |
 | `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export, composed from the API modules below |
 | `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
+| `src/blood/api-grants.ts` | Native-check grant and admission decision methods |
 | `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
 | `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
 | `src/blood/api-turns.ts` | Work-turn links, objective evidence, publication, settings, tenancy, forms, permissions, review evidence, recovery, commit, runtime upgrade and turn methods |
@@ -182,6 +183,8 @@ listed decisions are resolved inside Blood.
 | `src/conversation/native-writer-proof-store.ts` | `native_writer_proof.blood` | request-scoped proof reference shape, schema/request/digest/byte-size/chunk-count validation | chunked storage I/O, serialization, SHA-256, base64 codec and UTF-8/JSON decoding |
 | `src/conversation/recovery-actions.ts` | `recovery_actions.blood` | orphan pending/permission-notification projection and recovery action policy | store/runtime/usage/job calls, admission lock, telemetry and `Response` |
 | `src/conversation/missing-session.ts` | `recovery_actions.blood` | missing-session settlement plan, clear operations, public messages and counter/message report | store transitions/patches, runtime stop, lease release, logging and events |
+| `src/conversation/native-check-grants.ts` | `native_check_grants.blood` | grant scope/path validation, admission identity/state checks, replay/conflict ordering, access scope checks, pin/owner/source/current-authority decisions, revocation decisions and exact error strings | storage reads/transactions, clocks, repository validators, source head I/O and the `OperatorNativeCheckGrantDenied` class |
+| `src/conversation/requests.ts` | `native_check_grants.blood` | `parseNativeCheckGrant` canonical grant parsing, bounded path safety/protected-segment checks, case-insensitive duplicate/prefix conflict rejection and sorted paths | message/Slack request types and grant type surface |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 
@@ -233,11 +236,13 @@ transports. Relative to the open tickets:
   assembly, conversation session lifecycle, cleanup-usage, idle-close,
   final-reply outbox, native execution usage, native-writer intent and
   settlement, `TurnNativeWriter` state-machine, Stow native-writer host and
-  proof-store reference decisions, recovery/missing-session policy, objective
+  proof-store reference decisions, recovery/missing-session policy,
+  native-check grant/admission and grant-request parsing policy, objective
   mailbox operations, agent-name quota, scheduler job/observation policy,
   provider request normalization and reply/stream construction now run in Blood
-  alongside accounting and reservations; the next ticket-aligned pure module is
-  native-check grant and admission policy.
+  alongside accounting and reservations; the next ticket-aligned pure modules
+  are the remaining conversation maintenance admission/replay decisions and
+  settings/usage route decisions.
 
 ## Build and test
 
@@ -261,10 +266,10 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
+Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4747172 bytes -> blood/backend/aboiteau_backend.wasm (sha256 687dce1b41cce91f2923d08df3d1dcf56588f004df73cf06492b235f5196f5ef)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=591 executed=6 passed=591 failed=0 skipped=0 refused=0 cached=585` (exit 0)
+- `bun run build:blood` — `built 4833153 bytes -> blood/backend/aboiteau_backend.wasm (sha256 4f7cb1a3dd065116dfbf9367907ca433f27e33c8cb96b74aeed44a10ad7ba7e9)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=601 executed=6 passed=601 failed=0 skipped=0 refused=0 cached=595` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -273,8 +278,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 115 domain modules, 187 `.blood` sources, 71 `*_tests.blood` suites,
-509 `@export` wrappers, 591 Blood tests and 60,137 lines of Blood.
+Blood backend totals: 116 domain modules, 189 `.blood` sources, 72 `*_tests.blood` suites,
+520 `@export` wrappers, 601 Blood tests and 61,746 lines of Blood.
 
 ## Performance
 
@@ -866,10 +871,40 @@ planning, public messages and report selection now run in Blood; storage
 patches/transitions, runtime stop, lease release, logging and event emission stay
 in TypeScript.
 
+### Wave added on 2026-12-24 (native-check grant and admission decisions)
+
+Warmed same-process comparison against the original TypeScript from
+`git archive HEAD` with identical mocked storage/store/source dependencies and
+a fixed clock. A 36-step differential scenario (reserve, replay, admission
+lookup, pin, command, write grant, publication assertions, revocation, expiry
+boundary, unavailable-writer and bad-admission failures) and 14 parser cases
+matched exactly, including stored grant field order, error messages and frozen
+path arrays.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `parseNativeCheckGrant` | 0.612 us | 2.012 us | 3.29x |
+| `hasAdmissionGrant` | 0.223 us | 5.469 us | 24.48x |
+| `pinnedRequestID` | 0.271 us | 5.192 us | 19.19x |
+| `reserveAdmission` (replay) | 9.807 us | 19.687 us | 2.01x |
+| `command` (pinned) | 15.778 us | 31.126 us | 1.97x |
+| `writeGrant` (pinned) | 17.114 us | 32.410 us | 1.89x |
+| `assertPublication` | 3.766 us | 20.382 us | 5.41x |
+| `assertWritePublication` | 4.952 us | 23.115 us | 4.67x |
+| `revoke` (already stamped) | 0.895 us | 5.542 us | 6.19x |
+
+Grant parsing, stored-path canonicality, admission/replay matching, scope
+assertions, pin/owner/authority fences and revocation decisions now run in
+Blood; storage transactions, clocks, repository receipt validators, source head
+I/O and the denied-error class stay in TypeScript. The tiny read-only checks
+cross the wasm boundary two or three times and stay around 5–6 us; the full
+command/write/publication paths cross more times and stay around 20–33 us with
+the mocked fixture.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,747,172 bytes raw, 1,430,384 bytes gzip.
-- Fresh-process import + instantiation: about 42 ms warm (5 runs; 42–43 ms after a 77 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,833,153 bytes raw, 1,448,942 bytes gzip.
+- Fresh-process import + instantiation: about 44 ms warm (10 runs; 42.7–53.1 ms, median 43.9 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

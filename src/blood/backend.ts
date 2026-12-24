@@ -11,10 +11,12 @@
  * functions return the byte count written (-1 asks the caller to grow the
  * buffer, other negatives are refusals).
  *
- * The API object is assembled from three modules to stay within the file-size
- * ratchet: base primitives, policy/text helpers, and conversation/work helpers.
+ * The API object is assembled from focused modules to stay within the file-size
+ * ratchet: base primitives, policy/text helpers, conversation/work helpers and
+ * native-check grant decisions.
  */
 import { baseBackend } from "./api-base.js"
+import { grantsBackend } from "./api-grants.js"
 import { policyBackend } from "./api-policy.js"
 import { turnsBackend } from "./api-turns.js"
 import { workBackend } from "./api-work.js"
@@ -22,4 +24,4 @@ import { workBackend } from "./api-work.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend }
