@@ -731,4 +731,49 @@ export const policyBackend = {
       wasm.native_writer_discarded(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  turnNativeWriterCallValid(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_call_valid(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  turnNativeWriterRequestIdValid(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_request_id_valid(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  turnNativeWriterReduceHandoff<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_reduce_handoff(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  turnNativeWriterClaimDecision<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_claim_decision(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  turnNativeWriterHandoffReady(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_handoff_ready(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  turnNativeWriterCancellationFenced(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_cancellation_fenced(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  turnNativeWriterPinnedUnresolved<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_pinned_unresolved(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  turnNativeWriterStoppedDecision(input: unknown): string {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_stopped_decision(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as string
+  },
+  turnNativeWriterObserved<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.turn_native_writer_observed(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

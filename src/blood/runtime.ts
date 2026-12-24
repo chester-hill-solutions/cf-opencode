@@ -488,6 +488,15 @@ export interface BloodExports {
   native_writer_settle_setup(input: number, length: number, out: number, outLength: number): number
   native_writer_published(input: number, length: number, out: number, outLength: number): number
   native_writer_discarded(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_call_valid(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_request_id_valid(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_reduce_handoff(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_claim_decision(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_handoff_ready(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_cancellation_fenced(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_pinned_unresolved(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_stopped_decision(input: number, length: number, out: number, outLength: number): number
+  turn_native_writer_observed(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

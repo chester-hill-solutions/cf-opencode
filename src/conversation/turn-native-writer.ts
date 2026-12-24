@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import type { ConversationStore, KeyValueStorage } from "../state"
 import { CHECK_UUID } from "../workspace-check-dispatch"
 import { parseWorkspaceCheckRequest, type WorkspaceCheckRequest } from "../workspace-check"
@@ -72,6 +73,10 @@ interface Row {
   result?: Result
   notStartedResult?: Result
 }
+type HandoffTransition = { ok: true; handoff: NonNullable<Row["handoff"]> } | { ok: false; error: string }
+type ClaimDecision = { ok: true; proceed: boolean } | { ok: false; error: string }
+type PinnedUnresolved = { ok: true; unresolved: boolean } | { ok: false; error: string }
+type ObservedResult = { result: Result; terminal: boolean }
 
 export interface NativeWriterHandoffIdentity {
   collectorID: string
@@ -83,52 +88,15 @@ function rowKey(id: string) {
   return "nativeWriterJob:v1:" + id
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
-
-interface PinnedNativeWriterRow {
-  job: { requestID: string; owner: { turnID: string; sessionID: string; operationID: string } }
-  result?: { requestID: string; status: string }
-}
-
-function isPinnedJobOwner(value: unknown): value is PinnedNativeWriterRow["job"]["owner"] {
-  return isRecord(value) && typeof value.turnID === "string" && typeof value.sessionID === "string" &&
-    typeof value.operationID === "string"
-}
-
-function isPinnedResult(value: unknown): value is NonNullable<PinnedNativeWriterRow["result"]> {
-  return isRecord(value) && typeof value.requestID === "string" && typeof value.status === "string"
-}
-
-function isPinnedNativeWriterRow(value: unknown): value is PinnedNativeWriterRow {
-  if (!isRecord(value) || !isRecord(value.job)) return false
-  return typeof value.job.requestID === "string" && isPinnedJobOwner(value.job.owner) &&
-    (value.result === undefined || isPinnedResult(value.result))
-}
-
-function pinnedJobRow(value: unknown, requestID: string,
-  owner: { turnID: string; sessionID: string; operationID: string }): PinnedNativeWriterRow {
-  if (!isPinnedNativeWriterRow(value) || value.job.requestID !== requestID) throw new Error("Native writer pinned job is malformed")
-  if (value.job.owner.turnID !== owner.turnID || value.job.owner.sessionID !== owner.sessionID ||
-    value.job.owner.operationID !== owner.operationID) throw new Error("Native writer pinned owner changed")
-  const validStatuses = ["queued", "running", "unknown", "published", "finished", "conflict"]
-  if (value.result && (value.result.requestID !== requestID || !validStatuses.includes(value.result.status))) {
-    throw new Error("Native writer pinned result is malformed")
-  }
-  return value
-}
-
 function result(job: NativeWriterJob, status: WriterStatus, fields: Partial<Result> = {}): Result {
   return { requestID: job.requestID, inputRevision: job.inputRevision, status, ...fields }
 }
 
 function reduceHandoff(handoff: NonNullable<Row["handoff"]>, event: "prepared" | "cancelRequested" | "cancelConfirmed"):
   NonNullable<Row["handoff"]> {
-  if (handoff.phase === "preparing" && event === "prepared") return { ...handoff, phase: "ready" }
-  if (handoff.phase === "preparing" && event === "cancelRequested") return { ...handoff, phase: "cancelling" }
-  if (handoff.phase === "cancelling" && event === "cancelConfirmed") return { ...handoff, phase: "cancelled" }
-  throw new Error("Invalid native writer handoff transition")
+  const transition = backend.turnNativeWriterReduceHandoff<HandoffTransition>({ handoff, event })
+  if (!transition.ok) throw new Error(transition.error)
+  return transition.handoff
 }
 
 /** One durable native job per operator grant. All authority transitions share the admission lock. */
@@ -136,8 +104,7 @@ export class TurnNativeWriter {
   constructor(private readonly options: Options) {}
 
   async start(revisionID: string, call: NativeToolCall): Promise<Result> {
-    if (!CHECK_UUID.test(revisionID) || [call.sessionID, call.messageID, call.callID].some(id =>
-      typeof id !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(id))) throw new Error("Invalid native writer call")
+    if (!backend.turnNativeWriterCallValid({ revisionID, call })) throw new Error("Invalid native writer call")
     return this.options.admission(async () => {
       const state = await this.options.store.get()
       const operationID = state.budgetReservation?.reservationID
@@ -206,11 +173,12 @@ export class TurnNativeWriter {
   }
 
   private claimCanProceed(row: Row, identity?: NativeWriterHandoffIdentity): boolean {
-    if (row.result || row.decision) return false
-    if (identity && !this.validHandoffIdentity(identity)) throw new Error("Invalid native writer handoff identity")
-    if (row.handoff) return Boolean(identity && this.sameHandoff(row.handoff, identity) && row.handoff.phase === "preparing")
-    // Legacy claims have no stable token, so an uncertain claim cannot be retried safely.
-    return !row.claimed
+    const result = backend.turnNativeWriterClaimDecision<ClaimDecision>({
+      row: { result: row.result, decision: row.decision, handoff: row.handoff, claimed: row.claimed },
+      identity: identity ?? null,
+    })
+    if (!result.ok) throw new Error(result.error)
+    return result.proceed
   }
 
   private async rejectUnauthorizedClaim(row: Row): Promise<boolean> {
@@ -274,20 +242,13 @@ export class TurnNativeWriter {
     return false
   }
 
-  private validHandoffIdentity(value: NativeWriterHandoffIdentity): boolean {
-    return typeof value.collectorID === "string" && /^[0-9a-f-]{36}$/.test(value.collectorID) &&
-      typeof value.claimNonce === "string" && /^[A-Za-z0-9_-]{24,96}$/.test(value.claimNonce)
-  }
-
-  private sameHandoff(left: NativeWriterHandoffIdentity, right: NativeWriterHandoffIdentity): boolean {
-    return left.collectorID === right.collectorID && left.claimNonce === right.claimNonce
-  }
-
   /** A private adapter may replay its stored bundle only after this durable issuance boundary. */
   async handoffReady(requestID: string, claim: NativeWriterHandoffIdentity): Promise<boolean> {
     return this.options.admission(async () => {
       const row = await this.load(requestID)
-      return row.claimed && !row.result && row.handoff?.phase === "ready" && this.sameHandoff(row.handoff, claim)
+      return backend.turnNativeWriterHandoffReady({
+        row: { claimed: row.claimed, result: row.result, handoff: row.handoff }, claim,
+      })
     })
   }
 
@@ -295,7 +256,7 @@ export class TurnNativeWriter {
    * read also works when the coordinator already owns the admission lock. */
   async cancellationFenced(requestID: string, claim: NativeWriterHandoffIdentity): Promise<boolean> {
     const row = await this.load(requestID)
-    return row.handoff?.phase === "cancelling" && this.sameHandoff(row.handoff, claim)
+    return backend.turnNativeWriterCancellationFenced({ row: { handoff: row.handoff }, claim })
   }
 
   async observe(requestID: string, sessionID: string): Promise<Result> {
@@ -309,16 +270,16 @@ export class TurnNativeWriter {
 
   /** Exact owner-keyed unresolved lookup for the terminal lifecycle fence. */
   async hasUnresolvedJob(requestID: string, owner: { turnID: string; sessionID: string; operationID: string }): Promise<boolean> {
-    if (!CHECK_UUID.test(requestID)) return false
+    if (!backend.turnNativeWriterRequestIdValid({ id: requestID })) return false
     // Distinguish a genuinely absent row (preparation failed before issuance)
     // from a corrupt row stored under this exact key. load() intentionally
     // treats both an absent row and an embedded requestID mismatch as
     // unavailable, which is too permissive for a terminal ownership fence.
     const stored = await this.options.storage.get<unknown>(rowKey(requestID))
     if (stored === undefined) return false
-    const row = pinnedJobRow(stored, requestID, owner)
-    if (!row.result) return true
-    return row.result.status !== "published" && row.result.status !== "finished" && row.result.status !== "conflict"
+    const result = backend.turnNativeWriterPinnedUnresolved<PinnedUnresolved>({ stored, requestID, owner })
+    if (!result.ok) throw new Error(result.error)
+    return result.unresolved
   }
 
   /** Called only by the trusted Stow host after storing a validated immutable collector proof. */
@@ -385,7 +346,9 @@ export class TurnNativeWriter {
 
   private async settleStopped(row: Row, outcome: "passed" | "failed") {
     const allowed = await this.authorized(row.job)
-    const decision = row.decision === "revoked" || !allowed ? "revoked" : outcome === "failed" ? "failed" : "publish"
+    const decision = backend.turnNativeWriterStoppedDecision({
+      priorDecision: row.decision ?? null, allowed, outcome,
+    }) as Row["decision"] & ("publish" | "failed" | "revoked")
     if (row.decision !== decision) { row.decision = decision; await this.save(row) }
     return this.settle(row, decision === "publish" ? "publish" : "discard")
   }
@@ -404,20 +367,19 @@ export class TurnNativeWriter {
   }
 
   private async observed(row: Row, seen: NativeWriterObservation): Promise<Result> {
-    const job = row.job
-    if (seen.status === "published" && this.matchesCandidate(row, seen.revisionID)) {
-      return this.finish(row, result(job, "published", { publishedRevision: seen.revisionID, nativeOutcome: "passed" }))
-    }
-    if (seen.status === "conflict" && this.matchesCandidate(row, seen.candidateRevision)) {
-      return this.finish(row, result(job, "conflict", { candidateRevision: seen.candidateRevision, nativeOutcome: "passed" }))
-    }
-    if (seen.status === "discarded" && (row.decision === "failed" || row.decision === "revoked")) {
-      return this.finish(row, result(job, "finished", { nativeOutcome: row.decision }))
-    }
-    return result(job, seen.status === "running" || seen.status === "queued" ? seen.status : "unknown")
+    const observed = backend.turnNativeWriterObserved<ObservedResult>({
+      row: {
+        job: {
+          requestID: row.job.requestID,
+          inputRevision: row.job.inputRevision,
+          candidateRevision: row.job.candidateRevision,
+        },
+        decision: row.decision,
+      },
+      seen,
+    })
+    return observed.terminal ? this.finish(row, observed.result) : observed.result
   }
-
-  private matchesCandidate(row: Row, id: string) { return row.decision === "publish" && id === row.job.candidateRevision }
 
   private async authorized(job: NativeWriterJob): Promise<boolean> {
     try { await this.options.grants.assertWritePublication(job.owner, job.requestID, job.binding, job.paths); return true }
