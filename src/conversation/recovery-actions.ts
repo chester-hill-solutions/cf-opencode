@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
 import type { ConversationUsage } from "./usage"
 import { classifyRecovery, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
@@ -50,11 +51,13 @@ function isRecord(value: unknown): value is UnknownRecord {
 
 /** Drop the pending prompts and delivery records a dead turn can never consume. */
 export function orphanFreeState(state: ConversationState): Pick<ConversationState, "pending" | "permissionNotifications"> {
-  const pending = Object.fromEntries(Object.entries(state.pending ?? {}).filter(([, sessionID]) => sessionID !== state.sessionID))
-  const permissionNotifications = Object.fromEntries(
-    Object.entries(state.permissionNotifications ?? {}).filter(([requestID]) => Object.hasOwn(pending, requestID)),
-  )
-  return { pending, permissionNotifications }
+  return backend.recoveryOrphanFreeState<Pick<ConversationState, "pending" | "permissionNotifications">>({
+    state: {
+      sessionID: state.sessionID,
+      pending: state.pending,
+      permissionNotifications: state.permissionNotifications,
+    },
+  })
 }
 
 function errorMessage(error: unknown): string {

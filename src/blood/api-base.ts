@@ -364,4 +364,24 @@ export const baseBackend = {
       wasm.native_writer_proof_parse_ref(p, l, o, ol), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  recoveryOrphanFreeState<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.recovery_orphan_free_state(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  recoveryMissingSessionConstants<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.recovery_missing_session_constants(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  recoveryMissingSessionPlan<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.recovery_missing_session_plan(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  recoveryMissingSessionReport<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.recovery_missing_session_report(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

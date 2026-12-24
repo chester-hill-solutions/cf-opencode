@@ -180,6 +180,8 @@ listed decisions are resolved inside Blood.
 | `src/conversation/turn-native-writer.ts` | `turn_native_writer.blood` | call/handoff identity validation, handoff transitions and fences, claim decisions, pinned row validation/unresolved status, stopped decision and observation/result classification | storage I/O, host dispatch/settle, grant authority calls, token wiring and Result helper |
 | `src/conversation/stow-native-writer.ts` | `stow_native_writer.blood` | host config/nonce/claim/machine validation, reservations and owner fence parsing, unverified/complete/unresolved/machine-receipt classification, cancellation claim/prepared fences and settle observation gates | storage transactions, Stow HTTP I/O, snapshot verification, proof persistence and tool wrapping |
 | `src/conversation/native-writer-proof-store.ts` | `native_writer_proof.blood` | request-scoped proof reference shape, schema/request/digest/byte-size/chunk-count validation | chunked storage I/O, serialization, SHA-256, base64 codec and UTF-8/JSON decoding |
+| `src/conversation/recovery-actions.ts` | `recovery_actions.blood` | orphan pending/permission-notification projection and recovery action policy | store/runtime/usage/job calls, admission lock, telemetry and `Response` |
+| `src/conversation/missing-session.ts` | `recovery_actions.blood` | missing-session settlement plan, clear operations, public messages and counter/message report | store transitions/patches, runtime stop, lease release, logging and events |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 
@@ -231,11 +233,11 @@ transports. Relative to the open tickets:
   assembly, conversation session lifecycle, cleanup-usage, idle-close,
   final-reply outbox, native execution usage, native-writer intent and
   settlement, `TurnNativeWriter` state-machine, Stow native-writer host and
-  proof-store reference decisions, objective mailbox operations, agent-name
-  quota, scheduler job/observation policy, provider request normalization and
-  reply/stream construction now run in Blood alongside accounting and
-  reservations; the next ticket-aligned pure modules are the remaining
-  conversation maintenance and settings/usage route decisions.
+  proof-store reference decisions, recovery/missing-session policy, objective
+  mailbox operations, agent-name quota, scheduler job/observation policy,
+  provider request normalization and reply/stream construction now run in Blood
+  alongside accounting and reservations; the next ticket-aligned pure module is
+  native-check grant and admission policy.
 
 ## Build and test
 
@@ -261,8 +263,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 4718584 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d9c0e4f3edce9b4426d58c109e1abe50dd6210ef32fe18feed660e5900421958)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=589 executed=6 passed=589 failed=0 skipped=0 refused=0 cached=583` (exit 0)
+- `bun run build:blood` — `built 4747172 bytes -> blood/backend/aboiteau_backend.wasm (sha256 687dce1b41cce91f2923d08df3d1dcf56588f004df73cf06492b235f5196f5ef)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=591 executed=6 passed=591 failed=0 skipped=0 refused=0 cached=585` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -271,8 +273,8 @@ Recorded on 2026-12-23 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 114 domain modules, 185 `.blood` sources, 70 `*_tests.blood` suites,
-505 `@export` wrappers, 589 Blood tests and 59,907 lines of Blood.
+Blood backend totals: 115 domain modules, 187 `.blood` sources, 71 `*_tests.blood` suites,
+509 `@export` wrappers, 591 Blood tests and 60,137 lines of Blood.
 
 ## Performance
 
@@ -845,10 +847,29 @@ SHA-256, base64 and UTF-8/JSON codecs stay in TypeScript. Crypto and chunk work
 dominate both paths, so the single validation crossing adds only a few
 microseconds.
 
+### Wave added on 2026-12-24 (recovery and missing-session decisions)
+
+These modules depend on Worker-only telemetry imports in the original
+TypeScript, so direct old/new micro-benchmarking under Bun was not possible;
+behaviour is covered by the existing session-recovery integration tests and
+the new Blood regression suite. Direct warmed wasm timings (2,000 iterations):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `recoveryOrphanFreeState` | 26.452 us |
+| `recoveryMissingSessionPlan` | 22.183 us |
+| `recoveryMissingSessionReport` | 5.974 us |
+| `recoveryMissingSessionConstants` | 2.225 us |
+
+Orphan projection, pending/permission filtering, settlement clear-operation
+planning, public messages and report selection now run in Blood; storage
+patches/transitions, runtime stop, lease release, logging and event emission stay
+in TypeScript.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 4,718,584 bytes raw, 1,422,732 bytes gzip.
-- Fresh-process import + instantiation: about 42 ms warm (5 runs; 41–43 ms after an 83 ms first cold run).
+- `blood/backend/aboiteau_backend.wasm`: 4,747,172 bytes raw, 1,430,384 bytes gzip.
+- Fresh-process import + instantiation: about 42 ms warm (5 runs; 42–43 ms after a 77 ms first cold run).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

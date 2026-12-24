@@ -1,0 +1,201 @@
+namespace aboiteau.backend
+
+// Pure recovery projection and missing-session settlement decisions from
+// src/conversation/recovery-actions.ts and src/conversation/missing-session.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   recovery_orphan_free_state {"state": ConversationState}
+//     -> {"pending":object,"permissionNotifications":object}
+//   recovery_missing_session_constants {} -> {"failed":str,"retained":str}
+//   recovery_missing_session_plan {"state": ConversationState, "now": number}
+//     -> {"reservationRetained":bool,
+//         "transition":null|{"turnID":str,"patch":{"state":"failed","finishedAt":number}},
+//         "ops":[{"key":str,"value":any,"clear":bool}]}
+//   recovery_missing_session_report {"stopped":bool,"released":bool}
+//     -> {"counter":str,"message":str}
+
+const RCA_MISSING_FAILED: str = "the runtime no longer knows this session, so the turn cannot be observed"
+const RCA_MISSING_RETAINED: str = "runtime no longer knows this session; reservation retained for operator reconciliation"
+const RCA_MISSING_COUNTER: str = "turn.session_missing"
+const RCA_MISSING_COUNTER_RETAINED: str = "turn.session_missing.runtime_retained"
+const RCA_MISSING_MESSAGE: str = "This turn's session no longer exists in the runtime, so it was closed. Send a follow-up to continue in a new session."
+const RCA_MISSING_MESSAGE_RETAINED: str = "This turn's session no longer exists in the runtime, and its container could not be stopped yet."
+
+struct RcaOrphan {
+    pending: std.json.Value
+    permissions: std.json.Value
+}
+
+priv fn rca_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn rca_string(document: std.json.Value, key: str) -> Option<str> {
+    match rca_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn rca_number(document: std.json.Value, key: str) -> Option<f64> {
+    match rca_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn rca_orphan(state: std.json.Value) -> RcaOrphan {
+    let session_id: Option<str> = match rca_field(state, "sessionID") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    let pending_builder = std.json.object()
+    let pending_keys: Vec<str> = []
+    match rca_field(state, "pending") {
+        .Some(.Object { keys, values }) => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let keep = match session_id {
+                    .Some(session) => match values[i] {
+                        .Str { value } => value != session,
+                        _ => true,
+                    },
+                    .None => true,
+                }
+                if keep {
+                    pending_keys.push(keys[i].clone())
+                    pending_builder.push(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    let permission_builder = std.json.object()
+    match rca_field(state, "permissionNotifications") {
+        .Some(.Object { keys, values }) => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i].clone()
+                if pending_keys.contains(key.clone()) {
+                    permission_builder.push(key, values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    RcaOrphan { pending: pending_builder.finish(), permissions: permission_builder.finish() }
+}
+
+priv fn rca_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn rca_op(key: str, value_json: str, clear: bool) -> str {
+    let rendered = if clear { "null" } else { value_json }
+    "{\"key\":${std.json.encode<str>(key)},\"value\":${rendered},\"clear\":${rca_bool_text(clear)}}"
+}
+
+pub fn recovery_orphan_free_state_value(document: std.json.Value) -> Option<str> {
+    let state = match rca_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    if !state.is_object() { return .None }
+    let orphan = rca_orphan(state)
+    .Some("{\"pending\":${std.json.encode<std.json.Value>(orphan.pending)},\"permissionNotifications\":${std.json.encode<std.json.Value>(orphan.permissions)}}")
+}
+
+pub fn recovery_missing_session_constants_value() -> str {
+    "{\"failed\":${std.json.encode<str>(RCA_MISSING_FAILED)},\"retained\":${std.json.encode<str>(RCA_MISSING_RETAINED)}}"
+}
+
+pub fn recovery_missing_session_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match rca_field(document, "state") { .Some(v) => v, .None => { return .None } }
+    if !state.is_object() { return .None }
+    let now = match rca_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let orphan = rca_orphan(state)
+    let retained = match rca_field(state, "budgetReservation") {
+        .Some(budget) => match rca_field(budget, "dispatched") {
+            .Some(.Bool { value: true }) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    let turn_id: Option<str> = match rca_field(state, "turnID") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let session_id: Option<str> = match rca_field(state, "sessionID") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let transition = match turn_id {
+        .Some(id) => "{\"turnID\":${std.json.encode<str>(id)},\"patch\":{\"state\":\"failed\",\"finishedAt\":${js_number_to_string(now)}}}",
+        .None => "null",
+    }
+    let closed_turn = if retained {
+        let suffix = match session_id {
+            .Some(id) => ",\"sessionID\":${std.json.encode<str>(id)}",
+            .None => "",
+        }
+        "{\"at\":${js_number_to_string(now)},\"reason\":\"session_missing\"${suffix}}"
+    } else { "null" }
+    let settlement_value = if retained { std.json.encode<str>(RCA_MISSING_RETAINED) } else { "null" }
+    let pending_json = std.json.encode<std.json.Value>(orphan.pending)
+    let permissions_json = std.json.encode<std.json.Value>(orphan.permissions)
+    let ops = "[${rca_op("phase", std.json.encode<str>("idle"), false)},${rca_op("runStartedAt", "null", true)},${rca_op("settlementError", settlement_value, !retained)},${rca_op("turnRetry", "null", true)},${rca_op("closedTurn", closed_turn, !retained)},${rca_op("turnID", "null", true)},${rca_op("lastTurnError", std.json.encode<str>(RCA_MISSING_FAILED), false)},${rca_op("reportedError", std.json.encode<str>("session_missing"), false)},${rca_op("pending", pending_json, false)},${rca_op("permissionNotifications", permissions_json, false)}]"
+    .Some("{\"reservationRetained\":${rca_bool_text(retained)},\"transition\":${transition},\"ops\":${ops}}")
+}
+
+pub fn recovery_missing_session_report_value(document: std.json.Value) -> str {
+    let released = match rca_field(document, "released") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let counter = if released { RCA_MISSING_COUNTER } else { RCA_MISSING_COUNTER_RETAINED }
+    let message = if released { RCA_MISSING_MESSAGE } else { RCA_MISSING_MESSAGE_RETAINED }
+    "{\"counter\":${std.json.encode<str>(counter)},\"message\":${std.json.encode<str>(message)}}"
+}
+
+pub fn recovery_orphan_free_state_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match recovery_orphan_free_state_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn recovery_missing_session_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(recovery_missing_session_constants_value(), mut out)
+}
+
+pub fn recovery_missing_session_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match recovery_missing_session_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn recovery_missing_session_report_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(recovery_missing_session_report_value(document), mut out)
+}
+
+@export("recovery_orphan_free_state")
+pub fn wasm_recovery_orphan_free_state(input: [u8], mut out: [u8]) -> i32 {
+    recovery_orphan_free_state_abi(input, mut out)
+}
+
+@export("recovery_missing_session_constants")
+pub fn wasm_recovery_missing_session_constants(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_constants_abi(input, mut out)
+}
+
+@export("recovery_missing_session_plan")
+pub fn wasm_recovery_missing_session_plan(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_plan_abi(input, mut out)
+}
+
+@export("recovery_missing_session_report")
+pub fn wasm_recovery_missing_session_report(input: [u8], mut out: [u8]) -> i32 {
+    recovery_missing_session_report_abi(input, mut out)
+}

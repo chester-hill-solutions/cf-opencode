@@ -512,6 +512,10 @@ export interface BloodExports {
   stow_native_writer_cancellation_claim(input: number, length: number, out: number, outLength: number): number
   stow_native_writer_cancelled_post(input: number, length: number, out: number, outLength: number): number
   native_writer_proof_parse_ref(input: number, length: number, out: number, outLength: number): number
+  recovery_orphan_free_state(input: number, length: number, out: number, outLength: number): number
+  recovery_missing_session_constants(input: number, length: number, out: number, outLength: number): number
+  recovery_missing_session_plan(input: number, length: number, out: number, outLength: number): number
+  recovery_missing_session_report(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

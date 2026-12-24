@@ -1,7 +1,7 @@
+import { backend } from "../blood/backend"
 import type { ConversationEvent } from "../events"
 import { logEvent } from "../log"
-import type { ConversationStore } from "../state"
-import { orphanFreeState } from "./recovery-actions"
+import type { ConversationState, ConversationStore } from "../state"
 import { jobFailureReason } from "./scheduler"
 
 /**
@@ -9,8 +9,9 @@ import { jobFailureReason } from "./scheduler"
  * provider may have billed the dispatch, so the spend is not measured here; an
  * operator retires a retained reservation explicitly.
  */
-export const MISSING_SESSION_FAILED = "the runtime no longer knows this session, so the turn cannot be observed"
-export const MISSING_SESSION_RETAINED = "runtime no longer knows this session; reservation retained for operator reconciliation"
+const MISSING_SESSION_MESSAGES = backend.recoveryMissingSessionConstants<{ failed: string; retained: string }>({})
+export const MISSING_SESSION_FAILED = MISSING_SESSION_MESSAGES.failed
+export const MISSING_SESSION_RETAINED = MISSING_SESSION_MESSAGES.retained
 
 export interface MissingSessionPorts {
   conversationID: string
@@ -21,6 +22,20 @@ export interface MissingSessionPorts {
   releaseLease(): Promise<boolean>
   count(name: string): Promise<void>
   event(event: ConversationEvent): Promise<void>
+}
+
+type MissingSessionOp = { key: string; value: unknown; clear: boolean }
+type MissingSessionPlan = {
+  reservationRetained: boolean
+  transition: { turnID: string; patch: { state: "failed"; finishedAt: number } } | null
+  ops: MissingSessionOp[]
+}
+type MissingSessionReport = { counter: string; message: string }
+
+function applyMissingSessionOps(ops: MissingSessionOp[]): Partial<ConversationState> {
+  const patch: Record<string, unknown> = {}
+  for (const op of ops) patch[op.key] = op.clear ? undefined : op.value
+  return patch as Partial<ConversationState>
 }
 
 /** The runtime answered that the session this turn observes no longer exists. */
@@ -38,47 +53,22 @@ export function isSessionMissing(error: unknown): boolean {
 export async function settleMissingSession(ports: MissingSessionPorts, error: unknown): Promise<boolean> {
   if (!isSessionMissing(error)) return false
   const state = await ports.store.get()
-  const reservationRetained = state.budgetReservation?.dispatched === true
-  if (state.turnID) {
-    await ports.store.transitionTurn(state.turnID, { state: "failed", finishedAt: Date.now() }).catch(() => undefined)
+  const plan = backend.recoveryMissingSessionPlan<MissingSessionPlan>({ state, now: Date.now() })
+  if (plan.transition) {
+    await ports.store.transitionTurn(plan.transition.turnID, plan.transition.patch).catch(() => undefined)
   }
-  await ports.store.patch({
-    // The turn is over either way. A retained reservation is marked as awaiting
-    // an operator so that job rehydration does not re-arm the turn: a phase that
-    // still looks running is exactly what made this settlement loop once per wake.
-    phase: "idle",
-    runStartedAt: undefined,
-    settlementError: reservationRetained ? MISSING_SESSION_RETAINED : undefined,
-    turnRetry: undefined,
-    ...(reservationRetained
-      ? {
-        closedTurn: {
-          at: Date.now(),
-          reason: "session_missing" as const,
-          ...(state.sessionID ? { sessionID: state.sessionID } : {}),
-        },
-      }
-      : { closedTurn: undefined }),
-    turnID: undefined,
-    lastTurnError: MISSING_SESSION_FAILED,
-    reportedError: "session_missing",
-    ...orphanFreeState(state),
-  })
+  await ports.store.patch(applyMissingSessionOps(plan.ops))
   const stopped = await ports.stopRuntime().catch(() => false)
   const released = stopped && await ports.releaseLease().catch(() => false)
-  await ports.count(released ? "turn.session_missing" : "turn.session_missing.runtime_retained").catch(() => undefined)
+  const report = backend.recoveryMissingSessionReport<MissingSessionReport>({ stopped, released })
+  await ports.count(report.counter).catch(() => undefined)
   logEvent("session.missing", {
     conversationID: ports.conversationID,
     sessionID: state.sessionID,
-    reservationRetained,
+    reservationRetained: plan.reservationRetained,
     stopped,
     released,
   })
-  await ports.event({
-    type: "error",
-    message: released
-      ? "This turn's session no longer exists in the runtime, so it was closed. Send a follow-up to continue in a new session."
-      : "This turn's session no longer exists in the runtime, and its container could not be stopped yet.",
-  }).catch(() => undefined)
+  await ports.event({ type: "error", message: report.message }).catch(() => undefined)
   return true
 }
