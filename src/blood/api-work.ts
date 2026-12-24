@@ -682,4 +682,34 @@ export const workBackend = {
       wasm.settings_usage_positive_amounts(p, l, o, ol), jsonForBlood(value ?? null))
     return JSON.parse(raw) as boolean
   },
+  objectiveMailboxReceipt<T>(scope: unknown, entry: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_receipt(p, l, o, ol), jsonForBlood({ scope, entry }))
+    return JSON.parse(raw) as T
+  },
+  objectiveMailboxAccess(entry: unknown, now: number): { kind: string } {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_access(p, l, o, ol), jsonForBlood({ entry: entry ?? null, now }))
+    return JSON.parse(raw) as { kind: string }
+  },
+  objectiveMailboxAccept<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_accept(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  objectiveMailboxDeliverPrecheck<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_deliver_precheck(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  objectiveMailboxDeliverApply<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_deliver_apply(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  objectiveMailboxIncorporate<T>(input: unknown): T {
+    const raw = callText((p, l, o, ol) =>
+      wasm.objective_mailbox_incorporate(p, l, o, ol), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

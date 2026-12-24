@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { backend } from "./blood/backend"
 import {
   digestFor, entrySchema, id, messageSchema, OBJECTIVE_MAILBOX_LIMITS, scopeSchema, time, validTimeline,
   type ObjectiveDeliveryReceipt, type ObjectiveMailboxScope, type ObjectiveMessage,
@@ -22,10 +23,7 @@ export type ObjectiveMailboxAuthorizer = (
 ) => boolean | Promise<boolean>
 
 function receipt(scope: ObjectiveMailboxScope, entry: Entry): ObjectiveDeliveryReceipt {
-  return {
-    ...entry, taskID: scope.taskID, turnID: scope.turnID, modelConsumption: "unknown",
-    incorporation: entry.incorporatedAt !== undefined ? "confirmed" : entry.deliveredAt === undefined ? "pending" : "unknown",
-  }
+  return backend.objectiveMailboxReceipt<ObjectiveDeliveryReceipt>(scope, entry)
 }
 
 function readEntries(stored: unknown, scope: ObjectiveMailboxScope) {
@@ -36,12 +34,21 @@ function readEntries(stored: unknown, scope: ObjectiveMailboxScope) {
   return parsed.data.entries
 }
 
-function matched(entry: Entry | undefined, digest: string): Entry {
-  if (!entry || entry.digest !== digest) throw new Error("objective_mailbox_conflict")
-  return entry
-}
-
 type Access = { txn: DurableObjectTransaction; entries: Entry[]; now: number; entry?: Entry; payloadKey: string }
+type AcceptPlan =
+  | { kind: "existing"; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "accepted"; entry: Entry; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "conflict" } | { kind: "invalid_expiry" } | { kind: "full" }
+type DeliverPrecheck =
+  | { kind: "already"; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "conflict" } | { kind: "expired" } | { kind: "ready" }
+type DeliverApply =
+  | { kind: "delivered"; deliveredAt: number; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "conflict" } | { kind: "invalid_record" }
+type IncorporatePlan =
+  | { kind: "existing"; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "incorporated"; incorporatedAt: number; receipt: ObjectiveDeliveryReceipt }
+  | { kind: "conflict" } | { kind: "undelivered" } | { kind: "expired" }
 
 /**
  * Recipient-side receipt ledger, with no wake, scheduling or model hooks. The
@@ -71,33 +78,54 @@ export class ObjectiveMailbox {
     const message = parsed.data
     const digest = await digestFor(this.scope, message)
     return this.access("accept", message.deliveryID, digest, async ({ txn, entries, now, entry, payloadKey }) => {
-      if (entry) return receipt(this.scope, matched(entry, digest))
-      if (message.expiresAt <= now || message.expiresAt - now > OBJECTIVE_MAILBOX_LIMITS.lifetimeMs) {
-        throw new Error("objective_mailbox_invalid_expiry")
-      }
-      if (entries.length >= OBJECTIVE_MAILBOX_LIMITS.deliveries) throw new Error("objective_mailbox_full")
-      const accepted = { deliveryID: message.deliveryID, digest, acceptedAt: now, expiresAt: message.expiresAt }
+      const plan = backend.objectiveMailboxAccept<AcceptPlan>({
+        scope: this.scope,
+        entries: entries.length,
+        entry: entry ?? null,
+        message: { deliveryID: message.deliveryID, digest, expiresAt: message.expiresAt },
+        now,
+      })
+      if (plan.kind === "existing") return plan.receipt
+      if (plan.kind === "conflict") throw new Error("objective_mailbox_conflict")
+      if (plan.kind === "invalid_expiry") throw new Error("objective_mailbox_invalid_expiry")
+      if (plan.kind === "full") throw new Error("objective_mailbox_full")
       await txn.put(payloadKey, message.text)
-      entries.push(accepted)
+      entries.push(plan.entry)
       await this.save(txn, entries)
-      return receipt(this.scope, accepted)
+      return plan.receipt
     })
   }
 
   /** At most one handoff. Losing the response leaves incorporation unknown, never a retry of the text. */
   async deliver(deliveryID: string, digest: string): Promise<{ receipt: ObjectiveDeliveryReceipt; text?: string }> {
     const result = await this.access("deliver", deliveryID, digest, async ({ txn, entries, now, entry, payloadKey }) => {
-      const current = matched(entry, digest)
-      if (current.deliveredAt !== undefined) return { receipt: receipt(this.scope, current) }
-      if (now >= current.expiresAt) return
+      const precheck = backend.objectiveMailboxDeliverPrecheck<DeliverPrecheck>({
+        scope: this.scope,
+        entry: entry ?? null,
+        digest,
+        now,
+      })
+      if (precheck.kind === "conflict") throw new Error("objective_mailbox_conflict")
+      if (precheck.kind === "already") return { receipt: precheck.receipt }
+      if (precheck.kind === "expired") return
+      const current = entry
+      if (!current) throw new Error("objective_mailbox_conflict")
       const text = await txn.get<string>(payloadKey)
-      if (typeof text !== "string" || await digestFor(this.scope, { ...current, text }) !== current.digest) {
-        throw new Error("objective_mailbox_invalid_record")
-      }
-      current.deliveredAt = now
+      if (typeof text !== "string") throw new Error("objective_mailbox_invalid_record")
+      const recomputed = await digestFor(this.scope, { deliveryID: current.deliveryID, expiresAt: current.expiresAt, text })
+      const applied = backend.objectiveMailboxDeliverApply<DeliverApply>({
+        scope: this.scope,
+        entry: current,
+        digest,
+        messageDigest: recomputed,
+        now,
+      })
+      if (applied.kind === "conflict") throw new Error("objective_mailbox_conflict")
+      if (applied.kind === "invalid_record") throw new Error("objective_mailbox_invalid_record")
+      current.deliveredAt = applied.deliveredAt
       await txn.delete(payloadKey)
       await this.save(txn, entries)
-      return { receipt: receipt(this.scope, current), text }
+      return { receipt: applied.receipt, text }
     })
     if (!result) throw new Error("objective_mailbox_expired")
     return result
@@ -106,13 +134,21 @@ export class ObjectiveMailbox {
   /** Reserved for the host after observing incorporation into this exact turn. */
   async incorporate(deliveryID: string, digest: string): Promise<ObjectiveDeliveryReceipt> {
     return this.access("incorporate", deliveryID, digest, async ({ txn, entries, now, entry }) => {
-      const current = matched(entry, digest)
-      if (current.deliveredAt === undefined) throw new Error("objective_mailbox_undelivered")
-      if (current.incorporatedAt !== undefined) return receipt(this.scope, current)
-      if (now >= current.expiresAt) throw new Error("objective_mailbox_expired")
-      current.incorporatedAt = now
+      const plan = backend.objectiveMailboxIncorporate<IncorporatePlan>({
+        scope: this.scope,
+        entry: entry ?? null,
+        digest,
+        now,
+      })
+      if (plan.kind === "conflict") throw new Error("objective_mailbox_conflict")
+      if (plan.kind === "undelivered") throw new Error("objective_mailbox_undelivered")
+      if (plan.kind === "existing") return plan.receipt
+      if (plan.kind === "expired") throw new Error("objective_mailbox_expired")
+      const current = entry
+      if (!current) throw new Error("objective_mailbox_conflict")
+      current.incorporatedAt = plan.incorporatedAt
       await this.save(txn, entries)
-      return receipt(this.scope, current)
+      return plan.receipt
     })
   }
 
@@ -130,10 +166,11 @@ export class ObjectiveMailbox {
       const entries = readEntries(await txn.get(this.key), this.scope)
       const now = time.parse(this.clock())
       const entry = entries.find(row => row.deliveryID === deliveryID)
-      if (entry && now < (entry.incorporatedAt ?? entry.deliveredAt ?? entry.acceptedAt)) throw new Error("objective_mailbox_clock")
       const payloadKey = `objective-text:v1:${this.key}:${deliveryID}`
+      const access = backend.objectiveMailboxAccess(entry ?? null, now)
+      if (access.kind === "clock") throw new Error("objective_mailbox_clock")
       // Expire payloads lazily. Keep the IDs, digest and any uncertain outcomes.
-      if (entry && entry.deliveredAt === undefined && now >= entry.expiresAt) await txn.delete(payloadKey)
+      if (access.kind === "expire") await txn.delete(payloadKey)
       return apply({ txn, entries, now, entry, payloadKey })
     })
   }

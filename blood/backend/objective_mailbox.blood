@@ -1,0 +1,289 @@
+namespace aboiteau.backend
+
+// Pure objective mailbox decisions from src/objective-mailbox.ts.
+//
+// ABI exports:
+//   objective_mailbox_receipt(input, out)
+//     {"scope": Scope, "entry": Entry} -> ObjectiveDeliveryReceipt JSON
+//   objective_mailbox_access(input, out)
+//     {"entry": Entry|null, "now": number} -> {"kind":"none"|"clock"|"expire"|"ok"}
+//   objective_mailbox_accept(input, out)
+//     {"scope": Scope, "entries": count, "entry": Entry|null,
+//      "message": {deliveryID,digest,expiresAt}, "now": number}
+//     -> accept plan JSON
+//   objective_mailbox_deliver_precheck(input, out)
+//     {"scope": Scope, "entry": Entry|null, "digest": str, "now": number}
+//     -> {"kind":"conflict"|"already"|"expired"|"ready", "receipt"?: Receipt}
+//   objective_mailbox_deliver_apply(input, out)
+//     {"scope": Scope, "entry": Entry, "digest": str, "messageDigest": str, "now": number}
+//     -> {"kind":"conflict"|"invalid_record"|"delivered", "deliveredAt"?: number, "receipt"?: Receipt}
+//   objective_mailbox_incorporate(input, out)
+//     {"scope": Scope, "entry": Entry|null, "digest": str, "now": number}
+//     -> {"kind":"conflict"|"undelivered"|"existing"|"expired"|"incorporated",
+//          "incorporatedAt"?: number, "receipt"?: Receipt}
+// Malformed JSON / wrong shape returns -2; small output returns -1.
+
+pub const OBJECTIVE_MAILBOX_BYTES: f64 = 4096.0
+pub const OBJECTIVE_MAILBOX_LIFETIME: f64 = 86_400_000.0
+pub const OBJECTIVE_MAILBOX_DELIVERIES: f64 = 8.0
+
+priv fn om_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn om_string(document: std.json.Value, key: str) -> Option<str> {
+    match om_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn om_number(value: std.json.Value, key: str) -> Option<f64> {
+    match om_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn om_time_field(value: std.json.Value, key: str) -> Option<f64> {
+    match om_field(value, key) {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Number { value: number }) => number_as_f64(number),
+        .Some(_) => .None,
+    }
+}
+
+priv fn om_present_time_field(value: std.json.Value, key: str) -> bool {
+    match om_field(value, key) {
+        .Some(.Number { .. }) => true,
+        .Some(.Null) => false,
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn om_entry_fields_plain(entry: std.json.Value) -> Option<str> {
+    if !entry.is_object() { return .None }
+    let delivery_id = match om_string(entry, "deliveryID") { .Some(v) => v, .None => { return .None } }
+    let digest = match om_string(entry, "digest") { .Some(v) => v, .None => { return .None } }
+    let accepted_at = match om_number(entry, "acceptedAt") { .Some(v) => v, .None => { return .None } }
+    let expires_at = match om_number(entry, "expiresAt") { .Some(v) => v, .None => { return .None } }
+    let out: str = "\"deliveryID\":${std.json.encode<str>(delivery_id)},\"digest\":${std.json.encode<str>(digest)},\"acceptedAt\":${js_number_to_string(accepted_at)},\"expiresAt\":${js_number_to_string(expires_at)}"
+    match om_time_field(entry, "deliveredAt") {
+        .Some(v) => {
+            out.push(",\"deliveredAt\":")
+            out.push(js_number_to_string(v))
+        },
+        .None => {}
+    }
+    match om_time_field(entry, "incorporatedAt") {
+        .Some(v) => {
+            out.push(",\"incorporatedAt\":")
+            out.push(js_number_to_string(v))
+        },
+        .None => {}
+    }
+    .Some(out)
+}
+
+priv fn om_receipt_json(scope: std.json.Value, entry: std.json.Value) -> Option<str> {
+    let fields = match om_entry_fields_plain(entry) { .Some(v) => v, .None => { return .None } }
+    let task_id = match om_string(scope, "taskID") { .Some(v) => v, .None => { return .None } }
+    let turn_id = match om_string(scope, "turnID") { .Some(v) => v, .None => { return .None } }
+    let delivered = om_time_field(entry, "deliveredAt")
+    let incorporated = om_time_field(entry, "incorporatedAt")
+    let incorporation: str = match incorporated {
+        .Some(_) => "confirmed",
+        .None => match delivered {
+            .Some(_) => "unknown",
+            .None => "pending",
+        }
+    }
+    .Some("{${fields},\"taskID\":${std.json.encode<str>(task_id)},\"turnID\":${std.json.encode<str>(turn_id)},\"modelConsumption\":\"unknown\",\"incorporation\":\"${incorporation}\"}")
+}
+
+pub fn objective_mailbox_receipt_value(scope: std.json.Value, entry: std.json.Value) -> Option<str> {
+    om_receipt_json(scope, entry)
+}
+
+pub fn objective_mailbox_access_value(entry: std.json.Value, now: f64) -> str {
+    if !json_truthy(entry) || !entry.is_object() { return "{\"kind\":\"none\"}" }
+    let accepted = match om_number(entry, "acceptedAt") { .Some(v) => v, .None => 0.0 }
+    let delivered = om_time_field(entry, "deliveredAt")
+    let incorporated = om_time_field(entry, "incorporatedAt")
+    let recorded = match incorporated {
+        .Some(v) => v,
+        .None => match delivered {
+            .Some(v) => v,
+            .None => accepted,
+        }
+    }
+    if now < recorded { return "{\"kind\":\"clock\"}" }
+    let expires = match om_number(entry, "expiresAt") { .Some(v) => v, .None => 0.0 }
+    if delivered is .None && now >= expires { return "{\"kind\":\"expire\"}" }
+    "{\"kind\":\"ok\"}"
+}
+
+pub fn objective_mailbox_accept_value(document: std.json.Value) -> Option<str> {
+    let scope = match om_field(document, "scope") { .Some(v) => v, .None => { return .None } }
+    let message = match om_field(document, "message") { .Some(v) => v, .None => { return .None } }
+    let now = match om_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let delivery_id = match om_string(message, "deliveryID") { .Some(v) => v, .None => { return .None } }
+    let digest = match om_string(message, "digest") { .Some(v) => v, .None => { return .None } }
+    let expires_at = match om_number(message, "expiresAt") { .Some(v) => v, .None => { return .None } }
+    let existing = om_field(document, "entry") ?? .Null
+    if json_truthy(existing) {
+        if !existing.is_object() { return .Some("{\"kind\":\"conflict\"}") }
+        let existing_digest = match om_string(existing, "digest") { .Some(v) => v, .None => { return .Some("{\"kind\":\"conflict\"}") } }
+        if existing_digest != digest { return .Some("{\"kind\":\"conflict\"}") }
+        let receipt = match om_receipt_json(scope, existing) { .Some(v) => v, .None => { return .None } }
+        return .Some("{\"kind\":\"existing\",\"receipt\":${receipt}}")
+    }
+    if expires_at <= now || expires_at - now > OBJECTIVE_MAILBOX_LIFETIME {
+        return .Some("{\"kind\":\"invalid_expiry\"}")
+    }
+    let count_field = match om_field(document, "entries") {
+        .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => 0.0 },
+        _ => 0.0
+    }
+    if count_field >= OBJECTIVE_MAILBOX_DELIVERIES { return .Some("{\"kind\":\"full\"}") }
+    let accepted_entry: str = "{\"deliveryID\":${std.json.encode<str>(delivery_id)},\"digest\":${std.json.encode<str>(digest)},\"acceptedAt\":${js_number_to_string(now)},\"expiresAt\":${js_number_to_string(expires_at)}}"
+    let accepted_value = std.json.Value.parse(accepted_entry) ?? .Null
+    let receipt = match om_receipt_json(scope, accepted_value) { .Some(v) => v, .None => { return .None } }
+    .Some("{\"kind\":\"accepted\",\"entry\":${accepted_entry},\"receipt\":${receipt}}")
+}
+
+pub fn objective_mailbox_deliver_precheck_value(document: std.json.Value) -> Option<str> {
+    let scope = match om_field(document, "scope") { .Some(v) => v, .None => { return .None } }
+    let entry = om_field(document, "entry") ?? .Null
+    let digest = match om_string(document, "digest") { .Some(v) => v, .None => { return .None } }
+    let now = match om_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if !json_truthy(entry) || !entry.is_object() { return .Some("{\"kind\":\"conflict\"}") }
+    let entry_digest = match om_string(entry, "digest") { .Some(v) => v, .None => { return .Some("{\"kind\":\"conflict\"}") } }
+    if entry_digest != digest { return .Some("{\"kind\":\"conflict\"}") }
+    if om_present_time_field(entry, "deliveredAt") &&
+        om_time_field(entry, "deliveredAt") is .Some(_) {
+        let receipt = match om_receipt_json(scope, entry) { .Some(v) => v, .None => { return .None } }
+        return .Some("{\"kind\":\"already\",\"receipt\":${receipt}}")
+    }
+    let expires = match om_number(entry, "expiresAt") { .Some(v) => v, .None => 0.0 }
+    if now >= expires { return .Some("{\"kind\":\"expired\"}") }
+    .Some("{\"kind\":\"ready\"}")
+}
+
+pub fn objective_mailbox_deliver_apply_value(document: std.json.Value) -> Option<str> {
+    let scope = match om_field(document, "scope") { .Some(v) => v, .None => { return .None } }
+    let entry = match om_field(document, "entry") { .Some(v) => v, .None => { return .None } }
+    let digest = match om_string(document, "digest") { .Some(v) => v, .None => { return .None } }
+    let message_digest = match om_string(document, "messageDigest") { .Some(v) => v, .None => { return .None } }
+    let now = match om_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let entry_digest = match om_string(entry, "digest") { .Some(v) => v, .None => { return .Some("{\"kind\":\"conflict\"}") } }
+    if entry_digest != digest { return .Some("{\"kind\":\"conflict\"}") }
+    if message_digest != entry_digest { return .Some("{\"kind\":\"invalid_record\"}") }
+    // Build updated entry JSON with deliveredAt appended.
+    let fields = match om_entry_fields_plain(entry) { .Some(v) => v, .None => { return .None } }
+    let updated_text: str = "{${fields},\"deliveredAt\":${js_number_to_string(now)}}"
+    let updated = std.json.Value.parse(updated_text) ?? .Null
+    let receipt = match om_receipt_json(scope, updated) { .Some(v) => v, .None => { return .None } }
+    .Some("{\"kind\":\"delivered\",\"deliveredAt\":${js_number_to_string(now)},\"receipt\":${receipt}}")
+}
+
+pub fn objective_mailbox_incorporate_value(document: std.json.Value) -> Option<str> {
+    let scope = match om_field(document, "scope") { .Some(v) => v, .None => { return .None } }
+    let entry = om_field(document, "entry") ?? .Null
+    let digest = match om_string(document, "digest") { .Some(v) => v, .None => { return .None } }
+    let now = match om_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if !json_truthy(entry) || !entry.is_object() { return .Some("{\"kind\":\"conflict\"}") }
+    let entry_digest = match om_string(entry, "digest") { .Some(v) => v, .None => { return .Some("{\"kind\":\"conflict\"}") } }
+    if entry_digest != digest { return .Some("{\"kind\":\"conflict\"}") }
+    let delivered_present = om_time_field(entry, "deliveredAt") is .Some(_)
+    if !delivered_present { return .Some("{\"kind\":\"undelivered\"}") }
+    if om_time_field(entry, "incorporatedAt") is .Some(_) {
+        let receipt = match om_receipt_json(scope, entry) { .Some(v) => v, .None => { return .None } }
+        return .Some("{\"kind\":\"existing\",\"receipt\":${receipt}}")
+    }
+    let expires = match om_number(entry, "expiresAt") { .Some(v) => v, .None => 0.0 }
+    if now >= expires { return .Some("{\"kind\":\"expired\"}") }
+    let fields = match om_entry_fields_plain(entry) { .Some(v) => v, .None => { return .None } }
+    let updated_text: str = "{${fields},\"incorporatedAt\":${js_number_to_string(now)}}"
+    let updated = std.json.Value.parse(updated_text) ?? .Null
+    let receipt = match om_receipt_json(scope, updated) { .Some(v) => v, .None => { return .None } }
+    .Some("{\"kind\":\"incorporated\",\"incorporatedAt\":${js_number_to_string(now)},\"receipt\":${receipt}}")
+}
+
+pub fn objective_mailbox_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let scope = match om_field(document, "scope") { .Some(v) => v, .None => { return -2 } }
+    let entry = match om_field(document, "entry") { .Some(v) => v, .None => { return -2 } }
+    let receipt = match objective_mailbox_receipt_value(scope, entry) { .Some(v) => v, .None => { return -2 } }
+    write_text(receipt, mut out)
+}
+
+pub fn objective_mailbox_access_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let entry = om_field(document, "entry") ?? .Null
+    let now = match om_number(document, "now") { .Some(v) => v, .None => { return -2 } }
+    write_text(objective_mailbox_access_value(entry, now), mut out)
+}
+
+pub fn objective_mailbox_accept_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match objective_mailbox_accept_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn objective_mailbox_deliver_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match objective_mailbox_deliver_precheck_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn objective_mailbox_deliver_apply_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match objective_mailbox_deliver_apply_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn objective_mailbox_incorporate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match objective_mailbox_incorporate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("objective_mailbox_receipt")
+pub fn wasm_objective_mailbox_receipt(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_receipt_abi(input, mut out)
+}
+
+@export("objective_mailbox_access")
+pub fn wasm_objective_mailbox_access(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_access_abi(input, mut out)
+}
+
+@export("objective_mailbox_accept")
+pub fn wasm_objective_mailbox_accept(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_accept_abi(input, mut out)
+}
+
+@export("objective_mailbox_deliver_precheck")
+pub fn wasm_objective_mailbox_deliver_precheck(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_deliver_precheck_abi(input, mut out)
+}
+
+@export("objective_mailbox_deliver_apply")
+pub fn wasm_objective_mailbox_deliver_apply(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_deliver_apply_abi(input, mut out)
+}
+
+@export("objective_mailbox_incorporate")
+pub fn wasm_objective_mailbox_incorporate(input: [u8], mut out: [u8]) -> i32 {
+    objective_mailbox_incorporate_abi(input, mut out)
+}
