@@ -26,6 +26,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turns.ts` | Work-turn links, objective evidence, publication, settings, tenancy, forms, permissions, review evidence, recovery, commit, runtime upgrade and turn methods |
 | `src/blood/api-turn-replies.ts` | Turn receipt, queue projection, cancel, status-projection, passive-route and transfer-source decision methods |
 | `src/blood/api-turn-retry.ts` | Same-turn retry active/resume/gate/schedule/delivery decision methods |
+| `src/blood/api-conversation-turn-observation.ts` | Conversation turn-observation active/fresh/expectation, skip/busy/resume, stale/settlement/timeout, poll/cadence, branch and stop-observation methods |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
@@ -193,6 +194,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-sync.ts` | `workspace_sync.blood` | route/method decisions, stored status selection and bindingID scoping, mode input validation and response envelopes, manual/automatic eligibility/busy/warm gates, outcome/record/syncedAt selection, arm/schedule/cancel and control-request plans, exact error strings | storage reads/writes, locks, clocks, token retrieval, GitHub/public head fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel and `Response` construction |
 | `src/conversation/turn-replies.ts`, `src/work-run-transfer.ts` | `turn_replies.blood` | queue entry projection and receipt fragments, replay/conflict/expired and refused response plans, queue refusal/acceptance bodies and statuses (duplicate/queuePosition), cancel response plans, output availability/replay classification, completion/settlement/retry ownership, decoded-id validation, passive route target classification, transfer-source eligibility and `workRunTransferReplyFits` | Request/Response/header glue, URL decode/JSON parse, store/usage/work-order reads, `sha256Hex` hashing, `publicTurn`/`turnProgress`/`turnAttention`/`settlementStatus`/`turnRetryStatus` calls, branch receipt/turn-list and replay/work-order orchestration |
 | `src/conversation/turn-retry.ts` | `turn_retry.blood` | active same-turn retry selection, resume/backoff/baseline decisions, retry eligibility gates (retryable failure, turnID present, cancellation ownership), schedule plans (attempt limit/exhausted suffix, after-message selection, attempt increment, reason, nextAttemptAt backoff, patch/job/counter/event/log fields), delivery prompt plans (missing session skip, prompt text, reservation metadata input) and success/failure patch plans (promptedAt, promptFailures, slow retry, attempt-limit error event) | store patches/getTurn lookup, runtime `withClient`/session prompt/startup metadata, delivery count/event, `jobs.schedule`, `logEvent`, clocks (`Date.now`), error message extraction/truncation and orchestration |
+| `src/conversation/turn-observation.ts` | `conversation_turn_observation.blood` (distinct from `src/turn-observation.ts` / `turn_observation.blood`) | active observation turn selection (phase/turnID/sessionID/turn state and session), fresh tool-activity predicate and observation-age cutoff extension, provider-outcome expectation (closedTurn, dispatched reservation, observed phases), payload staleness/fence/skip precedence, busy and resume-dispatched decisions, stale/settlement/timeout plans (duration log fields, running patch or idle advance, timeout report/count/log, pause message, finish failure), settled-outcome and pump/run-error branches, pending-retry backoff and streaming/settings poll cadence plans with settings fallback, and stop-observation current/requested/observedStop/settled projection | store/storage reads and writes, runtime upgrades/scheduler fences, admissions/runtime pump and deferred-stop calls, timers and clocks (`Date.now`), `logEvent`, counters, missing-session settlement and orchestration |
 
 ## What remains in TypeScript
 
@@ -248,9 +250,10 @@ transports. Relative to the open tickets:
   provider request normalization, reply/stream construction, workspace
   lifecycle profile/discard/legacy-cleanup decisions, workspace-sync
   route/status/manual/record decisions, turn-reply/queue/cancel/status/route/
-  transfer-source decisions and same-turn retry decisions now run in Blood
-  alongside accounting and reservations; the next ticket-aligned candidate is
-  `conversation/turn-observation`, alongside the remaining conversation
+  transfer-source decisions, same-turn retry decisions and conversation
+  turn-observation decisions now run in Blood alongside accounting and
+  reservations; the next ticket-aligned candidate is
+  `conversation/budget-reservations`, alongside the remaining conversation
   maintenance admission/replay and settings/usage route decisions.
 
 ## Build and test
@@ -277,8 +280,8 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 
-- `bun run build:blood` — `built 5667243 bytes -> blood/backend/aboiteau_backend.wasm (sha256 da483ac1cfb770513d728c013a6123abca9e74eaca62dc741bc12c2dd11a0074)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=637 executed=6 passed=637 failed=0 skipped=0 refused=0 cached=631` (exit 0)
+- `bun run build:blood` — `built 5751950 bytes -> blood/backend/aboiteau_backend.wasm (sha256 3eee86ffe5b7a13390753f41094a83e57b34488fc188dfbfa867093f0d5e0c24)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=648 executed=17 passed=648 failed=0 skipped=0 refused=0 cached=631` (exit 0)
 - `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
 - `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
 - `bun run test:workers` — `161 test files passed, 1171 tests passed` (exit 0 when run alone; concurrent heavy load occasionally caused unrelated 5 s test timeouts that passed in isolation)
@@ -287,8 +290,8 @@ Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.19):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 119 domain modules, 196 `.blood` sources, 76 `*_tests.blood` suites,
-596 `@export` wrappers, 637 Blood tests and 66,447 lines of Blood.
+Blood backend totals: 120 domain modules, 198 `.blood` sources, 77 `*_tests.blood` suites,
+614 `@export` wrappers, 648 Blood tests and 67,664 lines of Blood.
 
 ## Performance
 
@@ -1078,10 +1081,64 @@ count/events, `jobs.schedule`, logging, clocks, error extraction/truncation and
 orchestration stay in TypeScript. The async paths cross the boundary one to
 three times and remain under 17 us with mocked I/O.
 
+### Wave added on 2026-12-24 (conversation turn observation decisions)
+
+Warmed same-process comparison against the original TypeScript archived from
+`git archive HEAD` with identical mocked store, storage, scheduler, admissions,
+pump, settings and missing-session seams, a fixed clock and captured logs. A
+27-scenario differential run (stale payload/current/upgrades, fence mismatch and
+missing outcome skip, all busy sources, dispatched phase resume and ordinary
+poll, stale settlement undispatched/dispatched, stale timeout
+undispatched/dispatched/already-reported/fresh-tool-activity, pump settled
+closed/dispatched, pump pending retry/streaming/settings-error/store-error,
+missing-session handled/rethrown, and stop observation missing/current/
+queued-reserved/session-mismatch/run-start-missing-null) matched exactly:
+return values, exceptions, host-call order and arguments, store/storage mutations
+and exact log payload field order (ignoring the log timestamp).
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `run` skip stale payload | 0.500 us | 1.474 us | 2.95x |
+| `run` busy | 0.851 us | 4.197 us | 4.93x |
+| `run` ordinary poll | 1.999 us | 10.937 us | 5.47x |
+| `run` pending retry poll | 1.750 us | 13.042 us | 7.45x |
+| `run` settled dispatched poll | 1.800 us | 14.581 us | 8.10x |
+| `run` stale timeout reported | 1.371 us | 9.937 us | 7.25x |
+| `readStopObservation` current idle | 0.235 us | 3.681 us | 15.68x |
+
+Direct warmed wasm timings (20,000 iterations): `conversationTurnObservationActiveTurn`
+2.626 us; `conversationTurnObservationFreshActivity` 2.209 us;
+`conversationTurnObservationExpectsOutcome` 1.950 us;
+`conversationTurnObservationPayloadFences` 1.965 us;
+`conversationTurnObservationPayloadStale` 0.591 us;
+`conversationTurnObservationShouldSkip` 2.261 us;
+`conversationTurnObservationBusyPlan` 0.975 us;
+`conversationTurnObservationResumeDispatched` 1.291 us;
+`conversationTurnObservationStalePlan` 1.507 us;
+`conversationTurnObservationSettlementPlan` 2.195 us;
+`conversationTurnObservationTimeoutPlan` 2.464 us;
+`conversationTurnObservationTimeoutLog` 1.798 us;
+`conversationTurnObservationSettledOutcome` 1.367 us;
+`conversationTurnObservationPendingRetryPlan` 2.315 us;
+`conversationTurnObservationPollPlan` 1.551 us;
+`conversationTurnObservationPumpBranch` 0.566 us;
+`conversationTurnObservationRunError` 0.585 us;
+`conversationTurnObservationStop` 2.901 us.
+
+Active observation turn selection, fresh tool-activity cutoffs, provider-outcome
+expectation, payload fence/staleness/skip precedence, busy/resume-dispatch
+decisions, stale/settlement/timeout plans, pump/error branches, pending-retry
+backoff, streaming/settings poll cadence and stop-observation projection now run
+in Blood; store and storage reads/writes, scheduler/runtime-upgrade fences,
+admissions/pump/deferred-stop calls, timers and clocks (`Date.now`), logging,
+counters, missing-session settlement and orchestration stay in TypeScript. The
+async paths cross the boundary one to eight times and remain under 15 us with
+mocked I/O.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 5,667,243 bytes raw, 1,657,764 bytes gzip (sha256 `da483ac1cfb770513d728c013a6123abca9e74eaca62dc741bc12c2dd11a0074`).
-- Fresh-process import + instantiation: about 51.1 ms warm (10 runs after a cold first run; 49.8–60.1 ms, median 51.1 ms; cold first run 85.0 ms).
+- `blood/backend/aboiteau_backend.wasm`: 5,751,950 bytes raw, 1,682,952 bytes gzip (sha256 `3eee86ffe5b7a13390753f41094a83e57b34488fc188dfbfa867093f0d5e0c24`).
+- Fresh-process import + instantiation: about 50.2 ms warm (10 runs after a cold first run; 49.4–50.8 ms, median 50.2 ms; cold first run 61.5 ms).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

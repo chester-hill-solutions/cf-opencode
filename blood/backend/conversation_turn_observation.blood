@@ -1,0 +1,903 @@
+namespace aboiteau.backend
+
+// Pure conversation turn-observation decisions from
+// src/conversation/turn-observation.ts.
+//
+// Active observation turn selection, fresh tool activity, provider-outcome
+// expectation, payload fencing/staleness/skip precedence, busy and
+// resume-dispatch decisions, stale/settlement/timeout plans, settled outcome,
+// next-poll backoff/cadence plans, pump/error branch actions and stop
+// observation projection live here. Reuses lifecycle.blood for stale cutoffs
+// and settings.blood for the default poll cadence. Store/storage reads and
+// writes, runtime pumps, timers/clocks, logging, counters, scheduler upgrades
+// and missing-session settlement stay in TypeScript.
+//
+// ABI exports (UTF-8/JSON in, UTF-8/JSON out; malformed JSON or invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   conversation_turn_observation_active_turn
+//     {"state": ConversationState} -> turn record | null
+//   conversation_turn_observation_fresh_activity
+//     {"state": ConversationState, "activity": any, "now": number}
+//     -> true | false
+//   conversation_turn_observation_expects_outcome
+//     {"state": ConversationState} -> true | false
+//   conversation_turn_observation_payload_fences
+//     {"payload": JobPayload, "state": ConversationState} -> true | false
+//   conversation_turn_observation_payload_stale
+//     {"current": bool, "upgradesPending": bool} -> true | false
+//   conversation_turn_observation_should_skip
+//     {"payload": JobPayload, "state": ConversationState} -> true | false
+//   conversation_turn_observation_busy_plan
+//     {"recoveryActive": bool, "admissionActive": bool, "isPumping": bool}
+//     -> {"busy": bool, "delayMs": number}
+//   conversation_turn_observation_resume_dispatched
+//     {"state": ConversationState} -> true | false
+//   conversation_turn_observation_stale_plan
+//     {"state": ConversationState, "now": number}
+//     -> {"action": "none"|"settlement"|"timeout",
+//         "freshToolActivity": bool, "runStartedAt": number|null}
+//   conversation_turn_observation_settlement_plan
+//     {"state": ConversationState, "now": number}
+//     -> {"log": {"event": str, "fields": object},
+//         "patch": {"phase":"running"}|null, "advance": "idle"|null,
+//         "stop": bool}
+//   conversation_turn_observation_timeout_plan
+//     {"state": ConversationState, "reported": Timeout|null,
+//      "conversationID": str, "now": number}
+//     -> {"report": bool, "timeout": object|null, "counter": str|null,
+//         "action": "pause"|"finish", "pauseMessage": str|null,
+//         "reply": str, "failure": object|null}
+//   conversation_turn_observation_timeout_log
+//     {"state": ConversationState, "conversationID": str, "now": number}
+//     -> {"event": str, "fields": object}
+//   conversation_turn_observation_settled_outcome
+//     {"state": ConversationState} -> {"action": "stop"|"poll"}
+//   conversation_turn_observation_pending_retry_plan
+//     {"state": ConversationState|null, "now": number}
+//     -> {"action": "retry"|"ordinary", "rescheduleAt": number|null}
+//   conversation_turn_observation_poll_plan
+//     {"settings": {"pollSeconds"?: number|null}|null,
+//      "streaming": bool, "now": number}
+//     -> {"rescheduleAt": number, "delayMs": number,
+//         "source": "streaming"|"settings"}
+//   conversation_turn_observation_pump_branch
+//     {"settled": bool} -> {"action": "settled"|"poll"}
+//   conversation_turn_observation_run_error
+//     {"settledMissingSession": bool} -> {"action": "ignore"|"throw"}
+//   conversation_turn_observation_stop
+//     {"intent": InterruptIntent, "state": ConversationState}
+//     -> intent fields with current/requested/observedStop/settled applied
+
+const CTO_POLL_MS: f64 = 2_000.0
+const CTO_STREAMING_POLL_MS: f64 = 30_000.0
+const CTO_RETRY_FLOOR_MS: f64 = 1_000.0
+const CTO_SETTLEMENT_LOG_EVENT: str = "settlement.stale"
+const CTO_TIMEOUT_COUNTER: str = "turn.timedout"
+const CTO_TIMEOUT_LOG_EVENT: str = "turn.timedout"
+const CTO_TIMEOUT_PAUSE_MESSAGE: str = "turn exceeded its time limit; dispatched reservation retained while context is checked"
+const CTO_TIMEOUT_FAILURE_MESSAGE: str = "turn timed out"
+
+struct CtoOverride {
+    key: str
+    value: std.json.Value
+}
+
+priv fn cto_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn cto_string(document: std.json.Value, key: str) -> Option<str> {
+    match cto_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cto_number(document: std.json.Value, key: str) -> Option<f64> {
+    match cto_field(document, key) {
+        .Some(.Number { value }) => number_as_f64(value),
+        _ => .None,
+    }
+}
+
+priv fn cto_value_number(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn cto_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn cto_truthy_option(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(item) => json_truthy(item),
+        .None => false,
+    }
+}
+
+priv fn cto_strict_equal_values(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right { .Null => true, _ => false }
+        .Bool { value: left_value } => match right {
+            .Bool { value: right_value } => left_value == right_value,
+            _ => false,
+        }
+        .Number { value: left_number } => match right {
+            .Number { value: right_number } => match number_as_f64(left_number) {
+                .Some(left_value) => match number_as_f64(right_number) {
+                    .Some(right_value) => left_value == right_value,
+                    .None => false,
+                }
+                .None => false,
+            }
+            _ => false,
+        }
+        .Str { value: left_text } => match right {
+            .Str { value: right_text } => left_text == right_text,
+            _ => false,
+        }
+        _ => false,
+    }
+}
+
+// Distinguishes an absent property (undefined) from an explicit JSON null.
+priv fn cto_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(left_value) => match right {
+            .None => false,
+            .Some(right_value) => cto_strict_equal_values(left_value, right_value),
+        },
+    }
+}
+
+priv fn cto_spread_object(original: std.json.Value, overrides: Vec<CtoOverride>) -> Option<str> {
+    let (keys, values) = match original {
+        .Object { keys, values } => (keys.clone(), values.clone()),
+        _ => { return .None }
+    }
+    let builder = std.json.object()
+    let applied: Vec<str> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        for j in 0..overrides.len() {
+            if !applied.contains(overrides[j].key.clone()) && overrides[j].key == key {
+                value = overrides[j].value.clone()
+                applied.push(overrides[j].key.clone())
+            }
+        }
+        builder.push(key, value)
+    }
+    for j in 0..overrides.len() {
+        if !applied.contains(overrides[j].key.clone()) {
+            builder.push(overrides[j].key.clone(), overrides[j].value.clone())
+        }
+    }
+    .Some(std.json.encode<std.json.Value>(builder.finish()))
+}
+
+priv fn cto_override(key: str, value: std.json.Value) -> CtoOverride {
+    CtoOverride { key: key.clone(), value: value.clone() }
+}
+
+pub fn cto_active_turn(state: std.json.Value) -> Option<std.json.Value> {
+    if !state.is_object() { return .None }
+    let phase = match cto_field(state, "phase") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    if phase != "running" { return .None }
+    let turn_id = cto_field(state, "turnID")
+    if !cto_truthy_option(turn_id) { return .None }
+    let session_id = cto_field(state, "sessionID")
+    if !cto_truthy_option(session_id) { return .None }
+    let turns = match cto_field(state, "turns") {
+        .Some(.List { items }) => items,
+        _ => { return .None }
+    }
+    for i in 0..turns.len() {
+        let item = turns[i].clone()
+        if !item.is_object() { continue }
+        if cto_strict_equal(cto_field(item, "id"), turn_id) {
+            let turn_phase = match cto_field(item, "state") {
+                .Some(.Str { value }) => value,
+                _ => { return .None }
+            }
+            if turn_phase != "running" && turn_phase != "dispatched" { return .None }
+            if cto_strict_equal(cto_field(item, "sessionID"), session_id) {
+                return .Some(item)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn cto_fresh_activity(state: std.json.Value, activity: Option<std.json.Value>, now: f64) -> bool {
+    if !state.is_object() { return false }
+    let run_started = match cto_field(state, "runStartedAt") {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => parsed,
+            .None => { return false }
+        },
+        _ => { return false }
+    }
+    let reported = match activity {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => parsed,
+            .None => { return false }
+        },
+        _ => { return false }
+    }
+    std.f64.is_finite(reported) && reported > run_started && reported <= now
+}
+
+pub fn cto_expects_outcome(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    if cto_truthy_option(cto_field(state, "closedTurn")) { return false }
+    let dispatched = match cto_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => match cto_field(reservation, "dispatched") {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        },
+        _ => false,
+    }
+    if dispatched { return true }
+    let phase = match cto_field(state, "phase") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "idle",
+        .None => "idle",
+        _ => "",
+    }
+    phase == "running" || phase == "settling"
+}
+
+pub fn cto_payload_fences(payload: std.json.Value, state: std.json.Value) -> bool {
+    if !payload.is_object() { return false }
+    let reservation_id = cto_field(payload, "reservationID")
+    if !cto_truthy_option(reservation_id) { return false }
+    let reservation = match cto_field(state, "budgetReservation") {
+        .Some(value) if value.is_object() => value,
+        _ => { return true }
+    }
+    if !cto_truthy_option(cto_field(reservation, "dispatched")) { return true }
+    let same_id = cto_strict_equal(cto_field(reservation, "reservationID"), cto_field(payload, "reservationID"))
+    let same_date = cto_strict_equal(cto_field(reservation, "date"), cto_field(payload, "reservationDate"))
+    !(same_id && same_date)
+}
+
+pub fn cto_should_skip(payload: std.json.Value, state: std.json.Value) -> bool {
+    cto_payload_fences(payload, state) || !cto_expects_outcome(state)
+}
+
+pub fn cto_resume_dispatched(state: std.json.Value) -> bool {
+    if !state.is_object() { return false }
+    let dispatched = match cto_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => {
+            cto_truthy_option(cto_field(reservation, "dispatched"))
+        }
+        _ => false,
+    }
+    if !dispatched { return false }
+    let phase = match cto_field(state, "phase") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "idle",
+        .None => "idle",
+        _ => "",
+    }
+    phase != "running" && phase != "settling"
+}
+
+pub fn conversation_turn_observation_active_turn_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    match cto_active_turn(state) {
+        .Some(turn) => .Some(std.json.encode<std.json.Value>(turn)),
+        .None => .Some("null"),
+    }
+}
+
+pub fn conversation_turn_observation_fresh_activity_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let activity = cto_field(document, "activity")
+    .Some(cto_bool_text(cto_fresh_activity(state, activity, now)))
+}
+
+pub fn conversation_turn_observation_expects_outcome_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    .Some(cto_bool_text(cto_expects_outcome(state)))
+}
+
+pub fn conversation_turn_observation_payload_fences_value(document: std.json.Value) -> Option<str> {
+    let payload = match cto_field(document, "payload") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let state = match cto_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some(cto_bool_text(cto_payload_fences(payload, state)))
+}
+
+pub fn conversation_turn_observation_payload_stale_value(document: std.json.Value) -> Option<str> {
+    let current = cto_truthy_option(cto_field(document, "current"))
+    let pending = cto_truthy_option(cto_field(document, "upgradesPending"))
+    .Some(cto_bool_text(!current || pending))
+}
+
+pub fn conversation_turn_observation_should_skip_value(document: std.json.Value) -> Option<str> {
+    let payload = match cto_field(document, "payload") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let state = match cto_field(document, "state") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    .Some(cto_bool_text(cto_should_skip(payload, state)))
+}
+
+pub fn conversation_turn_observation_busy_plan_value(document: std.json.Value) -> Option<str> {
+    let recovery = cto_truthy_option(cto_field(document, "recoveryActive"))
+    let admission = cto_truthy_option(cto_field(document, "admissionActive"))
+    let pumping = cto_truthy_option(cto_field(document, "isPumping"))
+    let busy = recovery || admission || pumping
+    .Some("{\"busy\":${cto_bool_text(busy)},\"delayMs\":${js_number_to_string(CTO_POLL_MS)}}")
+}
+
+pub fn conversation_turn_observation_resume_dispatched_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    .Some(cto_bool_text(cto_resume_dispatched(state)))
+}
+
+pub fn conversation_turn_observation_stale_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let phase: Option<str> = match cto_field(state, "phase") {
+        .Some(.Str { value }) => .Some(value),
+        .Some(.Null) => .None,
+        .None => .None,
+        _ => .None
+    }
+    let run_started: Option<f64> = match cto_field(state, "runStartedAt") {
+        .Some(value) => cto_value_number(value),
+        .None => .None
+    }
+    let activity_value: Option<std.json.Value> = match cto_active_turn(state) {
+        .Some(turn) => cto_field(turn, "lastToolActivityAt"),
+        .None => .None
+    }
+    let fresh = cto_fresh_activity(state, activity_value, now)
+    let aged_started: Option<f64> = if fresh {
+        match activity_value {
+            .Some(value) => cto_value_number(value),
+            .None => .None,
+        }
+    } else {
+        run_started
+    }
+    let code = stale_action_value(StaleInput { phase: phase, run_started_at: aged_started, now: now, pumping: false })
+    let action: str = if code == 2 { "settlement" } else if code == 3 { "timeout" } else { "none" }
+    let started_json = match aged_started {
+        .Some(value) => js_number_to_string(value),
+        .None => "null",
+    }
+    .Some("{\"action\":\"${action}\",\"freshToolActivity\":${cto_bool_text(fresh)},\"runStartedAt\":${started_json}}")
+}
+
+pub fn conversation_turn_observation_settlement_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let dispatched = match cto_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => {
+            cto_truthy_option(cto_field(reservation, "dispatched"))
+        }
+        _ => false,
+    }
+    let duration_json: str = match cto_field(state, "runStartedAt") {
+        .Some(value) => if json_truthy(value) {
+            let started = match cto_value_number(value) {
+                .Some(parsed) => parsed,
+                .None => 0.0,
+            }
+            "\"durationMs\":${js_number_to_string(now - started)}"
+        } else { "" },
+        .None => "",
+    }
+    let fields_json = if duration_json.len() > 0 { "{${duration_json}}" } else { "{}" }
+    let patch_json = if dispatched { "{\"phase\":\"running\"}" } else { "null" }
+    let advance_json = if dispatched { "null" } else { "\"idle\"" }
+    let stop = !dispatched
+    .Some("{\"log\":{\"event\":\"${CTO_SETTLEMENT_LOG_EVENT}\",\"fields\":${fields_json}},\"patch\":${patch_json},\"advance\":${advance_json},\"stop\":${cto_bool_text(stop)}}")
+}
+
+pub fn conversation_turn_observation_timeout_plan_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let reported_option = cto_field(document, "reported")
+    let reported_truthy = cto_truthy_option(reported_option)
+    let need_report = if !reported_truthy {
+        true
+    } else {
+        let reported = match reported_option {
+            .Some(value) => value,
+            .None => std.json.Value.Null,
+        }
+        let same_session = cto_strict_equal(cto_field(reported, "sessionID"), cto_field(state, "sessionID"))
+        let same_started = cto_strict_equal(cto_field(reported, "runStartedAt"), cto_field(state, "runStartedAt"))
+        !(same_session && same_started)
+    }
+    let timeout_json = if need_report {
+        let body: str = ""
+        match cto_field(state, "sessionID") {
+            .Some(value) => {
+                body.push("\"sessionID\":")
+                body.push(std.json.encode<std.json.Value>(value))
+            }
+            .None => {}
+        }
+        match cto_field(state, "runStartedAt") {
+            .Some(value) => {
+                if body.len() > 0 { body.push(",") }
+                body.push("\"runStartedAt\":")
+                body.push(std.json.encode<std.json.Value>(value))
+            }
+            .None => {}
+        }
+        if body.len() > 0 { body.push(",") }
+        body.push("\"observedAt\":")
+        body.push(js_number_to_string(now))
+        "{${body}}"
+    } else { "null" }
+    let counter_json = if need_report { "\"${CTO_TIMEOUT_COUNTER}\"" } else { "null" }
+    let dispatched = match cto_field(state, "budgetReservation") {
+        .Some(reservation) if reservation.is_object() => {
+            cto_truthy_option(cto_field(reservation, "dispatched"))
+        }
+        _ => false,
+    }
+    let reply = match cto_field(state, "lastReply") {
+        .Some(.Str { value }) => value,
+        .Some(.Null) => "",
+        .None => "",
+        _ => "",
+    }
+    let action = if dispatched { "pause" } else { "finish" }
+    let pause_message_json = if dispatched { std.json.encode<str>(CTO_TIMEOUT_PAUSE_MESSAGE) } else { "null" }
+    let failure_json = if dispatched {
+        "null"
+    } else {
+        "{\"message\":\"${CTO_TIMEOUT_FAILURE_MESSAGE}\"}"
+    }
+    .Some("{\"report\":${cto_bool_text(need_report)},\"timeout\":${timeout_json},\"counter\":${counter_json},\"action\":\"${action}\",\"pauseMessage\":${pause_message_json},\"reply\":${std.json.encode<str>(reply)},\"failure\":${failure_json}}")
+}
+
+pub fn conversation_turn_observation_timeout_log_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let conversation_id = match cto_string(document, "conversationID") {
+        .Some(value) => value,
+        .None => ""
+    }
+    let fields = "\"conversationID\":${std.json.encode<str>(conversation_id)}"
+    match cto_field(state, "sessionID") {
+        .Some(value) => {
+            fields.push(",\"sessionID\":")
+            fields.push(std.json.encode<std.json.Value>(value))
+        }
+        .None => {}
+    }
+    match cto_field(state, "runStartedAt") {
+        .Some(value) => if json_truthy(value) {
+            let started = match cto_value_number(value) {
+                .Some(parsed) => parsed,
+                .None => 0.0,
+            }
+            fields.push(",\"durationMs\":")
+            fields.push(js_number_to_string(now - started))
+        },
+        .None => {}
+    }
+    .Some("{\"event\":\"${CTO_TIMEOUT_LOG_EVENT}\",\"fields\":{${fields}}}")
+}
+
+pub fn conversation_turn_observation_settled_outcome_value(document: std.json.Value) -> Option<str> {
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let action: str = if cto_truthy_option(cto_field(state, "closedTurn")) {
+        "stop"
+    } else {
+        let dispatched = match cto_field(state, "budgetReservation") {
+            .Some(reservation) if reservation.is_object() => {
+                cto_truthy_option(cto_field(reservation, "dispatched"))
+            }
+            _ => false,
+        }
+        if dispatched { "poll" } else { "stop" }
+    }
+    .Some("{\"action\":\"${action}\"}")
+}
+
+pub fn conversation_turn_observation_pending_retry_plan_value(document: std.json.Value) -> Option<str> {
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let state = match cto_field(document, "state") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let pending = false
+    let reschedule_at: f64 = 0.0
+    if state.is_object() {
+        match cto_field(state, "turnRetry") {
+            .Some(retry) => if json_truthy(retry) && retry.is_object() {
+                let same_turn = cto_strict_equal(cto_field(retry, "turnID"), cto_field(state, "turnID"))
+                let prompted_absent = match cto_field(retry, "promptedAt") {
+                    .None => true,
+                    _ => false,
+                }
+                if same_turn && prompted_absent {
+                    pending = true
+                    let next_attempt = match cto_field(retry, "nextAttemptAt") {
+                        .Some(.Number { value }) => match number_as_f64(value) {
+                            .Some(parsed) => parsed,
+                            .None => 0.0,
+                        },
+                        .Some(.Null) => 0.0,
+                        _ => 0.0,
+                    }
+                    let floor = now + CTO_RETRY_FLOOR_MS
+                    reschedule_at = if floor >= next_attempt { floor } else { next_attempt }
+                }
+            },
+            .None => {}
+        }
+    }
+    if pending {
+        .Some("{\"action\":\"retry\",\"rescheduleAt\":${js_number_to_string(reschedule_at)}}")
+    } else {
+        .Some("{\"action\":\"ordinary\",\"rescheduleAt\":null}")
+    }
+}
+
+pub fn conversation_turn_observation_poll_plan_value(document: std.json.Value) -> Option<str> {
+    let now = match cto_number(document, "now") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let poll = DEFAULT_POLL_SECONDS
+    match cto_field(document, "settings") {
+        .Some(settings) => if settings.is_object() {
+            match cto_field(settings, "pollSeconds") {
+                .Some(.Null) => {}
+                .None => {}
+                .Some(value) => match cto_value_number(value) {
+                    .Some(parsed) => { poll = parsed }
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+    let streaming = cto_truthy_option(cto_field(document, "streaming"))
+    let delay = if streaming { CTO_STREAMING_POLL_MS } else { poll * 1000.0 }
+    let source = if streaming { "streaming" } else { "settings" }
+    .Some("{\"rescheduleAt\":${js_number_to_string(now + delay)},\"delayMs\":${js_number_to_string(delay)},\"source\":\"${source}\"}")
+}
+
+pub fn conversation_turn_observation_pump_branch_value(document: std.json.Value) -> Option<str> {
+    let settled = cto_truthy_option(cto_field(document, "settled"))
+    if settled {
+        .Some("{\"action\":\"settled\"}")
+    } else {
+        .Some("{\"action\":\"poll\"}")
+    }
+}
+
+pub fn conversation_turn_observation_run_error_value(document: std.json.Value) -> Option<str> {
+    let handled = cto_truthy_option(cto_field(document, "settledMissingSession"))
+    if handled {
+        .Some("{\"action\":\"ignore\"}")
+    } else {
+        .Some("{\"action\":\"throw\"}")
+    }
+}
+
+pub fn conversation_turn_observation_stop_value(document: std.json.Value) -> Option<str> {
+    let intent = match cto_field(document, "intent") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let state = match cto_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let same_session = cto_strict_equal(cto_field(intent, "sessionID"), cto_field(state, "sessionID"))
+    let expected_started: Option<std.json.Value> = match cto_field(state, "runStartedAt") {
+        .Some(.Null) => .Some(.Null),
+        .None => .Some(.Null),
+        .Some(value) => .Some(value),
+    }
+    let same_started = cto_strict_equal(cto_field(intent, "runStartedAt"), expected_started)
+    let current = same_session && same_started
+    let budget_truthy = cto_truthy_option(cto_field(state, "budgetReservation"))
+    let phase_settled = match cto_field(state, "phase") {
+        .Some(.Str { value }) => value == "idle" || value == "queued",
+        _ => false,
+    }
+    let settled = current && !budget_truthy && phase_settled
+    let overrides: Vec<CtoOverride> = []
+    overrides.push(cto_override("current", .Bool { value: current }))
+    overrides.push(cto_override("requested", .Bool { value: true }))
+    overrides.push(cto_override("observedStop", .Null))
+    overrides.push(cto_override("settled", if settled { .Bool { value: true } } else { .Null }))
+    cto_spread_object(intent, overrides)
+}
+
+pub fn conversation_turn_observation_active_turn_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_active_turn_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_active_turn")
+pub fn wasm_conversation_turn_observation_active_turn(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_active_turn_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_fresh_activity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_fresh_activity_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_fresh_activity")
+pub fn wasm_conversation_turn_observation_fresh_activity(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_fresh_activity_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_expects_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_expects_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_expects_outcome")
+pub fn wasm_conversation_turn_observation_expects_outcome(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_expects_outcome_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_payload_fences_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_payload_fences_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_payload_fences")
+pub fn wasm_conversation_turn_observation_payload_fences(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_payload_fences_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_payload_stale_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_payload_stale_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_payload_stale")
+pub fn wasm_conversation_turn_observation_payload_stale(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_payload_stale_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_should_skip_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_should_skip_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_should_skip")
+pub fn wasm_conversation_turn_observation_should_skip(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_should_skip_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_busy_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_busy_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_busy_plan")
+pub fn wasm_conversation_turn_observation_busy_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_busy_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_resume_dispatched_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_resume_dispatched_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_resume_dispatched")
+pub fn wasm_conversation_turn_observation_resume_dispatched(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_resume_dispatched_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_stale_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_stale_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_stale_plan")
+pub fn wasm_conversation_turn_observation_stale_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_stale_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_settlement_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_settlement_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_settlement_plan")
+pub fn wasm_conversation_turn_observation_settlement_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_settlement_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_timeout_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_timeout_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_timeout_plan")
+pub fn wasm_conversation_turn_observation_timeout_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_timeout_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_timeout_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_timeout_log_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_timeout_log")
+pub fn wasm_conversation_turn_observation_timeout_log(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_timeout_log_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_settled_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_settled_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_settled_outcome")
+pub fn wasm_conversation_turn_observation_settled_outcome(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_settled_outcome_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_pending_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_pending_retry_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_pending_retry_plan")
+pub fn wasm_conversation_turn_observation_pending_retry_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_pending_retry_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_poll_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_poll_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_poll_plan")
+pub fn wasm_conversation_turn_observation_poll_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_poll_plan_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_pump_branch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_pump_branch_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_pump_branch")
+pub fn wasm_conversation_turn_observation_pump_branch(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_pump_branch_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_run_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_run_error_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_run_error")
+pub fn wasm_conversation_turn_observation_run_error(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_run_error_abi(input, mut out)
+}
+
+pub fn conversation_turn_observation_stop_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_turn_observation_stop_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("conversation_turn_observation_stop")
+pub fn wasm_conversation_turn_observation_stop(input: [u8], mut out: [u8]) -> i32 {
+    conversation_turn_observation_stop_abi(input, mut out)
+}

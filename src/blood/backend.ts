@@ -16,6 +16,7 @@
  * native-check grant decisions.
  */
 import { baseBackend } from "./api-base.js"
+import { conversationTurnObservationBackend } from "./api-conversation-turn-observation.js"
 import { grantsBackend } from "./api-grants.js"
 import { policyBackend } from "./api-policy.js"
 import { turnsBackend } from "./api-turns.js"
@@ -28,4 +29,4 @@ import { workspaceSyncBackend } from "./api-workspace-sync.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend }

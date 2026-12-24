@@ -1,0 +1,316 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_turn_observation.blood.
+
+priv fn cto_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "active" { conversation_turn_observation_active_turn_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "fresh" { conversation_turn_observation_fresh_activity_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "expects" { conversation_turn_observation_expects_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "fences" { conversation_turn_observation_payload_fences_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "staleFlag" { conversation_turn_observation_payload_stale_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "skip" { conversation_turn_observation_should_skip_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "busy" { conversation_turn_observation_busy_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resume" { conversation_turn_observation_resume_dispatched_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stale" { conversation_turn_observation_stale_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "settlement" { conversation_turn_observation_settlement_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "timeout" { conversation_turn_observation_timeout_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "timeoutLog" { conversation_turn_observation_timeout_log_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "settled" { conversation_turn_observation_settled_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pending" { conversation_turn_observation_pending_retry_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "poll" { conversation_turn_observation_poll_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "pump" { conversation_turn_observation_pump_branch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "error" { conversation_turn_observation_run_error_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stop" { conversation_turn_observation_stop_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation_turn_observation active turn requires running phase and matching turn session" {
+    let turn = "{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s1\",\"lastToolActivityAt\":250}"
+    let state = "{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[{\"id\":\"t0\",\"state\":\"running\",\"sessionID\":\"s1\"},${turn}]}"
+    assert cto_out("active", "{\"state\":${state}}") == turn
+    let dispatched = "{\"id\":\"t1\",\"state\":\"dispatched\",\"sessionID\":\"s1\"}"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[${dispatched}]}}") == dispatched
+    assert cto_out("active", "{\"state\":{\"phase\":\"settling\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":null,\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"sessionID\":\"s1\",\"turns\":[${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"turns\":[${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"\",\"turns\":[${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\"}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[{\"id\":\"t1\",\"state\":\"completed\",\"sessionID\":\"s1\"}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s2\",\"turns\":[${turn}]}}") == "null"
+    // The first matching id wins even when its state or session is unusable.
+    let first = "{\"id\":\"t1\",\"state\":\"completed\",\"sessionID\":\"s1\"}"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[${first},${turn}]}}") == "null"
+    assert cto_out("active", "{\"state\":{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"turns\":[{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s2\"},${turn}]}}") == "null"
+    assert cto_out("active", "{") == "REFUSED:-2"
+}
+
+test "conversation_turn_observation fresh tool activity is strictly after start and not in the future" {
+    let state = "{\"runStartedAt\":100}"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":101,\"now\":200}") == "true"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":200,\"now\":200}") == "true"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":100,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":201,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":null,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":${state},\"activity\":\"101\",\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":${state},\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":{\"runStartedAt\":null},\"activity\":101,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":{\"runStartedAt\":\"100\"},\"activity\":101,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":{},\"activity\":101,\"now\":200}") == "false"
+    assert cto_out("fresh", "{\"state\":{\"runStartedAt\":0},\"activity\":1,\"now\":1}") == "true"
+    assert cto_out("fresh", "{\"state\":{\"runStartedAt\":-5},\"activity\":-4,\"now\":0}") == "true"
+    // A numeric now boundary: equal to now is fresh, past now is not.
+    assert cto_out("fresh", "{\"state\":{\"runStartedAt\":10},\"activity\":20,\"now\":19}") == "false"
+    assert cto_out("fresh", "{") == "REFUSED:-2"
+}
+
+test "conversation_turn_observation provider outcome expectation honors closedTurn, dispatch and observed phases" {
+    assert cto_out("expects", "{\"state\":{\"phase\":\"running\"}}") == "true"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"settling\"}}") == "true"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\"}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"queued\"}}") == "false"
+    assert cto_out("expects", "{\"state\":{}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":null}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"running\",\"closedTurn\":{\"at\":1,\"reason\":\"session_missing\"}}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\",\"closedTurn\":false,\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\",\"closedTurn\":true,\"budgetReservation\":{\"dispatched\":true}}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"dispatched\":false}}}") == "false"
+    // Expectation requires dispatched === true, not merely truthy.
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"dispatched\":\"true\"}}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"running\",\"budgetReservation\":{\"dispatched\":\"true\"}}}") == "true"
+    assert cto_out("expects", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":null}}") == "false"
+    assert cto_out("expects", "{\"state\":{\"phase\":null,\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+}
+
+test "conversation_turn_observation payload fence, staleness and skip precedence" {
+    let payload = "{\"reservationID\":\"res-1\",\"reservationDate\":\"2026-12-24\",\"sessionID\":\"ses_1\"}"
+    let matching = "{\"phase\":\"running\",\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-24\",\"dispatched\":true}}"
+    assert cto_out("fences", "{\"payload\":${payload},\"state\":${matching}}") == "false"
+    assert cto_out("skip", "{\"payload\":${payload},\"state\":${matching}}") == "false"
+    assert cto_out("fences", "{\"payload\":${payload},\"state\":{\"phase\":\"running\",\"budgetReservation\":{\"reservationID\":\"res-2\",\"date\":\"2026-12-24\",\"dispatched\":true}}}") == "true"
+    assert cto_out("fences", "{\"payload\":${payload},\"state\":{\"phase\":\"running\",\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-25\",\"dispatched\":true}}}") == "true"
+    assert cto_out("fences", "{\"payload\":${payload},\"state\":{\"phase\":\"running\",\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-24\",\"dispatched\":false}}}") == "true"
+    assert cto_out("fences", "{\"payload\":${payload},\"state\":{\"phase\":\"running\"}}") == "true"
+    assert cto_out("fences", "{\"payload\":{\"sessionID\":\"ses_1\"},\"state\":${matching}}") == "false"
+    assert cto_out("fences", "{\"payload\":{\"reservationID\":\"\"},\"state\":${matching}}") == "false"
+    // Missing date on both sides is equal; explicit date on one side is not.
+    assert cto_out("fences", "{\"payload\":{\"reservationID\":\"res-1\"},\"state\":{\"budgetReservation\":{\"reservationID\":\"res-1\",\"dispatched\":true}}}") == "false"
+    assert cto_out("fences", "{\"payload\":{\"reservationID\":\"res-1\"},\"state\":{\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-24\",\"dispatched\":true}}}") == "true"
+    // A fenced payload always skips; otherwise skip mirrors the outcome expectation.
+    assert cto_out("skip", "{\"payload\":${payload},\"state\":{\"phase\":\"idle\"}}") == "true"
+    assert cto_out("skip", "{\"payload\":${payload},\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"reservationID\":\"res-1\",\"date\":\"2026-12-24\",\"dispatched\":true}}}") == "false"
+    assert cto_out("skip", "{\"payload\":{\"reservationID\":null},\"state\":{\"phase\":\"running\"}}") == "false"
+    assert cto_out("skip", "{\"payload\":{\"reservationID\":null},\"state\":{\"phase\":\"idle\"}}") == "true"
+    assert cto_out("staleFlag", "{\"current\":true,\"upgradesPending\":false}") == "false"
+    assert cto_out("staleFlag", "{\"current\":true,\"upgradesPending\":true}") == "true"
+    assert cto_out("staleFlag", "{\"current\":false,\"upgradesPending\":false}") == "true"
+    assert cto_out("staleFlag", "{\"current\":false,\"upgradesPending\":true}") == "true"
+    assert cto_out("staleFlag", "{}") == "true"
+}
+
+test "conversation_turn_observation busy and resume-dispatch decisions" {
+    assert cto_out("busy", "{\"recoveryActive\":false,\"admissionActive\":false,\"isPumping\":false}") == "{\"busy\":false,\"delayMs\":2000}"
+    assert cto_out("busy", "{\"recoveryActive\":true,\"admissionActive\":false,\"isPumping\":false}") == "{\"busy\":true,\"delayMs\":2000}"
+    assert cto_out("busy", "{\"recoveryActive\":false,\"admissionActive\":true,\"isPumping\":false}") == "{\"busy\":true,\"delayMs\":2000}"
+    assert cto_out("busy", "{\"recoveryActive\":false,\"admissionActive\":false,\"isPumping\":true}") == "{\"busy\":true,\"delayMs\":2000}"
+    assert cto_out("busy", "{\"recoveryActive\":true,\"admissionActive\":true,\"isPumping\":true}") == "{\"busy\":true,\"delayMs\":2000}"
+
+    assert cto_out("resume", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"queued\",\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"admitting\",\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("resume", "{\"state\":{\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("resume", "{\"state\":{\"phase\":null,\"budgetReservation\":{\"dispatched\":true}}}") == "true"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"running\",\"budgetReservation\":{\"dispatched\":true}}}") == "false"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"settling\",\"budgetReservation\":{\"dispatched\":true}}}") == "false"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"dispatched\":false}}}") == "false"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"idle\"}}") == "false"
+    assert cto_out("resume", "{\"state\":{\"phase\":\"idle\",\"budgetReservation\":{\"dispatched\":\"yes\"}}}") == "true"
+}
+
+test "conversation_turn_observation stale plan extends the window for fresh tool activity" {
+    let now = 1_000_000.0
+    let old_settle = now - STALE_SETTLE_MS - 1.0
+    let exact_settle = now - STALE_SETTLE_MS
+    let old_running = now - TURN_TIMEOUT_MS - 1.0
+    let exact_running = now - TURN_TIMEOUT_MS
+    let old_settle_text = js_number_to_string(old_settle)
+    let old_running_text = js_number_to_string(old_running)
+    let now_text = js_number_to_string(now)
+    assert cto_out("stale", "{\"state\":{\"phase\":\"settling\",\"runStartedAt\":${old_settle_text}},\"now\":${now_text}}") ==
+        "{\"action\":\"settlement\",\"freshToolActivity\":false,\"runStartedAt\":${old_settle_text}}"
+    assert cto_out("stale", "{\"state\":{\"phase\":\"settling\",\"runStartedAt\":${js_number_to_string(exact_settle)}},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":false,\"runStartedAt\":${js_number_to_string(exact_settle)}}"
+    assert cto_out("stale", "{\"state\":{\"phase\":\"running\",\"runStartedAt\":${old_running_text}},\"now\":${now_text}}") ==
+        "{\"action\":\"timeout\",\"freshToolActivity\":false,\"runStartedAt\":${old_running_text}}"
+    assert cto_out("stale", "{\"state\":{\"phase\":\"running\",\"runStartedAt\":${js_number_to_string(exact_running)}},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":false,\"runStartedAt\":${js_number_to_string(exact_running)}}"
+    // Fresh tool activity on the active turn replaces the cutoff start.
+    let recent = now - 100.0
+    let recent_text = js_number_to_string(recent)
+    let active_state = "{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"runStartedAt\":${old_running_text},\"turns\":[{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s1\",\"lastToolActivityAt\":${recent_text}}]}"
+    assert cto_out("stale", "{\"state\":${active_state},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":true,\"runStartedAt\":${recent_text}}"
+    // Future or not-newer activity does not extend, even when the turn matches.
+    let future_text = js_number_to_string(now + 1.0)
+    let future_state = "{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"runStartedAt\":${old_running_text},\"turns\":[{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s1\",\"lastToolActivityAt\":${future_text}}]}"
+    assert cto_out("stale", "{\"state\":${future_state},\"now\":${now_text}}") ==
+        "{\"action\":\"timeout\",\"freshToolActivity\":false,\"runStartedAt\":${old_running_text}}"
+    let stale_activity = "{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"runStartedAt\":${old_running_text},\"turns\":[{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s1\",\"lastToolActivityAt\":${old_running_text}}]}"
+    assert cto_out("stale", "{\"state\":${stale_activity},\"now\":${now_text}}") ==
+        "{\"action\":\"timeout\",\"freshToolActivity\":false,\"runStartedAt\":${old_running_text}}"
+    // A session-mismatched turn's activity is ignored.
+    let wrong_turn = "{\"phase\":\"running\",\"turnID\":\"t1\",\"sessionID\":\"s1\",\"runStartedAt\":${old_running_text},\"turns\":[{\"id\":\"t1\",\"state\":\"running\",\"sessionID\":\"s2\",\"lastToolActivityAt\":${recent_text}}]}"
+    assert cto_out("stale", "{\"state\":${wrong_turn},\"now\":${now_text}}") ==
+        "{\"action\":\"timeout\",\"freshToolActivity\":false,\"runStartedAt\":${old_running_text}}"
+    // Admission stale actions are not reconciled by observation.
+    assert cto_out("stale", "{\"state\":{\"phase\":\"admitting\",\"runStartedAt\":${old_running_text}},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":false,\"runStartedAt\":${old_running_text}}"
+    assert cto_out("stale", "{\"state\":{\"phase\":\"running\"},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":false,\"runStartedAt\":null}"
+    assert cto_out("stale", "{\"state\":{\"phase\":\"running\",\"runStartedAt\":0},\"now\":${now_text}}") ==
+        "{\"action\":\"none\",\"freshToolActivity\":false,\"runStartedAt\":0}"
+}
+
+test "conversation_turn_observation settlement plan logs duration and chooses patch or advance" {
+    let state = "{\"phase\":\"settling\",\"runStartedAt\":4000}"
+    assert cto_out("settlement", "{\"state\":${state},\"now\":10000}") ==
+        "{\"log\":{\"event\":\"settlement.stale\",\"fields\":{\"durationMs\":6000}},\"patch\":null,\"advance\":\"idle\",\"stop\":true}"
+    let held = "{\"phase\":\"settling\",\"runStartedAt\":4000,\"budgetReservation\":{\"dispatched\":true}}"
+    assert cto_out("settlement", "{\"state\":${held},\"now\":10000}") ==
+        "{\"log\":{\"event\":\"settlement.stale\",\"fields\":{\"durationMs\":6000}},\"patch\":{\"phase\":\"running\"},\"advance\":null,\"stop\":false}"
+    assert cto_out("settlement", "{\"state\":{\"phase\":\"settling\",\"runStartedAt\":0},\"now\":10000}") ==
+        "{\"log\":{\"event\":\"settlement.stale\",\"fields\":{}},\"patch\":null,\"advance\":\"idle\",\"stop\":true}"
+    assert cto_out("settlement", "{\"state\":{\"phase\":\"settling\"},\"now\":10000}") ==
+        "{\"log\":{\"event\":\"settlement.stale\",\"fields\":{}},\"patch\":null,\"advance\":\"idle\",\"stop\":true}"
+}
+
+test "conversation_turn_observation timeout plan reports once and pauses or finishes" {
+    let state = "{\"phase\":\"running\",\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"lastReply\":\"partial\"}"
+    assert cto_out("timeout", "{\"state\":${state},\"reported\":null,\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"partial\",\"failure\":{\"message\":\"turn timed out\"}}"
+    let reported = "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"observedAt\":4000}"
+    assert cto_out("timeout", "{\"state\":${state},\"reported\":${reported},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":false,\"timeout\":null,\"counter\":null,\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"partial\",\"failure\":{\"message\":\"turn timed out\"}}"
+    assert cto_out("timeout", "{\"state\":${state},\"reported\":{\"sessionID\":\"ses_2\",\"runStartedAt\":1000},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"partial\",\"failure\":{\"message\":\"turn timed out\"}}"
+    assert cto_out("timeout", "{\"state\":${state},\"reported\":{\"sessionID\":\"ses_1\",\"runStartedAt\":999},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"partial\",\"failure\":{\"message\":\"turn timed out\"}}"
+    // A dispatched reservation pauses settlement with the exact operator message.
+    let held = "{\"phase\":\"running\",\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"lastReply\":\"partial\",\"budgetReservation\":{\"dispatched\":true}}"
+    assert cto_out("timeout", "{\"state\":${held},\"reported\":null,\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"pause\",\"pauseMessage\":\"turn exceeded its time limit; dispatched reservation retained while context is checked\",\"reply\":\"partial\",\"failure\":null}"
+    // Missing lastReply falls back to an empty reply; absent sessionID is omitted from the report.
+    let bare = "{\"phase\":\"running\",\"runStartedAt\":1000}"
+    assert cto_out("timeout", "{\"state\":${bare},\"reported\":null,\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"\",\"failure\":{\"message\":\"turn timed out\"}}"
+    assert cto_out("timeout", "{\"state\":${bare},\"reported\":{\"runStartedAt\":1000},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":false,\"timeout\":null,\"counter\":null,\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"\",\"failure\":{\"message\":\"turn timed out\"}}"
+    // Explicit null is not the absent sessionID.
+    assert cto_out("timeout", "{\"state\":${bare},\"reported\":{\"sessionID\":null,\"runStartedAt\":1000},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"report\":true,\"timeout\":{\"runStartedAt\":1000,\"observedAt\":5000},\"counter\":\"turn.timedout\",\"action\":\"finish\",\"pauseMessage\":null,\"reply\":\"\",\"failure\":{\"message\":\"turn timed out\"}}"
+
+    assert cto_out("timeoutLog", "{\"state\":${state},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"event\":\"turn.timedout\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\",\"durationMs\":4000}}"
+    assert cto_out("timeoutLog", "{\"state\":{\"runStartedAt\":0,\"sessionID\":\"ses_1\"},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"event\":\"turn.timedout\",\"fields\":{\"conversationID\":\"c1\",\"sessionID\":\"ses_1\"}}"
+    assert cto_out("timeoutLog", "{\"state\":{\"runStartedAt\":1000},\"conversationID\":\"c1\",\"now\":5000}") ==
+        "{\"event\":\"turn.timedout\",\"fields\":{\"conversationID\":\"c1\",\"durationMs\":4000}}"
+}
+
+test "conversation_turn_observation stop observation merges intent and state decisions" {
+    let intent = "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50}"
+    let idle = "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":\"idle\"}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":${idle}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":true}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":\"queued\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":true}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":\"running\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    // Missing or null phase never settles even when current.
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":null}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    // A reservation blocks settlement; null/absent does not.
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":\"idle\",\"budgetReservation\":{\"reservationID\":\"res-1\"}}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"phase\":\"idle\",\"budgetReservation\":null}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":true}"
+    // Session and start mismatches clear current and settled.
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_2\",\"runStartedAt\":1000,\"phase\":\"idle\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":false,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    assert cto_out("stop", "{\"intent\":${intent},\"state\":{\"sessionID\":\"ses_1\",\"runStartedAt\":999,\"phase\":\"idle\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"reservationID\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":false,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    // current compares intent.runStartedAt with state.runStartedAt ?? null: explicit null matches, absent does not.
+    let null_intent = "{\"sessionID\":\"ses_1\",\"runStartedAt\":null,\"status\":\"requested\",\"requestedAt\":50}"
+    assert cto_out("stop", "{\"intent\":${null_intent},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"idle\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"runStartedAt\":null,\"status\":\"requested\",\"requestedAt\":50,\"current\":true,\"requested\":true,\"observedStop\":null,\"settled\":true}"
+    let absent_intent = "{\"sessionID\":\"ses_1\",\"status\":\"requested\",\"requestedAt\":50}"
+    assert cto_out("stop", "{\"intent\":${absent_intent},\"state\":{\"sessionID\":\"ses_1\",\"phase\":\"idle\"}}") ==
+        "{\"sessionID\":\"ses_1\",\"status\":\"requested\",\"requestedAt\":50,\"current\":false,\"requested\":true,\"observedStop\":null,\"settled\":null}"
+    // Existing keys are overridden in place; new keys append in order.
+    let overlapping = "{\"current\":\"old\",\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"settled\":\"old\",\"status\":\"requested\",\"requestedAt\":50}"
+    assert cto_out("stop", "{\"intent\":${overlapping},\"state\":${idle}}") ==
+        "{\"current\":true,\"sessionID\":\"ses_1\",\"runStartedAt\":1000,\"settled\":true,\"status\":\"requested\",\"requestedAt\":50,\"requested\":true,\"observedStop\":null}"
+    assert cto_out("stop", "{") == "REFUSED:-2"
+}
+
+test "conversation_turn_observation settled outcome and pump/error branches" {
+    assert cto_out("settled", "{\"state\":{\"closedTurn\":{\"at\":1},\"budgetReservation\":{\"dispatched\":true}}}") == "{\"action\":\"stop\"}"
+    assert cto_out("settled", "{\"state\":{\"budgetReservation\":{\"dispatched\":true}}}") == "{\"action\":\"poll\"}"
+    assert cto_out("settled", "{\"state\":{\"closedTurn\":false,\"budgetReservation\":{\"dispatched\":true}}}") == "{\"action\":\"poll\"}"
+    assert cto_out("settled", "{\"state\":{\"closedTurn\":null,\"budgetReservation\":{\"dispatched\":\"yes\"}}}") == "{\"action\":\"poll\"}"
+    assert cto_out("settled", "{\"state\":{\"budgetReservation\":{\"dispatched\":false}}}") == "{\"action\":\"stop\"}"
+    assert cto_out("settled", "{\"state\":{}}") == "{\"action\":\"stop\"}"
+    assert cto_out("pump", "{\"settled\":true}") == "{\"action\":\"settled\"}"
+    assert cto_out("pump", "{\"settled\":false}") == "{\"action\":\"poll\"}"
+    assert cto_out("error", "{\"settledMissingSession\":true}") == "{\"action\":\"ignore\"}"
+    assert cto_out("error", "{\"settledMissingSession\":false}") == "{\"action\":\"throw\"}"
+}
+
+test "conversation_turn_observation next poll uses pending retry backoff then streaming or settings cadence" {
+    let retry = "{\"turnID\":\"t1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":25000,\"reason\":\"Service unavailable\"}"
+    let state = "{\"turnID\":\"t1\",\"turnRetry\":${retry}}"
+    assert cto_out("pending", "{\"state\":${state},\"now\":20000}") ==
+        "{\"action\":\"retry\",\"rescheduleAt\":25000}"
+    let due_retry = "{\"turnID\":\"t1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":5000,\"reason\":\"Service unavailable\"}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t1\",\"turnRetry\":${due_retry}},\"now\":20000}") ==
+        "{\"action\":\"retry\",\"rescheduleAt\":21000}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t2\",\"turnRetry\":${retry}},\"now\":20000}") ==
+        "{\"action\":\"ordinary\",\"rescheduleAt\":null}"
+    let prompted = "{\"turnID\":\"t1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":25000,\"reason\":\"Service unavailable\",\"promptedAt\":0}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t1\",\"turnRetry\":${prompted}},\"now\":20000}") ==
+        "{\"action\":\"ordinary\",\"rescheduleAt\":null}"
+    let null_prompted = "{\"turnID\":\"t1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":25000,\"reason\":\"Service unavailable\",\"promptedAt\":null}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t1\",\"turnRetry\":${null_prompted}},\"now\":20000}") ==
+        "{\"action\":\"ordinary\",\"rescheduleAt\":null}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t1\",\"turnRetry\":null},\"now\":20000}") ==
+        "{\"action\":\"ordinary\",\"rescheduleAt\":null}"
+    assert cto_out("pending", "{\"state\":null,\"now\":20000}") ==
+        "{\"action\":\"ordinary\",\"rescheduleAt\":null}"
+    let null_due = "{\"turnID\":\"t1\",\"attempts\":1,\"afterMessageID\":\"a1\",\"nextAttemptAt\":null,\"reason\":\"Service unavailable\"}"
+    assert cto_out("pending", "{\"state\":{\"turnID\":\"t1\",\"turnRetry\":${null_due}},\"now\":20000}") ==
+        "{\"action\":\"retry\",\"rescheduleAt\":21000}"
+
+    assert cto_out("poll", "{\"settings\":{\"pollSeconds\":5},\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":6000,\"delayMs\":5000,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":null,\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":3000,\"delayMs\":2000,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":{},\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":3000,\"delayMs\":2000,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":{\"pollSeconds\":null},\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":3000,\"delayMs\":2000,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":{\"pollSeconds\":0},\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":1000,\"delayMs\":0,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":{\"pollSeconds\":2.5},\"streaming\":false,\"now\":1000}") ==
+        "{\"rescheduleAt\":3500,\"delayMs\":2500,\"source\":\"settings\"}"
+    assert cto_out("poll", "{\"settings\":{\"pollSeconds\":5},\"streaming\":true,\"now\":1000}") ==
+        "{\"rescheduleAt\":31000,\"delayMs\":30000,\"source\":\"streaming\"}"
+    assert cto_out("poll", "{\"settings\":null,\"streaming\":true,\"now\":1000}") ==
+        "{\"rescheduleAt\":31000,\"delayMs\":30000,\"source\":\"streaming\"}"
+    assert cto_out("poll", "{") == "REFUSED:-2"
+}

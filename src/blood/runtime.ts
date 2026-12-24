@@ -5,6 +5,7 @@
  */
 /// <reference path="./wasm-module.d.ts" />
 import wasmModuleImport from "../../blood/backend/aboiteau_backend.wasm"
+import type { ConversationTurnObservationWasmExports } from "./wasm-conversation-turn-observation.js"
 
 export class BloodRefusalError extends Error {
   constructor(readonly code: number) {
@@ -13,7 +14,7 @@ export class BloodRefusalError extends Error {
   }
 }
 
-export interface BloodExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
