@@ -469,6 +469,11 @@ export interface BloodExports {
   idle_close_parse_ms(input: number, length: number, out: number, outLength: number): number
   idle_close_ineligible_reason(input: number, length: number, out: number, outLength: number): number
   idle_close_deadline(input: number, length: number, out: number, outLength: number): number
+  final_reply_parse(input: number, length: number, out: number, outLength: number): number
+  final_reply_payload(input: number, length: number, out: number, outLength: number): number
+  final_reply_source_matches(input: number, length: number, out: number, outLength: number): number
+  final_reply_same_owner(input: number, length: number, out: number, outLength: number): number
+  final_reply_retry_plan(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

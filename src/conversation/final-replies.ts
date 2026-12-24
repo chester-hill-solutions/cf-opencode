@@ -1,18 +1,12 @@
+import { backend } from "../blood/backend"
 import { chunkText } from "../adapters/slack"
 import { sha256Hex } from "../control-auth"
 import type { ConversationEvent } from "../events"
 import type { ConversationStore, ConversationState, SlackTarget } from "../state"
 import { hasVerifiedStop, isTerminalTurn, turnByID, type TurnRecord } from "../turns"
-import {
-  MAX_SLACK_REPLY_BYTES, MAX_SLACK_REPLY_SEGMENT_BYTES, MAX_SLACK_REPLY_SEGMENT_CHARS, MAX_SLACK_REPLY_SEGMENTS,
-  SLACK_REPLY_TOO_LARGE_FALLBACK,
-  prepareSlackReplySegments,
-} from "./slack-reply-segments"
 
 const PREFIX = "finalReply:"
 const BACKLOG_REFUSAL = "finalReplyBacklog"
-const MAX_LEGACY_REPLY_BYTES = 96 * 1024
-const MAX_PREPARED_REPLY_BYTES = MAX_SLACK_REPLY_BYTES
 const MAX_PENDING_REPLIES = 20
 interface FinalReplyBase {
   id: string; sessionID: string; runStartedAt: number | null; turnBaseline: string | null
@@ -27,6 +21,12 @@ interface PreparedFinalReply extends FinalReplyBase {
   schemaVersion: 2; segments: string[]; sourceDigest: string
 }
 type FinalReply = LegacyFinalReply | PreparedFinalReply
+type FinalReplyOwner = Pick<FinalReplyBase, "sessionID" | "runStartedAt" | "turnBaseline">
+type FinalReplyParse = { ok: true } | { ok: false; error: "state" | "turn" }
+type FinalReplyPayload =
+  | Pick<LegacyFinalReply, "schemaVersion" | "text">
+  | Pick<PreparedFinalReply, "schemaVersion" | "segments" | "text" | "sourceDigest">
+type FinalReplyRetryPlan = Pick<FinalReplyBase, "attempts" | "nextAttemptAt">
 interface Options {
   storage: DurableObjectStorage; store: ConversationStore; replyFormat?: string
   schedule(at: number): Promise<void>
@@ -34,74 +34,50 @@ interface Options {
   noteAutomationSettled?(turnID: string | undefined, text: string): Promise<void>
   reportBacklog(event: Extract<ConversationEvent, { type: "error" }>): Promise<void>
 }
-const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength
-
-function legacyReplyText(text: string): string {
-  return utf8Bytes(text) > MAX_LEGACY_REPLY_BYTES ? SLACK_REPLY_TOO_LARGE_FALLBACK : text
+function preparePayload(
+  text: string,
+  sourceDigest: string,
+  replyFormat: string | undefined,
+  channel: string,
+): FinalReplyPayload {
+  return backend.finalReplyPayload<FinalReplyPayload>({
+    text, sourceDigest, replyFormat: replyFormat ?? null, channel,
+  })
 }
 
-function preparePayload(text: string, sourceDigest: string, replyFormat: string | undefined, channel: string) {
-  if (replyFormat === "markdown" || replyFormat === `markdown:${channel}`) {
-    return { schemaVersion: 2 as const, ...prepareSlackReplySegments(text), sourceDigest }
-  }
-  return { schemaVersion: 1 as const, text: legacyReplyText(text) }
-}
-function validTarget(row: FinalReply): boolean {
-  return Boolean(row.target && typeof row.target.channel === "string" && row.target.channel.length > 0 &&
-    (row.target.replyTs === undefined || typeof row.target.replyTs === "string"))
-}
-function validOwnership(row: FinalReply): boolean {
-  return /^[a-f0-9]{64}$/.test(row.id) && typeof row.sessionID === "string" && row.sessionID.length > 0 &&
-    validTurnOwner(row) && validReservation(row)
-}
-function validTurnOwner(row: FinalReply): boolean {
-  return (row.runStartedAt === null || Number.isFinite(row.runStartedAt)) &&
-    (row.turnBaseline === null || typeof row.turnBaseline === "string")
-}
-function validReservation(row: FinalReply): boolean {
-  return (row.reservationID === null || typeof row.reservationID === "string") &&
-    (row.reservationDate === null || typeof row.reservationDate === "string")
-}
-function validDelivery(row: FinalReply): boolean {
-  return typeof row.text === "string" && ["pending", "delivered"].includes(row.status) &&
-    Number.isSafeInteger(row.attempts) && row.attempts >= 0 && Number.isSafeInteger(row.nextAttemptAt) &&
-    Number.isSafeInteger(row.createdAt)
-}
-function parseLegacy(row: FinalReply): LegacyFinalReply {
-  if (utf8Bytes(row.text) > MAX_LEGACY_REPLY_BYTES) throw new Error("Final reply state is unavailable")
-  const chunkCount = chunkText(row.text).length
-  if (!Number.isSafeInteger(row.nextChunk) || row.nextChunk < 0 || row.nextChunk > chunkCount ||
-    (row.status === "pending" && row.nextChunk >= chunkCount)) throw new Error("Final reply state is unavailable")
-  return row as LegacyFinalReply
-}
-function parsePrepared(row: FinalReply): PreparedFinalReply {
-  const prepared = row as PreparedFinalReply
-  if (utf8Bytes(row.text) > MAX_PREPARED_REPLY_BYTES || !validSegments(prepared.segments) ||
-    !/^[a-f0-9]{64}$/.test(prepared.sourceDigest) || !validCursor(row, prepared.segments.length)) throw new Error("Final reply state is unavailable")
-  return row as PreparedFinalReply
-}
-function validSegments(segments: unknown): segments is string[] {
-  return Array.isArray(segments) && segments.length > 0 && segments.length <= MAX_SLACK_REPLY_SEGMENTS &&
-    segments.every((segment: unknown) => typeof segment === "string" && segment.length > 0 && segment.length <= MAX_SLACK_REPLY_SEGMENT_CHARS) &&
-    segments.reduce((total: number, segment: string) => total + utf8Bytes(segment), 0) <= MAX_SLACK_REPLY_SEGMENT_BYTES
-}
-function validCursor(row: FinalReply, segmentCount: number): boolean {
-  return Number.isSafeInteger(row.nextChunk) && row.nextChunk >= 0 && row.nextChunk <= segmentCount &&
-    (row.status !== "pending" || row.nextChunk < segmentCount)
-}
 function parse(value: unknown): FinalReply {
-  const row = value as FinalReply
-  if (!row || !validTarget(row) || !validOwnership(row) || !validDelivery(row)) throw new Error("Final reply state is unavailable")
-  validateTurnID(row.turnID)
-  if (row.schemaVersion === 1) return parseLegacy(row)
-  if (row.schemaVersion === 2) return parsePrepared(row)
-  throw new Error("Final reply state is unavailable")
+  const result = backend.finalReplyParse<FinalReplyParse>({ value: value ?? null })
+  if (!result.ok) {
+    throw new Error(result.error === "turn"
+      ? "Final reply turn identity is unavailable"
+      : "Final reply state is unavailable")
+  }
+  return value as FinalReply
 }
-function validateTurnID(value: unknown): void {
-  if (value !== undefined && typeof value !== "string") throw new Error("Final reply turn identity is unavailable")
+
+function sameOwner(state: ConversationState, row: FinalReplyOwner): boolean {
+  return backend.finalReplySameOwner({
+    state: {
+      sessionID: state.sessionID ?? null,
+      runStartedAt: state.runStartedAt ?? null,
+      turnBaseline: state.turnBaseline ?? null,
+    },
+    row: {
+      sessionID: row.sessionID,
+      runStartedAt: row.runStartedAt,
+      turnBaseline: row.turnBaseline,
+    },
+  })
 }
-function sameOwner(state: ConversationState, row: Pick<FinalReply, "sessionID" | "runStartedAt" | "turnBaseline">): boolean {
-  return state.sessionID === row.sessionID && (state.runStartedAt ?? null) === row.runStartedAt && (state.turnBaseline ?? null) === row.turnBaseline
+
+function sourceMatches(row: FinalReply, sourceText: string, sourceDigest: string): boolean {
+  return backend.finalReplySourceMatches({
+    schemaVersion: row.schemaVersion,
+    rowText: row.schemaVersion === 1 ? row.text : "",
+    rowSourceDigest: row.schemaVersion === 2 ? row.sourceDigest : null,
+    sourceText: row.schemaVersion === 1 ? sourceText : "",
+    sourceDigest,
+  })
 }
 
 function replyTurn(state: ConversationState, row: FinalReply): TurnRecord | undefined {
@@ -132,10 +108,7 @@ export class ConversationFinalReplies {
   }
 
   private async resumePrepared(row: FinalReply, sourceText: string, target: SlackTarget, sourceDigest: string): Promise<void> {
-    const textMatches = row.schemaVersion === 1
-      ? row.text === legacyReplyText(sourceText)
-      : row.sourceDigest === sourceDigest
-    if (!textMatches || JSON.stringify(row.target) !== JSON.stringify(target)) {
+    if (!sourceMatches(row, sourceText, sourceDigest) || JSON.stringify(row.target) !== JSON.stringify(target)) {
       throw new Error("Final reply identity changed")
     }
     if (row.status === "pending") await this.options.schedule(row.nextAttemptAt)
@@ -233,7 +206,8 @@ export class ConversationFinalReplies {
     if (!raw) return previous
     const row = parse(raw)
     if (row.status !== "pending") return row
-    const next = { ...row, attempts: Math.min(32, row.attempts + 1), nextAttemptAt: Date.now() + Math.min(300000, 5000 * 2 ** Math.min(row.attempts, 6)) }
+    const plan = backend.finalReplyRetryPlan<FinalReplyRetryPlan>({ attempts: row.attempts, now: Date.now() })
+    const next = { ...row, ...plan }
     await this.options.storage.put(PREFIX + row.id, next)
     return next
   }

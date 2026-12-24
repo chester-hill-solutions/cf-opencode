@@ -636,4 +636,29 @@ export const policyBackend = {
       wasm.assert_accounting_policy(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as { ok: boolean; error: string }
   },
+  finalReplyParse<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.final_reply_parse(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  finalReplyPayload<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.final_reply_payload(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  finalReplySourceMatches(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.final_reply_source_matches(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  finalReplySameOwner(input: unknown): boolean {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.final_reply_same_owner(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) === true
+  },
+  finalReplyRetryPlan<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.final_reply_retry_plan(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }
