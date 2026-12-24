@@ -661,4 +661,34 @@ export const policyBackend = {
       wasm.final_reply_retry_plan(pointer, length, out, outLength), jsonForBlood(input))
     return JSON.parse(raw) as T
   },
+  nativeExecutionInputs<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_inputs(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeExecutionMerge<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_merge(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeExecutionIdentity<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_identity(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeExecutionTurnIds<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_turn_ids(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeExecutionRead<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_read(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
+  nativeExecutionCharge<T>(input: unknown): T {
+    const raw = callText((pointer, length, out, outLength) =>
+      wasm.native_execution_charge(pointer, length, out, outLength), jsonForBlood(input))
+    return JSON.parse(raw) as T
+  },
 }

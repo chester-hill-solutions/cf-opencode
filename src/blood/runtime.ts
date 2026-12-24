@@ -474,6 +474,12 @@ export interface BloodExports {
   final_reply_source_matches(input: number, length: number, out: number, outLength: number): number
   final_reply_same_owner(input: number, length: number, out: number, outLength: number): number
   final_reply_retry_plan(input: number, length: number, out: number, outLength: number): number
+  native_execution_inputs(input: number, length: number, out: number, outLength: number): number
+  native_execution_merge(input: number, length: number, out: number, outLength: number): number
+  native_execution_identity(input: number, length: number, out: number, outLength: number): number
+  native_execution_turn_ids(input: number, length: number, out: number, outLength: number): number
+  native_execution_read(input: number, length: number, out: number, outLength: number): number
+  native_execution_charge(input: number, length: number, out: number, outLength: number): number
 }
 
 const wasmModule: unknown = wasmModuleImport

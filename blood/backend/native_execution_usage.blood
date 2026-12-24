@@ -1,0 +1,578 @@
+namespace aboiteau.backend
+
+// Pure native execution usage journal decisions from
+// src/conversation/native-execution-usage.ts.
+//
+// ABI exports (JSON request -> JSON response, -2 malformed/wrong top level):
+//   native_execution_inputs {"owner": any, "requestID": any, "sample": any}
+//     -> {"ok":true,"owner":Owner,"requestID":str,"sample":Sample}
+//     | {"ok":false,"error":str}
+//   native_execution_merge {"owner":Owner,"requestID":str,"sample":Sample,
+//     "existing": any?, "binding": any?}
+//     -> {"ok":true,"row":StoredUsage,"changed":bool,"createBinding":bool}
+//     | {"ok":false,"error":str}
+//   native_execution_identity {"value": any, "name": str}
+//     -> {"ok":true,"value":str} | {"ok":false,"error":str}
+//   native_execution_turn_ids {"values": any}
+//     -> {"ok":true,"ids":[str]} | {"ok":false,"error":str}
+//   native_execution_read {"turnID": any, "value": any?}
+//     -> {"ok":true,"summary":Summary|null} | {"ok":false,"error":str}
+//   native_execution_charge {"summary": Summary, "rate": any?}
+//     -> {"ok":true,"charge":Charge}
+//     | {"ok":false,"error":"Invalid native execution rate"}
+
+const NES_OWNER_FIELDS: [str; 4] = ["turnID", "sessionID", "operationID", "revisionID"]
+const NES_SAMPLE_EMPTY_FIELDS: [str; 1] = ["state"]
+const NES_SAMPLE_MEASURED_FIELDS: [str; 5] = ["state", "startedAt", "stoppedAt", "machineIdentitySHA256", "receiptSHA256"]
+const NES_STORED_FIELDS: [str; 4] = ["schemaVersion", "owner", "requestID", "sample"]
+const NES_BINDING_FIELDS: [str; 4] = ["schemaVersion", "requestID", "turnID", "owner"]
+const NES_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+struct NesOwner {
+    turnID: str
+    sessionID: str
+    operationID: str
+    revisionID: str
+}
+
+struct NesSample {
+    state: str
+    startedAt: Option<f64>
+    stoppedAt: Option<f64>
+    machineIdentitySHA256: str
+    receiptSHA256: str
+}
+
+struct NesStringResult {
+    ok: bool
+    value: str
+    error: str
+}
+
+struct NesOwnerResult {
+    ok: bool
+    error: str
+    owner: NesOwner
+}
+
+struct NesSampleResult {
+    ok: bool
+    error: str
+    sample: NesSample
+}
+
+struct NesStoredResult {
+    ok: bool
+    error: str
+    owner: NesOwner
+    requestID: str
+    sample: NesSample
+}
+
+struct NesBindingResult {
+    ok: bool
+    error: str
+    turnID: str
+    owner: NesOwner
+}
+
+priv fn nes_empty_owner() -> NesOwner {
+    NesOwner { turnID: "", sessionID: "", operationID: "", revisionID: "" }
+}
+
+priv fn nes_empty_sample() -> NesSample {
+    NesSample { state: "", startedAt: .None, stoppedAt: .None, machineIdentitySHA256: "", receiptSHA256: "" }
+}
+
+priv fn nes_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn nes_string(document: std.json.Value, key: str) -> Option<str> {
+    match nes_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn nes_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+                std.f64.abs(n) <= NES_MAX_SAFE_INTEGER { .Some(n) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn nes_is_one(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => n == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn nes_exact_keys(candidate: std.json.Value, fields: [str]) -> bool {
+    if !candidate.is_object() { return false }
+    match candidate {
+        .Object { keys, .. } => if keys.len() != fields.len() { return false },
+        _ => { return false }
+    }
+    for i in 0..fields.len() {
+        if json_get(candidate, fields[i]) is .None { return false }
+    }
+    true
+}
+
+priv fn nes_contains_nul(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0 { return true }
+    }
+    false
+}
+
+priv fn nes_lower_hex64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn nes_error(reason: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(reason)}}"
+}
+
+priv fn nes_identity(candidate: std.json.Value, name: str) -> NesStringResult {
+    let text = match candidate {
+        .Str { value } => value,
+        _ => { return NesStringResult { ok: false, value: "", error: "${name} is invalid" } }
+    }
+    if text.len() == 0 || utf16_length(text) > 256 || nes_contains_nul(text) {
+        return NesStringResult { ok: false, value: "", error: "${name} is invalid" }
+    }
+    NesStringResult { ok: true, value: text.clone(), error: "" }
+}
+
+priv fn nes_parse_owner(candidate: std.json.Value) -> NesOwnerResult {
+    if !nes_exact_keys(candidate, NES_OWNER_FIELDS) {
+        return NesOwnerResult { ok: false, error: "owner is malformed", owner: nes_empty_owner() }
+    }
+    let turn_id = nes_identity(nes_field(candidate, "turnID") ?? .Null, "turn ID")
+    if !turn_id.ok { return NesOwnerResult { ok: false, error: turn_id.error, owner: nes_empty_owner() } }
+    let session_id = nes_identity(nes_field(candidate, "sessionID") ?? .Null, "session ID")
+    if !session_id.ok { return NesOwnerResult { ok: false, error: session_id.error, owner: nes_empty_owner() } }
+    let operation_id = nes_identity(nes_field(candidate, "operationID") ?? .Null, "operation ID")
+    if !operation_id.ok { return NesOwnerResult { ok: false, error: operation_id.error, owner: nes_empty_owner() } }
+    let revision_id = nes_identity(nes_field(candidate, "revisionID") ?? .Null, "base revision")
+    if !revision_id.ok { return NesOwnerResult { ok: false, error: revision_id.error, owner: nes_empty_owner() } }
+    NesOwnerResult {
+        ok: true, error: "",
+        owner: NesOwner {
+            turnID: turn_id.value,
+            sessionID: session_id.value,
+            operationID: operation_id.value,
+            revisionID: revision_id.value,
+        },
+    }
+}
+
+priv fn nes_owner_json(owner: NesOwner) -> str {
+    "{\"turnID\":${std.json.encode<str>(owner.turnID)},\"sessionID\":${std.json.encode<str>(owner.sessionID)},\"operationID\":${std.json.encode<str>(owner.operationID)},\"revisionID\":${std.json.encode<str>(owner.revisionID)}}"
+}
+
+priv fn nes_empty_sample_result(error: str) -> NesSampleResult {
+    NesSampleResult { ok: false, error: error.clone(), sample: nes_empty_sample() }
+}
+
+priv fn nes_parse_sample(candidate: std.json.Value) -> NesSampleResult {
+    if !candidate.is_object() {
+        return nes_empty_sample_result("sample is malformed")
+    }
+    let state = match nes_string(candidate, "state") {
+        .Some(v) => v,
+        .None => { return nes_empty_sample_result("sample is malformed") }
+    }
+    if state == "pending" || state == "not_started" {
+        if !nes_exact_keys(candidate, NES_SAMPLE_EMPTY_FIELDS) {
+            return nes_empty_sample_result("sample has unknown fields")
+        }
+        return NesSampleResult {
+            ok: true, error: "",
+            sample: NesSample {
+                state,
+                startedAt: .None,
+                stoppedAt: .None,
+                machineIdentitySHA256: "",
+                receiptSHA256: "",
+            },
+        }
+    }
+    if state == "measured" {
+        if !nes_exact_keys(candidate, NES_SAMPLE_MEASURED_FIELDS) {
+            return nes_empty_sample_result("sample has unknown fields")
+        }
+        let started = match nes_safe_integer(nes_field(candidate, "startedAt") ?? .Null) {
+            .Some(v) => v,
+            .None => { return nes_empty_sample_result("measurement time range is invalid") }
+        }
+        let stopped = match nes_safe_integer(nes_field(candidate, "stoppedAt") ?? .Null) {
+            .Some(v) => v,
+            .None => { return nes_empty_sample_result("measurement time range is invalid") }
+        }
+        if started < 0.0 || stopped < started {
+            return nes_empty_sample_result("measurement time range is invalid")
+        }
+        let machine = match nes_string(candidate, "machineIdentitySHA256") {
+            .Some(v) => v,
+            .None => { return nes_empty_sample_result("measurement digest is invalid") }
+        }
+        let receipt = match nes_string(candidate, "receiptSHA256") {
+            .Some(v) => v,
+            .None => { return nes_empty_sample_result("measurement digest is invalid") }
+        }
+        if !nes_lower_hex64(machine) || !nes_lower_hex64(receipt) {
+            return nes_empty_sample_result("measurement digest is invalid")
+        }
+        return NesSampleResult {
+            ok: true, error: "",
+            sample: NesSample {
+                state,
+                startedAt: .Some(started),
+                stoppedAt: .Some(stopped),
+                machineIdentitySHA256: machine,
+                receiptSHA256: receipt,
+            },
+        }
+    }
+    nes_empty_sample_result("sample has an unknown state")
+}
+
+priv fn nes_sample_json(sample: NesSample) -> str {
+    if sample.state == "measured" {
+        let started = match sample.startedAt { .Some(v) => v, .None => 0.0 }
+        let stopped = match sample.stoppedAt { .Some(v) => v, .None => 0.0 }
+        return "{\"state\":\"measured\",\"startedAt\":${js_number_to_string(started)},\"stoppedAt\":${js_number_to_string(stopped)},\"machineIdentitySHA256\":${std.json.encode<str>(sample.machineIdentitySHA256)},\"receiptSHA256\":${std.json.encode<str>(sample.receiptSHA256)}}"
+    }
+    "{\"state\":${std.json.encode<str>(sample.state)}}"
+}
+
+priv fn nes_sample_equal(left: NesSample, right: NesSample) -> bool {
+    if left.state != right.state { return false }
+    if left.state != "measured" { return true }
+    let left_started = match left.startedAt { .Some(v) => v, .None => 0.0 }
+    let right_started = match right.startedAt { .Some(v) => v, .None => 0.0 }
+    let left_stopped = match left.stoppedAt { .Some(v) => v, .None => 0.0 }
+    let right_stopped = match right.stoppedAt { .Some(v) => v, .None => 0.0 }
+    left_started == right_started && left_stopped == right_stopped &&
+        left.machineIdentitySHA256 == right.machineIdentitySHA256 &&
+        left.receiptSHA256 == right.receiptSHA256
+}
+
+priv fn nes_same_owner(left: NesOwner, right: NesOwner) -> bool {
+    left.turnID == right.turnID && left.sessionID == right.sessionID &&
+        left.operationID == right.operationID && left.revisionID == right.revisionID
+}
+
+priv fn nes_parse_stored(candidate: std.json.Value, expected_turn_id: str) -> NesStoredResult {
+    if !nes_exact_keys(candidate, NES_STORED_FIELDS) ||
+        !nes_is_one(nes_field(candidate, "schemaVersion") ?? .Null) {
+        return NesStoredResult { ok: false, error: "stored usage row is malformed", owner: nes_empty_owner(), requestID: "", sample: nes_empty_sample() }
+    }
+    let owner_result = nes_parse_owner(nes_field(candidate, "owner") ?? .Null)
+    if !owner_result.ok {
+        return NesStoredResult { ok: false, error: owner_result.error, owner: nes_empty_owner(), requestID: "", sample: nes_empty_sample() }
+    }
+    let request_id = nes_identity(nes_field(candidate, "requestID") ?? .Null, "request ID")
+    if !request_id.ok {
+        return NesStoredResult { ok: false, error: request_id.error, owner: nes_empty_owner(), requestID: "", sample: nes_empty_sample() }
+    }
+    if owner_result.owner.turnID != expected_turn_id {
+        return NesStoredResult { ok: false, error: "stored usage turn does not match its key", owner: nes_empty_owner(), requestID: "", sample: nes_empty_sample() }
+    }
+    let sample_result = nes_parse_sample(nes_field(candidate, "sample") ?? .Null)
+    if !sample_result.ok {
+        return NesStoredResult { ok: false, error: sample_result.error, owner: nes_empty_owner(), requestID: "", sample: nes_empty_sample() }
+    }
+    NesStoredResult { ok: true, error: "", owner: owner_result.owner, requestID: request_id.value, sample: sample_result.sample }
+}
+
+priv fn nes_parse_binding(candidate: std.json.Value, request_id: str) -> NesBindingResult {
+    if !nes_exact_keys(candidate, NES_BINDING_FIELDS) ||
+        !nes_is_one(nes_field(candidate, "schemaVersion") ?? .Null) ||
+        (nes_string(candidate, "requestID") ?? "") != request_id {
+        return NesBindingResult { ok: false, error: "request binding is malformed", turnID: "", owner: nes_empty_owner() }
+    }
+    let owner_result = nes_parse_owner(nes_field(candidate, "owner") ?? .Null)
+    if !owner_result.ok {
+        return NesBindingResult { ok: false, error: owner_result.error, turnID: "", owner: nes_empty_owner() }
+    }
+    let turn_id = nes_identity(nes_field(candidate, "turnID") ?? .Null, "turn ID")
+    if !turn_id.ok {
+        return NesBindingResult { ok: false, error: turn_id.error, turnID: "", owner: nes_empty_owner() }
+    }
+    if owner_result.owner.turnID != turn_id.value {
+        return NesBindingResult { ok: false, error: "request binding owner does not match its turn", turnID: "", owner: nes_empty_owner() }
+    }
+    NesBindingResult { ok: true, error: "", turnID: turn_id.value, owner: owner_result.owner }
+}
+
+pub fn native_execution_inputs_value(document: std.json.Value) -> Option<str> {
+    let owner = nes_parse_owner(nes_field(document, "owner") ?? .Null)
+    if !owner.ok { return .Some(nes_error(owner.error)) }
+    let request_id = nes_identity(nes_field(document, "requestID") ?? .Null, "request ID")
+    if !request_id.ok { return .Some(nes_error(request_id.error)) }
+    let sample = nes_parse_sample(nes_field(document, "sample") ?? .Null)
+    if !sample.ok { return .Some(nes_error(sample.error)) }
+    .Some("{\"ok\":true,\"owner\":${nes_owner_json(owner.owner)},\"requestID\":${std.json.encode<str>(request_id.value)},\"sample\":${nes_sample_json(sample.sample)}}")
+}
+
+pub fn native_execution_identity_value(document: std.json.Value) -> Option<str> {
+    let name = match nes_string(document, "name") { .Some(v) => v, .None => { return .None } }
+    let result = nes_identity(nes_field(document, "value") ?? .Null, name)
+    if !result.ok { return .Some(nes_error(result.error)) }
+    .Some("{\"ok\":true,\"value\":${std.json.encode<str>(result.value)}}")
+}
+
+pub fn native_execution_turn_ids_value(document: std.json.Value) -> Option<str> {
+    let items = match nes_field(document, "values") {
+        .Some(.List { items }) => items,
+        _ => { return .Some(nes_error("turn IDs are malformed")) }
+    }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        let result = nes_identity(items[i], "turn ID")
+        if !result.ok { return .Some(nes_error(result.error)) }
+        if !ids.contains(result.value) { ids.push(result.value) }
+    }
+    let encoded = std.json.encode<Vec<str>>(ids)
+    .Some("{\"ok\":true,\"ids\":${encoded}}")
+}
+
+pub fn native_execution_merge_value(document: std.json.Value) -> Option<str> {
+    let owner_result = nes_parse_owner(nes_field(document, "owner") ?? .Null)
+    if !owner_result.ok { return .Some(nes_error(owner_result.error)) }
+    let owner = owner_result.owner
+    let request_result = nes_identity(nes_field(document, "requestID") ?? .Null, "request ID")
+    if !request_result.ok { return .Some(nes_error(request_result.error)) }
+    let request_id = request_result.value
+    let sample_result = nes_parse_sample(nes_field(document, "sample") ?? .Null)
+    if !sample_result.ok { return .Some(nes_error(sample_result.error)) }
+    let incoming = sample_result.sample
+
+    let existing_field = nes_field(document, "existing")
+    let existing_present = existing_field is .Some(_)
+    let existing: Option<NesStoredResult> = match existing_field {
+        .Some(v) => .Some(nes_parse_stored(v, owner.turnID)),
+        .None => .None,
+    }
+    let binding_field = nes_field(document, "binding")
+    let binding_present = binding_field is .Some(_)
+    let binding: Option<NesBindingResult> = match binding_field {
+        .Some(v) => .Some(nes_parse_binding(v, request_id)),
+        .None => .None,
+    }
+    match existing {
+        .Some(result) => if !result.ok { return .Some(nes_error(result.error)) },
+        .None => {}
+    }
+    match binding {
+        .Some(result) => if !result.ok { return .Some(nes_error(result.error)) },
+        .None => {}
+    }
+    if existing_present && binding_present {
+        let existing_value = match existing { .Some(v) => v, .None => { return .Some(nes_error("stored turn and request binding disagree")) } }
+        let binding_value = match binding { .Some(v) => v, .None => { return .Some(nes_error("stored turn and request binding disagree")) } }
+        if !nes_same_owner(existing_value.owner, owner) || existing_value.requestID != request_id {
+            return .Some(nes_error("turn grant already belongs to another native request"))
+        }
+        if binding_value.turnID != owner.turnID || !nes_same_owner(binding_value.owner, owner) {
+            return .Some(nes_error("native request ID was rebound to another turn grant"))
+        }
+    } else if existing_present {
+        let existing_value = match existing { .Some(v) => v, .None => { return .Some(nes_error("stored turn and request binding disagree")) } }
+        if !nes_same_owner(existing_value.owner, owner) || existing_value.requestID != request_id {
+            return .Some(nes_error("turn grant already belongs to another native request"))
+        }
+        return .Some(nes_error("stored turn and request binding disagree"))
+    } else if binding_present {
+        let binding_value = match binding { .Some(v) => v, .None => { return .Some(nes_error("stored turn and request binding disagree")) } }
+        if binding_value.turnID != owner.turnID || !nes_same_owner(binding_value.owner, owner) {
+            return .Some(nes_error("native request ID was rebound to another turn grant"))
+        }
+        return .Some(nes_error("stored turn and request binding disagree"))
+    }
+
+    let changed: bool = false
+    let next_sample: NesSample = nes_empty_sample()
+    if !existing_present {
+        changed = true
+        next_sample = incoming
+    } else {
+        let existing_value = match existing { .Some(v) => v, .None => { return .Some(nes_error("stored turn and request binding disagree")) } }
+        let current = existing_value.sample
+        if current.state == "pending" {
+            if incoming.state == "pending" {
+                changed = false
+                next_sample = current
+            } else {
+                changed = true
+                next_sample = incoming
+            }
+        } else if incoming.state == "pending" {
+            changed = false
+            next_sample = current
+        } else {
+            if !nes_sample_equal(current, incoming) {
+                return .Some(nes_error("terminal execution sample changed"))
+            }
+            changed = false
+            next_sample = current
+        }
+    }
+    let row = "{\"schemaVersion\":1,\"owner\":${nes_owner_json(owner)},\"requestID\":${std.json.encode<str>(request_id)},\"sample\":${nes_sample_json(next_sample)}}"
+    .Some("{\"ok\":true,\"row\":${row},\"changed\":${if changed { "true" } else { "false" }},\"createBinding\":${if !binding_present { "true" } else { "false" }}}")
+}
+
+pub fn native_execution_read_value(document: std.json.Value) -> Option<str> {
+    let turn_id = nes_identity(nes_field(document, "turnID") ?? .Null, "turn ID")
+    if !turn_id.ok { return .Some(nes_error(turn_id.error)) }
+    let value_field = nes_field(document, "value")
+    let value = match value_field {
+        .Some(v) => v,
+        .None => { return .Some(r#"{"ok":true,"summary":null}"#) }
+    }
+    let stored = nes_parse_stored(value, turn_id.value)
+    if !stored.ok { return .Some(nes_error(stored.error)) }
+    let summary = summarize_native_execution_value(NativeExecutionInput {
+        state: stored.sample.state,
+        startedAt: stored.sample.startedAt,
+        stoppedAt: stored.sample.stoppedAt,
+    })
+    .Some("{\"ok\":true,\"summary\":${std.json.encode<NativeExecutionSummaryOut>(summary)}}")
+}
+
+pub fn native_execution_charge_value(document: std.json.Value) -> Option<str> {
+    let summary = match nes_field(document, "summary") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !summary.is_object() { return .None }
+    let state = nes_string(summary, "state") ?? ""
+    if state == "not_started" {
+        return .Some(r#"{"ok":true,"charge":{"kind":"priced","costUSD":0}}"#)
+    }
+    let cost_field = nes_field(summary, "costUSD") ?? .Null
+    match cost_field {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(cost) => return .Some("{\"ok\":true,\"charge\":{\"kind\":\"priced\",\"costUSD\":${js_number_to_string(cost)}}}"),
+            .None => {}
+        },
+        _ => {}
+    }
+    if state == "pending" {
+        return .Some(r#"{"ok":true,"charge":{"kind":"unknown","reason":"machine_pending"}}"#)
+    }
+    let active = match nes_field(summary, "activeMs") {
+        .Some(.Null) => { return .Some(r#"{"ok":true,"charge":{"kind":"unknown","reason":"machine_pending"}}"#) }
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(v) => v,
+            .None => { return .Some(r#"{"ok":true,"charge":{"kind":"unknown","reason":"machine_pending"}}"#) }
+        },
+        _ => { return .Some(r#"{"ok":true,"charge":{"kind":"unknown","reason":"machine_pending"}}"#) }
+    }
+    let rate = nes_field(document, "rate") ?? .Null
+    if !json_truthy(rate) {
+        return .Some(r#"{"ok":true,"charge":{"kind":"unknown","reason":"rate_unavailable"}}"#)
+    }
+    let per_hour = match rate {
+        .Object { .. } => match nes_field(rate, "activeUSDPerHour") {
+            .Some(.Number { value: number }) => match number_as_f64(number) { .Some(v) => v, .None => { return .Some(nes_error("Invalid native execution rate")) } },
+            _ => { return .Some(nes_error("Invalid native execution rate")) }
+        },
+        _ => { return .Some(nes_error("Invalid native execution rate")) }
+    }
+    if !std.f64.is_finite(per_hour) || per_hour < 0.0 {
+        return .Some(nes_error("Invalid native execution rate"))
+    }
+    let cost = active / 3_600_000.0 * per_hour
+    .Some("{\"ok\":true,\"charge\":{\"kind\":\"priced\",\"costUSD\":${js_number_to_string(cost)}}}")
+}
+
+pub fn native_execution_inputs_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_inputs_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_execution_merge_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_merge_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_execution_identity_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_identity_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_execution_turn_ids_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_turn_ids_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_execution_read_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_read_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+pub fn native_execution_charge_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match native_execution_charge_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(result, mut out)
+}
+
+@export("native_execution_inputs")
+pub fn wasm_native_execution_inputs(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_inputs_abi(input, mut out)
+}
+
+@export("native_execution_merge")
+pub fn wasm_native_execution_merge(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_merge_abi(input, mut out)
+}
+
+@export("native_execution_identity")
+pub fn wasm_native_execution_identity(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_identity_abi(input, mut out)
+}
+
+@export("native_execution_turn_ids")
+pub fn wasm_native_execution_turn_ids(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_turn_ids_abi(input, mut out)
+}
+
+@export("native_execution_read")
+pub fn wasm_native_execution_read(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_read_abi(input, mut out)
+}
+
+@export("native_execution_charge")
+pub fn wasm_native_execution_charge(input: [u8], mut out: [u8]) -> i32 {
+    native_execution_charge_abi(input, mut out)
+}
