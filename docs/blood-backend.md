@@ -97,6 +97,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-github-review-report.ts` | Wasm export signatures for GitHub review report decision methods |
 | `src/blood/api-github-review-webhook.ts` | GitHub review webhook constants, path/secret/route/signature/content-type/request/delivery and forward-status decision methods |
 | `src/blood/wasm-github-review-webhook.ts` | Wasm export signatures for GitHub review webhook decision methods |
+| `src/blood/api-alert-delivery.ts` | Alert delivery constants, escalation classification, route guard/fallback and payload authorization/text/body decision methods |
+| `src/blood/wasm-alert-delivery.ts` | Wasm export signatures for alert-delivery decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
@@ -221,6 +223,7 @@ listed decisions are resolved inside Blood.
 | `src/agent-tool-config.ts` | `agent_tool_config.blood` | `https://host[:port]` origin pattern, status-key pattern, branch-key rule, conversation allowlist | token derivation (`node:crypto`) and result object assembly |
 | `src/conversation/agent-tools.ts` | `agent_tools.blood` (reusing `issue_triage_report.blood`, `code_chat.blood`, `printable.blood`, `control_plane.blood` and `abi.blood` helpers) | path constants/predicate, method→auth→route dispatch precedence, publish header plan, commit/credential/code-chat request gates (byte bounds, trim/UTF-16/printable text validation and delivery responses), GitHub request header/body descriptors, tree/line-count response validation and base64 line counts, triage request closed-key/repository/issue/ref/triage validation and projected field order, two-pass section verification plans, viewer login and comment upsert selection/URLs, Priority GraphQL plans, issue/option/stored-priority parsing, start/failure/suggest/stored outcome gates, publish binding/token/ref/tree gates and result body field order, code-chat notice rendering | token hashing and bearer wrapper, fetch/container/workspace network I/O, bounded response reading and body cancellation, `AbortSignal` timeouts, logging, `Request`/`Response` construction and orchestration |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
+| `src/alert-delivery.ts` | `alert_delivery.blood` (reusing `workspace_check_registration.blood` Slack post URL/method/content-type constants, `conversation_admissions.blood` `ca_set`/`ca_member`/`ca_opt_field`/`ca_truthy_option`/`ca_raw_json`/`ca_str_json`/`ca_bool_json` helpers, `control_plane.blood` `ctrlp_js_string` and `abi.blood` JSON helpers) | severity classification (strict `=== "escalation"`), escalation-channel nullish fallback vs notice channel, token/channel truthiness delivery gate, JS value/string coercion for channel/token/message, Slack post request descriptor (URL/method/authorization/content-type), emoji prefix/text and ordered channel,text JSON body | env field reads preserving original access order and the second `SLACK_BOT_TOKEN` read, global `fetch` I/O, best-effort catch and async orchestration |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
@@ -3614,5 +3617,61 @@ files / 17 allowlisted legacy sites / 0 violations; lint ratchet 741 existing
 identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth) and
 `bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
+
+### Wave added on 2026-12-25 (alert-delivery decisions)
+
+A 6,849-case differential run compared the archived `git archive HEAD`
+`src/alert-delivery.ts` with the Blood-backed wrapper in the same Bun process
+using fresh env/alert objects and a mocked global `fetch`. It covered severity
+exactness, escalation-vs-notice routing, nullish escalation fallback including
+empty-string precedence, token/channel truthiness and JS coercion, message
+special-character escaping, ordered body bytes, fetch success/rejection/non-OK
+swallowing, and getter-based env/alert access order (including throwing channel,
+token and message getters); outcomes and property access matched exactly
+(0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `alertDeliveryConstants` | 1.354 us | `alertDeliveryEscalates` | 0.571 us |
+| `alertDeliveryRoute` (post) | 1.586 us | `alertDeliveryRoute` (skip) | 0.850 us |
+| `alertDeliveryPayload` | 1.958 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7
+rounds, mocked fetch):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `postAlert` (escalation) | 0.211 us | 4.362 us | 20.63x |
+| `postAlert` (notice) | 0.218 us | 4.249 us | 19.53x |
+| `postAlert` (skip, no token) | 0.090 us | 1.412 us | 15.60x |
+| `postAlert` (fetch throws) | 0.753 us | 4.833 us | 6.42x |
+
+Alert severity classification, escalation-channel routing with nullish-only
+fallback, token/channel delivery gate, Slack request descriptor, emoji prefix,
+authorization header value and ordered JSON body now run in
+`alert_delivery.blood`. TypeScript retains env field reads (preserving original
+access order and the second `SLACK_BOT_TOKEN` read inside the best-effort try),
+`fetch` I/O, error swallowing and async orchestration. Reused instead of
+duplicating: `workspace_check_registration.blood` Slack post URL/method/
+content-type constants, `conversation_admissions.blood` ordered-object and
+optional-field helpers, `control_plane.blood` `ctrlp_js_string` and `abi.blood`
+JSON helpers.
+
+Verification for this wave: `bun run build:blood` produced 17,234,549 bytes
+(sha256 `a96fdc27d5f595b3c173a2063522c9a5e93c526e3bce303b742a4ef785f2e24a`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,353 tests (4 new in
+`alert_delivery_tests.blood`); `bun test tests/alerts.test.ts` passed 8 tests;
+`bunx vitest run test/scheduled-alerts.test.ts` passed 5 tests; `bun test tests`
+passed 1,426 tests / 189 files; `bun run typecheck`, `bun run check:quality`
+(tenancy 507 files / 17 allowlisted legacy sites / 0 violations; lint ratchet
+741 existing identities, no new debt; strict types 165 existing diagnostics, no
+new debt; DRY 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no
+growth) and `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.

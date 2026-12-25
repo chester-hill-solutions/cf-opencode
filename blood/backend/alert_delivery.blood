@@ -1,0 +1,170 @@
+namespace aboiteau.backend
+
+// Pure alert delivery policy from src/alert-delivery.ts.
+//
+// Severity classification, escalation-channel routing/fallback, token/channel
+// delivery gate, Slack chat.postMessage request descriptor, message prefix and
+// ordered JSON body live here. Environment field reads, fetch I/O, the
+// best-effort catch and async orchestration stay in TypeScript.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   alert_delivery_constants
+//     (input ignored) -> {"url":"https://slack.com/api/chat.postMessage",
+//                         "method":"POST","contentType":"application/json",
+//                         "escalationSeverity":"escalation",
+//                         "escalationPrefix":":rotating_light:",
+//                         "noticePrefix":":warning:"}
+//   alert_delivery_escalates
+//     {"severity":any} -> true | false
+//   alert_delivery_route
+//     {"severity":any,"token":any,"alertChannel":any,"escalationChannel":any}
+//     -> {"action":"skip"}
+//        | {"action":"post","url":str,"method":str,"contentType":str,
+//           "escalate":bool,"channel":any}
+//   alert_delivery_payload
+//     {"escalate":bool,"channel":any,"token":any,"message":any}
+//     -> {"authorization":str,"text":str,"body":str}
+
+pub const AD_ESCALATION_SEVERITY: str = "escalation"
+pub const AD_ESCALATION_PREFIX: str = ":rotating_light:"
+pub const AD_NOTICE_PREFIX: str = ":warning:"
+// Reuse the Slack post request constants already ported for check notifications.
+pub const AD_SLACK_POST_URL: str = WCR_SLACK_POST_URL
+pub const AD_METHOD_POST: str = WCR_METHOD_POST
+pub const AD_CONTENT_TYPE: str = WCR_CONTENT_TYPE
+
+priv fn ad_is_nullish(candidate: Option<std.json.Value>) -> bool {
+    match candidate {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(_) => false,
+    }
+}
+
+/// JavaScript template-string coercion; absent is undefined, like alert.message.
+priv fn ad_js_text(candidate: Option<std.json.Value>) -> str {
+    match candidate {
+        .Some(value) => ctrlp_js_string(value),
+        .None => "undefined",
+    }
+}
+
+pub fn alert_delivery_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "url", .Str { value: AD_SLACK_POST_URL.clone() })
+    let out = ca_set(out, "method", .Str { value: AD_METHOD_POST.clone() })
+    let out = ca_set(out, "contentType", .Str { value: AD_CONTENT_TYPE.clone() })
+    let out = ca_set(out, "escalationSeverity", .Str { value: AD_ESCALATION_SEVERITY.clone() })
+    let out = ca_set(out, "escalationPrefix", .Str { value: AD_ESCALATION_PREFIX.clone() })
+    ca_set(out, "noticePrefix", .Str { value: AD_NOTICE_PREFIX.clone() })
+}
+
+/// alert.severity === "escalation" (strict equality; every other value is a notice).
+pub fn alert_delivery_escalates_value(document: std.json.Value) -> bool {
+    match ca_opt_field(document, "severity") {
+        .Some(.Str { value }) => value == AD_ESCALATION_SEVERITY,
+        _ => false,
+    }
+}
+
+/// Channel choice and token guard: escalation alerts prefer ESCALATION_CHANNEL
+/// with nullish-only fallback to ALERT_CHANNEL; notices use ALERT_CHANNEL.
+pub fn alert_delivery_route_value(document: std.json.Value) -> str {
+    let escalate = alert_delivery_escalates_value(document)
+    let channel_opt: Option<std.json.Value> = if escalate {
+        let escalation = ca_opt_field(document, "escalationChannel")
+        if ad_is_nullish(escalation) {
+            ca_opt_field(document, "alertChannel")
+        } else {
+            escalation
+        }
+    } else {
+        ca_opt_field(document, "alertChannel")
+    }
+    let channel = match channel_opt {
+        .Some(value) => value,
+        .None => { return "{\"action\":\"skip\"}" },
+    }
+    if !json_truthy(channel) { return "{\"action\":\"skip\"}" }
+    if !ca_truthy_option(ca_opt_field(document, "token")) { return "{\"action\":\"skip\"}" }
+    let out = "{"
+    out = ca_member(out, "action", "\"post\"")
+    out = ca_member(out, "url", ca_str_json(AD_SLACK_POST_URL))
+    out = ca_member(out, "method", ca_str_json(AD_METHOD_POST))
+    out = ca_member(out, "contentType", ca_str_json(AD_CONTENT_TYPE))
+    out = ca_member(out, "escalate", ca_bool_json(escalate))
+    out = ca_member(out, "channel", ca_raw_json(channel))
+    out.push("}")
+    out
+}
+
+/// Authorization header, message prefix and Slack JSON body with channel,text
+/// key order. The body uses the current token so a second env read matches the
+/// original header template evaluation.
+pub fn alert_delivery_payload_value(document: std.json.Value) -> str {
+    let escalate = ca_truthy_option(ca_opt_field(document, "escalate"))
+    let prefix = if escalate { AD_ESCALATION_PREFIX } else { AD_NOTICE_PREFIX }
+    let token = ad_js_text(ca_opt_field(document, "token"))
+    let authorization = "Bearer ${token}"
+    let message = ad_js_text(ca_opt_field(document, "message"))
+    let text = "${prefix} ${message}"
+    let channel = match ca_opt_field(document, "channel") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let body = "{\"channel\":${ca_raw_json(channel)},\"text\":${ca_str_json(text)}}"
+    let out = "{"
+    out = ca_member(out, "authorization", ca_str_json(authorization))
+    out = ca_member(out, "text", ca_str_json(text))
+    out = ca_member(out, "body", ca_str_json(body))
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn alert_delivery_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(alert_delivery_constants_value()), mut out)
+}
+
+pub fn alert_delivery_escalates_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = if alert_delivery_escalates_value(document) { "true" } else { "false" }
+    write_text(result, mut out)
+}
+
+pub fn alert_delivery_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(alert_delivery_route_value(document), mut out)
+}
+
+pub fn alert_delivery_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(alert_delivery_payload_value(document), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("alert_delivery_constants")
+pub fn wasm_alert_delivery_constants(input: [u8], mut out: [u8]) -> i32 {
+    alert_delivery_constants_abi(input, mut out)
+}
+
+@export("alert_delivery_escalates")
+pub fn wasm_alert_delivery_escalates(input: [u8], mut out: [u8]) -> i32 {
+    alert_delivery_escalates_abi(input, mut out)
+}
+
+@export("alert_delivery_route")
+pub fn wasm_alert_delivery_route(input: [u8], mut out: [u8]) -> i32 {
+    alert_delivery_route_abi(input, mut out)
+}
+
+@export("alert_delivery_payload")
+pub fn wasm_alert_delivery_payload(input: [u8], mut out: [u8]) -> i32 {
+    alert_delivery_payload_abi(input, mut out)
+}
