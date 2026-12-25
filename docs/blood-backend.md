@@ -153,6 +153,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-publish.ts` | Wasm export signatures for workspace publish methods |
 | `src/blood/wasm-workspace-review.ts` | Wasm export signatures for workspace review methods |
 | `src/blood/wasm-workspace-revision.ts` | Wasm export signatures for conversation workspace-revision decision methods |
+| `src/blood/api-recycle-route.ts` | Recycle-route ordered lock/usage gate plan, outcome precedence, failure strings/status codes and JSON body field order decision methods |
+| `src/blood/wasm-recycle-route.ts` | Wasm export signature for recycle-route decisions |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
@@ -269,6 +271,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-profile.ts` | `workspace_profile.blood` | exact-key metadata objects, profile/discard/alias/control-event validation, encodeURIComponent key, lifecycle classification | constants/types |
 | `src/workspace-revision.ts` | `workspace_revision.blood` | binding ID and base/commit/tree/remoteHead validation through patch revision rules | `WorkspaceRevisionBlocked` |
 | `src/conversation/workspace-revision.ts` | `workspace_revision.blood` (reusing its selection parser, `conversation_admissions.blood` ordered JSON/strict-equality helpers, `control_plane.blood` JS string coercion and `abi.blood` helpers) | key/delivery gate, reviewed-revision validation, prompt and digest-text composition, session-availability gate, admission receipt classification, binding/checkout/remote verification gates and exact error/status/code plans | store/admission reads and writes, `turnDigest` SHA-256, `newTurn` UUID/clock inputs, `Response` construction, error classes/throw mapping, remote credential/network I/O and async orchestration |
+| `src/conversation/recycle-route.ts` | `recycle_route.blood` (reusing `conversation_admissions.blood` ordered JSON-object helpers and `abi.blood` JSON helpers) | locked/usage-lifecycle gate order (pending upgrade, blocked, stream drain, checkpoint capture, container stop, lease release, snapshot clear, optional sync restart), outcome precedence, exact failure strings/status codes/body field order and success reply | callback invocation and ordering, `withLock`/`withUsageLifecycle` wrappers, `Response` construction, restart abort and async error propagation |
 | `src/workspace-review-changes.ts` | `workspace_review_changes.blood` | revision match, total/file count rule, file/status/category validation, hidden path character check | union literal projection |
 | `src/workspace-github-ci.ts` | `workspace_github_ci.blood` | run URL construction | zod schemas and route constants |
 | `src/conversation/workspace-github-ci.ts` | `workspace_github_ci.blood` (reusing `workspace_review.blood`, `workspace_repository.blood`, `repository_inspection.blood`, `workspace_github_ci.blood`, `conversation_admissions.blood`, `slack_forms.blood` and `abi.blood` helpers) | retained history schema validation/normalization (strict field closure, safe integers/timestamps, commit/tree checks, run name trim/code-point bounds and Cc/Cf refusal, status/conclusion pairing, run limits, receipt parsing/equality and run-link validation), review-state classification, latest-run selection, updated-history ordering/dedupe/limit, refresh method/authority/selection/commit/body/busy/error precedence and admission-time repository-id/obsolescence/commit plans | Durable Object storage/store and settings/credential I/O, GitHub network calls, clocks (`Date.now`), admission orchestration, error classes/throw mapping, `Request`/`Response` construction and refresh flag orchestration |
@@ -3253,6 +3256,59 @@ Verification for this wave: `bun run build:blood` produced 16,157,971 bytes
 `bun run test:blood` passed 1,260 tests (6 new); targeted `bunx vitest run
 test/workspace-revision.test.ts` passed 9 tests / 1 file; `bun test tests`
 passed 1,412 tests / 187 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (recycle-route decisions)
+
+An 82-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/recycle-route.ts` with the Blood-backed wrapper in the same
+Bun process using mocked callbacks, lock/usage wrappers and ordered call logs.
+Response status, statusText, headers, exact body text, blocked-response identity
+and pass-through, callback order, restart call count, synchronous versus
+rejected outcomes and error names/messages matched exactly (0 diffs) across
+truthy/falsy/non-boolean returns at every gate and effect, blocked response/
+falsy/plain-object returns, restart absent/undefined/null/function/throw/promise/
+non-function, all failure precedence combinations, callback throws, and wrapper
+sync-throw/reject/sync-return paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `recycleRoutePlan` (no restart) | 4.733 us | `recycleRoutePlan` (restart) | 5.133 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `recycleRoute` (success, mocked seams) | 0.473 us | 6.165 us | 13.03x |
+| `recycleRoute` (success + restart, mocked seams) | 0.458 us | 6.648 us | 14.51x |
+
+The locked/usage-lifecycle step plan, gate and effect ordering, outcome
+precedence, failure strings, status codes, JSON body field order (including
+`ok` before `error` for 503 refusals and error-only 409 conflicts), success
+body and optional sync restart placement now run in `recycle_route.blood`.
+TypeScript retains every callback into the Durable Object collaborators
+(`withLock`, `withUsageLifecycle`, upgrades, blocked lifecycle, stream drain,
+checkpoint capture, container stop, lease release, snapshot clear and restart
+abort), `Response` construction and async error propagation. Reused instead of
+duplicating: `conversation_admissions.blood` ordered JSON-object helpers
+(`ca_empty_object`/`ca_set`) and `abi.blood` JSON decode/write helpers. The
+module adds no top-level wasm initialization. A wrapper call crosses wasm once
+to fetch the plan and then executes descriptors in order; the fixed JSON/wasm
+crossing cost accounts for the ~6 us wrapper time, negligible against the
+locked lifecycle, checkpoint and container stop I/O the route gates. Added
+`tests/recycle-route.test.ts` (8 wrapper scenarios) and
+`blood/backend/recycle_route_tests.blood` (3 Blood regression tests).
+
+Verification for this wave: `bun run build:blood` produced 16,213,799 bytes
+(sha256 `6583b256db27e66add697326acbc55ecd61f7da4793c1fbcb8f0c85a4d3bf01a`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,272 tests (3 new); targeted `bunx vitest run
+test/recycle-image.test.ts` passed 5 tests / 1 file; `bun test tests` passed
+1,426 tests / 189 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
 
