@@ -3,8 +3,30 @@ import type { ContainerPort } from "../opencode"
 import { logEvent } from "../log"
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetrySink } from "./telemetry"
+import { backend } from "../blood/backend"
+import type {
+  ConversationRuntimeStartFailurePlanJson,
+  ConversationRuntimeStartSuccessPlanJson,
+  ConversationRuntimeStatePlanJson,
+} from "../blood/api-conversation-runtime"
 
 type RuntimeContainer = NonNullable<DurableObjectState["container"]>
+
+const RUNTIME = backend.conversationRuntimeConstants({})
+
+function networkFetchInit(original: Request, fields: string[]): RequestInit {
+  const init: RequestInit = {}
+  for (const field of fields) {
+    switch (field) {
+      case "method": init.method = original.method; break
+      case "headers": init.headers = original.headers; break
+      case "body": init.body = original.body; break
+      case "signal": init.signal = original.signal; break
+      case "redirect": init.redirect = original.redirect; break
+    }
+  }
+  return init
+}
 
 export interface ConversationRuntimePorts {
   conversationID?: string
@@ -55,7 +77,11 @@ export class ConversationRuntime {
   get imageVariant(): "base" | "evented" | undefined { return this.imageVariantValue }
   get confirmedStopped(): boolean {
     const container = this.ports.binding.get()
-    return container ? this.stopConfirmedValue || container.running === false : false
+    return backend.conversationRuntimeConfirmedStopped({
+      containerPresent: Boolean(container),
+      runningFalse: container ? container.running === false : false,
+      stopConfirmed: this.stopConfirmedValue,
+    })
   }
 
   bindImage(variant: "base" | "evented" | undefined): void {
@@ -67,74 +93,87 @@ export class ConversationRuntime {
   }
 
   recordProof(generation: string, eventPersistence: boolean): void {
-    this.generationValue = generation
-    this.eventPersistenceValue = eventPersistence
-    this.eventPersistenceGenerationValue = generation
+    const state = backend.conversationRuntimeRecordProof({ generation, eventPersistence })
+    this.generationValue = state.generation
+    this.eventPersistenceValue = state.eventPersistence
+    this.eventPersistenceGenerationValue = state.eventPersistenceGeneration
   }
 
   markVerified(port: ContainerPort, generation: string, eventPersistence: boolean): void {
-    this.stopConfirmedValue = false
-    this.recordProof(generation, eventPersistence)
+    const state = backend.conversationRuntimeMarkVerified({ generation, eventPersistence })
+    this.stopConfirmedValue = state.stopConfirmed
+    this.generationValue = state.generation
+    this.eventPersistenceValue = state.eventPersistence
+    this.eventPersistenceGenerationValue = state.eventPersistenceGeneration
     this.apiPortValue = port
-    this.readyValue = true
+    this.readyValue = state.ready
   }
 
   pauseServer(): void {
-    this.readyValue = false
-    this.apiPortValue = undefined
+    this.applyStatePlan(backend.conversationRuntimeStatePlan({ action: "pause" }))
   }
 
   invalidate(): void {
-    this.pauseServer()
-    this.generationValue = undefined
-    this.eventPersistenceValue = undefined
-    this.eventPersistenceGenerationValue = undefined
+    this.applyStatePlan(backend.conversationRuntimeStatePlan({ action: "invalidate" }))
   }
 
   resetAfterStop(): void {
-    this.invalidate()
-    this.inactivitySetValue = false
+    this.applyStatePlan(backend.conversationRuntimeStatePlan({ action: "reset" }))
+  }
+
+  private applyStatePlan(plan: ConversationRuntimeStatePlanJson): void {
+    this.readyValue = plan.ready
+    if (plan.clearApiPort) this.apiPortValue = undefined
+    if (plan.clearGeneration) this.generationValue = undefined
+    if (plan.clearEventPersistence) this.eventPersistenceValue = undefined
+    if (plan.clearEventPersistenceGeneration) this.eventPersistenceGenerationValue = undefined
+    if (plan.clearInactivity) this.inactivitySetValue = false
   }
 
   /** Stop only when the binding confirms destruction; failed stops retain ownership. */
   async stop(): Promise<boolean> {
     const container = this.ports.binding.get()
-    if (!container) {
-      // Headless and external-host conversations have no native process to stop.
-      // This is cleanup success, but not a positive native stop proof for leases.
-      this.resetAfterStop()
+    const decision = backend.conversationRuntimeStopDecision({
+      containerPresent: Boolean(container),
+      runningIsFalse: container ? container.running === false : false,
+    })
+    if (decision.action === "reset") {
+      if (decision.resetAfterStop) this.resetAfterStop()
       return true
     }
     const startedAt = Date.now()
     const generation = this.generationValue
     return withSpan("container.stop", async (span) => {
-      this.ports.lifecycle?.beforeStop()
-      if (container.running !== false) {
+      if (decision.callBeforeStop) this.ports.lifecycle?.beforeStop()
+      if (decision.destroy && container) {
         try {
           await container.destroy()
         } catch {
-          this.ports.observations.count("container.stop.failed")
-          span.setAttribute("container.stop.result", "failed")
+          const failure = backend.conversationRuntimeStopFailurePlan({})
+          this.ports.observations.count(failure.observation)
+          span.setAttribute(failure.spanAttribute, failure.spanValue)
           this.emitLifecycle({
             event: "container.stop.failed",
             runtimeGeneration: generation,
-            result: "failed",
+            result: failure.result,
             durationMs: Date.now() - startedAt,
-            reasonCode: "destroy_failed",
+            ...(failure.reasonCodePresent ? { reasonCode: failure.reasonCode } : {}),
           })
           return false
         }
       }
-      this.stopConfirmedValue = true
-      this.resetAfterStop()
+      const success = backend.conversationRuntimeStopSuccessPlan({})
+      this.stopConfirmedValue = success.confirmStopped
+      if (success.resetAfterStop) this.resetAfterStop()
       const durationMs = Date.now() - startedAt
-      span.setAttribute("container.stop.result", "stopped")
-      this.ports.observations.count("container.stopped")
+      span.setAttribute(success.spanAttribute, success.spanValue)
+      this.ports.observations.count(success.observation)
       this.emitLifecycle({
         event: "container.stopped",
         runtimeGeneration: generation,
-        result: "stopped",
+        result: success.result,
         durationMs,
+        ...(success.reasonCodePresent ? { reasonCode: success.reasonCode } : {}),
       })
       return true
     })
@@ -150,9 +189,10 @@ export class ConversationRuntime {
   }
 
   applyInactivity(container: RuntimeContainer): void {
-    if (this.inactivitySetValue) return
+    const plan = backend.conversationRuntimeInactivityPlan({ inactivitySet: this.inactivitySetValue })
+    if (!plan.apply) return
     this.inactivitySetValue = true
-    void container.setInactivityTimeout(10 * 60_000).catch(() => {})
+    void container.setInactivityTimeout(plan.timeoutMs).catch(() => {})
   }
 
   async startBoundContainer(container: RuntimeContainer): Promise<boolean> {
@@ -162,56 +202,77 @@ export class ConversationRuntime {
         await this.ports.startup.prepareImage(container)
         const [initial, snapshot] = await Promise.all([this.ports.startup.options(container), this.ports.snapshots.snapshotHandle()])
         let options = initial
-        if (snapshot) {
+        const plan = backend.conversationRuntimeStartPlan({ hasSnapshot: Boolean(snapshot) })
+        if (snapshot && plan.trySnapshot) {
           try {
-            container.start({ ...options, image: undefined, containerSnapshot: snapshot } as ContainerStartupOptions)
-            this.stopConfirmedValue = false
-            this.startModeValue = "snapshot"
-            this.applyInactivity(container)
-            span.setAttribute("container.start_mode", "snapshot")
-            span.setAttribute("container.start.result", "started")
-            logEvent("snapshot.restored")
-            this.ports.observations.count("snapshot.restored")
-            this.recordStarted("snapshot", startedAt)
-            return true
+            const snapshotOptions = {
+              ...options,
+              ...(plan.snapshotOptions.clearImage ? { image: undefined } : {}),
+              [plan.snapshotOptions.snapshotField]: snapshot,
+            } as ContainerStartupOptions
+            container.start(snapshotOptions)
+            const success = backend.conversationRuntimeStartSuccessPlan({ mode: "snapshot" })
+            this.applyStartSuccess(success, container, span, startedAt)
+            return success.returnValue
           } catch {
+            const stale = plan.snapshotStale
             this.ports.observations.snapshotStale()
-            span.setAttribute("container.snapshot_stale", true)
-            await this.ports.snapshots.clearSnapshot()
-            options = await this.ports.startup.options(container)
+            span.setAttribute(stale.spanAttribute, stale.spanValue)
+            if (stale.clearSnapshot) await this.ports.snapshots.clearSnapshot()
+            if (stale.reloadOptions) options = await this.ports.startup.options(container)
           }
         }
         container.start(options)
-        this.stopConfirmedValue = false
-        this.startModeValue = "image"
-        this.applyInactivity(container)
-        span.setAttribute("container.start_mode", "image")
-        span.setAttribute("container.start.result", "started")
-        this.recordStarted("image", startedAt)
-        return false
+        const success = backend.conversationRuntimeStartSuccessPlan({ mode: "image" })
+        this.applyStartSuccess(success, container, span, startedAt)
+        return success.returnValue
       })
     } catch (error) {
-      this.ports.observations.count("container.start.failed")
-      this.emitLifecycle({
-        event: "container.start.failed",
-        runtimeGeneration: this.generationValue,
-        result: "failed",
-        durationMs: Date.now() - startedAt,
-        reasonCode: "start_failed",
-      })
+      const failure = backend.conversationRuntimeStartFailurePlan({})
+      this.ports.observations.count(failure.observation)
+      this.emitStartFailure(failure, startedAt)
       throw error
     }
   }
 
-  private recordStarted(mode: "image" | "snapshot", startedAt: number): void {
+  private applyStartSuccess(
+    plan: ConversationRuntimeStartSuccessPlanJson,
+    container: RuntimeContainer,
+    span: Span,
+    startedAt: number,
+  ): void {
+    this.stopConfirmedValue = plan.stopConfirmed
+    this.startModeValue = plan.startMode
+    if (plan.applyInactivity) this.applyInactivity(container)
+    for (const attribute of plan.spanAttributes) span.setAttribute(attribute.key, attribute.value)
+    for (const event of plan.logEvents) logEvent(event)
+    for (const observation of plan.preObservations) this.ports.observations.count(observation)
+    this.recordStarted(plan.startedObservation, plan.lifecycle, startedAt)
+  }
+
+  private recordStarted(
+    observation: string,
+    lifecycle: ConversationRuntimeStartSuccessPlanJson["lifecycle"],
+    startedAt: number,
+  ): void {
     const durationMs = Date.now() - startedAt
-    this.ports.observations.count("container.started")
+    this.ports.observations.count(observation)
     this.emitLifecycle({
       event: "container.started",
       runtimeGeneration: this.generationValue,
-      result: "succeeded",
+      result: lifecycle.result,
       durationMs,
-      reasonCode: mode,
+      ...(lifecycle.reasonCodePresent ? { reasonCode: lifecycle.reasonCode } : {}),
+    })
+  }
+
+  private emitStartFailure(plan: ConversationRuntimeStartFailurePlanJson, startedAt: number): void {
+    this.emitLifecycle({
+      event: "container.start.failed",
+      runtimeGeneration: this.generationValue,
+      result: plan.lifecycle.result,
+      durationMs: Date.now() - startedAt,
+      ...(plan.lifecycle.reasonCodePresent ? { reasonCode: plan.lifecycle.reasonCode } : {}),
     })
   }
 
@@ -220,96 +281,116 @@ export class ConversationRuntime {
   }
 
   async port(number: number): Promise<ContainerPort> {
-    if (number === 4000) {
-      if (this.ports.network.transport()) return this.rawPort(number)
-      return opencodeViaControl(await this.controlPort())
+    const mode = backend.conversationRuntimePortMode({ number })
+    if (mode.requiresTransportCheck) {
+      const transport = this.ports.network.transport()
+      const plan = backend.conversationRuntimePortPlan({ number, hasTransport: Boolean(transport) })
+      if (plan.mode === "opencode_control") return opencodeViaControl(await this.controlPort())
+      return this.rawPort(plan.port)
     }
-    const base = await this.rawPort(number)
-    if (number !== 4001) return base
+    const plan = backend.conversationRuntimePortPlan({ number, hasTransport: false })
+    const base = await this.rawPort(plan.port)
+    if (!plan.authorize) return base
     const token = await this.ports.authorization.controlToken()
     return this.authorizedControlPort(base, token)
   }
 
   /** Passive access only: callers must hold a warm runtime borrow and cached token. */
   warmControlPort(token: string): ContainerPort {
-    if (!token) throw new Error("warm control authorization unavailable")
-    let base = this.networkPort(4001)
+    const gate = backend.conversationRuntimeWarmTokenGate({ token })
+    if (!gate.ok) throw new Error(gate.error)
+    let base = this.networkPort(RUNTIME.controlPort)
     if (!base) {
       const container = this.ports.binding.get()
-      if (container?.running !== true) throw new Error("warm runtime unavailable")
-      base = container.getTcpPort(4001)
+      const containerGate = backend.conversationRuntimeWarmContainerGate({
+        containerPresent: Boolean(container),
+        containerRunning: container?.running === true,
+      })
+      if (!containerGate.ok || !container) throw new Error(containerGate.error)
+      base = container.getTcpPort(containerGate.port)
     }
     return this.authorizedControlPort(base, token)
   }
 
   private authorizedControlPort(base: ContainerPort, token: string): ContainerPort {
+    const header = backend.conversationRuntimeAuthorizationHeader({ token })
     return {
       fetch: (input, init) => {
-        const request = new Request(input as any, init)
-        request.headers.set("authorization", `Bearer ${token}`)
+        const request = new Request(input, init)
+        request.headers.set(header.name, header.value)
         return base.fetch(request)
       },
     }
   }
 
   private controlPort(): Promise<ContainerPort> {
-    return this.port(4001)
+    return this.port(RUNTIME.controlPort)
   }
 
   private networkPort(number: number): ContainerPort | undefined {
     const transport = this.ports.network.transport()
-    if (transport) return transport(number)
-    const containerURL = this.ports.network.containerURL()
-    if (containerURL) {
-      const host = new URL(containerURL).hostname
-      return {
-        fetch: (input, init) => {
-          const original = input instanceof Request ? input : new Request(input as any, init)
-          const url = new URL(original.url)
-          url.hostname = host
-          url.port = String(number)
-          return fetch(url.toString(), {
-            method: original.method,
-            headers: original.headers,
-            body: original.body,
-            signal: original.signal,
-            redirect: original.redirect,
-          })
-        },
-      }
+    let containerURL: string | undefined
+    if (!transport) containerURL = this.ports.network.containerURL()
+    const plan = backend.conversationRuntimeNetworkPlan({
+      hasTransport: Boolean(transport),
+      containerURL: containerURL ?? "",
+      port: number,
+    })
+    if (plan.kind === "transport") return transport ? transport(plan.port) : undefined
+    if (plan.kind !== "container_url" || !containerURL) return undefined
+    const host = new URL(containerURL).hostname
+    return {
+      fetch: (input, init) => {
+        const original = input instanceof Request ? input : new Request(input, init)
+        const url = new URL(original.url)
+        if (plan.rewriteHost) url.hostname = host
+        if (plan.rewritePort) url.port = String(plan.port)
+        return fetch(url.toString(), networkFetchInit(original, plan.fetchInitFields))
+      },
     }
-    return undefined
   }
 
   private async rawPort(number: number): Promise<ContainerPort> {
     const network = this.networkPort(number)
     if (network) return network
     const container = this.ports.binding.get()
-    if (!container) throw new Error("no container bound")
-    const usedSnapshot = container.running ? false : await this.ports.startup.start()
+    const entry = backend.conversationRuntimeRawPortEntry({
+      containerPresent: Boolean(container),
+      containerRunning: container ? Boolean(container.running) : false,
+    })
+    if (!entry.ok) throw new Error(entry.error)
+    if (!container) throw new Error(entry.error)
+    const usedSnapshot = entry.startContainer ? await this.ports.startup.start() : false
     const port = container.getTcpPort(number)
+    const readiness = backend.conversationRuntimeReadyPlan({ usedSnapshot })
     const ready = async (limit: number): Promise<boolean> => {
       for (let attempt = 0; attempt < limit; attempt++) {
         try {
-          const response = await port.fetch("http://container/health", {
-            signal: AbortSignal.timeout(2000),
+          const response = await port.fetch(readiness.url, {
+            signal: AbortSignal.timeout(readiness.timeoutMs),
           })
           if (response.ok) return true
         } catch {
           // A new process may need time before its local endpoint accepts traffic.
         }
-        await new Promise((resolve) => setTimeout(resolve, 200))
+        await new Promise((resolve) => setTimeout(resolve, readiness.delayMs))
       }
       return false
     }
-    if (await ready(usedSnapshot ? 90 : 300)) return port
-    if (usedSnapshot) {
-      this.ports.observations.snapshotStale()
-      await this.ports.snapshots.clearSnapshot()
-      if (!(await this.stop())) throw new Error("snapshot container stop was not confirmed")
-      await this.ports.startup.start()
-      if (await ready(300)) return port
-    }
-    throw new Error(`container port ${number} did not become ready`)
+    if (await ready(readiness.attempts)) return port
+    if (readiness.snapshotFallback && await this.retrySnapshotPort(ready, readiness.fallbackAttempts)) return port
+    throw new Error(backend.conversationRuntimeNotReadyError({ number }))
+  }
+
+  private async retrySnapshotPort(
+    ready: (limit: number) => Promise<boolean>,
+    fallbackAttempts: number,
+  ): Promise<boolean> {
+    const fallback = backend.conversationRuntimeSnapshotFallbackPlan({})
+    this.ports.observations.snapshotStale()
+    if (fallback.clearSnapshot) await this.ports.snapshots.clearSnapshot()
+    if (fallback.stop && !(await this.stop())) throw new Error(fallback.stopUnconfirmedError)
+    if (fallback.startupStart) await this.ports.startup.start()
+    return ready(fallbackAttempts)
   }
 }

@@ -68,8 +68,8 @@ namespace aboiteau.backend
 //   readiness_container_ready_log
 
 const RD_ONBOARDING_KEY: str = "onboarding"
-const RD_OPENCODE_PORT: f64 = 4000.0
-const RD_CONTROL_PORT: f64 = 4001.0
+pub const RD_OPENCODE_PORT: f64 = 4000.0
+pub const RD_CONTROL_PORT: f64 = 4001.0
 const RD_CONTAINER_START_TIMEOUT_MS: f64 = 1_500_000.0
 const RD_WORKSPACE_RESTORE_TIMEOUT_MS: f64 = 600_000.0
 const RD_STATE_RESTORE_TIMEOUT_MS: f64 = 60_000.0
@@ -85,7 +85,7 @@ const RD_ERROR_UPGRADE_PENDING: str = "runtime upgrade is pending; an operator m
 const RD_ERROR_UPGRADE_OWNER: str = "runtime upgrade intent belongs to another conversation"
 const RD_ERROR_UPGRADE_IMAGE: str = "configured evented image does not match the pending upgrade"
 const RD_ERROR_INTERNET_UPGRADE: str = "Internet policy changed during upgrade. Restart the workspace before resuming."
-const RD_ERROR_NO_CONTAINER: str = "no container bound"
+pub const RD_ERROR_NO_CONTAINER: str = "no container bound"
 const RD_ERROR_SETTINGS_CAPTURE: str = "settings changed but checkpoint failed; keeping the current container"
 const RD_ERROR_SETTINGS_STOP: str = "container stop was not confirmed; keeping the current runtime"
 const RD_ERROR_SETTINGS_LEASE: str = "container lease release is pending; keeping restart blocked"
