@@ -1,0 +1,785 @@
+namespace aboiteau.backend
+
+// Pure conversation-side lease intent/retry/acknowledgement policy from
+// src/conversation/lease.ts (distinct from blood/backend/leases.blood and
+// lease_state.blood).
+//
+// Durable intent transitions (ensureHeld/renew/releaseAfterStop/releaseUnused/
+// maintain gates), release-retry records, acquire/release request payloads and
+// timing, failure/success effects (ordered persist/clear/count/telemetry/throw
+// descriptors), acknowledgement response validation and status error decisions
+// live here. Reuses lease_state.blood for record validation. Storage
+// transactions, Settings fetch, AbortSignal timeouts, job schedule/cancel,
+// advisory counters, telemetry emission, withSpan, clocks (Date.now), the
+// serialization queue and orchestration stay in TypeScript.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   conversation_lease_constants
+//     {} -> {key,ttlMs,renewMs,retryMs,requestTimeoutMs,acquireUrl,releaseUrl,
+//            acquireSpan}
+//   conversation_lease_status
+//     {"present":bool,"value":any}
+//     -> {"kind":"absent"} | {"kind":"ok"}
+//        | {"kind":"unreadable","error":"container lease state is unreadable"}
+//   conversation_lease_ensure_held
+//     {"record":record|null,"enabled":bool}
+//     -> {"action":"return"}
+//        | {"action":"release-disabled","record":record}
+//        | {"action":"release-enabled","record":record,
+//           "failureError":"container lease authority unavailable"}
+//        | {"action":"current"}
+//   conversation_lease_disabled_release
+//     {"record":record,"confirmedStopped":bool}
+//     -> {"action":"return"} | {"action":"release","record":record}
+//   conversation_lease_current
+//     {"current":record|null}
+//     -> {"action":"acquire","source":"ensureHeld"}
+//        | {"action":"expiry","acknowledgedUntil":number}
+//   conversation_lease_expiry
+//     {"acknowledgedUntil":number,"now":number}
+//     -> {"action":"return"} | {"action":"acquire","source":"ensureHeld"}
+//   conversation_lease_renew
+//     {"record":record|null}
+//     -> {"action":"return"} | {"action":"released","record":record}
+//        | {"action":"acquire","source":"renew"}
+//   conversation_lease_maintain
+//     {"record":record|null}
+//     -> {"action":"return"} | {"action":"released","record":record}
+//        | {"action":"acquire","source":"maintain"}
+//   conversation_lease_released_branch
+//     {"record":record,"confirmedStopped":bool}
+//     -> {"action":"stopped-unconfirmed","effects":[Effect]}
+//        | {"action":"release","record":record}
+//   conversation_lease_release_pending
+//     {"record":record,"confirmedStopped":bool}
+//     -> {"action":"stopped-unconfirmed","effects":[Effect],"result":false}
+//        | {"action":"unchecked"}
+//   conversation_lease_stop_gate
+//     {"existing":record|null,"enabled":bool}
+//     -> {"action":"return","result":true} | {"action":"check-stopped"}
+//   conversation_lease_stop_decision
+//     {"confirmedStopped":bool}
+//     -> {"action":"return","result":false} | {"action":"proceed"}
+//   conversation_lease_release_unused_gate
+//     {"existing":record|null}
+//     -> {"action":"return","result":true} | {"action":"proceed"}
+//   conversation_lease_release_start
+//     {"now":number}
+//     -> {"action":"persist","record":record,"effects":[Effect]}
+//   conversation_lease_release_unchecked
+//     {"record":record,"id":str,"now"?:number}
+//     -> {"action":"need-clock"}
+//        | {"action":"persist-fetch","record":record,"effects":[Effect],
+//           "request":Request}
+//   conversation_lease_acknowledges
+//     {"parsed":bool,"body":any} -> true | false
+//   conversation_lease_acquire_start
+//     {"id":str,"now":number}
+//     -> {"action":"persist-fetch","record":record,"effects":[Effect],
+//         "request":Request}
+//   conversation_lease_acquire_outcome
+//     {"pending":record,"status":number,"ok":bool,"ack":bool}
+//     -> {"action":"capacity"|"unavailable"|"acknowledged","effects":[Effect]}
+//   conversation_lease_release_outcome
+//     {"pending":record,"ok":bool,"ack":bool}
+//     -> {"action":"failed","effects":[Effect],"result":false}
+//        | {"action":"released","effects":[Effect],"result":true}
+//
+// Effects execute in array order:
+//   {"kind":"persist","record":record,"reason":str,"delayMs":number}
+//   {"kind":"persist","record":record,"reason":str,"at":number}
+//   {"kind":"clear"}
+//   {"kind":"count","name":"capacity.rejected"}
+//   {"kind":"telemetry","event":str,"result":str,"reasonCode"?:str}
+//   {"kind":"throw","message":str}
+// An explicit undefined record property crosses as
+// {"__aboiteauUndefined__":true} so TypeScript can restore it in place.
+
+const CL_KEY: str = "containerLease"
+const CL_TTL_MS: f64 = 600_000.0
+const CL_RENEW_MS: f64 = 300_000.0
+const CL_RETRY_MS: f64 = 30_000.0
+const CL_REQUEST_TIMEOUT_MS: f64 = 10_000.0
+const CL_ACQUIRE_URL: str = "https://settings/leases/acquire"
+const CL_RELEASE_URL: str = "https://settings/leases/release"
+const CL_ACQUIRE_SPAN: str = "conversation.lease.acquire"
+const CL_STATUS_UNREADABLE: str = "container lease state is unreadable"
+const CL_AUTHORITY_UNAVAILABLE: str = "container lease authority unavailable"
+const CL_CAPACITY_ERROR: str = "container capacity reached"
+const CL_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn cl_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn cl_num_json(value: f64) -> str {
+    js_number_to_string(value)
+}
+
+priv fn cl_str_json(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn cl_num_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn cl_undefined_value() -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push(CL_UNDEFINED_KEY.clone())
+    values.push(.Bool { value: true })
+    .Object { keys, values }
+}
+
+priv fn cl_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn cl_string(document: std.json.Value, key: str) -> Option<str> {
+    match cl_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cl_bool(document: std.json.Value, key: str) -> Option<bool> {
+    match cl_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn cl_number(document: std.json.Value, key: str) -> Option<f64> {
+    match cl_field(document, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+priv fn cl_finite_number(document: std.json.Value, key: str) -> Option<f64> {
+    match cl_number(document, key) {
+        .Some(value) => if std.f64.is_finite(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Read a record-or-null field: absent/null become .Null; non-object refuses.
+priv fn cl_record_option(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    match cl_field(document, key) {
+        .None => .Some(.Null),
+        .Some(.Null) => .Some(.Null),
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+    }
+}
+
+/// Read a required record object.
+priv fn cl_record_required(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    match cl_field(document, key) {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn cl_desired(record: std.json.Value) -> Option<str> {
+    if !record.is_object() { return .None }
+    cl_string(record, "desired")
+}
+
+/// JS assignment to an own string key: existing keys keep their position.
+priv fn cl_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+/// JS object spread into an ordered key/value list.
+priv fn cl_spread_into(source: std.json.Value, mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                cl_set_field(mut keys, mut values, source_keys[i].clone(), source_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn cl_encode_value(document: std.json.Value) -> str {
+    match document {
+        .Null => "null",
+        .Bool { value } => cl_bool_json(value),
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { js_number_to_string(n) } else { "null" },
+            .None => "null",
+        },
+        .Str { value } => cl_str_json(value),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(cl_encode_value(items[i].clone()))
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out: str = "{"
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if i > 0 { out.push(",") }
+                out.push(cl_str_json(keys[i].clone()))
+                out.push(":")
+                out.push(cl_encode_value(values[i].clone()))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+/// Spread a record and assign status=pending plus an errorCode.
+priv fn cl_retry_record_text(record: std.json.Value, error_code: str) -> Option<str> {
+    if !record.is_object() { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cl_spread_into(record, mut keys, mut values)
+    cl_set_field(mut keys, mut values, "status", .Str { value: "pending" })
+    cl_set_field(mut keys, mut values, "errorCode", .Str { value: error_code.clone() })
+    .Some(cl_encode_value(.Object { keys, values }))
+}
+
+/// Spread a record and assign an errorCode while keeping existing key order.
+priv fn cl_error_record_text(record: std.json.Value, error_code: str) -> Option<str> {
+    if !record.is_object() { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cl_spread_into(record, mut keys, mut values)
+    cl_set_field(mut keys, mut values, "errorCode", .Str { value: error_code.clone() })
+    .Some(cl_encode_value(.Object { keys, values }))
+}
+
+/// Release-pending spread: fixed intent fields, requestStartedAt fallback and
+/// an explicit undefined errorCode (cleared, not merely absent).
+priv fn cl_release_pending_record_text(record: std.json.Value, started: f64) -> Option<str> {
+    if !record.is_object() { return .None }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    cl_spread_into(record, mut keys, mut values)
+    cl_set_field(mut keys, mut values, "version", cl_num_value(1.0))
+    cl_set_field(mut keys, mut values, "desired", .Str { value: "released" })
+    cl_set_field(mut keys, mut values, "status", .Str { value: "pending" })
+    cl_set_field(mut keys, mut values, "requestStartedAt", cl_num_value(started))
+    cl_set_field(mut keys, mut values, "errorCode", cl_undefined_value())
+    .Some(cl_encode_value(.Object { keys, values }))
+}
+
+// ---------------------------------------------------------------------------
+// Effect descriptors
+
+priv fn cl_persist_delay_effect(record_json: str, reason: str) -> str {
+    "{\"kind\":\"persist\",\"record\":${record_json},\"reason\":${cl_str_json(reason)},\"delayMs\":${cl_num_json(CL_RETRY_MS)}}"
+}
+
+priv fn cl_persist_at_effect(record_json: str, reason: str, at: f64) -> str {
+    "{\"kind\":\"persist\",\"record\":${record_json},\"reason\":${cl_str_json(reason)},\"at\":${cl_num_json(at)}}"
+}
+
+priv fn cl_clear_effect() -> str {
+    "{\"kind\":\"clear\"}"
+}
+
+priv fn cl_count_effect(name: str) -> str {
+    "{\"kind\":\"count\",\"name\":${cl_str_json(name)}}"
+}
+
+priv fn cl_telemetry_effect(event: str, result: str, reason_code: Option<str>) -> str {
+    let out = "{\"kind\":\"telemetry\",\"event\":${cl_str_json(event)},\"result\":${cl_str_json(result)}"
+    match reason_code {
+        .Some(code) => {
+            out.push(",\"reasonCode\":")
+            out.push(cl_str_json(code))
+        },
+        .None => {}
+    }
+    out.push("}")
+    out
+}
+
+priv fn cl_throw_effect(message: str) -> str {
+    "{\"kind\":\"throw\",\"message\":${cl_str_json(message)}}"
+}
+
+// ---------------------------------------------------------------------------
+// Constants and status
+
+pub fn conversation_lease_constants_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    .Some("{\"key\":\"containerLease\",\"ttlMs\":600000,\"renewMs\":300000,\"retryMs\":30000,\"requestTimeoutMs\":10000,\"acquireUrl\":\"https://settings/leases/acquire\",\"releaseUrl\":\"https://settings/leases/release\",\"acquireSpan\":\"conversation.lease.acquire\"}")
+}
+
+pub fn conversation_lease_status_text(root: std.json.Cursor, present: bool) -> str {
+    if !present { return "{\"kind\":\"absent\"}" }
+    let valid = match cursor_field(root, "value") {
+        .Some(value) => is_lease_record_cursor(value),
+        .None => false,
+    }
+    if valid { return "{\"kind\":\"ok\"}" }
+    "{\"kind\":\"unreadable\",\"error\":${cl_str_json(CL_STATUS_UNREADABLE)}}"
+}
+
+// ---------------------------------------------------------------------------
+// ensureHeld / renew / maintain decisions
+
+pub fn conversation_lease_ensure_held_value(document: std.json.Value) -> Option<str> {
+    let enabled = match cl_bool(document, "enabled") { .Some(v) => v, .None => { return .None } }
+    let record = match cl_record_option(document, "record") { .Some(v) => v, .None => { return .None } }
+    let has_record = record.is_object()
+    if !enabled && !has_record { return .Some("{\"action\":\"return\"}") }
+    let released = cl_desired(record) == .Some("released")
+    if !enabled && released {
+        return .Some("{\"action\":\"release-disabled\",\"record\":${cl_encode_value(record)}}")
+    }
+    if released {
+        let encoded = cl_encode_value(record)
+        return .Some("{\"action\":\"release-enabled\",\"record\":${encoded},\"failureError\":${cl_str_json(CL_AUTHORITY_UNAVAILABLE)}}")
+    }
+    .Some("{\"action\":\"current\"}")
+}
+
+pub fn conversation_lease_disabled_release_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_required(document, "record") { .Some(v) => v, .None => { return .None } }
+    let stopped = match cl_bool(document, "confirmedStopped") { .Some(v) => v, .None => { return .None } }
+    if !stopped { return .Some("{\"action\":\"return\"}") }
+    .Some("{\"action\":\"release\",\"record\":${cl_encode_value(record)}}")
+}
+
+pub fn conversation_lease_current_value(document: std.json.Value) -> Option<str> {
+    let current = match cl_record_option(document, "current") { .Some(v) => v, .None => { return .None } }
+    let held_acknowledged = current.is_object() &&
+        cl_desired(current) == .Some("held") &&
+        cl_string(current, "status") == .Some("acknowledged")
+    if held_acknowledged {
+        match cl_number(current, "acknowledgedUntil") {
+            .Some(until) => if std.f64.is_finite(until) {
+                return .Some("{\"action\":\"expiry\",\"acknowledgedUntil\":${cl_num_json(until)}}")
+            },
+            .None => {}
+        }
+    }
+    .Some("{\"action\":\"acquire\",\"source\":\"ensureHeld\"}")
+}
+
+pub fn conversation_lease_expiry_value(document: std.json.Value) -> Option<str> {
+    let until = match cl_finite_number(document, "acknowledgedUntil") { .Some(v) => v, .None => { return .None } }
+    let now = match cl_finite_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    if until > now { return .Some("{\"action\":\"return\"}") }
+    .Some("{\"action\":\"acquire\",\"source\":\"ensureHeld\"}")
+}
+
+pub fn conversation_lease_renew_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_option(document, "record") { .Some(v) => v, .None => { return .None } }
+    if !record.is_object() { return .Some("{\"action\":\"return\"}") }
+    if cl_desired(record) == .Some("released") {
+        return .Some("{\"action\":\"released\",\"record\":${cl_encode_value(record)}}")
+    }
+    .Some("{\"action\":\"acquire\",\"source\":\"renew\"}")
+}
+
+pub fn conversation_lease_maintain_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_option(document, "record") { .Some(v) => v, .None => { return .None } }
+    if !record.is_object() { return .Some("{\"action\":\"return\"}") }
+    if cl_desired(record) == .Some("released") {
+        return .Some("{\"action\":\"released\",\"record\":${cl_encode_value(record)}}")
+    }
+    if cl_desired(record) == .Some("held") {
+        return .Some("{\"action\":\"acquire\",\"source\":\"maintain\"}")
+    }
+    .Some("{\"action\":\"return\"}")
+}
+
+priv fn cl_stopped_unconfirmed_effects(record: std.json.Value) -> Option<str> {
+    let retry = match cl_retry_record_text(record, "stopped_unconfirmed") { .Some(v) => v, .None => { return .None } }
+    let persist = cl_persist_delay_effect(retry, "lease-release-retry")
+    let telemetry = cl_telemetry_effect("lease.failed", "failed", .Some("stopped_unconfirmed"))
+    .Some("[${persist},${telemetry}]")
+}
+
+pub fn conversation_lease_released_branch_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_required(document, "record") { .Some(v) => v, .None => { return .None } }
+    let stopped = match cl_bool(document, "confirmedStopped") { .Some(v) => v, .None => { return .None } }
+    if !stopped {
+        let effects = match cl_stopped_unconfirmed_effects(record) { .Some(v) => v, .None => { return .None } }
+        return .Some("{\"action\":\"stopped-unconfirmed\",\"effects\":${effects}}")
+    }
+    .Some("{\"action\":\"release\",\"record\":${cl_encode_value(record)}}")
+}
+
+pub fn conversation_lease_release_pending_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_required(document, "record") { .Some(v) => v, .None => { return .None } }
+    let stopped = match cl_bool(document, "confirmedStopped") { .Some(v) => v, .None => { return .None } }
+    if !stopped {
+        let effects = match cl_stopped_unconfirmed_effects(record) { .Some(v) => v, .None => { return .None } }
+        return .Some("{\"action\":\"stopped-unconfirmed\",\"effects\":${effects},\"result\":false}")
+    }
+    .Some("{\"action\":\"unchecked\"}")
+}
+
+pub fn conversation_lease_stop_gate_value(document: std.json.Value) -> Option<str> {
+    let existing = match cl_record_option(document, "existing") { .Some(v) => v, .None => { return .None } }
+    let enabled = match cl_bool(document, "enabled") { .Some(v) => v, .None => { return .None } }
+    if !enabled && !existing.is_object() {
+        return .Some("{\"action\":\"return\",\"result\":true}")
+    }
+    .Some("{\"action\":\"check-stopped\"}")
+}
+
+pub fn conversation_lease_stop_decision_value(document: std.json.Value) -> Option<str> {
+    let stopped = match cl_bool(document, "confirmedStopped") { .Some(v) => v, .None => { return .None } }
+    if !stopped { return .Some("{\"action\":\"return\",\"result\":false}") }
+    .Some("{\"action\":\"proceed\"}")
+}
+
+pub fn conversation_lease_release_unused_gate_value(document: std.json.Value) -> Option<str> {
+    let existing = match cl_record_option(document, "existing") { .Some(v) => v, .None => { return .None } }
+    if !existing.is_object() {
+        return .Some("{\"action\":\"return\",\"result\":true}")
+    }
+    .Some("{\"action\":\"proceed\"}")
+}
+
+pub fn conversation_lease_release_start_value(document: std.json.Value) -> Option<str> {
+    let now = match cl_finite_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let record = "{\"version\":1,\"desired\":\"released\",\"status\":\"pending\",\"requestStartedAt\":${cl_num_json(now)}}"
+    let persist = cl_persist_delay_effect(record, "lease-release-retry")
+    .Some("{\"action\":\"persist\",\"record\":${record},\"effects\":[${persist}]}")
+}
+
+pub fn conversation_lease_release_unchecked_value(document: std.json.Value) -> Option<str> {
+    let record = match cl_record_required(document, "record") { .Some(v) => v, .None => { return .None } }
+    let id = match cl_string(document, "id") { .Some(v) => v, .None => { return .None } }
+    let started_value = cl_number(record, "requestStartedAt")
+    let needs_clock = match started_value {
+        .Some(value) => value == 0.0,
+        .None => true,
+    }
+    let started = if needs_clock {
+        match cl_field(document, "now") {
+            .None => { return .Some("{\"action\":\"need-clock\"}") },
+            .Some(.Number { value: number }) => match number_as_f64(number) {
+                .Some(now) => if std.f64.is_finite(now) { now } else { return .None },
+                .None => { return .None },
+            },
+            .Some(_) => { return .None },
+        }
+    } else {
+        match started_value { .Some(value) => value, .None => 0.0 }
+    }
+    let pending = match cl_release_pending_record_text(record, started) { .Some(v) => v, .None => { return .None } }
+    let persist = cl_persist_delay_effect(pending, "lease-release-retry")
+    let request = "{\"url\":${cl_str_json(CL_RELEASE_URL)},\"method\":\"POST\",\"body\":{\"id\":${cl_str_json(id)}},\"timeoutMs\":${cl_num_json(CL_REQUEST_TIMEOUT_MS)}}"
+    .Some("{\"action\":\"persist-fetch\",\"record\":${pending},\"effects\":[${persist}],\"request\":${request}}")
+}
+
+pub fn conversation_lease_acknowledges_value(document: std.json.Value) -> Option<bool> {
+    let parsed = match cl_bool(document, "parsed") { .Some(v) => v, .None => { return .None } }
+    if !parsed { return .Some(false) }
+    let body = match cl_field(document, "body") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if !body.is_object() { return .Some(false) }
+    match cl_field(body, "ok") {
+        .Some(.Bool { value: true }) => .Some(true),
+        _ => .Some(false),
+    }
+}
+
+pub fn conversation_lease_acquire_start_value(document: std.json.Value) -> Option<str> {
+    let id = match cl_string(document, "id") { .Some(v) => v, .None => { return .None } }
+    let now = match cl_finite_number(document, "now") { .Some(v) => v, .None => { return .None } }
+    let pending = "{\"version\":1,\"desired\":\"held\",\"status\":\"pending\",\"requestStartedAt\":${cl_num_json(now)}}"
+    let persist = cl_persist_delay_effect(pending, "lease-renew-retry")
+    let request = "{\"url\":${cl_str_json(CL_ACQUIRE_URL)},\"method\":\"POST\",\"body\":{\"id\":${cl_str_json(id)},\"ttlMs\":${cl_num_json(CL_TTL_MS)}},\"timeoutMs\":${cl_num_json(CL_REQUEST_TIMEOUT_MS)}}"
+    .Some("{\"action\":\"persist-fetch\",\"record\":${pending},\"effects\":[${persist}],\"request\":${request}}")
+}
+
+pub fn conversation_lease_acquire_outcome_value(document: std.json.Value) -> Option<str> {
+    let pending = match cl_record_required(document, "pending") { .Some(v) => v, .None => { return .None } }
+    let status = match cl_finite_number(document, "status") { .Some(v) => v, .None => { return .None } }
+    let ok = match cl_bool(document, "ok") { .Some(v) => v, .None => { return .None } }
+    let ack = match cl_bool(document, "ack") { .Some(v) => v, .None => { return .None } }
+    if status == 429.0 {
+        let record = match cl_error_record_text(pending, "capacity") { .Some(v) => v, .None => { return .None } }
+        let persist = cl_persist_delay_effect(record, "lease-renew-retry")
+        let count = cl_count_effect("capacity.rejected")
+        let telemetry = cl_telemetry_effect("lease.failed", "failed", .Some("capacity"))
+        let failure = cl_throw_effect(CL_CAPACITY_ERROR)
+        return .Some("{\"action\":\"capacity\",\"effects\":[${persist},${count},${telemetry},${failure}]}")
+    }
+    if !ok || !ack {
+        let record = match cl_error_record_text(pending, "authority_unavailable") { .Some(v) => v, .None => { return .None } }
+        let persist = cl_persist_delay_effect(record, "lease-renew-retry")
+        let telemetry = cl_telemetry_effect("lease.failed", "failed", .Some("authority_unavailable"))
+        let failure = cl_throw_effect(CL_AUTHORITY_UNAVAILABLE)
+        return .Some("{\"action\":\"unavailable\",\"effects\":[${persist},${telemetry},${failure}]}")
+    }
+    let started = match cl_number(pending, "requestStartedAt") { .Some(v) => v, .None => { return .None } }
+    let until = started + CL_TTL_MS
+    let schedule_at = started + CL_RENEW_MS
+    let acknowledged = "{\"version\":1,\"desired\":\"held\",\"status\":\"acknowledged\",\"requestStartedAt\":${cl_num_json(started)},\"acknowledgedUntil\":${cl_num_json(until)}}"
+    let persist = cl_persist_at_effect(acknowledged, "lease-renew", schedule_at)
+    let telemetry = cl_telemetry_effect("lease.renewed", "renewed", .Some("acquire_or_refresh"))
+    .Some("{\"action\":\"acknowledged\",\"effects\":[${persist},${telemetry}]}")
+}
+
+pub fn conversation_lease_release_outcome_value(document: std.json.Value) -> Option<str> {
+    let pending = match cl_record_required(document, "pending") { .Some(v) => v, .None => { return .None } }
+    let ok = match cl_bool(document, "ok") { .Some(v) => v, .None => { return .None } }
+    let ack = match cl_bool(document, "ack") { .Some(v) => v, .None => { return .None } }
+    if !ok || !ack {
+        let record = match cl_error_record_text(pending, "authority_unavailable") { .Some(v) => v, .None => { return .None } }
+        let persist = cl_persist_delay_effect(record, "lease-release-retry")
+        let telemetry = cl_telemetry_effect("lease.failed", "failed", .Some("authority_unavailable"))
+        return .Some("{\"action\":\"failed\",\"effects\":[${persist},${telemetry}],\"result\":false}")
+    }
+    let clear = cl_clear_effect()
+    let telemetry = cl_telemetry_effect("lease.released", "released", .None)
+    .Some("{\"action\":\"released\",\"effects\":[${clear},${telemetry}],\"result\":true}")
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn cl_write_result(result: Option<str>, mut out: [u8]) -> i32 {
+    match result {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+pub fn conversation_lease_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_constants_value(document), mut out)
+}
+
+@export("conversation_lease_constants")
+pub fn wasm_conversation_lease_constants(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_constants_abi(input, mut out)
+}
+
+pub fn conversation_lease_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let root = std.json.Cursor.new(input)
+    if (root.kind() ?? .Null) != .Object { return -2 }
+    let present = match cursor_bool(root, "present") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(conversation_lease_status_text(root, present), mut out)
+}
+
+@export("conversation_lease_status")
+pub fn wasm_conversation_lease_status(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_status_abi(input, mut out)
+}
+
+pub fn conversation_lease_ensure_held_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_ensure_held_value(document), mut out)
+}
+
+@export("conversation_lease_ensure_held")
+pub fn wasm_conversation_lease_ensure_held(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_ensure_held_abi(input, mut out)
+}
+
+pub fn conversation_lease_disabled_release_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_disabled_release_value(document), mut out)
+}
+
+@export("conversation_lease_disabled_release")
+pub fn wasm_conversation_lease_disabled_release(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_disabled_release_abi(input, mut out)
+}
+
+pub fn conversation_lease_current_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_current_value(document), mut out)
+}
+
+@export("conversation_lease_current")
+pub fn wasm_conversation_lease_current(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_current_abi(input, mut out)
+}
+
+pub fn conversation_lease_expiry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_expiry_value(document), mut out)
+}
+
+@export("conversation_lease_expiry")
+pub fn wasm_conversation_lease_expiry(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_expiry_abi(input, mut out)
+}
+
+pub fn conversation_lease_renew_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_renew_value(document), mut out)
+}
+
+@export("conversation_lease_renew")
+pub fn wasm_conversation_lease_renew(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_renew_abi(input, mut out)
+}
+
+pub fn conversation_lease_maintain_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_maintain_value(document), mut out)
+}
+
+@export("conversation_lease_maintain")
+pub fn wasm_conversation_lease_maintain(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_maintain_abi(input, mut out)
+}
+
+pub fn conversation_lease_released_branch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_released_branch_value(document), mut out)
+}
+
+@export("conversation_lease_released_branch")
+pub fn wasm_conversation_lease_released_branch(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_released_branch_abi(input, mut out)
+}
+
+pub fn conversation_lease_release_pending_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_release_pending_value(document), mut out)
+}
+
+@export("conversation_lease_release_pending")
+pub fn wasm_conversation_lease_release_pending(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_release_pending_abi(input, mut out)
+}
+
+pub fn conversation_lease_stop_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_stop_gate_value(document), mut out)
+}
+
+@export("conversation_lease_stop_gate")
+pub fn wasm_conversation_lease_stop_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_stop_gate_abi(input, mut out)
+}
+
+pub fn conversation_lease_stop_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_stop_decision_value(document), mut out)
+}
+
+@export("conversation_lease_stop_decision")
+pub fn wasm_conversation_lease_stop_decision(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_stop_decision_abi(input, mut out)
+}
+
+pub fn conversation_lease_release_unused_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_release_unused_gate_value(document), mut out)
+}
+
+@export("conversation_lease_release_unused_gate")
+pub fn wasm_conversation_lease_release_unused_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_release_unused_gate_abi(input, mut out)
+}
+
+pub fn conversation_lease_release_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_release_start_value(document), mut out)
+}
+
+@export("conversation_lease_release_start")
+pub fn wasm_conversation_lease_release_start(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_release_start_abi(input, mut out)
+}
+
+pub fn conversation_lease_release_unchecked_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_release_unchecked_value(document), mut out)
+}
+
+@export("conversation_lease_release_unchecked")
+pub fn wasm_conversation_lease_release_unchecked(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_release_unchecked_abi(input, mut out)
+}
+
+pub fn conversation_lease_acknowledges_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let result = match conversation_lease_acknowledges_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(cl_bool_json(result), mut out)
+}
+
+@export("conversation_lease_acknowledges")
+pub fn wasm_conversation_lease_acknowledges(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_acknowledges_abi(input, mut out)
+}
+
+pub fn conversation_lease_acquire_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_acquire_start_value(document), mut out)
+}
+
+@export("conversation_lease_acquire_start")
+pub fn wasm_conversation_lease_acquire_start(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_acquire_start_abi(input, mut out)
+}
+
+pub fn conversation_lease_acquire_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_acquire_outcome_value(document), mut out)
+}
+
+@export("conversation_lease_acquire_outcome")
+pub fn wasm_conversation_lease_acquire_outcome(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_acquire_outcome_abi(input, mut out)
+}
+
+pub fn conversation_lease_release_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    cl_write_result(conversation_lease_release_outcome_value(document), mut out)
+}
+
+@export("conversation_lease_release_outcome")
+pub fn wasm_conversation_lease_release_outcome(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_release_outcome_abi(input, mut out)
+}

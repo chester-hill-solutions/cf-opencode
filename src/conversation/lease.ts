@@ -1,11 +1,15 @@
 import { traceId, withSpan } from "../telemetry"
 import { emitConversationTelemetry, type ConversationTelemetryEventName, type ConversationTelemetryResult } from "./telemetry"
-import { isConversationLeaseRecord, type ConversationLeaseRecord } from "./lease-state"
+import { backend } from "../blood/backend"
+import type {
+  ConversationLeaseAcquireSource,
+  ConversationLeaseEffectJson,
+  ConversationLeasePersistEffectJson,
+  ConversationLeaseRecordJson,
+  ConversationLeaseReleaseUncheckedJson,
+} from "../blood/api-conversation-lease"
+import type { ConversationLeaseRecord } from "./lease-state"
 export type { ConversationLeaseRecord } from "./lease-state"
-
-const LEASE_TTL_MS = 10 * 60_000
-const LEASE_RENEW_MS = LEASE_TTL_MS / 2
-const LEASE_RETRY_MS = 30_000
 
 export interface LeaseSettingsPort {
   fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>
@@ -25,6 +29,8 @@ export interface ConversationLeaseOptions {
   }
   count?(name: "capacity.rejected"): Promise<void>
 }
+
+const { key: LEASE_KEY } = backend.conversationLeaseConstants()
 
 /** Conversation-side intent and retry layer; Settings remains lease authority. */
 export class ConversationLease {
@@ -52,62 +58,57 @@ export class ConversationLease {
   }
 
   async status(): Promise<ConversationLeaseRecord | undefined> {
-    const value = await this.options.storage.get<unknown>("containerLease")
-    if (value === undefined) return undefined
-    if (!isConversationLeaseRecord(value)) throw new Error("container lease state is unreadable")
-    return value
+    const value = await this.options.storage.get<unknown>(LEASE_KEY)
+    const plan = backend.conversationLeaseStatus({ present: value !== undefined, value: value ?? null })
+    if (plan.kind === "absent") return undefined
+    if (plan.kind === "ok") return value as ConversationLeaseRecord
+    throw new Error(plan.error)
   }
 
   ensureHeld(): Promise<void> {
     return this.serialize(async () => {
       const record = await this.status()
       const enabled = this.options.identity.enabled()
-      if (!enabled && !record) return
-      if (!enabled && record?.desired === "released") {
-        if (this.options.identity.confirmedStopped()) await this.releasePending(record)
+      const plan = backend.conversationLeaseEnsureHeld({ record: record ?? null, enabled })
+      if (plan.action === "return") return
+      if (plan.action === "release-disabled") {
+        const confirmed = this.options.identity.confirmedStopped()
+        const gate = backend.conversationLeaseDisabledRelease({ record: plan.record, confirmedStopped: confirmed })
+        if (gate.action === "release") await this.releasePending(plan.record)
         return
       }
-      if (record?.desired === "released") {
-        if (!(await this.releasePending(record))) throw new Error("container lease authority unavailable")
-        if (!enabled) return
+      if (plan.action === "release-enabled") {
+        if (!(await this.releasePending(plan.record))) throw new Error(plan.failureError)
       }
       const current = await this.status()
-      if (current?.desired === "held" && current.status === "acknowledged" &&
-        current.acknowledgedUntil !== undefined && current.acknowledgedUntil > Date.now()) return
-      await this.acquire("ensureHeld")
+      const currentPlan = backend.conversationLeaseCurrent({ current: current ?? null })
+      if (currentPlan.action === "expiry") {
+        const expiry = backend.conversationLeaseExpiry({ acknowledgedUntil: currentPlan.acknowledgedUntil, now: Date.now() })
+        if (expiry.action === "return") return
+        await this.acquire(expiry.source)
+        return
+      }
+      await this.acquire(currentPlan.source)
     })
   }
 
   renew(): Promise<void> {
-    return this.serialize(async () => {
-      const record = await this.status()
-      if (!record) return
-      if (record.desired === "released") {
-        if (!this.options.identity.confirmedStopped()) {
-          await this.persistIntent({ ...record, status: "pending", errorCode: "stopped_unconfirmed" }, "lease-release-retry")
-          this.emitTelemetry("lease.failed", "failed", "stopped_unconfirmed")
-          return
-        }
-        await this.releasePending(record)
-        return
-      }
-      await this.acquire("renew")
-    })
+    return this.serialize(() => this.renewOrMaintain("renew"))
   }
 
   releaseAfterStop(): Promise<boolean> {
     return this.serialize(async () => {
       const existing = await this.status()
-      if (!this.options.identity.enabled() && !existing) return true
-      if (!this.options.identity.confirmedStopped()) return false
-      const record: ConversationLeaseRecord = {
-        version: 1,
-        desired: "released",
-        status: "pending",
-        requestStartedAt: Date.now(),
-      }
-      await this.persistIntent(record, "lease-release-retry")
-      return this.releasePending(record)
+      const enabled = this.options.identity.enabled()
+      const gate = backend.conversationLeaseStopGate({ existing: existing ?? null, enabled })
+      if (gate.action === "return") return gate.result
+      const decision = backend.conversationLeaseStopDecision({
+        confirmedStopped: this.options.identity.confirmedStopped(),
+      })
+      if (decision.action === "return") return decision.result
+      const start = backend.conversationLeaseReleaseStart({ now: Date.now() })
+      await this.applyEffects(start.effects)
+      return this.releasePending(start.record)
     })
   }
 
@@ -119,149 +120,162 @@ export class ConversationLease {
   releaseUnused(): Promise<boolean> {
     return this.serialize(async () => {
       const existing = await this.status()
-      if (!existing) return true
-      const record: ConversationLeaseRecord = {
-        version: 1,
-        desired: "released",
-        status: "pending",
-        requestStartedAt: Date.now(),
-      }
-      await this.persistIntent(record, "lease-release-retry")
-      return this.releasePendingUnchecked(record)
+      const gate = backend.conversationLeaseReleaseUnusedGate({ existing: existing ?? null })
+      if (gate.action === "return") return gate.result
+      const start = backend.conversationLeaseReleaseStart({ now: Date.now() })
+      await this.applyEffects(start.effects)
+      return this.releasePendingUnchecked(start.record)
     })
   }
 
   /** Retry only durable intent; a missing record never reacquires a lease. */
   maintain(): Promise<void> {
-    return this.serialize(async () => {
-      const record = await this.status()
-      if (!record) return
-      if (record.desired === "released") {
-        if (this.options.identity.confirmedStopped()) await this.releasePending(record)
-        else {
-          await this.persistIntent({ ...record, status: "pending", errorCode: "stopped_unconfirmed" }, "lease-release-retry")
-          this.emitTelemetry("lease.failed", "failed", "stopped_unconfirmed")
-        }
-        return
-      }
-      if (record.desired === "held") await this.acquire("maintain")
-    })
+    return this.serialize(() => this.renewOrMaintain("maintain"))
   }
 
-  private acquire(source: "ensureHeld" | "renew" | "maintain"): Promise<void> {
+  private async renewOrMaintain(kind: "renew" | "maintain"): Promise<void> {
+    const record = await this.status()
+    const plan = kind === "renew"
+      ? backend.conversationLeaseRenew({ record: record ?? null })
+      : backend.conversationLeaseMaintain({ record: record ?? null })
+    if (plan.action === "return") return
+    if (plan.action === "released") {
+      await this.handleReleased(plan.record)
+      return
+    }
+    await this.acquire(plan.source)
+  }
+
+  private acquire(source: ConversationLeaseAcquireSource): Promise<void> {
     return withSpan("conversation.lease.acquire", () => this.acquireOwned(), { conversationID: this.options.identity.id, source })
   }
 
   private async acquireOwned(): Promise<void> {
-    const requestStartedAt = Date.now()
-    const pending: ConversationLeaseRecord = {
-      version: 1,
-      desired: "held",
-      status: "pending",
-      requestStartedAt,
-    }
-    await this.persistIntent(pending, "lease-renew-retry")
+    const start = backend.conversationLeaseAcquireStart({ id: this.options.identity.id, now: Date.now() })
+    const pending = start.record
+    await this.applyEffects(start.effects)
     let response: Response
     try {
-      response = await this.options.settings().fetch("https://settings/leases/acquire", {
-        method: "POST",
-        body: JSON.stringify({ id: this.options.identity.id, ttlMs: LEASE_TTL_MS }),
-        signal: AbortSignal.timeout(10_000),
+      response = await this.options.settings().fetch(start.request.url, {
+        method: start.request.method,
+        body: JSON.stringify(start.request.body),
+        signal: AbortSignal.timeout(start.request.timeoutMs),
       })
     } catch {
-      await this.persistIntent({ ...pending, errorCode: "authority_unavailable" }, "lease-renew-retry")
-      this.emitTelemetry("lease.failed", "failed", "authority_unavailable")
-      throw new Error("container lease authority unavailable")
+      const outcome = backend.conversationLeaseAcquireOutcome({ pending, status: 0, ok: false, ack: false })
+      await this.applyEffects(outcome.effects)
+      return
     }
-    if (response.status === 429) {
-      await this.persistIntent({ ...pending, errorCode: "capacity" }, "lease-renew-retry")
-      try {
-        void this.options.count?.("capacity.rejected").catch(() => {})
-      } catch {
-        // Advisory counters cannot change the authority's rejection.
-      }
-      this.emitTelemetry("lease.failed", "failed", "capacity")
-      throw new Error("container capacity reached")
+    const ok = response.ok
+    const ack = ok ? await this.acknowledges(response) : false
+    const outcome = backend.conversationLeaseAcquireOutcome({ pending, status: response.status, ok, ack })
+    await this.applyEffects(outcome.effects)
+  }
+
+  private async handleReleased(record: ConversationLeaseRecord): Promise<void> {
+    const branch = backend.conversationLeaseReleasedBranch({
+      record,
+      confirmedStopped: this.options.identity.confirmedStopped(),
+    })
+    if (branch.action === "stopped-unconfirmed") {
+      await this.applyEffects(branch.effects)
+      return
     }
-    if (!response.ok || !(await acknowledges(response))) {
-      await this.persistIntent({ ...pending, errorCode: "authority_unavailable" }, "lease-renew-retry")
-      this.emitTelemetry("lease.failed", "failed", "authority_unavailable")
-      throw new Error("container lease authority unavailable")
-    }
-    await this.persistIntent({
-      version: 1,
-      desired: "held",
-      status: "acknowledged",
-      requestStartedAt,
-      acknowledgedUntil: requestStartedAt + LEASE_TTL_MS,
-    }, "lease-renew", requestStartedAt + LEASE_RENEW_MS)
-    this.emitTelemetry("lease.renewed", "renewed", "acquire_or_refresh")
+    await this.releasePending(record)
   }
 
   private async releasePending(record: ConversationLeaseRecord): Promise<boolean> {
-    if (!this.options.identity.confirmedStopped()) {
-      await this.persistIntent({ ...record, status: "pending", errorCode: "stopped_unconfirmed" }, "lease-release-retry")
-      this.emitTelemetry("lease.failed", "failed", "stopped_unconfirmed")
-      return false
+    const plan = backend.conversationLeaseReleasePending({
+      record,
+      confirmedStopped: this.options.identity.confirmedStopped(),
+    })
+    if (plan.action === "stopped-unconfirmed") {
+      await this.applyEffects(plan.effects)
+      return plan.result
     }
     return this.releasePendingUnchecked(record)
   }
 
   /** The Settings release itself; callers decide whether a stop was proven. */
   private async releasePendingUnchecked(record: ConversationLeaseRecord): Promise<boolean> {
-    const pending: ConversationLeaseRecord = {
-      ...record,
-      version: 1,
-      desired: "released",
-      status: "pending",
-      requestStartedAt: record.requestStartedAt || Date.now(),
-      errorCode: undefined,
-    }
-    await this.persistIntent(pending, "lease-release-retry")
+    const plan = this.releaseUncheckedPlan(record)
+    const pending = plan.record
+    await this.applyEffects(plan.effects)
     let response: Response
     try {
-      response = await this.options.settings().fetch("https://settings/leases/release", {
-        method: "POST",
-        body: JSON.stringify({ id: this.options.identity.id }),
-        signal: AbortSignal.timeout(10_000),
+      response = await this.options.settings().fetch(plan.request.url, {
+        method: plan.request.method,
+        body: JSON.stringify(plan.request.body),
+        signal: AbortSignal.timeout(plan.request.timeoutMs),
       })
     } catch {
-      await this.persistIntent({ ...pending, errorCode: "authority_unavailable" }, "lease-release-retry")
-      this.emitTelemetry("lease.failed", "failed", "authority_unavailable")
-      return false
+      const outcome = backend.conversationLeaseReleaseOutcome({ pending, ok: false, ack: false })
+      await this.applyEffects(outcome.effects)
+      return outcome.result
     }
-    if (!response.ok || !(await acknowledges(response))) {
-      await this.persistIntent({ ...pending, errorCode: "authority_unavailable" }, "lease-release-retry")
-      this.emitTelemetry("lease.failed", "failed", "authority_unavailable")
-      return false
-    }
-    await this.options.storage.transaction(async (txn) => {
-      await txn.delete("containerLease")
-      await this.options.jobs.cancel()
-    })
-    this.emitTelemetry("lease.released", "released")
-    return true
+    const ok = response.ok
+    const ack = ok ? await this.acknowledges(response) : false
+    const outcome = backend.conversationLeaseReleaseOutcome({ pending, ok, ack })
+    await this.applyEffects(outcome.effects)
+    return outcome.result
   }
 
-  private async persistIntent(
-    record: ConversationLeaseRecord,
-    reason: string,
-    at = Date.now() + LEASE_RETRY_MS,
-  ): Promise<void> {
+  private releaseUncheckedPlan(record: ConversationLeaseRecord): Exclude<ConversationLeaseReleaseUncheckedJson, { action: "need-clock" }> {
+    const id = this.options.identity.id
+    const first = backend.conversationLeaseReleaseUnchecked({ record, id })
+    if (first.action !== "need-clock") return first
+    const clocked = backend.conversationLeaseReleaseUnchecked({ record, id, now: Date.now() })
+    if (clocked.action === "need-clock") throw new Error("conversation lease release plan requires a clock")
+    return clocked
+  }
+
+  private async acknowledges(response: Response): Promise<boolean> {
+    let parsed = false
+    let body: unknown = null
+    try {
+      body = await response.json()
+      parsed = true
+    } catch {
+      // An unreadable acknowledgement is a failed acknowledgement.
+    }
+    return backend.conversationLeaseAcknowledges({ parsed, body: parsed ? body : null })
+  }
+
+  private applyEffects(effects: readonly ConversationLeaseEffectJson[]): Promise<void> {
+    return effects.reduce(
+      (previous, effect) => previous.then(() => this.applyEffect(effect)),
+      Promise.resolve(),
+    )
+  }
+
+  private async applyEffect(effect: ConversationLeaseEffectJson): Promise<void> {
+    if (effect.kind === "persist") await this.persistEffect(effect)
+    else if (effect.kind === "clear") {
+      await this.options.storage.transaction(async (txn) => {
+        await txn.delete(LEASE_KEY)
+        await this.options.jobs.cancel()
+      })
+    } else if (effect.kind === "count") {
+      try {
+        void this.options.count?.(effect.name).catch(() => {})
+      } catch {
+        // Advisory counters cannot change the authority's rejection.
+      }
+    } else if (effect.kind === "telemetry") {
+      if (effect.event === "lease.renewed") this.emitTelemetry("lease.renewed", effect.result, effect.reasonCode)
+      else if (effect.event === "lease.failed") this.emitTelemetry("lease.failed", effect.result, effect.reasonCode)
+      else this.emitTelemetry("lease.released", effect.result, effect.reasonCode)
+    } else {
+      throw new Error(effect.message)
+    }
+  }
+
+  private async persistEffect(effect: ConversationLeasePersistEffectJson): Promise<void> {
+    const at = "at" in effect ? effect.at : Date.now() + effect.delayMs
+    const record: ConversationLeaseRecordJson = effect.record
     await this.options.storage.transaction(async (txn) => {
-      await txn.put("containerLease", record)
-      await this.options.jobs.schedule(at, reason)
+      await txn.put(LEASE_KEY, record)
+      await this.options.jobs.schedule(at, effect.reason)
     })
   }
-}
-
-async function acknowledges(response: Response): Promise<boolean> {
-  let body: unknown
-  try {
-    body = await response.json()
-  } catch {
-    return false
-  }
-  return Boolean(body && typeof body === "object" && !Array.isArray(body) &&
-    (body as { ok?: unknown }).ok === true)
 }

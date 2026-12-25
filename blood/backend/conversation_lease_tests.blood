@@ -1,0 +1,289 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_lease.blood.
+
+priv fn clt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { conversation_lease_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { conversation_lease_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ensure" { conversation_lease_ensure_held_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "disabled" { conversation_lease_disabled_release_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "current" { conversation_lease_current_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "expiry" { conversation_lease_expiry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "renew" { conversation_lease_renew_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "maintain" { conversation_lease_maintain_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releasedBranch" { conversation_lease_released_branch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releasePending" { conversation_lease_release_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopGate" { conversation_lease_stop_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopDecision" { conversation_lease_stop_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unusedGate" { conversation_lease_release_unused_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseStart" { conversation_lease_release_start_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseUnchecked" { conversation_lease_release_unchecked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "acknowledges" { conversation_lease_acknowledges_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "acquireStart" { conversation_lease_acquire_start_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "acquireOutcome" { conversation_lease_acquire_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseOutcome" { conversation_lease_release_outcome_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn clt_held_pending(extra: str) -> str {
+    "{\"version\":1,\"desired\":\"held\",\"status\":\"pending\",\"requestStartedAt\":100${extra}}"
+}
+
+priv fn clt_held_ack(until: str) -> str {
+    "{\"version\":1,\"desired\":\"held\",\"status\":\"acknowledged\",\"requestStartedAt\":100,\"acknowledgedUntil\":${until}}"
+}
+
+priv fn clt_released(extra: str) -> str {
+    "{\"version\":1,\"desired\":\"released\",\"status\":\"pending\",\"requestStartedAt\":100${extra}}"
+}
+
+test "conversation_lease constants and malformed wrappers" {
+    assert clt_out("constants", r#"{}"#) ==
+        r#"{"key":"containerLease","ttlMs":600000,"renewMs":300000,"retryMs":30000,"requestTimeoutMs":10000,"acquireUrl":"https://settings/leases/acquire","releaseUrl":"https://settings/leases/release","acquireSpan":"conversation.lease.acquire"}"#
+    assert clt_out("constants", r#"{"unused":true}"#) == clt_out("constants", r#"{}"#)
+    assert clt_out("constants", "{") == "REFUSED:-2"
+    assert clt_out("constants", "[]") == "REFUSED:-2"
+    for kind in ["status", "ensure", "disabled", "current", "expiry", "renew", "maintain",
+        "releasedBranch", "releasePending", "stopGate", "stopDecision", "unusedGate",
+        "releaseStart", "releaseUnchecked", "acknowledges", "acquireStart",
+        "acquireOutcome", "releaseOutcome"] {
+        assert clt_out(kind, "{") == "REFUSED:-2"
+        assert clt_out(kind, "[]") == "REFUSED:-2"
+    }
+}
+
+test "conversation_lease status accepts valid records and rejects unreadable state" {
+    assert clt_out("status", r#"{"present":false,"value":null}"#) == r#"{"kind":"absent"}"#
+    let pending = clt_held_pending("")
+    let ack = clt_held_ack("200")
+    let released = clt_released("")
+    assert clt_out("status", "{\"present\":true,\"value\":${pending}}") == r#"{"kind":"ok"}"#
+    assert clt_out("status", "{\"present\":true,\"value\":${ack}}") == r#"{"kind":"ok"}"#
+    assert clt_out("status", "{\"present\":true,\"value\":${released}}") == r#"{"kind":"ok"}"#
+    // Extra fields are tolerated, as the original guard only checks known fields.
+    assert clt_out("status", "{\"present\":true,\"value\":${clt_held_pending(",\"extra\":true")}}") == r#"{"kind":"ok"}"#
+    let unreadable = r#"{"kind":"unreadable","error":"container lease state is unreadable"}"#
+    assert clt_out("status", r#"{"present":true,"value":null}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":[]}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":"x"}"#) == unreadable
+    assert clt_out("status", r#"{"present":true}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"acknowledgedUntil":50}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":2,"desired":"held","status":"pending","requestStartedAt":100}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"other","status":"pending","requestStartedAt":100}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"other","requestStartedAt":100}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":-1}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":null}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":"other"}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":"capacity","acknowledgedUntil":100}}"#) == r#"{"kind":"ok"}"#
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"acknowledgedUntil":99.5}}"#) == unreadable
+    assert clt_out("status", r#"{"present":true,"value":{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":{"__aboiteauNonFiniteNumber__":true}}}"#) == unreadable
+    assert clt_out("status", r#"{"value":null}"#) == "REFUSED:-2"
+    assert clt_out("status", r#"{"present":"false","value":null}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease ensure_held chooses disabled, release and current branches" {
+    let released = clt_released("")
+    let held = clt_held_pending("")
+    assert clt_out("ensure", r#"{"record":null,"enabled":false}"#) == r#"{"action":"return"}"#
+    assert clt_out("ensure", r#"{"record":null,"enabled":true}"#) == r#"{"action":"current"}"#
+    assert clt_out("ensure", "{\"record\":${released},\"enabled\":false}") ==
+        "{\"action\":\"release-disabled\",\"record\":${released}}"
+    assert clt_out("ensure", "{\"record\":${released},\"enabled\":true}") ==
+        "{\"action\":\"release-enabled\",\"record\":${released},\"failureError\":\"container lease authority unavailable\"}"
+    // A disabled identity with a held record still follows the current/acquire path.
+    assert clt_out("ensure", "{\"record\":${held},\"enabled\":false}") == r#"{"action":"current"}"#
+    assert clt_out("ensure", "{\"record\":${held},\"enabled\":true}") == r#"{"action":"current"}"#
+    assert clt_out("ensure", r#"{"record":{"version":1,"desired":"held","status":"pending","requestStartedAt":100},"enabled":true}"#) == r#"{"action":"current"}"#
+    assert clt_out("ensure", r#"{"record":null}"#) == "REFUSED:-2"
+    assert clt_out("ensure", r#"{"record":"x","enabled":true}"#) == "REFUSED:-2"
+    assert clt_out("disabled", r#"{"record":{"version":1,"desired":"released","status":"pending","requestStartedAt":100},"confirmedStopped":false}"#) == r#"{"action":"return"}"#
+    assert clt_out("disabled", r#"{"record":{"version":1,"desired":"released","status":"pending","requestStartedAt":100},"confirmedStopped":true}"#) ==
+        r#"{"action":"release","record":{"version":1,"desired":"released","status":"pending","requestStartedAt":100}}"#
+    assert clt_out("disabled", r#"{"record":null,"confirmedStopped":true}"#) == "REFUSED:-2"
+    assert clt_out("disabled", r#"{"record":{},"confirmedStopped":"true"}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease current and expiry gate the acknowledged deadline clock" {
+    let pending = clt_held_pending("")
+    let ack = clt_held_ack("200")
+    let released = r#"{"version":1,"desired":"released","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":200}"#
+    assert clt_out("current", r#"{"current":null}"#) == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("current", "{\"current\":${pending}}") == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("current", "{\"current\":${released}}") == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("current", r#"{"current":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100}}"#) ==
+        r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("current", "{\"current\":${ack}}") == r#"{"action":"expiry","acknowledgedUntil":200}"#
+    assert clt_out("current", r#"{"current":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":100.5}}"#) ==
+        r#"{"action":"expiry","acknowledgedUntil":100.5}"#
+    // An absent/null current is equivalent to no record.
+    assert clt_out("current", r#"{}"#) == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("current", r#"{"current":"x"}"#) == "REFUSED:-2"
+
+    assert clt_out("expiry", r#"{"acknowledgedUntil":200,"now":100}"#) == r#"{"action":"return"}"#
+    assert clt_out("expiry", r#"{"acknowledgedUntil":200,"now":199.9}"#) == r#"{"action":"return"}"#
+    // The comparison is strict: equality at the deadline is expired.
+    assert clt_out("expiry", r#"{"acknowledgedUntil":200,"now":200}"#) == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("expiry", r#"{"acknowledgedUntil":200,"now":201}"#) == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("expiry", r#"{"acknowledgedUntil":0,"now":0}"#) == r#"{"action":"acquire","source":"ensureHeld"}"#
+    assert clt_out("expiry", r#"{"acknowledgedUntil":"200","now":100}"#) == "REFUSED:-2"
+    assert clt_out("expiry", r#"{"acknowledgedUntil":200}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease renew and maintain classify records and acquire sources" {
+    let released = clt_released("")
+    let held = clt_held_pending("")
+    assert clt_out("renew", r#"{"record":null}"#) == r#"{"action":"return"}"#
+    assert clt_out("renew", r#"{}"#) == r#"{"action":"return"}"#
+    assert clt_out("renew", "{\"record\":${released}}") == "{\"action\":\"released\",\"record\":${released}}"
+    assert clt_out("renew", "{\"record\":${held}}") == r#"{"action":"acquire","source":"renew"}"#
+    assert clt_out("renew", r#"{"record":"x"}"#) == "REFUSED:-2"
+
+    assert clt_out("maintain", r#"{"record":null}"#) == r#"{"action":"return"}"#
+    assert clt_out("maintain", "{\"record\":${released}}") == "{\"action\":\"released\",\"record\":${released}}"
+    assert clt_out("maintain", "{\"record\":${held}}") == r#"{"action":"acquire","source":"maintain"}"#
+    assert clt_out("maintain", r#"{"record":{"version":1,"desired":"other","status":"pending","requestStartedAt":100}}"#) == r#"{"action":"return"}"#
+    assert clt_out("maintain", r#"{"record":5}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease released branch emits persisted retry intent and telemetry" {
+    let record = r#"{"version":1,"desired":"released","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":250,"extra":true}"#
+    let retry = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"acknowledgedUntil":250,"extra":true,"errorCode":"stopped_unconfirmed"}"#
+    let effects = "{\"kind\":\"persist\",\"record\":${retry},\"reason\":\"lease-release-retry\",\"delayMs\":30000},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"stopped_unconfirmed\"}"
+    assert clt_out("releasedBranch", "{\"record\":${record},\"confirmedStopped\":false}") ==
+        "{\"action\":\"stopped-unconfirmed\",\"effects\":[${effects}]}"
+    assert clt_out("releasePending", "{\"record\":${record},\"confirmedStopped\":false}") ==
+        "{\"action\":\"stopped-unconfirmed\",\"effects\":[${effects}],\"result\":false}"
+    // An existing errorCode keeps its original position when overwritten.
+    let with_error = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"errorCode":"capacity","acknowledgedUntil":250}"#
+    let with_error_retry = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"errorCode":"stopped_unconfirmed","acknowledgedUntil":250}"#
+    let error_effects = "{\"kind\":\"persist\",\"record\":${with_error_retry},\"reason\":\"lease-release-retry\",\"delayMs\":30000},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"stopped_unconfirmed\"}"
+    assert clt_out("releasePending", "{\"record\":${with_error},\"confirmedStopped\":false}") ==
+        "{\"action\":\"stopped-unconfirmed\",\"effects\":[${error_effects}],\"result\":false}"
+    assert clt_out("releasedBranch", "{\"record\":${record},\"confirmedStopped\":true}") ==
+        "{\"action\":\"release\",\"record\":${record}}"
+    assert clt_out("releasePending", "{\"record\":${record},\"confirmedStopped\":true}") == r#"{"action":"unchecked"}"#
+    assert clt_out("releasedBranch", r#"{"record":null,"confirmedStopped":true}"#) == "REFUSED:-2"
+    assert clt_out("releasePending", r#"{"record":{},"confirmedStopped":false}"#) ==
+        r#"{"action":"stopped-unconfirmed","effects":[{"kind":"persist","record":{"status":"pending","errorCode":"stopped_unconfirmed"},"reason":"lease-release-retry","delayMs":30000},{"kind":"telemetry","event":"lease.failed","result":"failed","reasonCode":"stopped_unconfirmed"}],"result":false}"#
+}
+
+test "conversation_lease stop and unused release gates short-circuit before clocks" {
+    assert clt_out("stopGate", r#"{"existing":null,"enabled":false}"#) == r#"{"action":"return","result":true}"#
+    assert clt_out("stopGate", r#"{"existing":null,"enabled":true}"#) == r#"{"action":"check-stopped"}"#
+    assert clt_out("stopGate", "{\"existing\":${clt_released("")},\"enabled\":false}") == r#"{"action":"check-stopped"}"#
+    assert clt_out("stopGate", "{\"existing\":${clt_released("")},\"enabled\":true}") == r#"{"action":"check-stopped"}"#
+    assert clt_out("stopDecision", r#"{"confirmedStopped":false}"#) == r#"{"action":"return","result":false}"#
+    assert clt_out("stopDecision", r#"{"confirmedStopped":true}"#) == r#"{"action":"proceed"}"#
+    assert clt_out("stopDecision", r#"{}"#) == "REFUSED:-2"
+    assert clt_out("unusedGate", r#"{"existing":null}"#) == r#"{"action":"return","result":true}"#
+    assert clt_out("unusedGate", r#"{}"#) == r#"{"action":"return","result":true}"#
+    assert clt_out("unusedGate", "{\"existing\":${clt_released("")}}") == r#"{"action":"proceed"}"#
+    assert clt_out("unusedGate", r#"{"existing":5}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease release start and unchecked plans preserve record keys" {
+    let record = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100}"#
+    assert clt_out("releaseStart", r#"{"now":100}"#) ==
+        "{\"action\":\"persist\",\"record\":${record},\"effects\":[{\"kind\":\"persist\",\"record\":${record},\"reason\":\"lease-release-retry\",\"delayMs\":30000}]}"
+    let zero = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":0}"#
+    assert clt_out("releaseStart", r#"{"now":0}"#) ==
+        "{\"action\":\"persist\",\"record\":${zero},\"effects\":[{\"kind\":\"persist\",\"record\":${zero},\"reason\":\"lease-release-retry\",\"delayMs\":30000}]}"
+    assert clt_out("releaseStart", r#"{"now":-5}"#) ==
+        "{\"action\":\"persist\",\"record\":{\"version\":1,\"desired\":\"released\",\"status\":\"pending\",\"requestStartedAt\":-5},\"effects\":[{\"kind\":\"persist\",\"record\":{\"version\":1,\"desired\":\"released\",\"status\":\"pending\",\"requestStartedAt\":-5},\"reason\":\"lease-release-retry\",\"delayMs\":30000}]}"
+    assert clt_out("releaseStart", r#"{"now":"1"}"#) == "REFUSED:-2"
+
+    let held_ack = r#"{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":500,"acknowledgedUntil":600}"#
+    let pending = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":500,"acknowledgedUntil":600,"errorCode":{"__aboiteauUndefined__":true}}"#
+    let request = r#"{"url":"https://settings/leases/release","method":"POST","body":{"id":"conv-1"},"timeoutMs":10000}"#
+    assert clt_out("releaseUnchecked", "{\"record\":${held_ack},\"id\":\"conv-1\"}") ==
+        "{\"action\":\"persist-fetch\",\"record\":${pending},\"effects\":[{\"kind\":\"persist\",\"record\":${pending},\"reason\":\"lease-release-retry\",\"delayMs\":30000}],\"request\":${request}}"
+    // requestStartedAt=0 falls back to the clock on request, then retains that value.
+    let zero_start = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":0}"#
+    assert clt_out("releaseUnchecked", "{\"record\":${zero_start},\"id\":\"c\"}") == r#"{"action":"need-clock"}"#
+    let from_clock = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":999,"errorCode":{"__aboiteauUndefined__":true}}"#
+    let clock_request = r#"{"url":"https://settings/leases/release","method":"POST","body":{"id":"c"},"timeoutMs":10000}"#
+    assert clt_out("releaseUnchecked", "{\"record\":${zero_start},\"id\":\"c\",\"now\":999}") ==
+        "{\"action\":\"persist-fetch\",\"record\":${from_clock},\"effects\":[{\"kind\":\"persist\",\"record\":${from_clock},\"reason\":\"lease-release-retry\",\"delayMs\":30000}],\"request\":${clock_request}}"
+    // With a truthy requestStartedAt a supplied clock is ignored.
+    assert clt_out("releaseUnchecked", "{\"record\":${held_ack},\"id\":\"conv-1\",\"now\":999}") ==
+        clt_out("releaseUnchecked", "{\"record\":${held_ack},\"id\":\"conv-1\"}")
+    // An existing errorCode keeps its position while being cleared to undefined.
+    let error_first = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":0,"errorCode":"capacity","acknowledgedUntil":50}"#
+    let error_cleared = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":7,"errorCode":{"__aboiteauUndefined__":true},"acknowledgedUntil":50}"#
+    assert clt_out("releaseUnchecked", "{\"record\":${error_first},\"id\":\"x\",\"now\":7}") ==
+        "{\"action\":\"persist-fetch\",\"record\":${error_cleared},\"effects\":[{\"kind\":\"persist\",\"record\":${error_cleared},\"reason\":\"lease-release-retry\",\"delayMs\":30000}],\"request\":{\"url\":\"https://settings/leases/release\",\"method\":\"POST\",\"body\":{\"id\":\"x\"},\"timeoutMs\":10000}}"
+    assert clt_out("releaseUnchecked", r#"{"record":{"version":1,"desired":"held","status":"pending","requestStartedAt":0},"id":"c","now":"x"}"#) == "REFUSED:-2"
+    assert clt_out("releaseUnchecked", r#"{"record":{},"id":5}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease acknowledgement requires a JSON object with strict ok true" {
+    for body in ["null", "[]", "[]", "\"text\"", "0", "false", "{}", "{\"ok\":false}",
+        "{\"ok\":1}", "{\"ok\":\"true\"}", "{\"ok\":[true]}", "{\"ok\":null}",
+        "{\"other\":true}"] {
+        assert clt_out("acknowledges", "{\"parsed\":true,\"body\":${body}}") == "false"
+    }
+    assert clt_out("acknowledges", r#"{"parsed":true,"body":{"ok":true}}"#) == "true"
+    assert clt_out("acknowledges", r#"{"parsed":true,"body":{"extra":1,"ok":true}}"#) == "true"
+    assert clt_out("acknowledges", r#"{"parsed":false,"body":{"ok":true}}"#) == "false"
+    assert clt_out("acknowledges", r#"{"parsed":false,"body":null}"#) == "false"
+    assert clt_out("acknowledges", r#"{"parsed":true}"#) == "false"
+    assert clt_out("acknowledges", r#"{"body":{"ok":true}}"#) == "REFUSED:-2"
+    assert clt_out("acknowledges", r#"{"parsed":"true","body":{"ok":true}}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease acquire start builds pending intent and payload" {
+    let pending = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100}"#
+    let request = r#"{"url":"https://settings/leases/acquire","method":"POST","body":{"id":"conv-1","ttlMs":600000},"timeoutMs":10000}"#
+    assert clt_out("acquireStart", r#"{"id":"conv-1","now":100}"#) ==
+        "{\"action\":\"persist-fetch\",\"record\":${pending},\"effects\":[{\"kind\":\"persist\",\"record\":${pending},\"reason\":\"lease-renew-retry\",\"delayMs\":30000}],\"request\":${request}}"
+    let escaped = r#"{"url":"https://settings/leases/acquire","method":"POST","body":{"id":"a\"b","ttlMs":600000},"timeoutMs":10000}"#
+    assert clt_out("acquireStart", r#"{"id":"a\"b","now":0.5}"#) ==
+        "{\"action\":\"persist-fetch\",\"record\":{\"version\":1,\"desired\":\"held\",\"status\":\"pending\",\"requestStartedAt\":0.5},\"effects\":[{\"kind\":\"persist\",\"record\":{\"version\":1,\"desired\":\"held\",\"status\":\"pending\",\"requestStartedAt\":0.5},\"reason\":\"lease-renew-retry\",\"delayMs\":30000}],\"request\":${escaped}}"
+    assert clt_out("acquireStart", r#"{"id":"c"}"#) == "REFUSED:-2"
+    assert clt_out("acquireStart", r#"{"id":"c","now":"1"}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease acquire outcome schedules failures, capacity and acknowledged holds" {
+    let pending = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100}"#
+    let capacity_record = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":"capacity"}"#
+    let capacity = "{\"action\":\"capacity\",\"effects\":[{\"kind\":\"persist\",\"record\":${capacity_record},\"reason\":\"lease-renew-retry\",\"delayMs\":30000},{\"kind\":\"count\",\"name\":\"capacity.rejected\"},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"capacity\"},{\"kind\":\"throw\",\"message\":\"container capacity reached\"}]}"
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":429,\"ok\":false,\"ack\":false}") == capacity
+    // 429 wins even if ok/ack callers claim success.
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":429,\"ok\":true,\"ack\":true}") == capacity
+    let unavailable_record = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":100,"errorCode":"authority_unavailable"}"#
+    let unavailable = "{\"action\":\"unavailable\",\"effects\":[{\"kind\":\"persist\",\"record\":${unavailable_record},\"reason\":\"lease-renew-retry\",\"delayMs\":30000},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"authority_unavailable\"},{\"kind\":\"throw\",\"message\":\"container lease authority unavailable\"}]}"
+    // Network failure is represented by status 0 plus ok/ack false.
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":0,\"ok\":false,\"ack\":false}") == unavailable
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":500,\"ok\":false,\"ack\":false}") == unavailable
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":200,\"ok\":true,\"ack\":false}") == unavailable
+    let acknowledged = r#"{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":100,"acknowledgedUntil":600100}"#
+    assert clt_out("acquireOutcome", "{\"pending\":${pending},\"status\":200,\"ok\":true,\"ack\":true}") ==
+        "{\"action\":\"acknowledged\",\"effects\":[{\"kind\":\"persist\",\"record\":${acknowledged},\"reason\":\"lease-renew\",\"at\":300100},{\"kind\":\"telemetry\",\"event\":\"lease.renewed\",\"result\":\"renewed\",\"reasonCode\":\"acquire_or_refresh\"}]}"
+    // Fractional request times keep exact arithmetic.
+    let fractional = r#"{"version":1,"desired":"held","status":"pending","requestStartedAt":1.5}"#
+    assert clt_out("acquireOutcome", "{\"pending\":${fractional},\"status\":200,\"ok\":true,\"ack\":true}") ==
+        r#"{"action":"acknowledged","effects":[{"kind":"persist","record":{"version":1,"desired":"held","status":"acknowledged","requestStartedAt":1.5,"acknowledgedUntil":600001.5},"reason":"lease-renew","at":300001.5},{"kind":"telemetry","event":"lease.renewed","result":"renewed","reasonCode":"acquire_or_refresh"}]}"#
+    assert clt_out("acquireOutcome", r#"{"pending":{},"status":200,"ok":true,"ack":true}"#) == "REFUSED:-2"
+    assert clt_out("acquireOutcome", r#"{"pending":{},"status":"200","ok":true,"ack":true}"#) == "REFUSED:-2"
+    assert clt_out("acquireOutcome", r#"{"pending":{},"status":200,"ok":true}"#) == "REFUSED:-2"
+}
+
+test "conversation_lease release outcome persists failures or clears intent and cancels jobs" {
+    let pending = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100}"#
+    let failed_record = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"errorCode":"authority_unavailable"}"#
+    let failed = "{\"action\":\"failed\",\"effects\":[{\"kind\":\"persist\",\"record\":${failed_record},\"reason\":\"lease-release-retry\",\"delayMs\":30000},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"authority_unavailable\"}],\"result\":false}"
+    assert clt_out("releaseOutcome", "{\"pending\":${pending},\"ok\":false,\"ack\":false}") == failed
+    assert clt_out("releaseOutcome", "{\"pending\":${pending},\"ok\":true,\"ack\":false}") == failed
+    // A pending record whose errorCode was explicitly cleared keeps it at the end.
+    let cleared = r#"{"version":1,"desired":"released","status":"pending","requestStartedAt":100,"acknowledgedUntil":600,"errorCode":"authority_unavailable"}"#
+    assert clt_out("releaseOutcome", "{\"pending\":{\"version\":1,\"desired\":\"released\",\"status\":\"pending\",\"requestStartedAt\":100,\"acknowledgedUntil\":600},\"ok\":false,\"ack\":false}") ==
+        "{\"action\":\"failed\",\"effects\":[{\"kind\":\"persist\",\"record\":${cleared},\"reason\":\"lease-release-retry\",\"delayMs\":30000},{\"kind\":\"telemetry\",\"event\":\"lease.failed\",\"result\":\"failed\",\"reasonCode\":\"authority_unavailable\"}],\"result\":false}"
+    assert clt_out("releaseOutcome", "{\"pending\":${pending},\"ok\":true,\"ack\":true}") ==
+        r#"{"action":"released","effects":[{"kind":"clear"},{"kind":"telemetry","event":"lease.released","result":"released"}],"result":true}"#
+    assert clt_out("releaseOutcome", r#"{"pending":null,"ok":true,"ack":true}"#) == "REFUSED:-2"
+    assert clt_out("releaseOutcome", r#"{"pending":{},"ok":"true","ack":true}"#) == "REFUSED:-2"
+}
