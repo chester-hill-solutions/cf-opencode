@@ -172,7 +172,8 @@ async function replySessions(args: string, services: SlackCommandServices, reply
     await reply(gate.reply)
     return
   }
-  const rawSessions = await services.listSessions()
+  // Supply host collation for ties before Blood applies its stable recency sort.
+  const rawSessions = [...await services.listSessions()].sort((a, b) => a.id.localeCompare(b.id))
   const allSessions = backend.slackCommandSessionsPrepare(rawSessions) as SessionRow[]
   if (!args) {
     const current = (await services.getState()).sessionID
@@ -182,26 +183,27 @@ async function replySessions(args: string, services: SlackCommandServices, reply
   await selectSession(args, allSessions, services, reply)
 }
 
+async function readRetention(workspace: NonNullable<SlackWorkspaceCommandServices["workspace"]>) {
+  try {
+    return { available: true, ok: true, profile: await readSlackWorkspaceProfile(workspace) }
+  } catch {
+    return { available: true, ok: false, profile: null }
+  }
+}
+
 async function replyStatus(services: SlackCommandServices, reply: Reply): Promise<void> {
   const state = await services.getState()
   const warm = services.runtime().warm
   const preference = backend.slackCommandPreferredModel(state.modelOverride ?? null)
   const model = preference.useDefault ? await savedModel(services) : preference.model
-  const retention: { available: boolean; ok: boolean; profile: unknown } = { available: false, ok: true, profile: null }
-  if (services.workspace?.workspace) {
-    retention.available = true
-    try {
-      retention.profile = await readSlackWorkspaceProfile(services.workspace.workspace)
-    } catch {
-      retention.ok = false
-    }
+  const input = { state, warm, model: model ?? null }
+  const workspace = services.workspace?.workspace
+  let panel = backend.slackCommandStatusPanel({ ...input, retention: { pending: !!workspace } })
+  // Realize the engine's native RangeError before any profile or session I/O.
+  if (panel.action === "invalidDate") new Date(NaN).toISOString()
+  if (panel.action === "retention" && workspace) {
+    panel = backend.slackCommandStatusPanel({ ...input, retention: await readRetention(workspace) })
   }
-  const panel = backend.slackCommandStatusPanel({
-    state,
-    warm,
-    model: model ?? null,
-    retention,
-  })
   if (panel.action === "reply") {
     await reply(panel.text)
     return

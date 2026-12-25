@@ -83,6 +83,31 @@ describe("handleSlackCommand", () => {
     expect(replies[1]).not.toContain("token=")
   })
 
+  test("setup uses the host URL serializer and strips credentials from the query and fragment", async () => {
+    for (const [setupUrl, location] of [
+      ["HTTPS://Example.TEST:443/a/../b/./c?q=1", "https://example.test/b/c"],
+      ["https://example.test", "https://example.test/"],
+      ["https://bücher.example/🍁#private", "https://xn--bcher-kva.example/%F0%9F%8D%81"],
+      ["https://host:invalid/é?secret", "https://host:invalid/é"],
+      ["/réglages?secret", "/réglages"],
+    ] as const) {
+      const { service, replies } = fake({ setupUrl })
+      await handleSlackCommand("!setup", service)
+      expect(replies).toEqual([`Open account setup: ${location}`])
+    }
+  })
+
+  test("sessions use host collation for ties and keep the service array intact", async () => {
+    const ids = ["ses_Z", "ses_a", "ses_é", "ses_ä"]
+    const rows = ids.map(id => session(id, id))
+    const { service, replies } = fake({ listSessions: async () => rows })
+    await handleSlackCommand("!sessions", service)
+    for (const [i, id] of [...ids].sort((a, b) => a.localeCompare(b)).entries()) {
+      expect(replies[0]).toContain(`${i + 1}. *${id}*`)
+    }
+    expect(rows.map(row => row.id)).toEqual(ids)
+  })
+
   test("model listing works without a session and does not depend on usage", async () => {
     const { service, replies } = fake({ getState: async () => ({}), usageText: async () => { throw new Error("quota") } })
     expect(await handleSlackCommand("!model", service)).toBe(true)
@@ -163,6 +188,20 @@ describe("handleSlackCommand", () => {
     expect(replies[0]).toContain("Answered")
     await handleSlackCommand("!cancel", service)
     expect(calls[1]).toEqual(["cancelForm", "ses_current", "form_1"])
+  })
+
+  test("invalid checkpoint dates fail before reading retention", async () => {
+    let reads = 0
+    const { service, replies } = fake({
+      getState: async () => ({ sourceCheckpoint: { capturedAt: 8_640_000_000_000_001, base: "a".repeat(40), bytes: 1 } }),
+      workspace: {
+        repository: async () => Response.json({ workspaceRepository: null }), check: async () => "", checks: async () => "",
+        workspace: async () => { reads++; return Response.json({}) },
+      },
+    })
+    await handleSlackCommand("!status", service)
+    expect(replies[0]).toContain("Invalid Date")
+    expect(reads).toBe(0)
   })
 
   test("status reports phase, pending questions, queue, and errors", async () => {

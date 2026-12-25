@@ -65,8 +65,8 @@ test "slack_commands help, routing, errors and simple plans" {
         "⚠️ Couldn't run `!usage`: provider 123456789012345678901 access"
 
     assert slcmd_out("setup", r#"{"raw":"https://example.test/setup?token=x#frag"}"#) == "Open account setup: https://example.test/setup"
-    assert slcmd_out("setup", r#"{"raw":"HTTPS://Example.TEST:443/a/../b/./c?q=1"}"#) == "Open account setup: https://example.test/b/c"
-    assert slcmd_out("setup", r#"{"raw":"https://example.test"}"#) == "Open account setup: https://example.test/"
+    assert slcmd_out("setup", r#"{"raw":"https://example.test/b/c?q=1"}"#) == "Open account setup: https://example.test/b/c"
+    assert slcmd_out("setup", r#"{"raw":"https://example.test/"}"#) == "Open account setup: https://example.test/"
     assert slcmd_out("setup", r#"{"raw":"/setup?token=x"}"#) == "Open account setup: /setup"
     assert slcmd_out("setup", r#"{"raw":"?token=x"}"#) == "Open account setup: "
     assert slcmd_out("setup", r#"{"raw":"mailto:a@b?subject=x"}"#) == "Open account setup: mailto:a@b"
@@ -147,7 +147,7 @@ test "slack_commands bounded text, model refs and model plans" {
 test "slack_commands session preparation, arg normalization and target selection" {
     let sessions = r#"[{"id":"ses_b","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_child","parentID":"ses_p","location":{"directory":"/workspace"},"time":{"updated":99}},{"id":"ses_wrong","location":{"directory":"/other"},"time":{"updated":99}},{"id":"ses_a","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_none","location":{"directory":"/workspace"}}]"#
     let prepared = slcmd_out("sessionsPrepare", "{\"sessions\":${sessions}}")
-    assert prepared == r#"{"sessions":[{"id":"ses_a","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_b","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_none","location":{"directory":"/workspace"}}]}"#
+    assert prepared == r#"{"sessions":[{"id":"ses_b","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_a","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_none","location":{"directory":"/workspace"}}]}"#
 
     assert slcmd_out("sessionsGate", r#"{"warm":false,"args":""}"#).contains("Listing sessions")
     assert slcmd_out("sessionsGate", r#"{"warm":false,"args":"1"}"#).contains("Inspecting another session")
@@ -178,6 +178,10 @@ test "slack_commands session preparation, arg normalization and target selection
 }
 
 test "slack_commands status panel renders work, source, queue and problems in order" {
+    let invalid = slcmd_out("status", r#"{"state":{"sourceCheckpoint":{"capturedAt":8640000000000001}},"warm":true,"model":null,"retention":{"pending":true}}"#)
+    assert invalid.contains(r#""action":"invalidDate""#)
+    let fractional = slcmd_out("status", r#"{"state":{"sourceCheckpoint":{"capturedAt":-1.5}},"warm":true,"model":null,"retention":{}}"#)
+    assert fractional.contains("1969-12-31T23:59:59.999Z")
     let general = slcmd_out("status", r#"{"state":{"phase":"idle"},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
     assert general.contains("No session mapped here yet.")
     assert general.contains("Phase: idle")

@@ -100,7 +100,9 @@ export const slackCommandsBackend = {
     return textCall({ name, message }, (p, l, o, ol) => wasm.slack_command_error_reply(p, l, o, ol))
   },
   slackCommandSetupReply(raw: string): string {
-    return textCall({ raw }, (p, l, o, ol) => wasm.slack_command_setup_reply(p, l, o, ol))
+    // WHATWG parsing is host-specific. Blood also redacts relative or malformed links.
+    const location = URL.canParse(raw) ? new URL(raw).href : raw
+    return textCall({ raw: location }, (p, l, o, ol) => wasm.slack_command_setup_reply(p, l, o, ol))
   },
   slackCommandNewPlan(input: { sessionID: unknown; warm: boolean }): SlackCommandActionReplyJson {
     return callJson(input, (p, l, o, ol) => wasm.slack_command_new_plan(p, l, o, ol))

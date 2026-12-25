@@ -15,6 +15,7 @@ import { WORKSPACE_REVIEW_CHANGES_PATH } from "../workspace-review-changes"
 import { readWorkspacePublicationReview, type PublicationStorage } from "./workspace-publish"
 import { compareRetainedChecks, comparisonProfile, type RetainedReviewCheck } from "./workspace-review-comparison"
 import { WORKSPACE_GITHUB_CI_AUTHORITY_HEADER } from "../workspace-github-ci"
+import { matchesReviewHead, selectedReviewBinding, workspaceReviewSelection } from "./workspace-review-selection"
 import { backend } from "../blood/backend"
 
 export { WORKSPACE_REVIEW_RESTORE_PATH }
@@ -67,36 +68,6 @@ function rawMatches(state: ConversationState, binding: WorkspaceRepositoryBindin
   return backend.workspaceReviewRawMatches({ state: stateBindingInput(state), binding })
 }
 
-function parseRevisionParams(params: URLSearchParams) {
-  const result = backend.workspaceReviewRevisionSelection({
-    size: params.size,
-    bindingID: params.get("bindingID"),
-    base: params.get("base"),
-    commit: params.get("commit"),
-    tree: params.get("tree"),
-  })
-  const revision = result.revision
-  if (!result.ok || revision === null) throw new Error(result.error)
-  return { bindingID: result.bindingID, revision }
-}
-
-function selectedReviewBinding(value: ConversationState["workspaceRepository"],
-  selection: { bindingID: string; revision: { base: string } }): WorkspaceRepositoryReceipt | null {
-  const plan = backend.workspaceReviewSelectedBinding({
-    present: value !== undefined,
-    value: value === undefined ? null : value,
-    bindingID: selection.bindingID,
-    base: selection.revision.base,
-  })
-  if (plan.kind === "invalid") throw new WorkspaceRepositoryValidationError()
-  if (plan.kind !== "binding") return null
-  return plan.binding as WorkspaceRepositoryReceipt
-}
-
-function matchesReviewHead(head: WorkspaceReviewHead | null, revision: { commit: string; tree: string }): head is WorkspaceReviewHead {
-  return backend.workspaceReviewMatchesHead({ head: head ?? null, commit: revision.commit, tree: revision.tree })
-}
-
 function reviewRepository(binding: WorkspaceRepositoryBinding): NonNullable<WorkspaceReview["repository"]> {
   const projection = backend.workspaceReviewRepository(binding)
   if (projection === null) throw new WorkspaceRepositoryValidationError()
@@ -127,9 +98,9 @@ async function revisionResponse(checks: ConversationWorkspaceChecks, binding: Wo
 
 async function reviewRevisionRequest(url: URL, store: ConversationStore, checks: ConversationWorkspaceChecks): Promise<Response> {
   const changes = url.pathname === WORKSPACE_REVIEW_CHANGES_PATH
-  let selection: ReturnType<typeof parseRevisionParams>
+  let selection: ReturnType<typeof workspaceReviewSelection>
   try {
-    selection = parseRevisionParams(url.searchParams)
+    selection = workspaceReviewSelection(url.searchParams)
   } catch { return errorResponse(backend.workspaceReviewRevisionError({ changes, reason: "selection" })) }
 
   try {
