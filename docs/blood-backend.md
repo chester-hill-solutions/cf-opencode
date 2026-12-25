@@ -108,6 +108,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
 | `src/blood/api-memory-shadow.ts` | Shadow-memory constants, deployment configuration, ordered record projection, list normalization and append-plan decision methods |
 | `src/blood/wasm-memory-shadow.ts` | Wasm export signatures for shadow-memory review decision methods |
+| `src/blood/api-session-host.ts` | Session-host wiring/availability, ordered prepare/submit effects, native prompt payload and receipt acknowledgement decision methods |
+| `src/blood/wasm-session-host.ts` | Wasm export signatures for session-host routing, payload and receipt decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -248,6 +250,7 @@ listed decisions are resolved inside Blood.
 | `src/lifecycle.ts` | `lifecycle.blood` | stale action classification and timeout/settle windows | `ConversationState` type |
 | `src/memory.ts` | `memory.blood` | text normalisation and instruction/invisible/credential refusal, scope user, duplicate/limit/character checks, usage, rendering, action parsing | storage reads/writes and route Responses |
 | `src/conversation/memory-shadow.ts` | `memory_shadow.blood` (reusing `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | shadow constants, deployment URL/API-key truthiness gate and nullish model default, source/decision validation, ordered record projection with absent-field omission and trailing fallback error, stored-list array normalization and bounded newest-first append planning | storage reads/writes, clocks (`Date.now`), decision provider calls/timeouts/catch fallback, error message coercion, request construction and async orchestration |
+| `src/conversation/session-host.ts` | `session_host.blood` (reusing `conversation_admissions.blood` JSON/strict-equality helpers and `control_plane.blood` JS string coercion) | embedded/native host selection, availability and wiring descriptors, ordered prepare/use/submit effect plans, native prompt delivery/message-id/default-source/field-order plan and receipt session/operation strict-match acknowledgement with exact error | OpenCode harness/client calls, accounting-policy verification, repository-import closure delegation, error classes/throw mapping and async orchestration |
 | `src/native-execution.ts` | `native_execution.blood` | sample-to-summary projection | types |
 | `src/onboarding.ts` | `onboarding.blood` | segment grammar, proxy allowlist, connected-provider check | types |
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
@@ -3125,6 +3128,71 @@ Verification for this wave: `bun run build:blood` produced 15,770,517 bytes
 test/workspace-egress.test.ts test/internet-policy.test.ts` passed 10 tests /
 2 files; `bun test tests` passed 1,406 tests / 185 files; `bun run
 typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
+build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
+left to parent integration.
+
+### Wave added on 2026-12-25 (session-host decisions)
+
+A 65-check differential run (63 `sessionOperations` scenarios plus 2
+`repositoryImportPreparation` invocation paths) compared the archived
+`git archive HEAD` `src/conversation/session-host.ts` (imports rewritten to
+this checkout's modules) with the Blood-backed wrapper in the same Bun process
+using mocked native/embedded harnesses, `checkInternet`, metadata/prompt/config
+and server-info seams with ordered effect logs. Returned host keys and method
+identities, required effect order (including duplicate internet checks around
+repository preparation and policy verification), prompt payload key order,
+delivery, message id, default-source versus explicit source values, metadata
+call order, error propagation, receipt mismatch text, unreadable-receipt
+`TypeError` name/message and repository-preparation outcomes matched exactly
+(0 diffs) across native/embedded wiring, explicit/omitted/undefined/null/typed
+sources, unicode/empty/missing/non-string operation ids, policy verification
+accept/bad-version/bad-policy/server-info-failure paths, repository getter
+presence/throw timing, check/harness/prompt/metadata/submit failures, receipt
+session/operation/both mismatches, missing/extra/primitive/null/undefined
+receipts and both preparation paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `sessionHostPlan` (native) | 0.895 us | `sessionHostPlan` (embedded) | 1.172 us |
+| `sessionHostNativeSubmit` (default source) | 0.863 us | `sessionHostNativeSubmit` (slack) | 0.925 us |
+| `sessionHostReceipt` (match) | 1.285 us | `sessionHostReceipt` (mismatch) | 1.320 us |
+| `sessionHostReceipt` (type_error) | 0.833 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| two host setups | 0.163 us | 2.338 us | 14.3x |
+| native submit (mocked) | 0.181 us | 1.257 us | 6.95x |
+| embedded submit (mocked) | 0.157 us | 1.539 us | 9.77x |
+| embedded prepare (valid policy) | 5.240 us | 6.495 us | 1.24x |
+| embedded use (mocked) | 0.187 us | 0.175 us | 0.94x |
+
+Embedded/native host selection, availability and wiring descriptors, ordered
+prepare/use/submit effect plans (including the lazy optional repository
+preparation step), native prompt delivery/message-id/default-source/field-order
+projection and receipt session/operation strict-match acknowledgement with the
+exact mismatch error now run in `session_host.blood`. TypeScript retains the
+OpenCode harness/client calls, accounting-policy verification, repository-import
+closure delegation, error classes/throw mapping (including realizing the native
+`TypeError` for a null/undefined receipt) and async orchestration. Reused
+instead of duplicating: `conversation_admissions.blood` JSON/option and
+strict-equality helpers (`ca_opt_field`, `ca_strict_option_eq`) and
+`control_plane.blood` `ctrlp_js_string` for template-literal message-id
+coercion. The module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 15,878,960 bytes
+(sha256 `2cedeb9b07cddf2e8a43b0ec50aeb4e4a111b83f7537c6526c4b382f365ce82b`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,243 tests (3 new); targeted
+`bunx vitest run test/workspace-repository.test.ts
+test/session-recovery.test.ts test/session-unreplayable.test.ts
+test/native-check-grants.test.ts tests/session-owner.test.ts` passed 35 tests /
+4 files; `bun test tests` passed 1,412 tests / 187 files; `bun run typecheck`,
+`bun run check:quality`, `bun run check:config` and `bun run
 build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
 left to parent integration.
 
