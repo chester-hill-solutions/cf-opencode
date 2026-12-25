@@ -1,0 +1,31 @@
+/** Wasm export signatures for Slack command decisions. */
+export interface SlackCommandWasmExports {
+  slack_command_help(input: number, length: number, out: number, outLength: number): number
+  slack_command_route(input: number, length: number, out: number, outLength: number): number
+  slack_command_error_reply(input: number, length: number, out: number, outLength: number): number
+  slack_command_setup_reply(input: number, length: number, out: number, outLength: number): number
+  slack_command_new_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_steer_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_stop_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_workspace_reply(input: number, length: number, out: number, outLength: number): number
+  slack_command_preferred_model(input: number, length: number, out: number, outLength: number): number
+  slack_command_model_cold_reply(input: number, length: number, out: number, outLength: number): number
+  slack_command_models_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_active_model(input: number, length: number, out: number, outLength: number): number
+  slack_command_model_view(input: number, length: number, out: number, outLength: number): number
+  slack_command_sessions_gate(input: number, length: number, out: number, outLength: number): number
+  slack_command_sessions_prepare(input: number, length: number, out: number, outLength: number): number
+  slack_command_session_arg(input: number, length: number, out: number, outLength: number): number
+  slack_command_session_target(input: number, length: number, out: number, outLength: number): number
+  slack_command_session_recheck(input: number, length: number, out: number, outLength: number): number
+  slack_command_status_panel(input: number, length: number, out: number, outLength: number): number
+  slack_command_status_describe(input: number, length: number, out: number, outLength: number): number
+  slack_command_memory_unavailable(input: number, length: number, out: number, outLength: number): number
+  slack_command_remember_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_remember_result(input: number, length: number, out: number, outLength: number): number
+  slack_command_forget_plan(input: number, length: number, out: number, outLength: number): number
+  slack_command_forget_result(input: number, length: number, out: number, outLength: number): number
+  slack_command_memory_render(input: number, length: number, out: number, outLength: number): number
+  slack_command_form_precheck(input: number, length: number, out: number, outLength: number): number
+  slack_command_form_plan(input: number, length: number, out: number, outLength: number): number
+}
