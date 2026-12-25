@@ -45,6 +45,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
+| `src/blood/api-repository-inspection.ts` | Repository-inspection conversation constants, upgrade/owner/request/apply/client/redirect gates, active-grant/grant plans, reply/ack/result plans and reply-gate decision methods |
 | `src/blood/api-workspace-project-setup-routes.ts` | Workspace project setup route method/config gates, intent body validation/projection, approval-change comparison, report/intent/time gates and error-plan decision methods |
 | `src/blood/wasm-workspace-project-setup-routes.ts` | Wasm export signatures for workspace project setup route decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
@@ -88,6 +89,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-branch-receipt.ts` | Wasm export signature for branch-receipt projection |
 | `src/blood/wasm-workspace-repository-route.ts` | Wasm export signatures for workspace repository-route decision methods |
 | `src/blood/wasm-repository-import.ts` | Wasm export signatures for repository-import decision methods |
+| `src/blood/wasm-repository-inspection.ts` | Wasm export signatures for repository-inspection conversation decision methods |
 | `src/blood/wasm-workspace-preflight.ts` | Wasm export signature for workspace-preflight validation and projection |
 | `src/blood/wasm-workspace-preflight-route.ts` | Wasm export signatures for workspace-preflight route decision methods |
 | `src/blood/wasm-provider-onboarding.ts` | Wasm export signatures for provider-onboarding decision methods |
@@ -245,6 +247,7 @@ listed decisions are resolved inside Blood.
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
 | `src/rate-limit.ts` | `rate_limit.blood` | client key header precedence and forwarded CSV trim | binding call and 429 response |
 | `src/repository-inspection.ts` | `repository_inspection.blood` | relative path safety, protected segments, Cc/Cf rejection, permission summary request parsing | types |
+| `src/conversation/repository-inspection.ts` | `repository_inspection.blood` (reusing its path/request parser and `InspectionRequestOut`, `turns.blood` `turn_by_id`, `conversation_admissions.blood` ordered-object/strict-equality/number helpers, `provider_catalog_cache.blood` number values and `abi.blood`) | inspection owner classification (phase/session/turn/binding/turn-state/cancellation), pending-request ownership, active-grant binding/session/expiry boundary, repository-inspection/shell/apply/client request gates, grant reuse or creation with prior uses carry and exact field order, authorize-use matching/acknowledgement presence/200-use audit bound, redirect and once permission-reply field-order plans, post-transition binding/pending/expiry gate, acknowledgement mapping/order and result/error precedence | Durable Object/store reads and `transitionTurn`/`clearPermission` effects, admission lock, pending-runtime-upgrade callback, OpenCode `permission.get`/`reply`, `Response` construction, clocks (`Date.now` passed as `now`), `TypeError` mapping for an absent client permission summary and orchestration |
 | `src/slack-images.ts` | `slack_images.blood` | model capability checks, suggestion filtering/limit 5, provider/id formatting, PNG/JPEG sniffing | download, redirects, stream caps, base64, URL and MIME normalisation |
 | `src/slack-thread-ownership.ts` | `thread_ownership.blood` | claim/lookup body parsing and stored row validation | Durable Object storage and route |
 | `src/workspace-patch.ts` | `workspace_patch.blood` | OID revision checks, filename/header formatting, patch header parsing, repository and byte-count validation | thrown error mapping and diff subarray |
@@ -3055,6 +3058,67 @@ Verification for this wave: `bun run build:blood` produced 15,425,261 bytes
 `bun run test:blood` passed 1,198 tests (4 new); targeted `bunx vitest run
 test/workspace-file-tools.test.ts test/native-check-grants.test.ts
 test/turn-native-check.test.ts` passed 17 tests / 3 files; `bun test tests`
+passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (repository inspection conversation decisions)
+
+A 78-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/repository-inspection.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+mocked store, client permission, admission-lock and runtime-upgrade seams, a
+fixed clock and ordered effect logs. HTTP status/body/headers or boolean result,
+effect logs (including ordered grant/use/reply field order) and stored state
+matched exactly (0 diffs) across pending upgrade; phase/session/turn/binding/
+turn-state gates; cancellation true/false/0/empty/null/absent/truthy-array;
+pending absent/wrong session/prototype key; client id/session mismatch and
+absent/null client request `TypeError` class; approve shell/protected path/
+metadata/resources; unknown decisions falling through to approve; redirect
+success and second-get turn/pending/binding changes/non-shell; new, null and
+active grants; matching acknowledged/unacknowledged/null-ack uses; wrong
+operation/path; expired, wrong-binding, wrong-session and exact-boundary prior
+grants carrying uses; 199/200-use audit boundaries and prior-match bypass; first
+and ignored-second transition results; post-transition binding/pending/turn
+changes; search/list operations; and apply prechecks, upgrade, owner/pending,
+grant eligibility, new/acknowledged uses, transition/post gates and 200-use
+refusal.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations
+per round, median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `repositoryInspectionConstants` | 0.945 us | `repositoryInspectionUpgradeGate` | 0.734 us |
+| `repositoryInspectionOwner` | 4.064 us | `repositoryInspectionOwnerGate` | 4.445 us |
+| `repositoryInspectionActiveGrant` | 2.118 us | `repositoryInspectionRequestGate` | 2.814 us |
+| `repositoryInspectionApplyGate` | 2.868 us | `repositoryInspectionClientGate` | 2.536 us |
+| `repositoryInspectionRedirectGate` | 2.133 us | `repositoryInspectionRedirectPlan` | 1.065 us |
+| `repositoryInspectionGrantPlan` | 1.938 us | `repositoryInspectionReplyPlan` | 6.149 us |
+| `repositoryInspectionReplyGate` | 5.586 us | `repositoryInspectionAckPlan` | 4.215 us |
+| `repositoryInspectionResultPlan` | 0.680 us | | |
+
+Inspection owner classification, pending ownership, active-grant expiry and
+identity matching, request/shell/apply/client/redirect gates, grant creation
+and reuse, authorize-use matching and audit limit, reply/ack/result plans and
+field order now run in `repository_inspection.blood`. TypeScript retains
+storage/store and Durable Object reads/writes, `transitionTurn` and
+`clearPermission`, admission locking, the runtime-upgrade query, OpenCode
+client permission calls, `Response` construction, clocks passed as `now`,
+`TypeError` mapping and orchestration. Reused instead of duplicating: the
+existing `repository_inspection.blood` path/request parser and
+`InspectionRequestOut`, `turns.blood` `turn_by_id`, `conversation_admissions.blood`
+ordered-object `ca_set`/strict-option-equality/number helpers,
+`provider_catalog_cache.blood` `provider_catalog_number_value`, and
+`abi.blood` JSON/UTF helpers. The module adds no top-level wasm initialization.
+This file is a single-path permission gate; every pure decision stays under 6.2
+us and all effects preserve the original read/transition/reply/ack/clear order.
+
+Verification for this wave: `bun run build:blood` produced 15,837,440 bytes
+(sha256 `b170df2fc7417a5c1ddc25893c1d7f5eadc82217f57f636d1c03f677a51d2c84`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,219 tests (7 new); targeted `bunx vitest run
+test/repository-inspection.test.ts` passed 7 tests / 1 file; `bun test tests`
 passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
