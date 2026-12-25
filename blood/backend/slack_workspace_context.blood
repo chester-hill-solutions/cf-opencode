@@ -1,0 +1,188 @@
+namespace aboiteau.backend
+
+// Only the whitespace adjacent to "please" can vary. The other spaces are
+// literal and JS /i without /u does not fold non-ASCII letters into ASCII.
+pub fn swc_retry(raw: str) -> bool {
+    let text: str = ""
+    for c in trim_js(raw).chars() {
+        if c > 127 && !is_js_whitespace(c) { return false }
+        text.push_scalar(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    if text.ends_with(".") || text.ends_with("!") { text = text[0..text.len()-1].clone() }
+    if text.starts_with("i ") {
+        for verb in ["i have ", "i can provide ", "i can share "] {
+            if !text.starts_with(verb) { continue }
+            let rest = text[verb.len()..text.len()]
+            for article in ["", "a ", "an ", "the ", "my "] {
+                if rest == "${article}api key" || rest == "${article}api key for you" { return true }
+            }
+        }
+        return false
+    }
+    // Reject whitespace before punctuation before trimming either affix.
+    if trim_js(text) != text { return false }
+    if text.starts_with("please") {
+        let rest = text[6..text.len()].clone()
+        text = trim_js(rest)
+        if text == rest { return false }
+    }
+    if text.ends_with("please") {
+        let rest = text[0..text.len()-6].clone()
+        text = trim_js(rest)
+        if text == rest { return false }
+    }
+    text == "retry" || text == "try again"
+}
+
+@export("slack_workspace_retry")
+pub fn wasm_slack_workspace_retry(input: [u8]) -> bool {
+    swc_retry(read_text(input) ?? "")
+}
+
+// Consume non-overlapping delimiters just as split(...).at(-1) does.
+pub fn swc_authored(prompt: str) -> str {
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < prompt.len() {
+        pos = prompt.find_from("\n</", pos) ?? prompt.len()
+        if pos == prompt.len() { break }
+        let tail = prompt[pos..prompt.len()]
+        if tail.starts_with("\n</workspace_context>\n\n") {
+            start = pos + "\n</workspace_context>\n\n".len()
+        } else if tail.starts_with("\n</slack_access>\n\n") {
+            start = pos + "\n</slack_access>\n\n".len()
+        }
+        pos = std.num.max(start, pos + 1)
+    }
+    let body = prompt[start..prompt.len()]
+    let prefix = "<slack_context "
+    let marker = "\n</slack_context>\n\n<message>\n"
+    let suffix = "\n</message>"
+    if body.starts_with(prefix) && body.ends_with(suffix) {
+        let line = body.find("\n") ?? body.len()
+        if line > prefix.len() + 1 && body.byte(line - 1) == '>' {
+            let split = body.find_from(marker, line + 1) ?? body.len()
+            if split + marker.len() + suffix.len() <= body.len() {
+                return body[split + marker.len()..body.len() - suffix.len()].clone()
+            }
+        }
+    }
+    body.clone()
+}
+
+@derive(std.Json)
+pub struct SwcRequester {
+    user: str
+    team: str
+    channel: str
+    thread: str
+    origin: str
+    workspaceURL: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SwcTurn {
+    id: str
+    sessionID: Option<str> = .None
+    slackAccessRequester: Option<SwcRequester> = .None
+    digest: str
+}
+
+@derive(std.Json)
+pub struct SwcMessage {
+    type: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+pub struct SwcHistory {
+    turns: Vec<SwcTurn> = []
+    turnID: Option<str> = .None
+    sessionID: Option<str> = .None
+    requester: SwcRequester
+    messages: Vec<SwcMessage>
+    catalog: str = ""
+}
+
+@derive(std.Json)
+pub struct SwcCandidate {
+    digest: str
+    url: Option<str>
+}
+
+@derive(std.Json)
+pub struct SwcLink {
+    index: u64
+    url: str
+}
+
+@derive(std.Json)
+pub struct SwcPlan {
+    turns: Vec<SwcCandidate> = []
+    links: Vec<SwcLink> = []
+}
+
+priv fn swc_same(a: SwcRequester, b: SwcRequester) -> bool {
+    a.user == b.user && a.team == b.team && a.channel == b.channel && a.thread == b.thread && a.origin == b.origin
+}
+
+priv fn swc_plan(h: SwcHistory) -> SwcPlan {
+    let plan = SwcPlan {}
+    if h.catalog.is_empty() { return plan }
+    let .Some(current) = h.turnID else { return plan }
+    let i: u64 = 0
+    while i < h.turns.len() && h.turns[i].id != current { i += 1 }
+    if i == h.turns.len() { return plan }
+    let stop = if i > 20 { i - 20 } else { 0 }
+    while i > stop {
+        i -= 1
+        let turn = h.turns[i]
+        let .Some(actor) = turn.slackAccessRequester else { continue }
+        if turn.sessionID == h.sessionID && swc_same(actor, h.requester) {
+            plan.turns.push(SwcCandidate { digest: turn.digest.clone(), url: actor.workspaceURL.clone() })
+        }
+    }
+    if plan.turns.is_empty() || h.messages.is_empty() { return plan }
+    let providers = war_slack_providers(.Str { value: h.catalog.clone() })
+    if providers.is_empty() { return plan }
+    let users: u64 = 0
+    i = h.messages.len()
+    while i > 0 && users < 30 {
+        i -= 1
+        if h.messages[i].type == "user" { users += 1 }
+    }
+    for j in i..h.messages.len() {
+        let msg = h.messages[j]
+        if msg.type != "user" || msg.text.is_empty() { continue }
+        if war_slack_url(swc_authored(msg.text), providers) is .Some(url) {
+            plan.links.push(SwcLink { index: j, url: url })
+        }
+    }
+    plan
+}
+
+@export("slack_workspace_context_plan")
+pub fn wasm_slack_workspace_context_plan(input: [u8], mut out: [u8]) -> i32 {
+    let h = std.json.decode_bytes<SwcHistory>(input) catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode(swc_plan(h)), mut out)
+}
+
+@derive(std.Json)
+pub struct SwcLookup {
+    turns: Vec<SwcCandidate>
+    links: Vec<SwcLink>
+    digests: Vec<str>
+}
+
+@export("slack_workspace_context_result")
+pub fn wasm_slack_workspace_context_result(input: [u8], mut out: [u8]) -> i32 {
+    let lookup = std.json.decode_bytes<SwcLookup>(input) catch { std.json.Bad { .. } => { return -2 } }
+    if lookup.links.len() != lookup.digests.len() { return -2 }
+    let urls: Map<str, str> = Map.new()
+    for i in 0..lookup.links.len() { urls.insert(lookup.digests[i].clone(), lookup.links[i].url.clone()) }
+    for turn in lookup.turns {
+        let url = turn.url ?? (urls.get(turn.digest) ?? "")
+        if !url.is_empty() { return write_text(std.json.encode(url), mut out) }
+    }
+    write_text("null", mut out)
+}
