@@ -30,9 +30,10 @@ import { turnRepliesBackend } from "./api-turn-replies.js"
 import { turnRetryBackend } from "./api-turn-retry.js"
 import { workspaceLifecycleBackend } from "./api-workspace-lifecycle.js"
 import { workspaceChecksBackend } from "./api-workspace-checks.js"
+import { workspaceAccessBackend } from "./api-workspace-access.js"
 import { workspaceSyncBackend } from "./api-workspace-sync.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend, ...workspaceChecksBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend, ...workspaceChecksBackend, ...workspaceAccessBackend }

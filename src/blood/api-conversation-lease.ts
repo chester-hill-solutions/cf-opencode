@@ -1,4 +1,5 @@
 import { callText, jsonForBlood, wasm } from "./runtime.js"
+import { decodeStoredJson } from "./stored-json.js"
 
 export interface ConversationLeaseConstantsJson {
   key: string
@@ -155,32 +156,11 @@ export type ConversationLeaseReleaseOutcomeJson =
   | { action: "failed"; effects: ConversationLeaseEffectJson[]; result: false }
   | { action: "released"; effects: ConversationLeaseEffectJson[]; result: true }
 
-const UNDEFINED_MARKER = "__aboiteauUndefined__"
-
-function isUndefinedMarker(value: unknown): boolean {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
-  const record = value as Record<string, unknown>
-  const keys = Object.keys(record)
-  return keys.length === 1 && keys[0] === UNDEFINED_MARKER && record[UNDEFINED_MARKER] === true
-}
-
-function decodeLeaseJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(decodeLeaseJson)
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      out[key] = isUndefinedMarker(item) ? undefined : decodeLeaseJson(item)
-    }
-    return out
-  }
-  return value
-}
-
 function callLeaseJson<T>(
   input: unknown,
   invoke: (input: number, length: number, out: number, outLength: number) => number,
 ): T {
-  return decodeLeaseJson(JSON.parse(callText(invoke, jsonForBlood(input)))) as T
+  return decodeStoredJson(JSON.parse(callText(invoke, jsonForBlood(input)))) as T
 }
 
 export const conversationLeaseBackend = {

@@ -1,4 +1,5 @@
-import { bool, callJson, callOut, jsonForBlood, wasm, writeText } from "./runtime.js"
+import { callJson, callOut, wasm } from "./runtime.js"
+import { callBoolJson as boolOut } from "./stored-json.js"
 
 export interface WorkspaceSyncConstants {
   storageKey: string
@@ -61,11 +62,6 @@ export interface WorkspaceSyncControlPlan {
   body: string
   redirect: "manual" | "follow" | "error"
   timeoutMs: number
-}
-
-function boolOut(input: unknown, invoke: (input: number, length: number) => number): boolean {
-  const encoded = writeText(jsonForBlood(input))
-  return bool(invoke(encoded.pointer, encoded.length))
 }
 
 export const workspaceSyncBackend = {
