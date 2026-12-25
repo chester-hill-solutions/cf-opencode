@@ -1,0 +1,246 @@
+namespace aboiteau.backend
+
+// Blood regression tests for github_review_webhook.blood.
+
+priv fn grwt_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_review_webhook_constants_abi(bytes, mut out) }
+    else if kind == "path" { github_review_webhook_path_abi(bytes, mut out) }
+    else if kind == "secret" { github_review_webhook_secret_plan_abi(bytes, mut out) }
+    else if kind == "route" { github_review_webhook_route_abi(bytes, mut out) }
+    else if kind == "signature" { github_review_webhook_signature_valid_abi(bytes, mut out) }
+    else if kind == "contentType" { github_review_webhook_content_type_valid_abi(bytes, mut out) }
+    else if kind == "request" { github_review_webhook_request_plan_abi(bytes, mut out) }
+    else if kind == "delivery" { github_review_webhook_delivery_plan_abi(bytes, mut out) }
+    else if kind == "forward" { github_review_webhook_forward_status_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn grwt_path(key: str, rule: str) -> str {
+    "{\"key\":${ca_str_json(key)},\"ruleID\":${ca_str_json(rule)}}"
+}
+
+priv fn grwt_secret(master: str, key: str, rule: str) -> str {
+    "{\"master\":${ca_str_json(master)},\"key\":${ca_str_json(key)},\"ruleID\":${ca_str_json(rule)}}"
+}
+
+priv fn grwt_route(pathname: str) -> str {
+    "{\"pathname\":${ca_str_json(pathname)}}"
+}
+
+priv fn grwt_opt(value: Option<str>) -> str {
+    match value {
+        .Some(text) => ca_str_json(text),
+        .None => "null",
+    }
+}
+
+priv fn grwt_request(method: str, pathname: str, master: Option<str>, content_type: Option<str>, signature: Option<str>) -> str {
+    "{\"method\":${ca_str_json(method)},\"pathname\":${ca_str_json(pathname)},\"master\":${grwt_opt(master)},\"contentType\":${grwt_opt(content_type)},\"signature\":${grwt_opt(signature)}}"
+}
+
+priv fn grwt_delivery(rule: str, delivery: str, event: str, parsed: bool, payload: str) -> str {
+    let flag = if parsed { "true" } else { "false" }
+    "{\"ruleID\":${ca_str_json(rule)},\"deliveryID\":${ca_str_json(delivery)},\"eventName\":${ca_str_json(event)},\"bodyParsed\":${flag},\"payload\":${payload}}"
+}
+
+const GRWT_KEY: str = "slack:team_channel:thread-1"
+const GRWT_RULE: str = "550e8400-e29b-41d4-a716-446655440000"
+const GRWT_DELIVERY: str = "7b3e2b55-d4c8-4b27-83ce-6fc7e29c7e31"
+const GRWT_DELIVERY_UPPER: str = "7B3E2B55-D4C8-4B27-83CE-6FC7E29C7E31"
+const GRWT_RULE_UPPER: str = "550E8400-E29B-41D4-A716-446655440000"
+const GRWT_SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const GRWT_MASTER: str = "0123456789abcdef0123456789abcdef"
+const GRWT_SIGNATURE: str = "sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn grwt_payload(action: str) -> str {
+    "{\"action\":${ca_str_json(action)},\"repository\":{\"id\":123,\"full_name\":\"acme/widget\",\"private\":true},\"number\":42,\"pull_request\":{\"base\":{\"ref\":\"main\",\"repo\":{\"id\":123}},\"head\":{\"sha\":\"${GRWT_SHA}\"},\"draft\":false,\"labels\":[{\"name\":\"ready\"}],\"state\":\"open\",\"title\":\"must not be forwarded\",\"body\":\"must not be forwarded\"},\"requested_reviewer\":{\"id\":77,\"login\":\"reviewer\"}}"
+}
+
+priv fn grwt_canonical_route(key: str, rule: str) -> str {
+    "/api/webhooks/github/${encode_uri_component(key)}/${encode_uri_component(rule)}"
+}
+
+test "github_review_webhook constants, path and secret plans are exact" {
+    let constants = r#"{"deliveryPath":"/github/review-delivery","maxBodyBytes":1048576,"bodyReadTimeoutMs":5000}"#
+    assert grwt_out("constants", "{}") == constants
+    assert grwt_out("constants", "{") == constants
+
+    assert grwt_out("path", grwt_path(GRWT_KEY, GRWT_RULE)) ==
+        r#"{"ok":true,"path":"/api/webhooks/github/slack%3Ateam_channel%3Athread-1/550e8400-e29b-41d4-a716-446655440000"}"#
+    let all_key = "A0:._\\-"
+    assert grwt_out("path", grwt_path(all_key, GRWT_RULE_UPPER)) ==
+        r#"{"ok":true,"path":"/api/webhooks/github/A0%3A._%5C-/550E8400-E29B-41D4-A716-446655440000"}"#
+    let route_fail = r#"{"ok":false,"error":"Invalid GitHub review webhook route"}"#
+    for bad_rule in [
+        "not-a-uuid", "", "550e8400-e29b-41d4-0716-446655440000",
+        "550e8400-e29b-41d4-a716-44665544000g",
+        "00000000-0000-0000-0000-000000000000",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "550e8400-e29b-41d4-c716-446655440000",
+        "550e8400-e29b-41d4-a716-44665544000",
+        "550e8400-e29b-41d4-a716-4466554400000",
+    ] {
+        assert grwt_out("path", grwt_path(GRWT_KEY, bad_rule)) == route_fail
+    }
+    for bad_key in ["", "bad/key", "bad key", "a".repeat(257), "tenant+agent", "é"] {
+        assert grwt_out("path", grwt_path(bad_key, GRWT_RULE)) == route_fail
+    }
+    assert grwt_out("path", grwt_path("a".repeat(256), GRWT_RULE)).contains(r#""ok":true"#)
+    assert grwt_out("path", "{") == "REFUSED:-2"
+    assert grwt_out("path", "[]") == "REFUSED:-2"
+    assert grwt_out("path", r#"{"key":"x"}"#) == "REFUSED:-2"
+
+    let message = "cf-opencode:github-review-webhook:v1\0${GRWT_KEY}\0${GRWT_RULE}"
+    assert grwt_out("secret", grwt_secret(GRWT_MASTER, GRWT_KEY, GRWT_RULE)) ==
+        "{\"ok\":true,\"message\":${std.json.encode<str>(message)}}"
+    assert grwt_out("secret", grwt_secret(GRWT_MASTER, GRWT_KEY, GRWT_RULE_UPPER)) ==
+        "{\"ok\":true,\"message\":${std.json.encode<str>(message)}}"
+    assert grwt_out("secret", grwt_secret("é".repeat(16), GRWT_KEY, GRWT_RULE)).contains(r#""ok":true"#)
+    assert grwt_out("secret", grwt_secret("😀".repeat(8), GRWT_KEY, GRWT_RULE)).contains(r#""ok":true"#)
+
+    let master_fail = r#"{"ok":false,"error":"GitHub review webhook master must be at least 32 bytes"}"#
+    let identity_fail = r#"{"ok":false,"error":"Invalid GitHub review webhook identity"}"#
+    assert grwt_out("secret", grwt_secret("", GRWT_KEY, GRWT_RULE)) == master_fail
+    assert grwt_out("secret", grwt_secret("short", "bad/key", "not-a-uuid")) == master_fail
+    assert grwt_out("secret", grwt_secret("a".repeat(31), GRWT_KEY, GRWT_RULE)) == master_fail
+    assert grwt_out("secret", grwt_secret("é".repeat(15), GRWT_KEY, GRWT_RULE)) == master_fail
+    assert grwt_out("secret", grwt_secret("😀".repeat(7), GRWT_KEY, GRWT_RULE)) == master_fail
+    assert grwt_out("secret", grwt_secret("a".repeat(32), "bad/key", GRWT_RULE)) == identity_fail
+    assert grwt_out("secret", grwt_secret(GRWT_MASTER, GRWT_KEY, "00000000-0000-0000-0000-000000000000")) == identity_fail
+    assert grwt_out("secret", "{") == "REFUSED:-2"
+    assert grwt_out("secret", r#"{"key":"x","ruleID":"r"}"#) == "REFUSED:-2"
+}
+
+test "github_review_webhook route identity requires canonical encoding and valid key/UUID" {
+    let pathname = grwt_canonical_route(GRWT_KEY, GRWT_RULE)
+    let canonical = "{\"ok\":true,\"key\":${ca_str_json(GRWT_KEY)},\"ruleID\":${ca_str_json(GRWT_RULE)}}"
+    assert grwt_out("route", grwt_route(pathname)) == canonical
+    let upper_path = grwt_canonical_route(GRWT_KEY, GRWT_RULE_UPPER)
+    assert grwt_out("route", grwt_route(upper_path)) ==
+        r#"{"ok":true,"key":"slack:team_channel:thread-1","ruleID":"550E8400-E29B-41D4-A716-446655440000"}"#
+    // isWebhookRoute never checks segments[0]; preserve the exact six-segment predicate.
+    assert grwt_out("route", grwt_route("x/api/webhooks/github/${encode_uri_component(GRWT_KEY)}/${GRWT_RULE}")) == canonical
+
+    let fail = r#"{"ok":false}"#
+    let encoded_key = encode_uri_component(GRWT_KEY)
+    for bad_path in [
+        "/", "", "/api/webhooks/github/${encoded_key}", "/api/webhooks/github/${encoded_key}/${GRWT_RULE}/",
+        "/api/webhooks/github/${encoded_key}/${GRWT_RULE}/extra",
+        "/api/webhook/github/${encoded_key}/${GRWT_RULE}",
+        "/api/webhooks/gitlab/${encoded_key}/${GRWT_RULE}",
+        "/api/webhooks/github//${GRWT_RULE}",
+        "/api/webhooks/github/${encoded_key}/",
+        "/api/webhooks/github/${encoded_key}/550e8400-e29b-41d4-a716-44665544000g",
+        "/api/webhooks/github/${encoded_key}/550e8400-e29b-41d4-a716-446655440000%2F",
+        "/api/webhooks/github/slack%3ateam_channel%3athread-1/${GRWT_RULE}",
+        "/api/webhooks/github/%73lack%3Ateam_channel%3Athread-1/${GRWT_RULE}",
+        "/api/webhooks/github/${encoded_key}/%3550e8400-e29b-41d4-a716-446655440000",
+        "/api/webhooks/github/bad%2Fkey/${GRWT_RULE}",
+        "/api/webhooks/github/bad%ZZ/${GRWT_RULE}",
+        "/api/webhooks/github/bad%/${GRWT_RULE}",
+        "/api/webhooks/github/bad%FF/${GRWT_RULE}",
+        "/api/webhooks/github/${"a".repeat(257)}/${GRWT_RULE}",
+    ] {
+        assert grwt_out("route", grwt_route(bad_path)) == fail
+    }
+    let decoded_key = "A0:._\\-"
+    let encoded_all = grwt_canonical_route(decoded_key, GRWT_RULE)
+    assert grwt_out("route", grwt_route(encoded_all)) ==
+        r#"{"ok":true,"key":"A0:._\\-","ruleID":"550e8400-e29b-41d4-a716-446655440000"}"#
+    assert grwt_out("route", "{") == "REFUSED:-2"
+    assert grwt_out("route", r#"{"pathname":5}"#) == "REFUSED:-2"
+}
+
+test "github_review_webhook signature and content-type gates match header parsing" {
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(GRWT_SIGNATURE)}}") == "true"
+    let z64 = "sha256=${"z".repeat(64)}"
+    let short_sig = "sha256=${"0".repeat(63)}"
+    let long_sig = "sha256=${"0".repeat(65)}"
+    let upper_sig = "SHA256=${"0".repeat(64)}"
+    let colon_sig = "sha256:${"0".repeat(64)}"
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(z64)}}") == "true"
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(short_sig)}}") == "false"
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(long_sig)}}") == "false"
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(upper_sig)}}") == "false"
+    assert grwt_out("signature", "{\"signature\":${ca_str_json(colon_sig)}}") == "false"
+    assert grwt_out("signature", "{\"signature\":null}") == "false"
+    assert grwt_out("signature", "{}") == "false"
+    assert grwt_out("signature", r#"{"signature":5}"#) == "false"
+    assert grwt_out("signature", "{") == "REFUSED:-2"
+
+    for value in [
+        "application/json", "application/json; charset=utf-8", "Application/JSON ; charset",
+        "\tapplication/json\n", "\u{00A0}application/json\u{FEFF}", "application/json;",
+        "APPLICATION/JSON;charset=é", "application/json ; x; y",
+    ] {
+        assert grwt_out("contentType", "{\"contentType\":${ca_str_json(value)}}") == "true"
+    }
+    for value in [
+        "", " ", "application/jsonx", "text/json", "application/json, text/plain",
+        ";application/json", "application\u{200B}/json",
+    ] {
+        assert grwt_out("contentType", "{\"contentType\":${ca_str_json(value)}}") == "false"
+    }
+    assert grwt_out("contentType", "{\"contentType\":null}") == "false"
+    assert grwt_out("contentType", "{}") == "false"
+    assert grwt_out("contentType", r#"{"contentType":5}"#) == "false"
+    assert grwt_out("contentType", "{") == "REFUSED:-2"
+}
+
+test "github_review_webhook request plan enforces method, route, master, content-type and signature precedence" {
+    let pathname = grwt_canonical_route(GRWT_KEY, GRWT_RULE)
+    let ok_plan = "{\"kind\":\"ok\",\"key\":${ca_str_json(GRWT_KEY)},\"ruleID\":${ca_str_json(GRWT_RULE)},\"signature\":${ca_str_json(GRWT_SIGNATURE)}}"
+    assert grwt_out("request", grwt_request("POST", pathname, .Some(GRWT_MASTER), .Some("application/json; charset=utf-8"), .Some(GRWT_SIGNATURE))) == ok_plan
+
+    assert grwt_out("request", grwt_request("GET", "/bad", .None, .None, .None)) == r#"{"kind":"response","status":405}"#
+    assert grwt_out("request", grwt_request("post", pathname, .Some(GRWT_MASTER), .Some("application/json"), .Some(GRWT_SIGNATURE))) == r#"{"kind":"response","status":405}"#
+    assert grwt_out("request", grwt_request("POST", "/api/webhooks/github/x/not-a-uuid", .None, .Some("text/plain"), .None)) == r#"{"kind":"response","status":404}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .None, .Some("text/plain"), .None)) == r#"{"kind":"response","status":503}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some("a".repeat(31)), .Some("text/plain"), .None)) == r#"{"kind":"response","status":503}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some(GRWT_MASTER), .Some("text/plain"), .None)) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some(GRWT_MASTER), .None, .Some(GRWT_SIGNATURE))) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some(GRWT_MASTER), .Some("application/json"), .None)) == r#"{"kind":"response","status":401}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some(GRWT_MASTER), .Some("application/json"), .Some("sha256=bad"))) == r#"{"kind":"response","status":401}"#
+    assert grwt_out("request", grwt_request("POST", pathname, .Some("😀".repeat(8)), .Some("application/json"), .Some(GRWT_SIGNATURE))) == ok_plan
+    assert grwt_out("request", "{") == "REFUSED:-2"
+    assert grwt_out("request", r#"{"pathname":"/api/webhooks/github/a/550e8400-e29b-41d4-a716-446655440000"}"#) == "REFUSED:-2"
+}
+
+test "github_review_webhook delivery plan normalizes events and preserves response precedence" {
+    let payload = grwt_payload("review_requested")
+    let expected = "{\"kind\":\"delivery\",\"delivery\":{\"ruleID\":${ca_str_json(GRWT_RULE)},\"deliveryID\":${ca_str_json(GRWT_DELIVERY)},\"event\":{\"repository\":\"acme/widget\",\"repositoryID\":123,\"pullNumber\":42,\"baseBranch\":\"main\",\"baseRepositoryID\":123,\"headSHA\":\"${GRWT_SHA}\",\"draft\":false,\"labels\":[\"ready\"],\"state\":\"open\",\"reviewer\":{\"kind\":\"user\",\"id\":77}}}}"
+    let actual = grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, payload))
+    assert actual == expected
+    assert !actual.contains("must not be forwarded")
+
+    let upper_expected = "{\"kind\":\"delivery\",\"delivery\":{\"ruleID\":${ca_str_json(GRWT_RULE)},\"deliveryID\":${ca_str_json(GRWT_DELIVERY_UPPER)},\"event\":{\"repository\":\"acme/widget\",\"repositoryID\":123,\"pullNumber\":42,\"baseBranch\":\"main\",\"baseRepositoryID\":123,\"headSHA\":\"${GRWT_SHA}\",\"draft\":false,\"labels\":[\"ready\"],\"state\":\"open\",\"reviewer\":{\"kind\":\"user\",\"id\":77}}}}"
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY_UPPER, "pull_request", true, payload)) == upper_expected
+
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, "not-a-uuid", "ping", false, "null")) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, "00000000-0000-0000-0000-000000000000", "pull_request", true, payload)) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "", true, payload)) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", false, "null")) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "ping", false, "null")) == r#"{"kind":"response","status":400}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "ping", true, r#"{"zen":"hello"}"#)) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "issues", true, payload)) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "Pull_Request", true, payload)) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, grwt_payload("closed"))) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, "null")) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, "[]")) == r#"{"kind":"response","status":204}"#
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, r#"{"action":"review_requested"}"#)) == r#"{"kind":"response","status":400}"#
+    let mismatch_payload = "{\"action\":\"review_requested\",\"repository\":{\"id\":1,\"full_name\":\"acme/widget\"},\"number\":1,\"pull_request\":{\"base\":{\"ref\":\"main\",\"repo\":{\"id\":2}},\"head\":{\"sha\":\"${GRWT_SHA}\"},\"draft\":false,\"labels\":[],\"state\":\"open\"},\"requested_reviewer\":{\"id\":1}}"
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, mismatch_payload)) == r#"{"kind":"response","status":400}"#
+    let team_payload = "{\"action\":\"review_requested\",\"repository\":{\"id\":1,\"full_name\":\"acme/widget\"},\"number\":1,\"pull_request\":{\"base\":{\"ref\":\"main\",\"repo\":{\"id\":1}},\"head\":{\"sha\":\"${GRWT_SHA}\"},\"draft\":false,\"labels\":[],\"state\":\"open\"},\"requested_team\":{\"id\":9}}"
+    assert grwt_out("delivery", grwt_delivery(GRWT_RULE, GRWT_DELIVERY, "pull_request", true, team_payload)).contains(r#""reviewer":{"kind":"team","id":9}"#)
+    assert grwt_out("delivery", "{") == "REFUSED:-2"
+    assert grwt_out("delivery", r#"{"ruleID":"r","deliveryID":"d","eventName":"ping","payload":null}"#) == "REFUSED:-2"
+
+    assert grwt_out("forward", r#"{"ok":true}"#) == "202"
+    assert grwt_out("forward", r#"{"ok":false}"#) == "503"
+    assert grwt_out("forward", "{}") == "REFUSED:-2"
+    assert grwt_out("forward", "{") == "REFUSED:-2"
+}

@@ -95,6 +95,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-github-review-runner.ts` | Wasm export signatures for GitHub review runner decision methods |
 | `src/blood/api-github-review-report.ts` | GitHub review report constants, brief/precheck, reviewer selection, source/recheck/admission, request/failure and parse decision methods |
 | `src/blood/wasm-github-review-report.ts` | Wasm export signatures for GitHub review report decision methods |
+| `src/blood/api-github-review-webhook.ts` | GitHub review webhook constants, path/secret/route/signature/content-type/request/delivery and forward-status decision methods |
+| `src/blood/wasm-github-review-webhook.ts` | Wasm export signatures for GitHub review webhook decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
@@ -233,6 +235,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, ticket record parsing/prompt assembly from `src/ticket-intake.ts`, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
 | `src/conversation/harness-feedback-intake.ts` | `harness_feedback_intake.blood` (reusing `conversation_admissions.blood`, `control_plane.blood`, `slack_forms.blood` and `abi.blood` helpers) | Availability/method/report gates, `harnessFeedbackIssue:` storage keys, prior-state replay/unconfirmed precedence, UTC-day quota selection and threshold with ordered quota+filing put, daily-limit/declined response plans, and created/rejected/unknown write-outcome plans | env/config reads, bounded request-body reading, SHA-256 fingerprinting via WebCrypto, `Date.now()` clock and UTC day serialization, Durable Object storage transactions/reads/writes, GitHub issue I/O, `Response` construction and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
+| `src/github-review-webhook.ts` | `github_review_webhook.blood` (reusing `abi.blood` JSON/UTF-16/JS-trim helpers, `conversation_admissions.blood` ordered-object helpers, `conversation_key.blood` `safe_decode_text`, `work_turn_link.blood` `is_conversation_key`, `publication_contract.blood` `is_publication_uuid` with ASCII lowercasing, `workspace_profile.blood` `encode_uri_component` and `github_review_trigger.blood` `parse_review_event`) | body/timeout constants, webhook path construction and validation, secret-plan validation/message composition, canonical route identity decoding, exact signature/content-type header gates, ordered request-gate precedence (method∈405 → route 404 → master 503 → content-type 400 → signature 401), delivery header/body/event normalization and 204/400 precedence, normalized event field order and forward 202/503 status plan | Request/Response, bounded body reading, UTF-8 decoding/JSON.parse, WebCrypto HMAC import/sign, signature verification, TypeError mapping and async orchestration |
 | `src/github-review-report.ts` | `github_review_report.blood` (reusing `github_review_trigger.blood` `match_review`, `conversation_admissions.blood` ordered-object helpers, `slack_forms.blood` JS number formatting and `abi.blood` helpers) | brief validation (conversation truthiness, model regex, JS trim and UTF-8 byte bound), eligibility precheck precedence (`invalid_brief` before event match reasons), requested reviewer user/team selection, immutable source projection field order, stale-source recheck precedence (`source_unavailable` → match reason → `base_changed`), admission gate (`admission_unconfirmed`/`admission_denied`), provider request method/header/timeout/body field-order plan with system instructions and message order, dispatch failure `provider_unconfirmed`/`provider_not_contacted` classification, completion reply usage/choice validation (safe-integer counts, details/cached bounds, total/cached refine, trimmed report code-point bounds, refusal/function_call/tool_calls restrictions) and `reported`/`invalid_reply` outcome precedence | GitHub/provider network I/O, source parsing and JSON diff serialization, SHA-256 hashing/freeze identity, Request/Response/Headers and `AbortSignal`/`readBoundedJsonResponse`, grant/proxy calls, error throwing and async orchestration |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
@@ -3544,3 +3547,72 @@ tests/github-review-source.test.ts tests/github-workflow-runs.test.ts` passed
 telemetry; file size 4 existing no growth) and `bun run check:config` exited 0;
 `bun run build:ui && bun run check:client-bundle` exited 0; `bun run
 test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (GitHub review webhook ingress decisions)
+
+A 2,542-check differential run compared the archived `git archive HEAD`
+`src/github-review-webhook.ts` with the Blood-backed wrapper in the same Bun
+process using fresh requests and mocked `forward` seams. Path construction and
+secret derivation (valid/invalid keys, UUID versions/variants/case/sentinels,
+master UTF-8 byte boundaries including multi-byte text, error class name/message
+and exact secret message bytes), route/header/method/master/content-type/
+signature precedence, signature byte tampering and body-size boundaries,
+event/delivery normalization across event names, delivery IDs, payload action/
+repository/reviewer/SHA/state/label variants, raw JSON decode/UTF-8/BOM/
+duplicate-key/lone-surrogate-escape/huge-exponent cases, forward status/throw
+mapping, forwarded call counts, response bodies and JSON-stringified forwarded
+delivery property order matched exactly (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `githubReviewWebhookConstants` | 0.776 us | `githubReviewWebhookPath` (valid) | 2.327 us |
+| `githubReviewWebhookPath` (invalid) | 1.076 us | `githubReviewWebhookSecretPlan` (valid) | 1.751 us |
+| `githubReviewWebhookSecretPlan` (invalid) | 1.278 us | `githubReviewWebhookRoute` (valid) | 2.888 us |
+| `githubReviewWebhookRoute` (invalid) | 0.736 us | `githubReviewWebhookSignatureValid` (valid) | 0.755 us |
+| `githubReviewWebhookSignatureValid` (invalid) | 0.572 us | `githubReviewWebhookContentTypeValid` (valid) | 0.746 us |
+| `githubReviewWebhookContentTypeValid` (invalid) | 0.617 us | `githubReviewWebhookRequestPlan` (ok) | 4.053 us |
+| `githubReviewWebhookRequestPlan` (405) | 1.642 us | `githubReviewWebhookDeliveryPlan` (delivery) | 16.041 us |
+| `githubReviewWebhookDeliveryPlan` (204) | 1.897 us | `githubReviewWebhookForwardStatus` | 0.616 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7
+rounds, mocked `forward` returning a fresh 202 `Response`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `githubReviewWebhookPath` (valid) | 0.225 us | 2.357 us | 10.46x |
+| `githubReviewWebhookPath` (invalid) | 0.244 us | 1.434 us | 5.87x |
+| `deriveGitHubReviewWebhookSecret` (valid, HMAC) | 13.876 us | 16.549 us | 1.19x |
+| `deriveGitHubReviewWebhookSecret` (invalid) | 0.544 us | 2.077 us | 3.82x |
+| `handleGitHubReviewWebhook` (signed ping 204) | 68.416 us | 81.199 us | 1.19x |
+| `handleGitHubReviewWebhook` (forward 202) | 83.285 us | 108.638 us | 1.30x |
+| `handleGitHubReviewWebhook` (auth 401) | 2.906 us | 5.299 us | 1.82x |
+
+Webhook path validation/encoding, secret-plan validation and NUL-delimited
+message composition, canonical route identity decoding, header signature/
+content-type gates, request-gate precedence, delivery normalization/event
+projection and forward status mapping now run in `github_review_webhook.blood`.
+TypeScript retains Request/Response, bounded body reading, TextDecoder/JSON.parse,
+WebCrypto HMAC derivation and signature verification, TypeError mapping and async
+orchestration. Reused instead of duplicating: `abi.blood` JSON/UTF-16/JS-trim
+helpers, `conversation_admissions.blood` ordered-object helpers,
+`conversation_key.blood` `safe_decode_text`, `work_turn_link.blood`
+`is_conversation_key`, `publication_contract.blood` `is_publication_uuid`
+(ASCII-lowercased for the case-insensitive pattern), `workspace_profile.blood`
+`encode_uri_component` and `github_review_trigger.blood` `parse_review_event`.
+
+Verification for this wave: `bun run build:blood` produced 17,220,447 bytes
+(sha256 `838f4461e65536471d687be933ba8a33b864421669fc0f6fb74755d3e3c62526`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,349 tests (5 new in
+`github_review_webhook_tests.blood`); targeted `bun test` for the six GitHub
+review/webhook suites passed 48 tests / 6 files; `bun test tests` passed 1,426
+tests / 189 files; `bun run typecheck`, `bun run check:quality` (tenancy 505
+files / 17 allowlisted legacy sites / 0 violations; lint ratchet 741 existing
+identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
+43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth) and
+`bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
