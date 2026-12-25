@@ -1,0 +1,187 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_revision.blood conversation decisions.
+
+priv fn wrt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "submit" { workspace_revision_submit_plan_abi(data, mut out) }
+    else if kind == "session" { workspace_revision_session_plan_abi(data, mut out) }
+    else if kind == "receipt" { workspace_revision_receipt_plan_abi(data, mut out) }
+    else if kind == "binding" { workspace_revision_binding_gate_abi(data, mut out) }
+    else if kind == "checkout" { workspace_revision_checkout_gate_abi(data, mut out) }
+    else if kind == "remote" { workspace_revision_remote_gate_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wrt_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "submit" { workspace_revision_submit_plan_abi(data, mut out) }
+    else if kind == "session" { workspace_revision_session_plan_abi(data, mut out) }
+    else if kind == "receipt" { workspace_revision_receipt_plan_abi(data, mut out) }
+    else if kind == "binding" { workspace_revision_binding_gate_abi(data, mut out) }
+    else if kind == "checkout" { workspace_revision_checkout_gate_abi(data, mut out) }
+    else if kind == "remote" { workspace_revision_remote_gate_abi(data, mut out) }
+    else { -99 }
+}
+
+priv fn wrt_revision(remote: str) -> str {
+    let binding = "11111111-1111-4111-8111-111111111111"
+    let base = "a".repeat(40)
+    let commit = "b".repeat(40)
+    let tree = "c".repeat(40)
+    "{\"bindingID\":\"${binding}\",\"base\":\"${base}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"remoteHead\":${remote}}"
+}
+
+priv fn wrt_submit_error_action() -> str {
+    r#"{"action":"reply","status":400.0,"error":"A revision requires an idempotency key and ordinary queue delivery.","code":"INVALID_WORKSPACE_REVISION","cacheControl":"no-store","key":null,"review":null,"prompt":"","digestText":""}"#
+}
+
+priv fn wrt_submit_error_revision() -> str {
+    r#"{"action":"reply","status":400.0,"error":"A revision requires the reviewed binding, base, commit, tree and expected remote head (SHA or null).","code":"INVALID_WORKSPACE_REVISION","cacheControl":"no-store","key":null,"review":null,"prompt":"","digestText":""}"#
+}
+
+test "workspace revision submit plan validates key and revision before composing prompt and digest" {
+    let revision = wrt_revision("null")
+    let with_remote = wrt_revision("\"dddddddddddddddddddddddddddddddddddddddd\"")
+    let digest = "[${revision},\"Tighten the regression check\"]"
+
+    assert wrt_out("submit", "{\"text\":\"Tighten the regression check\",\"key\":\"request-one\",\"revision\":${revision}}") ==
+        "{\"action\":\"proceed\",\"status\":0.0,\"error\":\"\",\"code\":\"\",\"cacheControl\":\"no-store\",\"key\":\"request-one\",\"review\":${revision},\"prompt\":\"Tighten the regression check\",\"digestText\":${ca_str_json(digest)}}"
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"delivery\":\"queue\",\"replaceQueue\":false,\"user\":\"alice\",\"revision\":${with_remote}}").contains("\"prompt\":\"alice: Review\"")
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"revision\":${with_remote}}").contains("\"remoteHead\":\"dddddddddddddddddddddddddddddddddddddddd\"")
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"delivery\":null,\"replaceQueue\":null,\"revision\":${with_remote}}").contains("\"action\":\"proceed\"")
+    // User truthiness and JS String coercion: empty is ignored, non-scalars stringify.
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"user\":\"\",\"revision\":${with_remote}}").contains("\"prompt\":\"Review\"")
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"user\":5,\"revision\":${with_remote}}").contains("\"prompt\":\"5: Review\"")
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"user\":[],\"revision\":${with_remote}}").contains("\"prompt\":\": Review\"")
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"request-two\",\"user\":{\"a\":1},\"revision\":${with_remote}}").contains("\"prompt\":\"[object Object]: Review\"")
+
+    // Key gate precedes revision validation and accepts only truthy keys with ordinary queue delivery.
+    assert wrt_out("submit", "{\"text\":\"Review\",\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"\",\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":0,\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":false,\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":null,\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"replaceQueue\":true,\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"delivery\":\"steer\",\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"delivery\":\"interrupt\",\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"delivery\":\"other\",\"revision\":${revision}}") == wrt_submit_error_action()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\"}") == wrt_submit_error_revision()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"revision\":null}") == wrt_submit_error_revision()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"revision\":{\"bindingID\":\"bad\"}}") == wrt_submit_error_revision()
+    assert wrt_out("submit", "{\"text\":\"Review\",\"key\":\"k\",\"revision\":${revision},\"extra\":1}").contains("\"action\":\"proceed\"")
+}
+
+test "workspace revision session plan uses JS truthiness and preserves the raw session ID" {
+    let unavailable = r#"{"action":"reply","status":409.0,"error":"There is no existing conversation session to revise.","code":"WORKSPACE_REVISION_SESSION_UNAVAILABLE","cacheControl":"no-store","sessionID":null}"#
+    assert wrt_out("session", "{}") == unavailable
+    assert wrt_out("session", "{\"sessionID\":null}") == unavailable
+    assert wrt_out("session", "{\"sessionID\":\"\"}") == unavailable
+    assert wrt_out("session", "{\"sessionID\":0}") == unavailable
+    assert wrt_out("session", "{\"sessionID\":false}") == unavailable
+    assert wrt_out("session", "{\"sessionID\":\"ses_reviewed\"}") ==
+        r#"{"action":"continue","status":0.0,"error":"","code":"","cacheControl":"no-store","sessionID":"ses_reviewed"}"#
+    assert wrt_out("session", "{\"sessionID\":5}") ==
+        r#"{"action":"continue","status":0.0,"error":"","code":"","cacheControl":"no-store","sessionID":5}"#
+}
+
+test "workspace revision receipt plan classifies conflict, accepted, refused and queue refusal" {
+    let conflict = r#"{"action":"conflict","status":409.0,"error":"idempotency_conflict","code":"WORKSPACE_REVISION_KEY_CONFLICT","cacheControl":"no-store"}"#
+    let accepted = r#"{"action":"accepted","status":0.0,"error":"","code":"","cacheControl":"no-store"}"#
+    let refused = r#"{"action":"refused","status":0.0,"error":"","code":"","cacheControl":"no-store"}"#
+    let queue_refusal = r#"{"action":"queue_refusal","status":0.0,"error":"","code":"","cacheControl":"no-store"}"#
+    assert wrt_out("receipt", "{\"kind\":\"enqueued\",\"duplicate\":true}") == conflict
+    assert wrt_out("receipt", "{\"kind\":\"enqueued\",\"duplicate\":1,\"turn\":null}") == conflict
+    assert wrt_out("receipt", "{\"kind\":\"enqueued\",\"duplicate\":true,\"turn\":{\"id\":\"turn_1\"}}") == accepted
+    assert wrt_out("receipt", "{\"kind\":\"enqueued\",\"duplicate\":false,\"turn\":null}") == accepted
+    assert wrt_out("receipt", "{\"kind\":\"enqueued\"}") == accepted
+    assert wrt_out("receipt", "{\"kind\":\"replayed\"}") == refused
+    assert wrt_out("receipt", "{\"kind\":\"conflict\"}") == refused
+    assert wrt_out("receipt", "{\"kind\":\"expired\"}") == refused
+    assert wrt_out("receipt", "{\"kind\":\"queue_full\"}") == queue_refusal
+    assert wrt_out("receipt", "{\"kind\":\"admission_in_progress\"}") == queue_refusal
+    assert wrt_out("receipt", "{\"kind\":\"unavailable\"}") == queue_refusal
+    assert wrt_out("receipt", "{}") == queue_refusal
+    assert wrt_out("receipt", "{\"kind\":5}") == queue_refusal
+}
+
+test "workspace revision binding gate checks session before binding and compares strict fields" {
+    let revision = wrt_revision("null")
+    let state = "{\"sessionID\":\"ses_reviewed\",\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"baseCommit\":\"${"a".repeat(40)}\"}}"
+    let session_revision = "{\"sessionID\":\"ses_reviewed\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${"a".repeat(40)}\"}"
+    assert wrt_out("binding", "{\"state\":${state},\"revision\":${session_revision}}") ==
+        r#"{"action":"continue","code":""}"#
+    assert wrt_out("binding", "{\"state\":${state},\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_SESSION_CHANGED"}"#
+    // Session mismatch wins even when the binding is also mismatched or absent.
+    let other_session = "{\"sessionID\":\"other\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${"a".repeat(40)}\"}"
+    assert wrt_out("binding", "{\"state\":{\"sessionID\":\"ses_reviewed\"},\"revision\":${other_session}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_SESSION_CHANGED"}"#
+    let block_binding = r#"{"action":"block","code":"WORKSPACE_REVISION_BINDING_CHANGED"}"#
+    assert wrt_out("binding", "{\"state\":{\"sessionID\":\"ses_reviewed\"},\"revision\":${session_revision}}") == block_binding
+    assert wrt_out("binding", "{\"state\":{\"sessionID\":\"ses_reviewed\",\"workspaceRepository\":null},\"revision\":${session_revision}}") == block_binding
+    assert wrt_out("binding", "{\"state\":{\"sessionID\":\"ses_reviewed\",\"workspaceRepository\":{\"status\":\"pending\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"baseCommit\":\"${"a".repeat(40)}\"}},\"revision\":${session_revision}}") == block_binding
+    let wrong_id = "{\"sessionID\":\"ses_reviewed\",\"bindingID\":\"22222222-2222-4222-8222-222222222222\",\"base\":\"${"a".repeat(40)}\"}"
+    assert wrt_out("binding", "{\"state\":${state},\"revision\":${wrong_id}}") == block_binding
+    let wrong_base = "{\"sessionID\":\"ses_reviewed\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${"d".repeat(40)}\"}"
+    assert wrt_out("binding", "{\"state\":${state},\"revision\":${wrong_base}}") == block_binding
+    // Strict optional equality distinguishes null from absent.
+    let null_session_state = "{\"sessionID\":null,\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"baseCommit\":\"${"a".repeat(40)}\"}}"
+    let absent_session_revision = "{\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${"a".repeat(40)}\"}"
+    assert wrt_out("binding", "{\"state\":${null_session_state},\"revision\":${absent_session_revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_SESSION_CHANGED"}"#
+    assert wrt_out("binding", "{\"state\":${state},\"revision\":{\"sessionID\":\"ses_reviewed\",\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"base\":\"${"a".repeat(40)}\"},\"extra\":1}") ==
+        r#"{"action":"continue","code":""}"#
+}
+
+test "workspace revision checkout and remote gates preserve failure precedence and strict equality" {
+    let revision = wrt_revision("\"dddddddddddddddddddddddddddddddddddddddd\"")
+    let revision_null = wrt_revision("null")
+    assert wrt_out("checkout", "{\"head\":null,\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_UNVERIFIED"}"#
+    assert wrt_out("checkout", "{\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_UNVERIFIED"}"#
+    assert wrt_out("checkout", "{\"head\":false,\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_UNVERIFIED"}"#
+    assert wrt_out("checkout", "{\"head\":{\"commit\":\"${"b".repeat(40)}\",\"tree\":\"${"c".repeat(40)}\",\"observedAt\":123},\"revision\":${revision}}") ==
+        r#"{"action":"continue","code":""}"#
+    assert wrt_out("checkout", "{\"head\":{\"commit\":\"${"e".repeat(40)}\",\"tree\":\"${"c".repeat(40)}\"},\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_CHANGED"}"#
+    assert wrt_out("checkout", "{\"head\":{\"commit\":\"${"b".repeat(40)}\",\"tree\":\"${"e".repeat(40)}\"},\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_CHANGED"}"#
+    assert wrt_out("checkout", "{\"head\":{},\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_CHANGED"}"#
+    assert wrt_out("checkout", "{\"head\":\"truthy\",\"revision\":${revision}}") ==
+        r#"{"action":"block","code":"WORKSPACE_REVISION_CHECKOUT_CHANGED"}"#
+
+    let changd = r#"{"action":"block","code":"WORKSPACE_REVISION_REMOTE_CHANGED"}"#
+    let ok = r#"{"action":"continue","code":""}"#
+    assert wrt_out("remote", "{\"remote\":\"dddddddddddddddddddddddddddddddddddddddd\",\"remotePresent\":true,\"revision\":${revision}}") == ok
+    assert wrt_out("remote", "{\"remote\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"remotePresent\":true,\"revision\":${revision}}") == changd
+    assert wrt_out("remote", "{\"remote\":null,\"remotePresent\":true,\"revision\":${revision}}") == changd
+    assert wrt_out("remote", "{\"remote\":null,\"remotePresent\":true,\"revision\":${revision_null}}") == ok
+    assert wrt_out("remote", "{\"remote\":null,\"remotePresent\":false,\"revision\":${revision_null}}") == changd
+    // Absent revision.remoteHead equals an absent remote value (undefined === undefined).
+    assert wrt_out("remote", "{\"remote\":null,\"remotePresent\":false,\"revision\":{}}") == ok
+    assert wrt_out("remote", "{\"remote\":\"dddddddddddddddddddddddddddddddddddddddd\",\"remotePresent\":true,\"revision\":{}}") == changd
+}
+
+test "workspace revision ABI wrappers refuse malformed JSON, wrong shapes and tiny buffers" {
+    for kind in ["submit", "session", "receipt", "binding", "checkout", "remote"] {
+        assert wrt_out(kind, "not json") == "REFUSED:-2"
+        assert wrt_out(kind, "[]") == "REFUSED:-2"
+        assert wrt_out(kind, "null") == "REFUSED:-2"
+    }
+    let revision = wrt_revision("null")
+    assert wrt_out("submit", "{\"text\":\"x\",\"key\":\"k\",\"revision\":${revision}}").len() > 0u64
+    assert wrt_tiny("submit", "{\"text\":\"x\",\"key\":\"k\",\"revision\":${revision}}") == -1
+    assert wrt_tiny("session", "{\"sessionID\":\"ses\"}") == -1
+    assert wrt_tiny("receipt", "{\"kind\":\"enqueued\"}") == -1
+    assert wrt_tiny("binding", "{}") == -1
+    assert wrt_tiny("checkout", "{}") == -1
+    assert wrt_tiny("remote", "{}") == -1
+}

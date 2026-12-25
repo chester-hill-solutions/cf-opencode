@@ -45,6 +45,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-check-collector.ts` | Workspace-check collector config/owner/route/gate/plan decision methods |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
+| `src/blood/api-workspace-revision.ts` | Conversation workspace-revision submit/session/receipt decision plans and binding/checkout/remote verification gates |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
@@ -149,6 +150,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-project-setup-source.ts` | Wasm export signatures for workspace project setup source methods |
 | `src/blood/wasm-workspace-publish.ts` | Wasm export signatures for workspace publish methods |
 | `src/blood/wasm-workspace-review.ts` | Wasm export signatures for workspace review methods |
+| `src/blood/wasm-workspace-revision.ts` | Wasm export signatures for conversation workspace-revision decision methods |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
@@ -263,6 +265,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-patch.ts` | `workspace_patch.blood` | OID revision checks, filename/header formatting, patch header parsing, repository and byte-count validation | thrown error mapping and diff subarray |
 | `src/workspace-profile.ts` | `workspace_profile.blood` | exact-key metadata objects, profile/discard/alias/control-event validation, encodeURIComponent key, lifecycle classification | constants/types |
 | `src/workspace-revision.ts` | `workspace_revision.blood` | binding ID and base/commit/tree/remoteHead validation through patch revision rules | `WorkspaceRevisionBlocked` |
+| `src/conversation/workspace-revision.ts` | `workspace_revision.blood` (reusing its selection parser, `conversation_admissions.blood` ordered JSON/strict-equality helpers, `control_plane.blood` JS string coercion and `abi.blood` helpers) | key/delivery gate, reviewed-revision validation, prompt and digest-text composition, session-availability gate, admission receipt classification, binding/checkout/remote verification gates and exact error/status/code plans | store/admission reads and writes, `turnDigest` SHA-256, `newTurn` UUID/clock inputs, `Response` construction, error classes/throw mapping, remote credential/network I/O and async orchestration |
 | `src/workspace-review-changes.ts` | `workspace_review_changes.blood` | revision match, total/file count rule, file/status/category validation, hidden path character check | union literal projection |
 | `src/workspace-github-ci.ts` | `workspace_github_ci.blood` | run URL construction | zod schemas and route constants |
 | `src/conversation/workspace-github-ci.ts` | `workspace_github_ci.blood` (reusing `workspace_review.blood`, `workspace_repository.blood`, `repository_inspection.blood`, `workspace_github_ci.blood`, `conversation_admissions.blood`, `slack_forms.blood` and `abi.blood` helpers) | retained history schema validation/normalization (strict field closure, safe integers/timestamps, commit/tree checks, run name trim/code-point bounds and Cc/Cf refusal, status/conclusion pairing, run limits, receipt parsing/equality and run-link validation), review-state classification, latest-run selection, updated-history ordering/dedupe/limit, refresh method/authority/selection/commit/body/busy/error precedence and admission-time repository-id/obsolescence/commit plans | Durable Object storage/store and settings/credential I/O, GitHub network calls, clocks (`Date.now`), admission orchestration, error classes/throw mapping, `Request`/`Response` construction and refresh flag orchestration |
@@ -3188,6 +3191,67 @@ files; `bun test tests` passed 1,412 tests / 187 files; `bun run typecheck`,
 `bun run check:quality`, `bun run check:config` and `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.
+
+### Wave added on 2026-12-25 (conversation workspace-revision decisions)
+
+A 63-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-revision.ts` (imports rewritten to this checkout's
+modules) with the Blood-backed wrapper in the same Bun process using mocked
+store/admission seams, `reviewHead`/`credential` callbacks, deterministic
+UUID/clock values and mocked remote-head fetches. Response status, headers,
+exact body text, admission arguments, call order and thrown error names/codes
+matched exactly (0 diffs) across 41 submit cases (valid and invalid revisions
+including 64-char IDs, null/string remote heads and extra/missing fields; key
+truthiness, empty/missing/non-string keys, replaceQueue and delivery variants;
+absent/empty/string/number/array/object users; quoted/escaped/Unicode text;
+missing/empty/null/number session IDs) and 22 verification cases (session and
+binding precedence, pending/missing/invalid stored receipts, null/undefined and
+mismatched review heads/trees, changed/unchanged/null remote heads with and
+without a token, 404 and thrown fetch, thrown credential and thrown reviewHead).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceRevisionSubmitPlan` (proceed) | 8.070 us | `workspaceRevisionSubmitPlan` (invalid key) | 2.803 us |
+| `workspaceRevisionSubmitPlan` (invalid revision) | 1.973 us | `workspaceRevisionSessionPlan` (continue) | 0.801 us |
+| `workspaceRevisionSessionPlan` (reply) | 0.818 us | `workspaceRevisionReceiptPlan` (conflict) | 1.017 us |
+| `workspaceRevisionReceiptPlan` (accepted) | 0.986 us | `workspaceRevisionReceiptPlan` (refused) | 0.831 us |
+| `workspaceRevisionBindingGate` (continue) | 5.065 us | `workspaceRevisionBindingGate` (block) | 4.388 us |
+| `workspaceRevisionCheckoutGate` (continue) | 3.286 us | `workspaceRevisionCheckoutGate` (unverified) | 2.466 us |
+| `workspaceRevisionRemoteGate` (continue) | 2.732 us | `workspaceRevisionRemoteGate` (changed) | 2.664 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `submitWorkspaceRevision` (accepted, mocked seams) | 54.463 us | 64.076 us | 1.18x |
+| `verifyWorkspaceRevision` (valid, mocked seams) | 11.257 us | 25.519 us | 2.27x |
+
+Conversation revision key/delivery eligibility, reviewed-revision validation,
+prompt and digest-text composition, session-availability gating, admission
+receipt precedence (key conflict vs accepted vs refused vs queue refusal) and
+binding/checkout/remote verification gates with exact strings, status codes and
+field order now run in `workspace_revision.blood`. TypeScript retains store and
+admission reads/writes, `turnDigest` SHA-256, `newTurn` UUID/clock inputs,
+`Response` construction, error classes/throw mapping, remote credential/network
+I/O and async orchestration. Reused instead of duplicating:
+`workspace_revision.blood`'s selection parser and `workspace_patch.blood`
+revision rules through it, `workspace_repository.blood`'s receipt parser at
+the wrapper boundary, `conversation_admissions.blood` ordered JSON and strict
+equality helpers, `control_plane.blood` JS string coercion (and
+`slack_forms.blood` number formatting through it) and `abi.blood` JSON/text
+helpers. The module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 16,157,971 bytes
+(sha256 `47ce87a6f5f661a6a8f1313d8e796f5f0c9aa6208f6dc9c4a3a84cd50422d595`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,260 tests (6 new); targeted `bunx vitest run
+test/workspace-revision.test.ts` passed 9 tests / 1 file; `bun test tests`
+passed 1,412 tests / 187 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
