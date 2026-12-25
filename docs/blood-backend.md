@@ -495,8 +495,8 @@ Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 170 domain modules, 295 `.blood` sources, 125 `*_tests.blood` suites,
-1,701 `@export` wrappers, 1,142 Blood tests and 138,462 lines of Blood.
+Blood backend totals: 176 domain modules, 307 `.blood` sources, 131 `*_tests.blood` suites,
+1,779 `@export` wrappers, 1,200 Blood tests and 143,502 lines of Blood.
 
 ## Performance
 
@@ -3127,7 +3127,7 @@ left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 14,826,210 bytes raw, 3,918,970 bytes gzip (sha256 `ad4ef6261c9fb33d248f6ac461bbd109f67e500c45e3d57a8d7d85670e9a84e0`).
+- `blood/backend/aboiteau_backend.wasm`: 15,405,100 bytes raw, 4,049,077 bytes gzip (sha256 `a94dd2f8cfbfd5d968512aceec8e2a2122c1bcea5a12b7dfafb3ead881c22782`).
 - Fresh-process import + instantiation of `src/blood/backend.ts`: 121.2 ms median (7 runs, 119.9–126.0 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

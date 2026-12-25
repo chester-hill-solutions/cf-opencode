@@ -1,0 +1,104 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/conversation_jobs.blood.
+
+priv fn cjt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "validate" { conversation_jobs_schedule_validate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "plan" { conversation_jobs_schedule_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "dispatch" { conversation_jobs_dispatch_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation_jobs schedule validation checks kind before time fence" {
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":0}"#) ==
+        r#"{"ok":true,"id":"turn:observe","fn":"turnObserve"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":9007199254740991}"#) ==
+        r#"{"ok":true,"id":"turn:observe","fn":"turnObserve"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":-1}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":1.5}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":9007199254740992}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe","time":{"__aboiteauNonFiniteNumber__":true}}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+    // Descriptor validation precedes timestamp validation.
+    assert cjt_out("validate", r#"{"kind":"removed:job","time":-1}"#) ==
+        r#"{"ok":false,"error":"Unknown conversation job kind: removed:job"}"#
+    assert cjt_out("validate", r#"{"kind":"removed:job","time":"nope"}"#) ==
+        r#"{"ok":false,"error":"Unknown conversation job kind: removed:job"}"#
+    assert cjt_out("validate", r#"{"kind":"turn:observe"}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+}
+
+test "conversation_jobs schedule plan writes the exact push body and payload order" {
+    let input = r#"{"kind":"turn:observe","time":9000,"payload":{"sessionID":"s-1","epoch":3,"dueAt":111,"extra":true},"now":1000}"#
+    assert cjt_out("plan", input) ==
+        r#"{"ok":true,"job":{"id":"turn:observe","fn":"turnObserve","time":9000,"payload":{"sessionID":"s-1","epoch":3,"dueAt":9000,"extra":true},"singleflight":true,"recoveryLoop":true,"retry":{"maxAttempts":1,"baseDelayMs":100,"maxDelayMs":1000}}}"#
+    // Absent payload defaults to an object holding only the dueAt fence.
+    assert cjt_out("plan", r#"{"kind":"admission:retry","time":0}"#) ==
+        r#"{"ok":true,"job":{"id":"admission:retry","fn":"admissionRetry","time":0,"payload":{"dueAt":0},"singleflight":true,"recoveryLoop":true,"retry":{"maxAttempts":1,"baseDelayMs":100,"maxDelayMs":1000}}}"#
+    assert cjt_out("plan", r#"{"kind":"turn:observe","time":-1,"payload":{}}"#) ==
+        r#"{"ok":false,"error":"conversation job time must be an epoch millisecond"}"#
+    assert cjt_out("plan", r#"{"kind":"nope","time":-1,"payload":{}}"#) ==
+        r#"{"ok":false,"error":"Unknown conversation job kind: nope"}"#
+}
+
+test "conversation_jobs schedule plan coalesces only a matching future owner" {
+    let prior = r#"{"id":"turn:observe","capability":"conversation-jobs","fn":"turnObserve","time":5000,"payload":{"sessionID":"s-1","epoch":3,"dueAt":5000},"singleflight":true,"recoveryLoop":true}"#
+    let next = "{\"kind\":\"turn:observe\",\"time\":8000,\"payload\":{\"sessionID\":\"s-1\",\"epoch\":3},\"prior\":${prior},\"now\":1000}"
+    assert cjt_out("plan", next) ==
+        r#"{"ok":true,"job":{"id":"turn:observe","fn":"turnObserve","time":5000,"payload":{"sessionID":"s-1","epoch":3,"dueAt":5000},"singleflight":true,"recoveryLoop":true,"retry":{"maxAttempts":1,"baseDelayMs":100,"maxDelayMs":1000}}}"#
+    // Earlier next deadline wins over the future prior.
+    let earlier = "{\"kind\":\"turn:observe\",\"time\":3000,\"payload\":{\"sessionID\":\"s-1\",\"epoch\":3},\"prior\":${prior},\"now\":1000}"
+    assert cjt_out("plan", earlier).contains(r#""time":3000"#)
+    // Owner mismatch does not preserve the prior deadline.
+    let different = "{\"kind\":\"turn:observe\",\"time\":8000,\"payload\":{\"sessionID\":\"s-2\",\"epoch\":3},\"prior\":${prior},\"now\":1000}"
+    assert cjt_out("plan", different).contains(r#""time":8000"#)
+    // Prior is no longer future.
+    let expired = "{\"kind\":\"turn:observe\",\"time\":8000,\"payload\":{\"sessionID\":\"s-1\",\"epoch\":3},\"prior\":${prior},\"now\":5000}"
+    assert cjt_out("plan", expired).contains(r#""time":8000"#)
+    // Different function does not coalesce.
+    let other_fn = r#"{"id":"turn:observe","fn":"admissionRetry","time":5000,"payload":{"sessionID":"s-1","epoch":3},"singleflight":true,"recoveryLoop":true}"#
+    let mismatched = "{\"kind\":\"turn:observe\",\"time\":8000,\"payload\":{\"sessionID\":\"s-1\",\"epoch\":3},\"prior\":${other_fn},\"now\":1000}"
+    assert cjt_out("plan", mismatched).contains(r#""time":8000"#)
+}
+
+test "conversation_jobs dispatch classifies known handlers and normalizes payloads" {
+    assert cjt_out("dispatch", r#"{"fn":"turnObserve","payload":{"sessionID":"s-1","epoch":3,"dueAt":9,"reason":"x","prompt":"drop"}}"#) ==
+        r#"{"matched":true,"kind":"turn:observe","handler":"turnObserve","payload":{"epoch":3,"sessionID":"s-1","dueAt":9,"reason":"x"}}"#
+    assert cjt_out("dispatch", r#"{"fn":"idleClose","payload":{"runtimeGeneration":"g1","epoch":-1,"dueAt":1.5,"admissionID":"a1"}}"#) ==
+        r#"{"matched":true,"kind":"container:idle","handler":"idleClose","payload":{"admissionID":"a1","runtimeGeneration":"g1"}}"#
+    assert cjt_out("dispatch", r#"{"fn":"removedLegacyHandler","payload":{"sessionID":"s-1"}}"#) ==
+        r#"{"matched":false}"#
+    assert cjt_out("dispatch", r#"{"fn":"turnObserve","payload":null}"#) ==
+        r#"{"matched":true,"kind":"turn:observe","handler":"turnObserve","payload":{}}"#
+    assert cjt_out("dispatch", r#"{"fn":"turnObserve"}"#) ==
+        r#"{"matched":true,"kind":"turn:observe","handler":"turnObserve","payload":{}}"#
+}
+
+test "conversation_jobs dispatch covers every documented job kind" {
+    assert cjt_out("dispatch", r#"{"fn":"turnObserve","payload":{}}"#).contains(r#""kind":"turn:observe""#)
+    assert cjt_out("dispatch", r#"{"fn":"admissionRetry","payload":{}}"#).contains(r#""kind":"admission:retry""#)
+    assert cjt_out("dispatch", r#"{"fn":"checkpointRetry","payload":{}}"#).contains(r#""kind":"checkpoint:retry""#)
+    assert cjt_out("dispatch", r#"{"fn":"recoveryWake","payload":{}}"#).contains(r#""kind":"recovery:wake""#)
+    assert cjt_out("dispatch", r#"{"fn":"legacyBootstrap","payload":{}}"#).contains(r#""kind":"legacy:bootstrap""#)
+    assert cjt_out("dispatch", r#"{"fn":"leaseRenew","payload":{}}"#).contains(r#""kind":"lease:renew""#)
+    assert cjt_out("dispatch", r#"{"fn":"idleClose","payload":{}}"#).contains(r#""kind":"container:idle""#)
+    assert cjt_out("dispatch", r#"{"fn":"checkNotify","payload":{}}"#).contains(r#""kind":"check:notify""#)
+    assert cjt_out("dispatch", r#"{"fn":"replyDeliver","payload":{}}"#).contains(r#""kind":"reply:deliver""#)
+    assert cjt_out("dispatch", r#"{"fn":"workspaceSync","payload":{}}"#).contains(r#""kind":"workspace:sync""#)
+    assert cjt_out("dispatch", r#"{"fn":"automationRun","payload":{}}"#).contains(r#""kind":"automation:run""#)
+    assert cjt_out("dispatch", r#"{"fn":"githubReviewRun","payload":{}}"#).contains(r#""kind":"github-review:run""#)
+    assert cjt_out("dispatch", r#"{"fn":"harnessFeedbackVerify","payload":{}}"#).contains(r#""kind":"harness-feedback:verify""#)
+}
+
+test "conversation_jobs ABI refuses malformed or wrong-shape wrappers" {
+    assert cjt_out("validate", "null") == "REFUSED:-2"
+    assert cjt_out("validate", "{}") == "REFUSED:-2"
+    assert cjt_out("plan", "[]") == "REFUSED:-2"
+    assert cjt_out("dispatch", "{}") == "REFUSED:-2"
+}
