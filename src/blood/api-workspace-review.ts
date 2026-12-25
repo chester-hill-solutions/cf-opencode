@@ -1,5 +1,5 @@
 import { callJson, wasm } from "./runtime.js"
-import { callDecodedJson, callFlag } from "./undefined-json.js"
+import { callDecodedJson, callFlag } from "./stored-json.js"
 
 export interface WorkspaceReviewErrorPlanJson {
   status: number

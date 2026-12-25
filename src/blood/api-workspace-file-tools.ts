@@ -1,5 +1,5 @@
 import { callJson, callOut, callText, jsonForBlood, wasm, writePair } from "./runtime.js"
-import { callFlag } from "./undefined-json.js"
+import { callFlag } from "./stored-json.js"
 
 export interface WorkspaceFileToolNamesJson {
   head: string

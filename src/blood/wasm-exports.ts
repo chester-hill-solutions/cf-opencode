@@ -7,10 +7,12 @@ import type { DeliveryControlsWasmExports } from "./wasm-delivery-controls.js"
 import type { ConversationLeaseWasmExports } from "./wasm-conversation-lease.js"
 import type { ConversationAdmissionsWasmExports } from "./wasm-conversation-admissions.js"
 import type { WorkspaceReviewWasmExports } from "./wasm-workspace-review.js"
+import type { WorkspaceChecksWasmExports } from "./wasm-workspace-checks.js"
+import type { WorkspaceAccessWasmExports } from "./wasm-workspace-access.js"
 import type { WorkspacePublishWasmExports } from "./wasm-workspace-publish.js"
 import type { WorkspaceFileToolsWasmExports } from "./wasm-workspace-file-tools.js"
 
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspacePublishWasmExports, WorkspaceFileToolsWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceFileToolsWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void

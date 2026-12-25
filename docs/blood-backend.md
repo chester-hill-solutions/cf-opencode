@@ -34,10 +34,14 @@ messages) live in `blood/backend/`.
 | `src/blood/api-conversation-lease.ts` | Conversation-side lease constants, status, ensure/renew/maintain gates, release plans, acknowledgement and acquire/release effect decision methods |
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
+| `src/blood/api-workspace-checks.ts` | Immutable workspace-check constants/keys, turn-owner and binding gates, public request and freshness plans, upload/stream/setup/embedded/export/route/error/review evidence decision methods |
+| `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
-| `src/blood/undefined-json.ts` | Shared Blood undefined-marker decoder, decoded JSON call helper and scalar flag call helper |
+| `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
+| `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
+| `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
@@ -216,6 +220,8 @@ listed decisions are resolved inside Blood.
 | `src/conversation/delivery-controls.ts` | `delivery_controls.blood` | schedule job plan (active observe retry payload/timing/reason and FIFO head admission retry timing/payload), steer text trim/refusal, unavailable/admission/active-turn gates, success/failure/ambiguous outcome shapes and event descriptor, stop follow-up trim and phase/turn/active refusal precedence, interrupt target normalization and deferrable cold-stop gate, ordered handler plans (durable intent preparation, queue write/enqueue/replace/clear/retry timing, stop-requested mark, pending/record/claim fences, outcome and exact response shapes), turn cancel target/terminal/queued decisions and queued removal/schedule plans, deferred-stop recovery gate and stop messages | storage/store transactions and mutations, `withLock`, clocks (`Date.now`), `crypto.randomUUID`, SHA-256 `turnDigest`, `newTurn`, provider steer/interrupt calls, job scheduling, event delivery and orchestration |
 | `src/conversation/lease.ts` | `conversation_lease.blood` (distinct from `leases.blood` and `lease_state.blood`) | conversation-side lease intent/retry decisions: status unreadable error, ensureHeld disabled/released/current branches, renew/maintain missing/released/acquire classification, releaseAfterStop/releaseUnused gates and stop confirmations, release-pending retry records with cleared errorCode, ordered persist/clear/count/telemetry/throw effect descriptors, acquire pending/acknowledgement timing and 429/non-OK/network/ack failure decisions, release failure/success decisions and acknowledgement JSON object strict `ok === true` validation | storage reads/transactions, Settings fetch, `AbortSignal` timeouts, job schedule/cancel, advisory counters, telemetry emission, `withSpan`, clocks (`Date.now`), serialization queue and orchestration |
 | `src/conversation/admissions.ts` | `conversation_admissions.blood`, `conversation_admission_runtime.blood` | enqueue recovery/maintenance gates, queue entry construction and field order, blocked/branch/waiting-key ordering, branch task expired/conflict/replayed decisions, begin-turn/store-job/abandon plans, accepted outcome announce and queued Slack text/blocks notices, queued retry patches and wake-head timing; claim gates/start plan, drain gates/telemetry, head eligibility/time/phase fences, queued turn/session selection, session-failure precedence and retry/finish plans, revision release/block gates, automation hold reconciliation/disposition classification/cleanup plans, budget denied/conflict/unavailable/already-dispatched/granted decisions, dispatch marker/scope/ambiguous/success plans, accepted-turn bookkeeping failure/settled telemetry, resume-dispatched advance/wake plans and start-run time/patch/turn/job/turn-started plans; reuses `turns.blood` (`waiting_key`, `claimed_queued_revision`), `queue.blood` constants/capacity and `budget.blood` `next_budget_reset` | storage/store transactions and `mutateConversation`, locks, UUIDs, clocks (`Date.now`), error message extraction, `verifyRevision`, session/prompt/settings/startStream, job scheduling, delivery/telemetry emission, budget/session/automation calls, `withLock`/claim scope and orchestration |
+| `src/conversation/workspace-checks.ts` | `workspace_checks.blood` (distinct from `workspace_check.blood`, `workspace_check_dispatch.blood` and `workspace_check_snapshot.blood`) | turn-owner matching (matching binding, active turn match/reserved/safe), owner parsing/identity/grant validation, public check request projection and base-operator refusal, freshness status/body current/stale/unknown and embedded revision rules, read deadline/chunk limits, upload descriptor header/digest validation, stored-source metadata/length/framing and stream source/digest acceptance, source metadata and offline/project setup gates, embedded reuse/recovery/head fencing/requested/exported intent projection, list/create/intent-limit/busy/eligibility/binding-conflict gates, route/method/id/operation plans, exact error/response plans, review evidence classification and review payload projection | storage/R2/DO reads/writes/transactions, decryption/encryption, crypto keys and SHA-256 hashing, container control HTTP/git/network I/O, streams, `AbortSignal`/timeouts, clocks (`Date.now`), error classes/throw mapping, orchestration and `Response` construction |
+| `src/conversation/workspace-access.ts` | `workspace_access.blood` (reusing `turns.blood`, `control_auth.blood` and `slack_forms.blood`) | issue/submit/tool input validation (actor/turn/capability patterns, workspace-key bounds, strict tool keys, UTF-16 limits), route/method/auth/scope gates, request/live-link/active/scope classification, catalog/error/lookup/saved-status/workspace-source projections, request-access and migration plans, prompt claim/message/posted projections, stage/verified/expired/remembered record plans with explicit undefined-marker preservation, credential preimage projection, connection JSON equality, observe/continue/expire/resume/can-resume/patch/synthetic decisions and prompt/status text | Durable Object storage/transactions, vault and Settings credential RPC, Slack/workspace HTTP, WebCrypto SHA-256, UUID/capability randomness, clocks (`Date.now`), logging/error throws, `Response` construction and orchestration |
 
 ## What remains in TypeScript
 
@@ -277,20 +283,18 @@ transports. Relative to the open tickets:
   preview/proof/log/inspection/snapshot/plan/apply decisions and conversation
   runtime-upgrade pending/resume/plan/apply decisions, conversation
   delivery-control steer/stop/cancel/deferred-stop decisions,
-  conversation-side lease intent/retry/acknowledgement decisions and
-  conversation admission enqueue/drain/dispatch/accept decisions now run in
-  Blood alongside accounting and reservations; `recovery-actions` is already
-  covered by `recovery_actions.blood`. The next high-value ticket-aligned
-  candidate is `src/conversation/workspace-checks.ts` (793-line conversation
-  workspace-check policy: active turn/owner/reservation/binding authority,
-  freshness response and request projection, offline/project-setup inputs,
-  snapshot/row/owner validation and exact error/status precedence), reusing
-  `workspace_check.blood`, `workspace_check_snapshot.blood`,
-  `workspace_check_dispatch.blood`, `workspace_review_changes.blood` and
-  `workspace_offline_setup_report.blood` rather than duplicating their rules,
-  alongside the remaining conversation maintenance/review
-  (`workspace-review.ts`, `workspace-access.ts`, `message-pipeline.ts`) and
-  settings/usage route decisions.
+  conversation-side lease intent/retry/acknowledgement decisions, conversation
+  admission enqueue/drain/dispatch/accept decisions, immutable workspace-check
+  turn-owner/freshness/upload/embedded/route/review decisions, workspace-access
+  request/live-link/scope/observe/resume decisions, workspace-review
+  selection/comparison/route/restore decisions, workspace-publish
+  route/binding/access/stage/receipt/evidence decisions and workspace file-tool
+  validation/intent/result/registration decisions now run in Blood alongside
+  accounting and reservations; `recovery-actions` is already covered by
+  `recovery_actions.blood`. The next high-value ticket-aligned candidates are
+  `src/conversation/checkpoints.ts`, `src/conversation/workspace-check-dispatcher.ts`
+  and `src/conversation/slack-adapter.ts` alongside the remaining conversation
+  maintenance and settings/usage route decisions.
 
 ## Build and test
 
@@ -316,18 +320,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 7923617 bytes -> blood/backend/aboiteau_backend.wasm (sha256 5a09c9a61775da9c48af410ee6e5412f48a88cd7f8d232048fb475f3699f6d1a)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=774 executed=10 passed=774 failed=0 skipped=0 refused=0 cached=764` (exit 0)
+- `bun run build:blood` — `built 8938679 bytes -> blood/backend/aboiteau_backend.wasm (sha256 b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=795 executed=27 passed=795 failed=0 skipped=0 refused=0 cached=768` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.27 s (exit 0)
-- `bunx vitest run test/workspace-file-tools.test.ts` — `1 file passed, 4 tests passed` in 9.15 s (exit 0); full `bun run test:workers` deferred to parent integration
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.95 s (exit 0)
+- `bun run test:workers` — `161 test files passed, 1171 tests passed` in 236.27 s (exit 0)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 129 domain modules, 217 `.blood` sources, 86 `*_tests.blood` suites,
-881 `@export` wrappers, 774 Blood tests and 85,944 lines of Blood.
+Blood backend totals: 134 domain modules, 222 `.blood` sources, 88 `*_tests.blood` suites,
+986 `@export` wrappers, 795 Blood tests and 91,129 lines of Blood.
 
 ## Performance
 
@@ -1602,10 +1606,200 @@ candidate is `src/conversation/workspace-checks.ts` (conversation workspace-chec
 `workspace_check.blood`, `workspace_check_snapshot.blood`, `workspace_check_dispatch.blood` and
 `workspace_offline_setup_report.blood`).
 
+### Wave added on 2026-12-24 (workspace-check decisions)
+
+A 53-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-checks.ts` with the Blood-backed wrapper in the
+same Bun process with mocked Durable Object storage/list/get/transaction, state
+store, R2 bucket, container control responses and embedded source heads.
+Returned values, `Response` status/headers/bodies, thrown error names/messages/
+status/codes, storage/control call traces and `store.get` counts matched
+exactly across turn-owner matching and mutations, list caps/wrong-key/invalid
+rows, get missing/valid/invalid/mismatched intents, turn-owner lookup and
+assert-owner gates, legacy/embedded freshness current/stale/unknown, binding
+match checks, current-head warm/cold/busy, route/method/create/get/freshness/
+source/error responses, review patch/changes ok/refused/unavailable/cold
+branches, and `readWorkspaceCheckBytes` null/oversize/timeout/data paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workspaceChecksConstants` | 1.363 us |
+| `workspaceChecksKeys` | 1.439 us |
+| `workspaceChecksTurnOwnerMatches` | 17.073 us |
+| `workspaceChecksParseOwner` | 3.164 us |
+| `workspaceChecksOwnerLookupGate` | 0.799 us |
+| `workspaceChecksBindingDecision` | 9.409 us |
+| `workspaceChecksAssertBinding` | 5.753 us |
+| `workspaceChecksBindingConflict` | 9.298 us |
+| `workspaceChecksPublicRequest` | 6.325 us |
+| `workspaceChecksFreshnessStatus` | 16.521 us |
+| `workspaceChecksEmbeddedFreshnessStatus` | 16.959 us |
+| `workspaceChecksFreshnessBody` | 16.341 us |
+| `workspaceChecksReadStart` | 0.768 us |
+| `workspaceChecksReadChunk` | 0.784 us |
+| `workspaceChecksUploadDescriptor` | 1.364 us |
+| `workspaceChecksStoredSourceMetadata` | 2.551 us |
+| `workspaceChecksStoredStreamLength` | 1.068 us |
+| `workspaceChecksStreamAccept` | 21.283 us |
+| `workspaceChecksSourceMetadata` | 3.232 us |
+| `workspaceChecksStreamSetupInput` | 3.248 us |
+| `workspaceChecksOfflineSourceGate` | 15.039 us |
+| `workspaceChecksOfflineSymlinkGate` | 0.668 us |
+| `workspaceChecksOfflineResultGate` | 1.329 us |
+| `workspaceChecksSourceAvailableGate` | 0.590 us |
+| `workspaceChecksHeadSourceGate` | 0.588 us |
+| `workspaceChecksRecoverUploadGate` | 2.730 us |
+| `workspaceChecksProjectSetupGate` | 2.187 us |
+| `workspaceChecksProjectSetupBinding` | 5.319 us |
+| `workspaceChecksEmbeddedOwnerGate` | 0.544 us |
+| `workspaceChecksReuseGate` | 20.523 us |
+| `workspaceChecksOwnerHeadGate` | 17.703 us |
+| `workspaceChecksEmbeddedHeadGate` | 6.013 us |
+| `workspaceChecksHeadShape` | 1.667 us |
+| `workspaceChecksVerifiedSnapshotGate` | 10.884 us |
+| `workspaceChecksHeadFence` | 2.283 us |
+| `workspaceChecksRequestedIntent` | 11.074 us |
+| `workspaceChecksExportUpdate` | 47.414 us |
+| `workspaceChecksMatchSourceGate` | 21.240 us |
+| `workspaceChecksPersistIntentGate` | 0.899 us |
+| `workspaceChecksIntentLimit` | 0.648 us |
+| `workspaceChecksListGate` | 0.605 us |
+| `workspaceChecksListRow` | 16.885 us |
+| `workspaceChecksEligibleBinding` | 5.551 us |
+| `workspaceChecksBusyGate` | 1.211 us |
+| `workspaceChecksCreateExisting` | 19.417 us |
+| `workspaceChecksCreateReply` | 18.564 us |
+| `workspaceChecksSnapshotRefusal` | 0.698 us |
+| `workspaceChecksCryptoKeyGate` | 0.726 us |
+| `workspaceChecksWarmGate` | 0.604 us |
+| `workspaceChecksGetAction` | 15.405 us |
+| `workspaceChecksSourceRetained` | 15.807 us |
+| `workspaceChecksRoute` | 1.414 us |
+| `workspaceChecksErrorReply` | 0.842 us |
+| `workspaceChecksReviewWarmGate` | 0.784 us |
+| `workspaceChecksReviewEvidence` | 0.926 us |
+| `workspaceChecksReviewPayload` | 8.467 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `matchesWorkspaceCheckTurnOwner` | 10.207 us | 13.867 us | 1.36x |
+| `get` (stored intent) | 19.028 us | 16.925 us | 0.89x |
+| `list` (one intent) | 17.236 us | 18.597 us | 1.08x |
+
+Intent, owner and snapshot validation reuse `workspace_check.blood`,
+`workspace_repository.blood`, `workspace_check_snapshot.blood` and the
+project/offline setup report modules rather than duplicating their rules;
+`workspace_checks.blood` owns only the decisions unique to
+`workspace-checks.ts`. Storage/R2/DO transactions, encryption/decryption,
+crypto keys, SHA-256 hashing, control-port HTTP, streams, timers and
+orchestration stay in TypeScript. Absolute wrapper cost stays below 20 us per
+call on these paths.
+
+### Wave added on 2026-12-24 (workspace-access decisions)
+
+A 69-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-access.ts` with the Blood-backed wrapper in the same
+Bun process with mocked Durable Object storage/transactions, state store,
+Settings credential RPC, Slack/wake/client seams, a fixed clock and
+deterministic UUID/random-byte/fetch stubs. Returned values, `Response`
+status/headers/bodies, thrown error names/messages, storage snapshots and
+operation traces, Slack prompt payloads, state patches, wake/withClient/synthetic
+calls and fetch calls matched exactly across route/method/auth/scope precedence,
+issue/submit/tool validation, catalog/lookup/request-access branches, intake
+migrate/link/submit/unknown paths, prompt claim/message/posted projections,
+stage prior/fresh/inactive paths, observe early/delivered/resume/waiting/expired/
+known-workspace/retry flows, submit denied/unavailable/success/closed paths,
+accept/remember/finish-remembering branches, migrate/unconfigured/actor-denied
+paths, resume status/prompt/remember text, expire/can-resume/readSaved decisions
+and clear. One exactness issue found during the differential was fixed: provider
+connections carry an explicit `projection: undefined` property through object
+spreads, so stored-record APIs now encode undefined properties with the existing
+`__aboiteauUndefined__` marker on input and restore them on output; shared
+stored-JSON/bool helpers were extracted into `src/blood/stored-json.ts` for reuse
+with the conversation-lease and workspace-sync APIs (no DRY baseline growth).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workspaceAccessConstants` | 1.588 us |
+| `workspaceAccessRoute` | 0.560 us |
+| `workspaceAccessToolMethod` | 0.740 us |
+| `workspaceAccessToolAuth` | 0.785 us |
+| `workspaceAccessIssueInput` | 2.172 us |
+| `workspaceAccessSubmitInput` | 2.442 us |
+| `workspaceAccessToolInput` | 1.391 us |
+| `workspaceAccessScope` | 4.556 us |
+| `workspaceAccessToolScope` | 5.690 us |
+| `workspaceAccessHasLiveLink` | 5.174 us |
+| `workspaceAccessActiveRequest` | 7.141 us |
+| `workspaceAccessCatalogReply` | 3.014 us |
+| `workspaceAccessErrorReply` | 0.988 us |
+| `workspaceAccessLookupResult` | 2.387 us |
+| `workspaceAccessSavedStatusAction` | 0.973 us |
+| `workspaceAccessWorkspaceSource` | 1.847 us |
+| `workspaceAccessRequestAccessPlan` | 4.057 us |
+| `workspaceAccessCredentialInput` | 3.003 us |
+| `workspaceAccessConnectionsEqual` | 2.980 us |
+| `workspaceAccessStageRecord` | 11.466 us |
+| `workspaceAccessStagePriorMatches` | 5.908 us |
+| `workspaceAccessPromptClaim` | 9.696 us |
+| `workspaceAccessPromptMessage` | 11.092 us |
+| `workspaceAccessPromptPosted` | 8.756 us |
+| `workspaceAccessIntakeRoute` | 0.869 us |
+| `workspaceAccessIssueLinkGate` | 7.293 us |
+| `workspaceAccessIssueLinkResult` | 9.884 us |
+| `workspaceAccessSubmitGate` | 7.882 us |
+| `workspaceAccessSubmitResult` | 0.899 us |
+| `workspaceAccessAcceptGate` | 9.819 us |
+| `workspaceAccessVerifiedRecord` | 10.773 us |
+| `workspaceAccessFinishRememberGate` | 12.959 us |
+| `workspaceAccessMigrateVerified` | 0.613 us |
+| `workspaceAccessMigrateRemembered` | 0.587 us |
+| `workspaceAccessRememberReply` | 0.761 us |
+| `workspaceAccessObserveEntry` | 2.308 us |
+| `workspaceAccessObserveStart` | 6.088 us |
+| `workspaceAccessObservePlan` | 6.738 us |
+| `workspaceAccessContinueGate` | 3.541 us |
+| `workspaceAccessExpireDecision` | 12.073 us |
+| `workspaceAccessResumeNeedsPatch` | 1.676 us |
+| `workspaceAccessResumePatch` | 1.532 us |
+| `workspaceAccessVerifiedPrompt` | 3.843 us |
+| `workspaceAccessUnavailableVerifiedText` | 0.482 us |
+| `workspaceAccessResumeStatusText` | 1.450 us |
+| `workspaceAccessResumeRememberGate` | 0.896 us |
+| `workspaceAccessCanResume` | 6.909 us |
+| `workspaceAccessSyntheticPayload` | 3.331 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `expire` (mock storage) | 3.048 us | 12.807 us | 4.20x |
+| `observe` early return | 0.253 us | 2.089 us | 8.26x |
+| `route` (intake path) | 0.786 us | 2.473 us | 3.15x |
+
+These are low-frequency control and early-exit paths; absolute wrapper cost stays
+under 13 us per call. Full observe/submit flows cross several ordered decisions;
+the differential confirmed the same storage, Slack and synthetic-effect sequence.
+Input/record validation reuses `turns.blood`, `control_auth.blood` and
+`slack_forms.blood` rather than duplicating those rules; storage/DO transactions,
+vault and Settings credential RPC, Slack/workspace HTTP, SHA-256 hashing,
+UUID/capability generation, clocks (`Date.now`), logging/throw mapping, `Response`
+construction and orchestration stay in TypeScript.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 7,923,617 bytes raw, 2,236,048 bytes gzip (sha256 `5a09c9a61775da9c48af410ee6e5412f48a88cd7f8d232048fb475f3699f6d1a`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 74.4 ms median (7 runs, 73.1–75.7 ms). This workspace-file-tools wave adds 350,586 bytes of file-tool policy, validation, receipt/result and registration plans to the previous 7,573,031-byte wasm. The module-loader baseline on this host was about 70–74 ms for any single TypeScript import during the run, so wasm load adds only a few milliseconds.
+- `blood/backend/aboiteau_backend.wasm`: 8,938,679 bytes raw, 2,452,110 bytes gzip (sha256 `b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 77.4 ms median (7 runs, 76.6–81.0 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish and workspace file-tool policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

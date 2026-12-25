@@ -1,5 +1,5 @@
 import { wasm } from "./runtime.js"
-import { callDecodedJson } from "./undefined-json.js"
+import { callDecodedJson } from "./stored-json.js"
 
 export interface AdmissionSlackTargetJson {
   channel: string

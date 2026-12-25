@@ -1,5 +1,5 @@
+import { callDecodedJson } from "./stored-json.js"
 import { wasm } from "./runtime.js"
-import { callDecodedJson } from "./undefined-json.js"
 
 export interface ConversationLeaseConstantsJson {
   key: string
