@@ -3464,3 +3464,75 @@ DRY 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth)
 and `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.
+
+### Wave added on 2026-12-25 (GitHub review-source validation and projection decisions)
+
+A 3,553-scenario differential run compared the archived `git archive HEAD`
+`src/github-review-source.ts` with the Blood-backed wrapper in the same Bun
+process using mocked fetchers and fresh `Response` bodies. Request URL, method,
+redirect, accept/API-version/user-agent/authorization headers, AbortSignal
+presence, fetch call counts and outcome (JSON-stringified result property order
+or `GitHubReviewSourceError` name/message) matched exactly (0 diffs) across
+repository identity inputs and response schemas, snapshot input and payload
+matrices (extra fields, case-preserved names, Unicode Kelvin lowercase,
+codepoint vs UTF-16 length boundaries, labels/reviewers/teams ordering and
+duplicates), diff inputs (40/64-char SHAs and RegExp.test coercion), all file
+statuses, hunk header/patch edge cases (CRLF, missing newline markers, partial
+hunks, trailing newlines, multiple hunks), numeric safe-integer boundaries, the
+300-file cap, 128 KiB JSON.stringify byte cap including near-boundary padding,
+redirect/location/status/oversized-body/network failures and malformed wrapper
+shapes. Lone UTF-16 surrogates in response strings were excluded from the exact
+matrix: the shared UTF-8 wasm ABI normalizes them to U+FFFD, as in other Blood
+modules.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `githubReviewSourceConstants` | 2.731 us | `githubReviewSourceValidRepository` | 0.503 us |
+| `githubReviewSourceValidRepository` (invalid) | 0.429 us | `githubReviewSourceValidSnapshotInput` | 0.942 us |
+| `githubReviewSourceRequestPlan` (repository) | 3.618 us | `githubReviewSourceRequestPlan` (snapshot) | 3.924 us |
+| `githubReviewSourceRequestPlan` (diff) | 4.553 us | `githubReviewSourceResponseGate` | 0.512 us |
+| `githubReviewSourceHunkRange` | 1.069 us | `githubReviewSourceValidatePatch` | 1.400 us |
+| `githubReviewSourceParseRepository` | 2.152 us | `githubReviewSourceParseSnapshot` | 11.579 us |
+| `githubReviewSourceParseComparison` | 13.799 us | `githubReviewSourceParseComparison` (invalid) | 7.066 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds,
+mocked fetcher returning a fresh 200 JSON `Response`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `readGitHubReviewRepository` (valid, mocked fetch) | 36.702 us | 45.657 us | 1.24x |
+| `readGitHubReviewSnapshot` (valid, mocked fetch) | 42.181 us | 58.311 us | 1.38x |
+| `readGitHubReviewDiff` (valid, mocked fetch) | 42.423 us | 58.779 us | 1.39x |
+| `readGitHubReviewRepository` (invalid before fetch) | 0.645 us | 2.061 us | 3.19x |
+
+Canonical owner/repository name validation, SHA and positive/nonnegative
+safe-integer checks, snapshot/repository/comparison schema and identity
+validation, hunk header parsing, patch hunk completeness/count validation, JS
+`JSON.stringify` byte-size accounting, request URL/header plans, response gate
+and ordered result projections now run in `github_review_source.blood`.
+TypeScript retains HTTP fetches, `Headers`/`AbortSignal` construction, bounded
+JSON response reading, `GitHubReviewSourceError` construction/throw mapping and
+async orchestration. Reused instead of duplicating: `abi.blood` JSON/UTF
+helpers, `conversation_admissions.blood` ordered JSON helpers,
+`workspace_repository.blood`'s 40/64 lowercase hex commit predicate,
+`slack_forms.blood`'s JS number formatting and
+`provider_catalog_cache.blood`'s canonical JSON integer numbers. The module
+adds no top-level wasm initialization. `src/github-review-source.ts` reuses the
+API JSON interfaces to keep the DRY baseline unchanged.
+
+Verification for this wave: `bun run build:blood` produced 16,688,476 bytes
+(sha256 `70d134661dbeba4bc390819616ae4397a763ffc5874541849645391db1a03c10`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,317 tests (7 new in
+`github_review_source_tests.blood`); targeted `bun test
+tests/github-review-source.test.ts tests/github-workflow-runs.test.ts` passed
+19 tests / 2 files; `bun test tests` passed 1,426 tests / 189 files;
+`bun run typecheck`, `bun run check:quality` (tenancy 497 files / 18 allowlisted
+/ 0 violations; lint ratchet 741 existing identities, no new debt; strict types
+165 existing diagnostics, no new debt; DRY 43/355 at 40 and 29/262 at 50;
+telemetry; file size 4 existing no growth) and `bun run check:config` exited 0;
+`bun run build:ui && bun run check:client-bundle` exited 0; `bun run
+test:workers` was left to parent integration.

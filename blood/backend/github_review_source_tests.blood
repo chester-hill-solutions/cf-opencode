@@ -1,0 +1,424 @@
+namespace aboiteau.backend
+
+// Blood regression tests for github_review_source.blood.
+
+priv fn grst_out(kind: str, input: str) -> str {
+    let out: [u8; 196608] = [0; 196608]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_review_source_constants_abi(bytes, mut out) }
+    else if kind == "hunk" { github_review_source_hunk_range_abi(bytes, mut out) }
+    else if kind == "plan" { github_review_source_request_plan_abi(bytes, mut out) }
+    else if kind == "parseRepository" { github_review_source_parse_repository_abi(bytes, mut out) }
+    else if kind == "parseSnapshot" { github_review_source_parse_snapshot_abi(bytes, mut out) }
+    else if kind == "parseComparison" { github_review_source_parse_comparison_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn grst_flag(kind: str, input: str) -> i32 {
+    let bytes = std.bytes.of_str(input)
+    if kind == "validRepository" { github_review_source_valid_repository_abi(bytes) }
+    else if kind == "validSnapshot" { github_review_source_valid_snapshot_input_abi(bytes) }
+    else if kind == "validDiff" { github_review_source_valid_diff_input_abi(bytes) }
+    else if kind == "validatePatch" { github_review_source_validate_patch_abi(bytes) }
+    else if kind == "responseGate" { github_review_source_response_gate_abi(bytes) }
+    else { -99 }
+}
+
+priv fn grst_repo_flag(repo: str) -> i32 {
+    grst_flag("validRepository", "{\"repository\":${std.json.encode<str>(repo)}}")
+}
+
+priv fn grst_parse(kind: str, value: str, input: str) -> str {
+    grst_out(kind, "{\"value\":${value},\"input\":${input}}")
+}
+
+priv fn grst_snapshot_input(extra: str) -> str {
+    "{\"repository\":\"octo-org/project\",\"pullNumber\":12${extra}}"
+}
+
+priv fn grst_snapshot_payload() -> str {
+    let base_sha = "b".repeat(40)
+    let head_sha = "a".repeat(40)
+    "{\"number\":12,\"draft\":false,\"state\":\"open\",\"base\":{\"ref\":\"main\",\"sha\":\"${base_sha}\",\"repo\":{\"full_name\":\"octo-org/project\",\"name\":\"project\",\"id\":4321}},\"head\":{\"sha\":\"${head_sha}\"},\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}],\"requested_reviewers\":[{\"id\":81}],\"requested_teams\":[{\"id\":92}]}"
+}
+
+priv fn grst_compare_input() -> str {
+    let base_sha = "b".repeat(40)
+    let head_sha = "a".repeat(40)
+    "{\"repository\":\"octo-org/project\",\"baseSHA\":\"${base_sha}\",\"headSHA\":\"${head_sha}\"}"
+}
+
+priv fn grst_compare_payload() -> str {
+    let base_sha = "b".repeat(40)
+    let head_sha = "a".repeat(40)
+    let merge_sha = "c".repeat(40)
+    let tree_sha = "d".repeat(40)
+    let patch = "@@ -1 +1,2 @@\n before\n+after"
+    "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${merge_sha}\"},\"commits\":[{\"sha\":\"${head_sha}\",\"commit\":{\"tree\":{\"sha\":\"${tree_sha}\"}}}],\"files\":[{\"filename\":\"src/a.ts\",\"previous_filename\":\"src/old.ts\",\"status\":\"renamed\",\"patch\":${std.json.encode<str>(patch)},\"additions\":1,\"deletions\":0}]}"
+}
+
+priv fn grst_compare_file_payload(file: str) -> str {
+    let base_sha = "b".repeat(40)
+    let head_sha = "a".repeat(40)
+    let merge_sha = "c".repeat(40)
+    let tree_sha = "d".repeat(40)
+    "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${merge_sha}\"},\"commits\":[{\"sha\":\"${head_sha}\",\"commit\":{\"tree\":{\"sha\":\"${tree_sha}\"}}}],\"files\":[${file}]}"
+}
+
+priv fn grst_snapshot_replace(from: str, to: str) -> str {
+    grst_snapshot_payload().replace(from, to)
+}
+
+priv fn grst_compare_replace(from: str, to: str) -> str {
+    grst_compare_payload().replace(from, to)
+}
+
+test "github_review_source constants and repository validation" {
+    assert grst_out("constants", "{}") ==
+        r#"{"errorName":"GitHubReviewSourceError","errorMessage":"GitHub review snapshot is unavailable or invalid.","maxResponseBytes":1048576,"maxDiffBytes":131072,"requestTimeoutMs":20000,"maxFiles":300,"apiOrigin":"https://api.github.com","accept":"application/vnd.github+json","apiVersion":"2022-11-28","userAgent":"aboiteau"}"#
+
+    for repo in ["octo-org/project", "a/b", "octo-org/foo_", "octo-org/.github", "octo-org/_foo", "a-b/c_d.e-f", "0/0", "a/foo_"] {
+        assert grst_repo_flag(repo) == 1
+    }
+    let max_owner = "a${"a".repeat(37)}b"
+    let max_repo = "r".repeat(100)
+    assert max_owner.len() == 39
+    assert grst_repo_flag("${max_owner}/${max_repo}") == 1
+    assert grst_repo_flag("${max_owner}a/${max_repo}") == 0
+    assert grst_repo_flag("${max_owner}/${max_repo}r") == 0
+
+    for repo in [
+        "Octo-org/project", "octo-org/Project", "a--b/repo", "-a/repo", "a-/repo",
+        "a/.", "a/..", "a/foo.", "a/foo.git", "a/b/c", "a/", "/b",
+        "https://github.com/a/b", "a/b ", " a/b", "a/b\n", "octo-org/../project",
+        "a/b\u{212A}", "", "a", "a/b/c/d",
+    ] {
+        assert grst_repo_flag(repo) == 0
+    }
+    assert grst_flag("validRepository", "{}") == 0
+    assert grst_flag("validRepository", "{\"repository\":5}") == 0
+    assert grst_flag("validRepository", "{\"repository\":null}") == 0
+    assert grst_flag("validRepository", "{\"repository\":[\"a/b\"]}") == 0
+    assert github_review_source_valid_repository_abi(std.bytes.of_str("{")) == -2
+    assert github_review_source_valid_repository_abi(std.bytes.of_str("[]")) == -2
+}
+
+test "github_review_source snapshot and diff input validation" {
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input("")}}") == 1
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"token\":\"private\"" )}}") == 1
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"token\":\"\"" )}}") == 0
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"token\":null" )}}") == 0
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"token\":4" )}}") == 0
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"token\":false" )}}") == 0
+    assert grst_flag("validSnapshot", "{\"input\":${grst_snapshot_input(",\"extra\":1" )}}") == 1
+    assert grst_flag("validSnapshot", r#"{"input":null}"#) == 0
+    assert grst_flag("validSnapshot", r#"{"input":[]}"#) == 0
+    assert grst_flag("validSnapshot", r#"{"input":"octo-org/project"}"#) == 0
+    assert grst_flag("validSnapshot", r#"{"input":{"repository":"Octo-org/project","pullNumber":12}}"#) == 0
+    for pull in ["0", "-1", "1.5", "9007199254740992", "\"12\"", "null", "true", "[]"] {
+        assert grst_flag("validSnapshot", "{\"input\":{\"repository\":\"octo-org/project\",\"pullNumber\":${pull}}}") == 0
+    }
+    assert grst_flag("validSnapshot", "{\"input\":{\"repository\":\"octo-org/project\"}}") == 0
+
+    let head_sha = "a".repeat(40)
+    let sha64 = "e".repeat(64)
+    let diff = grst_compare_input()
+    assert grst_flag("validDiff", "{\"input\":${diff}}") == 1
+    assert grst_flag("validDiff", "{\"input\":${diff.replace("}", ",\"token\":\"x\"}")}}") == 1
+    assert grst_flag("validDiff", "{\"input\":${diff.replace("}", ",\"token\":\"\"}")}}") == 0
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${head_sha}\",\"headSHA\":\"${sha64}\"}}") == 1
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${"A".repeat(40)}\",\"headSHA\":\"${sha64}\"}}") == 0
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${head_sha}\",\"headSHA\":\"bad\"}}") == 0
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":${std.json.encode<str>(head_sha)},\"headSHA\":\"${sha64}\"}}") == 1
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":[\"${head_sha}\"],\"headSHA\":\"${sha64}\"}}") == 1
+    assert grst_flag("validDiff", "{\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":[\"${head_sha}\"],\"headSHA\":\"bad\"}}") == 0
+    assert grst_flag("validDiff", "{\"input\":null}") == 0
+    assert grst_flag("validDiff", "{\"input\":[]}") == 0
+    assert github_review_source_valid_diff_input_abi(std.bytes.of_str("{")) == -2
+}
+
+test "github_review_source request plan, response gate and coercion exactness" {
+    let base_sha = "b".repeat(40)
+    let head_sha = "a".repeat(40)
+    let repo_plan = grst_out("plan", r#"{"kind":"repository","input":{"repository":"octo-org/project"}}"#)
+    assert repo_plan ==
+        r#"{"ok":true,"url":"https://api.github.com/repos/octo-org/project","method":"GET","accept":"application/vnd.github+json","apiVersion":"2022-11-28","userAgent":"aboiteau","authorization":null,"redirect":"manual","timeoutMs":20000,"maxResponseBytes":1048576}"#
+    let auth_plan = grst_out("plan", r#"{"kind":"repository","input":{"repository":"octo-org/project","token":"private"}}"#)
+    assert auth_plan ==
+        r#"{"ok":true,"url":"https://api.github.com/repos/octo-org/project","method":"GET","accept":"application/vnd.github+json","apiVersion":"2022-11-28","userAgent":"aboiteau","authorization":"Bearer private","redirect":"manual","timeoutMs":20000,"maxResponseBytes":1048576}"#
+    let snapshot_plan = grst_out("plan", "{\"kind\":\"snapshot\",\"input\":${grst_snapshot_input("")}}")
+    assert snapshot_plan.contains(r#""url":"https://api.github.com/repos/octo-org/project/pulls/12""#)
+    let diff_plan = grst_out("plan", "{\"kind\":\"diff\",\"input\":${grst_compare_input()}}")
+    assert diff_plan.contains("\"url\":\"https://api.github.com/repos/octo-org/project/compare/${base_sha}...${head_sha}\"")
+    let coerced_diff = "{\"kind\":\"diff\",\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":[\"${base_sha}\"],\"headSHA\":\"${head_sha}\"}}"
+    assert grst_out("plan", coerced_diff).contains("\"url\":\"https://api.github.com/repos/octo-org/project/compare/${base_sha}...${head_sha}\"")
+    assert grst_out("plan", "{\"kind\":\"diff\",\"input\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"bad\",\"headSHA\":\"${head_sha}\"}}") == r#"{"ok":false}"#
+    assert grst_out("plan", r#"{"kind":"snapshot","input":{"repository":"octo-org/project","pullNumber":0}}"#) == r#"{"ok":false}"#
+    assert grst_out("plan", r#"{"kind":"repository","input":null}"#) == r#"{"ok":false}"#
+    assert grst_out("plan", r#"{"kind":"repository","input":{"repository":"octo-org/project","token":""}}"#) == r#"{"ok":false}"#
+    assert grst_out("plan", r#"{"kind":"other","input":{"repository":"octo-org/project"}}"#) == r#"{"ok":false}"#
+    assert grst_out("plan", r#"{"input":{"repository":"octo-org/project"}}"#) == "REFUSED:-2"
+    assert grst_out("plan", r#"{"kind":"repository"}"#) == "REFUSED:-2"
+    assert grst_out("plan", "{") == "REFUSED:-2"
+
+    assert grst_flag("responseGate", r#"{"status":200,"hasLocation":false}"#) == 1
+    assert grst_flag("responseGate", r#"{"status":200,"hasLocation":true}"#) == 0
+    for status in [201u32, 204u32, 302u32, 404u32, 500u32] {
+        assert grst_flag("responseGate", "{\"status\":${status},\"hasLocation\":false}") == 0
+    }
+    assert grst_flag("responseGate", r#"{"status":200}"#) == 0
+    assert grst_flag("responseGate", r#"{"status":"200","hasLocation":false}"#) == 0
+    assert github_review_source_response_gate_abi(std.bytes.of_str("{")) == -2
+}
+
+test "github_review_source repository response projection" {
+    let base_input = r#"{"repository":"octo-org/project"}"#
+    assert grst_parse("parseRepository", r#"{"id":4321,"full_name":"Octo-Org/Project","name":"Project","extra":true}"#, base_input) ==
+        r#"{"ok":true,"value":{"repository":"octo-org/project","repositoryID":4321}}"#
+    assert grst_parse("parseRepository", r#"{"id":4321,"full_name":"octo-org/project"}"#, base_input) ==
+        r#"{"ok":true,"value":{"repository":"octo-org/project","repositoryID":4321}}"#
+    assert grst_parse("parseRepository", r#"{"id":1,"full_name":"Octo-Org/Proje\u212At"}"#, r#"{"repository":"octo-org/projekt"}"#).contains(r#""ok":true"#)
+    let fail = r#"{"ok":false,"value":null}"#
+    for value in [
+        "null", "[]", "{}", "{\"full_name\":\"octo-org/project\"}",
+        "{\"id\":0,\"full_name\":\"octo-org/project\"}",
+        "{\"id\":\"4321\",\"full_name\":\"octo-org/project\"}",
+        "{\"id\":1.5,\"full_name\":\"octo-org/project\"}",
+        "{\"id\":9007199254740992,\"full_name\":\"octo-org/project\"}",
+        "{\"id\":4321,\"full_name\":\"other/project\"}",
+        "{\"id\":4321,\"full_name\":\"octo-org/project\",\"name\":null}",
+        "{\"id\":4321,\"full_name\":\"octo-org/project\",\"name\":4}",
+        "{\"id\":4321,\"full_name\":4}",
+    ] {
+        assert grst_parse("parseRepository", value, base_input) == fail
+    }
+    assert grst_parse("parseRepository", r#"{"id":4321,"full_name":"octo-org/project"}"#, r#"{"repository":null}"#) == fail
+    assert grst_parse("parseRepository", r#"{"id":4321,"full_name":"octo-org/project"}"#, r#"{}"#) == fail
+    assert grst_parse("parseRepository", r#"{"id":4321,"full_name":"octo-org/project"}"#, r#"[]"#) == fail
+}
+
+test "github_review_source snapshot response projection and schema boundaries" {
+    let input = grst_snapshot_input("")
+    let payload = grst_snapshot_payload()
+    assert grst_parse("parseSnapshot", payload, input) ==
+        r#"{"ok":true,"value":{"repository":"octo-org/project","repositoryID":4321,"pullNumber":12,"headSHA":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseSHA":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","baseBranch":"main","draft":false,"state":"open","labels":["bug","triage"],"requestedUsers":[81],"requestedTeams":[92]}}"#
+
+    let no_name = grst_snapshot_replace(",\"name\":\"project\"", "")
+    assert grst_parse("parseSnapshot", no_name, input).contains(r#""ok":true"#)
+    let case_preserved = grst_snapshot_replace(
+        "\"full_name\":\"octo-org/project\",\"name\":\"project\"",
+        "\"full_name\":\"Octo-Org/Proje\\u212At\",\"name\":\"Proje\\u212At\",\"extra\":1")
+    let unicode_input = grst_snapshot_input("").replace("octo-org/project", "octo-org/projekt")
+    assert grst_parse("parseSnapshot", case_preserved, unicode_input).contains(r#""ok":true"#)
+    let extra_fields = grst_snapshot_replace("\"number\":12", "\"number\":12,\"extra\":true")
+    assert grst_parse("parseSnapshot", extra_fields, input).contains(r#""ok":true"#)
+    let empty_lists = grst_snapshot_replace(
+        "\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}]",
+        "\"labels\":[]").replace(
+        "\"requested_reviewers\":[{\"id\":81}]", "\"requested_reviewers\":[]").replace(
+        "\"requested_teams\":[{\"id\":92}]", "\"requested_teams\":[]")
+    assert grst_parse("parseSnapshot", empty_lists, input).contains(r#""labels":[],"requestedUsers":[],"requestedTeams":[]"#)
+    let ordered = grst_snapshot_replace(
+        "\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}]",
+        "\"labels\":[{\"name\":\"b\"},{\"name\":\"a\"},{\"name\":\"b\"}]").replace(
+        "\"requested_reviewers\":[{\"id\":81}]", "\"requested_reviewers\":[{\"id\":9},{\"id\":2}]").replace(
+        "\"requested_teams\":[{\"id\":92}]", "\"requested_teams\":[{\"id\":7},{\"id\":3}]")
+    assert grst_parse("parseSnapshot", ordered, input).contains(r#""labels":["b","a","b"],"requestedUsers":[9,2],"requestedTeams":[7,3]"#)
+    let max_branch = "x".repeat(255)
+    let max_branch_payload = grst_snapshot_replace("\"ref\":\"main\"", "\"ref\":\"${max_branch}\"")
+    assert grst_parse("parseSnapshot", max_branch_payload, input).contains(r#""ok":true"#)
+    let emoji_branch = "😀".repeat(255)
+    assert grst_parse("parseSnapshot", grst_snapshot_replace("\"ref\":\"main\"", "\"ref\":\"${emoji_branch}\""), input).contains(r#""ok":true"#)
+    let too_long_emoji_branch = "😀".repeat(256)
+    assert grst_parse("parseSnapshot", grst_snapshot_replace("\"ref\":\"main\"", "\"ref\":\"${too_long_emoji_branch}\""), input) == r#"{"ok":false,"value":null}"#
+
+    let fail = r#"{"ok":false,"value":null}"#
+    let wrong_number = grst_snapshot_replace("\"number\":12", "\"number\":13")
+    assert grst_parse("parseSnapshot", wrong_number, input) == fail
+    let wrong_repo = grst_snapshot_replace("\"full_name\":\"octo-org/project\"", "\"full_name\":\"other/project\"")
+    assert grst_parse("parseSnapshot", wrong_repo, input) == fail
+    let wrong_name = grst_snapshot_replace("\"name\":\"project\"", "\"name\":\"different\"")
+    assert grst_parse("parseSnapshot", wrong_name, input) == fail
+    let ref_empty = grst_snapshot_replace("\"ref\":\"main\"", "\"ref\":\"\"")
+    assert grst_parse("parseSnapshot", ref_empty, input) == fail
+    let ref_long = "x".repeat(256)
+    assert grst_parse("parseSnapshot", grst_snapshot_replace("\"ref\":\"main\"", "\"ref\":\"${ref_long}\""), input) == fail
+    let head_bad = grst_snapshot_replace("\"head\":{\"sha\":\"${"a".repeat(40)}\"}", "\"head\":{\"sha\":\"not-a-sha\"}")
+    assert grst_parse("parseSnapshot", head_bad, input) == fail
+    let head_upper = grst_snapshot_replace("\"head\":{\"sha\":\"${"a".repeat(40)}\"}", "\"head\":{\"sha\":\"${"A".repeat(40)}\"}")
+    assert grst_parse("parseSnapshot", head_upper, input) == fail
+    let head_65 = grst_snapshot_replace("\"head\":{\"sha\":\"${"a".repeat(40)}\"}", "\"head\":{\"sha\":\"${"a".repeat(65)}\"}")
+    assert grst_parse("parseSnapshot", head_65, input) == fail
+    let draft_string = grst_snapshot_replace("\"draft\":false", "\"draft\":\"false\"")
+    assert grst_parse("parseSnapshot", draft_string, input) == fail
+    let state_merged = grst_snapshot_replace("\"state\":\"open\"", "\"state\":\"merged\"")
+    assert grst_parse("parseSnapshot", state_merged, input) == fail
+    let label_bad = grst_snapshot_replace("\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}]", "\"labels\":[{\"name\":4}]")
+    assert grst_parse("parseSnapshot", label_bad, input) == fail
+    let label_null = grst_snapshot_replace("\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}]", "\"labels\":null")
+    assert grst_parse("parseSnapshot", label_null, input) == fail
+    let labels_null_item = grst_snapshot_replace("\"labels\":[{\"name\":\"bug\"},{\"name\":\"triage\"}]", "\"labels\":[null]")
+    assert grst_parse("parseSnapshot", labels_null_item, input) == fail
+    let reviewer_string = grst_snapshot_replace("\"requested_reviewers\":[{\"id\":81}]", "\"requested_reviewers\":[{\"id\":\"81\"}]")
+    assert grst_parse("parseSnapshot", reviewer_string, input) == fail
+    let reviewer_zero = grst_snapshot_replace("\"requested_reviewers\":[{\"id\":81}]", "\"requested_reviewers\":[{\"id\":0}]")
+    assert grst_parse("parseSnapshot", reviewer_zero, input) == fail
+    let team_null = grst_snapshot_replace("\"requested_teams\":[{\"id\":92}]", "\"requested_teams\":null")
+    assert grst_parse("parseSnapshot", team_null, input) == fail
+    assert grst_parse("parseSnapshot", "null", input) == fail
+    assert grst_parse("parseSnapshot", "[]", input) == fail
+    assert grst_parse("parseSnapshot", payload, r#"{"repository":"octo-org/project","pullNumber":13}"#) == fail
+    assert grst_parse("parseSnapshot", payload, r#"{"repository":"octo-org/project","pullNumber":"12"}"#) == fail
+    assert grst_parse("parseSnapshot", payload, r#"{"repository":"Octo-Org/project","pullNumber":12}"#) == fail
+    assert grst_out("parseSnapshot", "{") == "REFUSED:-2"
+}
+
+test "github_review_source hunk range and patch validation" {
+    assert grst_out("hunk", r#"{"header":"@@ -1 +1,2 @@"}"#) == r#"{"ok":true,"oldLines":1,"newLines":2}"#
+    assert grst_out("hunk", r#"{"header":"@@ -1,3 +1,4 @@ function"}"#) == r#"{"ok":true,"oldLines":3,"newLines":4}"#
+    assert grst_out("hunk", r#"{"header":"@@ -001,0 +002,0 @@ x"}"#) == r#"{"ok":true,"oldLines":0,"newLines":0}"#
+    let huge_start = "9".repeat(30)
+    assert grst_out("hunk", "{\"header\":\"@@ -${huge_start} +1 @@\"}") == r#"{"ok":true,"oldLines":1,"newLines":1}"#
+    assert grst_out("hunk", "{\"header\":\"@@ -1 +1 @@ résumé\"}") == r#"{"ok":true,"oldLines":1,"newLines":1}"#
+    let hunk_fail = r#"{"ok":false,"oldLines":0,"newLines":0}"#
+    for header in [
+        "", "x", "@@ -1+1 @@", "@@ -1 +1@@", "@@ -1, +1 @@", "@@ -1 +1, @@",
+        "@@ -1,9007199254740992 +1 @@", "@@ -1 +1,9007199254740992 @@",
+        "@@ -1 +1 @@\r", "@@ -1 +1 @@\n", "@@ -1 +1 @@\u{2028}",
+    ] {
+        assert grst_out("hunk", "{\"header\":${std.json.encode<str>(header)}}") == hunk_fail
+    }
+    assert grst_out("hunk", r#"{"header":4}"#) == hunk_fail
+    assert grst_out("hunk", "{") == "REFUSED:-2"
+
+    let valid_patch = "@@ -1 +1,2 @@\n before\n+after"
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(valid_patch)},\"additions\":1,\"deletions\":0}") == 1
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>("${valid_patch}\n")},\"additions\":1,\"deletions\":0}") == 1
+    let multi = "@@ -1 +1 @@\n-a\n+b\n@@ -3 +3 @@\n c"
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(multi)},\"additions\":1,\"deletions\":1}") == 1
+    let no_newline = r#"@@ -1 +1 @@
+-old
+\ No newline at end of file
++new
+\ No newline at end of file"#
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(no_newline)},\"additions\":1,\"deletions\":1}") == 1
+    let deletion_patch = "@@ -1 +0,0 @@\n-old"
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(deletion_patch)},\"additions\":0,\"deletions\":1}") == 1
+    let context_patch = "@@ -1 +1 @@\n old"
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(context_patch)},\"additions\":0,\"deletions\":0}") == 1
+    for bad_patch in [
+        "", "\n", "no header", "@@ -1 +1,3 @@\n before\n+only-one",
+        "@@ -1 +1 @@\n?x", "@@ -1 +1 @@\n", "@@ -1 +1 @@\n\n",
+        "@@ -1 +1 @@\r\n x",
+    ] {
+        assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(bad_patch)},\"additions\":0,\"deletions\":0}") == 0
+    }
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(valid_patch)},\"additions\":0,\"deletions\":0}") == 0
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(valid_patch)},\"additions\":-1,\"deletions\":0}") == 0
+    assert grst_flag("validatePatch", "{\"patch\":${std.json.encode<str>(valid_patch)},\"additions\":1.5,\"deletions\":0}") == 0
+    assert grst_flag("validatePatch", "{\"patch\":4,\"additions\":1,\"deletions\":0}") == 0
+    assert github_review_source_validate_patch_abi(std.bytes.of_str("{")) == -2
+}
+
+test "github_review_source comparison projection and validation" {
+    let expected = "{\"ok\":true,\"value\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${"b".repeat(40)}\",\"mergeBaseSHA\":\"${"c".repeat(40)}\",\"headSHA\":\"${"a".repeat(40)}\",\"treeSHA\":\"${"d".repeat(40)}\",\"files\":[{\"path\":\"src/a.ts\",\"previousPath\":\"src/old.ts\",\"status\":\"renamed\",\"patch\":\"@@ -1 +1,2 @@\\n before\\n+after\",\"additions\":1,\"deletions\":0}]}}"
+    assert grst_parse("parseComparison", grst_compare_payload(), grst_compare_input()) == expected
+
+    let modified_file = "{\"filename\":\"src/a.ts\",\"status\":\"modified\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\",\"additions\":1,\"deletions\":1,\"extra\":1}"
+    let modified = grst_parse("parseComparison", grst_compare_file_payload(modified_file), grst_compare_input())
+    assert modified ==
+        "{\"ok\":true,\"value\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${"b".repeat(40)}\",\"mergeBaseSHA\":\"${"c".repeat(40)}\",\"headSHA\":\"${"a".repeat(40)}\",\"treeSHA\":\"${"d".repeat(40)}\",\"files\":[{\"path\":\"src/a.ts\",\"status\":\"modified\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\",\"additions\":1,\"deletions\":1}]}}"
+    let copied_file = "{\"filename\":\"src/b.ts\",\"previous_filename\":\"src/a.ts\",\"status\":\"copied\",\"patch\":\"@@ -1 +0,0 @@\\n-a\",\"additions\":0,\"deletions\":1}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(copied_file), grst_compare_input()).contains(r#""previousPath":"src/a.ts""#)
+    let extra_objects = grst_compare_replace(
+        "\"base_commit\":{\"sha\":\"${"b".repeat(40)}\"}",
+        "\"base_commit\":{\"sha\":\"${"b".repeat(40)}\",\"extra\":1}")
+    assert grst_parse("parseComparison", extra_objects, grst_compare_input()).contains(r#""ok":true"#)
+    let max_name = "n".repeat(4096)
+    let max_name_file = "{\"filename\":\"${max_name}\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(max_name_file), grst_compare_input()).contains(r#""ok":true"#)
+
+    let base_sha = "b".repeat(40)
+    let empty_identical = "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${base_sha}\"},\"commits\":[{\"sha\":\"${base_sha}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}}],\"files\":[]}"
+    let same_input = "{\"repository\":\"octo-org/project\",\"baseSHA\":\"${base_sha}\",\"headSHA\":\"${base_sha}\"}"
+    assert grst_parse("parseComparison", empty_identical, same_input) ==
+        "{\"ok\":true,\"value\":{\"repository\":\"octo-org/project\",\"baseSHA\":\"${base_sha}\",\"mergeBaseSHA\":\"${base_sha}\",\"headSHA\":\"${base_sha}\",\"treeSHA\":\"${"d".repeat(40)}\",\"files\":[]}}"
+
+    let fail = r#"{"ok":false,"value":null}"#
+    let base_fail = grst_compare_replace(
+        "\"base_commit\":{\"sha\":\"${base_sha}\"}",
+        "\"base_commit\":{\"sha\":\"${"e".repeat(40)}\"}")
+    assert grst_parse("parseComparison", base_fail, grst_compare_input()) == fail
+    let head_fail = grst_compare_replace(
+        "\"commits\":[{\"sha\":\"${"a".repeat(40)}\"",
+        "\"commits\":[{\"sha\":\"${"e".repeat(40)}\"")
+    assert grst_parse("parseComparison", head_fail, grst_compare_input()) == fail
+    let multi_commits_wrong_last = "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${base_sha}\"},\"commits\":[{\"sha\":\"${"a".repeat(40)}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}},{\"sha\":\"${"e".repeat(40)}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}}],\"files\":[{\"filename\":\"a\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}]}"
+    assert grst_parse("parseComparison", multi_commits_wrong_last, grst_compare_input()) == fail
+    let no_commits = grst_compare_replace(
+        "\"commits\":[{\"sha\":\"${"a".repeat(40)}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}}]",
+        "\"commits\":[]")
+    assert grst_parse("parseComparison", no_commits, grst_compare_input()) == fail
+    let bad_tree = grst_compare_replace("\"sha\":\"${"d".repeat(40)}\"", "\"sha\":\"bad\"")
+    assert grst_parse("parseComparison", bad_tree, grst_compare_input()) == fail
+    let bad_merge = grst_compare_replace("\"merge_base_commit\":{\"sha\":\"${"c".repeat(40)}\"}", "\"merge_base_commit\":{\"sha\":\"bad\"}")
+    assert grst_parse("parseComparison", bad_merge, grst_compare_input()) == fail
+    let empty_non_identical = "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${base_sha}\"},\"commits\":[{\"sha\":\"${"a".repeat(40)}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}}],\"files\":[]}"
+    assert grst_parse("parseComparison", empty_non_identical, grst_compare_input()) == fail
+    let renamed_missing = "{\"filename\":\"src/a.ts\",\"status\":\"renamed\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(renamed_missing), grst_compare_input()) == fail
+    let bad_status = "{\"filename\":\"src/a.ts\",\"status\":\"weird\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(bad_status), grst_compare_input()) == fail
+    let partial_file = "{\"filename\":\"src/a.ts\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1,2 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(partial_file), grst_compare_input()) == fail
+    let bad_counts_file = "{\"filename\":\"src/a.ts\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":2,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(bad_counts_file), grst_compare_input()) == fail
+    let long_name = "n".repeat(4097)
+    let file_empty_name = "{\"filename\":\"\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_empty_name), grst_compare_input()) == fail
+    let file_long_name = "{\"filename\":\"${long_name}\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_long_name), grst_compare_input()) == fail
+    let file_number_name = "{\"filename\":4,\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_number_name), grst_compare_input()) == fail
+    let file_empty_previous = "{\"filename\":\"src/a.ts\",\"previous_filename\":\"\",\"status\":\"copied\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_empty_previous), grst_compare_input()) == fail
+    let file_null_previous = "{\"filename\":\"src/a.ts\",\"previous_filename\":null,\"status\":\"copied\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_null_previous), grst_compare_input()) == fail
+    let file_long_previous = "{\"filename\":\"src/a.ts\",\"previous_filename\":\"${long_name}\",\"status\":\"copied\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(file_long_previous), grst_compare_input()) == fail
+    for additions in ["-1", "1.5", "9007199254740992", "\"1\"", "null", "true"] {
+        let file = "{\"filename\":\"src/a.ts\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":${additions},\"deletions\":0}"
+        assert grst_parse("parseComparison", grst_compare_file_payload(file), grst_compare_input()) == fail
+    }
+    for deletions in ["-1", "1.5", "9007199254740992", "\"0\"", "null"] {
+        let file = "{\"filename\":\"src/a.ts\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":${deletions}}"
+        assert grst_parse("parseComparison", grst_compare_file_payload(file), grst_compare_input()) == fail
+    }
+    let empty_patch_file = "{\"filename\":\"src/a.ts\",\"status\":\"added\",\"patch\":\"\",\"additions\":0,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(empty_patch_file), grst_compare_input()) == fail
+    let array_input = "{\"repository\":\"octo-org/project\",\"baseSHA\":[\"${base_sha}\"],\"headSHA\":\"${"a".repeat(40)}\"}"
+    assert grst_parse("parseComparison", grst_compare_payload(), array_input) == fail
+    assert grst_parse("parseComparison", "null", grst_compare_input()) == fail
+    assert grst_parse("parseComparison", grst_compare_payload(), "null") == fail
+
+    let files_300 = "{\"base_commit\":{\"sha\":\"${base_sha}\"},\"merge_base_commit\":{\"sha\":\"${base_sha}\"},\"commits\":[{\"sha\":\"${"a".repeat(40)}\",\"commit\":{\"tree\":{\"sha\":\"${"d".repeat(40)}\"}}}],\"files\":["
+    for i in 0..300 {
+        if i > 0 { files_300.push(",") }
+        files_300.push("{\"filename\":\"f${i}\",\"status\":\"added\",\"patch\":\"@@ -0,0 +1 @@\\n+x\",\"additions\":1,\"deletions\":0}")
+    }
+    files_300.push("]}")
+    assert grst_parse("parseComparison", files_300, grst_compare_input()) == fail
+
+    let large_patch = "@@ -0,0 +1 @@\n+${"x".repeat(60000)}"
+    let large_file = "{\"filename\":\"big.txt\",\"status\":\"added\",\"patch\":${std.json.encode<str>(large_patch)},\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(large_file), grst_compare_input()).contains(r#""ok":true"#)
+    let huge_patch = "@@ -0,0 +1 @@\n+${"x".repeat(140000)}"
+    let huge_file = "{\"filename\":\"huge.txt\",\"status\":\"added\",\"patch\":${std.json.encode<str>(huge_patch)},\"additions\":1,\"deletions\":0}"
+    assert grst_parse("parseComparison", grst_compare_file_payload(huge_file), grst_compare_input()) == fail
+    assert grst_out("parseComparison", "{") == "REFUSED:-2"
+
+    let tiny: [u8; 4] = [0; 4]
+    assert github_review_source_constants_abi(std.bytes.of_str("{}"), mut tiny) == -1
+}
