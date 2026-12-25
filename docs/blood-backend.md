@@ -178,6 +178,7 @@ listed decisions are resolved inside Blood.
 | `src/branch-grant.ts` | `branch_grant.blood` | branch slot/grant validation, `sameRun`, target/scope identity derivation, bearer token exclusion and status rules | Zod schemas, D1 lookup, Response mapping, async grant issuing |
 | `src/slack-workspace-commands.ts` | `slack_workspace_commands.blood` | Slack entity decoding, command allowlist, stable request-ID derivation, profile/status/repo/check/publish parsing and reply text | Slack/workspace HTTP calls, Request/Response handling, async orchestration |
 | `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
+| `src/conversation/workspace-check-dispatcher.ts` | `workspace_check_dispatcher.blood` | check notification text, usage sample/pin projection, unresolved classification, exported-request matching, prior execution/completion receipt gates, request ID formatting, dispatcher validation gates, route/error precedence, pending/status/notify/claim/complete/reconcile row and response plans | storage/DO and R2/checkpoint I/O, Request/Response assembly, timers/AbortController, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
@@ -1557,12 +1558,50 @@ microseconds per call):
 | `pullRequest` | 6.373 us | `receipt` | 7.548 us |
 | `journalReceipt` | 9.271 us |  |  |
 
-Every pure workspace-publish decision now lives in `workspace_publish.blood`;
-`src/conversation/workspace-publish.ts` retains storage/DO and runtime/GitHub
-I/O, Request/Response assembly, clocks, error-class throw mapping and ordered
-orchestration. The next single-file candidate is
-`src/conversation/workspace-file-tools.ts` (tool-path grants, input/receipt
-validation and result projection).
+### Wave added on 2026-12-24 (workspace check dispatcher decisions)
+
+A 26-scenario differential run compared the archived HEAD
+`src/conversation/workspace-check-dispatcher.ts` (`git show HEAD:...`) with
+the Blood-backed wrapper in the same Bun process using deterministic clock/UUID
+and mocked storage/checks/R2/checkpoint/usage/notify seams: request ID format,
+queue/export/replay/conflict/bound-base paths, turn binding/command/denial
+authorization, claim idempotency/candidate order/revoked-grant skip/collector and
+image gates, complete/replay/log/machine/encryption/existing-log/bucket-error
+paths, measured and legacy unpinned usage samples, reconcile idempotency and
+refusals, pending/source/method/route/malformed errors, notify future/due/failure
+outcomes and fallback routes. Response status, headers and bodies, stored rows,
+usage samples and ordered seam calls matched exactly.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `checkNotification` | 18.518 us | `machineUsagePinMatches` | 43.740 us |
+| `receiptUsageSample` | 30.101 us | `unresolved` | 13.501 us |
+| `matchesExportedRequest` | 12.136 us | `verifyPriorExecution` | 22.968 us |
+| `receiptMatchesIntent` | 25.913 us | `receiptWithinAttempt` | 22.613 us |
+| `receiptOutcomeAllowed` | 22.491 us | `completionReceiptMatches` | 29.945 us |
+| `requestId` | 1.947 us | `reconcileBodyValid` | 2.306 us |
+| `route` | 3.046 us | `statusText` | 55.362 us |
+| `pendingIndices` | 50.710 us | `pendingItem` | 30.476 us |
+| `queueReply` | 4.304 us | `queueSourcePlan` | 18.659 us |
+| `turnAllowedGate` | 12.770 us | `completionState` | 32.886 us |
+| `completionAttemptGate` | 30.037 us | `receiptGate` | 29.443 us |
+| `notifyNextAttempt` | 44.461 us | `notifyMessage` | 35.193 us |
+| `notifyDeliveryPlan` | 31.115 us | `claimedRow` | 11.573 us |
+| `completedRow` | 31.143 us | `reconciledRow` | 23.810 us |
+
+Every pure workspace-check dispatcher decision now lives in
+`workspace_check_dispatcher.blood`, reusing `workspace_check.blood`,
+`workspace_check_dispatch.blood`, `workspace_offline_setup_report.blood` and
+`workspace_project_setup_report.blood`; `src/conversation/workspace-check-dispatcher.ts`
+retains storage/DO and R2/checkpoint I/O, Request/Response assembly, timers,
+clocks, SHA-256 hashing, error-class throw mapping and ordered orchestration.
+The next single-file candidate is `src/conversation/workspace-checks.ts`
+(conversation workspace-check authority/freshness/offline/project-setup inputs,
+row/owner validation and exact error/status precedence), alongside
+`src/conversation/workspace-file-tools.ts`.
 
 ### Wave added on 2026-12-24 (workspace file-tool decisions)
 
