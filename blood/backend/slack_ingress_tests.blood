@@ -61,3 +61,29 @@ test "Slack ingress only accepts a valid key after a 202" {
     assert si_test(r#"{"step":"accepted","key":"C/1"}"#).contains("503")
     assert si_test(r#"{"step":"accepted","key":42}"#).contains("503")
 }
+
+test "Slack receipt needs a configured target and text or files" {
+    assert slack_receipt_target(1, 1, 1)
+    assert !slack_receipt_target(0, 1, 1)
+    assert !slack_receipt_target(1, 0, 1)
+    assert !slack_receipt_target(1, 1, 0)
+    assert !slack_receipt_message(0, 0)
+    assert slack_receipt_message(0, 1)
+    assert slack_receipt_message(1, 0)
+}
+
+test "Slack receipt direct routes precede thread engagement" {
+    assert slack_receipt_route(1, 0, 1) == 1
+    assert slack_receipt_route(0, 1, 1) == 1
+    assert slack_receipt_route(0, 0, 1) == 2
+    assert slack_receipt_route(0, 0, 0) == 0
+    assert slack_receipt_engaged(204)
+    assert !slack_receipt_engaged(200)
+}
+
+test "Slack receipt duplicate is successful only on HTTP success" {
+    assert slack_receipt_success(1, 1, 0)
+    assert slack_receipt_success(1, 0, 1)
+    assert !slack_receipt_success(0, 1, 1)
+    assert !slack_receipt_success(1, 0, 0)
+}

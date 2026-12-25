@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { bool, callJson, wasm } from "./runtime.js"
 
 type Reply = { action: "respond"; status: number; body: string }
 interface Plans {
@@ -20,6 +20,25 @@ interface Plans {
 }
 
 export const slackIngressBackend = {
+  slackReceiptTarget(configured: boolean, target: { channel?: string; ts?: string }): target is { channel: string; ts: string } {
+    return bool(wasm.slack_receipt_target(+configured, target.channel ? 1 : 0, target.ts ? 1 : 0))
+  },
+  slackReceiptMessage(text: boolean, files: boolean): boolean {
+    return bool(wasm.slack_receipt_message(+text, +files))
+  },
+  slackReceiptRoute(mention: boolean, dm: boolean, thread: boolean): "ignore" | "react" | "probe" {
+    switch (wasm.slack_receipt_route(+mention, +dm, +thread)) {
+      case 1: return "react"
+      case 2: return "probe"
+      default: return "ignore"
+    }
+  },
+  slackReceiptEngaged(status: number): boolean {
+    return bool(wasm.slack_receipt_engaged(status))
+  },
+  slackReceiptSuccess(httpOk: boolean, ok: boolean, alreadyReacted: boolean): boolean {
+    return bool(wasm.slack_receipt_success(+httpOk, +ok, +alreadyReacted))
+  },
   slackIngressPlan<K extends keyof Plans>(step: K, facts: Record<string, unknown> = {}): Plans[K] {
     return callJson({ ...facts, step }, (p, l, o, ol) => wasm.slack_ingress_plan(p, l, o, ol))
   },

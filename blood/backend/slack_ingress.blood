@@ -147,3 +147,31 @@ pub fn wasm_slack_ingress_plan(input: [u8], mut out: [u8]) -> i32 {
     if plan == "" { return -2 }
     write_text(plan, mut out)
 }
+
+// Check the target before the host trims text: malformed text can throw.
+@export("slack_receipt_target")
+pub fn slack_receipt_target(configured: i32, channel: i32, timestamp: i32) -> bool {
+    configured == 1 && channel == 1 && timestamp == 1
+}
+
+@export("slack_receipt_message")
+pub fn slack_receipt_message(text: i32, files: i32) -> bool {
+    text == 1 || files == 1
+}
+
+@export("slack_receipt_route")
+pub fn slack_receipt_route(mention: i32, dm: i32, thread: i32) -> i32 {
+    if mention == 1 || dm == 1 { return 1 } // React directly.
+    if thread == 1 { return 2 } // Check engagement first.
+    0
+}
+
+@export("slack_receipt_engaged")
+pub fn slack_receipt_engaged(status: i32) -> bool {
+    status == 204
+}
+
+@export("slack_receipt_success")
+pub fn slack_receipt_success(http_ok: i32, ok: i32, already_reacted: i32) -> bool {
+    http_ok == 1 && (ok == 1 || already_reacted == 1)
+}
