@@ -1,0 +1,14 @@
+namespace aboiteau.backend
+
+test "Slack workspace retry keeps literal spaces and JS whitespace distinct" {
+    assert swc_retry(" Please\nTRY AGAIN\tplease! ")
+    assert swc_retry("I can provide an API KEY for you.")
+    assert !swc_retry("try  again")
+    assert !swc_retry("retry .")
+    assert !swc_retry("pleaseRetry")
+}
+
+test "Slack workspace authored text ignores memory and channel context" {
+    assert swc_authored("x\n</workspace_context>\n\ny\n</slack_access>\n\n<slack_context a>\nx\n</slack_context>\n\n<message>\na\nb\n</message>") == "a\nb"
+    assert swc_authored("<slack_context >\nx\n</slack_context>\n\n<message>\na\n</message>").starts_with("<slack_context")
+}

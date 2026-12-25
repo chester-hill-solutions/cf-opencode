@@ -1,4 +1,4 @@
-import { callJson, wasm } from "./runtime.js"
+import { callJson, wasm, writeText } from "./runtime.js"
 import { callBoolJson } from "./stored-json.js"
 
 export interface WorkspaceAccessRootConstants {
@@ -44,7 +44,38 @@ export interface WorkspaceAccessRootStatusPlan {
   byteLimit: number
 }
 
+interface SlackWorkspaceActor {
+  user: string
+  team: string
+  channel: string
+  thread: string
+  origin: string
+  workspaceURL?: string
+}
+
+interface SlackWorkspacePlan {
+  turns: { digest: string; url: string | null }[]
+  links: { index: number; url: string }[]
+}
+
 export const workspaceAccessRootBackend = {
+  slackWorkspaceRetry(text: string): boolean {
+    const { pointer, length } = writeText(text)
+    return wasm.slack_workspace_retry(pointer, length) === 1
+  },
+  slackWorkspaceContextPlan(input: {
+    turns?: { id: string; sessionID?: string; digest: string; slackAccessRequester?: SlackWorkspaceActor }[]
+    turnID?: string
+    sessionID?: string
+    requester: SlackWorkspaceActor
+    messages: { type?: string; text?: string }[]
+    catalog?: string
+  }): SlackWorkspacePlan {
+    return callJson(input, (p, l, o, ol) => wasm.slack_workspace_context_plan(p, l, o, ol))
+  },
+  slackWorkspaceContextResult(input: SlackWorkspacePlan & { digests: string[] }): string | null {
+    return callJson(input, (p, l, o, ol) => wasm.slack_workspace_context_result(p, l, o, ol))
+  },
   workspaceAccessRootConstants(): WorkspaceAccessRootConstants {
     return callJson({}, (p, l, o, ol) => wasm.workspace_access_root_constants(p, l, o, ol))
   },

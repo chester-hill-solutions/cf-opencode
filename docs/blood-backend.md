@@ -5331,3 +5331,37 @@ The targeted Bun suites passed 28 tests.
 The ticket-intake Workers suite passed six tests. Typecheck and quality passed
 without ratchet changes. Separate comparisons matched on 265 numeric boundary
 cases and on a record with all text and label limits filled simultaneously.
+
+### Wave added on 2026-12-25 (Slack workspace context)
+
+`slack_workspace_context.blood` owns retry matching and retained workspace
+recovery. `slack_workspace_retry` accepts UTF-8 text and returns a boolean.
+`slack_workspace_context_plan` finds the first current turn, examines the
+preceding 20 positions for the same session and five requester fields, and
+returns those candidates newest first. It scans the last 30 user messages
+in chronological order, including empty entries in the limit. Only authored
+text goes through the shared provider and link parser in
+`root_workspace_access.blood`. The host hashes the selected original prompts
+with queue delivery and supplies the ordered digests to
+`slack_workspace_context_result`. The last link for each digest wins.
+A signed URL takes precedence on its own turn; an empty signed URL skips
+that turn without falling back to its digest. The portal maps null to
+undefined and retains the two existing TypeScript exports.
+
+At base `9d821e07`, a temporary Bun differential against
+`git show HEAD:src/conversation/slack-workspace-context.ts` matched 3,696
+retry inputs and 1,656 history lookups. Median microseconds per call over
+five warmed runs, before → after: retry (50,000/run) 0.02 → 0.96, signed
+URL without messages (5,000/run) 0.53 → 9.91, one retained URL including
+WebCrypto (1,000/run) 37.01 → 40.16. The history call serializes the
+projected turns and message text before Blood applies the retention limits;
+larger histories can cost more.
+
+`build:blood` produced 18,149,069 bytes, zero imports, SHA-256
+`23ea07bb35072f5cbdf12a8fabe76db4a11b5574a3f64d489dcea321d13c57b4`.
+`check:blood` passed with 85 existing advisories in `slack_commands.blood`.
+`test:blood` passed 1,416 tests. The Slack Bun suites passed 145 tests.
+Workers workspace access, conversation Slack adapter and routing passed
+35 tests. Another 180 differential cases matched both the result and the
+ordered WebCrypto digest inputs. Typecheck and quality passed with unchanged
+ratchets.

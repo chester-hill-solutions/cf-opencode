@@ -1376,12 +1376,12 @@ priv fn war_url_result(url: Option<str>) -> std.json.Value {
     }
 }
 
-priv fn war_slack_url_value(text: str, catalog: std.json.Value) -> std.json.Value {
+pub fn war_slack_providers(catalog: std.json.Value) -> Vec<std.json.Value> {
     let providers_value = match catalog {
         .Str { .. } => war_providers_value(catalog),
         _ => war_list_value([])
     }
-    let providers = match providers_value {
+    match providers_value {
         .List { items } => {
             let list: Vec<std.json.Value> = []
             for i in 0..items.len() { list.push(items[i].clone()) }
@@ -1389,7 +1389,10 @@ priv fn war_slack_url_value(text: str, catalog: std.json.Value) -> std.json.Valu
         },
         _ => []
     }
-    if providers.len() == 0 { return war_url_result(.None) }
+}
+
+pub fn war_slack_url(text: str, providers: Vec<std.json.Value>) -> Option<str> {
+    if providers.len() == 0 { return .None }
     let found_workspace: str = ""
     let found_canonical: str = ""
     let found_count: u64 = 0
@@ -1442,10 +1445,10 @@ priv fn war_slack_url_value(text: str, catalog: std.json.Value) -> std.json.Valu
         } else if workspace == found_workspace {
             found_canonical = canonical
         } else {
-            return war_url_result(.None)
+            return .None
         }
     }
-    if found_count == 1 { war_url_result(.Some(found_canonical)) } else { war_url_result(.None) }
+    if found_count == 1 { .Some(found_canonical) } else { .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,7 +1788,7 @@ pub fn workspace_access_root_url_from_slack_abi(input: [u8], mut out: [u8]) -> i
     if !document.is_object() { return -2 }
     let text = match war_str_field(document, "text") { .Some(v) => v, .None => "" }
     let catalog = match war_field(document, "catalog") { .Some(v) => v, .None => std.json.Value.Null }
-    write_text(std.json.encode<std.json.Value>(war_slack_url_value(text, catalog)), mut out)
+    write_text(std.json.encode<std.json.Value>(war_url_result(war_slack_url(text, war_slack_providers(catalog)))), mut out)
 }
 
 pub fn workspace_access_root_valid_key_abi(input: [u8], mut out: [u8]) -> i32 {
