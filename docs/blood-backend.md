@@ -20,6 +20,8 @@ messages) live in `blood/backend/`.
 | `scripts/lib/inline-wasm.ts` | Inlines the emitted wasm asset as a `data:` URL for bundlers that embed one JS string (provider-egress probe, packaged workspace host) |
 | `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export, composed from the API modules below |
 | `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
+| `src/blood/api-alert-scheduling.ts` | Scheduled-alert constants, source-failure/partial log descriptors, check request and escalation/failure-log plan methods |
+| `src/blood/wasm-alert-scheduling.ts` | Wasm export signatures for scheduled-alert decision methods |
 | `src/blood/api-grants.ts` | Native-check grant and admission decision methods |
 | `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
 | `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
