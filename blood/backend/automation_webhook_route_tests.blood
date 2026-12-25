@@ -1,0 +1,290 @@
+namespace aboiteau.backend
+
+// Blood regression tests for automation_webhook_route.blood.
+
+priv fn awrt_out(kind: str, input: str) -> str {
+    let out: [u8; 4096] = [0; 4096]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { automation_webhook_route_constants_abi(bytes, mut out) }
+    else if kind == "signing" { automation_webhook_signing_plan_abi(bytes, mut out) }
+    else if kind == "path" { automation_webhook_credential_path_abi(bytes, mut out) }
+    else if kind == "token" { automation_webhook_route_token_abi(bytes, mut out) }
+    else if kind == "source" { automation_webhook_source_abi(bytes, mut out) }
+    else if kind == "error" { automation_webhook_error_plan_abi(bytes, mut out) }
+    else if kind == "ingress" { automation_webhook_ingress_plan_abi(bytes, mut out) }
+    else if kind == "proof" { automation_webhook_proof_abi(bytes, mut out) }
+    else if kind == "prefix" { automation_webhook_signature_prefix_abi(bytes, mut out) }
+    else if kind == "payload" { automation_webhook_payload_abi(bytes, mut out) }
+    else if kind == "manage" { automation_webhook_management_plan_abi(bytes, mut out) }
+    else if kind == "body" { automation_webhook_settings_body_plan_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn awrt_opt(value: Option<str>) -> str {
+    match value {
+        .Some(text) => ca_str_json(text),
+        .None => "null",
+    }
+}
+
+priv fn awrt_agent(tenant: str, agent: str) -> str {
+    "{\"tenantID\":${ca_str_json(tenant)},\"agentID\":${ca_str_json(agent)}}"
+}
+
+priv fn awrt_signing(master: Option<str>, purpose: str, path: Option<str>) -> str {
+    "{\"masterBytes\":${(master ?? "").len()},\"purpose\":${ca_str_json(purpose)},\"path\":${awrt_opt(path)}}"
+}
+
+priv fn awrt_token(path: str) -> str {
+    "{\"path\":${ca_str_json(path)}}"
+}
+
+priv fn awrt_source(key: Option<str>, agent: Option<str>) -> str {
+    let agent_json = match agent {
+        .Some(value) => value,
+        .None => "null",
+    }
+    "{\"key\":${awrt_opt(key)},\"agent\":${agent_json}}"
+}
+
+priv fn awrt_ingress(method: str, search: str, content_type: Option<str>, master: Option<str>) -> str {
+    "{\"method\":${ca_str_json(method)},\"search\":${ca_str_json(search)},\"contentType\":${awrt_opt(content_type)},\"hasMaster\":${(master ?? "").len() > 0}}"
+}
+
+priv fn awrt_proof(stamp: str, delivery: str, signature: Option<str>, now: f64) -> str {
+    "{\"stamp\":${ca_str_json(stamp)},\"deliveryID\":${ca_str_json(delivery)},\"signature\":${awrt_opt(signature)},\"now\":${js_number_to_string(now)}}"
+}
+
+priv fn awrt_prefix(stamp: str, delivery: str) -> str {
+    "{\"stamp\":${ca_str_json(stamp)},\"deliveryID\":${ca_str_json(delivery)}}"
+}
+
+priv fn awrt_payload(stamp: str, delivery: str, path: str, body: str) -> str {
+    "{\"stamp\":${ca_str_json(stamp)},\"deliveryID\":${ca_str_json(delivery)},\"path\":${ca_str_json(path)},\"body\":${ca_str_json(body)}}"
+}
+
+priv fn awrt_manage(pathname: str, method: str, agent: Option<str>) -> str {
+    let agent_json = match agent {
+        .Some(value) => value,
+        .None => "null",
+    }
+    "{\"pathname\":${ca_str_json(pathname)},\"method\":${ca_str_json(method)},\"agent\":${agent_json}}"
+}
+
+priv fn awrt_body(input_json: str) -> str {
+    "{\"input\":${input_json}}"
+}
+
+const AWRT_SCOPE_PATH: str = "/api/conversations/tenant%3At1%3Aagent%3Aa1%3Aconv/workspace/automation/webhook"
+
+test "automation_webhook_route constants and error plans are exact" {
+    let signing_prefix = "aboiteau:automation-webhook:v1\0"
+    let expected = "{\"prefix\":${ca_str_json("/api/automations/webhooks/")},\"settingsPath\":${ca_str_json("/automation-webhook-settings")},\"ingestPath\":${ca_str_json("/automation-webhook-ingest")},\"maxBodyBytes\":65536,\"bodyReadTimeoutMs\":5000,\"timestampSkewMs\":300000,\"minMasterBytes\":32,\"cacheControl\":${ca_str_json("private, no-store")},\"timestampHeader\":${ca_str_json("x-aboiteau-timestamp")},\"deliveryHeader\":${ca_str_json("x-aboiteau-delivery")},\"signatureHeader\":${ca_str_json("x-aboiteau-signature")},\"signingPrefix\":${ca_str_json(signing_prefix)},\"conversationOrigin\":${ca_str_json("https://conversation")}}"
+    assert awrt_out("constants", "{}") == expected
+    assert awrt_out("constants", "{") == expected
+
+    let errors: [str; 9] = [
+        "{\"status\":401,\"body\":{\"error\":\"Invalid webhook credentials.\"}}",
+        "{\"status\":503,\"body\":{\"error\":\"Webhook unavailable.\"}}",
+        "{\"status\":413,\"body\":{\"error\":\"Expected JSON up to 64 KiB.\"}}",
+        "{\"status\":405,\"body\":{\"error\":\"POST required.\"}}",
+        "{\"status\":400,\"body\":{\"error\":\"Send application/json without query parameters.\"}}",
+        "{\"status\":400,\"body\":{\"error\":\"Invalid input.\"}}",
+        "{\"status\":403,\"body\":{\"error\":\"Invalid scope.\"}}",
+        "{\"status\":405,\"body\":{\"error\":\"Unsupported method.\"}}",
+        "{\"status\":400,\"body\":{\"error\":\"Invalid webhook settings.\"}}",
+    ]
+    let kinds: [str; 9] = ["unauthorized", "unavailable", "tooLarge", "method", "request", "input", "scope", "unsupported", "settings"]
+    for i in 0..9 {
+        assert awrt_out("error", "{\"kind\":${ca_str_json(kinds[i])}}") == errors[i]
+    }
+    assert awrt_out("error", "{\"kind\":\"other\"}") == "REFUSED:-2"
+    assert awrt_out("error", "{}") == "REFUSED:-2"
+    assert awrt_out("error", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route signing plans validate byte length and compose exact messages" {
+    let master = "0123456789abcdef0123456789abcdef"
+    let signing_prefix = "aboiteau:automation-webhook:v1\0"
+    assert awrt_out("signing", awrt_signing(.Some(master.clone()), "route", .None)) ==
+        "{\"ok\":true,\"message\":${ca_str_json("${signing_prefix}route")}}"
+    let path = "/api/automations/webhooks/${"ab".repeat(30)}"
+    assert awrt_out("signing", awrt_signing(.Some(master.clone()), "signature", .Some(path.clone()))) ==
+        "{\"ok\":true,\"message\":${ca_str_json("${signing_prefix}signature:${path}")}}"
+    assert awrt_out("signing", awrt_signing(.Some("é".repeat(16)), "route", .None)).contains("\"ok\":true")
+    assert awrt_out("signing", awrt_signing(.Some("😀".repeat(8)), "route", .None)).contains("\"ok\":true")
+
+    let failed = "{\"ok\":false,\"error\":\"Webhook signing unavailable\"}"
+    assert awrt_out("signing", awrt_signing(.None, "route", .None)) == failed
+    assert awrt_out("signing", awrt_signing(.Some(""), "route", .None)) == failed
+    assert awrt_out("signing", awrt_signing(.Some("a".repeat(31)), "route", .None)) == failed
+    assert awrt_out("signing", awrt_signing(.Some("é".repeat(15)), "route", .None)) == failed
+    assert awrt_out("signing", awrt_signing(.Some("😀".repeat(7)), "route", .None)) == failed
+    assert awrt_out("signing", awrt_signing(.Some(master.clone()), "signature", .None)) == "REFUSED:-2"
+    assert awrt_out("signing", awrt_signing(.Some(master.clone()), "other", .None)) == "REFUSED:-2"
+    assert awrt_out("signing", "{\"master\":5,\"purpose\":\"route\"}") == "REFUSED:-2"
+    assert awrt_out("signing", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route credential path preserves prefix and hex segments" {
+    assert awrt_out("path", "{\"iv\":\"00112233445566778899aabb\",\"body\":\"deadbeef\"}") ==
+        "{\"path\":\"/api/automations/webhooks/00112233445566778899aabbdeadbeef\"}"
+    assert awrt_out("path", "{\"iv\":\"\",\"body\":\"\"}") == "{\"path\":\"/api/automations/webhooks/\"}"
+    assert awrt_out("path", "{\"iv\":\"x\"}") == "REFUSED:-2"
+    assert awrt_out("path", "[]") == "REFUSED:-2"
+    assert awrt_out("path", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route token validation matches the exact sliced lowercase hex pattern" {
+    let prefix = "/api/automations/webhooks/"
+    let token58 = "ab".repeat(29)
+    let token568 = "0f".repeat(284)
+    assert awrt_out("token", awrt_token("${prefix}${token58}")) ==
+        "{\"ok\":true,\"bytes\":[${"171,".repeat(28)}171]}"
+    assert awrt_out("token", awrt_token("${prefix}${token568}")).contains("\"ok\":true")
+    assert awrt_out("token", awrt_token("${"x".repeat(26)}${token58}")) == "{\"ok\":true,\"bytes\":[${"171,".repeat(28)}171]}"
+    assert awrt_out("token", awrt_token("${prefix}${"ab".repeat(28)}")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("${prefix}${"ab".repeat(285)}")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("${prefix}${"AB".repeat(29)}")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("${prefix}${"ab".repeat(29)}a")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("${prefix}${"ag".repeat(29)}")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token(prefix)) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("short")) == "{\"ok\":false}"
+    assert awrt_out("token", awrt_token("${"😀".repeat(12)}x😀${token58}")) == "{\"ok\":false}"
+    assert awrt_out("token", "{\"path\":5}") == "REFUSED:-2"
+    assert awrt_out("token", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route source validation requires key pattern, owner prefix and extra suffix" {
+    let agent = awrt_agent("t1", "a1")
+    let key = "tenant:t1:agent:a1:conv"
+    assert awrt_out("source", awrt_source(.Some(key.clone()), .Some(agent.clone()))) == "true"
+    assert awrt_out("source", awrt_source(.Some(key.clone()), .None)) == "true"
+    assert awrt_out("source", awrt_source(.Some(key.clone()), .Some(awrt_agent("t1", "a2")))) == "false"
+    assert awrt_out("source", awrt_source(.Some(key.clone()), .Some(awrt_agent("t2", "a1")))) == "false"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:"), .Some(agent.clone()))) == "false"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:x/y"), .Some(agent.clone()))) == "false"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:x y"), .Some(agent.clone()))) == "false"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:${"a".repeat(237)}"), .Some(agent.clone()))) == "true"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:${"a".repeat(238)}"), .Some(agent.clone()))) == "false"
+    assert awrt_out("source", awrt_source(.Some("C1:dm"), .None)) == "false"
+    assert awrt_out("source", awrt_source(.Some("tenant:t1:agent:a1:é"), .Some(agent.clone()))) == "false"
+    assert awrt_out("source", awrt_source(.None, .Some(agent.clone()))) == "false"
+    assert awrt_out("source", "{\"key\":5,\"agent\":${agent}}") == "false"
+    assert awrt_out("source", "{\"key\":\"tenant:t1:agent:a1:conv\",\"agent\":5}") == "REFUSED:-2"
+    assert awrt_out("source", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route ingress plan keeps method, query/content-type and master precedence" {
+    let method = "{\"kind\":\"response\",\"status\":405,\"body\":{\"error\":\"POST required.\"}}"
+    let request = "{\"kind\":\"response\",\"status\":400,\"body\":{\"error\":\"Send application/json without query parameters.\"}}"
+    let unavailable = "{\"kind\":\"response\",\"status\":503,\"body\":{\"error\":\"Webhook unavailable.\"}}"
+    let verify = "{\"kind\":\"verify\"}"
+    assert awrt_out("ingress", awrt_ingress("GET", "?x=1", .None, .None)) == method
+    assert awrt_out("ingress", awrt_ingress("get", "", .Some("application/json"), .Some("master-key"))) == method
+    assert awrt_out("ingress", awrt_ingress("POST", "?x=1", .Some("text/plain"), .None)) == request
+    assert awrt_out("ingress", awrt_ingress("POST", "", .None, .None)) == request
+    assert awrt_out("ingress", awrt_ingress("POST", "", .Some("application/jsonx"), .None)) == request
+    assert awrt_out("ingress", awrt_ingress("POST", "", .Some("application/json "), .Some("master-key"))) == request
+    assert awrt_out("ingress", awrt_ingress("POST", "", .Some("application/json"), .None)) == unavailable
+    assert awrt_out("ingress", awrt_ingress("POST", "", .Some("application/json"), .Some(""))) == unavailable
+    assert awrt_out("ingress", awrt_ingress("POST", "", .Some("application/json"), .Some("short"))) == verify
+    for value in [
+        "application/json", "application/json; charset=utf-8", "Application/JSON ; charset",
+        "application/json\t;", "application/json\u{00A0};", "application/json\u{FEFF};x=y",
+        "application/json;", "APPLICATION/JSON;charset=é",
+    ] {
+        assert awrt_out("ingress", awrt_ingress("POST", "", .Some(value.clone()), .Some("master-key"))) == verify
+    }
+    for value in [
+        "", " ", " application/json", "text/json", "application/json, text/plain",
+        ";application/json", "application/json\u{200B};",
+    ] {
+        assert awrt_out("ingress", awrt_ingress("POST", "", .Some(value.clone()), .Some("master-key"))) == request
+    }
+    assert awrt_out("ingress", "{\"method\":\"POST\",\"search\":\"\",\"contentType\":5,\"master\":\"x\"}") == request
+    assert awrt_out("ingress", "{\"method\":\"POST\"}") == "REFUSED:-2"
+    assert awrt_out("ingress", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route proof validates ten-digit stamp, skew boundary, signature presence and delivery ID" {
+    let stamp = "1234567890"
+    let base: f64 = 1_234_567_890_000.0
+    let valid = "{\"stamp\":\"${stamp}\",\"deliveryID\":\"delivery-a\",\"signature\":\"sha256=x\"}"
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), base)) == valid
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), base - 300_000.0)) == valid
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), base + 300_000.0)) == valid
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), base - 300_001.0)) == "null"
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), base + 300_001.0)) == "null"
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some("sha256=x"), 0.0)) == "null"
+    for bad_stamp in [
+        "123456789", "12345678901", "12345678a0", "-123456789", " 1234567890", "１２３４５６７８９０",
+    ] {
+        assert awrt_out("proof", awrt_proof(bad_stamp, "delivery-a", .Some("sha256=x"), base)) == "null"
+    }
+    for good_delivery in ["a", "A_Z.-:09", "a".repeat(128)] {
+        assert awrt_out("proof", awrt_proof(stamp, good_delivery, .Some("x"), base)).contains("\"deliveryID\"")
+    }
+    for bad_delivery in ["", "a".repeat(129), "bad/id", "bad id", "é", "bad+id"] {
+        assert awrt_out("proof", awrt_proof(stamp, bad_delivery, .Some("x"), base)) == "null"
+    }
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .None, base)) == "null"
+    assert awrt_out("proof", awrt_proof(stamp, "delivery-a", .Some(""), base)) == "null"
+    assert awrt_out("proof", "{\"stamp\":\"${stamp}\",\"deliveryID\":\"d\",\"signature\":\"x\",\"now\":\"bad\"}") == "REFUSED:-2"
+    assert awrt_out("proof", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route signature prefix and ordered payload plans are exact" {
+    assert awrt_out("prefix", awrt_prefix("1234567890", "delivery-a")) == "\"1234567890.delivery-a.\""
+    assert awrt_out("prefix", "{\"stamp\":\"a\"}") == "REFUSED:-2"
+    assert awrt_out("prefix", "{") == "REFUSED:-2"
+
+    assert awrt_out("payload", awrt_payload("1234567890", "delivery-a", "/api/automations/webhooks/x", "{\"event\":\"x\"}")) ==
+        "{\"body\":\"{\\\"event\\\":\\\"x\\\"}\",\"deliveryID\":\"delivery-a\",\"path\":\"/api/automations/webhooks/x\",\"timestamp\":1234567890000}"
+    assert awrt_out("payload", awrt_payload("0000000000", "d", "/p", "\u{FEFF}{}")) ==
+        "{\"body\":${ca_str_json("\u{FEFF}{}")},\"deliveryID\":\"d\",\"path\":\"/p\",\"timestamp\":0}"
+    assert awrt_out("payload", awrt_payload("not-digits", "d", "/p", "b")) == "REFUSED:-2"
+    assert awrt_out("payload", "{\"stamp\":\"1234567890\"}") == "REFUSED:-2"
+    assert awrt_out("payload", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route management plan extracts scope, checks agent and orders method branches" {
+    let agent = awrt_agent("t1", "a1")
+    let key = "tenant:t1:agent:a1:conv"
+    let forward = "{\"kind\":\"forward\",\"key\":${ca_str_json(key)},\"path\":\"/automation-webhook-settings\",\"fields\":[\"userID\"]}"
+    let read = "{\"kind\":\"read\",\"key\":${ca_str_json(key)}}"
+    let scope = "{\"kind\":\"response\",\"status\":403,\"body\":{\"error\":\"Invalid scope.\"}}"
+    let unsupported = "{\"kind\":\"response\",\"status\":405,\"body\":{\"error\":\"Unsupported method.\"}}"
+    assert awrt_out("manage", awrt_manage(AWRT_SCOPE_PATH, "GET", .Some(agent.clone()))) == forward
+    assert awrt_out("manage", awrt_manage(AWRT_SCOPE_PATH, "POST", .Some(agent.clone()))) == read
+    assert awrt_out("manage", awrt_manage(AWRT_SCOPE_PATH, "PUT", .Some(agent.clone()))) == unsupported
+    let plain = "/api/conversations/tenant:t1:agent:a1:conv/workspace/automation/webhook"
+    assert awrt_out("manage", awrt_manage(plain, "GET", .Some(agent.clone()))) == forward
+    assert awrt_out("manage", awrt_manage("/api/conversations/tenant%3At1%3Aagent%3Aa2%3Aconv/workspace/automation/webhook", "GET", .Some(agent.clone()))) == scope
+    assert awrt_out("manage", awrt_manage("/api/conversations/bad%ZZ/workspace/automation/webhook", "GET", .Some(agent.clone()))) == scope
+    assert awrt_out("manage", awrt_manage("/api/conversations//workspace/automation/webhook", "GET", .Some(agent.clone()))) == scope
+    assert awrt_out("manage", awrt_manage("/api/conversations/tenant:t1:agent:a1:/workspace/automation/webhook", "GET", .Some(agent.clone()))) == scope
+    assert awrt_out("manage", awrt_manage("/short", "GET", .Some(agent.clone()))) == scope
+    assert awrt_out("manage", awrt_manage("/api/conversations/tenant%3At1%3Aagent%3Aa1%3Aconv/workspace/automation/webhook", "GET", .Some(awrt_agent("t1", "a2")))) == scope
+    assert awrt_out("manage", awrt_manage(AWRT_SCOPE_PATH, "GET", .None)) == "REFUSED:-2"
+    assert awrt_out("manage", "{\"pathname\":\"x\",\"method\":\"GET\",\"agent\":5}") == "REFUSED:-2"
+    assert awrt_out("manage", "{") == "REFUSED:-2"
+}
+
+test "automation_webhook_route settings body plan rejects falsy input and orders forward fields" {
+    let response = "{\"kind\":\"response\",\"status\":400,\"body\":{\"error\":\"Invalid webhook settings.\"}}"
+    let forward = "{\"kind\":\"forward\",\"path\":\"/automation-webhook-settings\",\"fields\":[\"userID\",\"input\"]}"
+    for falsy in ["null", "false", "0", "\"\""] {
+        assert awrt_out("body", awrt_body(falsy)) == response
+    }
+    assert awrt_out("body", "{}") == response
+    for truthy in [
+        "true", "1", "\"x\"", "[]", "{}", "{\"b\":1,\"a\":2}", "[\"😀\"]",
+    ] {
+        assert awrt_out("body", awrt_body(truthy)) == forward
+    }
+    assert awrt_out("body", "{") == "REFUSED:-2"
+    assert awrt_out("body", "[]") == "REFUSED:-2"
+}

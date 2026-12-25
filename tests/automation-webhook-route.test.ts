@@ -1,0 +1,34 @@
+import { expect, test } from "bun:test"
+import { backend } from "../src/blood/backend"
+
+test("webhook signing and route token plans preserve the path and domain separator", () => {
+  const { prefix, settingsPath, ingestPath } = backend.automationWebhookRouteConstants()
+  expect(prefix).toBe("/api/automations/webhooks/")
+  expect(ingestPath).toBe("/automation-webhook-ingest")
+  expect(settingsPath).toBe("/automation-webhook-settings")
+  const path = backend.automationWebhookCredentialPath("01".repeat(12), "ab".repeat(17))
+  const token = backend.automationWebhookRouteToken(path)
+  expect(token.ok && Buffer.from(token.bytes).toString("hex")).toBe(path.slice(prefix.length))
+  expect(backend.automationWebhookSigningPlan({ masterBytes: 32, purpose: "signature", path })).toEqual({
+    ok: true, message: "aboiteau:automation-webhook:v1\0signature:" + path,
+  })
+})
+
+test("the forwarded payload retains a full signed body, BOM and field order", () => {
+  const body = "\ufeff" + "x".repeat(65_533)
+  const payload = backend.automationWebhookPayload({ stamp: "1800000000", deliveryID: "id", path: "/p", body })
+  expect(JSON.stringify(payload)).toBe(JSON.stringify({ body, deliveryID: "id", path: "/p", timestamp: 1800000000000 }))
+})
+
+test("settings planning keeps arbitrary JSON in the host and preserves forwarding order", () => {
+  for (const input of [null, false, 0, ""]) {
+    expect(backend.automationWebhookSettingsBodyPlan(input)).toEqual({
+      kind: "response", status: 400, body: { error: "Invalid webhook settings." },
+    })
+  }
+  for (const input of [[], true, { userID: "ignored", text: "\ud800" }]) {
+    expect(backend.automationWebhookSettingsBodyPlan(input)).toEqual({
+      kind: "forward", path: "/automation-webhook-settings", fields: ["userID", "input"],
+    })
+  }
+})

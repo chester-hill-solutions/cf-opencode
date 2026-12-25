@@ -1,0 +1,521 @@
+namespace aboiteau.backend
+
+// Pure automation webhook route policy from src/automation-webhook-route.ts.
+//
+// Route prefix/path/header/cache constants, signing-master validation and
+// NUL-delimited derive messages, credential path construction, route-token
+// validation, automation-source scope checks, proof header/timestamp/freshness
+// validation, signature-prefix composition, ordered ingress payload plans,
+// ingress/management/settings precedence gates, body field-order descriptors
+// and exact error response plans live here. TypeScript retains Request/Response,
+// Headers/URL access, bounded body reading, TextDecoder/JSON.parse, WebCrypto
+// HMAC/AES-GCM, crypto randomness, bytesToHex, conversation-stub forwarding,
+// error/Response construction and async orchestration.
+//
+// Reuses abi.blood JSON/UTF helpers, conversation_admissions.blood
+// ordered-object helpers, issue_triage_report.blood parse_digits_number,
+// tenancy.blood parse_conversation_key_text/agent_key_prefix_text,
+// work_turn_link.blood is_conversation_key, conversation_key.blood
+// safe_decode_text, automations.blood webhook path constants and
+// webhook_delivery.blood WH_TIMESTAMP_SKEW_MS/WH_ERROR_UNAVAILABLE.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong wrapper
+// shape returns -2, a too-small output buffer returns -1):
+//   automation_webhook_route_constants {} -> constants
+//   automation_webhook_signing_plan {masterBytes,purpose,path}
+//     -> {ok:true,message}|{ok:false,error}
+//   automation_webhook_credential_path {iv,body} -> {path}
+//   automation_webhook_route_token {path} -> {ok:true,bytes}|{ok:false}
+//   automation_webhook_source {key,agent} -> bool
+//   automation_webhook_error_plan {kind} -> {status,body}
+//   automation_webhook_ingress_plan {method,search,contentType,hasMaster}
+//     -> {kind:"response",status,body}|{kind:"verify"}
+//   automation_webhook_proof {stamp,deliveryID,signature,now} -> proof|null
+//   automation_webhook_signature_prefix {stamp,deliveryID} -> str
+//   automation_webhook_payload {stamp,deliveryID,path,body}
+//     -> {body,deliveryID,path,timestamp}
+//   automation_webhook_management_plan {pathname,agent,method}
+//     -> {kind:"response",status,body}|{kind:"forward",path,fields}|{kind:"read"}
+//   automation_webhook_settings_body_plan {input}
+//     -> {kind:"response",status,body}|{kind:"forward",path,fields}
+
+pub const AWR_PREFIX: str = "/api/automations/webhooks/"
+pub const AWR_CACHE_CONTROL: str = "private, no-store"
+pub const AWR_TIMESTAMP_HEADER: str = "x-aboiteau-timestamp"
+pub const AWR_DELIVERY_HEADER: str = "x-aboiteau-delivery"
+pub const AWR_SIGNATURE_HEADER: str = "x-aboiteau-signature"
+pub const AWR_CONVERSATION_ORIGIN: str = "https://conversation"
+pub const AWR_MAX_BODY_BYTES: f64 = 65536.0
+pub const AWR_BODY_READ_TIMEOUT_MS: f64 = 5000.0
+pub const AWR_MIN_MASTER_BYTES: u64 = 32
+pub const AWR_SIGNING_PREFIX: str = "aboiteau:automation-webhook:v1"
+pub const AWR_SIGNING_UNAVAILABLE: str = "Webhook signing unavailable"
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+
+priv fn awr_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn awr_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn awr_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+priv fn awr_signing_message_prefix() -> str {
+    let out: str = AWR_SIGNING_PREFIX.clone()
+    out.push("\0")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Constants and error plans
+
+pub fn automation_webhook_route_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "prefix", awr_str(AWR_PREFIX))
+    let out = ca_set(out, "settingsPath", awr_str(AM_WEBHOOK_SETTINGS_PATH))
+    let out = ca_set(out, "ingestPath", awr_str(AM_WEBHOOK_INGEST_PATH))
+    let out = ca_set(out, "maxBodyBytes", awr_num(AWR_MAX_BODY_BYTES))
+    let out = ca_set(out, "bodyReadTimeoutMs", awr_num(AWR_BODY_READ_TIMEOUT_MS))
+    let out = ca_set(out, "timestampSkewMs", awr_num(WH_TIMESTAMP_SKEW_MS))
+    let out = ca_set(out, "minMasterBytes", awr_num(AWR_MIN_MASTER_BYTES.to_f64()))
+    let out = ca_set(out, "cacheControl", awr_str(AWR_CACHE_CONTROL))
+    let out = ca_set(out, "timestampHeader", awr_str(AWR_TIMESTAMP_HEADER))
+    let out = ca_set(out, "deliveryHeader", awr_str(AWR_DELIVERY_HEADER))
+    let out = ca_set(out, "signatureHeader", awr_str(AWR_SIGNATURE_HEADER))
+    let out = ca_set(out, "signingPrefix", awr_str(awr_signing_message_prefix()))
+    let out = ca_set(out, "conversationOrigin", awr_str(AWR_CONVERSATION_ORIGIN))
+    out
+}
+
+priv fn awr_error_body(message: str) -> std.json.Value {
+    ca_set(ca_empty_object(), "error", awr_str(message))
+}
+
+priv fn awr_error_plan_fields(status: f64, message: str) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "status", awr_num(status))
+    ca_set(out, "body", awr_error_body(message))
+}
+
+priv fn awr_response(kind: str) -> Option<std.json.Value> {
+    let .Some((status, message)) = awr_error_parts(kind) else { return .None }
+    let out = ca_set(ca_empty_object(), "kind", awr_str("response"))
+    let out = ca_set(out, "status", awr_num(status))
+    .Some(ca_set(out, "body", awr_error_body(message)))
+}
+
+priv fn awr_error_parts(kind: str) -> Option<(f64, str)> {
+    if kind == "unauthorized" { return .Some((401.0, "Invalid webhook credentials.")) }
+    if kind == "unavailable" { return .Some((503.0, WH_ERROR_UNAVAILABLE.clone())) }
+    if kind == "tooLarge" { return .Some((413.0, "Expected JSON up to 64 KiB.")) }
+    if kind == "method" { return .Some((405.0, "POST required.")) }
+    if kind == "request" { return .Some((400.0, "Send application/json without query parameters.")) }
+    if kind == "input" { return .Some((400.0, "Invalid input.")) }
+    if kind == "scope" { return .Some((403.0, "Invalid scope.")) }
+    if kind == "unsupported" { return .Some((405.0, "Unsupported method.")) }
+    if kind == "settings" { return .Some((400.0, "Invalid webhook settings.")) }
+    .None
+}
+
+pub fn automation_webhook_error_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(kind) = ca_field_string(document, "kind") else { return .None }
+    match awr_error_parts(kind) {
+        .Some((status, message)) => .Some(awr_error_plan_fields(status, message)),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signing plans and credential path
+
+priv fn awr_signing_failed() -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "ok", awr_bool(false))
+    ca_set(out, "error", awr_str(AWR_SIGNING_UNAVAILABLE))
+}
+
+pub fn automation_webhook_signing_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(master_bytes) = ca_field_number(document, "masterBytes") else { return .None }
+    let .Some(purpose) = ca_field_string(document, "purpose") else { return .None }
+    let domain: str = if purpose == "route" {
+        "route"
+    } else if purpose == "signature" {
+        let .Some(path) = ca_field_string(document, "path") else { return .None }
+        "signature:${path}"
+    } else {
+        return .None
+    }
+    if master_bytes < AWR_MIN_MASTER_BYTES.to_f64() { return .Some(awr_signing_failed()) }
+    let message = awr_signing_message_prefix()
+    message.push(domain)
+    let out = ca_set(ca_empty_object(), "ok", awr_bool(true))
+    .Some(ca_set(out, "message", awr_str(message)))
+}
+
+pub fn automation_webhook_credential_path_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(iv) = ca_field_string(document, "iv") else { return .None }
+    let .Some(body) = ca_field_string(document, "body") else { return .None }
+    let path = "${AWR_PREFIX}${iv}${body}"
+    .Some(ca_set(ca_empty_object(), "path", awr_str(path)))
+}
+
+// ---------------------------------------------------------------------------
+// Route token and automation-source checks
+
+/// Match /^(?:[a-f0-9]{2}){29,284}$/ after path.slice(webhookPrefix.length).
+priv fn awr_route_token(path: str) -> Option<std.json.Value> {
+    let skip_units: u64 = utf16_length(AWR_PREFIX)
+    let at: u64 = 0
+    let units: u64 = 0
+    while at < path.len() && units < skip_units {
+        let decoded = std.text.decode_char(path, at)
+        let size: u64 = if decoded.c > 0xFFFF { 2 } else { 1 }
+        if units + size > skip_units { return .None }
+        units += size
+        at += decoded.len
+    }
+    if units < skip_units { return .None }
+    let n = path.len() - at
+    if n < 58 || n > 568 || n % 2 != 0 { return .None }
+    let bytes = std.buf.new<std.json.Value>()
+    while at < path.len() {
+        let high = hex_value_lower(path.byte(at))
+        let low = hex_value_lower(path.byte(at + 1))
+        if high < 0 || low < 0 { return .None }
+        bytes.push(awr_num((high * 16 + low).to_f64()))
+        at += 2
+    }
+    .Some(.List { items: bytes })
+}
+
+pub fn automation_webhook_route_token_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(path) = ca_field_string(document, "path") else { return .None }
+    match awr_route_token(path) {
+        .Some(token) => {
+            let out = ca_set(ca_empty_object(), "ok", awr_bool(true))
+            .Some(ca_set(out, "bytes", token))
+        },
+        .None => .Some(ca_set(ca_empty_object(), "ok", awr_bool(false))),
+    }
+}
+
+priv fn awr_agent_from_document(document: std.json.Value) -> Option<Option<AgentRef>> {
+    match ca_opt_field(document, "agent") {
+        .None => .Some(.None),
+        .Some(.Null) => .Some(.None),
+        .Some(value) => {
+            if !value.is_object() { return .None }
+            let tenant_id = match ca_field_string(value, "tenantID") { .Some(found) => found, .None => { return .None } }
+            let agent_id = match ca_field_string(value, "agentID") { .Some(found) => found, .None => { return .None } }
+            .Some(.Some(AgentRef { tenantID: tenant_id, agentID: agent_id }))
+        }
+    }
+}
+
+priv fn awr_source_valid(key: Option<str>, agent: Option<AgentRef>) -> bool {
+    let text = match key { .Some(value) => value, .None => { return false } }
+    if !is_conversation_key(text) { return false }
+    let owner = match agent {
+        .Some(value) => value,
+        .None => match parse_conversation_key_text(.Some(text.clone())) {
+            .Some(value) => value,
+            .None => { return false }
+        }
+    }
+    let prefix = agent_key_prefix_text(owner)
+    text.starts_with(prefix) && text.len() > prefix.len()
+}
+
+pub fn automation_webhook_source_value(document: std.json.Value) -> Option<bool> {
+    let agent = match awr_agent_from_document(document) { .Some(value) => value, .None => { return .None } }
+    let key: Option<str> = match ca_opt_field(document, "key") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    .Some(awr_source_valid(key, agent))
+}
+
+// ---------------------------------------------------------------------------
+// Content-type and ingress request gates
+
+/// Match /^application\/json(?:\s*;|$)/i with JavaScript whitespace.
+priv fn awr_content_type_valid(value: Option<str>) -> bool {
+    let text = match value { .Some(found) => found, .None => { return false } }
+    let media: str = "application/json"
+    if text.len() < media.len() { return false }
+    for i in 0..media.len() {
+        let c = text.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != media.byte(i) { return false }
+    }
+    if text.len() == media.len() { return true }
+    let at: u64 = media.len()
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if decoded.c == ';' { return true }
+        if !is_js_whitespace(decoded.c) { return false }
+        at += decoded.len
+    }
+    false
+}
+
+pub fn automation_webhook_ingress_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(method) = ca_field_string(document, "method") else { return .None }
+    let .Some(search) = ca_field_string(document, "search") else { return .None }
+    let content_type: Option<str> = match ca_opt_field(document, "contentType") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    if method != "POST" {
+        return awr_response("method")
+    }
+    if search.len() > 0 || !awr_content_type_valid(content_type) {
+        return awr_response("request")
+    }
+    if !ca_truthy_field(document, "hasMaster") {
+        return awr_response("unavailable")
+    }
+    .Some(ca_set(ca_empty_object(), "kind", awr_str("verify")))
+}
+
+// ---------------------------------------------------------------------------
+// Proof validation, signature prefix and ordered ingress payload
+
+pub fn automation_webhook_proof_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(now) = ca_field_number(document, "now") else { return .None }
+    let .Some(stamp) = ca_field_string(document, "stamp") else { return .None }
+    let .Some(delivery_id) = ca_field_string(document, "deliveryID") else { return .None }
+    let signature: Option<str> = match ca_opt_field(document, "signature") {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value),
+        _ => { return .None }
+    }
+    if stamp.len() != 10 { return .Some(.Null) }
+    let seconds = match parse_digits_number(stamp) {
+        .Some(value) => value,
+        .None => { return .Some(.Null) }
+    }
+    let difference = now - seconds * 1000.0
+    let distance = if difference < 0.0 { -difference } else { difference }
+    if distance > WH_TIMESTAMP_SKEW_MS { return .Some(.Null) }
+    let signature_text = match signature {
+        .Some(value) => if value.len() == 0 { return .Some(.Null) } else { value },
+        .None => { return .Some(.Null) }
+    }
+    if delivery_id.len() > 128 || !is_conversation_key(delivery_id) || delivery_id.contains("\\") { return .Some(.Null) }
+    let out = ca_set(ca_empty_object(), "stamp", awr_str(stamp))
+    let out = ca_set(out, "deliveryID", awr_str(delivery_id))
+    let out = ca_set(out, "signature", awr_str(signature_text))
+    .Some(out)
+}
+
+pub fn automation_webhook_signature_prefix_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(stamp) = ca_field_string(document, "stamp") else { return .None }
+    let .Some(delivery_id) = ca_field_string(document, "deliveryID") else { return .None }
+    .Some(awr_str("${stamp}.${delivery_id}."))
+}
+
+pub fn automation_webhook_payload_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(stamp) = ca_field_string(document, "stamp") else { return .None }
+    let .Some(delivery_id) = ca_field_string(document, "deliveryID") else { return .None }
+    let .Some(path) = ca_field_string(document, "path") else { return .None }
+    let .Some(body) = ca_field_string(document, "body") else { return .None }
+    let seconds = match parse_digits_number(stamp) { .Some(value) => value, .None => { return .None } }
+    let out = ca_set(ca_empty_object(), "body", awr_str(body))
+    let out = ca_set(out, "deliveryID", awr_str(delivery_id))
+    let out = ca_set(out, "path", awr_str(path))
+    .Some(ca_set(out, "timestamp", awr_num(seconds * 1000.0)))
+}
+
+// ---------------------------------------------------------------------------
+// Management scope and settings body plans
+
+pub fn automation_webhook_management_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let .Some(pathname) = ca_field_string(document, "pathname") else { return .None }
+    let .Some(method) = ca_field_string(document, "method") else { return .None }
+    let agent_opt = match awr_agent_from_document(document) { .Some(value) => value, .None => { return .None } }
+    let agent = match agent_opt {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let encoded = pathname.split("/").get_cloned(3) ?? ""
+    let key: Option<str> = match safe_decode_text(encoded) {
+        .Some(value) => if value.len() == 0 { .None } else { .Some(value) },
+        .None => .None,
+    }
+    if !awr_source_valid(key, .Some(agent)) {
+        return awr_response("scope")
+    }
+    let key_text = match key {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if method == "GET" {
+        let fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        fields.push(awr_str("userID"))
+        let out = ca_set(ca_empty_object(), "kind", awr_str("forward"))
+        let out = ca_set(out, "key", awr_str(key_text))
+        let out = ca_set(out, "path", awr_str(AM_WEBHOOK_SETTINGS_PATH))
+        .Some(ca_set(out, "fields", .List { items: fields }))
+    } else if method != "POST" {
+        awr_response("unsupported")
+    } else {
+        let out = ca_set(ca_empty_object(), "kind", awr_str("read"))
+        .Some(ca_set(out, "key", awr_str(key_text)))
+    }
+}
+
+pub fn automation_webhook_settings_body_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let input = match ca_opt_field(document, "input") { .Some(value) => value, .None => std.json.Value.Null }
+    if !json_truthy(input) {
+        return awr_response("settings")
+    }
+    let fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    fields.push(awr_str("userID"))
+    fields.push(awr_str("input"))
+    let out = ca_set(ca_empty_object(), "kind", awr_str("forward"))
+    let out = ca_set(out, "path", awr_str(AM_WEBHOOK_SETTINGS_PATH))
+    .Some(ca_set(out, "fields", .List { items: fields }))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn awr_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2,
+    }
+}
+
+priv fn awr_write_bool(value: Option<bool>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(flag) => write_text(if flag { "true" } else { "false" }, mut out),
+        .None => -2,
+    }
+}
+
+pub fn automation_webhook_route_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(automation_webhook_route_constants_value()), mut out)
+}
+
+pub fn automation_webhook_signing_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_signing_plan_value(document), mut out)
+}
+
+pub fn automation_webhook_credential_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_credential_path_value(document), mut out)
+}
+
+pub fn automation_webhook_route_token_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_route_token_value(document), mut out)
+}
+
+pub fn automation_webhook_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_bool(automation_webhook_source_value(document), mut out)
+}
+
+pub fn automation_webhook_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_error_plan_value(document), mut out)
+}
+
+pub fn automation_webhook_ingress_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_ingress_plan_value(document), mut out)
+}
+
+pub fn automation_webhook_proof_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_proof_value(document), mut out)
+}
+
+pub fn automation_webhook_signature_prefix_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_signature_prefix_value(document), mut out)
+}
+
+pub fn automation_webhook_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_payload_value(document), mut out)
+}
+
+pub fn automation_webhook_management_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_management_plan_value(document), mut out)
+}
+
+pub fn automation_webhook_settings_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    awr_write_value(automation_webhook_settings_body_plan_value(document), mut out)
+}
+
+@export("automation_webhook_route_constants")
+pub fn wasm_automation_webhook_route_constants(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_route_constants_abi(input, mut out)
+}
+
+@export("automation_webhook_signing_plan")
+pub fn wasm_automation_webhook_signing_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_signing_plan_abi(input, mut out)
+}
+
+@export("automation_webhook_credential_path")
+pub fn wasm_automation_webhook_credential_path(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_credential_path_abi(input, mut out)
+}
+
+@export("automation_webhook_route_token")
+pub fn wasm_automation_webhook_route_token(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_route_token_abi(input, mut out)
+}
+
+@export("automation_webhook_source")
+pub fn wasm_automation_webhook_source(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_source_abi(input, mut out)
+}
+
+@export("automation_webhook_error_plan")
+pub fn wasm_automation_webhook_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_error_plan_abi(input, mut out)
+}
+
+@export("automation_webhook_ingress_plan")
+pub fn wasm_automation_webhook_ingress_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_ingress_plan_abi(input, mut out)
+}
+
+@export("automation_webhook_proof")
+pub fn wasm_automation_webhook_proof(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_proof_abi(input, mut out)
+}
+
+@export("automation_webhook_signature_prefix")
+pub fn wasm_automation_webhook_signature_prefix(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_signature_prefix_abi(input, mut out)
+}
+
+@export("automation_webhook_payload")
+pub fn wasm_automation_webhook_payload(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_payload_abi(input, mut out)
+}
+
+@export("automation_webhook_management_plan")
+pub fn wasm_automation_webhook_management_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_management_plan_abi(input, mut out)
+}
+
+@export("automation_webhook_settings_body_plan")
+pub fn wasm_automation_webhook_settings_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    automation_webhook_settings_body_plan_abi(input, mut out)
+}
