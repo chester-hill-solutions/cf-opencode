@@ -1,0 +1,209 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/source_checkpoint.blood.
+
+priv fn scpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { source_checkpoint_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { source_checkpoint_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publicSource" { source_checkpoint_public_source_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "matching" { source_checkpoint_matching_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failure" { source_checkpoint_failure_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { source_checkpoint_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureGate" { source_checkpoint_capture_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureRequest" { source_checkpoint_capture_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureResponse" { source_checkpoint_capture_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "baseGate" { source_checkpoint_base_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bindingGate" { source_checkpoint_binding_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "patchKey" { source_checkpoint_patch_key_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sourceRecord" { source_checkpoint_source_record_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failurePatch" { source_checkpoint_capture_failure_patch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publishedPatch" { source_checkpoint_published_patch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "keyGate" { source_checkpoint_key_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "objectGate" { source_checkpoint_object_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "lengthGate" { source_checkpoint_length_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "digestGate" { source_checkpoint_digest_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "readFailure" { source_checkpoint_read_failure_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "downloadPlan" { source_checkpoint_download_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "downloadRecheck" { source_checkpoint_download_recheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "downloadHeaders" { source_checkpoint_download_headers_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "downloadError" { source_checkpoint_download_error_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn scpt_bool(kind: str, input: str) -> bool {
+    let out: [u8; 1] = [0; 1]
+    let n: i32 = if kind == "isPath" { source_checkpoint_is_path_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bindingBound" { source_checkpoint_binding_bound_abi(std.bytes.of_str(input), mut out) }
+    else { return false }
+    n == 1
+}
+
+const scpt_source: str = r#"{"base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":"cccccccccccccccccccccccccccccccccccccccc","tree":"dddddddddddddddddddddddddddddddddddddddd","bindingID":"id","capturedAt":100,"sha256":"aa","bytes":8,"key":"workspaces/c1/source-a.patch","encrypted":false}"#
+const scpt_binding: str = r#"{"status":"bound","bindingID":"id","baseCommit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+
+test "source checkpoint constants, paths and route plans" {
+    assert scpt_out("constants", "{}") ==
+        r#"{"sourcePath":"/workspace/review/source-checkpoint","downloadPath":"/workspace/review/source-checkpoint/patch","patchLimit":4195328,"captureTimeoutMs":30000,"readTimeoutMs":5000,"cacheControl":"no-store"}"#
+    assert scpt_bool("isPath", r#"{"path":"/workspace/review/source-checkpoint"}"#)
+    assert scpt_bool("isPath", r#"{"path":"/workspace/review/source-checkpoint/patch"}"#)
+    assert !scpt_bool("isPath", r#"{"path":"/workspace/review/source-checkpoint/"}"#)
+    assert !scpt_bool("isPath", r#"{"path":"/workspace/review/source-checkpointx"}"#)
+    assert !scpt_bool("isPath", r#"{"path":"/workspace/review/source-checkpoint?x=1"}"#)
+    assert scpt_out("route", r#"{"method":"GET","pathname":"/workspace/review/source-checkpoint/patch"}"#) ==
+        r#"{"action":"download","status":0.0,"allow":"","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"GET","pathname":"/workspace/review/source-checkpoint"}"#) ==
+        r#"{"action":"status","status":200.0,"allow":"","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"POST","pathname":"/workspace/review/source-checkpoint"}"#) ==
+        r#"{"action":"capture","status":0.0,"allow":"","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"PUT","pathname":"/workspace/review/source-checkpoint"}"#) ==
+        r#"{"action":"method","status":405.0,"allow":"GET, POST","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"POST","pathname":"/workspace/review/source-checkpoint/patch"}"#) ==
+        r#"{"action":"method","status":405.0,"allow":"GET","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"HEAD","pathname":"/workspace/review/source-checkpoint/patch"}"#) ==
+        r#"{"action":"method","status":405.0,"allow":"GET","cacheControl":"no-store"}"#
+    assert scpt_out("route", r#"{"method":"GET","pathname":"/other"}"#) ==
+        r#"{"action":"method","status":405.0,"allow":"GET, POST","cacheControl":"no-store"}"#
+    assert scpt_out("captureGate", r#"{"warm":false}"#) ==
+        r#"{"ok":false,"status":409.0,"error":"source_checkpoint_unavailable"}"#
+    assert scpt_out("captureGate", r#"{"warm":true}"#) == r#"{"ok":true,"status":200.0,"error":""}"#
+}
+
+test "source checkpoint capture request and response precedence" {
+    let request = scpt_out("captureRequest", r#"{"workspaceRepository":{"repository":"https://github.com/o/r","bindingID":"id","baseCommit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#)
+    assert request.contains(r#""url":"http://container/workspace/review/source-checkpoint""#)
+    assert request.contains(r#""method":"POST""#)
+    assert request.contains(r#""contentType":"application/json""#)
+    assert request.contains(r#""body":"{\"workspaceRepository\":{\"repository\":\"https://github.com/o/r\",\"bindingID\":\"id\",\"baseCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}""#)
+    assert request.contains(r#""timeoutMs":30000"#) || request.contains(r#""timeoutMs":30000.0"#)
+    assert request.contains(r#""redirect":"manual""#)
+    assert scpt_out("captureResponse", r#"{"status":413,"ok":true}"#) == r#"{"action":"size-limit","error":""}"#
+    assert scpt_out("captureResponse", r#"{"status":413,"ok":false}"#) == r#"{"action":"size-limit","error":""}"#
+    assert scpt_out("captureResponse", r#"{"status":504,"ok":true}"#) == r#"{"action":"timeout","error":"Source capture timed out."}"#
+    assert scpt_out("captureResponse", r#"{"status":500,"ok":false}"#) == r#"{"action":"error","error":"The runtime cannot capture source."}"#
+    assert scpt_out("captureResponse", r#"{"status":204,"ok":true}"#) == r#"{"action":"read","error":""}"#
+}
+
+test "source checkpoint failure classification and precedence" {
+    assert scpt_out("failure", r#"{"phase":"source","message":"Request Timeout at 5s","sizeLimit":false,"now":1700}"#) ==
+        r#"{"at":1700,"phase":"source","reason":"timeout"}"#
+    assert scpt_out("failure", r#"{"phase":"workspace","message":"operation TIMED OUT","sizeLimit":false,"now":7}"#) ==
+        r#"{"at":7,"phase":"workspace","reason":"timeout"}"#
+    assert scpt_out("failure", r#"{"phase":"state","message":"deadline exceeded","sizeLimit":false,"now":8}"#) ==
+        r#"{"at":8,"phase":"state","reason":"timeout"}"#
+    assert scpt_out("failure", r#"{"phase":"source","message":"timeout","sizeLimit":true,"now":9}"#) ==
+        r#"{"at":9,"phase":"source","reason":"size_limit"}"#
+    assert scpt_out("failure", r#"{"phase":"publish","message":"network failure","sizeLimit":false,"now":10}"#) ==
+        r#"{"at":10,"phase":"publish","reason":"unavailable"}"#
+    assert scpt_out("failure", r#"{"phase":"prepare","message":"","sizeLimit":false,"now":0}"#) ==
+        r#"{"at":0,"phase":"prepare","reason":"unavailable"}"#
+}
+
+test "source checkpoint status projection and public receipt" {
+    let state = "{\"workspaceRepository\":${scpt_binding},\"sourceCheckpoint\":${scpt_source},\"checkpointManifest\":{\"createdAt\":500},\"checkpointPending\":true,\"turns\":[{\"startedAt\":100,\"finishedAt\":null},{\"startedAt\":101,\"finishedAt\":null}],\"sourceCheckpointFailure\":{\"at\":1,\"phase\":\"source\",\"reason\":\"timeout\"},\"workspaceCheckpointFailure\":null}"
+    let restore = r#"{"schemaVersion":1,"reason":"conflict","at":2,"code":409}"#
+    let expected = r#"{"source":{"base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":"cccccccccccccccccccccccccccccccccccccccc","tree":"dddddddddddddddddddddddddddddddddddddddd","bindingID":"id","capturedAt":100,"sha256":"aa","bytes":8},"workspaceCheckpointAt":500,"checkpointPending":true,"activityAfterCapture":true,"sourceFailure":{"at":1,"phase":"source","reason":"timeout"},"sourceRestoreFailure":"conflict","sourceRestoreFailureRecord":{"schemaVersion":1,"reason":"conflict","at":2,"code":409},"workspaceFailure":null}"#
+    assert scpt_out("status", "{\"state\":${state},\"restore\":${restore}}") == expected
+
+    let inactive = "{\"workspaceRepository\":${scpt_binding},\"sourceCheckpoint\":${scpt_source},\"checkpointManifest\":{\"createdAt\":0},\"checkpointPending\":\"true\",\"turns\":[{\"startedAt\":99,\"finishedAt\":null},{\"startedAt\":null,\"finishedAt\":100}]}"
+    assert scpt_out("status", "{\"state\":${inactive},\"restore\":null}") ==
+        r#"{"source":{"base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commit":"cccccccccccccccccccccccccccccccccccccccc","tree":"dddddddddddddddddddddddddddddddddddddddd","bindingID":"id","capturedAt":100,"sha256":"aa","bytes":8},"workspaceCheckpointAt":0,"checkpointPending":false,"activityAfterCapture":false,"sourceFailure":null,"sourceRestoreFailure":null,"sourceRestoreFailureRecord":null,"workspaceFailure":null}"#
+
+    let unmatched = "{\"workspaceRepository\":{\"status\":\"pending\",\"bindingID\":\"id\",\"baseCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"sourceCheckpoint\":${scpt_source},\"checkpointManifest\":null,\"turns\":[{\"startedAt\":999}]}"
+    assert scpt_out("status", "{\"state\":${unmatched},\"restore\":null}") ==
+        r#"{"source":null,"workspaceCheckpointAt":null,"checkpointPending":false,"activityAfterCapture":null,"sourceFailure":null,"sourceRestoreFailure":null,"sourceRestoreFailureRecord":null,"workspaceFailure":null}"#
+    assert scpt_out("status", "{\"state\":{\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"other\",\"baseCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"sourceCheckpoint\":${scpt_source}},\"restore\":null}").contains(r#""source":null"#)
+    assert scpt_out("status", "{\"state\":{\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"id\",\"baseCommit\":\"other\"},\"sourceCheckpoint\":${scpt_source}},\"restore\":null}").contains(r#""source":null"#)
+    assert scpt_out("status", "{\"state\":{\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"id\",\"baseCommit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"sourceCheckpoint\":${scpt_source},\"checkpointManifest\":{}},\"restore\":null}").contains(r#""workspaceCheckpointAt":null"#)
+
+    assert scpt_out("publicSource", r#"{"source":{"key":"k","base":"b","encrypted":true,"bindingID":"id"}}"#) ==
+        r#"{"base":"b","bindingID":"id"}"#
+    assert scpt_out("publicSource", r#"{"source":{"base":"b","key":"k","sha256":"s","encrypted":false,"bytes":1}}"#) ==
+        r#"{"base":"b","sha256":"s","bytes":1}"#
+    assert scpt_out("matching", "{\"state\":{\"workspaceRepository\":${scpt_binding},\"sourceCheckpoint\":${scpt_source}}}").starts_with(r#"{"matched":true,"source":{"base":"#)
+    assert scpt_out("matching", "{\"state\":{\"workspaceRepository\":{\"status\":\"bound\",\"bindingID\":\"id\",\"baseCommit\":\"other\"},\"sourceCheckpoint\":${scpt_source}}}") ==
+        r#"{"matched":false,"source":null}"#
+    assert scpt_out("matching", r#"{"state":{"workspaceRepository":{"status":"bound","bindingID":"id","baseCommit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"sourceCheckpoint":null}}"#) ==
+        r#"{"matched":false,"source":null}"#
+}
+
+test "source checkpoint verification gates" {
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c1/source-a.patch","encrypted":true,"prefix":"workspaces/c1/"}"#) ==
+        r#"{"action":"valid","code":""}"#
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c1/source-a.patch","encrypted":false,"prefix":"workspaces/c1/","allowsPlaintext":true}"#) ==
+        r#"{"action":"valid","code":""}"#
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c1/source-a.patch","encrypted":false,"prefix":"workspaces/c1/","allowsPlaintext":false}"#) ==
+        r#"{"action":"invalid","code":"checkpoint_invalid"}"#
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c1/source-a.patch","encrypted":false,"prefix":"workspaces/c1/"}"#) ==
+        r#"{"action":"needsPlaintext","code":""}"#
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c2/source-a.patch","encrypted":true,"prefix":"workspaces/c1/"}"#) ==
+        r#"{"action":"invalid","code":"checkpoint_invalid"}"#
+    assert scpt_out("keyGate", r#"{"key":"workspaces/c1/other.patch","encrypted":true,"prefix":"workspaces/c1/"}"#) ==
+        r#"{"action":"invalid","code":"checkpoint_invalid"}"#
+
+    assert scpt_out("objectGate", r#"{"present":false,"metadataEncrypted":"1","encrypted":true}"#) ==
+        r#"{"ok":false,"code":"checkpoint_missing"}"#
+    assert scpt_out("objectGate", r#"{"present":true,"metadataEncrypted":"1","encrypted":true}"#) ==
+        r#"{"ok":true,"code":""}"#
+    assert scpt_out("objectGate", r#"{"present":true,"metadataEncrypted":"0","encrypted":false}"#) ==
+        r#"{"ok":true,"code":""}"#
+    assert scpt_out("objectGate", r#"{"present":true,"metadataEncrypted":"0","encrypted":true}"#) ==
+        r#"{"ok":false,"code":"checkpoint_corrupt"}"#
+    assert scpt_out("objectGate", r#"{"present":true,"encrypted":false}"#) ==
+        r#"{"ok":false,"code":"checkpoint_corrupt"}"#
+    assert scpt_out("lengthGate", r#"{"expected":8,"actual":8}"#) == r#"{"ok":true,"error":""}"#
+    assert scpt_out("lengthGate", r#"{"expected":8,"actual":7}"#) == r#"{"ok":false,"error":"checkpoint_corrupt"}"#
+    assert scpt_out("digestGate", r#"{"expected":"aa","actual":"aa"}"#) == r#"{"ok":true,"error":""}"#
+    assert scpt_out("digestGate", r#"{"expected":"aa","actual":"AA"}"#) == r#"{"ok":false,"error":"checkpoint_corrupt"}"#
+    assert scpt_out("readFailure", "{}") == r#"{"key":"checkpoint_unavailable"}"#
+}
+
+test "source checkpoint publish and download plans" {
+    assert scpt_out("baseGate", r#"{"revisionBase":"a","bindingBase":"a"}"#) == r#"{"ok":true,"error":""}"#
+    assert scpt_out("baseGate", r#"{"revisionBase":"a","bindingBase":"b"}"#) ==
+        r#"{"ok":false,"error":"Captured source has a different base."}"#
+    assert scpt_out("bindingGate", "{\"state\":{\"workspaceRepository\":${scpt_binding}},\"bindingID\":\"id\"}") ==
+        r#"{"ok":true,"error":""}"#
+    assert scpt_out("bindingGate", r#"{"state":{"workspaceRepository":{"bindingID":"other"}},"bindingID":"id"}"#) ==
+        r#"{"ok":false,"error":"The binding changed."}"#
+    assert scpt_out("bindingGate", r#"{"state":{},"bindingID":"id"}"#) ==
+        r#"{"ok":false,"error":"The binding changed."}"#
+    assert scpt_bool("bindingBound", "{\"state\":{\"workspaceRepository\":${scpt_binding}}}")
+    assert !scpt_bool("bindingBound", r#"{"state":{"workspaceRepository":{"status":"pending"}}}"#)
+    assert !scpt_bool("bindingBound", r#"{"state":{}}"#)
+    assert scpt_out("patchKey", r#"{"prefix":"workspaces/c1/","id":"u-1"}"#) ==
+        r#"{"key":"workspaces/c1/source-u-1.patch"}"#
+    assert scpt_out("sourceRecord", r#"{"base":"a","commit":"b","tree":"c","bindingID":"id","capturedAt":100,"sha256":"sha","bytes":8,"key":"k","encrypted":true}"#) ==
+        r#"{"base":"a","commit":"b","tree":"c","bindingID":"id","capturedAt":100,"sha256":"sha","bytes":8,"key":"k","encrypted":true}"#
+    assert scpt_out("failurePatch", r#"{"failure":{"at":5,"phase":"source","reason":"timeout"}}"#) ==
+        r#"{"sourceCheckpointFailure":{"at":5,"phase":"source","reason":"timeout"}}"#
+    assert scpt_out("publishedPatch", r#"{"source":{"base":"a","key":"k","encrypted":false}}"#) ==
+        r#"{"sourceCheckpointFailure":{"__aboiteauUndefined__":true},"sourceCheckpoint":{"base":"a","key":"k","encrypted":false}}"#
+
+    let matching_state = "{\"workspaceRepository\":${scpt_binding},\"sourceCheckpoint\":${scpt_source}}"
+    assert scpt_out("downloadPlan", "{\"state\":${matching_state},\"sha256\":null}").starts_with(r#"{"action":"download","error":"","status":200.0,"source":{"base":"#)
+    assert scpt_out("downloadPlan", "{\"state\":${matching_state},\"sha256\":\"\"}").starts_with(r#"{"action":"download""#)
+    assert scpt_out("downloadPlan", "{\"state\":${matching_state},\"sha256\":\"aa\"}").starts_with(r#"{"action":"download""#)
+    assert scpt_out("downloadPlan", "{\"state\":${matching_state},\"sha256\":\"bb\"}") ==
+        r#"{"action":"error","error":"source_checkpoint_changed","status":409.0,"source":null}"#
+    assert scpt_out("downloadPlan", "{\"state\":{\"sourceCheckpoint\":${scpt_source}},\"sha256\":\"bb\"}") ==
+        r#"{"action":"error","error":"source_checkpoint_missing","status":404.0,"source":null}"#
+    assert scpt_out("downloadRecheck", "{\"state\":${matching_state},\"key\":\"workspaces/c1/source-a.patch\"}") ==
+        r#"{"ok":true,"error":"","status":200.0}"#
+    assert scpt_out("downloadRecheck", "{\"state\":${matching_state},\"key\":\"workspaces/c1/source-b.patch\"}") ==
+        r#"{"ok":false,"error":"source_checkpoint_changed","status":409.0}"#
+    assert scpt_out("downloadRecheck", r#"{"state":{},"key":"k"}"#) ==
+        r#"{"ok":false,"error":"source_checkpoint_changed","status":409.0}"#
+    let headers = scpt_out("downloadHeaders", r#"{"sha256":"aa","commit":"cccccccccccccccccccccccccccccccccccccccc"}"#)
+    assert headers == r#"{"cacheControl":"no-store","contentType":"application/octet-stream","nosniff":"nosniff","sourceSha256":"aa","contentDisposition":"attachment; filename=\"aboiteau-cccccccccccc.patch\""}"#
+    assert scpt_out("downloadHeaders", r#"{"sha256":"aa","commit":"short"}"#).contains(r#""contentDisposition":"attachment; filename=\"aboiteau-short.patch\"""#)
+    assert scpt_out("downloadError", r#"{"readCode":null}"#) == r#"{"error":"source_checkpoint_unavailable","status":503.0}"#
+    assert scpt_out("downloadError", r#"{"readCode":"checkpoint_invalid"}"#) == r#"{"error":"source_checkpoint_corrupt","status":503.0}"#
+    assert scpt_out("downloadError", r#"{"readCode":"checkpoint_corrupt"}"#) == r#"{"error":"source_checkpoint_corrupt","status":503.0}"#
+    assert scpt_out("downloadError", r#"{"readCode":"checkpoint_missing"}"#) == r#"{"error":"source_checkpoint_missing","status":404.0}"#
+    assert scpt_out("downloadError", r#"{"readCode":"checkpoint_unavailable"}"#) == r#"{"error":"source_checkpoint_unavailable","status":503.0}"#
+    assert scpt_out("downloadError", r#"{"readCode":"other"}"#) == r#"{"error":null,"status":503.0}"#
+    assert scpt_out("route", "not json") == "REFUSED:-2"
+}

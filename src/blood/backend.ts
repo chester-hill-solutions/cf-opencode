@@ -34,6 +34,7 @@ import { workspaceLifecycleBackend } from "./api-workspace-lifecycle.js"
 import { workspaceChecksBackend } from "./api-workspace-checks.js"
 import { workspaceAccessBackend } from "./api-workspace-access.js"
 import { checkpointsBackend } from "./api-checkpoints.js"
+import { sourceCheckpointBackend } from "./api-source-checkpoint.js"
 import { workspaceSyncBackend } from "./api-workspace-sync.js"
 import { workspaceReviewBackend } from "./api-workspace-review.js"
 import { workspacePublishBackend } from "./api-workspace-publish.js"
@@ -44,4 +45,4 @@ import { workspaceCheckDispatcherBackend } from "./api-workspace-check-dispatche
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend }
+export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend }

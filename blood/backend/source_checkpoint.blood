@@ -1,0 +1,1009 @@
+namespace aboiteau.backend
+
+// Pure source-checkpoint policy from src/conversation/source-checkpoint.ts.
+//
+// Path/route/request plans, matching-source and public-receipt projections,
+// status field order, capture/download/verification gates, checkpointFailure
+// classification and download error precedence live here. Store/R2/container
+// I/O, streams and timers, archive crypto/keys, SHA-256 hashing, clocks
+// (Date.now), error classes/throws and orchestration stay in TypeScript.
+// Bounded patch limits reuse workspace_patch.blood, patch filenames reuse
+// workspace_patch_filename, archive metadata reuses checkpoints.blood and
+// restore-record parsing stays in workspace-source-checkpoint.ts.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   source_checkpoint_constants .. source_checkpoint_public_source
+//   (see the @export wrappers at the end of this file)
+
+pub const SC_SOURCE_PATH: str = "/workspace/review/source-checkpoint"
+pub const SC_DOWNLOAD_PATH: str = "/workspace/review/source-checkpoint/patch"
+pub const SC_CAPTURE_TIMEOUT_MS: f64 = 30_000.0
+pub const SC_READ_TIMEOUT_MS: f64 = 5_000.0
+pub const SC_NO_STORE: str = "no-store"
+pub const SC_PATCH_LIMIT: u64 = WORKSPACE_PATCH_MAX_BYTES + WORKSPACE_PATCH_HEADER_MAX_BYTES
+pub const SC_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+
+pub const SC_ERR_MISSING: str = "source_checkpoint_missing"
+pub const SC_ERR_CHANGED: str = "source_checkpoint_changed"
+pub const SC_ERR_CORRUPT: str = "source_checkpoint_corrupt"
+pub const SC_ERR_UNAVAILABLE: str = "source_checkpoint_unavailable"
+
+pub const SC_READ_INVALID: str = "checkpoint_invalid"
+pub const SC_READ_MISSING: str = "checkpoint_missing"
+pub const SC_READ_UNAVAILABLE: str = "checkpoint_unavailable"
+pub const SC_READ_CORRUPT: str = "checkpoint_corrupt"
+
+pub const SC_CAPTURE_TIMEOUT_ERROR: str = "Source capture timed out."
+pub const SC_CAPTURE_FAILED_ERROR: str = "The runtime cannot capture source."
+pub const SC_BASE_MISMATCH_ERROR: str = "Captured source has a different base."
+pub const SC_BINDING_CHANGED_ERROR: str = "The binding changed."
+
+// ---------------------------------------------------------------------------
+// JSON and value helpers
+
+priv fn srcp_bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn srcp_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn srcp_num_text(value: f64) -> str {
+    if std.f64.is_finite(value) { js_number_to_string(value) } else { "null" }
+}
+
+priv fn srcp_encode_value(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn srcp_undefined_json() -> str {
+    "{\"${SC_UNDEFINED_KEY}\":true}"
+}
+
+priv fn srcp_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn srcp_string_field(document: std.json.Value, key: str) -> Option<str> {
+    match srcp_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn srcp_bool_field(document: std.json.Value, key: str) -> Option<bool> {
+    match srcp_field(document, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn srcp_nullish_field_json(document: std.json.Value, key: str) -> str {
+    match srcp_field(document, key) {
+        .Some(.Null) => "null",
+        .Some(value) => srcp_encode_value(value),
+        .None => "null",
+    }
+}
+
+// JS strict equality for JSON primitives, keeping absent (undefined) distinct
+// from null. Arrays and objects are distinct references unless both absent.
+priv fn srcp_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => match l {
+                .Null => match r {
+                    .Null => true,
+                    _ => false,
+                },
+                .Bool { value: a } => match r {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Str { value: a } => match r {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match r {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .List { .. } => false,
+                .Object { .. } => false,
+            },
+        },
+    }
+}
+
+priv fn srcp_same_fields(left: std.json.Value, left_key: str, right: std.json.Value, right_key: str) -> bool {
+    srcp_strict_equal(srcp_field(left, left_key), srcp_field(right, right_key))
+}
+
+priv fn srcp_js_number_value(value: std.json.Value) -> f64 {
+    match value {
+        .Null => 0.0,
+        .Bool { value: b } => if b { 1.0 } else { 0.0 },
+        .Number { value: number_text } => number_as_f64(number_text) ?? std.f64.NAN,
+        .Str { value: text } => js_number(text),
+        .List { .. } => std.f64.NAN,
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+priv fn srcp_nullish_number(value: Option<std.json.Value>) -> f64 {
+    match value {
+        .Some(.Null) => 0.0,
+        .Some(inner) => srcp_js_number_value(inner),
+        .None => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source matching and public receipt projection
+
+priv fn srcp_matching_source(state: std.json.Value) -> Option<std.json.Value> {
+    let source = match srcp_field(state, "sourceCheckpoint") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if !json_truthy(source) { return .None }
+    let binding = match srcp_field(state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    match srcp_string_field(binding, "status") {
+        .Some(status) => if status != "bound" { return .None },
+        .None => { return .None },
+    }
+    if !srcp_same_fields(source, "bindingID", binding, "bindingID") { return .None }
+    if !srcp_same_fields(source, "base", binding, "baseCommit") { return .None }
+    .Some(source)
+}
+
+priv fn srcp_public_source_json(source: std.json.Value) -> str {
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                let name = source_keys[i]
+                if name == "key" || name == "encrypted" { continue }
+                keys.push(name.clone())
+                values.push(source_values[i].clone())
+            }
+            srcp_encode_value(.Object { keys, values })
+        },
+        .Null => "{}",
+        _ => srcp_encode_value(source),
+    }
+}
+
+priv fn srcp_activity_json(stored: Option<std.json.Value>, state: std.json.Value) -> str {
+    let source = match stored {
+        .Some(value) => value,
+        .None => { return "null" },
+    }
+    let captured = match srcp_field(source, "capturedAt") {
+        .Some(.Number { value }) => number_as_f64(value) ?? std.f64.NAN,
+        .Some(inner) => srcp_js_number_value(inner),
+        .None => std.f64.NAN,
+    }
+    let active: bool = false
+    match srcp_field(state, "turns") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let turn = items[i].clone()
+                let started = srcp_nullish_number(srcp_field(turn, "startedAt"))
+                let finished = srcp_nullish_number(srcp_field(turn, "finishedAt"))
+                if started > captured || finished > captured {
+                    active = true
+                    break
+                }
+            }
+        },
+        _ => {},
+    }
+    if active { "true" } else { "false" }
+}
+
+pub fn source_checkpoint_status_value(input: ScStatusIn) -> str {
+    let matched = srcp_matching_source(input.state)
+    let out: str = "{\"source\":"
+    match matched {
+        .Some(source) => out.push(srcp_public_source_json(source)),
+        .None => out.push("null"),
+    }
+    out.push(",\"workspaceCheckpointAt\":")
+    match srcp_field(input.state, "checkpointManifest") {
+        .Some(manifest) => if srcp_field(manifest, "createdAt").is_some() {
+            out.push(srcp_nullish_field_json(manifest, "createdAt"))
+        } else {
+            out.push("null")
+        },
+        .None => out.push("null"),
+    }
+    out.push(",\"checkpointPending\":")
+    let pending = match srcp_bool_field(input.state, "checkpointPending") {
+        .Some(value) => value,
+        .None => false,
+    }
+    out.push(srcp_bool_text(pending))
+    out.push(",\"activityAfterCapture\":")
+    out.push(srcp_activity_json(matched, input.state))
+    out.push(",\"sourceFailure\":")
+    out.push(srcp_nullish_field_json(input.state, "sourceCheckpointFailure"))
+    out.push(",\"sourceRestoreFailure\":")
+    let restore_reason = match srcp_field(input.restore, "reason") {
+        .Some(.Null) => "null",
+        .Some(.Str { value }) => srcp_json_str(value),
+        .Some(value) => srcp_encode_value(value),
+        .None => "null",
+    }
+    out.push(restore_reason)
+    out.push(",\"sourceRestoreFailureRecord\":")
+    match input.restore {
+        .Null => out.push("null"),
+        _ => out.push(srcp_encode_value(input.restore)),
+    }
+    out.push(",\"workspaceFailure\":")
+    out.push(srcp_nullish_field_json(input.state, "workspaceCheckpointFailure"))
+    out.push("}")
+    out
+}
+
+pub fn source_checkpoint_public_source_value(input: ScPublicSourceIn) -> str {
+    srcp_public_source_json(input.source)
+}
+
+pub fn source_checkpoint_matching_value(input: ScStateIn) -> str {
+    match srcp_matching_source(input.state) {
+        .Some(source) => "{\"matched\":true,\"source\":${srcp_encode_value(source)}}",
+        .None => "{\"matched\":false,\"source\":null}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// checkpointFailure classification
+
+priv fn srcp_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn srcp_contains_ci(text: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if text.len() < needle.len() { return false }
+    let limit = text.len() - needle.len() + 1
+    for at in 0..limit {
+        let matched = for i in 0..needle.len() {
+            if srcp_ascii_lower(text.byte(at + i)) != srcp_ascii_lower(needle.byte(i)) { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn srcp_timeout_message(message: str) -> bool {
+    if srcp_contains_ci(message, "timeout") { return true }
+    if srcp_contains_ci(message, "timed out") { return true }
+    srcp_contains_ci(message, "deadline")
+}
+
+pub fn source_checkpoint_failure_value(input: ScFailureIn) -> str {
+    let reason = if input.sizeLimit {
+        "size_limit"
+    } else if srcp_timeout_message(input.message) {
+        "timeout"
+    } else {
+        "unavailable"
+    }
+    "{\"at\":${srcp_num_text(input.now)},\"phase\":${srcp_json_str(input.phase)},\"reason\":\"${reason}\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Path, route and request plans
+
+pub fn source_checkpoint_constants_value() -> str {
+    "{\"sourcePath\":${srcp_json_str(SC_SOURCE_PATH)},\"downloadPath\":${srcp_json_str(SC_DOWNLOAD_PATH)},\"patchLimit\":${srcp_num_text(SC_PATCH_LIMIT.to_f64())},\"captureTimeoutMs\":${srcp_num_text(SC_CAPTURE_TIMEOUT_MS)},\"readTimeoutMs\":${srcp_num_text(SC_READ_TIMEOUT_MS)},\"cacheControl\":${srcp_json_str(SC_NO_STORE)}}"
+}
+
+pub fn source_checkpoint_is_path_value(input: ScPathIn) -> bool {
+    input.path == SC_SOURCE_PATH || input.path == SC_DOWNLOAD_PATH
+}
+
+pub fn source_checkpoint_route_value(input: ScRouteIn) -> ScRouteOut {
+    if input.method == "GET" && input.pathname == SC_DOWNLOAD_PATH {
+        return ScRouteOut { action: "download", status: 0.0, allow: "", cacheControl: SC_NO_STORE.clone() }
+    }
+    if input.method == "POST" && input.pathname == SC_SOURCE_PATH {
+        return ScRouteOut { action: "capture", status: 0.0, allow: "", cacheControl: SC_NO_STORE.clone() }
+    }
+    let invalid = (input.method != "GET" && input.method != "POST") || input.pathname != SC_SOURCE_PATH
+    if invalid {
+        let allow = if input.pathname == SC_DOWNLOAD_PATH { "GET" } else { "GET, POST" }
+        return ScRouteOut { action: "method", status: 405.0, allow: allow.clone(), cacheControl: SC_NO_STORE.clone() }
+    }
+    ScRouteOut { action: "status", status: 200.0, allow: "", cacheControl: SC_NO_STORE.clone() }
+}
+
+pub fn source_checkpoint_capture_gate_value(input: ScCaptureGateIn) -> ScCaptureGateOut {
+    if input.warm {
+        return ScCaptureGateOut { ok: true, status: 200.0, error: "" }
+    }
+    ScCaptureGateOut { ok: false, status: 409.0, error: SC_ERR_UNAVAILABLE.clone() }
+}
+
+pub fn source_checkpoint_capture_request_value(input: ScCaptureRequestIn) -> ScCaptureRequestOut {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.push("workspaceRepository")
+    values.push(input.workspaceRepository.clone())
+    let body_value = std.json.Value.Object { keys, values }
+    ScCaptureRequestOut {
+        url: "http://container${SC_SOURCE_PATH}",
+        method: "POST",
+        contentType: "application/json",
+        body: srcp_encode_value(body_value),
+        timeoutMs: SC_CAPTURE_TIMEOUT_MS,
+        redirect: "manual",
+    }
+}
+
+pub fn source_checkpoint_capture_response_value(input: ScCaptureResponseIn) -> ScCaptureResponseOut {
+    if input.status == 413.0 {
+        return ScCaptureResponseOut { action: "size-limit", error: "" }
+    }
+    if input.status == 504.0 {
+        return ScCaptureResponseOut { action: "timeout", error: SC_CAPTURE_TIMEOUT_ERROR.clone() }
+    }
+    if !input.ok {
+        return ScCaptureResponseOut { action: "error", error: SC_CAPTURE_FAILED_ERROR.clone() }
+    }
+    ScCaptureResponseOut { action: "read", error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Publish plans and validation
+
+pub fn source_checkpoint_base_gate_value(input: ScBaseGateIn) -> ScGateOut {
+    if input.revisionBase == input.bindingBase {
+        return ScGateOut { ok: true, error: "" }
+    }
+    ScGateOut { ok: false, error: SC_BASE_MISMATCH_ERROR.clone() }
+}
+
+pub fn source_checkpoint_binding_gate_value(input: ScBindingGateIn) -> ScGateOut {
+    let binding = match srcp_field(input.state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return ScGateOut { ok: false, error: SC_BINDING_CHANGED_ERROR.clone() } },
+    }
+    let binding_id = match srcp_field(binding, "bindingID") {
+        .Some(.Str { value }) => value,
+        .Some(_) => { return ScGateOut { ok: false, error: SC_BINDING_CHANGED_ERROR.clone() } },
+        .None => { return ScGateOut { ok: false, error: SC_BINDING_CHANGED_ERROR.clone() } },
+    }
+    if binding_id != input.bindingID {
+        return ScGateOut { ok: false, error: SC_BINDING_CHANGED_ERROR.clone() }
+    }
+    ScGateOut { ok: true, error: "" }
+}
+
+pub fn source_checkpoint_binding_bound_value(input: ScStateIn) -> bool {
+    let binding = match srcp_field(input.state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return false },
+    }
+    match srcp_string_field(binding, "status") {
+        .Some(status) => status == "bound",
+        .None => false,
+    }
+}
+
+pub fn source_checkpoint_patch_key_value(input: ScPatchKeyIn) -> ScKeyOut {
+    ScKeyOut { key: "${input.prefix}source-${input.id}.patch" }
+}
+
+pub fn source_checkpoint_source_record_value(input: ScSourceRecordIn) -> str {
+    "{\"base\":${srcp_json_str(input.base)},\"commit\":${srcp_json_str(input.commit)},\"tree\":${srcp_json_str(input.tree)},\"bindingID\":${srcp_json_str(input.bindingID)},\"capturedAt\":${srcp_num_text(input.capturedAt)},\"sha256\":${srcp_json_str(input.sha256)},\"bytes\":${srcp_num_text(input.bytes)},\"key\":${srcp_json_str(input.key)},\"encrypted\":${srcp_bool_text(input.encrypted)}}"
+}
+
+pub fn source_checkpoint_capture_failure_patch_value(input: ScCapturePatchIn) -> str {
+    "{\"sourceCheckpointFailure\":${srcp_encode_value(input.failure)}}"
+}
+
+pub fn source_checkpoint_published_patch_value(input: ScSourcePatchIn) -> str {
+    "{\"sourceCheckpointFailure\":${srcp_undefined_json()},\"sourceCheckpoint\":${srcp_encode_value(input.source)}}"
+}
+
+// ---------------------------------------------------------------------------
+// Verification gates
+
+pub fn source_checkpoint_key_gate_value(input: ScKeyGateIn) -> ScKeyGateOut {
+    let required = "${input.prefix}source-"
+    if !input.key.starts_with(required) {
+        return ScKeyGateOut { action: "invalid", code: SC_READ_INVALID.clone() }
+    }
+    if input.encrypted {
+        return ScKeyGateOut { action: "valid", code: "" }
+    }
+    match input.allowsPlaintext {
+        .Some(allowed) => if allowed {
+            ScKeyGateOut { action: "valid", code: "" }
+        } else {
+            ScKeyGateOut { action: "invalid", code: SC_READ_INVALID.clone() }
+        },
+        .None => ScKeyGateOut { action: "needsPlaintext", code: "" },
+    }
+}
+
+pub fn source_checkpoint_object_gate_value(input: ScObjectGateIn) -> ScObjectGateOut {
+    if !input.present {
+        return ScObjectGateOut { ok: false, code: SC_READ_MISSING.clone() }
+    }
+    let expected = if input.encrypted { "1" } else { "0" }
+    let matches = match input.metadataEncrypted {
+        .Some(value) => value == expected,
+        .None => false,
+    }
+    if !matches {
+        return ScObjectGateOut { ok: false, code: SC_READ_CORRUPT.clone() }
+    }
+    ScObjectGateOut { ok: true, code: "" }
+}
+
+pub fn source_checkpoint_length_gate_value(input: ScLengthGateIn) -> ScGateOut {
+    if input.expected == input.actual {
+        return ScGateOut { ok: true, error: "" }
+    }
+    ScGateOut { ok: false, error: SC_READ_CORRUPT.clone() }
+}
+
+pub fn source_checkpoint_digest_gate_value(input: ScDigestGateIn) -> ScGateOut {
+    if input.expected == input.actual {
+        return ScGateOut { ok: true, error: "" }
+    }
+    ScGateOut { ok: false, error: SC_READ_CORRUPT.clone() }
+}
+
+pub fn source_checkpoint_read_failure_value() -> ScKeyOut {
+    ScKeyOut { key: SC_READ_UNAVAILABLE.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Download plans
+
+pub fn source_checkpoint_download_plan_value(input: ScDownloadPlanIn) -> ScDownloadPlanOut {
+    let source = match srcp_matching_source(input.state) {
+        .Some(value) => value,
+        .None => {
+            return ScDownloadPlanOut {
+                action: "error", error: SC_ERR_MISSING.clone(), status: 404.0, source: .Null,
+            }
+        },
+    }
+    match input.sha256 {
+        .Some(sha) => if sha.len() > 0 {
+            let source_sha = match srcp_field(source, "sha256") {
+                .Some(.Str { value }) => value,
+                _ => "",
+            }
+            if source_sha != sha {
+                return ScDownloadPlanOut {
+                    action: "error", error: SC_ERR_CHANGED.clone(), status: 409.0, source: .Null,
+                }
+            }
+        },
+        .None => {},
+    }
+    ScDownloadPlanOut { action: "download", error: "", status: 200.0, source }
+}
+
+pub fn source_checkpoint_download_recheck_value(input: ScDownloadRecheckIn) -> ScDownloadRecheckOut {
+    let source = match srcp_matching_source(input.state) {
+        .Some(value) => value,
+        .None => { return ScDownloadRecheckOut { ok: false, error: SC_ERR_CHANGED.clone(), status: 409.0 } },
+    }
+    let key = match srcp_field(source, "key") {
+        .Some(.Str { value }) => value,
+        _ => { return ScDownloadRecheckOut { ok: false, error: SC_ERR_CHANGED.clone(), status: 409.0 } },
+    }
+    match input.key {
+        .Some(expected) => if key != expected {
+            return ScDownloadRecheckOut { ok: false, error: SC_ERR_CHANGED.clone(), status: 409.0 }
+        },
+        .None => { return ScDownloadRecheckOut { ok: false, error: SC_ERR_CHANGED.clone(), status: 409.0 } },
+    }
+    ScDownloadRecheckOut { ok: true, error: "", status: 200.0 }
+}
+
+pub fn source_checkpoint_download_headers_value(input: ScDownloadHeadersIn) -> ScDownloadHeadersOut {
+    let filename = workspace_patch_filename(input.commit)
+    let disposition = "attachment; filename=\"${filename}\""
+    ScDownloadHeadersOut {
+        cacheControl: SC_NO_STORE.clone(),
+        contentType: "application/octet-stream",
+        nosniff: "nosniff",
+        sourceSha256: input.sha256.clone(),
+        contentDisposition: disposition,
+    }
+}
+
+pub fn source_checkpoint_download_error_value(input: ScDownloadErrorIn) -> ScDownloadErrorOut {
+    match input.readCode {
+        .None => ScDownloadErrorOut { error: .Some(SC_ERR_UNAVAILABLE.clone()), status: 503.0 },
+        .Some(code) => if code == "checkpoint_missing" {
+            ScDownloadErrorOut { error: .Some(SC_ERR_MISSING.clone()), status: 404.0 }
+        } else if code == "checkpoint_invalid" || code == "checkpoint_corrupt" {
+            ScDownloadErrorOut { error: .Some(SC_ERR_CORRUPT.clone()), status: 503.0 }
+        } else if code == "checkpoint_unavailable" {
+            ScDownloadErrorOut { error: .Some(SC_ERR_UNAVAILABLE.clone()), status: 503.0 }
+        } else {
+            ScDownloadErrorOut { error: .None, status: 503.0 }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct ScPathIn {
+    path: str = ""
+}
+
+@derive(std.Json)
+pub struct ScStateIn {
+    state: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScStatusIn {
+    state: std.json.Value = .Null
+    restore: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScFailureIn {
+    phase: str = ""
+    message: str = ""
+    sizeLimit: bool = false
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ScRouteIn {
+    method: str = ""
+    pathname: str = ""
+}
+
+@derive(std.Json)
+pub struct ScRouteOut {
+    action: str
+    status: f64
+    allow: str
+    cacheControl: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScCaptureGateIn {
+    warm: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCaptureGateOut {
+    ok: bool
+    status: f64
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScCaptureRequestIn {
+    workspaceRepository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScCaptureRequestOut {
+    url: str
+    method: str
+    contentType: str
+    body: str
+    timeoutMs: f64
+    redirect: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScCaptureResponseIn {
+    status: f64 = 0.0
+    ok: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCaptureResponseOut {
+    action: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScBaseGateIn {
+    revisionBase: str = ""
+    bindingBase: str = ""
+}
+
+@derive(std.Json)
+pub struct ScBindingGateIn {
+    state: std.json.Value = .Null
+    bindingID: str = ""
+}
+
+@derive(std.Json)
+pub struct ScGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct ScPatchKeyIn {
+    prefix: str = ""
+    id: str = ""
+}
+
+@derive(std.Json)
+pub struct ScKeyOut {
+    key: str
+}
+
+@derive(std.Json)
+pub struct ScSourceRecordIn {
+    base: str = ""
+    commit: str = ""
+    tree: str = ""
+    bindingID: str = ""
+    capturedAt: f64 = 0.0
+    sha256: str = ""
+    bytes: f64 = 0.0
+    key: str = ""
+    encrypted: bool = false
+}
+
+@derive(std.Json)
+pub struct ScCapturePatchIn {
+    failure: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScSourcePatchIn {
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct ScKeyGateIn {
+    key: str = ""
+    encrypted: bool = false
+    prefix: str = ""
+    allowsPlaintext: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct ScKeyGateOut {
+    action: str
+    code: str
+}
+
+@derive(std.Json)
+pub struct ScObjectGateIn {
+    present: bool = false
+    metadataEncrypted: Option<str> = .None
+    encrypted: bool = false
+}
+
+@derive(std.Json)
+pub struct ScObjectGateOut {
+    ok: bool
+    code: str
+}
+
+@derive(Copy, std.Json)
+pub struct ScLengthGateIn {
+    expected: f64 = 0.0
+    actual: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ScDigestGateIn {
+    expected: str = ""
+    actual: str = ""
+}
+
+@derive(std.Json)
+pub struct ScDownloadPlanIn {
+    state: std.json.Value = .Null
+    sha256: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadPlanOut {
+    action: str
+    error: str
+    status: f64
+    source: std.json.Value
+}
+
+@derive(std.Json)
+pub struct ScDownloadRecheckIn {
+    state: std.json.Value = .Null
+    key: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadRecheckOut {
+    ok: bool
+    error: str
+    status: f64
+}
+
+@derive(std.Json)
+pub struct ScDownloadHeadersIn {
+    sha256: str = ""
+    commit: str = ""
+}
+
+@derive(std.Json)
+pub struct ScDownloadHeadersOut {
+    cacheControl: str
+    contentType: str
+    nosniff: str
+    sourceSha256: str
+    contentDisposition: str
+}
+
+@derive(std.Json)
+pub struct ScDownloadErrorIn {
+    readCode: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ScDownloadErrorOut {
+    error: Option<str>
+    status: f64
+}
+
+@derive(std.Json)
+pub struct ScPublicSourceIn {
+    source: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn source_checkpoint_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(source_checkpoint_constants_value(), mut out)
+}
+
+pub fn source_checkpoint_is_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: ScPathIn = try { std.json.decode_bytes<ScPathIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if source_checkpoint_is_path_value(parsed) { 1 } else { 0 }
+}
+
+pub fn source_checkpoint_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScStatusIn = try { std.json.decode_bytes<ScStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_status_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_public_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScPublicSourceIn = try { std.json.decode_bytes<ScPublicSourceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_public_source_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_matching_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScStateIn = try { std.json.decode_bytes<ScStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_matching_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScFailureIn = try { std.json.decode_bytes<ScFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_failure_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScRouteIn = try { std.json.decode_bytes<ScRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScRouteOut>(source_checkpoint_route_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureGateIn = try { std.json.decode_bytes<ScCaptureGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureGateOut>(source_checkpoint_capture_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureRequestIn = try { std.json.decode_bytes<ScCaptureRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureRequestOut>(source_checkpoint_capture_request_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_capture_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCaptureResponseIn = try { std.json.decode_bytes<ScCaptureResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScCaptureResponseOut>(source_checkpoint_capture_response_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_base_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScBaseGateIn = try { std.json.decode_bytes<ScBaseGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_base_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_binding_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScBindingGateIn = try { std.json.decode_bytes<ScBindingGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_binding_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_binding_bound_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let parsed: ScStateIn = try { std.json.decode_bytes<ScStateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if source_checkpoint_binding_bound_value(parsed) { 1 } else { 0 }
+}
+
+pub fn source_checkpoint_patch_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScPatchKeyIn = try { std.json.decode_bytes<ScPatchKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScKeyOut>(source_checkpoint_patch_key_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_source_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScSourceRecordIn = try { std.json.decode_bytes<ScSourceRecordIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_source_record_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_capture_failure_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScCapturePatchIn = try { std.json.decode_bytes<ScCapturePatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_capture_failure_patch_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_published_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScSourcePatchIn = try { std.json.decode_bytes<ScSourcePatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(source_checkpoint_published_patch_value(parsed), mut out)
+}
+
+pub fn source_checkpoint_key_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScKeyGateIn = try { std.json.decode_bytes<ScKeyGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScKeyGateOut>(source_checkpoint_key_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_object_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScObjectGateIn = try { std.json.decode_bytes<ScObjectGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScObjectGateOut>(source_checkpoint_object_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_length_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScLengthGateIn = try { std.json.decode_bytes<ScLengthGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_length_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_digest_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDigestGateIn = try { std.json.decode_bytes<ScDigestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScGateOut>(source_checkpoint_digest_gate_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_read_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<ScKeyOut>(source_checkpoint_read_failure_value()), mut out)
+}
+
+pub fn source_checkpoint_download_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadPlanIn = try { std.json.decode_bytes<ScDownloadPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadPlanOut>(source_checkpoint_download_plan_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_recheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadRecheckIn = try { std.json.decode_bytes<ScDownloadRecheckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadRecheckOut>(source_checkpoint_download_recheck_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_headers_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadHeadersIn = try { std.json.decode_bytes<ScDownloadHeadersIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadHeadersOut>(source_checkpoint_download_headers_value(parsed)), mut out)
+}
+
+pub fn source_checkpoint_download_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: ScDownloadErrorIn = try { std.json.decode_bytes<ScDownloadErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<ScDownloadErrorOut>(source_checkpoint_download_error_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported wasm ABI
+
+@export("source_checkpoint_constants")
+pub fn wasm_source_checkpoint_constants(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_constants_abi(input, mut out) }
+
+@export("source_checkpoint_is_path")
+pub fn wasm_source_checkpoint_is_path(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    source_checkpoint_is_path_abi(input, mut out) == 1
+}
+
+@export("source_checkpoint_status")
+pub fn wasm_source_checkpoint_status(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_status_abi(input, mut out) }
+
+@export("source_checkpoint_public_source")
+pub fn wasm_source_checkpoint_public_source(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_public_source_abi(input, mut out) }
+
+@export("source_checkpoint_matching")
+pub fn wasm_source_checkpoint_matching(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_matching_abi(input, mut out) }
+
+@export("source_checkpoint_failure")
+pub fn wasm_source_checkpoint_failure(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_failure_abi(input, mut out) }
+
+@export("source_checkpoint_route")
+pub fn wasm_source_checkpoint_route(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_route_abi(input, mut out) }
+
+@export("source_checkpoint_capture_gate")
+pub fn wasm_source_checkpoint_capture_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_gate_abi(input, mut out) }
+
+@export("source_checkpoint_capture_request")
+pub fn wasm_source_checkpoint_capture_request(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_request_abi(input, mut out) }
+
+@export("source_checkpoint_capture_response")
+pub fn wasm_source_checkpoint_capture_response(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_response_abi(input, mut out) }
+
+@export("source_checkpoint_base_gate")
+pub fn wasm_source_checkpoint_base_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_base_gate_abi(input, mut out) }
+
+@export("source_checkpoint_binding_gate")
+pub fn wasm_source_checkpoint_binding_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_binding_gate_abi(input, mut out) }
+
+@export("source_checkpoint_binding_bound")
+pub fn wasm_source_checkpoint_binding_bound(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    source_checkpoint_binding_bound_abi(input, mut out) == 1
+}
+
+@export("source_checkpoint_patch_key")
+pub fn wasm_source_checkpoint_patch_key(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_patch_key_abi(input, mut out) }
+
+@export("source_checkpoint_source_record")
+pub fn wasm_source_checkpoint_source_record(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_source_record_abi(input, mut out) }
+
+@export("source_checkpoint_capture_failure_patch")
+pub fn wasm_source_checkpoint_capture_failure_patch(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_capture_failure_patch_abi(input, mut out) }
+
+@export("source_checkpoint_published_patch")
+pub fn wasm_source_checkpoint_published_patch(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_published_patch_abi(input, mut out) }
+
+@export("source_checkpoint_key_gate")
+pub fn wasm_source_checkpoint_key_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_key_gate_abi(input, mut out) }
+
+@export("source_checkpoint_object_gate")
+pub fn wasm_source_checkpoint_object_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_object_gate_abi(input, mut out) }
+
+@export("source_checkpoint_length_gate")
+pub fn wasm_source_checkpoint_length_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_length_gate_abi(input, mut out) }
+
+@export("source_checkpoint_digest_gate")
+pub fn wasm_source_checkpoint_digest_gate(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_digest_gate_abi(input, mut out) }
+
+@export("source_checkpoint_read_failure")
+pub fn wasm_source_checkpoint_read_failure(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_read_failure_abi(input, mut out) }
+
+@export("source_checkpoint_download_plan")
+pub fn wasm_source_checkpoint_download_plan(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_plan_abi(input, mut out) }
+
+@export("source_checkpoint_download_recheck")
+pub fn wasm_source_checkpoint_download_recheck(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_recheck_abi(input, mut out) }
+
+@export("source_checkpoint_download_headers")
+pub fn wasm_source_checkpoint_download_headers(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_headers_abi(input, mut out) }
+
+@export("source_checkpoint_download_error")
+pub fn wasm_source_checkpoint_download_error(input: [u8], mut out: [u8]) -> i32 { source_checkpoint_download_error_abi(input, mut out) }
