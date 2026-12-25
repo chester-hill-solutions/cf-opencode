@@ -12,6 +12,7 @@ import type { WorkspaceAccessWasmExports } from "./wasm-workspace-access.js"
 import type { WorkspacePublishWasmExports } from "./wasm-workspace-publish.js"
 import type { WorkspaceCheckDispatcherWasmExports } from "./wasm-workspace-check-dispatcher.js"
 import type { WorkspaceCheckCollectorWasmExports } from "./wasm-workspace-check-collector.js"
+import type { WorkspaceOfflineSetupReportsWasmExports } from "./wasm-workspace-offline-setup-reports.js"
 import type { WorkspaceFileToolsWasmExports } from "./wasm-workspace-file-tools.js"
 import type { MessagePipelineWasmExports } from "./wasm-message-pipeline.js"
 import type { CheckpointsWasmExports } from "./wasm-checkpoints.js"
@@ -29,7 +30,7 @@ import type { AgentToolsWasmExports } from "./wasm-agent-tools.js"
 import type { WorkspacePreflightWasmExports } from "./wasm-workspace-preflight.js"
 import type { GitHubReviewJournalWasmExports } from "./wasm-github-review-journal.js"
 import type { WebhookDeliveryWasmExports } from "./wasm-webhook-delivery.js"
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, WebhookDeliveryWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceOfflineSetupReportsWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, WebhookDeliveryWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
