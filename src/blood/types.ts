@@ -778,3 +778,18 @@ export interface ValueEnvelopeJson<T> {
   value?: T
   error?: string
 }
+
+export interface MemoryShadowRecordJson {
+  at: number
+  /** Which provider answered: the configured model, or the offline rules baseline. */
+  source: "model" | "rules"
+  decision: "accept" | "reject" | "absent"
+  probability?: number
+  scope?: string
+  scopeConfidence?: number
+  model?: string
+  inputTokens?: number
+  latencyMs: number
+  /** Present when the model failed and the rules baseline answered instead. */
+  error?: string
+}

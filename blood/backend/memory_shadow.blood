@@ -1,0 +1,242 @@
+namespace aboiteau.backend
+
+// Pure shadow-memory review policy from src/conversation/memory-shadow.ts.
+//
+// Deployment configuration validation/defaulting, source and decision
+// classification, ordered record field projection with omission precedence
+// (verdict fields, provider metadata, trailing fallback error), stored-list
+// normalization and newest-first bounded append planning live here. TypeScript
+// keeps Durable Object storage reads/writes, the clock (Date.now), decision
+// provider calls/timeouts/catch fallback, error message coercion, request
+// construction and async orchestration.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   memory_shadow_constants (no input) -> {key,limit,defaultModel}
+//   memory_shadow_config {url?,apiKey?,model?}
+//     -> {configured:false} | {configured:true,url,apiKey,model}
+//   memory_shadow_record {started,source,verdict,modelPresent,model,
+//     inputTokensPresent,inputTokens,latencyMs,errorPresent?,error?}
+//     -> ordered record object (omitted fields stay absent, error last)
+//   memory_shadow_list {stored} -> array (stored array or [])
+//   memory_shadow_append {stored,record} -> array (record first, capped)
+//
+// Reuses decision.blood's memory verdict shape indirectly via the wrapper's
+// verdict object, conversation_admissions.blood JSON/ordered-object helpers
+// and abi.blood JSON/truthiness helpers.
+
+pub const MS_KEY: str = "memoryShadow"
+pub const MS_LIMIT: u64 = 20
+pub const MS_DEFAULT_MODEL: str = "jev-1.13"
+
+pub fn memory_shadow_source_valid(source: str) -> bool {
+    source == "model" || source == "rules"
+}
+
+pub fn memory_shadow_decision_valid(decision: str) -> bool {
+    decision == "accept" || decision == "reject" || decision == "absent"
+}
+
+pub fn memory_shadow_constants_value() -> str {
+    let out: str = "{\"key\":"
+    out.push(ca_str_json(MS_KEY))
+    out.push(",\"limit\":")
+    out.push(ca_num_json(MS_LIMIT.to_f64()))
+    out.push(",\"defaultModel\":")
+    out.push(ca_str_json(MS_DEFAULT_MODEL))
+    out.push("}")
+    out
+}
+
+/// Resolve deployment configuration: both URL and API key must be truthy;
+/// DECISION_MODEL uses nullish defaulting only (empty string is preserved).
+pub fn memory_shadow_config_value(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    let url: Option<std.json.Value> = match ca_opt_field(input, "url") {
+        .Some(value) => if json_truthy(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+    let api_key: Option<std.json.Value> = match ca_opt_field(input, "apiKey") {
+        .Some(value) => if json_truthy(value) { .Some(value) } else { .None },
+        .None => .None,
+    }
+    if url.is_none() || api_key.is_none() { return .Some("{\"configured\":false}") }
+    let url_value = match url { .Some(value) => value, .None => { return .None } }
+    let key_value = match api_key { .Some(value) => value, .None => { return .None } }
+    let model_json: str = match ca_opt_field(input, "model") {
+        .Some(.Null) => ca_str_json(MS_DEFAULT_MODEL),
+        .Some(value) => ca_raw_json(value),
+        .None => ca_str_json(MS_DEFAULT_MODEL),
+    }
+    let out: str = "{\"configured\":true,\"url\":"
+    out.push(ca_raw_json(url_value))
+    out.push(",\"apiKey\":")
+    out.push(ca_raw_json(key_value))
+    out.push(",\"model\":")
+    out.push(model_json)
+    out.push("}")
+    .Some(out)
+}
+
+/// Project a measured review into the exact field order, dropping fields whose
+/// source values were absent (present flags distinguish falsey from absent).
+pub fn memory_shadow_record_value(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    let started_json = match ca_opt_field(input, "started") {
+        .Some(value) => ca_raw_json(value),
+        .None => { return .None }
+    }
+    let latency_json = match ca_opt_field(input, "latencyMs") {
+        .Some(value) => ca_raw_json(value),
+        .None => { return .None }
+    }
+    let source = match ca_field_string(input, "source") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !memory_shadow_source_valid(source) { return .None }
+    let verdict = match ca_opt_field(input, "verdict") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !verdict.is_object() { return .None }
+    let decision = match ca_field_string(verdict, "decision") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !memory_shadow_decision_valid(decision) { return .None }
+    let out: str = "{\"at\":"
+    out.push(started_json)
+    let out = ca_member(out, "source", ca_str_json(source))
+    let out = ca_member(out, "decision", ca_str_json(decision))
+    let out = match ca_opt_field(verdict, "probability") {
+        .Some(value) => ca_member(out, "probability", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(verdict, "scope") {
+        .Some(value) => ca_member(out, "scope", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(verdict, "scopeConfidence") {
+        .Some(value) => ca_member(out, "scopeConfidence", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = if ca_field_bool(input, "modelPresent") ?? false {
+        let value = match ca_opt_field(input, "model") { .Some(found) => found, .None => std.json.Value.Null }
+        ca_member(out, "model", ca_raw_json(value))
+    } else { out }
+    let out = if ca_field_bool(input, "inputTokensPresent") ?? false {
+        let value = match ca_opt_field(input, "inputTokens") { .Some(found) => found, .None => std.json.Value.Null }
+        ca_member(out, "inputTokens", ca_raw_json(value))
+    } else { out }
+    let out = ca_member(out, "latencyMs", latency_json)
+    let out = if ca_field_bool(input, "errorPresent") ?? false {
+        let value = match ca_opt_field(input, "error") { .Some(found) => found, .None => std.json.Value.Null }
+        ca_member(out, "error", ca_raw_json(value))
+    } else { out }
+    out.push("}")
+    .Some(out)
+}
+
+/// Normalize stored shadow evidence: only an array is kept, otherwise empty.
+pub fn memory_shadow_list_value(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    match ca_opt_field(input, "stored") {
+        .Some(.List { items }) => .Some(ca_raw_json(.List { items })),
+        _ => .Some("[]"),
+    }
+}
+
+/// Prepend the new record newest-first and cap the list at MS_LIMIT.
+pub fn memory_shadow_append_value(input: std.json.Value) -> Option<str> {
+    if !input.is_object() { return .None }
+    let record = match ca_opt_field(input, "record") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !record.is_object() { return .None }
+    let existing: Vec<std.json.Value> = []
+    match ca_opt_field(input, "stored") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                existing.push(items[i].clone())
+            }
+        },
+        _ => {}
+    }
+    let keep_existing: u64 = if MS_LIMIT > 0 { MS_LIMIT - 1 } else { 0 }
+    let take = std.num.min<u64>(existing.len(), keep_existing)
+    let out: str = "["
+    out.push(ca_raw_json(record))
+    for i in 0..take {
+        out.push(",")
+        out.push(ca_raw_json(existing[i].clone()))
+    }
+    out.push("]")
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn memory_shadow_constants_abi(mut out: [u8]) -> i32 {
+    write_text(memory_shadow_constants_value(), mut out)
+}
+
+@export("memory_shadow_constants")
+pub fn wasm_memory_shadow_constants(mut out: [u8]) -> i32 {
+    memory_shadow_constants_abi(mut out)
+}
+
+pub fn memory_shadow_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    match memory_shadow_config_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_shadow_config")
+pub fn wasm_memory_shadow_config(input: [u8], mut out: [u8]) -> i32 {
+    memory_shadow_config_abi(input, mut out)
+}
+
+pub fn memory_shadow_record_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_shadow_record_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_shadow_record")
+pub fn wasm_memory_shadow_record(input: [u8], mut out: [u8]) -> i32 {
+    memory_shadow_record_abi(input, mut out)
+}
+
+pub fn memory_shadow_list_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_shadow_list_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_shadow_list")
+pub fn wasm_memory_shadow_list(input: [u8], mut out: [u8]) -> i32 {
+    memory_shadow_list_abi(input, mut out)
+}
+
+pub fn memory_shadow_append_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_shadow_append_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_shadow_append")
+pub fn wasm_memory_shadow_append(input: [u8], mut out: [u8]) -> i32 {
+    memory_shadow_append_abi(input, mut out)
+}

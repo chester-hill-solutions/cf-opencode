@@ -102,6 +102,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-webhook-settings.ts` | Wasm export signatures for webhook-settings decision methods |
 | `src/blood/wasm-control-plane.ts` | Wasm export signatures for conversation control-plane decision methods |
 | `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
+| `src/blood/api-memory-shadow.ts` | Shadow-memory constants, deployment configuration, ordered record projection, list normalization and append-plan decision methods |
+| `src/blood/wasm-memory-shadow.ts` | Wasm export signatures for shadow-memory review decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -240,6 +242,7 @@ listed decisions are resolved inside Blood.
 | `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
 | `src/lifecycle.ts` | `lifecycle.blood` | stale action classification and timeout/settle windows | `ConversationState` type |
 | `src/memory.ts` | `memory.blood` | text normalisation and instruction/invisible/credential refusal, scope user, duplicate/limit/character checks, usage, rendering, action parsing | storage reads/writes and route Responses |
+| `src/conversation/memory-shadow.ts` | `memory_shadow.blood` (reusing `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | shadow constants, deployment URL/API-key truthiness gate and nullish model default, source/decision validation, ordered record projection with absent-field omission and trailing fallback error, stored-list array normalization and bounded newest-first append planning | storage reads/writes, clocks (`Date.now`), decision provider calls/timeouts/catch fallback, error message coercion, request construction and async orchestration |
 | `src/native-execution.ts` | `native_execution.blood` | sample-to-summary projection | types |
 | `src/onboarding.ts` | `onboarding.blood` | segment grammar, proxy allowlist, connected-provider check | types |
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
@@ -3058,6 +3061,58 @@ test/turn-native-check.test.ts` passed 17 tests / 3 files; `bun test tests`
 passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (shadow-memory review decisions)
+
+A 63-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/memory-shadow.ts` with the Blood-backed wrapper in the same
+Bun process using identical in-memory storage seams, mocked decision ports and
+mocked `fetch`, deterministic clocks, and both classes sharing the same fixtures.
+Record field order, omitted optional fields, fallback error text/position,
+configuration defaults/empty and nullish values, fetch request URL/headers/body,
+storage get/put operation order, list normalization, append cap/order, thrown
+non-Error values and invalid/null/scalar provider results matched exactly (0
+diffs across 63 scenarios).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `memoryShadowConstants` | 0.596 us | `memoryShadowConfig` (default model) | 1.980 us |
+| `memoryShadowConfig` (unconfigured) | 1.431 us | `memoryShadowRecord` (full) | 4.391 us |
+| `memoryShadowRecord` (fallback error) | 3.414 us | `memoryShadowList` (20 records) | 29.199 us |
+| `memoryShadowAppend` (20 records) | 35.086 us | `blood record projection` (reference) | 5.157 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `ConversationMemoryShadow.review` (mocked port/storage) | 10.069 us | 84.624 us | 8.40x |
+| `ConversationMemoryShadow.list` (20 records) | 0.138 us | 46.771 us | 337.90x |
+| old TS record projection (reference) | 0.422 us | 5.157 us | 12.22x |
+
+Deployment configuration gating, nullish model defaulting, source/decision
+validation, ordered record projection (including omitted verdict/provider fields
+and trailing fallback error), stored-list normalization and newest-first bounded
+append planning now run in `memory_shadow.blood`. TypeScript retains storage
+reads/writes and error swallowing, clocks, decision provider calls/timeouts/catch
+fallback, error message coercion, request construction and async orchestration.
+Reused instead of duplicating: `conversation_admissions.blood` JSON/ordered
+object/string helpers and `abi.blood` JSON/truthiness helpers; the shared
+record JSON shape lives in `src/blood/types.ts`. The module adds no top-level
+wasm initialization. These review/list operations are low-frequency; the JSON
+copy in `list`/`append` is the main fixed cost for the bounded 20-record list.
+
+Verification for this wave: `bun run build:blood` produced 15,675,032 bytes
+(sha256 `971dffe90b06c18748e55515937712c24536c573b9453bb455ef7a32bfb3cfc7`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,215 tests (3 new); targeted `bunx vitest run
+test/memory-shadow.test.ts test/turn-settlement.test.ts` passed 19 tests / 2
+files; `bun test tests` passed 1,406 tests / 185 files; `bun run typecheck`,
+`bun run check:quality`, `bun run check:config` and `bun run build:ui &&
+bun run check:client-bundle` exited 0; `bun run test:workers` was left to
+parent integration.
 
 ### Startup and footprint
 
