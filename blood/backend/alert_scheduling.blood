@@ -1,0 +1,314 @@
+namespace aboiteau.backend
+
+// Pure scheduled-alert policy from src/alert-scheduling.ts.
+//
+// Metric/event/path constants, ordered source-failure/partial logging
+// descriptors, the /alerts/check request plan (including leases cap/active
+// normalization and body field order), the source-failure escalation
+// high-water gate with reservation and alert payloads, and the failed-post
+// log descriptor live here. TypeScript retains source collection, Settings DO
+// transport, Slack posting, clocks, error-string coercion, logging I/O,
+// Response construction and async orchestration. Reuses
+// conversation_admissions.blood ordered object helpers, control_plane.blood
+// JS value helpers, slack_forms.blood JS number semantics and abi.blood JSON
+// helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON, a non-object top-level or a
+// wrong field type returns -2, a too-small output buffer returns -1):
+//   alert_scheduling_constants {}
+//     -> {sourceFailureMetric,sourceFailedEvent,sourcesPartialEvent,
+//         escalationFailedEvent,metricsPath,leasesPath,alertsCheckPath,
+//         escalationSeverity}
+//   alert_scheduling_source_logs {sources}
+//     -> {logs:[{event,fields}],escalationRead}
+//   alert_scheduling_check_request {sources,leases}
+//     -> {path,body}
+//   alert_scheduling_escalation_plan {failures,metrics}
+//     -> {post,failed,metric,reserve,alert}
+//   alert_scheduling_escalation_failure_log {failed,error}
+//     -> {event,fields}
+
+const AS_SOURCE_FAILURE_METRIC: str = "alert.source.failed"
+const AS_EVENT_SOURCE_FAILED: str = "alert.source.failed"
+const AS_EVENT_SOURCES_PARTIAL: str = "alert.sources.partial"
+const AS_EVENT_ESCALATION_FAILED: str = "alert.source.escalation_failed"
+const AS_METRICS_PATH: str = "/metrics"
+const AS_LEASES_PATH: str = "/leases"
+const AS_ALERTS_CHECK_PATH: str = "/alerts/check"
+const AS_ESCALATION_SEVERITY: str = "escalation"
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn as_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn as_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+/// JSON.stringify-compatible number projection: non-finite values serialize as null.
+priv fn as_num(value: f64) -> std.json.Value {
+    if std.f64.is_finite(value) {
+        return provider_catalog_number_value(value)
+    }
+    .Null
+}
+
+priv fn as_sources(document: std.json.Value) -> Option<std.json.Value> {
+    match ca_opt_field(document, "sources") {
+        .Some(value) => if value.is_object() { .Some(value) } else { .None },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants, logs and request plans
+
+pub fn alert_scheduling_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "sourceFailureMetric", as_str(AS_SOURCE_FAILURE_METRIC))
+    let out = ca_set(out, "sourceFailedEvent", as_str(AS_EVENT_SOURCE_FAILED))
+    let out = ca_set(out, "sourcesPartialEvent", as_str(AS_EVENT_SOURCES_PARTIAL))
+    let out = ca_set(out, "escalationFailedEvent", as_str(AS_EVENT_ESCALATION_FAILED))
+    let out = ca_set(out, "metricsPath", as_str(AS_METRICS_PATH))
+    let out = ca_set(out, "leasesPath", as_str(AS_LEASES_PATH))
+    let out = ca_set(out, "alertsCheckPath", as_str(AS_ALERTS_CHECK_PATH))
+    ca_set(out, "escalationSeverity", as_str(AS_ESCALATION_SEVERITY))
+}
+
+pub fn alert_scheduling_source_logs_value(document: std.json.Value) -> Option<std.json.Value> {
+    let sources = match as_sources(document) { .Some(value) => value, .None => { return .None } }
+    let failures = match ca_opt_field(sources, "failures") {
+        .Some(.List { items }) => items,
+        _ => { return .None },
+    }
+    let readable_list = match ca_opt_field(sources, "sources") {
+        .Some(.List { items }) => items,
+        _ => { return .None },
+    }
+    let residual_list = match ca_opt_field(sources, "residual") {
+        .Some(.List { items }) => items,
+        _ => { return .None },
+    }
+    let rejected = match ca_field_number(sources, "rejectedAgents") {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    let logs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let failed = failures.len()
+    for i in 0..failed {
+        let failure = failures[i].clone()
+        if !failure.is_object() { return .None }
+        let settings = match ca_field_string(failure, "settings") { .Some(value) => value, .None => { return .None } }
+        let error_text = match ca_field_string(failure, "error") { .Some(value) => value, .None => { return .None } }
+        let agent = match ca_opt_field(failure, "agent") {
+            .Some(value) => if value.is_object() { value } else { return .None },
+            .None => { return .None },
+        }
+        let tenant = match ca_field_string(agent, "tenantID") { .Some(value) => value, .None => { return .None } }
+        let agent_id = match ca_field_string(agent, "agentID") { .Some(value) => value, .None => { return .None } }
+        let fields = ca_empty_object()
+        let fields = ca_set(fields, "settings", as_str(settings))
+        let fields = ca_set(fields, "tenantID", as_str(tenant))
+        let fields = ca_set(fields, "agentID", as_str(agent_id))
+        let fields = ca_set(fields, "error", as_str(error_text))
+        let log = ca_empty_object()
+        let log = ca_set(log, "event", as_str(AS_EVENT_SOURCE_FAILED))
+        logs.push(ca_set(log, "fields", fields))
+    }
+    if failed > 0u64 {
+        let fields = ca_empty_object()
+        let fields = ca_set(fields, "readable", as_num(readable_list.len().to_f64()))
+        let fields = ca_set(fields, "failed", as_num(failed.to_f64()))
+        let fields = ca_set(fields, "rejected", as_num(rejected))
+        let fields = ca_set(fields, "residual", as_num(residual_list.len().to_f64()))
+        let log = ca_empty_object()
+        let log = ca_set(log, "event", as_str(AS_EVENT_SOURCES_PARTIAL))
+        logs.push(ca_set(log, "fields", fields))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "logs", .List { items: logs })
+    .Some(ca_set(out, "escalationRead", as_bool(failed > 0u64)))
+}
+
+pub fn alert_scheduling_check_request_value(document: std.json.Value) -> Option<std.json.Value> {
+    let sources = match as_sources(document) { .Some(value) => value, .None => { return .None } }
+    let metrics = match ca_opt_field(sources, "metrics") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None },
+    }
+    let spend = match ca_field_number(sources, "spendUSD") { .Some(value) => value, .None => { return .None } }
+    let budget = match ca_field_number(sources, "budgetUSD") { .Some(value) => value, .None => { return .None } }
+    let leases = match ca_opt_field(document, "leases") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None },
+    }
+    let cap = match ca_opt_field(leases, "cap") {
+        .Some(.Null) => as_num(0.0),
+        .Some(value) => value.clone(),
+        .None => as_num(0.0),
+    }
+    let active_count: u64 = match ca_opt_field(leases, "active") {
+        .Some(.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    let leases_body = ca_empty_object()
+    let leases_body = ca_set(leases_body, "cap", cap)
+    let leases_body = ca_set(leases_body, "active", as_num(active_count.to_f64()))
+    let body = ca_empty_object()
+    let body = ca_set(body, "metrics", metrics)
+    let body = ca_set(body, "spendUSD", as_num(spend))
+    let body = ca_set(body, "budgetUSD", as_num(budget))
+    let body = ca_set(body, "leases", leases_body)
+    let out = ca_empty_object()
+    let out = ca_set(out, "path", as_str(AS_ALERTS_CHECK_PATH))
+    .Some(ca_set(out, "body", body))
+}
+
+// ---------------------------------------------------------------------------
+// Escalation decisions
+
+/// metricsBody.metrics?.[SOURCE_FAILURE_METRIC] ?? 0 with JS ToNumber coercion on use.
+priv fn reported_failure_count(metrics_body: std.json.Value) -> f64 {
+    if !metrics_body.is_object() { return 0.0 }
+    let metrics = match ca_opt_field(metrics_body, "metrics") {
+        .Some(value) => value,
+        .None => { return 0.0 },
+    }
+    if !metrics.is_object() { return 0.0 }
+    let raw = match ca_opt_field(metrics, AS_SOURCE_FAILURE_METRIC) {
+        .Some(value) => value,
+        .None => { return 0.0 },
+    }
+    match raw {
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Number { value } => match number_as_f64(value) { .Some(parsed) => parsed, .None => std.f64.NAN },
+        .Str { value } => js_number(value),
+        _ => std.f64.NAN,
+    }
+}
+
+/// Failure-escalation high-water gate, reservation body and alert payload. Non-finite deltas
+/// serialize as null, matching JSON.stringify({name,value}).
+pub fn alert_scheduling_escalation_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let failures = match ca_opt_field(document, "failures") {
+        .Some(.List { items }) => items,
+        _ => { return .None },
+    }
+    let names: str = ""
+    for i in 0..failures.len() {
+        let failure = failures[i].clone()
+        if !failure.is_object() { return .None }
+        let settings = match ca_field_string(failure, "settings") { .Some(value) => value, .None => { return .None } }
+        if i > 0u64 { names.push(", ") }
+        names.push(settings)
+    }
+    let failed_count = failures.len()
+    let failed = failed_count.to_f64()
+    let out = ca_empty_object()
+    let out = ca_set(out, "post", as_bool(false))
+    let out = ca_set(out, "failed", as_num(failed))
+    let out = ca_set(out, "metric", as_str(AS_SOURCE_FAILURE_METRIC))
+    let out = ca_set(out, "reserve", .Null)
+    let out = ca_set(out, "alert", .Null)
+    if failed_count == 0u64 { return .Some(out) }
+    let metrics_body = match ca_opt_field(document, "metrics") {
+        .Some(.Null) => { return .None },
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let reported = reported_failure_count(metrics_body)
+    if failed <= reported { return .Some(out) }
+    let delta = failed - reported
+    let reserve_body = ca_empty_object()
+    let reserve_body = ca_set(reserve_body, "name", as_str(AS_SOURCE_FAILURE_METRIC))
+    let reserve_body = ca_set(reserve_body, "value", as_num(delta))
+    let reserve = ca_empty_object()
+    let reserve = ca_set(reserve, "path", as_str(AS_METRICS_PATH))
+    let reserve = ca_set(reserve, "body", reserve_body)
+    let plural: str = if failed_count == 1u64 { "" } else { "s" }
+    let message = "${js_number_to_string(failed)} alert source${plural} unreadable (${names}); the readable sources were still evaluated"
+    let alert = ca_empty_object()
+    let alert = ca_set(alert, "name", as_str(AS_SOURCE_FAILURE_METRIC))
+    let alert = ca_set(alert, "message", as_str(message))
+    let alert = ca_set(alert, "value", as_num(failed))
+    let alert = ca_set(alert, "severity", as_str(AS_ESCALATION_SEVERITY))
+    let out = ca_set(out, "post", as_bool(true))
+    let out = ca_set(out, "reserve", reserve)
+    .Some(ca_set(out, "alert", alert))
+}
+
+pub fn alert_scheduling_escalation_failure_log_value(document: std.json.Value) -> Option<std.json.Value> {
+    let failed = match ca_field_number(document, "failed") { .Some(value) => value, .None => { return .None } }
+    let error_text = match ca_field_string(document, "error") { .Some(value) => value, .None => { return .None } }
+    let fields = ca_empty_object()
+    let fields = ca_set(fields, "name", as_str(AS_SOURCE_FAILURE_METRIC))
+    let fields = ca_set(fields, "failed", as_num(failed))
+    let fields = ca_set(fields, "error", as_str(error_text))
+    let out = ca_empty_object()
+    let out = ca_set(out, "event", as_str(AS_EVENT_ESCALATION_FAILED))
+    .Some(ca_set(out, "fields", fields))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn as_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2,
+    }
+}
+
+pub fn alert_scheduling_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(alert_scheduling_constants_value()), mut out)
+}
+
+pub fn alert_scheduling_source_logs_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    as_write_value(alert_scheduling_source_logs_value(document), mut out)
+}
+
+pub fn alert_scheduling_check_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    as_write_value(alert_scheduling_check_request_value(document), mut out)
+}
+
+pub fn alert_scheduling_escalation_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    as_write_value(alert_scheduling_escalation_plan_value(document), mut out)
+}
+
+pub fn alert_scheduling_escalation_failure_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    as_write_value(alert_scheduling_escalation_failure_log_value(document), mut out)
+}
+
+@export("alert_scheduling_constants")
+pub fn wasm_alert_scheduling_constants(input: [u8], mut out: [u8]) -> i32 {
+    alert_scheduling_constants_abi(input, mut out)
+}
+
+@export("alert_scheduling_source_logs")
+pub fn wasm_alert_scheduling_source_logs(input: [u8], mut out: [u8]) -> i32 {
+    alert_scheduling_source_logs_abi(input, mut out)
+}
+
+@export("alert_scheduling_check_request")
+pub fn wasm_alert_scheduling_check_request(input: [u8], mut out: [u8]) -> i32 {
+    alert_scheduling_check_request_abi(input, mut out)
+}
+
+@export("alert_scheduling_escalation_plan")
+pub fn wasm_alert_scheduling_escalation_plan(input: [u8], mut out: [u8]) -> i32 {
+    alert_scheduling_escalation_plan_abi(input, mut out)
+}
+
+@export("alert_scheduling_escalation_failure_log")
+pub fn wasm_alert_scheduling_escalation_failure_log(input: [u8], mut out: [u8]) -> i32 {
+    alert_scheduling_escalation_failure_log_abi(input, mut out)
+}

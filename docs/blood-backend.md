@@ -20,6 +20,8 @@ messages) live in `blood/backend/`.
 | `scripts/lib/inline-wasm.ts` | Inlines the emitted wasm asset as a `data:` URL for bundlers that embed one JS string (provider-egress probe, packaged workspace host) |
 | `src/blood/backend.ts` | Typed portal: exposes one synchronous method per Blood export, composed from the API modules below |
 | `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
+| `src/blood/api-alert-scheduling.ts` | Scheduled-alert constants, source-failure/partial log descriptors, check request and escalation/failure-log plan methods |
+| `src/blood/wasm-alert-scheduling.ts` | Wasm export signatures for scheduled-alert decision methods |
 | `src/blood/api-grants.ts` | Native-check grant and admission decision methods |
 | `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
 | `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
@@ -221,6 +223,7 @@ listed decisions are resolved inside Blood.
 | `src/agent-tool-config.ts` | `agent_tool_config.blood` | `https://host[:port]` origin pattern, status-key pattern, branch-key rule, conversation allowlist | token derivation (`node:crypto`) and result object assembly |
 | `src/conversation/agent-tools.ts` | `agent_tools.blood` (reusing `issue_triage_report.blood`, `code_chat.blood`, `printable.blood`, `control_plane.blood` and `abi.blood` helpers) | path constants/predicate, method→auth→route dispatch precedence, publish header plan, commit/credential/code-chat request gates (byte bounds, trim/UTF-16/printable text validation and delivery responses), GitHub request header/body descriptors, tree/line-count response validation and base64 line counts, triage request closed-key/repository/issue/ref/triage validation and projected field order, two-pass section verification plans, viewer login and comment upsert selection/URLs, Priority GraphQL plans, issue/option/stored-priority parsing, start/failure/suggest/stored outcome gates, publish binding/token/ref/tree gates and result body field order, code-chat notice rendering | token hashing and bearer wrapper, fetch/container/workspace network I/O, bounded response reading and body cancellation, `AbortSignal` timeouts, logging, `Request`/`Response` construction and orchestration |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
+| `src/alert-scheduling.ts` | `alert_scheduling.blood` (reusing `conversation_admissions.blood` ordered-object helpers, `control_plane.blood` JS value helpers, `slack_forms.blood` JS number semantics and `abi.blood` JSON helpers) | metric/event/path constants, ordered source-failure and partial log descriptors, `/alerts/check` request plan with metrics key order and leases cap/active normalization, source-failure escalation high-water gate with reservation/alert payload formatting, failed-post log descriptor | source collection, Settings DO transport, Slack posting, clocks, error-string coercion, logging I/O, Response construction and async orchestration |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
@@ -3616,3 +3619,66 @@ identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
 `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.
+
+### Wave added on 2026-12-25 (scheduled alert decisions)
+
+An 18-scenario differential run compared the archived `git archive HEAD`
+`src/alert-scheduling.ts` with the Blood-backed wrapper in the same Bun process
+using mocked source-collection, Settings DO and Slack posting seams. Scenario
+effects (ordered Settings requests and bodies, threshold and escalation posts,
+JSON response bodies, parsed log events/fields) matched exactly (0 diffs):
+healthy checks with threshold alerts, empty aggregates, lease response variants
+(missing fields, null cap, string cap, non-array active, invalid JSON), single
+and multiple source failures with reported-metrics absent/zero/equal/higher/
+lower/string/boolean/non-finite values, plural/unicode/escaped escalation
+messages, caught Error and non-Error post failures, reservation failures,
+threshold post failures and invalid metrics JSON fallback. Explicit null JSON
+response bodies are refused at the Blood boundary (both paths reject; the
+refusal class replaces the previous accidental property-access TypeError rather
+than silently proceeding).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `alertSchedulingConstants` | 1.850 us | `alertSchedulingSourceLogs` (empty) | 2.671 us |
+| `alertSchedulingSourceLogs` (failure) | 7.291 us | `alertSchedulingCheckRequest` | 5.296 us |
+| `alertSchedulingEscalationPlan` (post) | 6.122 us | `alertSchedulingEscalationPlan` (suppressed) | 3.390 us |
+| `alertSchedulingEscalationFailureLog` | 1.594 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7
+rounds, 2000 iterations, mocked seams):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `checkAlerts` (healthy, two threshold alerts) | 1.736 us | 10.669 us | 6.15x |
+| `checkAlerts` (one failure, escalates) | 3.207 us | 25.188 us | 7.85x |
+| `checkAlerts` (one failure, suppressed) | 2.882 us | 21.853 us | 7.58x |
+
+Metric/event/path constants, ordered source-failure/partial logging descriptors,
+the check request plan (metrics key order and leases cap/active normalization),
+the source-failure escalation high-water gate, reservation/alert payload
+formatting and the failed-post log descriptor now run in
+`alert_scheduling.blood`. TypeScript retains source collection, Settings DO
+transport, Slack posting, clocks, error-string coercion, logging I/O, Response
+construction and async orchestration. Reused instead of duplicating:
+`conversation_admissions.blood` `ca_empty_object`/`ca_set`/`ca_opt_field`/
+`ca_field_string`/`ca_field_number`/`ca_input_object`, `provider_catalog_cache.blood`
+`provider_catalog_number_value`, `slack_forms.blood` `js_number`/
+`js_number_to_string` (plus `ca_str_json` in the Blood tests) and `abi.blood`
+JSON/text helpers.
+
+Verification for this wave: `bun run build:blood` produced 17,253,920 bytes
+(sha256 `9874d9058bac41204c49ed69aeedbd8c2144de4a6588782b658c452dd722bf11`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,362 tests (13 new in
+`alert_scheduling_tests.blood`); targeted `bunx vitest run
+test/scheduled-alerts.test.ts` passed 5 tests and `bun test tests/alerts.test.ts`
+passed 8 tests; `bun test tests` passed 1,426 tests / 189 files; `bun run
+typecheck`, `bun run check:quality` (tenancy 507 files / 17 allowlisted legacy
+sites / 0 violations; lint ratchet 1,314 files / 741 existing identities, no new
+debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40 and
+29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
+check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
