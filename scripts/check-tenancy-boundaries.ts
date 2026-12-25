@@ -171,8 +171,6 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
     sites: [
       { file: "src/slack-intake.ts", line: 'return tenancyMode(env) === "legacy" && !namespaced ? "allowed" : "denied"',
         reason: "dispatch re-check keeps the documented backfill window" },
-      { file: "src/slack-ingress.ts", line: 'if (tenancyMode(env) === "legacy") {',
-        reason: "unbound channels stay on legacy keys only in the explicit backfill window" },
       { file: "src/vault.ts", line: 'if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME',
         reason: "the explicit backfill window keeps un-namespaced conversations on the global DO" },
     ],

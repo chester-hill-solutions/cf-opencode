@@ -1,0 +1,63 @@
+namespace aboiteau.backend
+
+priv fn si_test(input: str) -> str {
+    let .Some(doc) = ca_input_object(std.bytes.of_str(input)) else { return "refused" }
+    si_plan(doc)
+}
+
+test "Slack ingress gates precede canary lookup and dispatch" {
+    assert si_test("{}") == ""
+    assert si_test(r#"{"step":"method","method":"GET"}"#).contains("404")
+    assert si_test(r#"{"step":"gate"}"#).contains("slack adapter not configured")
+    assert si_test(r#"{"step":"signature","valid":false}"#).contains("invalid signature")
+    assert si_test(r#"{"step":"route","path":"/slack/canary-route"}"#) == r#"{"action":"claim"}"#
+    assert si_test(r#"{"step":"route","path":"/slack/events","canary":true}"#) == r#"{"action":"events","lookup":{"newThreads":"false"}}"#
+    assert si_test(r#"{"step":"canary","ok":true,"route":"legacy"}"#).contains("respond")
+    assert si_test(r#"{"step":"canary","ok":false}"#).contains("forward")
+    assert si_test(r#"{"step":"reply","type":"message","channelType":"im"}"#) == r#""reply""#
+}
+
+test "Slack ingress ownership requires exactly one boolean" {
+    assert si_test(r#"{"step":"ownership","ok":true,"value":{"owned":false}}"#) == r#"{"owned":false}"#
+    assert si_test(r#"{"step":"ownership","ok":true,"value":{"owned":true,"extra":1}}"#).contains("Invalid canary")
+    assert si_test(r#"{"step":"ownership","ok":true,"value":{"owned":1}}"#).contains("Invalid canary")
+    assert si_test(r#"{"step":"ownership","ok":false}"#).contains("ownership unavailable")
+}
+
+test "Slack ingress filters before actor admission" {
+    assert si_test(r#"{"step":"envelope","present":false}"#).contains("invalid json")
+    assert si_test(r#"{"step":"envelope","present":true,"type":"url_verification"}"#).contains("challenge")
+    let prefix = r#"{"step":"envelope","present":true,"channel":"C","ts":"1","#
+    assert si_test("${prefix}\"bot\":\"U\",\"user\":\"U\"}").contains("respond")
+    assert si_test("${prefix}\"botID\":\"B\"}").contains("respond")
+    assert si_test("${prefix}\"subtype\":\"file_share\",\"filesLength\":0}").contains("respond")
+    assert si_test("${prefix}\"subtype\":\"file_share\",\"filesLength\":1}").contains("actor")
+}
+
+test "Slack ingress preserves DM, duplicate mention and nullish thread semantics" {
+    assert si_test(r#"{"step":"target","channelType":"im","channel":"D","ts":"1","thread":"2"}"#) == r#"{"action":"reply","legacyKey":"D:dm","eventID":"slack:D:1"}"#
+    assert si_test(r#"{"step":"target","type":"message","thread":"2","bot":"B","text":"a <@B>!"}"#).contains("ignore")
+    assert si_test(r#"{"step":"target","type":"message","thread":"2","bot":"B","text":1}"#).contains("invalidText")
+    assert si_test(r#"{"step":"target","type":"message","channel":"C","codeChannel":"C","ts":"1","thread":"","eventID":""}"#) == r#"{"action":"reply","legacyKey":"C:","eventID":""}"#
+    assert si_test(r#"{"step":"target","type":"app_mention","channel":"C","ts":"1","thread":null}"#) == r#"{"action":"reply","legacyKey":"C:1","eventID":"slack:C:1","replyTs":"1"}"#
+}
+
+test "Slack ingress permits unbound fallback only in explicit legacy mode" {
+    assert si_test(r#"{"step":"tenancy","state":"unbound"}"#).contains("fail")
+    assert si_test(r#"{"step":"tenancy","state":"unbound","mode":"strict"}"#).contains("fail")
+    assert si_test(r#"{"step":"tenancy","state":"unbound","mode":"legacy"}"#).contains("unbound_legacy")
+    assert si_test(r#"{"step":"tenancy","state":"invalid","mode":"legacy"}"#).contains("fail")
+    assert si_test(r#"{"step":"tenancy","state":"unavailable","mode":"legacy"}"#).contains("fail")
+    assert si_test(r#"{"step":"tenancy","state":"legacy","logged":true}"#) == r#"{"action":"legacy"}"#
+}
+
+test "Slack ingress only accepts a valid key after a 202" {
+    assert si_test(r#"{"step":"access","result":"denied"}"#).contains("200")
+    assert si_test(r#"{"step":"access","result":"retry"}"#).contains("503")
+    assert si_test(r#"{"step":"intake","status":202,"ok":true}"#).contains("read")
+    assert si_test(r#"{"step":"intake","status":201,"ok":true}"#).contains("503")
+    assert si_test(r#"{"step":"intake","status":429,"ok":false}"#).contains("forward")
+    assert si_test(r#"{"step":"accepted","key":"C:1.2"}"#).contains("accept")
+    assert si_test(r#"{"step":"accepted","key":"C/1"}"#).contains("503")
+    assert si_test(r#"{"step":"accepted","key":42}"#).contains("503")
+}

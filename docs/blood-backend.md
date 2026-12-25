@@ -3752,3 +3752,39 @@ strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40 tokens and
 `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was left to
 parent integration.
+
+### Wave added on 2026-12-25 (Slack ingress)
+
+`src/slack-ingress.ts` keeps `handleSlackIngress` and `wantsReply`. The
+`slack_ingress_plan` export in `slack_ingress.blood` selects request and
+signature gates, canary lookup versus claim, ownership acknowledgement,
+callback filtering, reply and thread targets, event IDs, tenancy outcomes,
+access and intake responses, and accepted keys. The host passes facts at each
+effect boundary. It verifies the raw body before routing, checks the actor
+before planning a reply, and schedules receipt and conversation registration
+only after durable acceptance, using the returned key on redelivery.
+
+The host retains JSON parsing, native errors, HTTP and Durable Object calls,
+logging state and `waitUntil`. The signing secret and original event (including
+attachments) stay on the host. Blood reuses `conversation_admissions.blood`
+JSON helpers, `message_pipeline.blood` string conversion and
+`work_turn_link.blood` key validation. Moving the explicit unbound-channel
+fallback removed one pinned TypeScript tenancy allowance. Six Blood regressions
+cover the gates, ownership shape, admission, reply targeting, tenancy and intake.
+
+`bun run build:blood` produced 18,040,132 bytes, zero WebAssembly imports,
+SHA-256 `2807088f30131c8809be55e74eebef83443e3cc3d44792beffd60b4326917578`.
+`check:blood` passed with 85 existing advisories in `slack_commands.blood`;
+`test:blood` passed 1,414 tests. Targeted Slack and tenancy Bun tests passed
+162/162 across 14 files. Workers routing, code chat, canary routing, actor,
+intake, errors and interaction feedback passed 52/52 across seven files.
+`typecheck` and `check:quality` passed without raising baselines.
+
+A temporary Bun differential against `git show HEAD:src/slack-ingress.ts`
+at `28d24101` matched 2,016 `wantsReply` cases and 2,343 mocked ingress
+cases, comparing responses, thrown errors and ordered effect traces.
+Median of five warmed local runs: 50,000 reply checks per run averaged
+0.14 µs/call before and 1.56 µs after; 5,000 accepted callbacks per run
+averaged 4.52 µs before and 18.27 µs after. The measurements include the
+JSON/Wasm boundary and mock effects; signature verification, network and
+storage latency are excluded.
