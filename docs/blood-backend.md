@@ -39,8 +39,10 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
+| `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
+| `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -133,6 +135,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-review.ts` | `workspace_review.blood` | check-path and route/method plans, comparison/result/check projection, repository projection, patch/summary selection and error/response plans, review binding/checkpoint and setup-report filtering/ordering, restore gates/refusal plans, Slack review fencing and check-status enrichment | store/checks/dispatcher/storage I/O, URLSearchParams extraction, Response/Blob construction, error-class throw mapping, clocks/hashing and orchestration |
 | `src/conversation/workspace-publish.ts` | `workspace_publish.blood` | route/reply and error precedence plans, retained-metadata and binding/access/selection gates, review projection, start/resume/reconcile/stage and push-result/confirm plans, pull-request defaults, receipt/journal projection, evidence selection/composition/update/summary decisions | storage/DO and GitHub/runtime I/O, Response assembly, clocks, error classes and orchestration |
 | `src/conversation/workspace-file-tools.ts` | `workspace_file_tools.blood` | tool names and registration descriptors/schemas, plugin gate, path grants, read/edit/head/observe input validation, canonical edit input and handle/ledger keys, proposed intent, claim/save plans, receipt/result/queue-position validation and projection, edit/inspect/read/head response plans, post failure text and dispatch gate | Request/Response and workspace fetch, ledger transactions, SHA-256/random UUIDs, timeouts, error-class throws and orchestration |
+| `src/conversation/automations.ts` | `automations.blood` (reusing `turns.blood`, `branch_grant.blood`, `workspace_review_evidence.blood`, `work_turn_link.blood`, `conversation_admissions.blood` helpers and `abi.blood`) | control path and route/method precedence, scope/owner/destination fences, rule-fence and manual-run strict validation, stale-schedule and save/removal gates, stored-record and prior-run projection, public run/receipt ordering, live/bounded receipt selection, occurrence/admission/owner decisions, wake/arm scheduling plans, delivery readiness/destination verification/retry/exhaustion plans, stable status-view sorting and decoration, exact error/reply envelopes | Intl schedule planning, storage/DO transactions and locks, clocks, random UUIDs, Slack/GitHub/workspace I/O, error-class/Response construction and orchestration |
 | `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
 | `src/email.ts` | `email.blood` | From identity, APP_ORIGIN normalisation, encoded links, text/HTML rendering and escaping, verification/reset copy | Cloudflare EMAIL binding sender |
 | `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
@@ -320,18 +323,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 8938679 bytes -> blood/backend/aboiteau_backend.wasm (sha256 b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=795 executed=27 passed=795 failed=0 skipped=0 refused=0 cached=768` (exit 0)
+- `bun run build:blood` — `built 9185150 bytes -> blood/backend/aboiteau_backend.wasm (sha256 7cb7ebeb282b2fc35e93fd846f57b7a6ffe0118fbb5eb2bf415fd019c398bc90)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=809 executed=7 passed=809 failed=0 skipped=0 refused=0 cached=802` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.95 s (exit 0)
-- `bun run test:workers` — `161 test files passed, 1171 tests passed` in 236.27 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 120.67 s (exit 0)
+- targeted Worker suites — 6 files, 57 tests passed (`workspace-automation`, `automation-slack-delivery`, `automation-webhook`, `slack-automation-destination`, `github-review-automation`, `agent-automations`); full `test:workers` deferred to parent integration
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 134 domain modules, 222 `.blood` sources, 88 `*_tests.blood` suites,
-986 `@export` wrappers, 795 Blood tests and 91,129 lines of Blood.
+Blood backend totals: 134 domain modules, 223 `.blood` sources, 89 `*_tests.blood` suites,
+1047 `@export` wrappers, 809 Blood tests and 93,648 lines of Blood.
 
 ## Performance
 
@@ -1796,10 +1799,78 @@ vault and Settings credential RPC, Slack/workspace HTTP, SHA-256 hashing,
 UUID/capability generation, clocks (`Date.now`), logging/throw mapping, `Response`
 construction and orchestration stay in TypeScript.
 
+### Wave added on 2026-12-24 (conversation automation decisions)
+
+A 25-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/automations.ts` with the Blood-backed wrapper in the same
+Bun process using mocked Durable Object storage/transactions, scope/turn/delivery
+seams, a fixed clock, deterministic UUIDs and mocked Slack metadata fetches.
+Returned values, `Response` status/headers/bodies, exact response field order,
+stored snapshots and ordered seam calls matched exactly across route/method
+precedence, control detection, scope/work-scope/verification gates, strict
+rule-fence and manual-run validation, stale schedule/save fences, Slack opt-in
+and destination errors, stored record preparation and prior-run retention,
+public/manual-run projection, bounded history limits, occurrence and explicit
+admission receipts, queue owners, wake/arm/next-wake plans, ready/outcome
+delivery gates, destination checks, blocked/note-settled/delivery-failure run
+plans, stranded-delivery repair, exhausted delivery attempts, status views and
+index slicing, destination verification route flows and reply envelopes.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+or 1,000 for `automationsViewStatus`; median of 3 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `automationsConstants` | 1.708 us | `automationsIsControl` | 0.686 us |
+| `automationsRoute` | 1.372 us | `automationsSameScope` | 1.603 us |
+| `automationsWorkScope` | 1.625 us | `automationsVerifyScopeGate` | 1.480 us |
+| `automationsVerifyBinding` | 0.921 us | `automationsVerifyHead` | 0.647 us |
+| `automationsParseRuleFence` | 2.031 us | `automationsParseRun` | 2.432 us |
+| `automationsMatchesRule` | 2.450 us | `automationsStaleSchedule` | 2.669 us |
+| `automationsSaveFence` | 4.284 us | `automationsSavedDestination` | 1.580 us |
+| `automationsPrepareStored` | 5.824 us | `automationsPriorRuns` | 8.325 us |
+| `automationsPublicRun` | 4.374 us | `automationsManualReplay` | 7.696 us |
+| `automationsLiveReceipts` | 3.633 us | `automationsBoundedRuns` | 4.760 us |
+| `automationsDeliveryStatePlan` | 6.599 us | `automationsReplyPlan` | 1.541 us |
+| `automationsNextOccurrence` | 3.218 us | `automationsNextWakeProject` | 3.639 us |
+| `automationsWakeGate` | 3.545 us | `automationsArmPlan` | 4.314 us |
+| `automationsOccurrenceDecision` | 3.666 us | `automationsExplicitGate` | 6.903 us |
+| `automationsQueueOwner` | 3.796 us | `automationsExplicitBlockedReceipt` | 8.074 us |
+| `automationsScheduledReceipt` | 8.174 us | `automationsOccurrenceBlockedFull` | 7.552 us |
+| `automationsAdmissionReceipt` | 9.176 us | `automationsDestinationFence` | 4.857 us |
+| `automationsDestinationConfigured` | 2.143 us | `automationsDestinationSame` | 2.479 us |
+| `automationsReadyGate` | 2.485 us | `automationsOutcomeGate` | 1.216 us |
+| `automationsRunPending` | 5.048 us | `automationsMarkBlockedPlan` | 3.714 us |
+| `automationsNoteSettledPlan` | 8.430 us | `automationsDeliveryFailurePlan` | 8.286 us |
+| `automationsViewStatus` | 16.069 us | `automationsEmptyView` | 3.213 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`; interleaved median of 5 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `isAutomationControl` | 0.007 us | 0.635 us | 93.05x |
+| `sameAutomationScope` | 0.004 us | 1.535 us | 391.03x |
+| `workAutomationScope` | 0.007 us | 1.601 us | 217.96x |
+| `fetch` GET empty | 1.256 us | 5.217 us | 4.15x |
+| `preview` UTC | 393.014 us | 390.948 us | 0.99x |
+| `nextDeliveryAt` pending | 1.011 us | 6.005 us | 5.94x |
+| `save` new rule | 54.829 us | 89.173 us | 1.63x |
+
+The scalar pure helpers pay the fixed JSON boundary (sub-microsecond in TS,
+0.6–1.6 us via wasm); full preview and save paths are dominated by TypeScript
+`Intl` schedule planning and crypto, so their ratios stay near 1. Every pure
+conversation-automation decision now lives in `automations.blood`;
+`src/conversation/automations.ts` retains Intl scheduling, storage/DO and lock
+orchestration, clocks, UUIDs, Slack/GitHub/workspace I/O, error/Response
+construction and route dispatch. The next single-file candidate is
+`src/conversation/webhook-settings.ts` (owner/hook validation, event/field
+mapping and saved-hook projection).
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 8,938,679 bytes raw, 2,452,110 bytes gzip (sha256 `b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 77.4 ms median (7 runs, 76.6–81.0 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish and workspace file-tool policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
+- `blood/backend/aboiteau_backend.wasm`: 9,185,150 bytes raw, 2,526,064 bytes gzip (sha256 `7cb7ebeb282b2fc35e93fd846f57b7a6ffe0118fbb5eb2bf415fd019c398bc90`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 78.6 ms median (7 runs, 77.5–80.0 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish, workspace file-tool and conversation-automation policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

@@ -1,0 +1,590 @@
+namespace aboiteau.backend
+
+// Tests for src/conversation/automations.ts ported to
+// blood/backend/automations.blood.
+
+priv fn am_test_doc(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn am_test_enc(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn am_test_opt(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(found) => am_test_enc(found),
+        .None => "NONE",
+    }
+}
+
+priv fn am_test_bool(value: Option<bool>) -> str {
+    match value {
+        .Some(flag) => if flag { "true" } else { "false" },
+        .None => "NONE",
+    }
+}
+
+priv fn am_test_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn am_test_id2() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn am_test_rule(enabled: bool) -> str {
+    let flag = if enabled { "true" } else { "false" }
+    "{\"schemaVersion\":1,\"ruleID\":\"${am_test_id()}\",\"revision\":2,\"effectiveAt\":0,\"enabled\":${flag},\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"missedRunPolicy\":\"skip\"}"
+}
+priv fn am_test_scope(binding_json: str) -> str {
+    "{\"profileID\":\"profile-1\",\"bindingID\":${binding_json}}"
+}
+priv fn am_test_stored_json(runs: str, dest: str) -> str {
+    "{\"rule\":${am_test_rule(true)},\"scope\":${am_test_scope("null")},\"slackDestination\":${dest},\"runs\":${runs}}"
+}
+priv fn am_test_run(id: str, at: i64, extra: str) -> str {
+    "{\"runID\":\"${id}\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":${at},\"status\":\"queued\"${extra}}"
+}
+
+test "automations constants, control detection and route precedence are exact" {
+    assert am_test_enc(automations_constants_value()) ==
+        r#"{"storageKey":"conversationAutomation","removedRule":"removedAutomationRule","receiptLimit":200,"deliveryAttempts":10,"deliveryRetryMs":60000,"deliveryWaitMs":30000,"deliveryTextLimit":12000}"#
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation\"}"))) == "false"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/index\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/index\"}"))) == "false"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"DELETE\",\"path\":\"/workspace/automation/preview\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/github/preview\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/slack-destination/verify\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/automation-webhook-ingest\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/automation-webhook-settings\"}"))) == "true"
+    assert am_test_bool(automations_is_control_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/run\"}"))) == "false"
+
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation\"}"))) ==
+        r#"{"kind":"read","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"DELETE\",\"path\":\"/workspace/automation\"}"))) ==
+        r#"{"kind":"remove","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"PUT\",\"path\":\"/workspace/automation\"}"))) ==
+        r#"{"kind":"save","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation\"}"))) ==
+        r#"{"kind":"method_not_allowed","status":405,"message":"method not allowed","allow":"GET, PUT, DELETE"}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/index\"}"))) ==
+        r#"{"kind":"index_method","status":405,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/preview\"}"))) ==
+        r#"{"kind":"method_not_allowed","status":405,"message":"method not allowed","allow":"POST"}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/preview\"}"))) ==
+        r#"{"kind":"preview","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/github/preview\"}"))) ==
+        r#"{"kind":"review_preview","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"PUT\",\"path\":\"/workspace/automation/slack-destination/verify\"}"))) ==
+        r#"{"kind":"method_not_allowed","status":405,"message":"method not allowed","allow":"POST"}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/workspace/automation/run\"}"))) ==
+        r#"{"kind":"method_not_allowed","status":405,"message":"method not allowed","allow":"POST"}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/workspace/automation/run\"}"))) ==
+        r#"{"kind":"manual_run","status":0,"message":"","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"POST\",\"path\":\"/other\"}"))) ==
+        r#"{"kind":"not_found","status":404,"message":"not found","allow":""}"#
+    assert am_test_opt(automations_route_value(am_test_doc("{\"method\":\"GET\",\"path\":\"/automation-webhook-ingest\"}"))) ==
+        r#"{"kind":"webhook","status":0,"message":"","allow":""}"#
+}
+
+test "automations scope equality, work scope and verification gates" {
+    let scope = am_test_scope("\"binding-1\"")
+    let same = "{\"left\":${scope},\"right\":{\"profileID\":\"profile-1\",\"bindingID\":\"binding-1\"}}"
+    assert am_test_bool(automations_same_scope_value(am_test_doc(same))) == "true"
+    assert am_test_bool(automations_same_scope_value(am_test_doc("{\"left\":{\"profileID\":\"profile-1\",\"bindingID\":\"binding-1\"},\"right\":{\"profileID\":\"profile-1\",\"bindingID\":null}}"))) == "false"
+    assert am_test_bool(automations_same_scope_value(am_test_doc("{\"left\":null,\"right\":${scope}}"))) == "false"
+    assert am_test_bool(automations_same_scope_value(am_test_doc("{\"left\":{},\"right\":{}}"))) == "true"
+
+    let persistent = "{\"status\":\"active\",\"retention\":\"persistent\",\"profileID\":\"profile-1\"}"
+    let work_state = "{\"workspaceRepository\":{\"bindingID\":\"binding-1\"}}"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":${work_state},\"onboarding\":false}"))) ==
+        r#"{"profileID":"profile-1","bindingID":"binding-1"}"#
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":{\"workspaceRepository\":null},\"onboarding\":false}"))) ==
+        r#"{"profileID":"profile-1","bindingID":null}"#
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":{\"slack\":true},\"onboarding\":false}"))) == "null"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":{\"slackEngaged\":1},\"onboarding\":false}"))) == "null"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":{\"transport\":\"slack\"},\"onboarding\":false}"))) == "null"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":${persistent},\"state\":{},\"onboarding\":true}"))) == "null"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":{\"status\":\"active\",\"retention\":\"disposable\",\"profileID\":\"p\"},\"state\":{},\"onboarding\":false}"))) == "null"
+    assert am_test_opt(automations_work_scope_value(am_test_doc("{\"profile\":{\"status\":\"discarding\",\"retention\":\"persistent\",\"profileID\":\"p\"},\"state\":{},\"onboarding\":false}"))) == "null"
+
+    assert am_test_opt(automations_verify_scope_gate_value(am_test_doc("{\"currentScope\":${scope},\"ownerScope\":${scope}}"))) ==
+        r#""check_binding""#
+    let null_scope = am_test_scope("null")
+    assert am_test_opt(automations_verify_scope_gate_value(am_test_doc("{\"currentScope\":${null_scope},\"ownerScope\":${null_scope}}"))) ==
+        r#""done""#
+    assert am_test_opt(automations_verify_scope_gate_value(am_test_doc("{\"currentScope\":null,\"ownerScope\":${scope}}"))) ==
+        r#""scope_changed""#
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":{\"bindingID\":\"binding-1\"},\"expectedBindingID\":\"binding-1\"}"))) == "true"
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":{\"bindingID\":\"binding-2\"},\"expectedBindingID\":\"binding-1\"}"))) == "false"
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":null,\"expectedBindingID\":\"binding-1\"}"))) == "false"
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":{\"bindingID\":null},\"expectedBindingID\":null}"))) == "true"
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":{\"bindingID\":null},\"expectedBindingID\":\"binding-1\"}"))) == "false"
+    assert am_test_bool(automations_verify_binding_value(am_test_doc("{\"binding\":{},\"expectedBindingID\":\"binding-1\"}"))) == "false"
+    assert am_test_opt(automations_verify_head_value(am_test_doc("{\"head\":null,\"failed\":false}"))) == r#""repository_unavailable""#
+    assert am_test_opt(automations_verify_head_value(am_test_doc("{\"head\":\"abc\",\"failed\":true}"))) == r#""repository_unavailable""#
+    assert am_test_opt(automations_verify_head_value(am_test_doc("{\"head\":\"abc\",\"failed\":false}"))) == "null"
+
+    assert am_test_bool(automations_review_scope_ready_value(am_test_doc("{\"scope\":${scope}}"))) == "true"
+    assert am_test_bool(automations_review_scope_ready_value(am_test_doc("{\"scope\":${null_scope}}"))) == "false"
+    assert am_test_bool(automations_review_binding_matches_value(am_test_doc("{\"scope\":${scope},\"binding\":{\"bindingID\":\"binding-1\"}}"))) == "true"
+    assert am_test_bool(automations_review_binding_matches_value(am_test_doc("{\"scope\":${scope},\"binding\":null}"))) == "false"
+    assert am_test_bool(automations_review_binding_matches_value(am_test_doc("{\"scope\":${scope},\"binding\":{\"bindingID\":\"binding-2\"}}"))) == "false"
+}
+
+test "automations rule fence and manual run validation match strict schemas" {
+    let valid = "{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":1}"
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str(valid))) ==
+        "{\"ok\":true,\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":1}"
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":1,\"extra\":true}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":0}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":1.5}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":100000000000000000000}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"not-a-uuid\",\"expectedRevision\":1}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"00000000-0000-0000-0000-000000000000\",\"expectedRevision\":1}"))) ==
+        r#"{"ok":true,"expectedRuleID":"00000000-0000-0000-0000-000000000000","expectedRevision":1}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF\",\"expectedRevision\":1}"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("{\"expectedRuleID\":\"FFFFFFFF-FFFF-4FFF-AFFF-FFFFFFFFFFFF\",\"expectedRevision\":1}"))) ==
+        r#"{"ok":true,"expectedRuleID":"FFFFFFFF-FFFF-4FFF-AFFF-FFFFFFFFFFFF","expectedRevision":1}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("null"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_rule_fence_value(std.bytes.of_str("[]"))) ==
+        r#"{"ok":false,"expectedRuleID":"","expectedRevision":0}"#
+
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str("{\"requestID\":\"${am_test_id()}\"}"))) ==
+        "{\"ok\":true,\"requestID\":\"${am_test_id()}\",\"hasExpectedRule\":false,\"expectedRuleID\":\"\",\"expectedRevision\":0}"
+    let fenced = "{\"expectedRuleID\":\"${am_test_id2()}\",\"expectedRevision\":3,\"requestID\":\"${am_test_id()}\"}"
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str(fenced))) ==
+        "{\"ok\":true,\"requestID\":\"${am_test_id()}\",\"hasExpectedRule\":true,\"expectedRuleID\":\"${am_test_id2()}\",\"expectedRevision\":3}"
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str("{\"requestID\":\"bad\"}"))) ==
+        r#"{"ok":false,"requestID":"","hasExpectedRule":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str("{\"requestID\":\"${am_test_id()}\",\"expectedRuleID\":\"${am_test_id2()}\"}"))) ==
+        r#"{"ok":false,"requestID":"","hasExpectedRule":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str("{\"requestID\":\"${am_test_id()}\",\"expectedRuleID\":\"${am_test_id2()}\",\"expectedRevision\":3,\"extra\":1}"))) ==
+        r#"{"ok":false,"requestID":"","hasExpectedRule":false,"expectedRuleID":"","expectedRevision":0}"#
+    assert am_test_enc(automations_parse_run_value(std.bytes.of_str("null"))) ==
+        r#"{"ok":false,"requestID":"","hasExpectedRule":false,"expectedRuleID":"","expectedRevision":0}"#
+}
+
+test "automations rule matching, stale schedule and save fences preserve order" {
+    assert am_test_bool(automations_matches_rule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"expected\":{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":2}}"))) == "true"
+    assert am_test_bool(automations_matches_rule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"expected\":{\"expectedRuleID\":\"${am_test_id2()}\",\"expectedRevision\":2}}"))) == "false"
+    assert am_test_bool(automations_matches_rule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"expected\":{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":3}}"))) == "false"
+    assert am_test_bool(automations_rule_enabled_value(am_test_doc("{\"rule\":${am_test_rule(true)}}"))) == "true"
+    assert am_test_bool(automations_rule_enabled_value(am_test_doc("{\"rule\":${am_test_rule(false)}}"))) == "false"
+
+    let v2 = "{\"schemaVersion\":2,\"ruleID\":\"${am_test_id()}\",\"revision\":2,\"effectiveAt\":0,\"enabled\":true,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"missedRunPolicy\":\"skip\"}"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${v2},\"input\":{\"expectedRevision\":2}}"))) == "true"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${v2},\"input\":{\"cron\":\"0 9 * * *\",\"scheduleEnabled\":true,\"expectedRevision\":2}}"))) == "false"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"input\":{\"expectedRuleID\":\"${am_test_id2()}\",\"expectedRevision\":2}}"))) == "true"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"input\":{\"expectedRuleID\":null,\"expectedRevision\":2}}"))) == "true"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"input\":{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":2}}"))) == "false"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":${am_test_rule(true)},\"input\":{\"expectedRevision\":2}}"))) == "false"
+    assert am_test_bool(automations_stale_schedule_value(am_test_doc("{\"rule\":null,\"input\":{\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":2}}"))) == "true"
+
+    let scope = am_test_scope("null")
+    let input = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRevision\":2,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"enabled\":true}"
+    assert am_test_opt(automations_save_fence_value(am_test_doc("{\"input\":${input},\"currentScope\":${scope},\"prior\":{\"rule\":${am_test_rule(true)},\"scope\":${scope}}}"))) == "null"
+    assert am_test_opt(automations_save_fence_value(am_test_doc("{\"input\":${input},\"currentScope\":${am_test_scope("\"b\"")},\"prior\":null}"))) ==
+        r#"{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The active workspace scope changed.\"}"}"#
+    assert am_test_opt(automations_save_fence_value(am_test_doc("{\"input\":${input},\"currentScope\":${scope},\"prior\":{\"rule\":${v2},\"scope\":${scope}}}"))) ==
+        r#"{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The automation changed. Refresh before trying again.\"}"}"#
+    let stale_revision = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRevision\":3,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"enabled\":true}"
+    assert am_test_opt(automations_save_fence_value(am_test_doc("{\"input\":${stale_revision},\"currentScope\":${scope},\"prior\":{\"rule\":${am_test_rule(true)},\"scope\":${scope}}}"))) ==
+        r#"{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The automation revision is stale.\"}"}"#
+    let no_prior_null_revision = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRevision\":null,\"task\":\"Check\",\"localTime\":\"09:00\",\"timeZone\":\"UTC\",\"enabled\":true}"
+    assert am_test_opt(automations_save_fence_value(am_test_doc("{\"input\":${no_prior_null_revision},\"currentScope\":${scope},\"prior\":null}"))) == "null"
+
+    assert am_test_bool(automations_save_removed_gate_value(am_test_doc("{\"removed\":true}"))) == "true"
+    assert am_test_bool(automations_save_removed_gate_value(am_test_doc("{\"removed\":false}"))) == "false"
+    assert am_test_bool(automations_save_removed_gate_value(am_test_doc("{\"removed\":null}"))) == "false"
+    assert am_test_opt(automations_save_effects_value(am_test_doc("{\"rule\":${am_test_rule(true)}}"))) == r#"{"arm":true,"cancel":false}"#
+    assert am_test_opt(automations_save_effects_value(am_test_doc("{\"rule\":${am_test_rule(false)}}"))) == r#"{"arm":false,"cancel":true}"#
+}
+
+test "automations slack opt-in, destination errors and stored-preparation ordering" {
+    let opt_in = "{\"slackDelivery\":true,\"expectedSlackDestinationURL\":\"https://x\"}"
+    let opt_out = "{\"slackDelivery\":false,\"expectedSlackDestinationURL\":\"https://x\"}"
+    let missing_url = "{\"slackDelivery\":true}"
+    assert am_test_bool(automations_slack_opt_in_value(am_test_doc("{\"input\":${opt_in}}"))) == "true"
+    assert am_test_bool(automations_slack_opt_in_value(am_test_doc("{\"input\":${opt_out}}"))) == "false"
+    assert am_test_opt(automations_saved_destination_value(am_test_doc("{\"input\":${opt_out},\"configuredPresent\":true,\"configuredURL\":\"https://x\"}"))) ==
+        r#"{"action":"none","reply":null}"#
+    assert am_test_opt(automations_saved_destination_value(am_test_doc("{\"input\":${opt_in},\"configuredPresent\":false,\"configuredURL\":\"\"}"))) ==
+        r#"{"action":"error","reply":{"status":404,"cacheControl":"no-store","body":"{\"error\":\"Slack delivery is not configured for this workspace.\"}"}}"#
+    assert am_test_opt(automations_saved_destination_value(am_test_doc("{\"input\":${opt_in},\"configuredPresent\":true,\"configuredURL\":\"https://y\"}"))) ==
+        r#"{"action":"error","reply":{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The Slack destination changed. Refresh and try again.\"}"}}"#
+    assert am_test_opt(automations_saved_destination_value(am_test_doc("{\"input\":${missing_url},\"configuredPresent\":true,\"configuredURL\":\"https://x\"}"))) ==
+        r#"{"action":"error","reply":{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The Slack destination changed. Refresh and try again.\"}"}}"#
+    assert am_test_opt(automations_saved_destination_value(am_test_doc("{\"input\":${opt_in},\"configuredPresent\":true,\"configuredURL\":\"https://x\"}"))) ==
+        r#"{"action":"ok","reply":null}"#
+
+    let scope = am_test_scope("null")
+    let rule = am_test_rule(true)
+    let prior = "{\"rule\":${rule},\"scope\":${am_test_scope("\"b\"")},\"processedThrough\":\"2026-01-01\",\"webhook\":{\"owner\":\"o\"}}"
+    let prepared = am_test_opt(automations_prepare_stored_value(am_test_doc(
+        "{\"currentScope\":${scope},\"prior\":${prior},\"rule\":${rule},\"slackDestination\":{\"url\":\"https://x\"}}")))
+    assert prepared ==
+        "{\"rule\":${rule},\"scope\":${scope},\"processedThrough\":\"2026-01-01\",\"slackDestination\":{\"url\":\"https://x\"},\"runs\":[]}"
+    let prior_same = "{\"rule\":${rule},\"scope\":${scope},\"processedThrough\":\"\",\"webhook\":{\"owner\":\"o\"}}"
+    let with_webhook = am_test_opt(automations_prepare_stored_value(am_test_doc(
+        "{\"currentScope\":${scope},\"prior\":${prior_same},\"rule\":${rule},\"slackDestination\":null}")))
+    assert with_webhook ==
+        "{\"rule\":${rule},\"scope\":${scope},\"webhook\":{\"owner\":\"o\"},\"runs\":[]}"
+    assert am_test_opt(automations_prepare_stored_value(am_test_doc(
+        "{\"currentScope\":${scope},\"prior\":null,\"rule\":${rule},\"slackDestination\":null}"))) ==
+        "{\"rule\":${rule},\"scope\":${scope},\"runs\":[]}"
+}
+
+test "automations public run projection, manual replay and prior-run bounding" {
+    let full = "{\"runID\":\"r1\",\"requestID\":\"req\",\"deliveryText\":\"secret\",\"deliveryAttempts\":2,\"trigger\":\"webhook\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":5,\"webhookDuplicates\":2,\"webhookLastDuplicateAt\":9,\"status\":\"queued\",\"turnID\":\"t1\",\"reason\":\"ok\",\"slackDelivery\":\"pending\",\"slackDeliveryReason\":\"r\"}"
+    assert am_test_opt(automations_public_run_value(am_test_doc("{\"run\":${full}}"))) ==
+        "{\"runID\":\"r1\",\"trigger\":\"webhook\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":5,\"webhookDuplicates\":2,\"webhookLastDuplicateAt\":9,\"status\":\"queued\",\"turnID\":\"t1\",\"reason\":\"ok\",\"slackDelivery\":\"pending\",\"slackDeliveryReason\":\"r\"}"
+    let minimal = "{\"runID\":\"r2\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":1,\"localDate\":null,\"dueAt\":null,\"at\":0,\"webhookDuplicates\":0,\"status\":\"blocked\",\"turnID\":\"\",\"reason\":\"\",\"slackDelivery\":\"\",\"slackDeliveryReason\":\"\"}"
+    assert am_test_opt(automations_public_run_value(am_test_doc("{\"run\":${minimal}}"))) ==
+        "{\"runID\":\"r2\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":1,\"localDate\":null,\"dueAt\":null,\"at\":0,\"status\":\"blocked\"}"
+    let no_last = "{\"runID\":\"r3\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":1,\"localDate\":null,\"dueAt\":null,\"at\":0,\"webhookDuplicates\":1,\"status\":\"queued\"}"
+    assert am_test_opt(automations_public_run_value(am_test_doc("{\"run\":${no_last}}"))) ==
+        "{\"runID\":\"r3\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":1,\"localDate\":null,\"dueAt\":null,\"at\":0,\"webhookDuplicates\":1,\"status\":\"queued\"}"
+
+    let runs = "[${am_test_run("r1", 1, ",\"trigger\":\"manual\",\"requestID\":\"req-a\"")},${am_test_run("r2", 2, ",\"trigger\":\"manual\",\"requestID\":\"req-b\"")},${am_test_run("r3", 3, ",\"trigger\":\"manual\",\"requestID\":\"req-a\",\"trigger\":\"webhook\"")}]"
+    let stored_text = am_test_stored_json(runs, "null")
+    assert am_test_opt(automations_manual_replay_value(am_test_doc("{\"stored\":${stored_text},\"requestID\":\"req-a\"}"))) ==
+        "{\"runID\":\"r1\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":1,\"status\":\"queued\"}"
+    assert am_test_opt(automations_manual_replay_value(am_test_doc("{\"stored\":${stored_text},\"requestID\":\"missing\"}"))) == "null"
+    let prior_runs = am_test_opt(automations_prior_runs_value(am_test_doc(
+        "{\"previous\":{\"rule\":${am_test_rule(true)},\"scope\":${am_test_scope("null")},\"slackDestination\":{\"url\":\"https://x\"},\"runs\":[${am_test_run("p1", 1, ",\"slackDelivery\":\"pending\"")}]},\"stored\":{\"rule\":${am_test_rule(true)},\"scope\":${am_test_scope("null")},\"slackDestination\":{\"url\":\"https://x\"},\"runs\":[]}}")))
+    assert prior_runs == "[${am_test_run("p1", 1, ",\"slackDelivery\":\"pending\"")}]"
+    let prior_blocked = am_test_opt(automations_prior_runs_value(am_test_doc(
+        "{\"previous\":{\"rule\":${am_test_rule(true)},\"scope\":${am_test_scope("null")},\"slackDestination\":{\"url\":\"https://x\"},\"runs\":[${am_test_run("p1", 1, ",\"slackDelivery\":\"pending\"")}]},\"stored\":{\"rule\":${am_test_rule(true)},\"scope\":${am_test_scope("null")},\"slackDestination\":{\"url\":\"https://y\"},\"runs\":[]}}")))
+    assert prior_blocked == "[${am_test_run("p1", 1, ",\"slackDelivery\":\"blocked\",\"slackDeliveryReason\":\"scope_changed\"")}]"
+}
+
+test "automations live receipts, bounded history boundary and stranded delivery repair" {
+    let live_pending = am_test_run("r1", 1, ",\"slackDelivery\":\"pending\"")
+    let live_active = am_test_run("r2", 2, "")
+    let live_state = am_test_run("r3", 3, ",\"turnID\":\"t3\"")
+    let terminal = am_test_run("r4", 4, ",\"turnID\":\"t4\"")
+    let missing_state = am_test_run("r5", 5, ",\"turnID\":\"t5\"")
+    let runs = "[${live_pending},${live_active},${live_state},${terminal},${missing_state}]"
+    let input = "{\"runs\":${runs},\"activeRunIDs\":[\"r2\"],\"states\":[[\"t3\",\"running\"],[\"t4\",\"completed\"],[\"t5\",null]]}"
+    assert am_test_opt(automations_live_receipts_value(am_test_doc(input))) ==
+        "[${live_pending},${live_active},${live_state}]"
+    assert am_test_bool(automations_bounded_needs_live_value(am_test_doc("{\"runs\":${runs}}"))) == "false"
+    let two_hundred = "["
+    for i in 0..200 {
+        if i > 0 { two_hundred.push(",") }
+        two_hundred.push(am_test_run("id-${i}", 0, ""))
+    }
+    two_hundred.push("]")
+    assert am_test_bool(automations_bounded_needs_live_value(am_test_doc("{\"runs\":${two_hundred}}"))) == "false"
+    let two_hundred_one = "["
+    for i in 0..201 {
+        if i > 0 { two_hundred_one.push(",") }
+        two_hundred_one.push(am_test_run("id-${i}", i.to_i64(), ""))
+    }
+    two_hundred_one.push("]")
+    assert am_test_bool(automations_bounded_needs_live_value(am_test_doc("{\"runs\":${two_hundred_one}}"))) == "true"
+    let live = "[${live_pending}]"
+    let bounded = am_test_opt(automations_bounded_runs_value(am_test_doc("{\"runs\":${two_hundred_one},\"live\":${live}}")))
+    assert bounded.len() > 0
+    assert !bounded.contains("\"runID\":\"id-0\"")
+    assert bounded.contains("\"runID\":\"id-1\"")
+    assert bounded.contains("\"runID\":\"id-200\"")
+    assert bounded.contains("\"runID\":\"r1\"")
+
+    let no_dest = am_test_stored_json(runs, "null")
+    let with_dest = am_test_stored_json(runs, "{\"url\":\"https://x\"}")
+    let stranded_runs = "[${live_pending},${terminal}]"
+    let stranded = am_test_stored_json(stranded_runs, "null")
+    assert am_test_bool(automations_delivery_enabled_value(am_test_doc("{\"stored\":${stranded}}"))) == "false"
+    assert am_test_bool(automations_delivery_enabled_value(am_test_doc("{\"stored\":${with_dest}}"))) == "true"
+    assert am_test_opt(automations_delivery_state_plan_value(am_test_doc("{\"stored\":${stranded}}"))) ==
+        "{\"changed\":true,\"runs\":[{\"runID\":\"r1\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":1,\"status\":\"queued\",\"slackDelivery\":\"blocked\",\"slackDeliveryReason\":\"scope_changed\"},{\"runID\":\"r4\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":4,\"status\":\"queued\",\"turnID\":\"t4\"}]}"
+    assert am_test_opt(automations_delivery_state_plan_value(am_test_doc("{\"stored\":${with_dest}}"))) ==
+        "{\"changed\":false,\"runs\":[${live_pending},${live_active},${live_state},${terminal},${missing_state}]}"
+    assert am_test_opt(automations_delivery_state_plan_value(am_test_doc("{\"stored\":null}"))) == r#"{"changed":false,"runs":[]}"#
+    assert am_test_opt(automations_pending_receipts_value(am_test_doc("{\"stored\":${with_dest}}"))) == "[${live_pending}]"
+    assert am_test_bool(automations_has_pending_delivery_value(am_test_doc("{\"stored\":${with_dest}}"))) == "true"
+    assert am_test_bool(automations_has_pending_delivery_value(am_test_doc("{\"stored\":${no_dest}}"))) == "true"
+    assert am_test_bool(automations_has_pending_delivery_value(am_test_doc("{\"stored\":${am_test_stored_json("[@{live_active}]", "null")}"))) == "false"
+    assert am_test_bool(automations_delivery_full_value(am_test_doc("{\"stored\":${am_test_stored_json("[]", "null")}}"))) == "false"
+}
+
+test "automations receipt builders preserve field order, reason mapping and pending delivery" {
+    let scope = am_test_scope("null")
+    let dest = "{\"url\":\"https://x\"}"
+    let base = "{\"rule\":${am_test_rule(true)},\"scope\":${scope},\"slackDestination\":${dest}}"
+    let base_no_dest = "{\"rule\":${am_test_rule(true)},\"scope\":${scope}}"
+    let blocked_full = am_test_opt(automations_explicit_blocked_receipt_value(am_test_doc(
+        "{\"stored\":${base},\"runID\":\"r1\",\"requestID\":\"req\",\"at\":5,\"trigger\":\"manual\",\"reason\":\"queue_full\",\"applyPending\":false}")))
+    assert blocked_full ==
+        "{\"runID\":\"r1\",\"requestID\":\"req\",\"at\":5,\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"status\":\"blocked\",\"reason\":\"queue_full\"}"
+    let blocked_scope = am_test_opt(automations_explicit_blocked_receipt_value(am_test_doc(
+        "{\"stored\":${base},\"runID\":\"r1\",\"requestID\":\"req\",\"at\":5,\"trigger\":\"manual\",\"reason\":\"scope_changed\",\"applyPending\":true}")))
+    assert blocked_scope ==
+        "{\"runID\":\"r1\",\"requestID\":\"req\",\"at\":5,\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"status\":\"blocked\",\"reason\":\"scope_changed\",\"slackDelivery\":\"pending\"}"
+    assert am_test_bool(automations_receipt_pending_value(am_test_doc("{\"receipt\":${blocked_scope}}"))) == "true"
+    assert am_test_bool(automations_receipt_pending_value(am_test_doc("{\"receipt\":${blocked_full}}"))) == "false"
+
+    let scheduled = am_test_opt(automations_scheduled_receipt_value(am_test_doc(
+        "{\"stored\":${base},\"runID\":\"r2\",\"localDate\":\"2026-01-01\",\"dueAt\":100,\"at\":101,\"status\":\"skipped\",\"reason\":\"missed\"}")))
+    assert scheduled ==
+        "{\"runID\":\"r2\",\"trigger\":\"scheduled\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":\"2026-01-01\",\"dueAt\":100,\"status\":\"skipped\",\"reason\":\"missed\",\"at\":101,\"slackDelivery\":\"pending\"}"
+    let occurrence_full = am_test_opt(automations_occurrence_blocked_full_value(am_test_doc(
+        "{\"stored\":${base},\"runID\":\"r3\",\"occurrence\":{\"localDate\":\"2026-01-01\",\"dueAt\":100,\"disposition\":\"due\"},\"at\":101}")))
+    assert occurrence_full ==
+        "{\"runID\":\"r3\",\"trigger\":\"scheduled\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":\"2026-01-01\",\"dueAt\":100,\"at\":101,\"status\":\"blocked\",\"reason\":\"queue_full\"}"
+
+    let turn = "{\"id\":\"turn-default\"}"
+    let kinds: [str; 5] = ["queue_full", "admission_in_progress", "unavailable", "conflict", "expired"]
+    for kind in kinds {
+        let reason = if kind == "conflict" { "idempotency_conflict" } else if kind == "expired" { "idempotency_expired" } else { kind }
+        let input = "{\"stored\":${base_no_dest},\"outcome\":{\"kind\":\"${kind}\"},\"turn\":${turn},\"runID\":\"r4\",\"requestID\":\"req\",\"trigger\":\"manual\",\"localDate\":null,\"dueAt\":null,\"at\":5}"
+        let receipt = am_test_opt(automations_admission_receipt_value(am_test_doc(input)))
+        assert receipt ==
+            "{\"runID\":\"r4\",\"requestID\":\"req\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"status\":\"blocked\",\"reason\":\"${reason}\",\"at\":5}"
+    }
+    let enqueued = am_test_opt(automations_admission_receipt_value(am_test_doc(
+        "{\"stored\":${base},\"outcome\":{\"kind\":\"enqueued\",\"turn\":{\"id\":\"turn-outcome\"}},\"turn\":${turn},\"runID\":\"r5\",\"requestID\":\"\",\"trigger\":\"webhook\",\"localDate\":null,\"dueAt\":null,\"at\":5}")))
+    assert enqueued ==
+        "{\"runID\":\"r5\",\"trigger\":\"webhook\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"status\":\"queued\",\"turnID\":\"turn-outcome\",\"at\":5,\"slackDelivery\":\"pending\"}"
+    let replayed = am_test_opt(automations_admission_receipt_value(am_test_doc(
+        "{\"stored\":${base_no_dest},\"outcome\":{\"kind\":\"replayed\",\"turn\":{\"id\":\"turn-replay\"}},\"turn\":${turn},\"runID\":\"r6\",\"requestID\":null,\"trigger\":\"scheduled\",\"localDate\":\"2026-01-01\",\"dueAt\":100,\"at\":101}")))
+    assert replayed ==
+        "{\"runID\":\"r6\",\"trigger\":\"scheduled\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":\"2026-01-01\",\"dueAt\":100,\"status\":\"queued\",\"turnID\":\"turn-replay\",\"at\":101}"
+    let enqueued_fallback = am_test_opt(automations_admission_receipt_value(am_test_doc(
+        "{\"stored\":${base_no_dest},\"outcome\":{\"kind\":\"enqueued\"},\"turn\":${turn},\"runID\":\"r7\",\"requestID\":null,\"trigger\":\"manual\",\"localDate\":null,\"dueAt\":null,\"at\":5}")))
+    assert enqueued_fallback ==
+        "{\"runID\":\"r7\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"status\":\"queued\",\"turnID\":\"turn-default\",\"at\":5}"
+
+    let owner_webhook = "{\"stored\":{\"rule\":${am_test_rule(true)},\"scope\":${scope},\"webhook\":{\"owner\":\"owner-hash\"}},\"trigger\":\"webhook\",\"runID\":\"r8\"}"
+    assert am_test_opt(automations_queue_owner_value(am_test_doc(owner_webhook))) ==
+        "{\"runID\":\"r8\",\"scope\":${scope},\"webhookOwner\":\"owner-hash\"}"
+    let owner_missing = "{\"stored\":{\"rule\":${am_test_rule(true)},\"scope\":${scope}},\"trigger\":\"webhook\",\"runID\":\"r8\"}"
+    assert am_test_opt(automations_queue_owner_value(am_test_doc(owner_missing))) ==
+        "{\"runID\":\"r8\",\"scope\":${scope},\"webhookOwner\":\"\"}"
+    let owner_manual = "{\"stored\":{\"rule\":${am_test_rule(true)},\"scope\":${scope}},\"trigger\":\"manual\",\"runID\":\"r8\"}"
+    assert am_test_opt(automations_queue_owner_value(am_test_doc(owner_manual))) ==
+        "{\"runID\":\"r8\",\"scope\":${scope}}"
+}
+
+test "automations occurrence decisions, next occurrences, wake gates and arm plans" {
+    let rule = am_test_rule(true)
+    let scope = am_test_scope("null")
+    let stored = am_test_stored_json("[]", "null")
+    assert am_test_opt(automations_occurrence_decision_value(am_test_doc("{\"stored\":${stored},\"scope\":${am_test_scope("\"changed\"")},\"occurrence\":{\"disposition\":\"missed\"}}"))) ==
+        r#""blocked_scope""#
+    assert am_test_opt(automations_occurrence_decision_value(am_test_doc("{\"stored\":${stored},\"scope\":${scope},\"occurrence\":{\"disposition\":\"missed\"}}"))) ==
+        r#""skipped_missed""#
+    assert am_test_opt(automations_occurrence_decision_value(am_test_doc("{\"stored\":${stored},\"scope\":${scope},\"occurrence\":{\"disposition\":\"catch-up\"}}"))) ==
+        r#""enqueue""#
+    assert am_test_opt(automations_explicit_gate_value(am_test_doc("{\"stored\":${stored}}"))) == r#""check_scope""#
+    assert am_test_opt(automations_explicit_scope_gate_value(am_test_doc("{\"stored\":${stored},\"scope\":${scope}}"))) == r#""enqueue""#
+    assert am_test_opt(automations_explicit_scope_gate_value(am_test_doc("{\"stored\":${stored},\"scope\":null}"))) == r#""blocked_scope""#
+
+    assert am_test_opt(automations_next_occurrence_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":{\"localDate\":\"2026-01-01\",\"dueAt\":10,\"disposition\":\"catch-up\"},\"next\":{\"localDate\":\"2026-01-02\",\"dueAt\":20}}}"))) ==
+        r#"{"localDate":"2026-01-01","dueAt":10,"disposition":"catch-up"}"#
+    assert am_test_opt(automations_next_occurrence_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":null,\"next\":{\"localDate\":\"2026-01-02\",\"dueAt\":20}}}"))) ==
+        r#"{"localDate":"2026-01-02","dueAt":20,"disposition":"scheduled"}"#
+    assert am_test_opt(automations_next_occurrence_value(am_test_doc("{\"rule\":${am_test_rule(false)},\"plan\":{\"due\":null,\"next\":{\"localDate\":\"2026-01-02\",\"dueAt\":20}}}"))) == "null"
+    assert am_test_opt(automations_next_occurrence_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":null,\"next\":null}}"))) == "null"
+
+    assert am_test_opt(automations_next_wake_project_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":{\"dueAt\":10},\"next\":{\"dueAt\":20}}}"))) ==
+        "{\"at\":10,\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}"
+    assert am_test_opt(automations_next_wake_project_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":null,\"next\":{\"dueAt\":20}}}"))) ==
+        "{\"at\":20,\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}"
+    assert am_test_opt(automations_next_wake_project_value(am_test_doc("{\"rule\":${rule},\"plan\":{\"due\":{\"dueAt\":null},\"next\":{\"dueAt\":null}}}"))) == "null"
+
+    let wake = "{\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}"
+    assert am_test_opt(automations_wake_gate_value(am_test_doc("{\"stored\":${stored},\"wake\":${wake}}"))) == r#""plan""#
+    assert am_test_opt(automations_wake_gate_value(am_test_doc("{\"stored\":${stored},\"wake\":{\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":3}}"))) == r#""arm""#
+    let disabled_stored = am_test_stored_json("[]", "null").replace(am_test_rule(true), am_test_rule(false))
+    assert am_test_opt(automations_wake_gate_value(am_test_doc("{\"stored\":${disabled_stored},\"wake\":${wake}}"))) == r#""cancel""#
+    assert am_test_opt(automations_wake_gate_value(am_test_doc("{\"stored\":null,\"wake\":${wake}}"))) == r#""none""#
+    assert am_test_opt(automations_wake_gate_value(am_test_doc("{\"stored\":${stored},\"wake\":{}}"))) == r#""arm""#
+
+    assert am_test_opt(automations_arm_plan_value(am_test_doc("{\"rule\":${rule},\"at\":0,\"plan\":{\"due\":{\"dueAt\":10},\"next\":{\"dueAt\":20}}}"))) ==
+        "{\"action\":\"schedule\",\"at\":0,\"fence\":{\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}}"
+    assert am_test_opt(automations_arm_plan_value(am_test_doc("{\"rule\":${rule},\"at\":null,\"plan\":{\"due\":{\"dueAt\":10},\"next\":{\"dueAt\":20}}}"))) ==
+        "{\"action\":\"schedule\",\"at\":10,\"fence\":{\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}}"
+    assert am_test_opt(automations_arm_plan_value(am_test_doc("{\"rule\":${rule},\"at\":null,\"plan\":{\"due\":null,\"next\":{\"dueAt\":20}}}"))) ==
+        "{\"action\":\"schedule\",\"at\":20,\"fence\":{\"automationRuleID\":\"${am_test_id()}\",\"automationRevision\":2}}"
+    assert am_test_opt(automations_arm_plan_value(am_test_doc("{\"rule\":${rule},\"at\":null,\"plan\":{\"due\":null,\"next\":null}}"))) ==
+        r#"{"action":"cancel","at":0,"fence":null}"#
+}
+
+test "automations delivery readiness, destination verification and pending-run fences" {
+    assert am_test_opt(automations_ready_gate_value(am_test_doc("{\"run\":{\"status\":\"queued\",\"deliveryText\":\"body\"}}"))) ==
+        r#"{"action":"ready","hasText":true,"text":"body","turnID":""}"#
+    assert am_test_opt(automations_ready_gate_value(am_test_doc("{\"run\":{\"status\":\"blocked\",\"turnID\":\"t1\"}}"))) ==
+        r#"{"action":"ready","hasText":false,"text":"","turnID":""}"#
+    assert am_test_opt(automations_ready_gate_value(am_test_doc("{\"run\":{\"status\":\"queued\",\"turnID\":\"t1\"}}"))) ==
+        r#"{"action":"check_outcome","hasText":false,"text":"","turnID":"t1"}"#
+    assert am_test_opt(automations_ready_gate_value(am_test_doc("{\"run\":{\"status\":\"queued\"}}"))) ==
+        r#"{"action":"ready","hasText":false,"text":"","turnID":""}"#
+    assert am_test_opt(automations_outcome_gate_value(am_test_doc("{\"hasOutcome\":true,\"outcome\":\"active\",\"hasTurnID\":true}"))) ==
+        r#"{"ready":false,"delayMs":30000}"#
+    assert am_test_opt(automations_outcome_gate_value(am_test_doc("{\"hasOutcome\":false,\"outcome\":null,\"hasTurnID\":true}"))) ==
+        r#"{"ready":false,"delayMs":30000}"#
+    assert am_test_opt(automations_outcome_gate_value(am_test_doc("{\"hasOutcome\":true,\"outcome\":\"terminal\",\"hasTurnID\":true}"))) ==
+        r#"{"ready":true,"delayMs":0}"#
+    assert am_test_opt(automations_outcome_gate_value(am_test_doc("{\"hasOutcome\":false,\"outcome\":null,\"hasTurnID\":false}"))) ==
+        r#"{"ready":true,"delayMs":0}"#
+
+    let dest = "{\"url\":\"https://x\"}"
+    let stored = am_test_stored_json("[]", "null")
+    assert am_test_bool(automations_destination_current_value(am_test_doc("{\"current\":{\"slackDestination\":{\"url\":\"https://x\"}},\"destination\":${dest}}"))) == "true"
+    assert am_test_bool(automations_destination_current_value(am_test_doc("{\"current\":{\"slackDestination\":{\"url\":\"https://y\"}},\"destination\":${dest}}"))) == "false"
+    assert am_test_bool(automations_destination_current_value(am_test_doc("{\"current\":null,\"destination\":${dest}}"))) == "false"
+    let scope = am_test_scope("null")
+    assert am_test_bool(automations_destination_configured_value(am_test_doc("{\"configuredURL\":\"https://x\",\"destination\":${dest},\"scope\":${scope},\"storedScope\":${scope}}"))) == "true"
+    assert am_test_bool(automations_destination_configured_value(am_test_doc("{\"configuredURL\":\"https://y\",\"destination\":${dest},\"scope\":${scope},\"storedScope\":${scope}}"))) == "false"
+    assert am_test_bool(automations_destination_configured_value(am_test_doc("{\"configuredURL\":\"https://x\",\"destination\":${dest},\"scope\":${scope},\"storedScope\":${am_test_scope("\"b\"")}}"))) == "false"
+    assert am_test_opt(automations_destination_result_value(am_test_doc("{\"verified\":true}"))) == r#""ok""#
+    assert am_test_opt(automations_destination_result_value(am_test_doc("{\"verified\":false}"))) == r#""slack_unverified""#
+
+    let expectation = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":2,\"expectedDestinationURL\":\"https://x\"}"
+    assert am_test_bool(automations_destination_fence_value(am_test_doc("{\"input\":${expectation},\"scope\":${scope},\"stored\":${stored},\"url\":\"https://x\"}"))) == "true"
+    assert am_test_bool(automations_destination_fence_value(am_test_doc("{\"input\":${expectation},\"scope\":${scope},\"stored\":null,\"url\":\"https://x\"}"))) == "false"
+    let wrong_url = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRuleID\":\"${am_test_id()}\",\"expectedRevision\":2,\"expectedDestinationURL\":\"https://y\"}"
+    assert am_test_bool(automations_destination_fence_value(am_test_doc("{\"input\":${wrong_url},\"scope\":${scope},\"stored\":${stored},\"url\":\"https://x\"}"))) == "false"
+    let null_rule = "{\"expectedProfileID\":\"profile-1\",\"expectedBindingID\":null,\"expectedRuleID\":null,\"expectedRevision\":null,\"expectedDestinationURL\":\"https://x\"}"
+    assert am_test_bool(automations_destination_fence_value(am_test_doc("{\"input\":${null_rule},\"scope\":${scope},\"stored\":${stored},\"url\":\"https://x\"}"))) == "false"
+    assert am_test_bool(automations_destination_fence_value(am_test_doc("{\"input\":${null_rule},\"scope\":${scope},\"stored\":null,\"url\":\"https://x\"}"))) == "true"
+
+    let before = "{\"target\":{\"teamID\":\"T1\"},\"token\":\"tok\",\"botUserID\":\"UBOT\"}"
+    let after = "{\"target\":{\"teamID\":\"T1\"},\"token\":\"tok\",\"botUserID\":\"UBOT\"}"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${before},\"after\":${after}}"))) == "true"
+    let other_team = "{\"target\":{\"teamID\":\"T2\"},\"token\":\"tok\",\"botUserID\":\"UBOT\"}"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${before},\"after\":${other_team}}"))) == "false"
+    let other_token = "{\"target\":{\"teamID\":\"T1\"},\"token\":\"tok2\",\"botUserID\":\"UBOT\"}"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${before},\"after\":${other_token}}"))) == "false"
+    let other_bot = "{\"target\":{\"teamID\":\"T1\"},\"token\":\"tok\",\"botUserID\":\"U2\"}"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${before},\"after\":${other_bot}}"))) == "false"
+    let no_bot = "{\"target\":{\"teamID\":\"T1\"},\"token\":\"tok\"}"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${before},\"after\":${no_bot}}"))) == "false"
+    assert am_test_bool(automations_destination_same_value(am_test_doc("{\"before\":${no_bot},\"after\":${no_bot}}"))) == "true"
+
+    let pending = am_test_run("r1", 1, ",\"slackDelivery\":\"pending\"")
+    let pending_stored = am_test_stored_json("[${pending}]", "null")
+    assert am_test_bool(automations_run_pending_value(am_test_doc("{\"stored\":${pending_stored},\"runID\":\"r1\"}"))) == "true"
+    assert am_test_bool(automations_run_pending_value(am_test_doc("{\"stored\":${pending_stored},\"runID\":\"r2\"}"))) == "false"
+    assert am_test_bool(automations_run_pending_value(am_test_doc("{\"stored\":null,\"runID\":\"r1\"}"))) == "false"
+}
+
+test "automations run mutation plans handle gates, truncation, fields and exhaustion" {
+    assert am_test_bool(automations_note_settled_gate_value(am_test_doc("{\"turnID\":\"t1\",\"text\":\"x\"}"))) == "true"
+    assert am_test_bool(automations_note_settled_gate_value(am_test_doc("{\"turnID\":null,\"text\":\"x\"}"))) == "false"
+    assert am_test_bool(automations_note_settled_gate_value(am_test_doc("{\"turnID\":\"t1\",\"text\":\"\"}"))) == "false"
+
+    let queued = am_test_run("r1", 1, ",\"turnID\":\"t1\"")
+    let queued_pending = am_test_run("r2", 2, ",\"turnID\":\"t2\",\"slackDelivery\":\"pending\"")
+    let stored = am_test_stored_json("[${queued},${queued_pending}]", "null")
+    assert am_test_opt(automations_mark_blocked_plan_value(am_test_doc("{\"stored\":${stored},\"runID\":\"r1\",\"reason\":\"budget_denied\"}"))) ==
+        "{\"changed\":true,\"index\":0,\"run\":{\"runID\":\"r1\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":1,\"status\":\"blocked\",\"turnID\":\"t1\",\"reason\":\"budget_denied\"},\"exhausted\":false,\"scheduleDelivery\":false,\"delayMs\":0}"
+    let blocked_pending = am_test_opt(automations_mark_blocked_plan_value(am_test_doc("{\"stored\":${stored},\"runID\":\"r2\",\"reason\":\"scope_changed\"}")))
+    assert blocked_pending.contains("\"scheduleDelivery\":true")
+    assert am_test_opt(automations_mark_blocked_plan_value(am_test_doc("{\"stored\":${stored},\"runID\":\"missing\",\"reason\":\"scope_changed\"}"))) ==
+        r#"{"changed":false,"index":-1,"run":null,"exhausted":false,"scheduleDelivery":false,"delayMs":0}"#
+    let already = am_test_stored_json("[{\"runID\":\"r3\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":1,\"status\":\"blocked\"}]", "null")
+    assert am_test_opt(automations_mark_blocked_plan_value(am_test_doc("{\"stored\":${already},\"runID\":\"r3\",\"reason\":\"scope_changed\"}"))) ==
+        r#"{"changed":false,"index":-1,"run":null,"exhausted":false,"scheduleDelivery":false,"delayMs":0}"#
+
+    assert am_test_opt(automations_note_settled_plan_value(am_test_doc("{\"stored\":${stored},\"turnID\":\"t2\",\"text\":\"body\"}"))) ==
+        "{\"changed\":true,\"index\":1,\"run\":{\"runID\":\"r2\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":2,\"status\":\"queued\",\"turnID\":\"t2\",\"slackDelivery\":\"pending\",\"deliveryText\":\"body\"},\"exhausted\":false,\"scheduleDelivery\":false,\"delayMs\":0}"
+    let long_text = "x".repeat(12001)
+    let truncated = am_test_opt(automations_note_settled_plan_value(am_test_doc("{\"stored\":${stored},\"turnID\":\"t2\",\"text\":\"${long_text}\"}")))
+    assert truncated.contains("\"deliveryText\":\"${ "x".repeat(12000) }\"")
+    assert !truncated.contains("${long_text}")
+    assert am_test_opt(automations_note_settled_plan_value(am_test_doc("{\"stored\":${stored},\"turnID\":\"t1\",\"text\":\"body\"}"))) ==
+        r#"{"changed":false,"index":-1,"run":null,"exhausted":false,"scheduleDelivery":false,"delayMs":0}"#
+
+    let delivered = am_test_opt(automations_mark_delivery_plan_value(am_test_doc("{\"stored\":${stored},\"runID\":\"r2\",\"slackDelivery\":\"blocked\",\"reason\":\"slack_unverified\"}")))
+    assert delivered.contains("\"slackDelivery\":\"blocked\",\"slackDeliveryReason\":\"slack_unverified\"")
+    let delivered_no_reason = am_test_opt(automations_mark_delivery_plan_value(am_test_doc("{\"stored\":${stored},\"runID\":\"r2\",\"slackDelivery\":\"delivered\"}")))
+    assert delivered_no_reason.contains("\"slackDelivery\":\"delivered\"")
+    assert !delivered_no_reason.contains("slackDeliveryReason")
+
+    let attempts8 = am_test_run("r8", 8, ",\"slackDelivery\":\"pending\",\"deliveryAttempts\":8")
+    assert am_test_opt(automations_delivery_failure_plan_value(am_test_doc("{\"stored\":${am_test_stored_json("[${attempts8}]", "null")},\"runID\":\"r8\"}"))) ==
+        "{\"changed\":true,\"index\":0,\"run\":{\"runID\":\"r8\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":8,\"status\":\"queued\",\"slackDelivery\":\"pending\",\"deliveryAttempts\":9},\"exhausted\":false,\"scheduleDelivery\":true,\"delayMs\":60000}"
+    let attempts9 = am_test_run("r9", 9, ",\"slackDelivery\":\"pending\",\"deliveryAttempts\":9")
+    assert am_test_opt(automations_delivery_failure_plan_value(am_test_doc("{\"stored\":${am_test_stored_json("[${attempts9}]", "null")},\"runID\":\"r9\"}"))) ==
+        "{\"changed\":true,\"index\":0,\"run\":{\"runID\":\"r9\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":9,\"status\":\"queued\",\"slackDelivery\":\"blocked\",\"deliveryAttempts\":10,\"slackDeliveryReason\":\"delivery_failed\"},\"exhausted\":true,\"scheduleDelivery\":false,\"delayMs\":60000}"
+    let pending_no_count = am_test_run("r11", 11, ",\"slackDelivery\":\"pending\"")
+    let fail_first = am_test_opt(automations_delivery_failure_plan_value(am_test_doc("{\"stored\":${am_test_stored_json("[${pending_no_count}]", "null")},\"runID\":\"r11\"}")))
+    assert fail_first.contains("\"deliveryAttempts\":1")
+}
+
+test "automations status views sort runs stably, decorate state and keep field order" {
+    let older = am_test_run("old", 1, ",\"turnID\":\"t-old\"")
+    let same_a = am_test_run("same-a", 5, "")
+    let same_b = am_test_run("same-b", 5, "")
+    let newer = am_test_run("new", 9, ",\"turnID\":\"t-new\"")
+    let runs = "[${older},${same_a},${same_b},${newer}]"
+    let stored = am_test_stored_json(runs, "{\"url\":\"https://x\"}")
+    let scope = am_test_scope("null")
+    let dest = "{\"workspaceHost\":\"h.slack.com\",\"channelID\":\"C1\",\"rootTs\":\"1.000000\",\"url\":\"https://x\"}"
+    let input = "{\"stored\":${stored},\"destination\":${dest},\"index\":false,\"nextRun\":null,\"turnStates\":[[\"t-olds\",\"running\"],[\"t-new\",\"completed\"]],\"conversationKey\":\"tenant:one:agent:a:branch:b\"}"
+    let view = am_test_opt(automations_view_status_value(am_test_doc(input)))
+    let expected = "{\"rule\":${am_test_rule(true)},\"scope\":${scope},\"nextRun\":null,\"slackDestination\":${dest},\"slackDelivery\":true,\"runs\":["
+    expected.push("{\"runID\":\"new\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":9,\"status\":\"queued\",\"turnID\":\"t-new\",\"executionState\":\"completed\",\"turnHistoryPath\":\"/workspace/?conversation=tenant%3Aone%3Aagent%3Aa%3Abranch%3Ab&turn=t-new\"},")
+    expected.push("{\"runID\":\"same-a\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":5,\"status\":\"queued\"},")
+    expected.push("{\"runID\":\"same-b\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":5,\"status\":\"queued\"},")
+    expected.push("{\"runID\":\"old\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":1,\"status\":\"queued\",\"turnID\":\"t-old\",\"executionState\":\"unknown\"}]}")
+    assert view == expected
+    let index_view = am_test_opt(automations_view_status_value(am_test_doc("{\"stored\":${stored},\"destination\":null,\"index\":true,\"nextRun\":null,\"turnStates\":[],\"conversationKey\":null}")))
+    assert index_view ==
+        "{\"rule\":${am_test_rule(true)},\"scope\":${scope},\"nextRun\":null,\"slackDelivery\":true,\"runs\":[{\"runID\":\"new\",\"trigger\":\"manual\",\"ruleID\":\"${am_test_id()}\",\"ruleRevision\":2,\"localDate\":null,\"dueAt\":null,\"at\":9,\"status\":\"queued\",\"turnID\":\"t-new\",\"executionState\":\"unknown\"}]}"
+    let unknown_state = am_test_opt(automations_view_status_value(am_test_doc("{\"stored\":${am_test_stored_json("[${older}]", "null")},\"destination\":null,\"index\":false,\"nextRun\":{\"localDate\":\"2026-01-01\",\"dueAt\":1},\"turnStates\":[],\"conversationKey\":\"k\"}")))
+    assert unknown_state.contains("\"executionState\":\"unknown\"")
+    assert !unknown_state.contains("turnHistoryPath")
+    assert unknown_state.contains("\"nextRun\":{\"localDate\":\"2026-01-01\",\"dueAt\":1}")
+
+    assert am_test_opt(automations_empty_view_value(am_test_doc("{\"scope\":${scope},\"destination\":null}"))) ==
+        "{\"rule\":null,\"scope\":${scope},\"nextRun\":null,\"runs\":[],\"slackDelivery\":false}"
+    assert am_test_opt(automations_empty_view_value(am_test_doc("{\"scope\":null,\"destination\":${dest}}"))) ==
+        "{\"rule\":null,\"scope\":null,\"nextRun\":null,\"runs\":[],\"slackDelivery\":false,\"slackDestination\":${dest}}"
+}
+
+test "automations reply plan envelopes match exact status and text" {
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"stale_rule\"}"))) ==
+        r#"{"status":409,"cacheControl":"no-store","body":"{\"error\":\"The automation changed. Refresh before trying again.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"invalid_settings\"}"))) ==
+        r#"{"status":400,"cacheControl":"no-store","body":"{\"error\":\"Invalid automation settings.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"invalid_manual_run\"}"))) ==
+        r#"{"status":400,"cacheControl":"no-store","body":"{\"error\":\"A UUID requestID is required.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"remove_fence\"}"))) ==
+        r#"{"status":400,"cacheControl":"no-store","body":"{\"error\":\"Choose the current schedule and revision.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"remove_busy\"}"))) ==
+        r#"{"status":409,"cacheControl":"no-store","body":"{\"error\":\"Wait for pending runs and deliveries before removing the automation.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"preview_input\"}"))) ==
+        r#"{"status":400,"cacheControl":"no-store","body":"{\"error\":\"Choose at least one day, a local time and an IANA time zone.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"preview_range\"}"))) ==
+        r#"{"status":400,"cacheControl":"no-store","body":"{\"error\":\"Check the cron expression and time zone. Choose a time that can occur.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"index_error\"}"))) ==
+        r#"{"status":503,"cacheControl":"no-store","body":"{\"error\":\"Could not read the automation.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"destination_unverified\"}"))) ==
+        r#"{"status":503,"cacheControl":"no-store","body":"{\"error\":\"Slack couldn’t verify this thread. Try again or keep delivery in Work.\"}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"removed\"}"))) ==
+        r#"{"status":200,"cacheControl":"no-store","body":"{\"ok\":true}"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"index_empty\"}"))) ==
+        r#"{"status":200,"cacheControl":"no-store","body":"null"}"#
+    assert am_test_opt(automations_reply_plan_value(am_test_doc("{\"kind\":\"unknown\"}"))) == "NONE"
+}
+
+test "automations ABI wrappers refuse malformed or invalid input and encode booleans" {
+    let out: [u8; 4096] = [0; 4096]
+    assert wasm_automations_route(std.bytes.of_str("not-json"), mut out) == -2
+    assert wasm_automations_route(std.bytes.of_str("[]"), mut out) == -2
+    assert wasm_automations_rule_enabled(std.bytes.of_str("{\"rule\":{\"enabled\":true}}"), mut out) > 0
+    assert (std.text.from_utf8_slice(out[0..4]) ?? "") == "true"
+    assert wasm_automations_parse_rule_fence(std.bytes.of_str("not-json"), mut out) == -2
+    assert wasm_automations_parse_rule_fence(std.bytes.of_str("invalid"), mut out) == -2
+    assert wasm_automations_parse_rule_fence(std.bytes.of_str("null"), mut out) > 0
+    assert wasm_automations_same_scope(std.bytes.of_str("{\"left\":null,\"right\":null}"), mut out) > 0
+    assert (std.text.from_utf8_slice(out[0..5]) ?? "") == "false"
+}
