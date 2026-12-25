@@ -20,6 +20,7 @@ import { conversationRuntimeUpgradesBackend } from "./api-conversation-runtime-u
 import { baseBackend } from "./api-base.js"
 import { budgetReservationsBackend } from "./api-budget-reservations.js"
 import { conversationTurnObservationBackend } from "./api-conversation-turn-observation.js"
+import { deliveryControlsBackend } from "./api-delivery-controls.js"
 import { grantsBackend } from "./api-grants.js"
 import { policyBackend } from "./api-policy.js"
 import { turnsBackend } from "./api-turns.js"
@@ -32,4 +33,4 @@ import { workspaceSyncBackend } from "./api-workspace-sync.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend }

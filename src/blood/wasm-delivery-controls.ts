@@ -1,0 +1,33 @@
+/** Wasm export signatures for conversation delivery-control decisions. */
+export interface DeliveryControlsWasmExports {
+  delivery_constants(input: number, length: number, out: number, outLength: number): number
+  delivery_schedule_plan(input: number, length: number, out: number, outLength: number): number
+  delivery_refusal(input: number, length: number, out: number, outLength: number): number
+  delivery_steer_text(input: number, length: number, out: number, outLength: number): number
+  delivery_steer_active(input: number, length: number, out: number, outLength: number): number
+  delivery_steer_outcome(input: number, length: number, out: number, outLength: number): number
+  delivery_stop_text(input: number, length: number, out: number, outLength: number): number
+  delivery_stop_decision(input: number, length: number, out: number, outLength: number): number
+  delivery_interrupt_target(input: number, length: number, out: number, outLength: number): number
+  delivery_interrupt_defer(input: number, length: number, out: number, outLength: number): number
+  delivery_prepare_gate(input: number, length: number, out: number, outLength: number): number
+  delivery_prepare_pending(input: number, length: number, out: number, outLength: number): number
+  delivery_prepare_mark(input: number, length: number, out: number, outLength: number): number
+  delivery_queue_plan(input: number, length: number, out: number, outLength: number): number
+  delivery_queue_entry(input: number, length: number, out: number, outLength: number): number
+  delivery_queue_outcome(input: number, length: number, out: number, outLength: number): number
+  delivery_queue_write_check(input: number, length: number, out: number, outLength: number): number
+  delivery_stop_queue_result(input: number, length: number, out: number, outLength: number): number
+  delivery_intent_waiting(input: number, length: number, out: number, outLength: number): number
+  delivery_interrupt_outcome(input: number, length: number, out: number, outLength: number): number
+  delivery_record_intent(input: number, length: number, out: number, outLength: number): number
+  delivery_interrupt_response(input: number, length: number, out: number, outLength: number): number
+  delivery_interrupt_unavailable(input: number, length: number, out: number, outLength: number): number
+  delivery_cancel_decision(input: number, length: number, out: number, outLength: number): number
+  delivery_cancel_removed(input: number, length: number, out: number, outLength: number): number
+  delivery_cancel_removed_head(input: number, length: number, out: number, outLength: number): number
+  delivery_cancel_unavailable(input: number, length: number, out: number, outLength: number): number
+  delivery_cancel_stop_result(input: number, length: number, out: number, outLength: number): number
+  delivery_claim_deferred(input: number, length: number, out: number, outLength: number): number
+  delivery_stop_message(input: number, length: number, out: number, outLength: number): number
+}

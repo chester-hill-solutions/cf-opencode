@@ -9,6 +9,7 @@ import type { AccountingCutoverWasmExports } from "./wasm-accounting-cutover.js"
 import type { BudgetReservationWasmExports } from "./wasm-budget-reservations.js"
 import type { ConversationTurnObservationWasmExports } from "./wasm-conversation-turn-observation.js"
 import type { ConversationRuntimeUpgradesWasmExports } from "./wasm-conversation-runtime-upgrades.js"
+import type { DeliveryControlsWasmExports } from "./wasm-delivery-controls.js"
 
 export class BloodRefusalError extends Error {
   constructor(readonly code: number) {
@@ -17,7 +18,7 @@ export class BloodRefusalError extends Error {
   }
 }
 
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void

@@ -1,0 +1,609 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/delivery_controls.blood.
+
+priv fn dct_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { delivery_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "schedule" { delivery_schedule_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "refusal" { delivery_refusal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "steerText" { delivery_steer_text_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "steerActive" { delivery_steer_active_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "steerOutcome" { delivery_steer_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopText" { delivery_stop_text_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopDecision" { delivery_stop_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "interruptTarget" { delivery_interrupt_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "interruptDefer" { delivery_interrupt_defer_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prepareGate" { delivery_prepare_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "preparePending" { delivery_prepare_pending_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prepareMark" { delivery_prepare_mark_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queuePlan" { delivery_queue_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueEntry" { delivery_queue_entry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueOutcome" { delivery_queue_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueWriteCheck" { delivery_queue_write_check_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopQueueResult" { delivery_stop_queue_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "intentWaiting" { delivery_intent_waiting_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "interruptOutcome" { delivery_interrupt_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "recordIntent" { delivery_record_intent_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "interruptResponse" { delivery_interrupt_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "interruptUnavailable" { delivery_interrupt_unavailable_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancelDecision" { delivery_cancel_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancelRemoved" { delivery_cancel_removed_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancelRemovedHead" { delivery_cancel_removed_head_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancelUnavailable" { delivery_cancel_unavailable_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cancelStopResult" { delivery_cancel_stop_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimDeferred" { delivery_claim_deferred_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stopMessage" { delivery_stop_message_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn dct_target() -> str {
+    r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+}
+
+priv fn dct_intent(status: str) -> str {
+    "{\"turnID\":\"t1\",\"sessionID\":\"s1\",\"runStartedAt\":100,\"reservationID\":\"r1\",\"requestedAt\":500,\"status\":\"${status}\"}"
+}
+
+priv fn dct_active(extra: str) -> str {
+    "{\"phase\":\"running\",\"sessionID\":\"s1\",\"runStartedAt\":100,\"budgetReservation\":{\"reservationID\":\"r1\",\"date\":\"2026-11-14\",\"dispatched\":true}${extra}}"
+}
+
+test "delivery_constants and malformed wrappers" {
+    assert dct_out("constants", r#"{}"#) == r#"{"intentKey":"interruptIntent","queueRetryMs":5000}"#
+    assert dct_out("constants", r#"{"unused":true}"#) == r#"{"intentKey":"interruptIntent","queueRetryMs":5000}"#
+    assert dct_out("constants", "{") == "REFUSED:-2"
+    assert dct_out("constants", "[]") == "REFUSED:-2"
+    assert dct_out("schedule", "{") == "REFUSED:-2"
+    assert dct_out("steerText", r#"{}"#) == "REFUSED:-2"
+    assert dct_out("stopMessage", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_schedule_plan orders observe and admission wake payloads with timing" {
+    let active = r#"{"phase":"running","sessionID":"s1","budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":true},"queue":[{"id":"q1","nextAttemptAt":5000},{"id":"q2","nextAttemptAt":9000}]}"#
+    assert dct_out("schedule", "{\"state\":${active},\"delay\":1000,\"now\":1000}") ==
+        r#"{"jobs":[{"kind":"turn:observe","at":2000,"payload":{"reservationID":"r1","reservationDate":"2026-11-14","sessionID":"s1","reason":"manual-interrupt"}},{"kind":"admission:retry","at":5000,"payload":{"queueID":"q1","reason":"manual-follow-up"}}]}"#
+    // Settling is active; absent reservation fields are omitted; a null or
+    // missing nextAttemptAt retries at the sooner observation delay.
+    let settling = r#"{"phase":"settling","sessionID":"s2","queue":[{"id":"q1","nextAttemptAt":null}]}"#
+    assert dct_out("schedule", "{\"state\":${settling},\"delay\":1000,\"now\":1000}") ==
+        r#"{"jobs":[{"kind":"turn:observe","at":2000,"payload":{"sessionID":"s2","reason":"manual-interrupt"}},{"kind":"admission:retry","at":2000,"payload":{"queueID":"q1","reason":"manual-follow-up"}}]}"#
+    let missing_next = r#"{"phase":"idle","queue":[{"id":"q2"}]}"#
+    assert dct_out("schedule", "{\"state\":${missing_next},\"delay\":25,\"now\":100}") ==
+        r#"{"jobs":[{"kind":"admission:retry","at":125,"payload":{"queueID":"q2","reason":"manual-follow-up"}}]}"#
+    // Running without a truthy sessionID is not active.
+    let no_session = r#"{"phase":"running","sessionID":"","queue":[{"id":"q3","nextAttemptAt":10}]}"#
+    assert dct_out("schedule", "{\"state\":${no_session},\"delay\":10,\"now\":5}") ==
+        r#"{"jobs":[{"kind":"admission:retry","at":15,"payload":{"queueID":"q3","reason":"manual-follow-up"}}]}"#
+    // Negative nextAttemptAt still waits for the observation delay.
+    let negative = r#"{"phase":"running","sessionID":"s1","queue":[{"id":"q4","nextAttemptAt":-100}]}"#
+    assert dct_out("schedule", "{\"state\":${negative},\"delay\":10,\"now\":5}") ==
+        r#"{"jobs":[{"kind":"turn:observe","at":15,"payload":{"sessionID":"s1","reason":"manual-interrupt"}},{"kind":"admission:retry","at":15,"payload":{"queueID":"q4","reason":"manual-follow-up"}}]}"#
+    // A falsy queue head (null) schedules nothing; an empty queue schedules nothing.
+    let falsy_head = r#"{"phase":"idle","queue":[null]}"#
+    assert dct_out("schedule", "{\"state\":${falsy_head},\"delay\":10,\"now\":5}") == r#"{"jobs":[]}"#
+    let empty = r#"{"phase":"idle","queue":[]}"#
+    assert dct_out("schedule", "{\"state\":${empty},\"delay\":10,\"now\":5}") == r#"{"jobs":[]}"#
+    // An active reservation without fields still emits only sessionID and reason.
+    let bare = r#"{"phase":"running","sessionID":"s9","budgetReservation":{}}"#
+    assert dct_out("schedule", "{\"state\":${bare},\"delay\":1,\"now\":2}") ==
+        r#"{"jobs":[{"kind":"turn:observe","at":3,"payload":{"sessionID":"s9","reason":"manual-interrupt"}}]}"#
+    assert dct_out("schedule", r#"{"state":{},"delay":1}"#) == "REFUSED:-2"
+    assert dct_out("schedule", r#"{"delay":1,"now":2}"#) == "REFUSED:-2"
+    assert dct_out("schedule", r#"{"state":null,"delay":1,"now":2}"#) == "REFUSED:-2"
+}
+
+test "delivery_steer_text trims and refuses empty guidance" {
+    assert dct_out("steerText", r#"{"text":"  be concise  "}"#) == r#"{"proceed":true,"guidance":"be concise"}"#
+    assert dct_out("steerText", r#"{"text":"\t\n "}"#) ==
+        r#"{"proceed":false,"result":{"ok":false,"status":400,"error":"steer_text_required","delivery":"steer"}}"#
+    assert dct_out("steerText", r#"{"text":""}"#) ==
+        r#"{"proceed":false,"result":{"ok":false,"status":400,"error":"steer_text_required","delivery":"steer"}}"#
+    assert dct_out("steerText", r#"{"text":5}"#) == "REFUSED:-2"
+}
+
+test "delivery_refusal maps stages and delivery labels in exact field order" {
+    assert dct_out("refusal", r#"{"delivery":"steer","stage":"unavailable","flagged":true}"#) ==
+        r#"{"ok":false,"status":503,"error":"conversation_unavailable","delivery":"steer"}"#
+    assert dct_out("refusal", r#"{"delivery":"steer","stage":"admitting","flagged":true}"#) ==
+        r#"{"ok":false,"status":409,"error":"admission_in_progress","delivery":"steer"}"#
+    assert dct_out("refusal", r#"{"delivery":"interrupt","stage":"unavailable","flagged":true}"#) ==
+        r#"{"ok":false,"status":503,"error":"conversation_unavailable","delivery":"interrupt"}"#
+    assert dct_out("refusal", r#"{"delivery":"interrupt","stage":"admitting","flagged":true}"#) ==
+        r#"{"ok":false,"status":409,"error":"admission_in_progress","delivery":"interrupt"}"#
+    assert dct_out("refusal", r#"{"delivery":"interrupt","stage":"admitting","flagged":false}"#) == "null"
+    assert dct_out("refusal", r#"{"delivery":"other","stage":"admitting","flagged":true}"#) == "REFUSED:-2"
+    assert dct_out("refusal", r#"{"delivery":"steer","stage":"other","flagged":true}"#) == "REFUSED:-2"
+    assert dct_out("refusal", r#"{"delivery":"steer","stage":"admitting"}"#) == "REFUSED:-2"
+}
+
+test "delivery_steer_active requires running, sessionID and strictly dispatched hold" {
+    assert dct_out("steerActive", "{\"state\":${dct_active("")}}") == r#"{"proceed":true,"sessionID":"s1"}"#
+    let settling = r#"{"phase":"settling","sessionID":"s1","budgetReservation":{"dispatched":true}}"#
+    let failed = r#"{"proceed":false,"result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"steer"}}"#
+    assert dct_out("steerActive", "{\"state\":${settling}}") == failed
+    let idle = r#"{"phase":"idle","sessionID":"s1","budgetReservation":{"dispatched":true}}"#
+    assert dct_out("steerActive", "{\"state\":${idle}}") == failed
+    let no_session = r#"{"phase":"running","budgetReservation":{"dispatched":true}}"#
+    assert dct_out("steerActive", "{\"state\":${no_session}}") == failed
+    let empty_session = r#"{"phase":"running","sessionID":"","budgetReservation":{"dispatched":true}}"#
+    assert dct_out("steerActive", "{\"state\":${empty_session}}") == failed
+    let undispatched = r#"{"phase":"running","sessionID":"s1","budgetReservation":{"dispatched":false}}"#
+    assert dct_out("steerActive", "{\"state\":${undispatched}}") == failed
+    let truthy_string = r#"{"phase":"running","sessionID":"s1","budgetReservation":{"dispatched":"true"}}"#
+    assert dct_out("steerActive", "{\"state\":${truthy_string}}") == failed
+    let numeric = r#"{"phase":"running","sessionID":"s1","budgetReservation":{"dispatched":1}}"#
+    assert dct_out("steerActive", "{\"state\":${numeric}}") == failed
+    let no_hold = r#"{"phase":"running","sessionID":"s1"}"#
+    assert dct_out("steerActive", "{\"state\":${no_hold}}") == failed
+    assert dct_out("steerActive", r#"{"state":{}}"#) == failed
+    assert dct_out("steerActive", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_steer_outcome reports acknowledged event or ambiguous failure" {
+    assert dct_out("steerOutcome", r#"{"failed":false,"sessionID":"s1"}"#) ==
+        r#"{"result":{"ok":true,"status":200,"delivery":"steer","outcome":"acknowledged","consumed":null},"event":{"type":"steered","sessionID":"s1"}}"#
+    assert dct_out("steerOutcome", r#"{"failed":true,"sessionID":"s1"}"#) ==
+        r#"{"result":{"ok":false,"status":502,"error":"steer outcome is unknown","delivery":"steer","outcome":"ambiguous"},"event":null}"#
+    assert dct_out("steerOutcome", r#"{"sessionID":"s1"}"#) == "REFUSED:-2"
+    assert dct_out("steerOutcome", r#"{"failed":false}"#) == "REFUSED:-2"
+}
+
+test "delivery_stop_text trims follow-ups and maps blanks to null" {
+    assert dct_out("stopText", r#"{"followUp":"  hi  "}"#) == r#"{"text":"hi"}"#
+    assert dct_out("stopText", r#"{"followUp":"   "}"#) == r#"{"text":null}"#
+    assert dct_out("stopText", r#"{"followUp":""}"#) == r#"{"text":null}"#
+    assert dct_out("stopText", r#"{"followUp":null}"#) == r#"{"text":null}"#
+    assert dct_out("stopText", r#"{}"#) == r#"{"text":null}"#
+    assert dct_out("stopText", r#"{"followUp":5}"#) == "REFUSED:-2"
+}
+
+test "delivery_stop_decision refuses in turnID, admitting, requireActive, phase order" {
+    let interrupt = r#"{"action":"interrupt"}"#
+    let queue = r#"{"action":"queue"}"#
+    assert dct_out("stopDecision", "{\"state\":${dct_active("")},\"options\":{}}") == interrupt
+    let settling = r#"{"phase":"settling","sessionID":"s1"}"#
+    assert dct_out("stopDecision", "{\"state\":${settling},\"options\":{}}") == interrupt
+    assert dct_out("stopDecision", r#"{"state":{"phase":"idle"},"options":{}}"#) == queue
+    assert dct_out("stopDecision", r#"{"state":{"phase":"queued"},"options":{}}"#) == queue
+    assert dct_out("stopDecision", r#"{"state":{},"options":{}}"#) == queue
+    assert dct_out("stopDecision", r#"{"state":{"phase":null},"options":{}}"#) == queue
+    assert dct_out("stopDecision", r#"{"state":{"phase":"admitting"},"options":{}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"admission_in_progress","delivery":"interrupt"}}"#
+    // A running phase without a sessionID is not active and cannot act as idle.
+    assert dct_out("stopDecision", r#"{"state":{"phase":"running"},"options":{}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{"state":{"phase":"other"},"options":{}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{"state":{"phase":"idle"},"options":{"requireActive":true}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", "{\"state\":${dct_active("")},\"options\":{\"requireActive\":true}}") == interrupt
+    // Turn targeting is checked before admitting and other refusals.
+    assert dct_out("stopDecision", r#"{"state":{"phase":"admitting","turnID":"t1"},"options":{"turnID":"t2"}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"cannot_target","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{"state":{"phase":"idle"},"options":{"turnID":"t1"}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"cannot_target","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{"state":{"phase":"admitting","turnID":"t1"},"options":{"turnID":"t1"}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"admission_in_progress","delivery":"interrupt"}}"#
+    // Empty turnID is falsy and does not target.
+    assert dct_out("stopDecision", r#"{"state":{"phase":"idle","turnID":"t1"},"options":{"turnID":""}}"#) == queue
+    // requireActive is checked after admission and before non-idle phase refusal.
+    assert dct_out("stopDecision", r#"{"state":{"phase":"admitting"},"options":{"requireActive":true}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"admission_in_progress","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{"state":{"phase":"other"},"options":{"requireActive":true}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"interrupt"}}"#
+    assert dct_out("stopDecision", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_interrupt_target normalizes timing, reservation and field order" {
+    assert dct_out("interruptTarget", "{\"state\":${dct_active(",\"turnID\":\"t1\"")},\"now\":500}") ==
+        r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+    let invalid_run = r#"{"turnID":"","sessionID":"s1","runStartedAt":-1,"budgetReservation":{"reservationID":""}}"#
+    assert dct_out("interruptTarget", "{\"state\":${invalid_run},\"now\":500.5}") ==
+        r#"{"sessionID":"s1","runStartedAt":null,"reservationID":"","requestedAt":500.5}"#
+    let string_run = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":"100","budgetReservation":{"reservationID":null}}"#
+    assert dct_out("interruptTarget", "{\"state\":${string_run},\"now\":7}") ==
+        r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":7}"#
+    let zero_run = r#"{"sessionID":"s1","runStartedAt":0}"#
+    assert dct_out("interruptTarget", "{\"state\":${zero_run},\"now\":7}") ==
+        r#"{"sessionID":"s1","runStartedAt":0,"reservationID":null,"requestedAt":7}"#
+    let no_run = r#"{"sessionID":"s1"}"#
+    assert dct_out("interruptTarget", "{\"state\":${no_run},\"now\":7}") ==
+        r#"{"sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":7}"#
+    // A null turnID is falsy and omitted; null sessionID stays null.
+    let null_turn = r#"{"turnID":null,"sessionID":null,"runStartedAt":false}"#
+    assert dct_out("interruptTarget", "{\"state\":${null_turn},\"now\":7}") ==
+        r#"{"sessionID":null,"runStartedAt":null,"reservationID":null,"requestedAt":7}"#
+    assert dct_out("interruptTarget", r#"{"state":{},"now":7}"#) == r#"{"runStartedAt":null,"reservationID":null,"requestedAt":7}"#
+    assert dct_out("interruptTarget", r#"{"state":{}}"#) == "REFUSED:-2"
+}
+
+test "delivery_interrupt_defer gates cold stops and builds exact intents" {
+    let target = dct_target()
+    assert dct_out("interruptDefer", "{\"deferred\":false,\"target\":${target},\"text\":null,\"options\":{}}") ==
+        r#"{"action":"continue","deferred":false,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${target},\"text\":null,\"options\":{}}") ==
+        r#"{"action":"continue","deferred":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"waiting_for_runtime"}}"#
+    let bare = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":5}"#
+    let refused = r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"runtime_unavailable","delivery":"interrupt"}}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${bare},\"text\":null,\"options\":{}}") == refused
+    // Any truthy turn target, reservation or non-null run time preserves the cold stop.
+    let by_turn = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":5}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${by_turn},\"text\":null,\"options\":{}}") ==
+        r#"{"action":"continue","deferred":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":5,"status":"waiting_for_runtime"}}"#
+    let by_reservation = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":5}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${by_reservation},\"text\":null,\"options\":{}}") ==
+        r#"{"action":"continue","deferred":true,"intent":{"sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":5,"status":"waiting_for_runtime"}}"#
+    let by_zero_time = r#"{"sessionID":"s1","runStartedAt":0,"reservationID":null,"requestedAt":5}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${by_zero_time},\"text\":null,\"options\":{}}") ==
+        r#"{"action":"continue","deferred":true,"intent":{"sessionID":"s1","runStartedAt":0,"reservationID":null,"requestedAt":5,"status":"waiting_for_runtime"}}"#
+    // Empty reservation text is falsy and cannot defer.
+    let empty_reservation = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":"","requestedAt":5}"#
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${empty_reservation},\"text\":null,\"options\":{}}") == refused
+    // Follow-up text or an explicit turn option prevents deferral.
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${target},\"text\":\"hi\",\"options\":{}}") == refused
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${target},\"text\":null,\"options\":{\"turnID\":\"t1\"}}") == refused
+    assert dct_out("interruptDefer", "{\"deferred\":true,\"target\":${target},\"text\":\"\",\"options\":{}}") ==
+        r#"{"action":"continue","deferred":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"waiting_for_runtime"}}"#
+    // Immediate stops ignore canDefer.
+    assert dct_out("interruptDefer", "{\"deferred\":false,\"target\":${bare},\"text\":\"hi\",\"options\":{\"turnID\":\"x\"}}") ==
+        r#"{"action":"continue","deferred":false,"intent":{"sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":5,"status":"requested"}}"#
+    assert dct_out("interruptDefer", r#"{"deferred":true,"target":null,"text":null,"options":{}}"#) == "REFUSED:-2"
+    assert dct_out("interruptDefer", "{\"target\":${target},\"text\":null,\"options\":{}}") == "REFUSED:-2"
+}
+
+test "delivery_prepare_gate checks admission then live-turn identity" {
+    let state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    let target = dct_target()
+    assert dct_out("prepareGate", "{\"state\":${state},\"target\":${target},\"admitting\":false}") == r#"{"action":"continue"}"#
+    let admitting_failure = r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"admission_in_progress","delivery":"interrupt"}}"#
+    assert dct_out("prepareGate", "{\"state\":${state},\"target\":${target},\"admitting\":true}") == admitting_failure
+    let phase_admitting = r#"{"phase":"admitting","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("prepareGate", "{\"state\":${phase_admitting},\"target\":${target},\"admitting\":false}") == admitting_failure
+    let changed = r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"active turn changed; retry status","delivery":"interrupt"}}"#
+    let wrong_turn = r#"{"phase":"running","turnID":"t2","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("prepareGate", "{\"state\":${wrong_turn},\"target\":${target},\"admitting\":false}") == changed
+    let wrong_session = r#"{"phase":"running","turnID":"t1","sessionID":"s2","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("prepareGate", "{\"state\":${wrong_session},\"target\":${target},\"admitting\":false}") == changed
+    let wrong_run = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":101,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("prepareGate", "{\"state\":${wrong_run},\"target\":${target},\"admitting\":false}") == changed
+    let wrong_reservation = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r2"}}"#
+    assert dct_out("prepareGate", "{\"state\":${wrong_reservation},\"target\":${target},\"admitting\":false}") == changed
+    // Null turnID is not equal to the absent target turnID (strict undefined).
+    let null_turn = r#"{"phase":"running","turnID":null,"sessionID":"s1","runStartedAt":null,"budgetReservation":{"reservationID":null}}"#
+    let bare_target = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":null,"requestedAt":5}"#
+    assert dct_out("prepareGate", "{\"state\":${null_turn},\"target\":${bare_target},\"admitting\":false}") == changed
+    let absent_turn = r#"{"phase":"running","sessionID":"s1"}"#
+    assert dct_out("prepareGate", "{\"state\":${absent_turn},\"target\":${bare_target},\"admitting\":false}") == r#"{"action":"continue"}"#
+    let invalid_run_state = r#"{"phase":"running","sessionID":"s1","runStartedAt":-1,"budgetReservation":{"reservationID":null}}"#
+    let zero_target = r#"{"sessionID":"s1","runStartedAt":0,"reservationID":null,"requestedAt":5}"#
+    assert dct_out("prepareGate", "{\"state\":${invalid_run_state},\"target\":${zero_target},\"admitting\":false}") == changed
+    let idle_state = r#"{"phase":"idle","sessionID":"s1","runStartedAt":null,"budgetReservation":{"reservationID":null}}"#
+    assert dct_out("prepareGate", "{\"state\":${idle_state},\"target\":${bare_target},\"admitting\":false}") == changed
+    assert dct_out("prepareGate", "{\"state\":${state},\"target\":${target}}") == "REFUSED:-2"
+}
+
+test "delivery_prepare_pending fences same-turn intents only" {
+    let target = dct_target()
+    let pending = r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"interrupt_pending","delivery":"interrupt"}}"#
+    assert dct_out("preparePending", "{\"existing\":null,\"target\":${target}}") == r#"{"action":"continue"}"#
+    assert dct_out("preparePending", "{\"target\":${target}}") == r#"{"action":"continue"}"#
+    assert dct_out("preparePending", "{\"existing\":false,\"target\":${target}}") == r#"{"action":"continue"}"#
+    assert dct_out("preparePending", "{\"existing\":${dct_intent("requested")},\"target\":${target}}") == pending
+    assert dct_out("preparePending", "{\"existing\":${dct_intent("ambiguous")},\"target\":${target}}") == pending
+    let no_turn = r#"{"sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    assert dct_out("preparePending", "{\"existing\":${no_turn},\"target\":${target}}") == pending
+    let other_turn = r#"{"turnID":"t2","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    assert dct_out("preparePending", "{\"existing\":${other_turn},\"target\":${target}}") == r#"{"action":"continue"}"#
+    let null_turn = r#"{"turnID":null,"sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    let absent_turn_target = r#"{"sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":5}"#
+    assert dct_out("preparePending", "{\"existing\":${null_turn},\"target\":${absent_turn_target}}") == r#"{"action":"continue"}"#
+    let wrong_session = r#"{"turnID":"t1","sessionID":"s2","runStartedAt":100,"reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    assert dct_out("preparePending", "{\"existing\":${wrong_session},\"target\":${target}}") == r#"{"action":"continue"}"#
+    let null_run = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    let null_run_target = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":5}"#
+    assert dct_out("preparePending", "{\"existing\":${null_run},\"target\":${null_run_target}}") == pending
+    assert dct_out("preparePending", "{\"existing\":${null_run},\"target\":${target}}") == r#"{"action":"continue"}"#
+    let absent_run = r#"{"turnID":"t1","sessionID":"s1","reservationID":"r1","requestedAt":1,"status":"requested"}"#
+    assert dct_out("preparePending", "{\"existing\":${absent_run},\"target\":${null_run_target}}") == pending
+    let wrong_reservation = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r2","requestedAt":1,"status":"requested"}"#
+    assert dct_out("preparePending", "{\"existing\":${wrong_reservation},\"target\":${target}}") == r#"{"action":"continue"}"#
+    let absent_reservation = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"requestedAt":1,"status":"requested"}"#
+    let null_reservation_target = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":null,"requestedAt":5}"#
+    assert dct_out("preparePending", "{\"existing\":${absent_reservation},\"target\":${null_reservation_target}}") == pending
+    assert dct_out("preparePending", r#"{"existing":{},"target":null}"#) == "REFUSED:-2"
+}
+
+test "delivery_queue_plan clears, enqueues and refuses full queues with exact fields" {
+    let cleared_queued = r#"{"state":{"phase":"queued","queue":[{"id":"q1"}]},"text":null,"options":{},"active":false,"queueLimit":4}"#
+    assert dct_out("queuePlan", cleared_queued) == r#"{"kind":"cleared","patchIdle":true}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{"id":"q1"}]},"text":null,"options":{},"active":false,"queueLimit":4}"#) ==
+        r#"{"kind":"cleared","patchIdle":false}"#
+    assert dct_out("queuePlan", r#"{"state":{},"text":null,"options":{},"active":false,"queueLimit":4}"#) ==
+        r#"{"kind":"cleared","patchIdle":false}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"queued"},"text":null,"options":{},"active":true,"queueLimit":4}"#) ==
+        r#"{"kind":"cleared","patchIdle":false}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"queued"},"text":"","options":{},"active":false,"queueLimit":4}"#) ==
+        r#"{"kind":"cleared","patchIdle":true}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[]},"text":"  kept  ","options":{},"active":false,"queueLimit":4}"#) ==
+        r#"{"kind":"enqueue","replace":false,"limit":4,"source":"http","text":"  kept  "}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{},{},{},{}]},"text":"x","options":{},"active":false,"queueLimit":4}"#) ==
+        r#"{"kind":"full","depth":4}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"full","depth":1}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{"replaceQueue":true},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"enqueue","replace":true,"limit":1,"source":"http","text":"x"}"#
+    // replaceQueue must be strictly true.
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{"replaceQueue":"true"},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"full","depth":1}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{"slack":{"channel":"C1"}},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"enqueue","replace":true,"limit":1,"source":"slack","text":"x"}"#
+    // A present null slack still forces replace but is falsy for source.
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{"slack":null},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"enqueue","replace":true,"limit":1,"source":"http","text":"x"}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{"slack":{}},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"enqueue","replace":true,"limit":1,"source":"slack","text":"x"}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle","queue":[{}]},"text":"x","options":{},"active":false,"queueLimit":1.5}"#) ==
+        r#"{"kind":"enqueue","replace":false,"limit":1.5,"source":"http","text":"x"}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle"},"text":"x","options":{},"active":false,"queueLimit":1}"#) ==
+        r#"{"kind":"enqueue","replace":false,"limit":1,"source":"http","text":"x"}"#
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle"},"text":"x","options":{},"active":false}"#) == "REFUSED:-2"
+    assert dct_out("queuePlan", r#"{"state":{"phase":"idle"},"text":5,"options":{},"active":false,"queueLimit":1}"#) == "REFUSED:-2"
+    assert dct_out("queuePlan", r#"{"state":null,"text":null,"options":{},"active":false,"queueLimit":1}"#) == "REFUSED:-2"
+}
+
+test "delivery_queue_entry builds FIFO entries with optional fields and retry timing" {
+    let plan = r#"{"kind":"enqueue","replace":true,"limit":4,"source":"slack","text":"hi"}"#
+    assert dct_out("queueEntry", "{\"plan\":${plan},\"options\":{\"idempotencyKey\":\"k1\",\"slack\":{\"channel\":\"C1\",\"replyTs\":\"9\"}},\"id\":\"e1\",\"turnID\":\"t1\",\"enqueuedAt\":100,\"now\":200}") ==
+        r#"{"id":"e1","enqueuedAt":100,"turnID":"t1","source":"slack","text":"hi","idempotencyKey":"k1","slack":{"channel":"C1","replyTs":"9"},"attempts":0,"nextAttemptAt":5200}"#
+    assert dct_out("queueEntry", "{\"plan\":${plan},\"options\":{},\"id\":\"e1\",\"turnID\":\"t1\",\"enqueuedAt\":100,\"now\":200}") ==
+        r#"{"id":"e1","enqueuedAt":100,"turnID":"t1","source":"slack","text":"hi","attempts":0,"nextAttemptAt":5200}"#
+    // Falsy optional values are omitted.
+    assert dct_out("queueEntry", "{\"plan\":${plan},\"options\":{\"idempotencyKey\":\"\",\"slack\":null},\"id\":\"e1\",\"turnID\":\"t1\",\"enqueuedAt\":100,\"now\":200}") ==
+        r#"{"id":"e1","enqueuedAt":100,"turnID":"t1","source":"slack","text":"hi","attempts":0,"nextAttemptAt":5200}"#
+    assert dct_out("queueEntry", "{\"plan\":${plan},\"options\":{\"idempotencyKey\":false,\"slack\":{}},\"id\":\"e1\",\"turnID\":\"t1\",\"enqueuedAt\":100,\"now\":200}") ==
+        r#"{"id":"e1","enqueuedAt":100,"turnID":"t1","source":"slack","text":"hi","slack":{},"attempts":0,"nextAttemptAt":5200}"#
+    assert dct_out("queueEntry", "{\"plan\":{\"kind\":\"enqueue\",\"source\":\"http\",\"text\":\"x\"},\"options\":{},\"id\":\"e2\",\"turnID\":\"t2\",\"enqueuedAt\":0,\"now\":0}") ==
+        r#"{"id":"e2","enqueuedAt":0,"turnID":"t2","source":"http","text":"x","attempts":0,"nextAttemptAt":5000}"#
+    assert dct_out("queueEntry", r#"{"plan":null,"options":{},"id":"e","turnID":"t","enqueuedAt":0,"now":0}"#) == "REFUSED:-2"
+    assert dct_out("queueEntry", "{\"plan\":${plan},\"options\":{},\"turnID\":\"t1\",\"enqueuedAt\":100,\"now\":200}") == "REFUSED:-2"
+}
+
+test "delivery_queue_outcome classifies enqueue results" {
+    assert dct_out("queueOutcome", r#"{"result":{"kind":"enqueued","id":"q1","position":2,"depth":3,"limit":4}}"#) ==
+        r#"{"kind":"queued","queue":{"id":"q1","position":2,"depth":3}}"#
+    assert dct_out("queueOutcome", r#"{"result":{"kind":"queue_full","depth":4,"limit":4}}"#) ==
+        r#"{"kind":"full","depth":4}"#
+    assert dct_out("queueOutcome", r#"{"result":{"kind":"admission_in_progress","depth":1,"limit":1}}"#) ==
+        r#"{"kind":"full","depth":1}"#
+    assert dct_out("queueOutcome", r#"{"result":{"kind":"enqueued","position":1,"depth":1}}"#) == "REFUSED:-2"
+    assert dct_out("queueOutcome", r#"{"result":{"kind":"queue_full"}}"#) == "REFUSED:-2"
+    assert dct_out("queueOutcome", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_queue_write_check and stop queue results shape status and queue" {
+    assert dct_out("queueWriteCheck", r#"{"queueWrite":{"kind":"full","depth":2}}"#) ==
+        r#"{"ok":false,"result":{"ok":false,"status":429,"error":"queue_full","delivery":"interrupt"}}"#
+    assert dct_out("queueWriteCheck", r#"{"queueWrite":{"kind":"queued","queue":{"id":"q1","position":1,"depth":1}}}"#) == r#"{"ok":true}"#
+    assert dct_out("queueWriteCheck", r#"{"queueWrite":{"kind":"cleared"}}"#) == r#"{"ok":true}"#
+    assert dct_out("queueWriteCheck", r#"{"queueWrite":{"kind":"unchanged"}}"#) == r#"{"ok":true}"#
+    assert dct_out("queueWriteCheck", r#"{}"#) == "REFUSED:-2"
+    assert dct_out("stopQueueResult", r#"{"queueWrite":{"kind":"queued","queue":{"id":"q1","position":1,"depth":2}}}"#) ==
+        r#"{"ok":true,"status":202,"delivery":"interrupt","stopRequested":false,"queue":{"id":"q1","position":1,"depth":2}}"#
+    assert dct_out("stopQueueResult", r#"{"queueWrite":{"kind":"cleared"}}"#) ==
+        r#"{"ok":true,"status":200,"delivery":"interrupt","stopRequested":false}"#
+    assert dct_out("stopQueueResult", r#"{"queueWrite":{"kind":"unchanged"}}"#) ==
+        r#"{"ok":true,"status":200,"delivery":"interrupt","stopRequested":false}"#
+    assert dct_out("stopQueueResult", r#"{"queueWrite":{"kind":"queued"}}"#) == "REFUSED:-2"
+    assert dct_out("stopQueueResult", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_prepare_mark refuses only a present target turn that was not marked" {
+    assert dct_out("prepareMark", r#"{"marked":false,"options":{}}"#) == r#"{"action":"continue"}"#
+    assert dct_out("prepareMark", r#"{"marked":false,"options":{"turnID":""}}"#) == r#"{"action":"continue"}"#
+    assert dct_out("prepareMark", r#"{"marked":true,"options":{"turnID":"t1"}}"#) == r#"{"action":"continue"}"#
+    assert dct_out("prepareMark", r#"{"marked":false,"options":{"turnID":"t1"}}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"cannot_target","delivery":"interrupt"}}"#
+    assert dct_out("prepareMark", r#"{"options":{"turnID":"t1"}}"#) == "REFUSED:-2"
+    assert dct_out("prepareMark", r#"{"marked":"true","options":{}}"#) == "REFUSED:-2"
+}
+
+test "delivery_intent_waiting and interrupt_outcome classify futures" {
+    assert dct_out("intentWaiting", r#"{"intent":{"status":"waiting_for_runtime"}}"#) == "true"
+    assert dct_out("intentWaiting", r#"{"intent":{"status":"requested"}}"#) == "false"
+    assert dct_out("intentWaiting", r#"{"intent":{"status":"acknowledged"}}"#) == "false"
+    assert dct_out("intentWaiting", r#"{"intent":{"status":"ambiguous"}}"#) == "false"
+    assert dct_out("intentWaiting", r#"{"intent":{"status":1}}"#) == "false"
+    assert dct_out("intentWaiting", r#"{"intent":null}"#) == "false"
+    assert dct_out("intentWaiting", r#"{}"#) == "false"
+    assert dct_out("intentWaiting", "{") == "REFUSED:-2"
+    assert dct_out("interruptOutcome", r#"{"failed":false}"#) == r#"{"outcome":"acknowledged"}"#
+    assert dct_out("interruptOutcome", r#"{"failed":true}"#) == r#"{"outcome":"ambiguous"}"#
+    assert dct_out("interruptOutcome", r#"{}"#) == "REFUSED:-2"
+    assert dct_out("interruptOutcome", r#"{"failed":"false"}"#) == "REFUSED:-2"
+}
+
+test "delivery_record_intent updates only the matching fence and preserves key order" {
+    let target = dct_target()
+    let current = dct_intent("requested")
+    assert dct_out("recordIntent", "{\"current\":${current},\"target\":${target},\"status\":\"acknowledged\"}") ==
+        r#"{"write":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"acknowledged"}}"#
+    let no_status = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+    assert dct_out("recordIntent", "{\"current\":${no_status},\"target\":${target},\"status\":\"ambiguous\"}") ==
+        r#"{"write":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"ambiguous"}}"#
+    let other_requested = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":501,"status":"requested"}"#
+    assert dct_out("recordIntent", "{\"current\":${other_requested},\"target\":${target},\"status\":\"ambiguous\"}") == r#"{"write":false}"#
+    let wrong_session = r#"{"turnID":"t1","sessionID":"s2","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}"#
+    assert dct_out("recordIntent", "{\"current\":${wrong_session},\"target\":${target},\"status\":\"ambiguous\"}") == r#"{"write":false}"#
+    let wrong_turn = r#"{"turnID":"t2","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}"#
+    assert dct_out("recordIntent", "{\"current\":${wrong_turn},\"target\":${target},\"status\":\"ambiguous\"}") == r#"{"write":false}"#
+    assert dct_out("recordIntent", "{\"current\":null,\"target\":${target},\"status\":\"ambiguous\"}") == r#"{"write":false}"#
+    assert dct_out("recordIntent", "{\"current\":false,\"target\":${target},\"status\":\"ambiguous\"}") == r#"{"write":false}"#
+    // Both absent requestedAt fields compare equal (undefined === undefined).
+    let bare_target = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":null}"#
+    let bare_current = r#"{"sessionID":"s1","runStartedAt":null,"reservationID":null}"#
+    assert dct_out("recordIntent", "{\"current\":${bare_current},\"target\":${bare_target},\"status\":\"acknowledged\"}") ==
+        r#"{"write":true,"intent":{"sessionID":"s1","runStartedAt":null,"reservationID":null,"status":"acknowledged"}}"#
+    assert dct_out("recordIntent", "{\"current\":${current},\"target\":${target}}") == "REFUSED:-2"
+}
+
+test "delivery_interrupt_response preserves field order and statuses for every outcome" {
+    assert dct_out("interruptResponse", r#"{"outcome":"acknowledged","queueWrite":{"kind":"unchanged"},"turnID":null}"#) ==
+        r#"{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":true,"observedStop":null,"settled":false}"#
+    assert dct_out("interruptResponse", r#"{"outcome":"waiting_for_runtime","queueWrite":{"kind":"cleared"},"turnID":"t1"}"#) ==
+        r#"{"ok":true,"status":202,"delivery":"interrupt","outcome":"waiting_for_runtime","stopRequested":true,"turnID":"t1","observedStop":null,"settled":false}"#
+    assert dct_out("interruptResponse", r#"{"outcome":"ambiguous","queueWrite":{"kind":"queued","queue":{"id":"q1","position":1,"depth":2}},"turnID":"t1"}"#) ==
+        r#"{"ok":false,"status":502,"error":"interrupt outcome is unknown","delivery":"interrupt","outcome":"ambiguous","queue":{"id":"q1","position":1,"depth":2},"stopRequested":true,"turnID":"t1","observedStop":null,"settled":false}"#
+    assert dct_out("interruptResponse", r#"{"outcome":"acknowledged","queueWrite":{"kind":"queued","queue":{"id":"q1","position":1,"depth":1}}}"#) ==
+        r#"{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","queue":{"id":"q1","position":1,"depth":1},"stopRequested":true,"observedStop":null,"settled":false}"#
+    assert dct_out("interruptResponse", r#"{"outcome":"unknown","queueWrite":{"kind":"unchanged"}}"#) == "REFUSED:-2"
+    assert dct_out("interruptResponse", r#"{"outcome":"acknowledged"}"#) == "REFUSED:-2"
+    assert dct_out("interruptResponse", r#"{"outcome":"acknowledged","queueWrite":{"kind":"queued"}}"#) == "REFUSED:-2"
+    assert dct_out("interruptUnavailable", r#"{}"#) ==
+        r#"{"ok":false,"status":503,"error":"conversation_unavailable","delivery":"interrupt"}"#
+    assert dct_out("interruptUnavailable", "{") == "REFUSED:-2"
+}
+
+test "delivery_cancel_decision classifies unknown, terminal, waiting and active turns" {
+    assert dct_out("cancelDecision", r#"{"turn":null}"#) ==
+        r#"{"action":"respond","result":{"ok":false,"status":404,"error":"unknown_turn"}}"#
+    assert dct_out("cancelDecision", r#"{}"#) ==
+        r#"{"action":"respond","result":{"ok":false,"status":404,"error":"unknown_turn"}}"#
+    for terminal in ["completed", "failed", "cancelled"] {
+        let input = "{\"turn\":{\"id\":\"t1\",\"state\":\"${terminal}\"}}"
+        assert dct_out("cancelDecision", input) ==
+            r#"{"action":"respond","result":{"ok":false,"status":409,"error":"already_terminal"}}"#
+    }
+    assert dct_out("cancelDecision", r#"{"turn":{"id":"t1","state":"queued"}}"#) == r#"{"action":"queued"}"#
+    assert dct_out("cancelDecision", r#"{"turn":{"id":"t1","state":"running"}}"#) == r#"{"action":"stop"}"#
+    assert dct_out("cancelDecision", r#"{"turn":{"id":"t1","state":"accepted"}}"#) == r#"{"action":"stop"}"#
+    assert dct_out("cancelDecision", r#"{"turn":{"id":"t1"}}"#) == r#"{"action":"stop"}"#
+    assert dct_out("cancelDecision", r#"{"turn":{"id":"t1","state":"completed","queueID":"q1"}}"#) ==
+        r#"{"action":"respond","result":{"ok":false,"status":409,"error":"already_terminal"}}"#
+}
+
+test "delivery_cancel_removed and removed_head classify waiting-turn removal" {
+    assert dct_out("cancelRemoved", r#"{"removed":"not_queued"}"#) ==
+        r#"{"action":"refuse","result":{"ok":false,"status":409,"error":"cannot_target"}}"#
+    assert dct_out("cancelRemoved", r#"{"removed":"removed_head"}"#) == r#"{"action":"removed_head"}"#
+    assert dct_out("cancelRemoved", r#"{"removed":"removed"}"#) ==
+        r#"{"action":"response","result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemoved", r#"{"removed":"other"}"#) ==
+        r#"{"action":"response","result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemoved", r#"{}"#) == "REFUSED:-2"
+    assert dct_out("cancelRemovedHead", r#"{"state":{"queue":[{"id":"q2"}]}}"#) ==
+        r#"{"schedule":true,"result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemovedHead", r#"{"state":{"queue":[]}}"#) ==
+        r#"{"schedule":false,"result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemovedHead", r#"{"state":{}}"#) ==
+        r#"{"schedule":false,"result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemovedHead", r#"{"state":{"queue":null}}"#) ==
+        r#"{"schedule":false,"result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemovedHead", r#"{"state":{"queue":"ab"}}"#) ==
+        r#"{"schedule":true,"result":{"ok":true,"queuedCleared":true}}"#
+    assert dct_out("cancelRemovedHead", r#"{}"#) == "REFUSED:-2"
+    assert dct_out("cancelUnavailable", r#"{}"#) ==
+        r#"{"ok":false,"status":503,"error":"conversation_unavailable"}"#
+    assert dct_out("cancelUnavailable", "{") == "REFUSED:-2"
+}
+
+test "delivery_cancel_stop_result maps active stop results to cancellation replies" {
+    assert dct_out("cancelStopResult", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":true}}"#) ==
+        r#"{"ok":true,"queuedCleared":false}"#
+    assert dct_out("cancelStopResult", r#"{"result":{"ok":false,"status":429,"error":"queue_full","delivery":"interrupt"}}"#) ==
+        r#"{"ok":false,"status":429,"error":"queue_full"}"#
+    assert dct_out("cancelStopResult", r#"{"result":{"ok":false,"status":502,"error":"interrupt outcome is unknown","delivery":"interrupt","outcome":"ambiguous"}}"#) ==
+        r#"{"ok":false,"status":502,"error":"interrupt outcome is unknown"}"#
+    // Truthy ok follows JavaScript truthiness.
+    assert dct_out("cancelStopResult", r#"{"result":{"ok":"yes","status":200}}"#) ==
+        r#"{"ok":true,"queuedCleared":false}"#
+    assert dct_out("cancelStopResult", r#"{"result":{"ok":false,"status":409}}"#) ==
+        r#"{"ok":false,"status":409}"#
+    assert dct_out("cancelStopResult", r#"{"result":null}"#) == "REFUSED:-2"
+    assert dct_out("cancelStopResult", r#"{}"#) == "REFUSED:-2"
+}
+
+test "delivery_claim_deferred fences waiting intents to the same live turn" {
+    let state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    let current = dct_intent("waiting_for_runtime")
+    let deferred = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${deferred}}") ==
+        r#"{"claim":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}}"#
+    let false_result = r#"{"claim":false}"#
+    assert dct_out("claimDeferred", "{\"current\":null,\"state\":${state},\"deferred\":${deferred}}") == false_result
+    assert dct_out("claimDeferred", "{\"current\":${dct_intent("requested")},\"state\":${state},\"deferred\":${deferred}}") == false_result
+    assert dct_out("claimDeferred", "{\"current\":${dct_intent("ambiguous")},\"state\":${state},\"deferred\":${deferred}}") == false_result
+    let other_time = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":501}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${other_time}}") == false_result
+    let null_time = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":null,"status":"waiting_for_runtime"}"#
+    let missing_time = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1"}"#
+    assert dct_out("claimDeferred", "{\"current\":${null_time},\"state\":${state},\"deferred\":${missing_time}}") == false_result
+    let wrong_session_deferred = r#"{"turnID":"t1","sessionID":"s2","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${wrong_session_deferred}}") == false_result
+    let wrong_run_deferred = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":101,"reservationID":"r1","requestedAt":500}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${wrong_run_deferred}}") == false_result
+    let wrong_reservation_deferred = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r2","requestedAt":500}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${wrong_reservation_deferred}}") == false_result
+    let wrong_turn_deferred = r#"{"sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":${wrong_turn_deferred}}") == false_result
+    // The state must still match the live turn fields.
+    let wrong_turn = r#"{"phase":"running","turnID":"t2","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${wrong_turn},\"deferred\":${deferred}}") == false_result
+    let wrong_session = r#"{"phase":"running","turnID":"t1","sessionID":"s2","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${wrong_session},\"deferred\":${deferred}}") == false_result
+    let wrong_run = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":101,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${wrong_run},\"deferred\":${deferred}}") == false_result
+    let wrong_reservation = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r2"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${wrong_reservation},\"deferred\":${deferred}}") == false_result
+    let idle = r#"{"phase":"idle","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${idle},\"deferred\":${deferred}}") == false_result
+    // A verified cancellation on the same turn refutes the claim.
+    let verified_state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"},"turns":[{"id":"t1","cancellation":{"verified":true}}]}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${verified_state},\"deferred\":${deferred}}") == false_result
+    let unverified_state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"},"turns":[{"id":"t1","cancellation":{"verified":false}},{"id":"t2","cancellation":{"verified":true}}]}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${unverified_state},\"deferred\":${deferred}}") ==
+        r#"{"claim":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}}"#
+    let no_turns_state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":100,"budgetReservation":{"reservationID":"r1"},"turns":null}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${no_turns_state},\"deferred\":${deferred}}") ==
+        r#"{"claim":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","requestedAt":500,"status":"requested"}}"#
+    // Both missing requestedAt fields compare equal; missing turnID skips that comparison.
+    let no_times_current = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","status":"waiting_for_runtime"}"#
+    let no_times_deferred = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1"}"#
+    assert dct_out("claimDeferred", "{\"current\":${no_times_current},\"state\":${state},\"deferred\":${no_times_deferred}}") ==
+        r#"{"claim":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":100,"reservationID":"r1","status":"requested"}}"#
+    let null_run_current = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":500,"status":"waiting_for_runtime"}"#
+    let null_run_deferred = r#"{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":500}"#
+    let null_run_state = r#"{"phase":"running","turnID":"t1","sessionID":"s1","runStartedAt":null,"budgetReservation":{"reservationID":"r1"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${null_run_current},\"state\":${null_run_state},\"deferred\":${null_run_deferred}}") ==
+        r#"{"claim":true,"intent":{"turnID":"t1","sessionID":"s1","runStartedAt":null,"reservationID":"r1","requestedAt":500,"status":"requested"}}"#
+    assert dct_out("claimDeferred", "{\"current\":${current},\"state\":${state},\"deferred\":null}") == "REFUSED:-2"
+}
+
+test "delivery_stop_message formats every stop outcome and fallback" {
+    assert dct_out("stopMessage", r#"{"result":{"ok":false,"status":409,"error":"queue_full","delivery":"interrupt"},"followUp":null}"#) ==
+        "Stop was refused: queue_full"
+    assert dct_out("stopMessage", r#"{"result":{"ok":false,"status":502,"error":"interrupt outcome is unknown","delivery":"interrupt","outcome":"ambiguous"},"followUp":"next"}"#) ==
+        "Stop outcome is unknown; the hold and follow-up are retained: interrupt outcome is unknown"
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":202,"delivery":"interrupt","outcome":"waiting_for_runtime","stopRequested":true},"followUp":null}"#) ==
+        "Stop requested. Waiting to reconnect to the runtime. Queued follow-ups stay in place until usage settles."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":true},"followUp":null}"#) ==
+        "Stop requested; runtime stop is unconfirmed. Usage settlement must finish before another turn."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":true},"followUp":"next"}"#) ==
+        "Stop requested; runtime stop is unconfirmed. Usage settlement must finish before the queued follow-up."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":true},"followUp":""}"#) ==
+        "Stop requested; runtime stop is unconfirmed. Usage settlement must finish before another turn."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","outcome":"acknowledged","stopRequested":false},"followUp":"next"}"#) ==
+        "Follow-up queued; no active turn needed interruption."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"interrupt","stopRequested":false},"followUp":null}"#) ==
+        "Queued follow-ups cleared; no active turn needed interruption."
+    assert dct_out("stopMessage", r#"{"result":{"ok":true,"status":200,"delivery":"steer","outcome":"acknowledged","consumed":null},"followUp":null}"#) ==
+        "Queued follow-ups cleared; no active turn needed interruption."
+    // Missing fields follow JavaScript truthiness and template interpolation.
+    assert dct_out("stopMessage", r#"{"result":{}}"#) == "Stop was refused: undefined"
+    assert dct_out("stopMessage", r#"{"result":{"ok":false,"error":null}}"#) == "Stop was refused: null"
+    assert dct_out("stopMessage", r#"{"result":{"ok":false,"error":5}}"#) == "Stop was refused: 5"
+    assert dct_out("stopMessage", r#"{"result":{"ok":false,"error":true}}"#) == "Stop was refused: true"
+    assert dct_out("stopMessage", r#"{"result":null}"#) == "REFUSED:-2"
+}
