@@ -33,6 +33,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
 | `src/blood/api-conversation-runtime-upgrades.ts` | Conversation runtime-upgrade pending lookup, live/resume gates, plan blockers, snapshot/plan payloads, proof gates, apply/receipt decisions, fixed error envelopes and checkpoint gate methods |
 | `src/blood/api-conversation-runtime.ts` | Conversation runtime constants, state transition plans, confirmed-stop/inactivity decisions, start/stop lifecycle plans, port/network/warm-control gates, readiness retry plans and exact error projections |
+| `src/blood/api-runtime-access.ts` | Runtime-access warm identity gate and prepared-port currency match decision methods |
 | `src/blood/api-delivery-controls.ts` | Conversation delivery-control schedule, steer, stop/interrupt, queue, cancel, deferred-claim/record and stop-message decision methods |
 | `src/blood/api-conversation-lease.ts` | Conversation-side lease constants, status, ensure/renew/maintain gates, release plans, acknowledgement and acquire/release effect decision methods |
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
@@ -125,6 +126,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-conversation-lease.ts` | Wasm export signatures for conversation lease methods |
 | `src/blood/wasm-conversation-runtime-upgrades.ts` | Wasm export signatures for conversation runtime upgrades methods |
 | `src/blood/wasm-conversation-runtime.ts` | Wasm export signatures for conversation runtime decisions |
+| `src/blood/wasm-runtime-access.ts` | Wasm export signatures for runtime-access decisions |
 | `src/blood/wasm-conversation-turn-observation.ts` | Wasm export signatures for conversation turn observation methods |
 | `src/blood/wasm-delivery-controls.ts` | Wasm export signatures for delivery controls methods |
 | `src/blood/wasm-github-review-automation.ts` | Wasm export signatures for github review automation methods |
@@ -3058,6 +3060,61 @@ test/turn-native-check.test.ts` passed 17 tests / 3 files; `bun test tests`
 passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (runtime-access identity decisions)
+
+An 8-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/runtime-access.ts` (with its sibling `runtime-gate.ts`)
+with the Blood-backed wrapper in the same Bun process using mocked
+preparation/availability/completion seams, deferred gates and port objects.
+The warm-identity matrix (ready/running/port/generation combinations),
+`useWarm` identity matrix and availability/warm/callback failure paths,
+`useReady` successful use, stale-port re-prepare gap, strict-current-ready and
+strict-current-running truthiness, captured falsy identity, changed port and
+generation, undefined-vs-empty generation, operation/availability/completion
+hook failures with gate release, shared use vs queued exclusive transitions,
+and prepare coalescing matched exactly (0 diffs across 304 compared
+outcome/field leaves, byte-identical canonical JSON).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `runtimeAccessWarmGate` (warm) | 0.801 us | `runtimeAccessWarmGate` (unavailable) | 0.817 us |
+| `runtimeAccessReadyMatch` (matched) | 1.494 us | `runtimeAccessReadyMatch` (mismatch) | 1.468 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `ConversationRuntimeAccess.warm` (ready) | 0.013 us | 0.871 us | 66.8x |
+| `ConversationRuntimeAccess.warm` (cold) | 0.010 us | 0.874 us | 86.4x |
+| `useWarm` unavailable rejection | 0.817 us | 1.810 us | 2.21x |
+
+Warm identity eligibility, the warm-borrow gate and its exact error string, and
+prepared-port currency matching across the runtime gate now run in
+`runtime_access.blood`. TypeScript retains the fair use/exclusive gate,
+promise coalescing, demand epoch and activity counters, `prepareOwned`/
+`assertAvailable`/`assertWarm`/`identity`/`onUseComplete` callbacks, port
+and network I/O, port I/O, error throwing and async orchestration. Reused
+instead of duplicating: `conversation_runtime.blood`'s
+`CR_WARM_RUNTIME_ERROR` constant and `conversation_admissions.blood`'s
+`ca_bool_json` helper, plus `abi.blood` JSON/UTF-8 helpers. The module adds no
+top-level wasm initialization. These decisions run on every warm-runtime borrow
+or stale-port retry; the ratio is the fixed JSON/wasm crossing cost and the
+absolute cost stays under 1 us for the warm gate and under 1.5 us for port
+currency matching.
+
+Verification for this wave: `bun run build:blood` produced 15,687,970 bytes
+(sha256 `b5b56f3735564198f3ccdd4620f5f2ef1374ab1257b29919ae7495eea6ea0ae5`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,216 tests (4 new); targeted
+`bun test tests/runtime-access.test.ts tests/runtime-gate.test.ts` passed 14
+tests / 2 files; `bun test tests` passed 1,406 tests / 185 files; `bun run
+typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
+build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
+left to parent integration.
 
 ### Startup and footprint
 

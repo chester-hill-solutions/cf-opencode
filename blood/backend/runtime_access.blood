@@ -1,0 +1,109 @@
+namespace aboiteau.backend
+
+// Pure runtime-access identity and lease-use policy from
+// src/conversation/runtime-access.ts.
+//
+// Warm identity eligibility, the warm-borrow unavailable gate and exact
+// error string, and prepared-port currency matching (captured vs current
+// identity across the runtime gate) live here. The fair use/exclusive gate,
+// promise coalescing, demand epoch, assertAvailable/assertWarm/prepareOwned
+// and onUseComplete callbacks, port/container I/O, streams, clocks, error
+// throwing and async orchestration stay in TypeScript. This module reuses
+// conversation_runtime.blood's CR_WARM_RUNTIME_ERROR constant and
+// conversation_admissions.blood's ca_bool_json helper instead of duplicating
+// either literal or boolean Json encoding.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   runtime_access_warm_gate
+//     {ready,running,portPresent,generationPresent} -> {ok,error}
+//   runtime_access_ready_match
+//     {capturedReady,capturedRunning,capturedPortPresent,currentReady,
+//      currentRunning,samePort,capturedGenerationPresent,capturedGeneration,
+//      currentGenerationPresent,currentGeneration} -> bool
+
+@derive(Copy, std.Json)
+pub struct RaWarmGateIn {
+    ready: bool = false
+    running: bool = false
+    portPresent: bool = false
+    generationPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct RaWarmGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct RaReadyMatchIn {
+    capturedReady: bool = false
+    capturedRunning: bool = false
+    capturedPortPresent: bool = false
+    currentReady: bool = false
+    currentRunning: bool = false
+    samePort: bool = false
+    capturedGenerationPresent: bool = false
+    capturedGeneration: str = ""
+    currentGenerationPresent: bool = false
+    currentGeneration: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Pure decisions
+
+/// A runtime is warm and borrowable only when ready, running and carrying
+/// both a port and a generation. Matches both the `warm` getter and the
+/// useWarm rejection check in the original TypeScript.
+pub fn runtime_access_warm_gate_value(input: RaWarmGateIn) -> RaWarmGateOut {
+    if input.ready && input.running && input.portPresent && input.generationPresent {
+        return RaWarmGateOut { ok: true, error: "" }
+    }
+    RaWarmGateOut { ok: false, error: CR_WARM_RUNTIME_ERROR.clone() }
+}
+
+/// A prepared port is still current only when the captured identity was
+/// ready, running and had a port; the locked recheck is strictly ready and
+/// running; the port is the same borrowed port; and generation is strictly
+/// equal with undefined and the empty string kept distinct.
+pub fn runtime_access_ready_match_value(input: RaReadyMatchIn) -> bool {
+    if !input.capturedReady || !input.capturedRunning || !input.capturedPortPresent {
+        return false
+    }
+    if !input.currentReady || !input.currentRunning || !input.samePort {
+        return false
+    }
+    if input.capturedGenerationPresent != input.currentGenerationPresent {
+        return false
+    }
+    if input.capturedGenerationPresent && input.capturedGeneration != input.currentGeneration {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn runtime_access_warm_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RaWarmGateIn = try { std.json.decode_bytes<RaWarmGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RaWarmGateOut>(runtime_access_warm_gate_value(parsed)), mut out)
+}
+
+pub fn runtime_access_ready_match_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RaReadyMatchIn = try { std.json.decode_bytes<RaReadyMatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(ca_bool_json(runtime_access_ready_match_value(parsed)), mut out)
+}
+
+@export("runtime_access_warm_gate")
+pub fn wasm_runtime_access_warm_gate(input: [u8], mut out: [u8]) -> i32 {
+    runtime_access_warm_gate_abi(input, mut out)
+}
+
+@export("runtime_access_ready_match")
+pub fn wasm_runtime_access_ready_match(input: [u8], mut out: [u8]) -> i32 {
+    runtime_access_ready_match_abi(input, mut out)
+}
