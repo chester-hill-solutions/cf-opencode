@@ -51,6 +51,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-source-checkpoint.ts` | Source-recovery constants/label tables, restore-failure record parse/build/detail/display, restore-result proof validation, short-commit and checkpoint-failure display decision methods |
 | `src/blood/api-workspace-preflight.ts` | Workspace-preflight validation envelope and report projection method |
 | `src/blood/api-workspace-preflight-route.ts` | Workspace-preflight route method/gate, control descriptor, response parse/classification, report validation plan and failure-reply decision methods |
+| `src/blood/api-provider-onboarding.ts` | Provider-onboarding credential/status/debug/route/proxy/response/failure decision methods |
 | `src/blood/api-turn-native-check.ts` | Turn-native-check identity/owner/command gates, observation/publication/start result projections and wait decisions |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
@@ -74,6 +75,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-repository-route.ts` | Wasm export signatures for workspace repository-route decision methods |
 | `src/blood/wasm-workspace-preflight.ts` | Wasm export signature for workspace-preflight validation and projection |
 | `src/blood/wasm-workspace-preflight-route.ts` | Wasm export signatures for workspace-preflight route decision methods |
+| `src/blood/wasm-provider-onboarding.ts` | Wasm export signatures for provider-onboarding decision methods |
 | `src/blood/wasm-turn-native-check.ts` | Wasm export signatures for turn-native-check decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
@@ -199,6 +201,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-sync.ts` | `workspace_sync.blood` | mode/commit/outcome guards | types |
 | `src/branch-status-document.ts` | `branch_status_document.blood` | HTTPS origin allowlist decision (template substitution stays in TS) | static HTML template and `URL.origin` extraction |
 | `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
+| `src/conversation/provider-onboarding.ts` | `provider_onboarding.blood` (reusing `onboarding.blood` `has_connected_provider_value`, `provider_catalog_cache.blood` credential value.type parsing, `conversation_admissions.blood` ordered-object helpers and `abi.blood` JSON/UTF helpers) | credential/status request gates and exact 403/405/503 envelopes, active static-key credential ordering/filtering, provider connection status result, debug empty gate and session/location/model + integrations/connections/provider/model field-order projection (extras stripped, optional variant/nullish type/truthiness rules), onboarding route UTF-16 prefix slicing/catalogue detection/settings-restart gate, proxy request/response descriptors (URL, control port 4001, 120 s timeout, body mode, state-checkpoint 2xx pause and header deletion order), failure reply envelopes | store/DO reads, OpenCode/provider/GitHub network I/O, SDK `makeClient`/`portFetch`, `Request` body streaming, `Response`/header construction, `AbortSignal` timeouts, warm/ready access orchestration, clocks, error message extraction and classes, async methods |
 | `src/objective-evidence.ts` | `objective_evidence.blood` | graph validation (identifiers, closed values, limits), active receipt selection, contradiction/unknown propagation, deterministic shortest cause paths, report assembly | types only |
 | `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
 | `src/settings.ts` | `settings.blood`, `settings_defaults.blood` | settings model validation, normalization, limits and default permission lists (permission counts/lengths, default poll interval, four-key env projection) | stored-settings types |
@@ -407,19 +410,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13858077 bytes -> blood/backend/aboiteau_backend.wasm (sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1068 executed=24 passed=1068 failed=0 skipped=0 refused=0 cached=1044` (exit 0)
+- `bun run build:blood` — `built 14038841 bytes -> blood/backend/aboiteau_backend.wasm (sha256 7abdc9ad3088c37c0c3c7ad56e3e3b85cfe51ec730d2256a845d52b51f1bf69c)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1083 executed=7 passed=1083 failed=0 skipped=0 refused=0 cached=1076` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted workspace-preflight/control-preflight/blood-backend suites (`bun test tests/workspace-preflight.test.ts tests/workspace-preflight-cli.test.ts tests/control-preflight.test.ts tests/blood-backend.test.ts`) — 32 pass, 0 fail, 269 expect() calls, 4 files in 11.67 s (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 108.52 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted provider-onboarding/onboarding/diagnostics/restart suites (`bun test tests/onboarding.test.ts` — 4 pass, 0 fail, 22 expect() calls, 1 file; `bunx vitest run test/onboarding-compression.test.ts test/provider-diagnostics.test.ts test/provider-sync.test.ts test/settings-restart.test.ts` — 18 passed, 4 files in 14.84 s) (exit 0)
+- 63-scenario old-vs-new differential run for `src/conversation/provider-onboarding.ts` against archived `git archive HEAD` — 0 diffs in HTTP status/statusText/headers/raw body text, ordered effect trace (including activeOperations), and post-call counts
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.87 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 427 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 431 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 771 existing identities with no new debt and the stale provider-onboarding complexity-11 allowance tightened away, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 154 domain modules, 277 `.blood` sources, 116 `*_tests.blood` suites,
-1566 `@export` wrappers, 1068 Blood tests and 128,883 lines of Blood.
+Blood backend totals: 160 domain modules, 281 `.blood` sources, 118 `*_tests.blood` suites,
+1586 `@export` wrappers, 1083 Blood tests and 130,611 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2763,14 +2767,81 @@ single-file candidate is `src/github-review-preview.ts` (preview validation and
 reply decisions), alongside `src/conversation/session-host.ts` and the
 remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (provider-onboarding decisions)
+
+A 63-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/provider-onboarding.ts` (imports rewritten to this checkout's
+modules) with the Blood-backed wrapper in the same Bun process using mocked
+store/identity/withClient/access/control/warm ports, captured
+`AbortSignal.timeout` calls and ordered effect logs. HTTP status, statusText,
+headers, raw body text, ordered effect log (including activeOperations during
+callbacks) and post-call counts matched exactly (0 diffs) across credential and
+status gate precedence (forbidden before method, undefined keys), credential
+filtering (active key/oauth/malformed/non-array), connected status
+classification, debug empty truthiness and full/sparse projection, malformed
+debug responses, SDK catalogue paths and model locations, proxy route/slicing
+(including UTF-8 paths, query strings, HEAD/POST/PUT/DELETE), body read
+ordering, control response status 200/204/299/300/404, header stripping,
+state-checkpoint pause boundaries, error message escaping and failures in
+store/warm/control/port/useReady/request.text seams.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `providerOnboardingCredentialsGate` | 0.798 us | `providerOnboardingStatusGate` | 0.810 us |
+| `providerOnboardingFilterCredentials` (6 creds) | 9.575 us | `providerOnboardingStatusResult` (2 integrations) | 3.893 us |
+| `providerOnboardingDebugGate` (fetch) | 0.731 us | `providerOnboardingDebugGate` (empty) | 0.889 us |
+| `providerOnboardingDebugProjection` (full) | 18.182 us | `providerOnboardingRoute` | 0.958 us |
+| `providerOnboardingProxyPlan` | 0.993 us | `providerOnboardingResponsePlan` | 0.963 us |
+| `providerOnboardingFailureReply` (credentials) | 0.936 us | `providerOnboardingFailureReply` (onboarding) | 1.199 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, 1,000 iterations,
+median of 5 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `providerCredentials` (allowed, 6 creds) | 0.631 us | 11.568 us | 18.34x |
+| `providerCredentials` (forbidden) | 0.377 us | 1.440 us | 3.82x |
+| `providerStatus` (connected) | 1.382 us | 5.879 us | 4.25x |
+| `debugProviders` (full) | 24.688 us | 47.114 us | 1.91x |
+| `debugProviders` (empty) | 0.465 us | 1.724 us | 3.71x |
+| `onboarding` models (SDK) | 0.616 us | 1.789 us | 2.90x |
+| `onboarding` integrations (SDK) | 0.708 us | 2.182 us | 3.08x |
+| `onboarding` proxy (state-checkpoint) | 1.342 us | 5.526 us | 4.12x |
+| `onboarding` proxy (POST body) | 1.486 us | 5.401 us | 3.63x |
+| `onboarding` proxy (503 error) | 1.589 us | 5.738 us | 3.61x |
+
+Credential/status gates, active static-key credential selection, provider
+connection status classification, debug empty gate and session/location/model,
+integration/connection, provider and model field-order projections (extras
+stripped, optional variant/nullish type/truthiness rules), onboarding route
+UTF-16 prefix slicing/settings-restart gate, proxy request/response descriptors
+(control port 4001, 120 s timeout, body mode, state-checkpoint 2xx pause and
+header deletion order) and exact 403/405/503 envelopes now run in
+`provider_onboarding.blood`. TypeScript retains store/DO reads, OpenCode
+provider/GitHub network I/O, SDK `makeClient`/`portFetch`, `Request` body
+streaming, `Response`/header construction, `AbortSignal` timeouts, warm/ready
+access orchestration, clocks, error message extraction and the class wrapper.
+Reused instead of duplicating: `onboarding.blood` (`has_connected_provider_value`),
+`provider_catalog_cache.blood` (`provider_catalog_credential_type`),
+`conversation_admissions.blood` ordered-object/field helpers and `abi.blood`
+JSON/UTF helpers. The lint ratchet tightened by one identity after moving the
+11-complexity `onboarding` method into Blood. The module adds no top-level wasm
+initialization. The next single-file candidate is `src/github-review-preview.ts`
+(preview validation and reply decisions), alongside
+`src/conversation/session-host.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,858,077 bytes
-  (`sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4`),
+- `blood/backend/aboiteau_backend.wasm` — 14,038,841 bytes
+  (`sha256 7abdc9ad3088c37c0c3c7ad56e3e3b85cfe51ec730d2256a845d52b51f1bf69c`),
   zero-import self-contained cdylib; the journal/collector/automation/registration/
-  preflight-route modules add no top-level initialization and load with the single
-  instance. The committed wasm keeps `typecheck`, `test` and deploys working
-  without Blood installed.
+  preflight-route/provider-onboarding modules add no top-level initialization and
+  load with the single instance. The committed wasm keeps `typecheck`, `test`
+  and deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

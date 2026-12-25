@@ -1,4 +1,4 @@
-import { hasConnectedProvider } from "../onboarding"
+import { backend } from "../blood/backend"
 import { errorMessage } from "./mutation"
 import { makeClient, portFetch } from "../opencode"
 import { ConversationStore } from "../state"
@@ -6,6 +6,15 @@ import type { ConversationRuntime } from "./runtime"
 import type { ConversationRuntimeAccess } from "./runtime-access"
 
 type OpenCodeClient = ReturnType<typeof makeClient>
+
+interface ReplyPlan {
+  status: number
+  body: string
+}
+
+function replyPlan(plan: ReplyPlan): Response {
+  return Response.json(JSON.parse(plan.body), { status: plan.status })
+}
 
 export interface ConversationProviderOnboardingOptions {
   identity: { key(): string | undefined }
@@ -23,35 +32,43 @@ export class ConversationProviderOnboarding {
 
   get activeOperations(): number { return this.operations }
 
+  private providerGate(operation: "credentials" | "status", request: Request): Response | undefined {
+    const identityKey = this.options.identity.key() ?? ""
+    const gate = operation === "credentials"
+      ? backend.providerOnboardingCredentialsGate({ identityKey, method: request.method })
+      : backend.providerOnboardingStatusGate({ identityKey, method: request.method })
+    return gate.action === "proceed" ? undefined : replyPlan(gate)
+  }
+
   /** Internal-only source for a new legacy conversation's provider credentials. */
   async providerCredentials(request: Request): Promise<Response> {
-    if (this.options.identity.key() !== "onboarding") return Response.json({ error: "forbidden" }, { status: 403 })
-    if (request.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 })
+    const denied = this.providerGate("credentials", request)
+    if (denied) return denied
     try {
       const credentials = await this.options.withClient((client) => client.credential.list(), false)
-      return Response.json(credentials.filter((credential) => credential.active && credential.value.type === "key"))
+      return Response.json(backend.providerOnboardingFilterCredentials({ credentials }))
     } catch {
-      return Response.json({ error: "provider credentials unavailable" }, { status: 503 })
+      return replyPlan(backend.providerOnboardingFailureReply({ operation: "credentials" }))
     }
   }
 
   async providerStatus(request: Request) {
-    if (this.options.identity.key() !== "onboarding" || request.method !== "GET") return Response.json({ error: "forbidden" }, { status: 403 })
+    const denied = this.providerGate("status", request)
+    if (denied) return denied
     try {
       const providers = await this.options.withClient((client) => client.integration.list(), false)
-      return Response.json({ connected: hasConnectedProvider(providers.data) })
+      return Response.json(backend.providerOnboardingStatusResult({ integrations: providers.data }))
     } catch {
-      return Response.json({ error: "provider status unavailable", retryable: true }, { status: 503 })
+      return replyPlan(backend.providerOnboardingFailureReply({ operation: "status" }))
     }
   }
 
   /** Read-only, secret-free provider diagnostics from the already warm runtime. */
   async debugProviders(): Promise<Response> {
     const state = await this.options.store.get()
-    if (!state.sessionID) {
-      return Response.json({ session: null, integrations: [], providers: [], models: [] })
-    }
-    const sessionID = state.sessionID
+    const gate = backend.providerOnboardingDebugGate({ sessionID: state.sessionID ?? null })
+    if (gate.action === "empty") return replyPlan(gate)
+    const sessionID = state.sessionID as string
     try {
       return await this.options.access.useWarm(async (port) => {
         const client = makeClient(portFetch(port))
@@ -62,86 +79,67 @@ export class ConversationProviderOnboarding {
           client.provider.list({ location }),
           client.model.list({ location }),
         ])
-        const result = {
-          session: {
-            id: session.id,
-            location,
-            ...(session.model
-              ? {
-                  model: {
-                    providerID: session.model.providerID,
-                    id: session.model.id,
-                    ...(session.model.variant === undefined ? {} : { variant: session.model.variant }),
-                  },
-                }
-              : {}),
-          },
-          integrations: integrations.data.map((integration) => ({
-            id: integration.id,
-            connections: integration.connections.map((connection, index) => ({
-              type: connection.type,
-              ...(connection.type === "credential" ? { id: connection.id, method: connection.method } : {}),
-              ...(index === 0 ? { selected: true } : {}),
-            })),
-          })),
-          providers: providers.data.map((provider) => ({
-            id: provider.id,
-            activation: provider.activation,
-            ...(provider.integrationID ? { integrationID: provider.integrationID } : {}),
-          })),
-          models: models.data.map((model) => ({
-            providerID: model.providerID,
-            id: model.id,
-            enabled: model.enabled,
-            type: model.type ?? "chat",
-          })),
-        }
+        const result = backend.providerOnboardingDebugProjection({
+          session,
+          integrations: integrations.data,
+          providers: providers.data,
+          models: models.data,
+        })
         return Response.json(result)
       })
     } catch {
-      return Response.json({ error: "provider diagnostics unavailable" }, { status: 503 })
+      return replyPlan(backend.providerOnboardingFailureReply({ operation: "diagnostics" }))
     }
   }
 
   /** Onboarding traffic: catalogues use the SDK; approved control paths are proxied. */
   async onboarding(pathname: string, request: Request): Promise<Response> {
-    const blocksSettingsRestart = this.options.identity.key() === "onboarding"
+    const route = backend.providerOnboardingRoute({
+      identityKey: this.options.identity.key() ?? "",
+      pathname,
+      method: request.method,
+    })
+    const blocksSettingsRestart = route.blocksSettingsRestart
     if (blocksSettingsRestart) this.operations++
     try {
-      const path = pathname.slice("/onboarding".length) || "/"
       try {
-        if (request.method === "GET" && path === "/integrations") {
+        if (route.action === "integrations") {
           const integrations = await this.options.withClient((client) => client.integration.list(), false)
           return Response.json(integrations)
         }
-        if (request.method === "GET" && path === "/models") {
+        if (route.action === "models") {
           const models = await this.options.withClient(
-            (client) => client.model.list({ location: { directory: "/workspace" } }),
+            (client) => client.model.list({ location: { directory: route.modelDirectory } }),
             false,
           )
           return Response.json(models)
         }
-        const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.text()
+        const plan = backend.providerOnboardingProxyPlan({ path: route.path, method: request.method })
+        const body = plan.readBody ? await request.text() : undefined
         return await this.options.access.useReady(async () => {
-          const control = await this.options.runtime.port(4001)
-          const res = await control.fetch(`http://container${path}`, {
-            method: request.method,
+          const control = await this.options.runtime.port(plan.controlPort)
+          const res = await control.fetch(plan.url, {
+            method: plan.method,
             ...(body === undefined ? {} : { body }),
-            signal: AbortSignal.timeout(120_000),
+            signal: AbortSignal.timeout(plan.timeoutMs),
           })
           // Consume the complete control response while this runtime generation is borrowed.
           const bytes = await res.arrayBuffer()
-          if (path === "/state-checkpoint" && res.ok) this.options.runtime.pauseServer()
+          const response = backend.providerOnboardingResponsePlan({
+            path: route.path,
+            status: res.status,
+            byteLength: bytes.byteLength,
+          })
+          if (response.pauseServer) this.options.runtime.pauseServer()
           const headers = new Headers(res.headers)
-          headers.delete("content-encoding")
-          headers.delete("content-length")
-          return new Response(bytes.byteLength ? bytes : null, { status: res.status, headers })
+          for (const header of response.deleteHeaders) headers.delete(header)
+          return new Response(response.body === "bytes" ? bytes : null, { status: res.status, headers })
         })
       } catch (error) {
-        return Response.json(
-          { error: errorMessage(error), retryable: true },
-          { status: 503 },
-        )
+        return replyPlan(backend.providerOnboardingFailureReply({
+          operation: "onboarding",
+          error: errorMessage(error),
+        }))
       }
     } finally {
       if (blocksSettingsRestart) this.operations--

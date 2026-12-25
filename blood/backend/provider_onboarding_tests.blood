@@ -1,0 +1,300 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/provider_onboarding.blood.
+
+priv fn pot_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "credentialsGate" { provider_onboarding_credentials_gate_abi(data, mut out) }
+    else if kind == "filter" { provider_onboarding_filter_credentials_abi(data, mut out) }
+    else if kind == "statusGate" { provider_onboarding_status_gate_abi(data, mut out) }
+    else if kind == "statusResult" { provider_onboarding_status_result_abi(data, mut out) }
+    else if kind == "debugGate" { provider_onboarding_debug_gate_abi(data, mut out) }
+    else if kind == "debugProjection" { provider_onboarding_debug_projection_abi(data, mut out) }
+    else if kind == "route" { provider_onboarding_route_abi(data, mut out) }
+    else if kind == "proxyPlan" { provider_onboarding_proxy_plan_abi(data, mut out) }
+    else if kind == "responsePlan" { provider_onboarding_response_plan_abi(data, mut out) }
+    else if kind == "failure" { provider_onboarding_failure_reply_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn pot_full_projection() -> str {
+    r#"{"session":{"id":"ses","location":{"directory":"/workspace","extra":"drop"},"model":{"providerID":"p","id":"m","variant":"default","extra":"drop"},"extra":"drop"},"integrations":[{"id":"i1","extra":"drop","connections":[{"type":"credential","id":"c1","method":"key","label":"secret","status":{"message":"private"}},{"type":"oauth","id":"c2","method":"oauth"},{"type":"external"}]},{"id":"i2","connections":[]},{"connections":[{"type":"credential","method":"key"}]}],"providers":[{"id":"p1","activation":"enabled","integrationID":"i1","extra":"drop"},{"id":"p2","activation":"disabled","integrationID":""}],"models":[{"providerID":"p","id":"m1","enabled":true,"type":"chat","extra":"x"},{"providerID":"p","id":"m2","enabled":false,"type":null},{"providerID":"p","id":"m3"},{"enabled":null,"type":""}]}"#
+}
+
+test "provider onboarding gates preserve credential and status precedence" {
+    assert pot_out("credentialsGate", r#"{"identityKey":"onboarding","method":"GET"}"#) ==
+        r#"{"action":"proceed","status":0.0,"body":""}"#
+    let forbidden = r#"{"action":"reply","status":403.0,"body":"{\"error\":\"forbidden\"}"}"#
+    let method_reply = r#"{"action":"reply","status":405.0,"body":"{\"error\":\"method not allowed\"}"}"#
+    for method in ["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "get", "Get", ""] {
+        let input = "{\"identityKey\":\"onboarding\",\"method\":${std.json.encode<str>(method)}}"
+        assert pot_out("credentialsGate", input) == method_reply
+    }
+    for key in ["", "other", "Onboarding", "onboarding ", "tenant:t:agent:a:work"] {
+        for method in ["GET", "POST"] {
+            let input = "{\"identityKey\":${std.json.encode<str>(key)},\"method\":${std.json.encode<str>(method)}}"
+            assert pot_out("credentialsGate", input) == forbidden
+        }
+    }
+    assert pot_out("credentialsGate", "{}") == forbidden
+    assert pot_out("credentialsGate", r#"{"identityKey":"onboarding"}"#) == method_reply
+    for bad in ["{", "", "null", "[]", r#"{"identityKey":1,"method":"GET"}"#, r#"{"identityKey":"onboarding","method":null}"#] {
+        assert pot_out("credentialsGate", bad) == "REFUSED:-2"
+    }
+    assert pot_out("statusGate", r#"{"identityKey":"onboarding","method":"GET"}"#) ==
+        r#"{"action":"proceed","status":0.0,"body":""}"#
+    assert pot_out("statusGate", r#"{"identityKey":"onboarding","method":"POST"}"#) == forbidden
+    assert pot_out("statusGate", r#"{"identityKey":"other","method":"GET"}"#) == forbidden
+    assert pot_out("statusGate", "{}") == forbidden
+    for bad in ["{", "[]", r#"{"identityKey":true,"method":"GET"}"#] {
+        assert pot_out("statusGate", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    assert provider_onboarding_credentials_gate_abi(std.bytes.of_str(r#"{"identityKey":"onboarding","method":"GET"}"#), mut tiny) == -1
+}
+
+test "provider onboarding filter keeps active key credentials in order and refuses malformed shapes" {
+    let credentials = r#"[{"id":"a","integrationID":"openai","active":true,"value":{"type":"key","key":"s1"},"extra":1},{"id":"b","active":false,"value":{"type":"key"}},{"id":"c","active":true,"value":{"type":"oauth"}},{"id":"d","active":true,"value":{"type":"key"}},{"id":"e","value":{"type":"key"}},{"id":"f","active":"yes","value":{"type":"key"}},{"id":"g","active":1,"value":{"type":"key"}},{"id":"h","active":[],"value":{"type":"key"}},{"id":"i","active":{"x":1},"value":{"type":"key"}},{"id":"j","active":0,"value":{"type":"key"}},{"id":"k","active":"","value":{"type":"key"}},{"id":"l","active":true,"value":{"type":"KEY"}},{"id":"m","active":true,"value":{"type":null}},{"id":"n","active":true,"value":"text"},{"id":"o","active":false},{"id":"p","active":null}]"#
+    let expected = r#"[{"id":"a","integrationID":"openai","active":true,"value":{"type":"key","key":"s1"},"extra":1},{"id":"d","active":true,"value":{"type":"key"}},{"id":"f","active":"yes","value":{"type":"key"}},{"id":"g","active":1,"value":{"type":"key"}},{"id":"h","active":[],"value":{"type":"key"}},{"id":"i","active":{"x":1},"value":{"type":"key"}}]"#
+    let input = "{\"credentials\":${credentials}}"
+    assert pot_out("filter", input) == expected
+    assert pot_out("filter", r#"{"credentials":[]}"#) == "[]"
+    assert pot_out("filter", r#"{"credentials":[{"id":"x","active":false}]}"#) == "[]"
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "{}",
+        r#"{"credentials":null}"#,
+        r#"{"credentials":{}}"#,
+        r#"{"credentials":"x"}"#,
+        r#"{"credentials":[null]}"#,
+        r#"{"credentials":[{"active":true}]}"#,
+        r#"{"credentials":[{"active":true,"value":null}]}"#,
+        r#"{"credentials":[{"active":"yes","value":null}]}"#,
+    ] {
+        assert pot_out("filter", bad) == "REFUSED:-2"
+    }
+    let bad_bytes: Vec<u8> = [0xff, 0xfe]
+    let out: [u8; 128] = [0; 128]
+    assert provider_onboarding_filter_credentials_abi(bad_bytes, mut out) == -2
+    let tiny: [u8; 4] = [0; 4]
+    let valid = std.bytes.of_str(r#"{"credentials":[{"active":true,"value":{"type":"key"}}]}"#)
+    assert provider_onboarding_filter_credentials_abi(valid, mut tiny) == -1
+}
+
+test "provider onboarding status result classifies connections through onboarding.blood" {
+    assert pot_out("statusResult", r#"{"integrations":[]}"#) == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":[{}]}"#) == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":[]}]}"#) == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":[{}]}]}"#) == r#"{"connected":true}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":null}]}"#) == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":true}]}"#) == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":[1]},{"connections":[]},{"connections":[1]}]}"#) == r#"{"connected":true}"#
+    assert pot_out("statusResult", r#"{"integrations":[{"connections":[]},{"connections":[1]}]}"#) == r#"{"connected":true}"#
+    assert pot_out("statusResult", "{}") == r#"{"connected":false}"#
+    assert pot_out("statusResult", r#"{"integrations":null}"#) == r#"{"connected":false}"#
+    for bad in ["{", "", "[]", "null", "true", "1", r#""x""#] {
+        assert pot_out("statusResult", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 2] = [0; 2]
+    assert provider_onboarding_status_result_abi(std.bytes.of_str(r#"{"integrations":[]}"#), mut tiny) == -1
+}
+
+test "provider onboarding debug gate follows JS truthiness of sessionID" {
+    let fetch = r#"{"action":"fetch","status":0.0,"body":""}"#
+    let empty = r#"{"action":"empty","status":200.0,"body":"{\"session\":null,\"integrations\":[],\"providers\":[],\"models\":[]}"}"#
+    assert pot_out("debugGate", r#"{"sessionID":"ses"}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":1}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":"0"}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":true}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":[]}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":{}}"#) == fetch
+    assert pot_out("debugGate", r#"{"sessionID":false}"#) == empty
+    assert pot_out("debugGate", r#"{"sessionID":null}"#) == empty
+    assert pot_out("debugGate", r#"{"sessionID":""}"#) == empty
+    assert pot_out("debugGate", r#"{"sessionID":0}"#) == empty
+    assert pot_out("debugGate", "{}") == empty
+    for bad in ["{", "", "[]", "null", "x"] {
+        assert pot_out("debugGate", bad) == "REFUSED:-2"
+    }
+}
+
+test "provider onboarding debug projection preserves exact field order and drops extras" {
+    let expected = r#"{"session":{"id":"ses","location":{"directory":"/workspace"},"model":{"providerID":"p","id":"m","variant":"default"}},"integrations":[{"id":"i1","connections":[{"type":"credential","id":"c1","method":"key","selected":true},{"type":"oauth"},{"type":"external"}]},{"id":"i2","connections":[]},{"connections":[{"type":"credential","method":"key","selected":true}]}],"providers":[{"id":"p1","activation":"enabled","integrationID":"i1"},{"id":"p2","activation":"disabled"}],"models":[{"providerID":"p","id":"m1","enabled":true,"type":"chat"},{"providerID":"p","id":"m2","enabled":false,"type":"chat"},{"providerID":"p","id":"m3","type":"chat"},{"enabled":null,"type":""}]}"#
+    assert pot_out("debugProjection", pot_full_projection()) == expected
+    assert !pot_out("debugProjection", pot_full_projection()).contains("secret")
+    assert !pot_out("debugProjection", pot_full_projection()).contains("private")
+    assert !pot_out("debugProjection", pot_full_projection()).contains("drop")
+}
+
+test "provider onboarding debug projection covers optional session model, providers and models" {
+    let no_model = "{\"session\":{\"id\":\"s\",\"location\":{\"directory\":\"/w\"}},\"integrations\":[],\"providers\":[],\"models\":[]}"
+    assert pot_out("debugProjection", no_model) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":[]}"#
+    for value in ["null", "false", "0", "\"\""] {
+        let input = "{\"session\":{\"id\":\"s\",\"location\":{\"directory\":\"/w\"},\"model\":${value}},\"integrations\":[],\"providers\":[],\"models\":[]}"
+        assert pot_out("debugProjection", input) ==
+            r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":[]}"#
+    }
+    let variant_null = r#"{"session":{"id":"s","location":{"directory":"/w"},"model":{"providerID":"p","id":"m","variant":null}},"integrations":[],"providers":[],"models":[]}"#
+    assert pot_out("debugProjection", variant_null) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"},"model":{"providerID":"p","id":"m","variant":null}},"integrations":[],"providers":[],"models":[]}"#
+    let variant_empty = r#"{"session":{"id":"s","location":{"directory":"/w"},"model":{"variant":""}},"integrations":[],"providers":[],"models":[]}"#
+    assert pot_out("debugProjection", variant_empty) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"},"model":{"variant":""}},"integrations":[],"providers":[],"models":[]}"#
+    let model_primitive = r#"{"session":{"id":"s","location":{"directory":"/w"},"model":"x"},"integrations":[],"providers":[],"models":[]}"#
+    assert pot_out("debugProjection", model_primitive) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"},"model":{}},"integrations":[],"providers":[],"models":[]}"#
+    let sparse_session = r#"{"session":{"location":{}},"integrations":[],"providers":[],"models":[]}"#
+    assert pot_out("debugProjection", sparse_session) ==
+        r#"{"session":{"location":{}},"integrations":[],"providers":[],"models":[]}"#
+    let integration_sparse = r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[{"id":"i","connections":[{"type":"credential","id":"c"},{"type":"credential","id":"c2","method":"key"},5]}],"providers":[{"id":"p","activation":"a","integrationID":"i"},{"id":"p2","activation":"b","integrationID":false},{"id":"p3","activation":"c","integrationID":0},{"id":"p4","activation":"d","integrationID":null},{"id":"p5","activation":"e","integrationID":{}}],"models":[{"type":false},{"type":0},{"type":"custom"}]}"#
+    assert pot_out("debugProjection", integration_sparse) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[{"id":"i","connections":[{"type":"credential","id":"c","selected":true},{"type":"credential","id":"c2","method":"key"},{}]}],"providers":[{"id":"p","activation":"a","integrationID":"i"},{"id":"p2","activation":"b"},{"id":"p3","activation":"c"},{"id":"p4","activation":"d"},{"id":"p5","activation":"e","integrationID":{}}],"models":[{"type":false},{"type":0},{"type":"custom"}]}"#
+    let provider_primitive = r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[5],"models":[]}"#
+    assert pot_out("debugProjection", provider_primitive) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[{}],"models":[]}"#
+    let model_sparse = r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":[{"id":"m","enabled":false},{"type":null},{"type":""}]}"#
+    assert pot_out("debugProjection", model_sparse) ==
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":[{"id":"m","enabled":false,"type":"chat"},{"type":"chat"},{"type":""}]}"#
+}
+
+test "provider onboarding debug projection refuses malformed shapes and tiny buffers" {
+    let valid_session = r#"{"id":"s","location":{"directory":"/w"}}"#
+    for bad in [
+        "{",
+        "",
+        "[]",
+        "null",
+        r#"{"session":null,"integrations":[],"providers":[],"models":[]}"#,
+        r#"{"session":5,"integrations":[],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s"},"integrations":[],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":null},"integrations":[],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":{},"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":null,"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":"x"}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[null],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[{"id":"i"}],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[{"id":"i","connections":null}],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[{"id":"i","connections":[null]}],"providers":[],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[null],"models":[]}"#,
+        r#"{"session":{"id":"s","location":{"directory":"/w"}},"integrations":[],"providers":[],"models":[null]}"#,
+    ] {
+        assert pot_out("debugProjection", bad) == "REFUSED:-2"
+    }
+    let tiny: [u8; 4] = [0; 4]
+    let input = "{\"session\":${valid_session},\"integrations\":[],\"providers\":[],\"models\":[]}"
+    assert provider_onboarding_debug_projection_abi(std.bytes.of_str(input), mut tiny) == -1
+}
+
+test "provider onboarding route slices the /onboarding prefix and classifies GET catalogues" {
+    assert pot_out("route", r#"{"identityKey":"onboarding","pathname":"/onboarding/integrations","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":true,"path":"/integrations","action":"integrations","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"identityKey":"other","pathname":"/onboarding/models","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/models","action":"models","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/models","method":"POST"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/models","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/models","method":"HEAD"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/models","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/models","method":"get"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/models","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/integrations/","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/integrations/","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/models?x=1","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/models?x=1","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/state-checkpoint","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/state-checkpoint","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboardingx/models","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"x/models","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/foo","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/é","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/é","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", r#"{"pathname":"/onboarding/😀","method":"GET"}"#) ==
+        r#"{"blocksSettingsRestart":false,"path":"/😀","action":"proxy","modelDirectory":"/workspace"}"#
+    assert pot_out("route", "{}") ==
+        r#"{"blocksSettingsRestart":false,"path":"/","action":"proxy","modelDirectory":"/workspace"}"#
+    for bad in ["{", "", "[]", "null", r#"{"pathname":1,"method":"GET"}"#, r#"{"pathname":"/onboarding","method":null}"#] {
+        assert pot_out("route", bad) == "REFUSED:-2"
+    }
+    assert provider_onboarding_path_text("/onboarding/integrations") == "/integrations"
+    assert provider_onboarding_path_text("/onboarding") == "/"
+    assert provider_onboarding_path_text("éééééé") == "/"
+}
+
+test "provider onboarding proxy plan pins URL, control port, timeout and body mode" {
+    assert pot_out("proxyPlan", r#"{"path":"/state-checkpoint","method":"GET"}"#) ==
+        r#"{"url":"http://container/state-checkpoint","method":"GET","controlPort":4001.0,"timeoutMs":120000.0,"readBody":false}"#
+    assert pot_out("proxyPlan", r#"{"path":"/models","method":"HEAD"}"#) ==
+        r#"{"url":"http://container/models","method":"HEAD","controlPort":4001.0,"timeoutMs":120000.0,"readBody":false}"#
+    for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "get", "Head", ""] {
+        let input = "{\"path\":\"/integrations/a/connect/key\",\"method\":${std.json.encode<str>(method)}}"
+        let expected_method = std.json.encode<str>(method)
+        assert pot_out("proxyPlan", input) ==
+            "{\"url\":\"http://container/integrations/a/connect/key\",\"method\":${expected_method},\"controlPort\":4001.0,\"timeoutMs\":120000.0,\"readBody\":true}"
+    }
+    assert pot_out("proxyPlan", r#"{"path":"","method":"GET"}"#) ==
+        r#"{"url":"http://container","method":"GET","controlPort":4001.0,"timeoutMs":120000.0,"readBody":false}"#
+    assert pot_out("proxyPlan", "{}") ==
+        r#"{"url":"http://container","method":"","controlPort":4001.0,"timeoutMs":120000.0,"readBody":true}"#
+    for bad in ["{", "", "[]", r#"{"path":1,"method":"GET"}"#, r#"{"path":"/x","method":null}"#] {
+        assert pot_out("proxyPlan", bad) == "REFUSED:-2"
+    }
+}
+
+test "provider onboarding response plan pauses only state-checkpoint success and orders header deletion" {
+    assert pot_out("responsePlan", r#"{"path":"/state-checkpoint","status":200,"byteLength":4}"#) ==
+        r#"{"pauseServer":true,"deleteHeaders":["content-encoding","content-length"],"body":"bytes"}"#
+    for status in [201u32, 204u32, 299u32] {
+        let input = "{\"path\":\"/state-checkpoint\",\"status\":${status},\"byteLength\":0}"
+        assert pot_out("responsePlan", input) ==
+            r#"{"pauseServer":true,"deleteHeaders":["content-encoding","content-length"],"body":"empty"}"#
+    }
+    for status in [199u32, 300u32, 302u32, 404u32, 500u32] {
+        let input = "{\"path\":\"/state-checkpoint\",\"status\":${status},\"byteLength\":4}"
+        assert pot_out("responsePlan", input) ==
+            r#"{"pauseServer":false,"deleteHeaders":["content-encoding","content-length"],"body":"bytes"}"#
+    }
+    assert pot_out("responsePlan", r#"{"path":"/checkpoint","status":200,"byteLength":4}"#) ==
+        r#"{"pauseServer":false,"deleteHeaders":["content-encoding","content-length"],"body":"bytes"}"#
+    assert pot_out("responsePlan", r#"{"path":"/state-checkpoint/","status":200,"byteLength":4}"#) ==
+        r#"{"pauseServer":false,"deleteHeaders":["content-encoding","content-length"],"body":"bytes"}"#
+    assert pot_out("responsePlan", r#"{"path":"/state-checkpoint","status":200,"byteLength":0}"#) ==
+        r#"{"pauseServer":true,"deleteHeaders":["content-encoding","content-length"],"body":"empty"}"#
+    assert pot_out("responsePlan", r#"{"path":"/state-checkpoint","status":404,"byteLength":0}"#) ==
+        r#"{"pauseServer":false,"deleteHeaders":["content-encoding","content-length"],"body":"empty"}"#
+    assert pot_out("responsePlan", "{}") ==
+        r#"{"pauseServer":false,"deleteHeaders":["content-encoding","content-length"],"body":"empty"}"#
+    for bad in ["{", "", "[]", r#"{"path":"/state-checkpoint","status":"200","byteLength":0}"#, r#"{"path":1,"status":200,"byteLength":0}"#] {
+        assert pot_out("responsePlan", bad) == "REFUSED:-2"
+    }
+}
+
+test "provider onboarding failure reply pins exact envelopes and escapes proxy errors" {
+    assert pot_out("failure", r#"{"operation":"credentials"}"#) ==
+        r#"{"status":503.0,"body":"{\"error\":\"provider credentials unavailable\"}"}"#
+    assert pot_out("failure", r#"{"operation":"status"}"#) ==
+        r#"{"status":503.0,"body":"{\"error\":\"provider status unavailable\",\"retryable\":true}"}"#
+    assert pot_out("failure", r#"{"operation":"diagnostics"}"#) ==
+        r#"{"status":503.0,"body":"{\"error\":\"provider diagnostics unavailable\"}"}"#
+    assert pot_out("failure", r#"{"operation":"onboarding"}"#) ==
+        r#"{"status":503.0,"body":"{\"error\":\"\",\"retryable\":true}"}"#
+    for error in ["boom", "say \"hi\"", "line\nbreak", "slash\\path", "é😀", "<tag>&"] {
+        let body = "{\"error\":${std.json.encode<str>(error)},\"retryable\":true}"
+        let expected = "{\"status\":503.0,\"body\":${std.json.encode<str>(body)}}"
+        let input = "{\"operation\":\"onboarding\",\"error\":${std.json.encode<str>(error)}}"
+        assert pot_out("failure", input) == expected
+    }
+    for bad in ["{", "", "[]", "{}", r#"{"operation":"unknown"}"#, r#"{"operation":1}"#, r#"{"operation":"status","error":1}"#] {
+        assert pot_out("failure", bad) == "REFUSED:-2"
+    }
+}
