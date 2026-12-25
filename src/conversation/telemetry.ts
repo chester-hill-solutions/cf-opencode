@@ -1,3 +1,4 @@
+import { backend } from "../blood/backend"
 import { logEvent } from "../log"
 
 export type ConversationTelemetryEventName =
@@ -93,76 +94,17 @@ export interface ConversationTelemetryEnvelope {
 export type ConversationTelemetrySink = (envelope: ConversationTelemetryEnvelope) => void
 export type ConversationTelemetryTraceId = () => string | undefined
 
-const COMPONENT_BY_EVENT: Record<ConversationTelemetryEventName, ConversationTelemetryEnvelope["component"]> = {
-  "admission.started": "admission",
-  "admission.settled": "admission",
-  "queue.enqueued": "admission",
-  "queue.capacity": "admission",
-  "queue.failed": "admission",
-  "queue.dispatch_ambiguous": "admission",
-  "queue.drained": "admission",
-  "turn.started": "turns",
-  "turn.start.failed": "turns",
-  "turn.settled": "turns",
-  "checkpoint.started": "checkpoints",
-  "checkpoint.saved": "checkpoints",
-  "checkpoint.skipped": "checkpoints",
-  "checkpoint.failed": "checkpoints",
-  "checkpoint.retry": "checkpoints",
-  "checkpoint.recovered": "checkpoints",
-  "checkpoint.abandoned": "checkpoints",
-  "checkpoint.pruned": "checkpoints",
-  "checkpoint.missing": "checkpoints",
-  "checkpoint.manifest.missing": "checkpoints",
-  "recovery.started": "recovery",
-  "recovery.scheduled": "recovery",
-  "recovery.settled": "recovery",
-  "recovery.blocked": "recovery",
-  "lease.renewed": "leases",
-  "lease.failed": "leases",
-  "lease.released": "leases",
-  "permission.requested": "permissions",
-  "permission.resolved": "permissions",
-  "permission.reply.blocked": "permissions",
-  "permission.reply.failed": "permissions",
-  "container.started": "runtime",
-  "container.start.failed": "runtime",
-  "container.stopped": "runtime",
-  "container.stop.failed": "runtime",
-  "usage.replay.missing_session": "turns",
-  "idle.scheduled": "runtime",
-  "idle.deferred": "runtime",
-  "idle.skipped": "runtime",
-}
-
-const RESULTS = new Set<ConversationTelemetryResult>([
-  "started", "scheduled", "settled", "succeeded", "failed", "blocked", "skipped",
-  "renewed", "released", "requested", "approved", "denied", "stopped",
-])
-
-function safeIdentifier(value: unknown): string | undefined {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value)
-    ? value
-    : undefined
-}
-
-/** Native runtime generations are URL-safe random IDs and may start with - or _. */
-function safeRuntimeGeneration(value: unknown): string | number | undefined {
-  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : undefined
-  return typeof value === "string" && /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/.test(value) ? value : undefined
-}
-
-function safeReasonCode(value: unknown): string | undefined {
-  return typeof value === "string" && /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(value)
-    ? value
-    : undefined
-}
-
-function safeTraceId(getTraceId?: ConversationTelemetryTraceId): string | undefined {
-  if (!getTraceId) return undefined
+function traceIdOf(getTraceId: ConversationTelemetryTraceId): string | undefined {
+  let value: unknown
   try {
-    const value = getTraceId()
-    return typeof value === "string" && /^[a-fA-F0-9]{16,64}$/.test(value) ? value : undefined
+    value = getTraceId()
+  } catch {
+    return undefined
+  }
+  if (value === undefined) return undefined
+  try {
+    const trace = backend.conversationTelemetryTraceId(value)
+    return trace.present ? trace.traceId : undefined
   } catch {
     return undefined
   }
@@ -172,6 +114,8 @@ function safeTraceId(getTraceId?: ConversationTelemetryTraceId): string | undefi
  * Emit a versioned, allowlisted lifecycle event. Logging and tracing are
  * observational only: provider/runtime transitions must not depend on them.
  * Supplying a sink replaces console logging, which keeps tests deterministic.
+ * Event/field validation and envelope field ordering live in
+ * blood/backend/conversation_telemetry.blood.
  */
 export function emitConversationTelemetry(
   input: ConversationTelemetryInput,
@@ -179,37 +123,17 @@ export function emitConversationTelemetry(
   getTraceId?: ConversationTelemetryTraceId,
 ): void {
   try {
-    if (!Object.hasOwn(COMPONENT_BY_EVENT, input.event)) return
+    const plan = backend.conversationTelemetryPlan(input)
+    if (!plan.emit) return
     const envelope: ConversationTelemetryEnvelope = {
       schemaVersion: 1,
       at: new Date().toISOString(),
-      event: input.event,
-      component: COMPONENT_BY_EVENT[input.event],
+      event: plan.event as ConversationTelemetryEventName,
+      component: plan.component,
     }
-
-    const conversationID = safeIdentifier(input.conversationID)
-    const sessionID = safeIdentifier(input.sessionID)
-    const turnID = safeIdentifier(input.turnID)
-    const jobID = safeIdentifier(input.jobID)
-    const runtimeGeneration = safeRuntimeGeneration(input.runtimeGeneration)
-    if (conversationID !== undefined) envelope.conversationID = conversationID
-    if (sessionID !== undefined) envelope.sessionID = sessionID
-    if (turnID !== undefined) envelope.turnID = turnID
-    if (jobID !== undefined) envelope.jobID = jobID
-    if (runtimeGeneration !== undefined) envelope.runtimeGeneration = runtimeGeneration
-    if (Number.isSafeInteger(input.attempt) && input.attempt! >= 0) envelope.attempt = input.attempt
-    if (input.result && RESULTS.has(input.result)) envelope.result = input.result
-    if (typeof input.durationMs === "number" && Number.isFinite(input.durationMs) && input.durationMs >= 0) {
-      envelope.durationMs = input.durationMs
-    }
-    if (Number.isSafeInteger(input.bytes) && input.bytes! >= 0) envelope.bytes = input.bytes
-    if (Number.isSafeInteger(input.count) && input.count! >= 0) envelope.count = input.count
-    const reasonCode = safeReasonCode(input.reasonCode)
-    if (reasonCode !== undefined) envelope.reasonCode = reasonCode
-
-    const currentTraceId = safeTraceId(getTraceId)
-    if (currentTraceId !== undefined) envelope.traceId = currentTraceId
-
+    Object.assign(envelope, Object.fromEntries(plan.fields))
+    const traceId = getTraceId ? traceIdOf(getTraceId) : undefined
+    if (traceId !== undefined) envelope.traceId = traceId
     if (sink) sink(envelope)
     else logEvent(envelope.event, { ...envelope })
   } catch {
