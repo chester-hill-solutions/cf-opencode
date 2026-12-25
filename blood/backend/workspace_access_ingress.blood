@@ -1,0 +1,756 @@
+namespace aboiteau.backend
+
+// Pure workspace access ingress policy from src/workspace-access-ingress.ts.
+//
+// Slack connect-button action classification, action payload/button target
+// validation, signed actor validation/normalization, channel/conversation
+// ownership decisions, connect-route target/method/protocol/origin precedence,
+// urlencoded submission content-type/body validation and normalization,
+// private-link refusal/message/path projections, connect page HTML/header
+// rendering and forward-submission response plans live here. Slack/HMAC
+// verification, D1 reads, conversation stub fetches, Slack replies, crypto
+// nonce/SHA-256, clocks, bounded request/response body reading, logging,
+// Response construction and async orchestration stay in TypeScript.
+//
+// Reuses existing Blood modules: workspace_access.blood validation helpers,
+// work_turn_link.blood conversation key pattern and form decoding,
+// conversation_key.blood percent decoding, workspace_profile.blood
+// encodeURIComponent, tenancy.blood key parsing/prefix and tenancy mode,
+// control_plane.blood JS string coercion, slack_forms.blood number formatting,
+// conversation_admissions.blood JSON object helpers and abi.blood JSON/text
+// and JavaScript whitespace helpers. No top-level wasm initialization.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON/raw text/flag out; malformed JSON or an
+// invalid wrapper shape returns -2, an output buffer that is too small -1):
+//   workspace_access_ingress_is_action {payload} -> 1/0
+//   workspace_access_ingress_action_plan {payload,botTokenPresent}
+//     -> {proceed,actor,target}
+//   workspace_access_ingress_channel_owns
+//     {key,resolutionState,resolutionAgent,tenancyPresent,tenancyMode} -> 1/0
+//   workspace_access_ingress_link_refusal {status} -> raw text
+//   workspace_access_ingress_target_path {key,turnID} -> raw path
+//   workspace_access_ingress_link_message {href} -> raw text
+//   workspace_access_ingress_page {status,message,target,nonce}
+//     -> {status,html,headers:[{name,value}]}
+//   workspace_access_ingress_submission_type {contentType} -> 1/0
+//   workspace_access_ingress_submission {body} -> {ok,capability,key}
+//   workspace_access_ingress_connect_route
+//     {method,pathname,protocol,originHeader,urlOrigin}
+//     -> {action,page:{status,message,target},target}
+//   workspace_access_ingress_forward_plan {ok,status} -> {status,message}
+//   workspace_access_ingress_submit_payload {capability,key,origin,turnID}
+//     -> {capability,key,origin,turnID}
+//   workspace_access_ingress_link_payload {user,team,channel,turnID}
+//     -> {user,team,channel,turnID}
+
+const WAI_ACTION: str = "connect_workspace"
+const WAI_CONNECT_PATH: str = "/connect/workspace"
+const WAI_FORM_TYPE: str = "application/x-www-form-urlencoded"
+
+const WAI_LINK_REFUSED_FORBIDDEN: str = "Only the person who requested this workspace request can connect it."
+const WAI_LINK_REFUSED_OTHER: str = "This workspace access request is unavailable. Try again from the original Slack thread."
+const WAI_LINK_TEXT_PREFIX: str = "<"
+const WAI_LINK_TEXT_MIDDLE: str = "|Enter the workspace API key>\nThis private link expires in 10 minutes."
+
+const WAI_MSG_NOT_FOUND: str = "Open the private link from Slack to connect the workspace."
+const WAI_MSG_GET: str = "Enter a workspace API key with read access. The agent will continue in the Slack thread where you asked."
+const WAI_MSG_FORBIDDEN: str = "Open the private link from Slack to submit the key."
+const WAI_MSG_BAD_SUBMISSION: str = "Open your private Slack link again and enter a valid workspace API key."
+const WAI_MSG_CONFIRMED: str = "Workspace access confirmed. Return to Slack while the agent continues your request."
+const WAI_MSG_EXPIRED: str = "This link has expired or was already used. Return to Slack to check the request or get a fresh link."
+const WAI_MSG_REFUSED: str = "The service refused access. Check that the key can read this workspace, then reopen your private link."
+const WAI_MSG_UNAVAILABLE: str = "Workspace access could not be checked right now. Reopen your private Slack link to try again."
+
+const WAI_HEADER_CONTENT_TYPE: str = "content-type"
+const WAI_HEADER_CACHE: str = "cache-control"
+const WAI_HEADER_REFERRER: str = "referrer-policy"
+const WAI_HEADER_OPTIONS: str = "x-content-type-options"
+const WAI_HEADER_ROBOTS: str = "x-robots-tag"
+const WAI_HEADER_CSP: str = "content-security-policy"
+
+// ---------------------------------------------------------------------------
+// Structs
+
+@derive(std.Json)
+pub struct WaiTarget {
+    key: str = ""
+    turnID: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiActor {
+    user: str = ""
+    team: str = ""
+    channel: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiPayloadIn {
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaiActionPlanIn {
+    payload: std.json.Value = .Null
+    botTokenPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WaiActionPlanOut {
+    proceed: bool
+    actor: Option<WaiActor>
+    target: Option<WaiTarget>
+}
+
+@derive(std.Json)
+pub struct WaiChannelOwnsIn {
+    key: std.json.Value = .Null
+    resolutionState: str = ""
+    resolutionAgent: Option<AgentRef> = .None
+    tenancyPresent: bool = false
+    tenancyMode: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct WaiStatusIn {
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WaiHrefIn {
+    href: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiHeaderOut {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct WaiPageIn {
+    status: f64 = 200.0
+    message: str = ""
+    target: Option<WaiTarget> = .None
+    nonce: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiPageOut {
+    status: f64
+    html: str
+    headers: Vec<WaiHeaderOut>
+}
+
+@derive(std.Json)
+pub struct WaiContentTypeIn {
+    contentType: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct WaiBodyIn {
+    body: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiSubmissionOut {
+    ok: bool
+    capability: str
+    key: str
+}
+
+@derive(std.Json)
+pub struct WaiConnectRouteIn {
+    method: str = ""
+    pathname: str = ""
+    protocol: str = ""
+    originHeader: Option<str> = .None
+    urlOrigin: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiPageSpec {
+    status: f64
+    message: str
+    target: Option<WaiTarget>
+}
+
+@derive(std.Json)
+pub struct WaiRouteOut {
+    action: str
+    page: WaiPageSpec
+    target: Option<WaiTarget>
+}
+
+@derive(Copy, std.Json)
+pub struct WaiForwardIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WaiForwardOut {
+    status: f64
+    message: str
+}
+
+@derive(std.Json)
+pub struct WaiSubmitPayload {
+    capability: str = ""
+    key: str = ""
+    origin: str = ""
+    turnID: str = ""
+}
+
+@derive(std.Json)
+pub struct WaiLinkPayload {
+    user: str = ""
+    team: str = ""
+    channel: str = ""
+    turnID: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// JSON / JavaScript value helpers
+
+priv fn wai_parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_bytes<std.json.Value>(std.bytes.of_str(text))?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn wai_json_text(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        other => ctrlp_js_string(other),
+    }
+}
+
+/// payload.actions?.[0] with JS property semantics for the JSON shapes.
+priv fn wai_actions_first(payload: std.json.Value) -> Option<std.json.Value> {
+    let actions = match ca_opt_field(payload, "actions") {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    match actions {
+        .List { items } => if items.len() > 0u64 { .Some(items[0].clone()) } else { .None },
+        .Object { .. } => ca_opt_field(actions, "0"),
+        _ => .None,
+    }
+}
+
+/// payload.actions?.[0]?.value; missing and null both become undefined.
+priv fn wai_action_value(payload: std.json.Value) -> std.json.Value {
+    let first = match wai_actions_first(payload) {
+        .Some(found) => found,
+        .None => { return .Null }
+    }
+    match ca_opt_field(first, "value") {
+        .Some(found) => found,
+        .None => .Null,
+    }
+}
+
+/// connectTarget(key, turnID) over already-extracted optional JSON values.
+priv fn wai_connect_target(key: Option<std.json.Value>, turn: Option<std.json.Value>) -> Option<WaiTarget> {
+    let key_text = match key {
+        .Some(.Str { value }) => value.clone(),
+        _ => { return .None }
+    }
+    if !is_conversation_key(key_text) { return .None }
+    let turn_text = match turn {
+        .Some(.Str { value }) => value.clone(),
+        _ => { return .None }
+    }
+    if !valid_workspace_access_turn_id(turn_text) { return .None }
+    .Some(WaiTarget { key: key_text, turnID: turn_text })
+}
+
+/// buttonTarget(raw): JSON.parse(raw ?? "null") then connectTarget(value?.key, value?.turnID).
+priv fn wai_button_target(raw: std.json.Value) -> Option<WaiTarget> {
+    let parsed = match wai_parse_json(wai_json_text(raw)) {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !parsed.is_object() { return .None }
+    wai_connect_target(ca_opt_field(parsed, "key"), ca_opt_field(parsed, "turnID"))
+}
+
+/// signedActor(payload): user.id, team.id and channel.id all match SLACK_ACTOR_ID.
+priv fn wai_actor_field(payload: std.json.Value, name: str) -> Option<str> {
+    let container = match ca_opt_field(payload, name) {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !container.is_object() { return .None }
+    let id = match ca_opt_field(container, "id") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    if !valid_workspace_access_actor(id) { return .None }
+    .Some(id)
+}
+
+priv fn wai_signed_actor(payload: std.json.Value) -> Option<WaiActor> {
+    if !payload.is_object() { return .None }
+    let user = match wai_actor_field(payload, "user") { .Some(v) => v, .None => { return .None } }
+    let team = match wai_actor_field(payload, "team") { .Some(v) => v, .None => { return .None } }
+    let channel = match wai_actor_field(payload, "channel") { .Some(v) => v, .None => { return .None } }
+    .Some(WaiActor { user, team, channel })
+}
+
+// ---------------------------------------------------------------------------
+// Policy values
+
+pub fn workspace_access_ingress_is_action_value(payload: std.json.Value) -> bool {
+    let first = match wai_actions_first(payload) {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    match ca_opt_field(first, "action_id") {
+        .Some(.Str { value }) => value == WAI_ACTION,
+        _ => false,
+    }
+}
+
+pub fn workspace_access_ingress_action_plan_value(input: WaiActionPlanIn) -> WaiActionPlanOut {
+    let empty = WaiActionPlanOut { proceed: false, actor: .None, target: .None }
+    if !json_truthy(input.payload) || !input.botTokenPresent { return empty }
+    let target = match wai_button_target(wai_action_value(input.payload)) {
+        .Some(found) => found,
+        .None => { return empty }
+    }
+    let actor = match wai_signed_actor(input.payload) {
+        .Some(found) => found,
+        .None => { return empty }
+    }
+    WaiActionPlanOut { proceed: true, actor: .Some(actor), target: .Some(target) }
+}
+
+pub fn workspace_access_ingress_channel_owns_value(input: WaiChannelOwnsIn) -> bool {
+    let owner: Option<AgentRef> = match input.key {
+        .Str { value } => parse_conversation_key_text(.Some(value.clone())),
+        _ => .None,
+    }
+    if input.resolutionState == "resolved" {
+        let agent = match input.resolutionAgent {
+            .Some(found) => found.clone(),
+            .None => { return false }
+        }
+        return match owner {
+            .Some(found) => agent_key_prefix_text(found) == agent_key_prefix_text(agent),
+            .None => false,
+        }
+    }
+    if input.resolutionState == "unbound" {
+        return tenancy_mode_text(input.tenancyPresent, input.tenancyMode) == "legacy" && owner.is_none()
+    }
+    if input.resolutionState == "legacy" {
+        return owner.is_none()
+    }
+    false
+}
+
+pub fn workspace_access_ingress_link_refusal_value(status: f64) -> str {
+    if status == 403.0 { WAI_LINK_REFUSED_FORBIDDEN.clone() } else { WAI_LINK_REFUSED_OTHER.clone() }
+}
+
+pub fn workspace_access_ingress_target_path_value(input: WaiTarget) -> str {
+    "${WAI_CONNECT_PATH}/${encode_uri_component(input.key)}/${input.turnID}"
+}
+
+pub fn workspace_access_ingress_link_message_value(href: str) -> str {
+    "${WAI_LINK_TEXT_PREFIX}${href}${WAI_LINK_TEXT_MIDDLE}"
+}
+
+priv fn wai_page_path(target: WaiTarget) -> str {
+    workspace_access_ingress_target_path_value(target)
+}
+
+priv fn wai_page_form(target: WaiTarget, nonce: str) -> str {
+    let path = wai_page_path(target)
+    let out: str = "<form action=\"${path}\" method=\"post\">\n"
+    out.push("    <div id=\"private-link-field\">\n")
+    out.push("      <label for=\"private-link\">Private link from Slack</label>\n")
+    out.push("      <input id=\"private-link\" name=\"link\" type=\"password\" required maxlength=\"1024\" autocomplete=\"off\">\n")
+    out.push("    </div>\n")
+    out.push("    <label for=\"api-key\">Workspace API key</label>\n")
+    out.push("    <input id=\"api-key\" name=\"key\" type=\"password\" required maxlength=\"2048\" autocomplete=\"off\" aria-describedby=\"intro\">\n")
+    out.push("    <button type=\"submit\">Connect and continue</button>\n")
+    out.push("  </form>\n")
+    out.push("  <script nonce=\"${nonce}\">\n")
+    out.push("    const token = location.hash.slice(1)\n")
+    out.push("    if (/^[a-f0-9]{64}$/.test(token)) {\n")
+    out.push("      const field = document.getElementById('private-link')\n")
+    out.push("      field.value = token\n")
+    out.push("      field.type = 'hidden'\n")
+    out.push("      document.getElementById('private-link-field').hidden = true\n")
+    out.push("      history.replaceState(null, '', location.pathname)\n")
+    out.push("    }\n")
+    out.push("  </script>")
+    out
+}
+
+priv fn wai_page_html(message: str, nonce: str, target: Option<WaiTarget>) -> str {
+    let form = match target {
+        .Some(found) => wai_page_form(found, nonce),
+        .None => "",
+    }
+    let out: str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\n"
+    out.push("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push("    <title>Connect workspace</title>\n")
+    out.push("    <style nonce=\"${nonce}\">\n")
+    out.push("      :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5 }\n")
+    out.push("      main { max-inline-size: 30rem; margin: 8vh auto; padding: 1.25rem }\n")
+    out.push("      h1 { line-height: 1.15 }\n")
+    out.push("      label { display: block; font-weight: 600; margin-block-start: 1rem }\n")
+    out.push("      input, button { font: inherit; min-block-size: 3rem; box-sizing: border-box; padding: .5rem .75rem }\n")
+    out.push("      input { inline-size: 100%; margin-block-start: .25rem }\n")
+    out.push("      button { margin-block-start: 1.25rem }\n")
+    out.push("    </style>\n")
+    out.push("    <main><h1>Connect workspace</h1><p id=\"intro\">${message}</p>${form}</main></html>")
+    out
+}
+
+pub fn workspace_access_ingress_page_value(input: WaiPageIn) -> WaiPageOut {
+    let csp: str = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-${input.nonce}'; style-src 'nonce-${input.nonce}'"
+    let headers: Vec<WaiHeaderOut> = [
+        WaiHeaderOut { name: WAI_HEADER_CONTENT_TYPE.clone(), value: "text/html; charset=utf-8" },
+        WaiHeaderOut { name: WAI_HEADER_CACHE.clone(), value: "no-store" },
+        WaiHeaderOut { name: WAI_HEADER_REFERRER.clone(), value: "same-origin" },
+        WaiHeaderOut { name: WAI_HEADER_OPTIONS.clone(), value: "nosniff" },
+        WaiHeaderOut { name: WAI_HEADER_ROBOTS.clone(), value: "noindex, nofollow" },
+        WaiHeaderOut { name: WAI_HEADER_CSP.clone(), value: csp },
+    ]
+    WaiPageOut {
+        status: input.status,
+        html: wai_page_html(input.message, input.nonce, input.target),
+        headers,
+    }
+}
+
+priv fn wai_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+pub fn workspace_access_ingress_submission_type_value(content_type: Option<str>) -> bool {
+    let text = match content_type {
+        .Some(found) => found,
+        .None => { return false }
+    }
+    if text.len() < WAI_FORM_TYPE.len() { return false }
+    for i in 0..WAI_FORM_TYPE.len() {
+        if wai_ascii_lower(text.byte(i)) != WAI_FORM_TYPE.byte(i) { return false }
+    }
+    if text.len() == WAI_FORM_TYPE.len() { return true }
+    let at: u64 = WAI_FORM_TYPE.len()
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !is_js_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    if at >= text.len() { return false }
+    text.byte(at) == ';'
+}
+
+/// URLSearchParams.get over a form-urlencoded body (first decoded match).
+priv fn wai_form_get(body: str, wanted: str) -> Option<str> {
+    let scan: u64 = 0
+    while scan <= body.len() {
+        let end: u64 = body.len()
+        for j in scan..body.len() {
+            if body.byte(j) == '&' {
+                end = j
+                break
+            }
+        }
+        if end > scan {
+            let eq: i64 = -1
+            for j in scan..end {
+                if body.byte(j) == '=' {
+                    eq = j.to_i64()
+                    break
+                }
+            }
+            let name_raw: str = if eq >= 0 { body[scan..eq.to_u64()].clone() } else { body[scan..end].clone() }
+            let value_raw: str = if eq >= 0 { body[eq.to_u64() + 1..end].clone() } else { "" }
+            if decode_form_value(name_raw) == wanted {
+                return .Some(decode_form_value(value_raw))
+            }
+        }
+        if end >= body.len() { break }
+        scan = end + 1
+    }
+    .None
+}
+
+priv fn wai_last_hash_tail(text: str) -> str {
+    let cut: u64 = 0
+    let found: bool = false
+    for i in 0..text.len() {
+        if text.byte(i) == '#' {
+            cut = i + 1
+            found = true
+        }
+    }
+    if found { text[cut..text.len()].clone() } else { text.clone() }
+}
+
+pub fn workspace_access_ingress_submission_value(body: str) -> WaiSubmissionOut {
+    let invalid = WaiSubmissionOut { ok: false, capability: "", key: "" }
+    let raw_link = match wai_form_get(body, "link") {
+        .Some(found) => found,
+        .None => ""
+    }
+    let raw_key = match wai_form_get(body, "key") {
+        .Some(found) => found,
+        .None => ""
+    }
+    let capability = wai_last_hash_tail(trim_js(raw_link))
+    let key = trim_js(raw_key)
+    if !valid_workspace_access_capability(capability) { return invalid }
+    if !valid_workspace_access_key(key) { return invalid }
+    WaiSubmissionOut { ok: true, capability, key }
+}
+
+/// JavaScript String.prototype.slice(start) / split("/") over a pathname.
+priv fn wai_slice_utf16(text: str, start: u64) -> str {
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() <= start { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[start..units.len()])
+}
+
+priv fn wai_split_slash(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '/' {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+priv fn wai_route_target(pathname: str) -> Option<WaiTarget> {
+    let rest = wai_slice_utf16(pathname, WAI_CONNECT_PATH.len())
+    let parts = wai_split_slash(rest)
+    // const [, key, turnID, extra] = ...
+    if parts.len() >= 4u64 { return .None }
+    let key_raw = if parts.len() >= 2u64 { parts[1].clone() } else { "" }
+    let turn_raw: Option<str> = if parts.len() >= 3u64 { .Some(parts[2].clone()) } else { .None }
+    let decoded = match safe_decode_text(key_raw) {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !is_conversation_key(decoded) { return .None }
+    let turn = match turn_raw {
+        .Some(found) => found,
+        .None => { return .None }
+    }
+    if !valid_workspace_access_turn_id(turn) { return .None }
+    .Some(WaiTarget { key: decoded, turnID: turn })
+}
+
+priv fn wai_page_spec(status: f64, message: str, target: Option<WaiTarget>) -> WaiPageSpec {
+    WaiPageSpec { status, message: message.clone(), target: target.clone() }
+}
+
+pub fn workspace_access_ingress_connect_route_value(input: WaiConnectRouteIn) -> WaiRouteOut {
+    let target = match wai_route_target(input.pathname) {
+        .Some(found) => found,
+        .None => { return WaiRouteOut { action: "page", page: wai_page_spec(404.0, WAI_MSG_NOT_FOUND.clone(), .None), target: .None } }
+    }
+    if input.protocol != "https:" {
+        return WaiRouteOut { action: "page", page: wai_page_spec(404.0, WAI_MSG_NOT_FOUND.clone(), .None), target: .None }
+    }
+    if input.method == "GET" {
+        return WaiRouteOut {
+            action: "page",
+            page: wai_page_spec(200.0, WAI_MSG_GET.clone(), .Some(target)),
+            target: .None,
+        }
+    }
+    let origin_ok = match input.originHeader {
+        .Some(header) => header == input.urlOrigin,
+        .None => false,
+    }
+    if input.method != "POST" || !origin_ok {
+        return WaiRouteOut { action: "page", page: wai_page_spec(403.0, WAI_MSG_FORBIDDEN.clone(), .None), target: .None }
+    }
+    WaiRouteOut {
+        action: "submission",
+        page: wai_page_spec(400.0, WAI_MSG_BAD_SUBMISSION.clone(), .None),
+        target: .Some(target),
+    }
+}
+
+pub fn workspace_access_ingress_forward_plan_value(input: WaiForwardIn) -> WaiForwardOut {
+    if input.ok { return WaiForwardOut { status: 200.0, message: WAI_MSG_CONFIRMED.clone() } }
+    if input.status == 410.0 { return WaiForwardOut { status: 410.0, message: WAI_MSG_EXPIRED.clone() } }
+    if input.status == 422.0 { return WaiForwardOut { status: 422.0, message: WAI_MSG_REFUSED.clone() } }
+    WaiForwardOut { status: 503.0, message: WAI_MSG_UNAVAILABLE.clone() }
+}
+
+pub fn workspace_access_ingress_submit_payload_value(input: WaiSubmitPayload) -> WaiSubmitPayload {
+    WaiSubmitPayload {
+        capability: input.capability.clone(),
+        key: input.key.clone(),
+        origin: input.origin.clone(),
+        turnID: input.turnID.clone(),
+    }
+}
+
+pub fn workspace_access_ingress_link_payload_value(input: WaiLinkPayload) -> WaiLinkPayload {
+    WaiLinkPayload {
+        user: input.user.clone(),
+        team: input.team.clone(),
+        channel: input.channel.clone(),
+        turnID: input.turnID.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_access_ingress_is_action_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiPayloadIn = try { std.json.decode_bytes<WaiPayloadIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_ingress_is_action_value(parsed.payload) { 1 } else { 0 }
+}
+
+pub fn workspace_access_ingress_action_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiActionPlanIn = try { std.json.decode_bytes<WaiActionPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiActionPlanOut>(workspace_access_ingress_action_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_access_ingress_channel_owns_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiChannelOwnsIn = try { std.json.decode_bytes<WaiChannelOwnsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_ingress_channel_owns_value(parsed) { 1 } else { 0 }
+}
+
+pub fn workspace_access_ingress_link_refusal_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiStatusIn = try { std.json.decode_bytes<WaiStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_ingress_link_refusal_value(parsed.status), mut out)
+}
+
+pub fn workspace_access_ingress_target_path_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiTarget = try { std.json.decode_bytes<WaiTarget>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_ingress_target_path_value(parsed), mut out)
+}
+
+pub fn workspace_access_ingress_link_message_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiHrefIn = try { std.json.decode_bytes<WaiHrefIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(workspace_access_ingress_link_message_value(parsed.href), mut out)
+}
+
+pub fn workspace_access_ingress_page_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiPageIn = try { std.json.decode_bytes<WaiPageIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiPageOut>(workspace_access_ingress_page_value(parsed)), mut out)
+}
+
+pub fn workspace_access_ingress_submission_type_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiContentTypeIn = try { std.json.decode_bytes<WaiContentTypeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if workspace_access_ingress_submission_type_value(parsed.contentType) { 1 } else { 0 }
+}
+
+pub fn workspace_access_ingress_submission_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiBodyIn = try { std.json.decode_bytes<WaiBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiSubmissionOut>(workspace_access_ingress_submission_value(parsed.body)), mut out)
+}
+
+pub fn workspace_access_ingress_connect_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiConnectRouteIn = try { std.json.decode_bytes<WaiConnectRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiRouteOut>(workspace_access_ingress_connect_route_value(parsed)), mut out)
+}
+
+pub fn workspace_access_ingress_forward_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiForwardIn = try { std.json.decode_bytes<WaiForwardIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiForwardOut>(workspace_access_ingress_forward_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_access_ingress_submit_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiSubmitPayload = try { std.json.decode_bytes<WaiSubmitPayload>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiSubmitPayload>(workspace_access_ingress_submit_payload_value(parsed)), mut out)
+}
+
+pub fn workspace_access_ingress_link_payload_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WaiLinkPayload = try { std.json.decode_bytes<WaiLinkPayload>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WaiLinkPayload>(workspace_access_ingress_link_payload_value(parsed)), mut out)
+}
+
+@export("workspace_access_ingress_is_action")
+pub fn wasm_workspace_access_ingress_is_action(input: [u8]) -> i32 {
+    workspace_access_ingress_is_action_abi(input)
+}
+
+@export("workspace_access_ingress_action_plan")
+pub fn wasm_workspace_access_ingress_action_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_action_plan_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_channel_owns")
+pub fn wasm_workspace_access_ingress_channel_owns(input: [u8]) -> i32 {
+    workspace_access_ingress_channel_owns_abi(input)
+}
+
+@export("workspace_access_ingress_link_refusal")
+pub fn wasm_workspace_access_ingress_link_refusal(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_link_refusal_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_target_path")
+pub fn wasm_workspace_access_ingress_target_path(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_target_path_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_link_message")
+pub fn wasm_workspace_access_ingress_link_message(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_link_message_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_page")
+pub fn wasm_workspace_access_ingress_page(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_page_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_submission_type")
+pub fn wasm_workspace_access_ingress_submission_type(input: [u8]) -> i32 {
+    workspace_access_ingress_submission_type_abi(input)
+}
+
+@export("workspace_access_ingress_submission")
+pub fn wasm_workspace_access_ingress_submission(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_submission_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_connect_route")
+pub fn wasm_workspace_access_ingress_connect_route(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_connect_route_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_forward_plan")
+pub fn wasm_workspace_access_ingress_forward_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_forward_plan_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_submit_payload")
+pub fn wasm_workspace_access_ingress_submit_payload(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_submit_payload_abi(input, mut out)
+}
+
+@export("workspace_access_ingress_link_payload")
+pub fn wasm_workspace_access_ingress_link_payload(input: [u8], mut out: [u8]) -> i32 {
+    workspace_access_ingress_link_payload_abi(input, mut out)
+}

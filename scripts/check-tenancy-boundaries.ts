@@ -173,8 +173,6 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "dispatch re-check keeps the documented backfill window" },
       { file: "src/slack-ingress.ts", line: 'if (tenancyMode(env) === "legacy") {',
         reason: "unbound channels stay on legacy keys only in the explicit backfill window" },
-      { file: "src/workspace-access-ingress.ts", line: 'return tenancyMode(env) === "legacy" && !owner',
-        reason: "workspace links keep the pre-tenancy projection only in the explicit window" },
       { file: "src/vault.ts", line: 'if (key === PRE_TENANT_CONVERSATION || tenancyMode(env) === "legacy") return LEGACY_SETTINGS_NAME',
         reason: "the explicit backfill window keeps un-namespaced conversations on the global DO" },
     ],

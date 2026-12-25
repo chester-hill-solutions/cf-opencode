@@ -48,6 +48,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-check-registration.ts` | Workspace-check registration GitHub settings scope gate, offline setup pin projection, registry request plan, Slack notify skip/post plan and response acknowledgement decision methods |
 | `src/blood/api-workspace-check-collector.ts` | Workspace-check collector config/owner/route/gate/plan decision methods |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
+| `src/blood/api-workspace-access-ingress.ts` | Workspace-access ingress action classification, payload/button-target and signed-actor validation, channel ownership, link refusal/path/message projections, connect page HTML/header rendering, submission content-type/body validation/normalization, connect-route precedence, forward-submission response plan and ordered payload methods |
+| `src/blood/wasm-workspace-access-ingress.ts` | Wasm export signatures for workspace-access ingress decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-revision.ts` | Conversation workspace-revision submit/session/receipt decision plans and binding/checkout/remote verification gates |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
@@ -376,6 +378,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-checks.ts` | `workspace_checks.blood` (distinct from `workspace_check.blood`, `workspace_check_dispatch.blood` and `workspace_check_snapshot.blood`) | turn-owner matching (matching binding, active turn match/reserved/safe), owner parsing/identity/grant validation, public check request projection and base-operator refusal, freshness status/body current/stale/unknown and embedded revision rules, read deadline/chunk limits, upload descriptor header/digest validation, stored-source metadata/length/framing and stream source/digest acceptance, source metadata and offline/project setup gates, embedded reuse/recovery/head fencing/requested/exported intent projection, list/create/intent-limit/busy/eligibility/binding-conflict gates, route/method/id/operation plans, exact error/response plans, review evidence classification and review payload projection | storage/R2/DO reads/writes/transactions, decryption/encryption, crypto keys and SHA-256 hashing, container control HTTP/git/network I/O, streams, `AbortSignal`/timeouts, clocks (`Date.now`), error classes/throw mapping, orchestration and `Response` construction |
 | `src/conversation/workspace-check-source.ts` | `workspace_check_source.blood` (reusing `workspace_check.blood` OID predicate, `workspace_check_snapshot.blood` base paths, `workspace_repository.blood` receipt parsing/canonical binding JSON, `conversation_admissions.blood` JSON helpers, `alerts.blood` number formatting and `abi.blood`) | OID predicate; bound-base vs working HEAD and snapshot request path/body plans with exact field order and own-undefined preservation; checked-HEAD receipt/binding/JSON-equality/mode/worktree/commit/tree/width/target validation with invalid-receipt vs unavailable precedence and exact 409 unavailable decision | `CheckError`/`WorkspaceRepositoryValidationError` classes and throw mapping (including native TypeError for nullish bodies), `AbortSignal`/timeouts and control fetch orchestration |
 | `src/conversation/workspace-access.ts` | `workspace_access.blood` (reusing `turns.blood`, `control_auth.blood` and `slack_forms.blood`) | issue/submit/tool input validation (actor/turn/capability patterns, workspace-key bounds, strict tool keys, UTF-16 limits), route/method/auth/scope gates, request/live-link/active/scope classification, catalog/error/lookup/saved-status/workspace-source projections, request-access and migration plans, prompt claim/message/posted projections, stage/verified/expired/remembered record plans with explicit undefined-marker preservation, credential preimage projection, connection JSON equality, observe/continue/expire/resume/can-resume/patch/synthetic decisions and prompt/status text | Durable Object storage/transactions, vault and Settings credential RPC, Slack/workspace HTTP, WebCrypto SHA-256, UUID/capability randomness, clocks (`Date.now`), logging/error throws, `Response` construction and orchestration |
+| `src/workspace-access-ingress.ts` | `workspace_access_ingress.blood` (reusing `workspace_access.blood` actor/turn/capability/key validation, `work_turn_link.blood` conversation-key pattern and form decoding, `conversation_key.blood` percent decoding, `workspace_profile.blood` encodeURIComponent, `tenancy.blood` key parsing/prefix and tenancy mode, `control_plane.blood` JS string coercion and `abi.blood` JSON/text/whitespace helpers) | Slack connect-button action_id classification; button-value JSON parsing and connect-target key/turn validation with encoded path; signed actor validation and normalization; channel ownership decisions (resolved agent-prefix match, unbound legacy-mode legacy-key acceptance, legacy namespace check, invalid/unavailable denial); link refusal and private-link message projections; connect page form/script/CSP/header-order rendering; urlencoded content-type prefix/whitespace/semicolon rules; URLSearchParams-like field decoding with trim/last-hash-tail/capability/key validation; connect route target/protocol/GET/POST/origin precedence; forward-submission response status precedence; ordered submit/link payload plans | Slack signature/canary checks, D1 channel resolution, conversation stub fetches, Slack replies, bounded request body reading and `TextDecoder`, crypto capability nonce, clocks, logging, `Response` construction and async orchestration |
 | `src/conversation/checkpoints.ts` | `checkpoints.blood` (reusing `archive_policy.blood`, `workspace_profile.blood` and `objective_evidence.blood`) | constants/prefix/part-key/archive request plans (strict encrypted match, encoded `since`, timeout), source quiescence and crypto-key/decrypt gates, latest manifest/recorded/legacy mode and selection, missing manifest/recorded errors with telemetry reasons, split verification precedence (incomplete, metadata, plaintext policy, object mismatch, stream overflow, empty), prune retention/delete ordering, upload mode/metadata/head verification, require-part and legacy/state/workspace response-gate error precedence, publication manifest/patch field order, retry gate/abandon/recovered/retry ordered effects, capture success/failure patch/telemetry/timing plans and explicit undefined markers | storage/R2/DO reads/writes/transactions, container HTTP/streams, archive crypto/keys/hashing, clocks (`Date.now`), `checkpointFailure` classification and error classes/throws, `withSpan`/telemetry emission, runtime-use wrapper and orchestration |
 | `src/conversation/source-checkpoint.ts` | `source_checkpoint.blood` (reusing `workspace_patch.blood` and `checkpoints.blood`) | constants/path/route/request plans (method/allow precedence, capture request URL/body/header/timeout/redirect and response 413/504/non-OK precedence), matching-source binding/base equality and public receipt projection preserving key order, status field order (workspace checkpoint time, strict pending, activity-after-capture turns, failure/restore nullish projections), `checkpointFailure` size-limit-over-timeout classification, key/presence/metadata/length/digest verification gates with error-code precedence, publish base/binding/patch-key/source-record/patch plans, download plan/recheck/header/error mapping (404/409/503 and corrupt/missing/unavailable precedence) | store/R2/container I/O, streams/timers, archive crypto/keys, SHA-256 hashing, clocks (`Date.now`), restore-record parsing in `workspace-source-checkpoint.ts`, error classes/throws and orchestration |
 | `src/conversation/branch-receipt.ts` | `branch_receipt.blood` (reusing `turns.blood`, `work_progress.blood`, `workspace_source_checkpoint.blood`, `source_checkpoint.blood`, `messages.blood` and `abi.blood` helpers) | binding/task truthiness and status selection (unused/unclaimed/unavailable), turn lookup with strict bindingID/digest presence and equality gates, lost-queue reconciliation, progress/attention projection with explicit undefined state preservation, recovery projection (workspace checkpoint time, strict pending, matching-source SHA-256, activity after capture, legacy/versioned restore-failure reason, source/workspace failure reasons and exact key order) | `ConversationState`/types only; wrapper delegates one wasm call; no I/O, clocks, crypto or error classes |
@@ -3396,3 +3399,81 @@ new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
 and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
 check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (workspace-access ingress decisions)
+
+A 220-check differential run compared the archived `git archive HEAD`
+`src/workspace-access-ingress.ts` with the Blood-backed wrapper in the same Bun
+process, with deterministic crypto nonces and mocked D1/channel resolution,
+conversation stubs, Slack fetch and errors. Responses (status, ordered headers,
+exact HTML and body text), forwarded fetch URLs/methods/headers/body field
+order, Slack private replies and call timelines matched exactly (0 diffs)
+across: 18 action-classification payload shapes (arrays/objects/null/primitives);
+144 channel-ownership combinations (all five resolution states, D1
+bound/invalid/unavailable rows, tenancy present/absent, undefined/null/empty/
+strict/legacy/other modes, legacy/namespaced/missing/non-string keys and
+team/channel undefined/empty/matched edges); 24 connect-page routes and
+submissions, each comparing both response and call timeline (encoded/malformed/
+extra/missing paths, http/https protocols, GET/lowercase/HEAD/PUT,
+matching/missing/mismatched origins, missing/wrong/case-variant/parameterized
+content types, valid/missing/malformed/duplicate/oversized bodies,
+200/410/422/500 forward responses and fetch throws); and 10 action-handler
+scenarios (undefined payload, missing bot
+token, invalid value/actor, legacy success, 403/500 refusals, thrown stub,
+namespaced denial and omitted thread).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceAccessIngressIsAction` | 3.584 us | `workspaceAccessIngressActionPlan` (valid) | 4.824 us |
+| `workspaceAccessIngressActionPlan` (reject) | 0.787 us | `workspaceAccessIngressChannelOwns` (resolved) | 1.716 us |
+| `workspaceAccessIngressChannelOwns` (unbound) | 0.975 us | `workspaceAccessIngressLinkRefusal` | 0.504 us |
+| `workspaceAccessIngressTargetPath` | 0.892 us | `workspaceAccessIngressLinkMessage` | 0.850 us |
+| `workspaceAccessIngressPage` (no form) | 3.962 us | `workspaceAccessIngressPage` (form) | 7.794 us |
+| `workspaceAccessIngressSubmissionType` | 0.584 us | `workspaceAccessIngressSubmission` (valid, 2048-char key) | 16.369 us |
+| `workspaceAccessIngressConnectRoute` (GET) | 1.986 us | `workspaceAccessIngressConnectRoute` (POST) | 1.964 us |
+| `workspaceAccessIngressForwardPlan` (410) | 0.736 us | `workspaceAccessIngressSubmitPayload` | 4.554 us |
+| `workspaceAccessIngressLinkPayload` | 1.109 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `isWorkspaceAccessAction` | 0.005 us | 3.632 us | 690.8x |
+| `channelOwnsConversation` (legacy key, no D1) | 2.340 us | 2.171 us | 0.9x |
+| `workspaceConnectPage` (GET page) | 2.595 us | 12.571 us | 4.8x |
+
+The ingress action/target/actor classification and validation, channel
+ownership precedence, private-link refusal/path/message projections, connect
+page form/script/CSP/header rendering, urlencoded content-type and body
+validation/normalization, route precedence, forward-response status mapping and
+ordered submit/link payload descriptors now run in
+`workspace_access_ingress.blood`. TypeScript retains Slack signature/canary
+pre-checks, D1 resolution via `resolveChannelAgent`/`tenancyMode`, conversation
+stub fetches, Slack replies, bounded request body reading/`TextDecoder`,
+`randomWorkspaceAccessCapability`, `URL`/`Response` construction, logging and
+async orchestration. Reused instead of duplicating: `workspace_access.blood`
+validation helpers, `work_turn_link.blood` conversation-key pattern and form
+decoding, `conversation_key.blood` percent decoding,
+`workspace_profile.blood` encodeURIComponent, `tenancy.blood` key
+parsing/prefix/mode, `control_plane.blood` JS string coercion,
+`slack_forms.blood` number formatting, `conversation_admissions.blood` JSON
+helpers and `abi.blood`. The module adds no top-level wasm initialization. The
+legacy-mode allowance site for the removed `tenancyMode(env) === "legacy"` line
+was deleted from `scripts/check-tenancy-boundaries.ts` (tenancy scan: 489 files,
+17 allowlisted sites, 0 violations); no quality baseline was raised.
+
+Verification for this wave: `bun run build:blood` produced 16,504,880 bytes
+(sha256 `77d5d0f4bab91f0409e09db16874bc772adbd9d4ca2823104c6d2d64de6ffc8e`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,292 tests (10 new); targeted `bunx vitest run
+test/tenancy-boundaries.test.ts test/agent-settings.test.ts
+test/workspace-access.test.ts` passed 33 tests / 3 files; `bun test tests`
+passed 1,418 tests / 188 files; `bun run typecheck`, `bun run check:quality`
+(lint ratchet 741 existing identities; strict types 165 existing diagnostics;
+DRY 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing) and
+`bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
