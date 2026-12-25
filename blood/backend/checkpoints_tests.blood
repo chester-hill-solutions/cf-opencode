@@ -1,0 +1,338 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/checkpoints.blood.
+
+priv fn cpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { checkpoints_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prefix" { checkpoints_prefix_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "archiveKeys" { checkpoints_archive_keys_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "archivePlan" { checkpoints_archive_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cryptoKeyGate" { checkpoints_crypto_key_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "latestMode" { checkpoints_latest_mode_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "latestMissing" { checkpoints_latest_missing_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "latestRecorded" { checkpoints_latest_recorded_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacySelection" { checkpoints_legacy_selection_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "splitVerify" { checkpoints_split_verify_start_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "splitObject" { checkpoints_split_object_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "splitChunk" { checkpoints_split_chunk_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "splitEnd" { checkpoints_split_end_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prune" { checkpoints_prune_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "uploadGate" { checkpoints_upload_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "archiveMetadata" { checkpoints_archive_metadata_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "uploadHead" { checkpoints_upload_head_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requireLookup" { checkpoints_require_part_lookup_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requireMiss" { checkpoints_require_part_miss_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacyResponse" { checkpoints_legacy_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "legacyPatch" { checkpoints_legacy_patch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "statePart" { checkpoints_state_part_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "workspacePart" { checkpoints_workspace_part_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "archiveMode" { checkpoints_archive_mode_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publishSplit" { checkpoints_publish_split_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retryGate" { checkpoints_retry_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retryAbandon" { checkpoints_retry_abandon_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retryResult" { checkpoints_retry_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureSuccess" { checkpoints_capture_success_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureSuccessTelemetry" { checkpoints_capture_success_telemetry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureFailureIntro" { checkpoints_capture_failure_intro_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureFailureTelemetry" { checkpoints_capture_failure_telemetry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retryTiming" { checkpoints_retry_timing_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "captureFailurePatch" { checkpoints_capture_failure_patch_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn cpt_bool(kind: str, input: str) -> bool {
+    let out: [u8; 1] = [0; 1]
+    let n: i32 = if kind == "quiescent" { checkpoints_source_quiescent_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "skipped" { checkpoints_archive_skipped_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "decrypt" { checkpoints_decrypt_gate_abi(std.bytes.of_str(input), mut out) }
+    else { return false }
+    n == 1
+}
+
+const cp_manifest_part: str = r#"{"key":"workspaces/c1/workspace-100.tar.gz","size":10,"encrypted":false}"#
+const cp_state_part: str = r#"{"key":"workspaces/c1/state-100.tar.gz","size":20,"encrypted":false}"#
+
+test "checkpoints constants, prefix, keys and archive request plan" {
+    assert cpt_out("constants", "{}") ==
+        r#"{"retryMs":30000,"retryLimit":3,"keep":5,"archiveTimeoutMs":600000}"#
+    assert cpt_out("prefix", r#"{"conversationID":"c1"}"#) ==
+        r#"{"prefix":"workspaces/c1/","legacyKey":"workspaces/c1.tar.gz"}"#
+    assert cpt_out("prefix", r#"{"conversationID":"é/1"}"#) ==
+        r#"{"prefix":"workspaces/é/1/","legacyKey":"workspaces/é/1.tar.gz"}"#
+    assert cpt_out("archiveKeys", r#"{"prefix":"workspaces/c1/","startedAt":1700}"#) ==
+        r#"{"workspace":"workspaces/c1/workspace-1700.tar.gz","state":"workspaces/c1/state-1700.tar.gz"}"#
+    let plan = cpt_out("archivePlan", r#"{"encrypted":false,"checkpointEncrypted":false,"workspaceFingerprint":"a b/c","stateFingerprint":"s&1"}"#)
+    assert plan == r#"{"matching":true,"workspaceRequest":{"url":"http://container/checkpoint?part=workspace&since=a%20b%2Fc","timeoutMs":600000},"stateRequest":{"url":"http://container/checkpoint?part=state&since=s%261","timeoutMs":600000}}"#
+    let no_match = cpt_out("archivePlan", r#"{"encrypted":false,"checkpointEncrypted":true,"workspaceFingerprint":"fp","stateFingerprint":"sf"}"#)
+    assert no_match == r#"{"matching":false,"workspaceRequest":{"url":"http://container/checkpoint?part=workspace&since=","timeoutMs":600000},"stateRequest":{"url":"http://container/checkpoint?part=state&since=","timeoutMs":600000}}"#
+    let absent = cpt_out("archivePlan", r#"{"encrypted":false,"workspaceFingerprint":"fp"}"#)
+    assert absent == r#"{"matching":false,"workspaceRequest":{"url":"http://container/checkpoint?part=workspace&since=","timeoutMs":600000},"stateRequest":{"url":"http://container/checkpoint?part=state&since=","timeoutMs":600000}}"#
+    let keyed = cpt_out("archivePlan", r#"{"encrypted":true,"checkpointEncrypted":true,"workspaceFingerprint":"","stateFingerprint":null}"#)
+    assert keyed == r#"{"matching":true,"workspaceRequest":{"url":"http://container/checkpoint?part=workspace&since=","timeoutMs":600000},"stateRequest":{"url":"http://container/checkpoint?part=state&since=","timeoutMs":600000}}"#
+}
+
+test "checkpoints source quiescence and crypto key gates" {
+    assert cpt_bool("quiescent", r#"{"state":{}}"#)
+    assert cpt_bool("quiescent", r#"{"state":{"phase":"idle","turnID":"","budgetReservation":null}}"#)
+    assert !cpt_bool("quiescent", r#"{"state":{"turnID":"t1"}}"#)
+    assert !cpt_bool("quiescent", r#"{"state":{"budgetReservation":{"reservationID":"r1","dispatched":false}}}"#)
+    assert !cpt_bool("quiescent", r#"{"state":{"phase":"running"}}"#)
+    assert !cpt_bool("quiescent", r#"{"state":{"phase":"admitting"}}"#)
+    assert cpt_bool("quiescent", r#"{"state":{"phase":"settling"}}"#)
+    assert cpt_out("cryptoKeyGate", r#"{"configured":true,"masterPresent":true,"allowPlaintext":""}"#) ==
+        r#"{"action":"keyring","error":""}"#
+    assert cpt_out("cryptoKeyGate", r#"{"configured":true,"masterPresent":false,"allowPlaintext":""}"#) ==
+        r#"{"action":"keyring","error":""}"#
+    assert cpt_out("cryptoKeyGate", r#"{"configured":false,"masterPresent":false,"allowPlaintext":"1"}"#) ==
+        r#"{"action":"none","error":""}"#
+    assert cpt_out("cryptoKeyGate", r#"{"configured":false,"masterPresent":false,"allowPlaintext":""}"#) ==
+        r#"{"action":"error","error":"VAULT_MASTER_KEY is required to encrypt checkpoints; set it or explicitly allow plaintext archives"}"#
+    assert cpt_out("cryptoKeyGate", r#"{"configured":false,"masterPresent":true,"allowPlaintext":"1"}"#) ==
+        r#"{"action":"error","error":"VAULT_MASTER_KEY is required to encrypt checkpoints; set it or explicitly allow plaintext archives"}"#
+}
+
+test "checkpoints latest mode, missing errors and legacy selection" {
+    assert cpt_out("latestMode", r#"{"state":{}}"#) ==
+        r#"{"kind":"legacy","workspaceKey":null,"stateKey":null,"recordedKey":null}"#
+    assert cpt_out("latestMode", r#"{"state":{"checkpointKey":"workspaces/c1/1.tar.gz"}}"#) ==
+        r#"{"kind":"recorded","workspaceKey":null,"stateKey":null,"recordedKey":"workspaces/c1/1.tar.gz"}"#
+    assert cpt_out("latestMode", r#"{"state":{"checkpointKey":""}}"#) ==
+        r#"{"kind":"legacy","workspaceKey":null,"stateKey":null,"recordedKey":null}"#
+    let empty_manifest = r#"{"state":{"checkpointManifest":{},"checkpointKey":"recorded"}}"#
+    assert cpt_out("latestMode", empty_manifest) == r#"{"kind":"recorded","workspaceKey":null,"stateKey":null,"recordedKey":"recorded"}"#
+    assert cpt_out("latestMode", "{\"state\":{\"checkpointManifest\":{\"workspace\":${cp_manifest_part}}}}") ==
+        r#"{"kind":"manifest","workspaceKey":"workspaces/c1/workspace-100.tar.gz","stateKey":null,"recordedKey":null}"#
+    assert cpt_out("latestMode", "{\"state\":{\"checkpointManifest\":{\"workspace\":${cp_manifest_part},\"state\":${cp_state_part}}}}") ==
+        r#"{"kind":"manifest","workspaceKey":"workspaces/c1/workspace-100.tar.gz","stateKey":"workspaces/c1/state-100.tar.gz","recordedKey":null}"#
+    assert cpt_out("latestMissing", r#"{"kind":"workspace","key":"w","present":true}"#) ==
+        r#"{"ok":true,"event":"","reasonCode":"","error":""}"#
+    assert cpt_out("latestMissing", r#"{"kind":"workspace","key":"w","present":false}"#) ==
+        r#"{"ok":false,"event":"checkpoint.manifest.missing","reasonCode":"workspace_archive_missing","error":"checkpoint manifest workspace is missing: w"}"#
+    assert cpt_out("latestMissing", r#"{"kind":"state","key":"s","present":false}"#) ==
+        r#"{"ok":false,"event":"checkpoint.manifest.missing","reasonCode":"state_archive_missing","error":"checkpoint manifest state is missing: s"}"#
+    assert cpt_out("latestRecorded", r#"{"key":"r","present":true}"#) == r#"{"ok":true,"error":""}"#
+    assert cpt_out("latestRecorded", r#"{"key":"r","present":false}"#) ==
+        r#"{"ok":false,"error":"recorded checkpoint is missing: r"}"#
+    let legacy = cpt_out("legacySelection", r#"{"conversationID":"c1","prefix":"workspaces/c1/","keys":["workspaces/c1/workspace-100.tar.gz","workspaces/c1/2.tar.gz","workspaces/c1/10.tar.gz","workspaces/c1/x.tar.gz","workspaces/c1/3.tar.gz "]}"#)
+    assert legacy == r#"{"key":"workspaces/c1/2.tar.gz","numeric":true}"#
+    let fallback = cpt_out("legacySelection", r#"{"conversationID":"c1","prefix":"workspaces/c1/","keys":["workspaces/c1/workspace-100.tar.gz","workspaces/c1/.tar.gz","workspaces/c1/a1.tar.gz"]}"#)
+    assert fallback == r#"{"key":"workspaces/c1.tar.gz","numeric":false}"#
+    let no_numeric = cpt_out("legacySelection", r#"{"conversationID":"c1","prefix":"workspaces/c1/","keys":[]}"#)
+    assert no_numeric == r#"{"key":"workspaces/c1.tar.gz","numeric":false}"#
+}
+
+test "checkpoints split verification precedence and stream bounds" {
+    let base = r#"{"manifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":false},"state":{"key":"workspaces/c1/state-1.tar.gz","size":7,"encrypted":false}},"prefix":"workspaces/c1/","masterPresent":false,"allowPlaintext":"1"}"#
+    assert cpt_out("splitVerify", base) ==
+        r#"{"ok":true,"error":"","parts":[{"kind":"workspace","key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":false},{"kind":"state","key":"workspaces/c1/state-1.tar.gz","size":7,"encrypted":false}]}"#
+    let no_state = r#"{"manifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":false}},"prefix":"workspaces/c1/","allowPlaintext":"1"}"#
+    assert cpt_out("splitVerify", no_state) == r#"{"ok":false,"error":"split checkpoint is incomplete","parts":[]}"#
+    let same = base.replace("state-1.tar.gz", "workspace-1.tar.gz")
+    assert cpt_out("splitVerify", same) == r#"{"ok":false,"error":"split checkpoint is incomplete","parts":[]}"#
+    let bad_prefix = base.replace("\"workspaces/c1/state-1.tar.gz\",\"size\":7", "\"other/state-1.tar.gz\",\"size\":7")
+    assert cpt_out("splitVerify", bad_prefix) == r#"{"ok":false,"error":"split checkpoint metadata is invalid","parts":[]}"#
+    let zero = base.replace("\"size\":7", "\"size\":0")
+    assert cpt_out("splitVerify", zero) == r#"{"ok":false,"error":"split checkpoint metadata is invalid","parts":[]}"#
+    let frac = base.replace("\"size\":7", "\"size\":7.5")
+    assert cpt_out("splitVerify", frac) == r#"{"ok":false,"error":"split checkpoint metadata is invalid","parts":[]}"#
+    let str_size = base.replace("\"size\":7", "\"size\":\"7\"")
+    assert cpt_out("splitVerify", str_size) == r#"{"ok":false,"error":"split checkpoint metadata is invalid","parts":[]}"#
+    let bad_enc = base.replace("\"encrypted\":false}},\"prefix", "\"encrypted\":\"0\"}},\"prefix")
+    assert cpt_out("splitVerify", bad_enc) == r#"{"ok":false,"error":"split checkpoint metadata is invalid","parts":[]}"#
+    let plaintext_required = r#"{"manifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":false},"state":{"key":"workspaces/c1/state-1.tar.gz","size":7,"encrypted":true}},"prefix":"workspaces/c1/","requireEncrypted":true,"allowPlaintext":"1"}"#
+    assert cpt_out("splitVerify", plaintext_required) == r#"{"ok":false,"error":"plaintext checkpoint archives are disabled","parts":[]}"#
+    let plaintext_denied = r#"{"manifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":false},"state":{"key":"workspaces/c1/state-1.tar.gz","size":7,"encrypted":false}},"prefix":"workspaces/c1/","allowPlaintext":""}"#
+    assert cpt_out("splitVerify", plaintext_denied) == r#"{"ok":false,"error":"plaintext checkpoint archives are disabled","parts":[]}"#
+    let encrypted = r#"{"manifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz","size":5,"encrypted":true},"state":{"key":"workspaces/c1/state-1.tar.gz","size":7,"encrypted":true}},"prefix":"workspaces/c1/","requireEncrypted":true,"allowPlaintext":""}"#
+    assert cpt_out("splitVerify", encrypted).contains("\"ok\":true")
+
+    let matched = r#"{"present":true,"size":5,"metadataEncrypted":"1","expectedSize":5,"encrypted":true}"#
+    assert cpt_out("splitObject", matched) == r#"{"ok":true,"error":""}"#
+    let plain_match = r#"{"present":true,"size":5,"metadataEncrypted":"0","expectedSize":5,"encrypted":false}"#
+    assert cpt_out("splitObject", plain_match) == r#"{"ok":true,"error":""}"#
+    for bad in [
+        r#"{"present":false,"size":5,"metadataEncrypted":"1","expectedSize":5,"encrypted":true}"#,
+        r#"{"present":true,"size":4,"metadataEncrypted":"1","expectedSize":5,"encrypted":true}"#,
+        r#"{"present":true,"size":5,"metadataEncrypted":"0","expectedSize":5,"encrypted":true}"#,
+        r#"{"present":true,"size":5,"expectedSize":5,"encrypted":false}"#,
+    ] {
+        assert cpt_out("splitObject", bad) == r#"{"ok":false,"error":"split checkpoint object does not match its manifest"}"#
+    }
+
+    assert cpt_out("splitChunk", r#"{"bytes":0,"chunkBytes":4}"#) == r#"{"bytes":4,"tooLarge":false,"error":""}"#
+    assert cpt_out("splitChunk", r#"{"bytes":9007199254740990,"chunkBytes":1}"#) ==
+        r#"{"bytes":9007199254740991,"tooLarge":false,"error":""}"#
+    assert cpt_out("splitChunk", r#"{"bytes":9007199254740991,"chunkBytes":1}"#) ==
+        r#"{"bytes":9007199254740992,"tooLarge":true,"error":"split checkpoint archive is too large"}"#
+    assert cpt_out("splitChunk", r#"{"bytes":0,"chunkBytes":0.5}"#) ==
+        r#"{"bytes":0.5,"tooLarge":true,"error":"split checkpoint archive is too large"}"#
+    assert cpt_out("splitEnd", r#"{"bytes":4}"#) == r#"{"ok":true,"error":""}"#
+    assert cpt_out("splitEnd", r#"{"bytes":0}"#) == r#"{"ok":false,"error":"split checkpoint archive is empty"}"#
+}
+
+test "checkpoints prune plan retains newest five and active parts in delete order" {
+    let keys = r#"["workspaces/c1/workspace-105.tar.gz","workspaces/c1/state-99.tar.gz","workspaces/c1/workspace-100.tar.gz","workspaces/c1/workspace-101.tar.gz","workspaces/c1/workspace-102.tar.gz","workspaces/c1/workspace-103.tar.gz","workspaces/c1/workspace-104.tar.gz","workspaces/c1/state-100.tar.gz","workspaces/c1/state-101.tar.gz","workspaces/c1/state-102.tar.gz","workspaces/c1/state-103.tar.gz","workspaces/c1/state-104.tar.gz","workspaces/c1/state-105.tar.gz","workspaces/c1/backup-workspace-100.tar.gz","workspaces/c1/workspace-x.tar.gz"]"#
+    let state = "{\"checkpointKey\":\"workspaces/c1/workspace-100.tar.gz\",\"checkpointManifest\":{\"workspace\":${cp_manifest_part},\"state\":{\"key\":\"workspaces/c1/state-100.tar.gz\"}}}"
+    let input = "{\"prefix\":\"workspaces/c1/\",\"keys\":${keys},\"state\":${state}}"
+    assert cpt_out("prune", input) ==
+        r#"{"deleteKeys":["workspaces/c1/state-101.tar.gz"],"count":1,"event":"checkpoint.pruned"}"#
+    let active_only = r#"{"prefix":"workspaces/c1/","keys":["workspaces/c1/workspace-1.tar.gz"],"state":{"checkpointManifest":{"workspace":{"key":"workspaces/c1/workspace-1.tar.gz"}}}}"#
+    assert cpt_out("prune", active_only) == r#"{"deleteKeys":[],"count":0,"event":"checkpoint.pruned"}"#
+    let unrelated = r#"{"prefix":"workspaces/c1/","keys":["workspaces/c1/foreign","workspaces/c2/workspace-1.tar.gz"]}"#
+    assert cpt_out("prune", unrelated) == r#"{"deleteKeys":[],"count":0,"event":"checkpoint.pruned"}"#
+}
+
+test "checkpoints upload gate, metadata and head verification" {
+    assert cpt_out("uploadGate", r#"{"hasBody":false,"encrypted":false,"contentLength":"5"}"#) ==
+        r#"{"ok":false,"error":"checkpoint part has no body","mode":"","fixedLength":0}"#
+    assert cpt_out("uploadGate", r#"{"hasBody":true,"encrypted":true,"contentLength":"12"}"#) ==
+        r#"{"ok":true,"error":"","mode":"encrypted-stream","fixedLength":12}"#
+    assert cpt_out("uploadGate", r#"{"hasBody":true,"encrypted":true,"contentLength":"abc"}"#) ==
+        r#"{"ok":true,"error":"","mode":"encrypted-buffer","fixedLength":0}"#
+    assert cpt_out("uploadGate", r#"{"hasBody":true,"encrypted":true}"#) ==
+        r#"{"ok":true,"error":"","mode":"encrypted-buffer","fixedLength":0}"#
+    assert cpt_out("uploadGate", r#"{"hasBody":true,"encrypted":false,"contentLength":"0"}"#) ==
+        r#"{"ok":true,"error":"","mode":"plain-buffer","fixedLength":0}"#
+    assert cpt_out("uploadGate", r#"{"hasBody":true,"encrypted":false,"contentLength":" 7 "}"#) ==
+        r#"{"ok":true,"error":"","mode":"plain-stream","fixedLength":7}"#
+    assert cpt_out("archiveMetadata", r#"{"encrypted":true,"keyId":"kid"}"#) ==
+        r#"{"customMetadata":{"encrypted":"1","keyId":"kid"}}"#
+    assert cpt_out("archiveMetadata", r#"{"encrypted":false}"#) ==
+        r#"{"customMetadata":{"encrypted":"0"}}"#
+    assert cpt_out("archiveMetadata", r#"{"encrypted":true,"keyId":""}"#) ==
+        r#"{"customMetadata":{"encrypted":"1"}}"#
+    assert cpt_out("uploadHead", r#"{"present":false,"storedSize":0,"bytes":5}"#) ==
+        r#"{"action":"throw","error":"checkpoint upload disappeared"}"#
+    assert cpt_out("uploadHead", r#"{"present":true,"storedSize":4,"bytes":5}"#) ==
+        r#"{"action":"delete-throw","error":"checkpoint size mismatch: 4 != 5"}"#
+    assert cpt_out("uploadHead", r#"{"present":true,"storedSize":5,"bytes":5}"#) ==
+        r#"{"action":"ok","error":""}"#
+}
+
+test "checkpoints require-part, legacy and split response gates preserve error precedence" {
+    assert cpt_out("requireLookup", r#"{"kind":"workspace","partKey":null}"#) == r#"{"needHead":false,"key":""}"#
+    assert cpt_out("requireLookup", r#"{"kind":"state","partKey":"k"}"#) == r#"{"needHead":true,"key":"k"}"#
+    assert cpt_out("requireMiss", r#"{"kind":"workspace","headPresent":true}"#) ==
+        r#"{"ok":true,"event":"","reasonCode":"","patch":null,"error":""}"#
+    assert cpt_out("requireMiss", r#"{"kind":"workspace","headPresent":false}"#) ==
+        r#"{"ok":false,"event":"checkpoint.missing","reasonCode":"workspace_archive_missing","patch":{"checkpointFingerprint":{"__aboiteauUndefined__":true},"checkpointKey":{"__aboiteauUndefined__":true}},"error":"checkpoint was skipped but the archive is missing"}"#
+    assert cpt_out("requireMiss", r#"{"kind":"state","headPresent":false}"#) ==
+        r#"{"ok":false,"event":"checkpoint.missing","reasonCode":"state_archive_missing","patch":{"checkpointStateFingerprint":{"__aboiteauUndefined__":true}},"error":"checkpoint was skipped but the archive is missing"}"#
+
+    assert cpt_out("legacyResponse", r#"{"status":204,"ok":true,"checkpointKey":"old"}"#) ==
+        r#"{"action":"skip","existingKey":"old","error":""}"#
+    assert cpt_out("legacyResponse", r#"{"status":204,"ok":true,"checkpointKey":""}"#) ==
+        r#"{"action":"skip","existingKey":null,"error":""}"#
+    assert cpt_out("legacyResponse", r#"{"status":504,"ok":false}"#) ==
+        r#"{"action":"error","existingKey":null,"error":"workspace checkpoint timed out"}"#
+    assert cpt_out("legacyResponse", r#"{"status":500,"ok":false}"#) ==
+        r#"{"action":"error","existingKey":null,"error":"workspace checkpoint returned 500"}"#
+    assert cpt_out("legacyResponse", r#"{"status":200,"ok":true}"#) ==
+        r#"{"action":"upload","existingKey":null,"error":""}"#
+    assert cpt_out("legacyPatch", r#"{"bytes":9,"key":"k","encrypted":false,"fingerprint":"fp"}"#) ==
+        r#"{"checkpointSize":9,"checkpointKey":"k","checkpointManifest":{"__aboiteauUndefined__":true},"checkpointEncrypted":false,"checkpointFingerprint":"fp"}"#
+    assert cpt_out("legacyPatch", r#"{"bytes":9,"key":"k","encrypted":true,"fingerprint":""}"#) ==
+        r#"{"checkpointSize":9,"checkpointKey":"k","checkpointManifest":{"__aboiteauUndefined__":true},"checkpointEncrypted":true}"#
+
+    assert cpt_out("statePart", r#"{"status":204,"ok":true,"manifestStateFingerprint":"mf"}"#) ==
+        r#"{"action":"skipped-no-archive","error":"state checkpoint was skipped but no archive exists","fingerprint":"mf","patch":{"checkpointStateFingerprint":{"__aboiteauUndefined__":true}}}"#
+    assert cpt_out("statePart", r#"{"status":204,"ok":true,"stateHeader":"hf","manifestStateFingerprint":"mf","manifestStatePresent":true}"#) ==
+        r#"{"action":"existing","error":"","fingerprint":"hf","patch":null}"#
+    assert cpt_out("statePart", r#"{"status":204,"ok":true,"stateHeader":"","manifestStateFingerprint":"mf","manifestStatePresent":true}"#) ==
+        r#"{"action":"existing","error":"","fingerprint":"","patch":null}"#
+    assert cpt_out("statePart", r#"{"status":404,"ok":false,"manifestStateFingerprint":"mf"}"#) ==
+        r#"{"action":"absent","error":"","fingerprint":"mf","patch":null}"#
+    assert cpt_out("statePart", r#"{"status":504,"ok":false}"#) ==
+        r#"{"action":"error","error":"state checkpoint timed out","fingerprint":null,"patch":null}"#
+    assert cpt_out("statePart", r#"{"status":500,"ok":false}"#) ==
+        r#"{"action":"error","error":"state checkpoint returned 500","fingerprint":null,"patch":null}"#
+    assert cpt_out("statePart", r#"{"status":200,"ok":true,"stateHeader":"hf"}"#) ==
+        r#"{"action":"upload","error":"","fingerprint":"hf","patch":null}"#
+    assert cpt_out("workspacePart", r#"{"status":204,"ok":true,"currentPresent":false}"#) ==
+        r#"{"action":"no-current","error":"checkpoint was skipped but no manifest exists","patch":{"checkpointFingerprint":{"__aboiteauUndefined__":true}}}"#
+    assert cpt_out("workspacePart", r#"{"status":204,"ok":true,"currentPresent":true}"#) ==
+        r#"{"action":"reuse","error":"","patch":null}"#
+    assert cpt_out("workspacePart", r#"{"status":500,"ok":false}"#) ==
+        r#"{"action":"error","error":"workspace checkpoint returned 500","patch":null}"#
+    assert cpt_out("workspacePart", r#"{"status":200,"ok":true}"#) ==
+        r#"{"action":"upload","error":"","patch":null}"#
+}
+
+test "checkpoints archive mode, skipped gate and split publication plan" {
+    assert cpt_out("archiveMode", r#"{"header":"split"}"#) == r#"{"mode":"split"}"#
+    assert cpt_out("archiveMode", r#"{"header":"Split"}"#) == r#"{"mode":"legacy"}"#
+    assert cpt_out("archiveMode", r#"{}"#) == r#"{"mode":"legacy"}"#
+    assert cpt_bool("skipped", r#"{"workspaceStatus":204,"uploadedState":false}"#)
+    assert !cpt_bool("skipped", r#"{"workspaceStatus":204,"uploadedState":true}"#)
+    assert !cpt_bool("skipped", r#"{"workspaceStatus":200,"uploadedState":false}"#)
+
+    let full = r#"{"workspaceKey":"w","workspaceSize":10,"workspaceEncrypted":false,"statePresent":true,"stateKey":"s","stateSize":20,"stateEncrypted":true,"encrypted":true,"now":123,"workspaceHeader":"wh","manifestFingerprint":"mf","stateFingerprint":"sf"}"#
+    let full_out = cpt_out("publishSplit", full)
+    assert full_out == r#"{"manifest":{"workspace":{"key":"w","size":10,"encrypted":false},"createdAt":123,"state":{"key":"s","size":20,"encrypted":true},"fingerprint":"wh","stateFingerprint":"sf"},"patch":{"checkpointManifest":{"workspace":{"key":"w","size":10,"encrypted":false},"createdAt":123,"state":{"key":"s","size":20,"encrypted":true},"fingerprint":"wh","stateFingerprint":"sf"},"checkpointKey":"w","checkpointSize":30,"checkpointEncrypted":true,"checkpointFingerprint":"wh","checkpointStateFingerprint":"sf"},"bytes":30}"#
+    let minimal = r#"{"workspaceKey":"w","workspaceSize":10,"workspaceEncrypted":false,"encrypted":false,"now":123,"workspaceHeader":"","manifestFingerprint":"mf"}"#
+    assert cpt_out("publishSplit", minimal) ==
+        r#"{"manifest":{"workspace":{"key":"w","size":10,"encrypted":false},"createdAt":123},"patch":{"checkpointManifest":{"workspace":{"key":"w","size":10,"encrypted":false},"createdAt":123},"checkpointKey":"w","checkpointSize":10,"checkpointEncrypted":false},"bytes":10}"#
+    let fallback = r#"{"workspaceKey":"w","workspaceSize":10,"workspaceEncrypted":false,"encrypted":false,"now":123,"manifestFingerprint":"mf"}"#
+    assert cpt_out("publishSplit", fallback).contains("\"fingerprint\":\"mf\"")
+}
+
+test "checkpoints retry and capture plans keep field order and explicit undefined markers" {
+    assert cpt_out("retryGate", r#"{"state":{"phase":"idle"}}"#) == r#"{"action":"noop","attempts":0}"#
+    assert cpt_out("retryGate", r#"{"state":{"phase":"idle","checkpointPending":false,"checkpointAttempts":4}}"#) ==
+        r#"{"action":"noop","attempts":4}"#
+    assert cpt_out("retryGate", r#"{"state":{"phase":"running","checkpointPending":true}}"#) == r#"{"action":"noop","attempts":0}"#
+    assert cpt_out("retryGate", r#"{"state":{"checkpointPending":true}}"#) == r#"{"action":"capture","attempts":0}"#
+    assert cpt_out("retryGate", r#"{"state":{"phase":null,"checkpointPending":true,"checkpointAttempts":2}}"#) ==
+        r#"{"action":"capture","attempts":2}"#
+    assert cpt_out("retryGate", r#"{"state":{"phase":"idle","checkpointPending":true,"checkpointAttempts":3}}"#) ==
+        r#"{"action":"abandon","attempts":3}"#
+    assert cpt_out("retryGate", r#"{"state":{"phase":"idle","checkpointPending":true,"checkpointAttempts":9}}"#) ==
+        r#"{"action":"abandon","attempts":9}"#
+
+    assert cpt_out("retryAbandon", r#"{"attempts":3}"#) ==
+        r#"{"effects":[{"kind":"patch","patch":{"checkpointPending":{"__aboiteauUndefined__":true},"checkpointAttempts":{"__aboiteauUndefined__":true},"checkpointRetryAt":{"__aboiteauUndefined__":true}}},{"kind":"retry-cancel"},{"kind":"telemetry","input":{"event":"checkpoint.abandoned","attempt":3,"result":"blocked","reasonCode":"retry_limit"}},{"kind":"deliver-error","message":"workspace checkpoint failed repeatedly; recent changes may not be recoverable"}],"result":false}"#
+    assert cpt_out("retryResult", r#"{"attempts":2,"saved":true}"#) ==
+        r#"{"effects":[{"kind":"patch","patch":{"checkpointPending":{"__aboiteauUndefined__":true},"checkpointAttempts":{"__aboiteauUndefined__":true},"checkpointRetryAt":{"__aboiteauUndefined__":true}}},{"kind":"retry-cancel"},{"kind":"telemetry","input":{"event":"checkpoint.recovered","attempt":2,"result":"succeeded"}}],"result":false}"#
+    assert cpt_out("retryResult", r#"{"attempts":2,"saved":false}"#) ==
+        r#"{"effects":[{"kind":"patch","patch":{"checkpointAttempts":3}},{"kind":"telemetry","input":{"event":"checkpoint.retry","attempt":3,"reasonCode":"retry_scheduled"}}],"result":false}"#
+
+    assert cpt_out("captureSuccess", r#"{"bytes":12}"#) ==
+        r#"{"outcome":"saved","spanBytes":12,"effects":[{"kind":"count","name":"checkpoint.saved"},{"kind":"patch","patch":{"checkpointPending":{"__aboiteauUndefined__":true},"checkpointAttempts":{"__aboiteauUndefined__":true},"checkpointRetryAt":{"__aboiteauUndefined__":true},"workspaceCheckpointFailure":{"__aboiteauUndefined__":true}}}],"result":true}"#
+    assert cpt_out("captureSuccess", r#"{"bytes":null}"#) ==
+        r#"{"outcome":"skipped","spanBytes":null,"effects":[{"kind":"count","name":"checkpoint.skipped"},{"kind":"patch","patch":{"checkpointPending":{"__aboiteauUndefined__":true},"checkpointAttempts":{"__aboiteauUndefined__":true},"checkpointRetryAt":{"__aboiteauUndefined__":true},"workspaceCheckpointFailure":{"__aboiteauUndefined__":true}}}],"result":true}"#
+    assert cpt_out("captureSuccess", r#"{"bytes":0}"#) ==
+        r#"{"outcome":"saved","spanBytes":0,"effects":[{"kind":"count","name":"checkpoint.saved"},{"kind":"patch","patch":{"checkpointPending":{"__aboiteauUndefined__":true},"checkpointAttempts":{"__aboiteauUndefined__":true},"checkpointRetryAt":{"__aboiteauUndefined__":true},"workspaceCheckpointFailure":{"__aboiteauUndefined__":true}}}],"result":true}"#
+    assert cpt_out("captureSuccessTelemetry", r#"{"bytes":12,"startedAt":100,"now":140}"#) ==
+        r#"{"event":"checkpoint.saved","result":"succeeded","durationMs":40,"bytes":12}"#
+    assert cpt_out("captureSuccessTelemetry", r#"{"bytes":null,"startedAt":100,"now":140}"#) ==
+        r#"{"event":"checkpoint.skipped","result":"skipped","durationMs":40}"#
+    assert cpt_out("captureSuccessTelemetry", r#"{"bytes":0,"startedAt":100,"now":100}"#) ==
+        r#"{"event":"checkpoint.saved","result":"succeeded","durationMs":0,"bytes":0}"#
+
+    assert cpt_out("captureFailureIntro", "{}") == r#"{"count":"checkpoint.failed"}"#
+    assert cpt_out("captureFailureTelemetry", r#"{"startedAt":100,"now":140}"#) ==
+        r#"{"event":"checkpoint.failed","result":"failed","reasonCode":"capture_failed","durationMs":40}"#
+    assert cpt_out("retryTiming", r#"{"now":140}"#) == r#"{"at":30140,"reason":"checkpoint-upload-retry"}"#
+    let failure = r#"{"at":145,"phase":"workspace","reason":"timeout"}"#
+    assert cpt_out("captureFailurePatch", "{\"retryAt\":30140,\"failure\":${failure}}") ==
+        r#"{"checkpointPending":true,"checkpointRetryAt":30140,"workspaceCheckpointFailure":{"at":145,"phase":"workspace","reason":"timeout"}}"#
+
+    assert cpt_bool("decrypt", r#"{"encrypted":true}"#)
+    assert !cpt_bool("decrypt", r#"{"encrypted":false}"#)
+}
+
+test "checkpoints ABI refuses malformed JSON, invalid wrappers and small buffers" {
+    assert cpt_out("prefix", "{") == "REFUSED:-2"
+    assert cpt_out("prefix", "[]") == "REFUSED:-2"
+    assert cpt_out("splitVerify", r#"{"manifest":[]}"#) == r#"{"ok":false,"error":"split checkpoint is incomplete","parts":[]}"#
+    assert cpt_out("prune", "{}") == "REFUSED:-2"
+    assert cpt_out("prune", r#"{"keys":"x"}"#) == "REFUSED:-2"
+    assert cpt_out("retryGate", "null") == "REFUSED:-2"
+    assert cpt_bool("quiescent", "[]") == false
+    let tiny: [u8; 2] = [0; 2]
+    let n = checkpoints_constants_abi(std.bytes.of_str("{}"), mut tiny)
+    assert n == -1
+}

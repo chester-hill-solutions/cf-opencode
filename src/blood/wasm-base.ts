@@ -6,8 +6,9 @@ import type { DeliveryControlsWasmExports } from "./wasm-delivery-controls.js"
 import type { ConversationLeaseWasmExports } from "./wasm-conversation-lease.js"
 import type { WorkspaceChecksWasmExports } from "./wasm-workspace-checks.js"
 import type { WorkspaceAccessWasmExports } from "./wasm-workspace-access.js"
+import type { CheckpointsWasmExports } from "./wasm-checkpoints.js"
 
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, CheckpointsWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
