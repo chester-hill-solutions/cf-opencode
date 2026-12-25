@@ -1,0 +1,918 @@
+namespace aboiteau.backend
+
+// Pure conversation runtime port/container policy from
+// src/conversation/runtime.ts.
+//
+// Process-local state transition plans, confirmed-stop precedence,
+// inactivity guard, start/snapshot/fallback/stop/telemetry plans, port and
+// warm-control gates, network fetch descriptors, readiness retry limits,
+// authorization headers and exact error strings live here. Binding/container
+// calls, startup/snapshot I/O, locks, Request/Response/URL/AbortSignal,
+// setTimeout, Date.now clocks, error throwing, telemetry emission and async
+// orchestration stay in TypeScript. This module reuses readiness.blood port
+// constants and the no-container error, conversation_admissions.blood ordered
+// JSON helpers and slack_forms.blood JavaScript number formatting instead of
+// duplicating them.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   conversation_runtime_constants {}
+//   conversation_runtime_confirmed_stopped {containerPresent,runningFalse,stopConfirmed}
+//   conversation_runtime_inactivity_plan {inactivitySet}
+//   conversation_runtime_state_plan {action:"pause"|"invalidate"|"reset"}
+//   conversation_runtime_record_proof {generation,eventPersistence}
+//   conversation_runtime_mark_verified {generation,eventPersistence}
+//   conversation_runtime_stop_decision {containerPresent,runningIsFalse}
+//   conversation_runtime_stop_success_plan {}
+//   conversation_runtime_stop_failure_plan {}
+//   conversation_runtime_start_plan {hasSnapshot}
+//   conversation_runtime_start_success_plan {mode:"snapshot"|"image"}
+//   conversation_runtime_start_failure_plan {}
+//   conversation_runtime_port_mode {number}
+//   conversation_runtime_port_plan {number,hasTransport}
+//   conversation_runtime_network_plan {hasTransport,containerURL,port}
+//   conversation_runtime_authorization_header {token}
+//   conversation_runtime_warm_token_gate {token}
+//   conversation_runtime_warm_container_gate {containerPresent,containerRunning}
+//   conversation_runtime_raw_port_entry {containerPresent,containerRunning}
+//   conversation_runtime_ready_plan {usedSnapshot}
+//   conversation_runtime_snapshot_fallback_plan {}
+//   conversation_runtime_not_ready_error {number}
+
+pub const CR_INACTIVITY_TIMEOUT_MS: f64 = 600_000.0
+pub const CR_HEALTH_URL: str = "http://container/health"
+pub const CR_HEALTH_TIMEOUT_MS: f64 = 2_000.0
+pub const CR_HEALTH_DELAY_MS: f64 = 200.0
+pub const CR_SNAPSHOT_READY_ATTEMPTS: f64 = 90.0
+pub const CR_IMAGE_READY_ATTEMPTS: f64 = 300.0
+pub const CR_START_SPAN: str = "container.start"
+pub const CR_STOP_SPAN: str = "container.stop"
+pub const CR_WARM_TOKEN_ERROR: str = "warm control authorization unavailable"
+pub const CR_WARM_RUNTIME_ERROR: str = "warm runtime unavailable"
+pub const CR_SNAPSHOT_STOP_ERROR: str = "snapshot container stop was not confirmed"
+pub const CR_AUTH_HEADER_NAME: str = "authorization"
+pub const CR_AUTH_SCHEME: str = "Bearer "
+pub const CR_NOT_READY_PREFIX: str = "container port "
+pub const CR_NOT_READY_SUFFIX: str = " did not become ready"
+pub const CR_SNAPSHOT_RESTORED: str = "snapshot.restored"
+pub const CR_STARTED_OBSERVATION: str = "container.started"
+pub const CR_STOP_FAILED_EVENT: str = "container.stop.failed"
+pub const CR_STOPPED_EVENT: str = "container.stopped"
+pub const CR_START_FAILED_EVENT: str = "container.start.failed"
+pub const CR_STARTED_EVENT: str = "container.started"
+pub const CR_DESTROY_FAILED_CODE: str = "destroy_failed"
+pub const CR_START_FAILED_CODE: str = "start_failed"
+pub const CR_START_MODE_SHARED: str = "container.start_mode"
+pub const CR_START_RESULT_ATTR: str = "container.start.result"
+pub const CR_STOP_RESULT_ATTR: str = "container.stop.result"
+pub const CR_SNAPSHOT_STALE_ATTR: str = "container.snapshot_stale"
+
+priv fn cr_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn cr_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(Copy, std.Json)
+pub struct CrInactivityIn {
+    inactivitySet: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct CrInactivityOut {
+    apply: bool
+    timeoutMs: f64
+}
+
+@derive(Copy, std.Json)
+pub struct CrConfirmedStoppedIn {
+    containerPresent: bool = false
+    runningFalse: bool = false
+    stopConfirmed: bool = false
+}
+
+@derive(std.Json)
+pub struct CrStatePlanIn {
+    action: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct CrStatePlanOut {
+    ready: bool
+    clearApiPort: bool
+    clearGeneration: bool
+    clearEventPersistence: bool
+    clearEventPersistenceGeneration: bool
+    clearInactivity: bool
+}
+
+@derive(std.Json)
+pub struct CrProofIn {
+    generation: str = ""
+    eventPersistence: bool = false
+}
+
+@derive(std.Json)
+pub struct CrProofOut {
+    generation: str
+    eventPersistence: bool
+    eventPersistenceGeneration: str
+}
+
+@derive(std.Json)
+pub struct CrMarkVerifiedOut {
+    stopConfirmed: bool
+    generation: str
+    eventPersistence: bool
+    eventPersistenceGeneration: str
+    ready: bool
+}
+
+@derive(Copy, std.Json)
+pub struct CrStopDecisionIn {
+    containerPresent: bool = false
+    runningIsFalse: bool = false
+}
+
+@derive(std.Json)
+pub struct CrStopDecisionOut {
+    action: str
+    callBeforeStop: bool
+    destroy: bool
+    resetAfterStop: bool
+    confirmStopped: bool
+}
+
+@derive(std.Json)
+pub struct CrStopPlanOut {
+    confirmStopped: bool
+    resetAfterStop: bool
+    observation: str
+    spanAttribute: str
+    spanValue: str
+    event: str
+    result: str
+    reasonCodePresent: bool
+    reasonCode: str
+}
+
+@derive(Copy, std.Json)
+pub struct CrStartIn {
+    hasSnapshot: bool = false
+}
+
+@derive(std.Json)
+pub struct CrSnapshotOptionsOut {
+    clearImage: bool
+    snapshotField: str
+}
+
+@derive(std.Json)
+pub struct CrSnapshotStaleOut {
+    observation: str
+    spanAttribute: str
+    spanValue: bool
+    clearSnapshot: bool
+    reloadOptions: bool
+}
+
+@derive(std.Json)
+pub struct CrStartOut {
+    span: str
+    trySnapshot: bool
+    snapshotOptions: CrSnapshotOptionsOut
+    snapshotStale: CrSnapshotStaleOut
+}
+
+@derive(std.Json)
+pub struct CrStartSuccessIn {
+    mode: str = ""
+}
+
+@derive(std.Json)
+pub struct CrStartAttrOut {
+    key: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct CrStartLifecycleOut {
+    event: str
+    result: str
+    reasonCodePresent: bool
+    reasonCode: str
+}
+
+@derive(std.Json)
+pub struct CrStartSuccessOut {
+    startMode: str
+    stopConfirmed: bool
+    applyInactivity: bool
+    spanAttributes: Vec<CrStartAttrOut>
+    logEvents: Vec<str>
+    preObservations: Vec<str>
+    startedObservation: str
+    lifecycle: CrStartLifecycleOut
+    returnValue: bool
+}
+
+@derive(std.Json)
+pub struct CrStartFailureOut {
+    observation: str
+    lifecycle: CrStartLifecycleOut
+}
+
+@derive(Copy, std.Json)
+pub struct CrPortModeIn {
+    number: f64 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct CrPortModeOut {
+    requiresTransportCheck: bool
+}
+
+@derive(Copy, std.Json)
+pub struct CrPortPlanIn {
+    number: f64 = 0.0
+    hasTransport: bool = false
+}
+
+@derive(std.Json)
+pub struct CrPortPlanOut {
+    mode: str
+    port: f64
+    authorize: bool
+}
+
+@derive(std.Json)
+pub struct CrNetworkIn {
+    hasTransport: bool = false
+    containerURL: str = ""
+    port: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct CrNetworkOut {
+    kind: str
+    port: f64
+    rewriteHost: bool
+    rewritePort: bool
+    fetchInitFields: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CrAuthHeaderIn {
+    token: str = ""
+}
+
+@derive(std.Json)
+pub struct CrAuthHeaderOut {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct CrGateTokenIn {
+    token: str = ""
+}
+
+@derive(std.Json)
+pub struct CrGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(Copy, std.Json)
+pub struct CrWarmContainerIn {
+    containerPresent: bool = false
+    containerRunning: bool = false
+}
+
+@derive(std.Json)
+pub struct CrWarmContainerOut {
+    ok: bool
+    error: str
+    port: f64
+}
+
+@derive(Copy, std.Json)
+pub struct CrRawEntryIn {
+    containerPresent: bool = false
+    containerRunning: bool = false
+}
+
+@derive(std.Json)
+pub struct CrRawEntryOut {
+    ok: bool
+    error: str
+    startContainer: bool
+}
+
+@derive(Copy, std.Json)
+pub struct CrReadyIn {
+    usedSnapshot: bool = false
+}
+
+@derive(std.Json)
+pub struct CrReadyOut {
+    attempts: f64
+    snapshotFallback: bool
+    fallbackAttempts: f64
+    timeoutMs: f64
+    delayMs: f64
+    url: str
+}
+
+@derive(std.Json)
+pub struct CrSnapshotFallbackOut {
+    observation: str
+    clearSnapshot: bool
+    stop: bool
+    stopUnconfirmedError: str
+    startupStart: bool
+}
+
+@derive(Copy, std.Json)
+pub struct CrNotReadyIn {
+    number: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Pure decisions and plans
+
+pub fn conversation_runtime_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "opencodePort", cr_num(RD_OPENCODE_PORT))
+    let out = ca_set(out, "controlPort", cr_num(RD_CONTROL_PORT))
+    let out = ca_set(out, "inactivityTimeoutMs", cr_num(CR_INACTIVITY_TIMEOUT_MS))
+    let out = ca_set(out, "healthUrl", cr_str(CR_HEALTH_URL))
+    let out = ca_set(out, "healthTimeoutMs", cr_num(CR_HEALTH_TIMEOUT_MS))
+    let out = ca_set(out, "healthDelayMs", cr_num(CR_HEALTH_DELAY_MS))
+    let out = ca_set(out, "snapshotReadyAttempts", cr_num(CR_SNAPSHOT_READY_ATTEMPTS))
+    let out = ca_set(out, "imageReadyAttempts", cr_num(CR_IMAGE_READY_ATTEMPTS))
+    let out = ca_set(out, "startSpan", cr_str(CR_START_SPAN))
+    ca_set(out, "stopSpan", cr_str(CR_STOP_SPAN))
+}
+
+pub fn conversation_runtime_confirmed_stopped_value(input: CrConfirmedStoppedIn) -> bool {
+    input.containerPresent && (input.stopConfirmed || input.runningFalse)
+}
+
+pub fn conversation_runtime_inactivity_plan_value(input: CrInactivityIn) -> CrInactivityOut {
+    CrInactivityOut {
+        apply: !input.inactivitySet,
+        timeoutMs: CR_INACTIVITY_TIMEOUT_MS,
+    }
+}
+
+pub fn conversation_runtime_state_plan_value(input: CrStatePlanIn) -> Option<CrStatePlanOut> {
+    if input.action == "pause" {
+        return .Some(CrStatePlanOut {
+            ready: false,
+            clearApiPort: true,
+            clearGeneration: false,
+            clearEventPersistence: false,
+            clearEventPersistenceGeneration: false,
+            clearInactivity: false,
+        })
+    }
+    if input.action == "invalidate" {
+        return .Some(CrStatePlanOut {
+            ready: false,
+            clearApiPort: true,
+            clearGeneration: true,
+            clearEventPersistence: true,
+            clearEventPersistenceGeneration: true,
+            clearInactivity: false,
+        })
+    }
+    if input.action == "reset" {
+        return .Some(CrStatePlanOut {
+            ready: false,
+            clearApiPort: true,
+            clearGeneration: true,
+            clearEventPersistence: true,
+            clearEventPersistenceGeneration: true,
+            clearInactivity: true,
+        })
+    }
+    .None
+}
+
+pub fn conversation_runtime_record_proof_value(input: CrProofIn) -> CrProofOut {
+    CrProofOut {
+        generation: input.generation.clone(),
+        eventPersistence: input.eventPersistence,
+        eventPersistenceGeneration: input.generation.clone(),
+    }
+}
+
+pub fn conversation_runtime_mark_verified_value(input: CrProofIn) -> CrMarkVerifiedOut {
+    CrMarkVerifiedOut {
+        stopConfirmed: false,
+        generation: input.generation.clone(),
+        eventPersistence: input.eventPersistence,
+        eventPersistenceGeneration: input.generation.clone(),
+        ready: true,
+    }
+}
+
+pub fn conversation_runtime_stop_decision_value(input: CrStopDecisionIn) -> CrStopDecisionOut {
+    if !input.containerPresent {
+        return CrStopDecisionOut {
+            action: "reset",
+            callBeforeStop: false,
+            destroy: false,
+            resetAfterStop: true,
+            confirmStopped: false,
+        }
+    }
+    if input.runningIsFalse {
+        return CrStopDecisionOut {
+            action: "stop",
+            callBeforeStop: true,
+            destroy: false,
+            resetAfterStop: true,
+            confirmStopped: true,
+        }
+    }
+    CrStopDecisionOut {
+        action: "destroy",
+        callBeforeStop: true,
+        destroy: true,
+        resetAfterStop: true,
+        confirmStopped: true,
+    }
+}
+
+pub fn conversation_runtime_stop_success_plan_value() -> CrStopPlanOut {
+    CrStopPlanOut {
+        confirmStopped: true,
+        resetAfterStop: true,
+        observation: CR_STOPPED_EVENT.clone(),
+        spanAttribute: CR_STOP_RESULT_ATTR.clone(),
+        spanValue: "stopped",
+        event: CR_STOPPED_EVENT.clone(),
+        result: "stopped",
+        reasonCodePresent: false,
+        reasonCode: "",
+    }
+}
+
+pub fn conversation_runtime_stop_failure_plan_value() -> CrStopPlanOut {
+    CrStopPlanOut {
+        confirmStopped: false,
+        resetAfterStop: false,
+        observation: CR_STOP_FAILED_EVENT.clone(),
+        spanAttribute: CR_STOP_RESULT_ATTR.clone(),
+        spanValue: "failed",
+        event: CR_STOP_FAILED_EVENT.clone(),
+        result: "failed",
+        reasonCodePresent: true,
+        reasonCode: CR_DESTROY_FAILED_CODE.clone(),
+    }
+}
+
+pub fn conversation_runtime_start_plan_value(input: CrStartIn) -> CrStartOut {
+    CrStartOut {
+        span: CR_START_SPAN.clone(),
+        trySnapshot: input.hasSnapshot,
+        snapshotOptions: CrSnapshotOptionsOut {
+            clearImage: true,
+            snapshotField: "containerSnapshot",
+        },
+        snapshotStale: CrSnapshotStaleOut {
+            observation: "snapshotStale",
+            spanAttribute: CR_SNAPSHOT_STALE_ATTR.clone(),
+            spanValue: true,
+            clearSnapshot: true,
+            reloadOptions: true,
+        },
+    }
+}
+
+pub fn conversation_runtime_start_success_plan_value(input: CrStartSuccessIn) -> Option<CrStartSuccessOut> {
+    if input.mode != "snapshot" && input.mode != "image" {
+        return .None
+    }
+    let snapshot = input.mode == "snapshot"
+    let attrs: Vec<CrStartAttrOut> = []
+    attrs.push(CrStartAttrOut { key: CR_START_MODE_SHARED.clone(), value: input.mode.clone() })
+    attrs.push(CrStartAttrOut { key: CR_START_RESULT_ATTR.clone(), value: "started" })
+    let logs: Vec<str> = []
+    let pre: Vec<str> = []
+    if snapshot {
+        logs.push(CR_SNAPSHOT_RESTORED.clone())
+        pre.push(CR_SNAPSHOT_RESTORED.clone())
+    }
+    .Some(CrStartSuccessOut {
+        startMode: input.mode.clone(),
+        stopConfirmed: false,
+        applyInactivity: true,
+        spanAttributes: attrs,
+        logEvents: logs,
+        preObservations: pre,
+        startedObservation: CR_STARTED_OBSERVATION.clone(),
+        lifecycle: CrStartLifecycleOut {
+            event: CR_STARTED_EVENT.clone(),
+            result: "succeeded",
+            reasonCodePresent: true,
+            reasonCode: input.mode.clone(),
+        },
+        returnValue: snapshot,
+    })
+}
+
+pub fn conversation_runtime_start_failure_plan_value() -> CrStartFailureOut {
+    CrStartFailureOut {
+        observation: CR_START_FAILED_EVENT.clone(),
+        lifecycle: CrStartLifecycleOut {
+            event: CR_START_FAILED_EVENT.clone(),
+            result: "failed",
+            reasonCodePresent: true,
+            reasonCode: CR_START_FAILED_CODE.clone(),
+        },
+    }
+}
+
+pub fn conversation_runtime_port_mode_value(input: CrPortModeIn) -> CrPortModeOut {
+    CrPortModeOut { requiresTransportCheck: input.number == RD_OPENCODE_PORT }
+}
+
+pub fn conversation_runtime_port_plan_value(input: CrPortPlanIn) -> CrPortPlanOut {
+    if input.number == RD_OPENCODE_PORT {
+        if input.hasTransport {
+            return CrPortPlanOut {
+                mode: "raw",
+                port: RD_OPENCODE_PORT,
+                authorize: false,
+            }
+        }
+        return CrPortPlanOut {
+            mode: "opencode_control",
+            port: RD_CONTROL_PORT,
+            authorize: true,
+        }
+    }
+    CrPortPlanOut {
+        mode: "raw",
+        port: input.number,
+        authorize: input.number == RD_CONTROL_PORT,
+    }
+}
+
+pub fn conversation_runtime_network_plan_value(input: CrNetworkIn) -> CrNetworkOut {
+    let fields: Vec<str> = []
+    if input.hasTransport {
+        return CrNetworkOut {
+            kind: "transport",
+            port: input.port,
+            rewriteHost: false,
+            rewritePort: false,
+            fetchInitFields: fields,
+        }
+    }
+    if input.containerURL.len() > 0 {
+        fields.push("method")
+        fields.push("headers")
+        fields.push("body")
+        fields.push("signal")
+        fields.push("redirect")
+        return CrNetworkOut {
+            kind: "container_url",
+            port: input.port,
+            rewriteHost: true,
+            rewritePort: true,
+            fetchInitFields: fields,
+        }
+    }
+    CrNetworkOut {
+        kind: "none",
+        port: input.port,
+        rewriteHost: false,
+        rewritePort: false,
+        fetchInitFields: fields,
+    }
+}
+
+pub fn conversation_runtime_authorization_header_value(input: CrAuthHeaderIn) -> CrAuthHeaderOut {
+    let value = CR_AUTH_SCHEME.clone()
+    value.push(input.token)
+    CrAuthHeaderOut {
+        name: CR_AUTH_HEADER_NAME.clone(),
+        value: value,
+    }
+}
+
+pub fn conversation_runtime_warm_token_gate_value(input: CrGateTokenIn) -> CrGateOut {
+    if input.token.len() == 0 {
+        return CrGateOut { ok: false, error: CR_WARM_TOKEN_ERROR.clone() }
+    }
+    CrGateOut { ok: true, error: "" }
+}
+
+pub fn conversation_runtime_warm_container_gate_value(input: CrWarmContainerIn) -> CrWarmContainerOut {
+    if !input.containerPresent || !input.containerRunning {
+        return CrWarmContainerOut {
+            ok: false,
+            error: CR_WARM_RUNTIME_ERROR.clone(),
+            port: RD_CONTROL_PORT,
+        }
+    }
+    CrWarmContainerOut {
+        ok: true,
+        error: "",
+        port: RD_CONTROL_PORT,
+    }
+}
+
+pub fn conversation_runtime_raw_port_entry_value(input: CrRawEntryIn) -> CrRawEntryOut {
+    if !input.containerPresent {
+        return CrRawEntryOut {
+            ok: false,
+            error: RD_ERROR_NO_CONTAINER.clone(),
+            startContainer: false,
+        }
+    }
+    CrRawEntryOut {
+        ok: true,
+        error: "",
+        startContainer: !input.containerRunning,
+    }
+}
+
+pub fn conversation_runtime_ready_plan_value(input: CrReadyIn) -> CrReadyOut {
+    CrReadyOut {
+        attempts: if input.usedSnapshot { CR_SNAPSHOT_READY_ATTEMPTS } else { CR_IMAGE_READY_ATTEMPTS },
+        snapshotFallback: input.usedSnapshot,
+        fallbackAttempts: CR_IMAGE_READY_ATTEMPTS,
+        timeoutMs: CR_HEALTH_TIMEOUT_MS,
+        delayMs: CR_HEALTH_DELAY_MS,
+        url: CR_HEALTH_URL.clone(),
+    }
+}
+
+pub fn conversation_runtime_snapshot_fallback_plan_value() -> CrSnapshotFallbackOut {
+    CrSnapshotFallbackOut {
+        observation: "snapshotStale",
+        clearSnapshot: true,
+        stop: true,
+        stopUnconfirmedError: CR_SNAPSHOT_STOP_ERROR.clone(),
+        startupStart: true,
+    }
+}
+
+pub fn conversation_runtime_not_ready_error_value(input: CrNotReadyIn) -> str {
+    let out = CR_NOT_READY_PREFIX.clone()
+    out.push(js_number_to_string(input.number))
+    out.push(CR_NOT_READY_SUFFIX.clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn conversation_runtime_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(conversation_runtime_constants_value()), mut out)
+}
+
+pub fn conversation_runtime_confirmed_stopped_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrConfirmedStoppedIn = try { std.json.decode_bytes<CrConfirmedStoppedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(ca_bool_json(conversation_runtime_confirmed_stopped_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_inactivity_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrInactivityIn = try { std.json.decode_bytes<CrInactivityIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrInactivityOut>(conversation_runtime_inactivity_plan_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_state_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrStatePlanIn = try { std.json.decode_bytes<CrStatePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let value = match conversation_runtime_state_plan_value(parsed) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<CrStatePlanOut>(value), mut out)
+}
+
+pub fn conversation_runtime_record_proof_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrProofIn = try { std.json.decode_bytes<CrProofIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrProofOut>(conversation_runtime_record_proof_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_mark_verified_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrProofIn = try { std.json.decode_bytes<CrProofIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrMarkVerifiedOut>(conversation_runtime_mark_verified_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_stop_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrStopDecisionIn = try { std.json.decode_bytes<CrStopDecisionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrStopDecisionOut>(conversation_runtime_stop_decision_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_stop_success_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<CrStopPlanOut>(conversation_runtime_stop_success_plan_value()), mut out)
+}
+
+pub fn conversation_runtime_stop_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<CrStopPlanOut>(conversation_runtime_stop_failure_plan_value()), mut out)
+}
+
+pub fn conversation_runtime_start_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrStartIn = try { std.json.decode_bytes<CrStartIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrStartOut>(conversation_runtime_start_plan_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_start_success_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrStartSuccessIn = try { std.json.decode_bytes<CrStartSuccessIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let value = match conversation_runtime_start_success_plan_value(parsed) { .Some(v) => v, .None => { return -2 } }
+    write_text(std.json.encode<CrStartSuccessOut>(value), mut out)
+}
+
+pub fn conversation_runtime_start_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<CrStartFailureOut>(conversation_runtime_start_failure_plan_value()), mut out)
+}
+
+pub fn conversation_runtime_port_mode_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrPortModeIn = try { std.json.decode_bytes<CrPortModeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrPortModeOut>(conversation_runtime_port_mode_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_port_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrPortPlanIn = try { std.json.decode_bytes<CrPortPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrPortPlanOut>(conversation_runtime_port_plan_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_network_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrNetworkIn = try { std.json.decode_bytes<CrNetworkIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrNetworkOut>(conversation_runtime_network_plan_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_authorization_header_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrAuthHeaderIn = try { std.json.decode_bytes<CrAuthHeaderIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrAuthHeaderOut>(conversation_runtime_authorization_header_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_warm_token_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrGateTokenIn = try { std.json.decode_bytes<CrGateTokenIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrGateOut>(conversation_runtime_warm_token_gate_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_warm_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrWarmContainerIn = try { std.json.decode_bytes<CrWarmContainerIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrWarmContainerOut>(conversation_runtime_warm_container_gate_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_raw_port_entry_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrRawEntryIn = try { std.json.decode_bytes<CrRawEntryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrRawEntryOut>(conversation_runtime_raw_port_entry_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_ready_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrReadyIn = try { std.json.decode_bytes<CrReadyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<CrReadyOut>(conversation_runtime_ready_plan_value(parsed)), mut out)
+}
+
+pub fn conversation_runtime_snapshot_fallback_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<CrSnapshotFallbackOut>(conversation_runtime_snapshot_fallback_plan_value()), mut out)
+}
+
+pub fn conversation_runtime_not_ready_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: CrNotReadyIn = try { std.json.decode_bytes<CrNotReadyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(conversation_runtime_not_ready_error_value(parsed)), mut out)
+}
+
+@export("conversation_runtime_constants")
+pub fn wasm_conversation_runtime_constants(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_constants_abi(input, mut out)
+}
+
+@export("conversation_runtime_confirmed_stopped")
+pub fn wasm_conversation_runtime_confirmed_stopped(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_confirmed_stopped_abi(input, mut out)
+}
+
+@export("conversation_runtime_inactivity_plan")
+pub fn wasm_conversation_runtime_inactivity_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_inactivity_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_state_plan")
+pub fn wasm_conversation_runtime_state_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_state_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_record_proof")
+pub fn wasm_conversation_runtime_record_proof(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_record_proof_abi(input, mut out)
+}
+
+@export("conversation_runtime_mark_verified")
+pub fn wasm_conversation_runtime_mark_verified(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_mark_verified_abi(input, mut out)
+}
+
+@export("conversation_runtime_stop_decision")
+pub fn wasm_conversation_runtime_stop_decision(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_stop_decision_abi(input, mut out)
+}
+
+@export("conversation_runtime_stop_success_plan")
+pub fn wasm_conversation_runtime_stop_success_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_stop_success_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_stop_failure_plan")
+pub fn wasm_conversation_runtime_stop_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_stop_failure_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_start_plan")
+pub fn wasm_conversation_runtime_start_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_start_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_start_success_plan")
+pub fn wasm_conversation_runtime_start_success_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_start_success_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_start_failure_plan")
+pub fn wasm_conversation_runtime_start_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_start_failure_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_port_mode")
+pub fn wasm_conversation_runtime_port_mode(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_port_mode_abi(input, mut out)
+}
+
+@export("conversation_runtime_port_plan")
+pub fn wasm_conversation_runtime_port_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_port_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_network_plan")
+pub fn wasm_conversation_runtime_network_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_network_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_authorization_header")
+pub fn wasm_conversation_runtime_authorization_header(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_authorization_header_abi(input, mut out)
+}
+
+@export("conversation_runtime_warm_token_gate")
+pub fn wasm_conversation_runtime_warm_token_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_warm_token_gate_abi(input, mut out)
+}
+
+@export("conversation_runtime_warm_container_gate")
+pub fn wasm_conversation_runtime_warm_container_gate(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_warm_container_gate_abi(input, mut out)
+}
+
+@export("conversation_runtime_raw_port_entry")
+pub fn wasm_conversation_runtime_raw_port_entry(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_raw_port_entry_abi(input, mut out)
+}
+
+@export("conversation_runtime_ready_plan")
+pub fn wasm_conversation_runtime_ready_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_ready_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_snapshot_fallback_plan")
+pub fn wasm_conversation_runtime_snapshot_fallback_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_snapshot_fallback_plan_abi(input, mut out)
+}
+
+@export("conversation_runtime_not_ready_error")
+pub fn wasm_conversation_runtime_not_ready_error(input: [u8], mut out: [u8]) -> i32 {
+    conversation_runtime_not_ready_error_abi(input, mut out)
+}

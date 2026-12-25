@@ -30,6 +30,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-budget-reservations.ts` | Conversation budget-reservation acquire plan/response/saved, dispatch plan/observation and release plan/response decision methods |
 | `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
 | `src/blood/api-conversation-runtime-upgrades.ts` | Conversation runtime-upgrade pending lookup, live/resume gates, plan blockers, snapshot/plan payloads, proof gates, apply/receipt decisions, fixed error envelopes and checkpoint gate methods |
+| `src/blood/api-conversation-runtime.ts` | Conversation runtime constants, state transition plans, confirmed-stop/inactivity decisions, start/stop lifecycle plans, port/network/warm-control gates, readiness retry plans and exact error projections |
 | `src/blood/api-delivery-controls.ts` | Conversation delivery-control schedule, steer, stop/interrupt, queue, cancel, deferred-claim/record and stop-message decision methods |
 | `src/blood/api-conversation-lease.ts` | Conversation-side lease constants, status, ensure/renew/maintain gates, release plans, acknowledgement and acquire/release effect decision methods |
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
@@ -114,6 +115,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-conversation-admissions.ts` | Wasm export signatures for conversation admissions methods |
 | `src/blood/wasm-conversation-lease.ts` | Wasm export signatures for conversation lease methods |
 | `src/blood/wasm-conversation-runtime-upgrades.ts` | Wasm export signatures for conversation runtime upgrades methods |
+| `src/blood/wasm-conversation-runtime.ts` | Wasm export signatures for conversation runtime decisions |
 | `src/blood/wasm-conversation-turn-observation.ts` | Wasm export signatures for conversation turn observation methods |
 | `src/blood/wasm-delivery-controls.ts` | Wasm export signatures for delivery controls methods |
 | `src/blood/wasm-github-review-automation.ts` | Wasm export signatures for github review automation methods |
@@ -324,6 +326,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/turn-observation.ts` | `conversation_turn_observation.blood` (distinct from `src/turn-observation.ts` / `turn_observation.blood`) | active observation turn selection (phase/turnID/sessionID/turn state and session), fresh tool-activity predicate and observation-age cutoff extension, provider-outcome expectation (closedTurn, dispatched reservation, observed phases), payload staleness/fence/skip precedence, busy and resume-dispatched decisions, stale/settlement/timeout plans (duration log fields, running patch or idle advance, timeout report/count/log, pause message, finish failure), settled-outcome and pump/run-error branches, pending-retry backoff and streaming/settings poll cadence plans with settings fallback, and stop-observation current/requested/observedStop/settled projection | store/storage reads and writes, runtime upgrades/scheduler fences, admissions/runtime pump and deferred-stop calls, timers and clocks (`Date.now`), `logEvent`, counters, missing-session settlement and orchestration |
 | `src/conversation/budget-reservations.ts` | `budget_reservations.blood` | acquire already-dispatched projection, reserve request payload, 429 finite amount normalization and denial message/field ordering, 409 legacy/retired clear decision and error fallback, non-OK/unreadable messages, success reference validation (ok, reservation ID, YYYY-MM-DD grammar), save result and granted projection; dispatch date check and observation plan (poll offset, payload/reason/session); release date/ownership check, request payload, non-OK/unreadable skip and retirement response validation/clear decision | store/storage reads and writes, Settings fetch, `crypto.randomUUID`, clocks (`Date.now`), error message extraction, `WorkspaceRevisionBlocked` rethrow, `mutateConversation` and orchestration |
 | `src/conversation/accounting-cutover.ts` | `accounting_cutover.blood` | preview local blockers (session, non-idle phase, queued message, reservation), ledger blockers (unavailable, holds, ledger blockers, receipt), runtime proof validation (response ok, proof ok, policy id, non-empty generation, persistence bool), durable log state machine (unreadable rows, single sync marker, aggregateID, safe-integer/monotonic/missing watermark, row id/created/seq/owner validation, execution fence, started/terminal/step sequence tracking, finish without sync), inspect timing/execution/step/backward-cursor blockers and runtime/log status projection, ordered unique blocker list, canonical snapshot assembly with row projection/stable date sort and exact field order, plan response, preview 200/503 response plan, apply recovered/different receipt, blocked/changed plan, cutover request payload, response passthrough and 503 envelope | store/usage/runtime reads, log streaming, runtime port and `recordProof`, `verifyAccountingPolicy`, WebCrypto SHA-256/`TextEncoder`, admission/usage locks, settings fetch, clocks/timeouts, error message extraction and orchestration |
+| `src/conversation/runtime.ts` | `conversation_runtime.blood` (reusing `readiness.blood` port/no-container constants, `conversation_admissions.blood` JSON helpers, `provider_catalog_cache.blood` number values, `slack_forms.blood` JavaScript number formatting and `abi.blood`) | runtime constants, process-local state transition plans (pause/invalidate/reset, proof generation linkage, mark-verified fields), confirmed-stopped precedence, inactivity guard/timeout, start/stop decisions and lifecycle/observation/span/log plans, snapshot option merge and stale fallback plan, network source and fetch field-order descriptor, port/control-proxy/authorization plans, warm-control token/container gates, raw-port entry and readiness retry/snapshot fallback limits, and exact not-ready/container errors | container binding/start/destroy/getTcpPort, startup/snapshot I/O, promise coalescing (`ensureReady`), `Request`/`Response`/`URL`/`AbortSignal`, timers/delays, `Date.now` clocks, telemetry/log emission, error throwing and async orchestration |
 | `src/conversation/runtime-upgrades.ts` | `conversation_runtime_upgrades.blood` (distinct from `src/runtime-upgrade.ts` / `runtime_upgrade.blood`) | pending lookup/ownership and hasPending decisions, live-operation gate, preview pending resume response and blocked conditions (ledger authority/holds/blockers, session change, queue/reservation/checkpoint/phase), buildPlan blockers in exact order (session, idle, queue, reservation, checkpoint, live local operation, pinned evented image regex/target extraction, already evented variant, ledger authority/hold), local snapshot projection with recovery queue summary, plan core/planID input and evented plan fields, runtime proof check/availability, quiescence/after-checkpoint proof gates, preview draft/error envelopes, apply replay/plan/pending/container/receipt decisions, fixed error code/status/message table, apply catch envelope and checkpoint part gate | store/storage reads and writes, runtime/container/lease/checkpoint calls, control port fetch/JSON, `verifyAccountingPolicy`, WebCrypto SHA-256, WebCrypto-backed plan/snapshot hashing, admission/recovery/usage/runtime locks, clocks (`Date.now`), error message extraction and orchestration |
 | `src/conversation/delivery-controls.ts` | `delivery_controls.blood` | schedule job plan (active observe retry payload/timing/reason and FIFO head admission retry timing/payload), steer text trim/refusal, unavailable/admission/active-turn gates, success/failure/ambiguous outcome shapes and event descriptor, stop follow-up trim and phase/turn/active refusal precedence, interrupt target normalization and deferrable cold-stop gate, ordered handler plans (durable intent preparation, queue write/enqueue/replace/clear/retry timing, stop-requested mark, pending/record/claim fences, outcome and exact response shapes), turn cancel target/terminal/queued decisions and queued removal/schedule plans, deferred-stop recovery gate and stop messages | storage/store transactions and mutations, `withLock`, clocks (`Date.now`), `crypto.randomUUID`, SHA-256 `turnDigest`, `newTurn`, provider steer/interrupt calls, job scheduling, event delivery and orchestration |
 | `src/conversation/lease.ts` | `conversation_lease.blood` (distinct from `leases.blood` and `lease_state.blood`) | conversation-side lease intent/retry decisions: status unreadable error, ensureHeld disabled/released/current branches, renew/maintain missing/released/acquire classification, releaseAfterStop/releaseUnused gates and stop confirmations, release-pending retry records with cleared errorCode, ordered persist/clear/count/telemetry/throw effect descriptors, acquire pending/acknowledgement timing and 429/non-OK/network/ack failure decisions, release failure/success decisions and acknowledgement JSON object strict `ok === true` validation | storage reads/transactions, Settings fetch, `AbortSignal` timeouts, job schedule/cancel, advisory counters, telemetry emission, `withSpan`, clocks (`Date.now`), serialization queue and orchestration |
@@ -2869,10 +2872,65 @@ conversation maintenance/settings-usage routes; the near-term provider follow-up
 is `src/conversation/provider-onboarding.ts` once its validation seams are
 isolated.
 
+### Wave added on 2026-12-25 (conversation runtime decisions)
+
+A 27-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/runtime.ts` with the Blood-backed wrapper in the same Bun
+process. Deterministic `Date.now`, `setTimeout`, `AbortSignal.timeout` and
+global `fetch` seams plus mocked container/network/startup/snapshot/
+authorization/lifecycle/observation/telemetry ports captured outcomes, state
+getters, ordered channel calls, span attribute calls, logs and telemetry
+envelopes. All 27 scenarios matched exactly (0 diffs) across state transitions
+and confirmed-stopped precedence, no-container stop, already-stopped stop,
+destroy success/failure, image and snapshot start option merges, inactivity and
+telemetry ordering, snapshot stale fallback/reloaded options, prepare and image
+failure paths, `ensureReady` coalescing/rejection, one-shot inactivity and
+rejected timeout, raw-port health success/retry/300-attempt exhaustion, snapshot
+90-attempt fallback recovery/stop-unconfirmed/300-attempt exhaustion, port 4000
+transport and control-host rewrite/authorization/OpenCode prefix, direct 4001
+authorization, and warm-control empty-token, unavailable-runtime, running
+container, transport and container-URL paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations
+per round, median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `conversationRuntimeConstants` | 2.816 us | `conversationRuntimeConfirmedStopped` | 0.712 us |
+| `conversationRuntimeInactivityPlan` | 0.686 us | `conversationRuntimeStatePlan` | 0.708 us |
+| `conversationRuntimeRecordProof` | 0.798 us | `conversationRuntimeMarkVerified` | 0.810 us |
+| `conversationRuntimeStopDecision` | 0.829 us | `conversationRuntimeStopSuccessPlan` | 0.661 us |
+| `conversationRuntimeStopFailurePlan` | 0.626 us | `conversationRuntimeStartPlan` | 1.005 us |
+| `conversationRuntimeStartSuccessPlan` | 1.550 us | `conversationRuntimeStartFailurePlan` | 0.553 us |
+| `conversationRuntimePortMode` | 0.754 us | `conversationRuntimePortPlan` | 0.771 us |
+| `conversationRuntimeNetworkPlan` | 1.132 us | `conversationRuntimeAuthorizationHeader` | 0.739 us |
+| `conversationRuntimeWarmTokenGate` | 0.699 us | `conversationRuntimeWarmContainerGate` | 0.828 us |
+| `conversationRuntimeRawPortEntry` | 0.764 us | `conversationRuntimeReadyPlan` | 0.772 us |
+| `conversationRuntimeSnapshotFallbackPlan` | 0.525 us | `conversationRuntimeNotReadyError` | 0.906 us |
+
+Process-local state transition plans, confirmed-stop precedence, inactivity
+timeout guard, start/snapshot/stale/fallback lifecycle plans, stop plans, port
+mode/plan selection, network source/fetch field-order descriptors, control
+authorization headers, warm-control gates, raw-port entry and readiness retry
+limits, and exact error strings now run in `conversation_runtime.blood`.
+TypeScript retains container binding/start/destroy/getTcpPort calls,
+startup/snapshot I/O, `ensureReady` promise coalescing, `Request`/`Response`/
+`URL` construction and header mutation, global `fetch`, `AbortSignal.timeout`,
+`setTimeout` delays, `Date.now` clocks, telemetry/log emission, error throwing
+and async orchestration. Reused instead of duplicating: `readiness.blood`
+opencode/control port and no-container constants (exposed as public);
+`conversation_admissions.blood` JSON/ordered-object helpers;
+`provider_catalog_cache.blood` number values; `slack_forms.blood`
+`js_number_to_string`; and `abi.blood` JSON decoding/writing. The module adds
+no top-level wasm initialization. The next single-file candidate is
+`src/github-review-preview.ts` (preview validation and reply decisions),
+alongside `src/conversation/session-host.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 14,598,623 bytes raw, 3,853,182 bytes gzip (sha256 `37d864560076023356955d81cf7535346e13072b17ad45ef9c4e920ec0c6d8a9`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 117.9 ms median (7 runs, 117.6–120.8 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
+- `blood/backend/aboiteau_backend.wasm`: 14,787,544 bytes raw, 3,854,841 bytes gzip (sha256 `b9c0d0caa8dd3af19d1970c0048fae592c6ff67e0da29211237ead206691a5e4`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 125.6 ms median (7 runs, 123.3–135.2 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
