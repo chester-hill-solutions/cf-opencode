@@ -11,3 +11,707 @@ pub fn wasm_workspace_github_ci_run_url(repository: [u8], run_id: f64, attempt: 
     let text = match read_text(repository) { .Some(v) => v, .None => { return -2 } }
     write_text(github_ci_run_url(text, run_id, attempt), mut out)
 }
+
+// Pure GitHub Actions evidence policy from
+// src/conversation/workspace-github-ci.ts.
+//
+// Retained history schema validation/normalization (strict objects, safe
+// integers, commit/tree patterns, run name trimming/code-point limits and
+// Cc/Cf refusal, status/conclusion pairing, URL/run-link checks, revision/run
+// limits), observation matching, review-state classification, latest-run
+// selection, updated-history ordering/dedupe/limits, refresh route/method/
+// authority/selection/commit/body/busy precedence and error plans, and the
+// admission-time repository-id/obsolescence/commit plan live here. TypeScript
+// keeps Durable Object storage/store I/O, settings and credential reads,
+// GitHub network calls, clocks (Date.now), admission orchestration, error
+// classes/throw mapping, `Request`/`Response` construction and refresh flag
+// orchestration.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or an invalid top-level
+// wrapper returns -2, a too-small output buffer returns -1):
+//   workspace_github_ci_history
+//     {"value":any,"binding":any} ->
+//       {"ok":true,"reason":"ok","error":"","history":ciHistory}
+//       | {"ok":false,"reason":"invalid_history"|"invalid_binding"|
+//          "binding_mismatch"|"invalid_link","error":str,"history":null}
+//   workspace_github_ci_review
+//     {"head":object|null,"observations":any[]} ->
+//       {"current":"unverified"|"observed"|"unknown","observations":any[]}
+//   workspace_github_ci_latest_run
+//     {"prior":run|null,"next":run} -> {"run":run}
+//   workspace_github_ci_updated_history
+//     {"observations":any[],"next":observation} -> {"observations":any[]}
+//   workspace_github_ci_refresh_plan
+//     {"method":str,"header":str|null,"selectionOk":bool,"commit":str,
+//      "hasBody":bool,"refreshing":bool} ->
+//       {"action":"respond_text"|"respond_json"|"observe",status,message,
+//        error,allow,cacheControl}
+//   workspace_github_ci_error_plan
+//     {"kind":"auth"|"selection"|"commit"|"busy"|"changed"|"unavailable"} ->
+//       {"status":number,"error":str,"cacheControl":str}
+//   workspace_github_ci_commit_plan
+//     {"prior":ciHistory|null,"repositoryID":number,"observation":observation,
+//      "commit":str,"tree":str} ->
+//       {"action":"commit"|"unavailable","current":str,"observations":any[]}
+//
+// Reuses workspace_review.blood route authority/matches-head/raw-binding
+// helpers and error plan/NO_STORE, workspace_repository.blood receipt parsing
+// and canonical JSON, repository_inspection.blood Cc/Cf predicate,
+// workspace_github_ci.blood run URL, conversation_admissions.blood ordered
+// object helpers, slack_forms.blood number formatting in github_ci_run_url,
+// and abi.blood JSON/trim helpers.
+
+const WGC_REVISION_LIMIT: u64 = 6u64
+const WGC_RUN_LIMIT: u64 = 8u64
+const WGC_NAME_LIMIT: u64 = 160u64
+const WGC_URL_LIMIT: u64 = 256u64
+const WGC_COMMIT_UNITS: u64 = 40u64
+const WGC_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+const WGC_MAX_TIMESTAMP: f64 = 8_640_000_000_000_000.0
+
+pub const WGC_METHOD_MESSAGE: str = "method not allowed"
+pub const WGC_METHOD_ALLOW: str = "POST"
+pub const WGC_AUTH_ERROR: str = "Work authorization required."
+pub const WGC_SELECTION_ERROR: str = "Select the reviewed binding, base, commit and tree."
+pub const WGC_COMMIT_ERROR: str = "A full GitHub commit is required."
+pub const WGC_BUSY_ERROR: str = "GitHub Actions evidence is already being refreshed."
+pub const WGC_CHANGED_ERROR: str = "Review changed. Refresh Review before checking GitHub Actions."
+pub const WGC_UNAVAILABLE_ERROR: str = "GitHub Actions evidence is temporarily unavailable."
+pub const WGC_INVALID_HISTORY_ERROR: str = "Invalid retained GitHub Actions history"
+pub const WGC_INVALID_LINK_ERROR: str = "Invalid retained GitHub Actions run link"
+
+// ---------------------------------------------------------------------------
+// Input/output structs
+
+@derive(std.Json)
+pub struct WgcHistoryIn {
+    value: std.json.Value = .Null
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcHistoryOut {
+    ok: bool
+    reason: str
+    error: str
+    history: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcReviewIn {
+    head: std.json.Value = .Null
+    observations: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcReviewOut {
+    current: str
+    observations: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcLatestRunIn {
+    prior: std.json.Value = .Null
+    next: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcLatestRunOut {
+    run: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcUpdatedHistoryIn {
+    observations: std.json.Value = .Null
+    next: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcUpdatedHistoryOut {
+    observations: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WgcRefreshIn {
+    method: str = ""
+    header: Option<str> = .None
+    selectionOk: bool = false
+    commit: str = ""
+    hasBody: bool = false
+    refreshing: bool = false
+}
+
+@derive(std.Json)
+pub struct WgcRefreshOut {
+    action: str
+    status: f64
+    message: str
+    error: str
+    allow: str
+    cacheControl: str
+}
+
+@derive(std.Json)
+pub struct WgcKindIn {
+    kind: str
+}
+
+@derive(std.Json)
+pub struct WgcCommitIn {
+    prior: std.json.Value = .Null
+    repositoryID: f64 = 0.0
+    observation: std.json.Value = .Null
+    commit: str = ""
+    tree: str = ""
+}
+
+@derive(std.Json)
+pub struct WgcCommitOut {
+    action: str
+    current: str
+    observations: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+
+priv fn wgc_exact_fields(value: std.json.Value, required: [str]) -> bool {
+    match value {
+        .Object { keys, values } => {
+            let _ = values
+            if keys.len() != required.len() { return false }
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let known: bool = for name in required { if key == name { break true } } else { false }
+                if !known { return false }
+            }
+            for name in required {
+                let present: bool = for i in 0..keys.len() { if keys[i] == name { break true } } else { false }
+                if !present { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wgc_codepoint_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in text.chars() { count += 1u64 }
+    count
+}
+
+priv fn wgc_positive_safe_int(value: std.json.Value, key: str) -> Option<f64> {
+    match ca_field_number(value, key) {
+        .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+            n > 0.0 && n <= WGC_MAX_SAFE_INTEGER { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn wgc_timestamp(value: std.json.Value, key: str) -> Option<f64> {
+    match ca_field_number(value, key) {
+        .Some(n) => if std.f64.is_finite(n) && std.f64.floor(n) == n &&
+            n >= 0.0 && n <= WGC_MAX_TIMESTAMP { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn wgc_commit_text(text: str) -> bool {
+    if text.len() != WGC_COMMIT_UNITS { return false }
+    for i in 0..text.len() {
+        if !std.enc.is_lower_hex_byte(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wgc_status_valid(status: str) -> bool {
+    match status {
+        "queued" | "in_progress" | "completed" | "requested" | "waiting" | "pending" => true,
+        _ => false,
+    }
+}
+
+priv fn wgc_conclusion_valid(conclusion: str) -> bool {
+    match conclusion {
+        "success" | "failure" | "cancelled" | "timed_out" | "action_required" |
+        "neutral" | "skipped" | "stale" | "startup_failure" => true,
+        _ => false,
+    }
+}
+
+priv fn wgc_normalize_name(raw: str) -> Option<str> {
+    let trimmed = trim_js(raw)
+    let units = wgc_codepoint_count(trimmed)
+    if units < 1u64 || units > WGC_NAME_LIMIT { return .None }
+    for c in trimmed.chars() {
+        if is_control_or_format(c) { return .None }
+    }
+    .Some(trimmed)
+}
+
+priv fn wgc_field_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    match json_get(value, key) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+priv fn wgc_validate_run(value: std.json.Value) -> Option<std.json.Value> {
+    if !wgc_exact_fields(value, ["runID", "attempt", "workflowID", "name", "status", "conclusion", "updatedAt", "url"]) {
+        return .None
+    }
+    match wgc_positive_safe_int(value, "runID") { .Some(_) => {}, .None => { return .None } }
+    match wgc_positive_safe_int(value, "attempt") { .Some(_) => {}, .None => { return .None } }
+    match wgc_positive_safe_int(value, "workflowID") { .Some(_) => {}, .None => { return .None } }
+    let raw_name = match ca_field_string(value, "name") { .Some(v) => v, .None => { return .None } }
+    let name = match wgc_normalize_name(raw_name) { .Some(v) => v, .None => { return .None } }
+    let status = match ca_field_string(value, "status") { .Some(v) => v, .None => { return .None } }
+    if !wgc_status_valid(status) { return .None }
+    let conclusion_value = match json_get(value, "conclusion") { .Some(v) => v, .None => { return .None } }
+    let conclusion_text: Option<str> = match conclusion_value.clone() {
+        .Null => .None,
+        .Str { value: text } => .Some(text),
+        _ => { return .None }
+    }
+    let completed = status == "completed"
+    let has_conclusion = match conclusion_text.clone() { .Some(_) => true, .None => false }
+    if completed != has_conclusion { return .None }
+    match conclusion_text {
+        .Some(text) => if !wgc_conclusion_valid(text) { return .None },
+        .None => {}
+    }
+    match wgc_timestamp(value, "updatedAt") { .Some(_) => {}, .None => { return .None } }
+    let url = match ca_field_string(value, "url") { .Some(v) => v, .None => { return .None } }
+    if wgc_codepoint_count(url) > WGC_URL_LIMIT { return .None }
+    let out = ca_empty_object()
+    let out = ca_set(out, "runID", wgc_field_or_null(value, "runID"))
+    let out = ca_set(out, "attempt", wgc_field_or_null(value, "attempt"))
+    let out = ca_set(out, "workflowID", wgc_field_or_null(value, "workflowID"))
+    let out = ca_set(out, "name", .Str { value: name })
+    let out = ca_set(out, "status", .Str { value: status })
+    let out = ca_set(out, "conclusion", conclusion_value)
+    let out = ca_set(out, "updatedAt", wgc_field_or_null(value, "updatedAt"))
+    let out = ca_set(out, "url", .Str { value: url })
+    .Some(out)
+}
+
+priv fn wgc_validate_observation(value: std.json.Value) -> Option<std.json.Value> {
+    if !wgc_exact_fields(value, ["commit", "tree", "observedAt", "runs", "truncated"]) {
+        return .None
+    }
+    let commit = match ca_field_string(value, "commit") { .Some(v) => v, .None => { return .None } }
+    if !wgc_commit_text(commit) { return .None }
+    let tree = match ca_field_string(value, "tree") { .Some(v) => v, .None => { return .None } }
+    if !wgc_commit_text(tree) { return .None }
+    match wgc_timestamp(value, "observedAt") { .Some(_) => {}, .None => { return .None } }
+    let runs_value = match json_get(value, "runs") { .Some(v) => v, .None => { return .None } }
+    let run_items = match runs_value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if run_items.len() > WGC_RUN_LIMIT { return .None }
+    let normalized_runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..run_items.len() {
+        match wgc_validate_run(run_items[i].clone()) {
+            .Some(run) => normalized_runs.push(run),
+            .None => { return .None }
+        }
+    }
+    let truncated = match ca_field_bool(value, "truncated") { .Some(v) => v, .None => { return .None } }
+    let out = ca_empty_object()
+    let out = ca_set(out, "commit", .Str { value: commit })
+    let out = ca_set(out, "tree", .Str { value: tree })
+    let out = ca_set(out, "observedAt", wgc_field_or_null(value, "observedAt"))
+    let out = ca_set(out, "runs", .List { items: normalized_runs })
+    let out = ca_set(out, "truncated", .Bool { value: truncated })
+    .Some(out)
+}
+
+priv fn wgc_validate_history_base(value: std.json.Value) -> Option<std.json.Value> {
+    if !wgc_exact_fields(value, ["schemaVersion", "binding", "repositoryID", "observations"]) {
+        return .None
+    }
+    let version = match ca_field_number(value, "schemaVersion") { .Some(v) => v, .None => { return .None } }
+    if version != 1.0 { return .None }
+    match wgc_positive_safe_int(value, "repositoryID") { .Some(_) => {}, .None => { return .None } }
+    let observations_value = match json_get(value, "observations") { .Some(v) => v, .None => { return .None } }
+    let observation_items = match observations_value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if observation_items.len() > WGC_REVISION_LIMIT { return .None }
+    let normalized: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..observation_items.len() {
+        match wgc_validate_observation(observation_items[i].clone()) {
+            .Some(observation) => normalized.push(observation),
+            .None => { return .None }
+        }
+    }
+    .Some(.List { items: normalized })
+}
+
+priv fn wgc_parse_receipt(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = std.json.encode<std.json.Value>(value)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_receipt_cursor(root)
+}
+
+priv fn wgc_binding_value(binding: WorkspaceRepositoryBindingOut) -> std.json.Value {
+    let encoded = workspace_repository_binding_json(binding)
+    try { std.json.decode<std.json.Value>(encoded)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn wgc_links_valid(observations: std.json.Value, repository: str) -> bool {
+    let observation_items = wgc_list_items(observations)
+    for i in 0..observation_items.len() {
+        let runs = wgc_list_items(wgc_field_or_null(observation_items[i].clone(), "runs"))
+        for j in 0..runs.len() {
+            let run = runs[j].clone()
+            let run_id = match ca_field_number(run, "runID") { .Some(v) => v, .None => { return false } }
+            let attempt = match ca_field_number(run, "attempt") { .Some(v) => v, .None => { return false } }
+            let url = match ca_field_string(run, "url") { .Some(v) => v, .None => { return false } }
+            if url != github_ci_run_url(repository, run_id, attempt) { return false }
+        }
+    }
+    true
+}
+
+priv fn wgc_history_failure(reason: str, error: str) -> WgcHistoryOut {
+    WgcHistoryOut { ok: false, reason: reason.clone(), error: error.clone(), history: .Null }
+}
+
+// ---------------------------------------------------------------------------
+// History, review, runs and ordering
+
+pub fn workspace_github_ci_history_value(input: WgcHistoryIn) -> WgcHistoryOut {
+    let value = input.value
+    let binding_input = input.binding
+    let observations = match wgc_validate_history_base(value) {
+        .Some(v) => v,
+        .None => { return wgc_history_failure("invalid_history", WGC_INVALID_HISTORY_ERROR.clone()) }
+    }
+    let raw_binding = wgc_field_or_null(value, "binding")
+    let recorded = match wgc_parse_receipt(raw_binding) {
+        .Some(v) => v,
+        .None => { return wgc_history_failure("invalid_binding", "") }
+    }
+    let repository = recorded.repository.clone()
+    let recorded_value = wgc_binding_value(recorded)
+    let same = workspace_review_raw_matches_value(
+        WrStateBindingIn { present: true, value: recorded_value.clone() },
+        binding_input,
+    )
+    if !same { return wgc_history_failure("binding_mismatch", "") }
+    if !wgc_links_valid(observations, repository) {
+        return wgc_history_failure("invalid_link", WGC_INVALID_LINK_ERROR.clone())
+    }
+    let history = ca_empty_object()
+    let history = ca_set(history, "schemaVersion", .Number { value: std.json.Number { text: "1" } })
+    let history = ca_set(history, "binding", recorded_value)
+    let history = ca_set(history, "repositoryID", wgc_field_or_null(value, "repositoryID"))
+    let history = ca_set(history, "observations", observations)
+    WgcHistoryOut { ok: true, reason: "ok", error: "", history }
+}
+
+priv fn wgc_list_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn wgc_exact_observation(observation: std.json.Value, commit: str, tree: str) -> bool {
+    workspace_review_matches_head_value(observation, commit, tree)
+}
+
+priv fn wgc_review_current(observations: std.json.Value, commit: str, tree: str) -> str {
+    let items = wgc_list_items(observations)
+    for i in 0..items.len() {
+        if wgc_exact_observation(items[i].clone(), commit, tree) {
+            let runs = wgc_list_items(wgc_field_or_null(items[i].clone(), "runs"))
+            if runs.len() > 0u64 { return "observed" }
+            return "unverified"
+        }
+    }
+    "unverified"
+}
+
+pub fn workspace_github_ci_review_value(head: std.json.Value, observations: std.json.Value) -> WgcReviewOut {
+    if !json_truthy(head) {
+        return WgcReviewOut { current: "unknown", observations: observations.clone() }
+    }
+    let current: str = match head {
+        .Object { .. } => {
+            let commit = ca_field_string(head, "commit") ?? ""
+            let tree = ca_field_string(head, "tree") ?? ""
+            wgc_review_current(observations, commit, tree)
+        },
+        _ => "unverified",
+    }
+    WgcReviewOut { current, observations: observations.clone() }
+}
+
+priv fn wgc_opt_lt(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a < b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn wgc_opt_gt(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a > b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn workspace_github_ci_latest_run_value(prior: std.json.Value, next: std.json.Value) -> std.json.Value {
+    if !json_truthy(prior) { return next.clone() }
+    let prior_attempt = ca_field_number(prior, "attempt")
+    let next_attempt = ca_field_number(next, "attempt")
+    if wgc_opt_lt(prior_attempt, next_attempt) { return next.clone() }
+    let prior_updated = ca_field_number(prior, "updatedAt")
+    let next_updated = ca_field_number(next, "updatedAt")
+    if wgc_opt_gt(prior_attempt, next_attempt) ||
+        wgc_opt_gt(prior_updated, next_updated) {
+        return prior.clone()
+    }
+    let prior_status = match ca_field_string(prior, "status") { .Some(v) => v, .None => "" }
+    let next_status = match ca_field_string(next, "status") { .Some(v) => v, .None => "" }
+    if prior_status == "completed" && next_status != "completed" { return prior.clone() }
+    next.clone()
+}
+
+priv fn wgc_opt_number_eq(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right { .None => true, .Some(_) => false },
+    }
+}
+
+pub fn workspace_github_ci_updated_history_value(observations: std.json.Value, next: std.json.Value) -> std.json.Value {
+    let observation_items = wgc_list_items(observations)
+    let next_commit = match ca_field_string(next, "commit") { .Some(v) => v, .None => "" }
+    let next_tree = match ca_field_string(next, "tree") { .Some(v) => v, .None => "" }
+    let prior_index: i64 = -1
+    for i in 0..observation_items.len() {
+        if wgc_exact_observation(observation_items[i].clone(), next_commit, next_tree) {
+            prior_index = i.to_i64()
+            break
+        }
+    }
+    let prior_runs: Vec<std.json.Value> = if prior_index >= 0 {
+        wgc_list_items(wgc_field_or_null(observation_items[prior_index.to_u64()].clone(), "runs"))
+    } else {
+        []
+    }
+    let next_runs = wgc_list_items(wgc_field_or_null(next, "runs"))
+    let updated_runs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..next_runs.len() {
+        let run = next_runs[i].clone()
+        let run_id = ca_field_number(run, "runID")
+        let match_index: i64 = -1
+        for j in 0..prior_runs.len() {
+            let prior_run_id = ca_field_number(prior_runs[j].clone(), "runID")
+            if wgc_opt_number_eq(run_id, prior_run_id) {
+                match_index = j.to_i64()
+            }
+        }
+        let selected = if match_index >= 0 {
+            workspace_github_ci_latest_run_value(prior_runs[match_index.to_u64()].clone(), run)
+        } else {
+            run
+        }
+        updated_runs.push(selected)
+    }
+    let new_observation = ca_set(next, "runs", .List { items: updated_runs })
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.push(new_observation)
+    for i in 0..observation_items.len() {
+        if out.len() >= WGC_REVISION_LIMIT { break }
+        if wgc_exact_observation(observation_items[i].clone(), next_commit, next_tree) { continue }
+        out.push(observation_items[i].clone())
+    }
+    .List { items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh and commit plans
+
+pub fn workspace_github_ci_error_plan_value(kind: str) -> WrErrorPlanOut {
+    if kind == "auth" { return workspace_review_error_plan_value(403.0, WGC_AUTH_ERROR.clone()) }
+    if kind == "selection" { return workspace_review_error_plan_value(400.0, WGC_SELECTION_ERROR.clone()) }
+    if kind == "commit" { return workspace_review_error_plan_value(400.0, WGC_COMMIT_ERROR.clone()) }
+    if kind == "busy" { return workspace_review_error_plan_value(429.0, WGC_BUSY_ERROR.clone()) }
+    if kind == "changed" { return workspace_review_error_plan_value(409.0, WGC_CHANGED_ERROR.clone()) }
+    workspace_review_error_plan_value(503.0, WGC_UNAVAILABLE_ERROR.clone())
+}
+
+priv fn wgc_refresh_json_error(status: f64, error: str) -> WgcRefreshOut {
+    WgcRefreshOut {
+        action: "respond_json", status, message: "", error: error.clone(), allow: "",
+        cacheControl: WR_NO_STORE.clone(),
+    }
+}
+
+pub fn workspace_github_ci_refresh_plan_value(input: WgcRefreshIn) -> WgcRefreshOut {
+    if input.method != WGC_METHOD_ALLOW {
+        return WgcRefreshOut {
+            action: "respond_text", status: 405.0, message: WGC_METHOD_MESSAGE.clone(), error: "",
+            allow: WGC_METHOD_ALLOW.clone(), cacheControl: WR_NO_STORE.clone(),
+        }
+    }
+    if !workspace_review_github_ci_authority_value(input.header) {
+        return wgc_refresh_json_error(403.0, WGC_AUTH_ERROR.clone())
+    }
+    if !input.selectionOk {
+        return wgc_refresh_json_error(400.0, WGC_SELECTION_ERROR.clone())
+    }
+    if input.hasBody || utf16_length(input.commit) != WGC_COMMIT_UNITS {
+        return wgc_refresh_json_error(400.0, WGC_COMMIT_ERROR.clone())
+    }
+    if input.refreshing {
+        return wgc_refresh_json_error(429.0, WGC_BUSY_ERROR.clone())
+    }
+    WgcRefreshOut {
+        action: "observe", status: 0.0, message: "", error: "", allow: "",
+        cacheControl: WR_NO_STORE.clone(),
+    }
+}
+
+priv fn wgc_empty_list_value() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+pub fn workspace_github_ci_commit_value(input: WgcCommitIn) -> WgcCommitOut {
+    let unavailable = WgcCommitOut { action: "unavailable", current: "", observations: .Null }
+    let prior_is_object = match input.prior {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if json_truthy(input.prior) {
+        if !prior_is_object { return unavailable }
+        let prior_repository = match ca_field_number(input.prior, "repositoryID") {
+            .Some(v) => v,
+            .None => { return unavailable }
+        }
+        if prior_repository != input.repositoryID { return unavailable }
+    }
+    let prior_observations = if prior_is_object {
+        match json_get(input.prior, "observations") {
+            .Some(v) => v,
+            .None => wgc_empty_list_value(),
+        }
+    } else {
+        wgc_empty_list_value()
+    }
+    let observations = workspace_github_ci_updated_history_value(prior_observations, input.observation)
+    let current = wgc_review_current(observations, input.commit, input.tree)
+    WgcCommitOut { action: "commit", current, observations }
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports
+
+pub fn workspace_github_ci_history_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcHistoryIn = try { std.json.decode_bytes<WgcHistoryIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WgcHistoryOut>(workspace_github_ci_history_value(parsed)), mut out)
+}
+
+pub fn workspace_github_ci_review_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcReviewIn = try { std.json.decode_bytes<WgcReviewIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WgcReviewOut>(workspace_github_ci_review_value(parsed.head, parsed.observations)), mut out)
+}
+
+pub fn workspace_github_ci_latest_run_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcLatestRunIn = try { std.json.decode_bytes<WgcLatestRunIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = WgcLatestRunOut { run: workspace_github_ci_latest_run_value(parsed.prior, parsed.next) }
+    write_text(std.json.encode<WgcLatestRunOut>(result), mut out)
+}
+
+pub fn workspace_github_ci_updated_history_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcUpdatedHistoryIn = try { std.json.decode_bytes<WgcUpdatedHistoryIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = WgcUpdatedHistoryOut {
+        observations: workspace_github_ci_updated_history_value(parsed.observations, parsed.next),
+    }
+    write_text(std.json.encode<WgcUpdatedHistoryOut>(result), mut out)
+}
+
+pub fn workspace_github_ci_refresh_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcRefreshIn = try { std.json.decode_bytes<WgcRefreshIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WgcRefreshOut>(workspace_github_ci_refresh_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_github_ci_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcKindIn = try { std.json.decode_bytes<WgcKindIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WrErrorPlanOut>(workspace_github_ci_error_plan_value(parsed.kind)), mut out)
+}
+
+pub fn workspace_github_ci_commit_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WgcCommitIn = try { std.json.decode_bytes<WgcCommitIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    write_text(std.json.encode<WgcCommitOut>(workspace_github_ci_commit_value(parsed)), mut out)
+}
+
+@export("workspace_github_ci_history")
+pub fn wasm_workspace_github_ci_history(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_history_abi(input, mut out)
+}
+
+@export("workspace_github_ci_review")
+pub fn wasm_workspace_github_ci_review(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_review_abi(input, mut out)
+}
+
+@export("workspace_github_ci_latest_run")
+pub fn wasm_workspace_github_ci_latest_run(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_latest_run_abi(input, mut out)
+}
+
+@export("workspace_github_ci_updated_history")
+pub fn wasm_workspace_github_ci_updated_history(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_updated_history_abi(input, mut out)
+}
+
+@export("workspace_github_ci_refresh_plan")
+pub fn wasm_workspace_github_ci_refresh_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_refresh_plan_abi(input, mut out)
+}
+
+@export("workspace_github_ci_error_plan")
+pub fn wasm_workspace_github_ci_error_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_error_plan_abi(input, mut out)
+}
+
+@export("workspace_github_ci_commit_plan")
+pub fn wasm_workspace_github_ci_commit_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_github_ci_commit_plan_abi(input, mut out)
+}
