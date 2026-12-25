@@ -1,0 +1,338 @@
+namespace aboiteau.backend
+
+// Pure ticket-intake admission policy from
+// src/conversation/ticket-intake-work.ts.
+//
+// Path matching, route/method/query precedence, storage key construction,
+// receipt bodies and field order, replay/prior dedupe, bound-repository gating
+// and queue outcome decisions live here. Reuses slack_forms.blood for
+// JavaScript Number parsing, conversation_admissions.blood JSON helpers and
+// abi.blood truthiness/text helpers. The ticket record parser and prompt
+// builder remain in src/ticket-intake.ts this wave; TypeScript retains URL and
+// body parsing, storage/store reads and writes, transactions and locks,
+// turn hashing/creation, Response construction and async orchestration.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong field type returns
+// -2, a too-small output buffer returns -1; the path export returns 0 for false
+// or malformed input):
+//   ticket_intake_path {path} -> 1|0
+//   ticket_intake_request_plan {method, issueQuery}
+//     -> {action:"reply"|"lookup"|"parse", issue:number, response:Response|null}
+//   ticket_intake_storage_key {receiptKey} -> {key:str}
+//   ticket_intake_invalid_record_plan {} -> Response
+//   ticket_intake_lookup_plan {turnID, keyPresent, key} -> Response
+//   ticket_intake_prior_plan {prior, keyPresent, key}
+//     -> {action:"reply"|"continue", response:Response|null}
+//   ticket_intake_binding_gate {state, repository}
+//     -> {action:"reply"|"continue", response:Response|null}
+//   ticket_intake_enqueue_plan {outcomeKind}
+//     -> {action:"reply"|"continue", response:Response|null}
+//   ticket_intake_receipt_plan {turnID, keyPresent, key, replayed} -> Response
+// Response = {status:number, json:bool, body:any, allow:str|null}
+
+const TI_ADMISSION_PATH: str = "/ticket-intake/admit"
+const TI_TURN_PREFIX: str = "ticketIntakeTurn:"
+const TI_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+@derive(std.Json)
+pub struct TiPathIn {
+    path: str = ""
+}
+
+@derive(std.Json)
+pub struct TiResponseOut {
+    status: f64
+    json: bool
+    body: std.json.Value
+    allow: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TiRequestIn {
+    method: str = ""
+    issueQuery: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct TiRequestOut {
+    action: str
+    issue: f64
+    response: Option<TiResponseOut> = .None
+}
+
+@derive(std.Json)
+pub struct TiStorageKeyIn {
+    receiptKey: str = ""
+}
+
+@derive(std.Json)
+pub struct TiStorageKeyOut {
+    key: str
+}
+
+@derive(std.Json)
+pub struct TiReceiptIn {
+    turnID: std.json.Value = .Null
+    keyPresent: bool = false
+    key: std.json.Value = .Null
+    replayed: bool = false
+}
+
+@derive(std.Json)
+pub struct TiPriorIn {
+    prior: std.json.Value = .Null
+    keyPresent: bool = false
+    key: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct TiDecisionOut {
+    action: str
+    response: Option<TiResponseOut> = .None
+}
+
+@derive(std.Json)
+pub struct TiBindingIn {
+    state: std.json.Value = .Null
+    repository: str = ""
+}
+
+@derive(std.Json)
+pub struct TiEnqueueIn {
+    outcomeKind: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Response and receipt plans
+
+priv fn ti_empty_response(status: f64, allow: Option<str>) -> TiResponseOut {
+    TiResponseOut { status, json: false, body: .Null, allow: allow.clone() }
+}
+
+priv fn ti_receipt_response(
+    key_present: bool,
+    key: std.json.Value,
+    turn_id: std.json.Value,
+    replayed: bool,
+) -> TiResponseOut {
+    let body = ca_empty_object()
+    let body = if key_present { ca_set(body, "conversationKey", key) } else { body }
+    let body = ca_set(body, "turnID", turn_id)
+    let body = if replayed { ca_set(body, "replayed", .Bool { value: true }) } else { body }
+    TiResponseOut { status: 202.0, json: true, body, allow: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Route, query and key decisions
+
+pub fn ticket_intake_path_value(input: TiPathIn) -> bool {
+    input.path == TI_ADMISSION_PATH
+}
+
+priv fn ti_valid_issue_number(number: f64) -> bool {
+    number > 0.0 && std.f64.is_finite(number) && std.f64.floor(number) == number &&
+        std.f64.abs(number) <= TI_MAX_SAFE_INTEGER
+}
+
+pub fn ticket_intake_request_plan_value(input: TiRequestIn) -> TiRequestOut {
+    if input.method == "GET" {
+        let raw: str = match input.issueQuery {
+            .Str { value } => value,
+            _ => ""
+        }
+        let number = js_number(raw)
+        if ti_valid_issue_number(number) {
+            return TiRequestOut { action: "lookup", issue: number, response: .None }
+        }
+        return TiRequestOut {
+            action: "reply",
+            issue: 0.0,
+            response: .Some(ti_empty_response(400.0, .None)),
+        }
+    }
+    if input.method != "POST" {
+        return TiRequestOut {
+            action: "reply",
+            issue: 0.0,
+            response: .Some(ti_empty_response(405.0, .Some("GET, POST"))),
+        }
+    }
+    TiRequestOut { action: "parse", issue: 0.0, response: .None }
+}
+
+pub fn ticket_intake_storage_key_value(input: TiStorageKeyIn) -> TiStorageKeyOut {
+    let key: str = TI_TURN_PREFIX.clone()
+    key.push(input.receiptKey)
+    TiStorageKeyOut { key }
+}
+
+pub fn ticket_intake_invalid_record_plan_value() -> TiResponseOut {
+    ti_empty_response(400.0, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Receipt, dedupe and admission gates
+
+pub fn ticket_intake_receipt_plan_value(input: TiReceiptIn) -> TiResponseOut {
+    ti_receipt_response(input.keyPresent, input.key, input.turnID, input.replayed)
+}
+
+pub fn ticket_intake_lookup_plan_value(input: TiReceiptIn) -> TiResponseOut {
+    if json_truthy(input.turnID) {
+        return ti_receipt_response(input.keyPresent, input.key, input.turnID, true)
+    }
+    ti_empty_response(404.0, .None)
+}
+
+pub fn ticket_intake_prior_plan_value(input: TiPriorIn) -> TiDecisionOut {
+    if json_truthy(input.prior) {
+        return TiDecisionOut {
+            action: "reply",
+            response: .Some(ti_receipt_response(input.keyPresent, input.key, input.prior, true)),
+        }
+    }
+    TiDecisionOut { action: "continue", response: .None }
+}
+
+priv fn ti_bound_repository_matches(state: std.json.Value, repository: str) -> bool {
+    if ca_truthy_field(state, "slack") || ca_truthy_field(state, "slackEngaged") ||
+        ca_field_string(state, "transport") == .Some("slack") {
+        return false
+    }
+    let workspace = match ca_opt_field(state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return false }
+    }
+    let bound: Option<str> = match workspace {
+        .Object { .. } => match ca_opt_field(workspace, "repository") {
+            .Some(.Str { value }) => Option<str>.Some(value),
+            _ => Option<str>.None,
+        },
+        _ => Option<str>.None,
+    }
+    match bound {
+        .Some(name) => name == repository,
+        .None => false,
+    }
+}
+
+pub fn ticket_intake_binding_gate_value(input: TiBindingIn) -> TiDecisionOut {
+    if ti_bound_repository_matches(input.state, input.repository) {
+        return TiDecisionOut { action: "continue", response: .None }
+    }
+    TiDecisionOut {
+        action: "reply",
+        response: .Some(ti_empty_response(409.0, .None)),
+    }
+}
+
+pub fn ticket_intake_enqueue_plan_value(input: TiEnqueueIn) -> TiDecisionOut {
+    if input.outcomeKind == "enqueued" {
+        return TiDecisionOut { action: "continue", response: .None }
+    }
+    TiDecisionOut {
+        action: "reply",
+        response: .Some(ti_empty_response(503.0, .None)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn ticket_intake_path_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return 0 } }
+    let parsed: TiPathIn = try { std.json.decode_bytes<TiPathIn>(input)? } catch { std.json.Bad { .. } => { return 0 } }
+    if ticket_intake_path_value(parsed) { 1 } else { 0 }
+}
+
+@export("ticket_intake_path")
+pub fn wasm_ticket_intake_path(input: [u8]) -> i32 {
+    ticket_intake_path_abi(input)
+}
+
+pub fn ticket_intake_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiRequestIn = try { std.json.decode_bytes<TiRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiRequestOut>(ticket_intake_request_plan_value(parsed)), mut out)
+}
+
+@export("ticket_intake_request_plan")
+pub fn wasm_ticket_intake_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_request_plan_abi(input, mut out)
+}
+
+pub fn ticket_intake_storage_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiStorageKeyIn = try { std.json.decode_bytes<TiStorageKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiStorageKeyOut>(ticket_intake_storage_key_value(parsed)), mut out)
+}
+
+@export("ticket_intake_storage_key")
+pub fn wasm_ticket_intake_storage_key(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_storage_key_abi(input, mut out)
+}
+
+pub fn ticket_intake_invalid_record_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<TiResponseOut>(ticket_intake_invalid_record_plan_value()), mut out)
+}
+
+@export("ticket_intake_invalid_record_plan")
+pub fn wasm_ticket_intake_invalid_record_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_invalid_record_plan_abi(input, mut out)
+}
+
+pub fn ticket_intake_lookup_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiReceiptIn = try { std.json.decode_bytes<TiReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiResponseOut>(ticket_intake_lookup_plan_value(parsed)), mut out)
+}
+
+@export("ticket_intake_lookup_plan")
+pub fn wasm_ticket_intake_lookup_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_lookup_plan_abi(input, mut out)
+}
+
+pub fn ticket_intake_prior_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiPriorIn = try { std.json.decode_bytes<TiPriorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiDecisionOut>(ticket_intake_prior_plan_value(parsed)), mut out)
+}
+
+@export("ticket_intake_prior_plan")
+pub fn wasm_ticket_intake_prior_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_prior_plan_abi(input, mut out)
+}
+
+pub fn ticket_intake_binding_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiBindingIn = try { std.json.decode_bytes<TiBindingIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiDecisionOut>(ticket_intake_binding_gate_value(parsed)), mut out)
+}
+
+@export("ticket_intake_binding_gate")
+pub fn wasm_ticket_intake_binding_gate(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_binding_gate_abi(input, mut out)
+}
+
+pub fn ticket_intake_enqueue_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiEnqueueIn = try { std.json.decode_bytes<TiEnqueueIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiDecisionOut>(ticket_intake_enqueue_plan_value(parsed)), mut out)
+}
+
+@export("ticket_intake_enqueue_plan")
+pub fn wasm_ticket_intake_enqueue_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_enqueue_plan_abi(input, mut out)
+}
+
+pub fn ticket_intake_receipt_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: TiReceiptIn = try { std.json.decode_bytes<TiReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<TiResponseOut>(ticket_intake_receipt_plan_value(parsed)), mut out)
+}
+
+@export("ticket_intake_receipt_plan")
+pub fn wasm_ticket_intake_receipt_plan(input: [u8], mut out: [u8]) -> i32 {
+    ticket_intake_receipt_plan_abi(input, mut out)
+}
