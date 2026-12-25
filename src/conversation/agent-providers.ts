@@ -1,48 +1,44 @@
-import { chatModelOptions, readCatalog, standardSignInMethods } from "../../runtime/opencode/provider-catalog"
+import { readCatalog } from "../../runtime/opencode/provider-catalog"
 import { parseConversationKey } from "../tenancy"
 import { agentSettingsName } from "../vault"
 import type { Env } from "../env"
 import { AgentProviderStore, isProviderAccount, reconcileProviders, type ProviderClient, type ProviderSnapshot } from "../agent-provider-store"
 import { attachConnections, ProviderCatalogCache } from "./provider-catalog-cache"
 import { providerRevisionHeader, providerPath, type ProviderCommand } from "../agent-provider-route"
-import type { AgentIntegration, AgentOAuthAttempt } from "../agent-providers"
-import { isDeviceCredential, renewDevice } from "./opencode-device"
-import { isTurnModel } from "../turn-model"
+import type { AgentIntegration, AgentModel } from "../agent-providers"
+import { renewDevice } from "./opencode-device"
+import { backend } from "../blood/backend"
+import type { CredentialEntry } from "@opencode/client"
 
 const location = { directory: "/workspace" }
 const headers = { "cache-control": "private, no-store" }
+
+type CatalogueData = Omit<AgentIntegration, "connections"> & { needsAuth?: boolean }
+type AttachedCatalogue = { models: AgentModel[] } | { data: AgentIntegration[] }
 
 function result(data: unknown, status = 200) {
   return Response.json(data, { status, headers })
 }
 
-function conflict() {
-  return result({ error: "The provider connection changed. Refresh before trying again." }, 409)
+function replyPlan(plan: { status: number; body: string }) {
+  return Response.json(JSON.parse(plan.body), { status: plan.status, headers })
 }
 
 async function catalogue(client: ProviderClient, snapshot: ProviderSnapshot) {
   const { data } = await readCatalog(() => client.integration.list({ location }), page =>
-    page.data.some(item => item.id === "opencode" && item.methods.some(method => method.type === "oauth" && method.id === "device")))
-  const projected = data.map(integration => {
-    const { id, name } = integration
-    const entry = snapshot.credentials.find(item => item.integrationID === id)
-    const flagged = integration.connections.some(item => item.type === "credential" && item.id === entry?.id && item.status?.status === "needs_auth")
-    const methods = standardSignInMethods(integration.methods).filter(method =>
-      method.type === "key" || (id === "opencode" && method.id === "device"))
-    return { id, name, methods, needsAuth: flagged }
-  })
-  if (!projected.some(info => info.id === "opencode" && info.methods.some(method => method.id === "device"))) {
-    throw new Error("incomplete provider catalogue")
-  }
-  return { data: projected }
+    backend.agentProvidersPageReady({ kind: "integrations", data: page.data }))
+  const projected = backend.agentProvidersProjectCatalogue<CatalogueData>({ data, credentials: snapshot.credentials })
+  if (!projected.ok) throw new Error(projected.error)
+  return { data: projected.data }
 }
 
 async function models(client: ProviderClient) {
   // SDK model.list calls /api/model, the same live endpoint as control-server GET /models.
-  const { data } = await readCatalog(() => client.model.list({ location }), page => page.data.length > 0)
-  const models = chatModelOptions(data).filter(item => isTurnModel(item.ref))
-  if (!models.length) throw new Error("incomplete model catalogue")
-  return { models }
+  const { data } = await readCatalog(() => client.model.list({ location }), page =>
+    backend.agentProvidersPageReady({ kind: "models", data: page.data }))
+  const projected = backend.agentProvidersProjectModels<AgentModel>({ data })
+  if (!projected.ok) throw new Error(projected.error)
+  return { models: projected.models }
 }
 
 type Attempt = {
@@ -55,17 +51,6 @@ type Attempt = {
 }
 type Connect = Extract<ProviderCommand, { operation: "key" | "oauth" | "disconnect" }>
 type Poll = Extract<ProviderCommand, { attemptID: string }>
-
-function sameAttempt(current: Attempt, input: Pick<Attempt, "owner" | "integrationID" | "attemptID">) {
-  return current.owner === input.owner && current.integrationID === input.integrationID && current.attemptID === input.attemptID
-}
-
-function publicAttempt(data: AgentOAuthAttempt): AgentOAuthAttempt {
-  const { attemptID, url, mode, instructions, paste, time: { created, expires } } = data
-  const target = new URL(url)
-  if (target.protocol !== "https:" || target.username || target.password || expires <= Date.now()) throw new Error("invalid sign-in link")
-  return { attemptID, url, mode, instructions, paste, time: { created, expires } }
-}
 
 /** An isolated per-agent OpenCode runtime handles native sign-in. Its local credential
  * database is staging only. An SDK side effect is never a durable acknowledgement. */
@@ -89,9 +74,14 @@ export class AgentProviderAccount {
   }
 
   async fetch(request: Request) {
-    if (new URL(request.url).pathname !== providerPath || request.method !== "POST") return result({ error: "Forbidden." }, 403)
+    const gate = backend.agentProvidersFetchGate({
+      pathname: new URL(request.url).pathname,
+      method: request.method,
+      providerPath,
+    })
+    if (gate.action === "reply") return replyPlan(gate)
     const command = await request.json<ProviderCommand>()
-    if ((command.operation === "models" || command.operation === "integrations") && command.owner) {
+    if (backend.agentProvidersBrowseCommand({ command })) {
       return this.browse(command)
     }
     // A mutation separates batches, including a mutation already waiting in the queue.
@@ -115,131 +105,157 @@ export class AgentProviderAccount {
   private enqueue(command: ProviderCommand) {
     this.queued++
     const run = this.tail.then(() => this.handle(command)).finally(async () => {
-      if (--this.queued === 0 && !this.attempt) await this.release().catch(() => undefined)
-    }).catch(() => result({ error: "Could not confirm the provider state. Refresh and retry." }, 503))
+      const after = backend.agentProvidersQueueAfter({ queued: this.queued, hasAttempt: Boolean(this.attempt) })
+      this.queued = after.queued
+      if (after.release) await this.release().catch(() => undefined)
+    }).catch(() => replyPlan(backend.agentProvidersFailureReply()))
     this.tail = run
     return run
   }
 
   private async load(command: ProviderCommand) {
     const saved = await this.store.load()
-    if ("integrationID" in command || Date.now() < this.retryAfter) return saved
+    if (!backend.agentProvidersLoadGate({ command, now: Date.now(), retryAfter: this.retryAfter })) return saved
     try {
       return await renewDevice(this.store, saved)
     } catch {
       // Re-authentication and unrelated API keys must remain usable.
-      this.retryAfter = Date.now() + 60_000
+      this.retryAfter = backend.agentProvidersRenewRetryAt({ now: Date.now() }).retryAfter
       return saved
     }
   }
 
   private async handle(command: ProviderCommand) {
     const snapshot = await this.load(command)
-    if (command.operation === "refresh") return result({ revision: snapshot.revision })
-    if (this.attempt && this.attempt.expires <= Date.now()) this.attempt = undefined
-    if ("attemptID" in command) return this.poll(command, snapshot)
-    if ("integrationID" in command) {
-      const old = snapshot.credentials.find(item => item.integrationID === command.integrationID)
-      if (old?.id !== command.replace) return conflict()
-      await this.store.checkEncryption()
-      if (command.operation === "disconnect") {
-        await this.store.save(snapshot, command.integrationID)
+    const plan = backend.agentProvidersHandlePlan({ command, snapshot, now: Date.now(), attempt: this.attempt ?? null })
+    if (plan.action === "refresh") return replyPlan(plan)
+    this.attempt = (plan.attempt ?? undefined) as Attempt | undefined
+    if (plan.action === "conflict") return replyPlan(plan)
+    if (plan.action === "disconnect" || plan.action === "connect") {
+      if (plan.checkEncryption) await this.store.checkEncryption()
+      if (plan.action === "disconnect") {
+        await this.store.save(snapshot, plan.integrationID)
         this.attempt = undefined
-        return result({ ok: true })
+        return replyPlan(plan)
       }
+      return this.use(async client => {
+        await reconcileProviders(client, snapshot, { pendingLabel: plan.pendingLabel ?? undefined })
+        const data = attachConnections(await catalogue(client, snapshot), snapshot)
+        return this.connect(command as Connect, data, client, snapshot)
+      })
     }
-    if ("integrationID" in command) return this.use(async client => {
-      await reconcileProviders(client, snapshot, { pendingLabel: this.attempt?.label })
-      const data = attachConnections(await catalogue(client, snapshot), snapshot)
-      const provider = "data" in data ? data.data.find(item => item.id === command.integrationID) : undefined
-      return this.connect(command, provider, client, snapshot)
-    })
-    return this.readCatalogue(command, snapshot)
+    if (plan.action === "poll") return this.poll(command as Poll, snapshot)
+    return this.readCatalogue(command as Extract<ProviderCommand, { operation: "models" | "integrations" }>, snapshot)
   }
 
   private async readCatalogue(command: Extract<ProviderCommand, { operation: "models" | "integrations" }>, snapshot: ProviderSnapshot) {
     const cached = await this.cache.read(command, snapshot)
     if (cached) return result(cached)
-    // Pending SDK credentials are staging data and cannot authorize model selection.
-    if (this.attempt) return result({ error: "Finish signing in before refreshing." }, 409)
+    const plan = backend.agentProvidersReadPlan({ command, hasAttempt: Boolean(this.attempt) })
+    if (plan.action === "reply") return replyPlan(plan)
     return this.use(async client => {
       await reconcileProviders(client, snapshot)
-      const metadata = command.operation === "models" ? await models(client) : await catalogue(client, snapshot)
+      const metadata = plan.kind === "models" ? await models(client) : await catalogue(client, snapshot)
       const payload = await this.cache.live(command, snapshot, metadata)
       return Response.json(payload, { headers: { ...headers, [providerRevisionHeader]: String(snapshot.revision) } })
     })
   }
 
-  private async connect(command: Connect, provider: AgentIntegration | undefined, client: ProviderClient, snapshot: ProviderSnapshot) {
-    const { integrationID, replace } = command
-    if (!provider?.methods.some(method => method.type === command.operation &&
-      (command.operation !== "oauth" || method.id === command.methodID))) return result({ error: "Provider method unavailable." }, 400)
+  private async connect(command: Connect, attached: AttachedCatalogue, client: ProviderClient, snapshot: ProviderSnapshot) {
+    const plan = backend.agentProvidersConnectPlan({ command, catalogue: attached })
+    if (plan.action === "unavailable") return replyPlan(plan)
     // A fresh label ties the SDK side effect to exactly this user action.
     const label = crypto.randomUUID()
-    this.attempt = undefined
-    if (command.operation === "key") {
-      await client.integration.connect.key({ integrationID, location, label, key: command.key })
+    if (plan.clearAttempt) this.attempt = undefined
+    const { integrationID } = command
+    if (plan.action === "conflict") return replyPlan(plan)
+    if (plan.action === "key") {
+      await client.integration.connect.key({
+        integrationID, location, label, key: (command as Extract<ProviderCommand, { operation: "key" }>).key,
+      })
       await this.commit(client, snapshot, { id: integrationID, label, type: "key" })
-      return result({ ok: true })
+      return replyPlan(plan)
     }
-    if (command.operation !== "oauth") return conflict()
-    const { data } = await client.integration.oauth.connect({ integrationID, location, label, methodID: command.methodID })
-    const attempt = publicAttempt(data)
-    this.attempt = { integrationID, owner: command.owner, replace, attemptID: data.attemptID, expires: data.time.expires, label }
-    return result(attempt)
-  }
-
-  private receipt(command: Poll, snapshot: ProviderSnapshot) {
-    const committed = this.completed
-    return committed && committed.expires > Date.now() && sameAttempt(committed, command) &&
-      snapshot.credentials.some(entry => entry.label === committed.label && entry.integrationID === command.integrationID)
-  }
-
-  private recovered(command: Poll, pending: Attempt) {
-    this.completed = pending
-    this.attempt = undefined
-    return command.operation === "status" ? result({ status: "complete" }) : conflict()
+    const { data } = await client.integration.oauth.connect({
+      integrationID, location, label, methodID: (command as Extract<ProviderCommand, { operation: "oauth" }>).methodID,
+    })
+    const target = new URL(data.url)
+    const oauth = backend.agentProvidersOauthResult({
+      command,
+      attempt: data,
+      protocol: target.protocol,
+      username: target.username,
+      password: target.password,
+      now: Date.now(),
+      label,
+    })
+    if (!oauth.ok) throw new Error(oauth.error)
+    this.attempt = oauth.attempt as Attempt
+    return replyPlan(oauth)
   }
 
   private async poll(command: Poll, snapshot: ProviderSnapshot) {
-    const { operation, integrationID, attemptID, owner } = command
-    if (this.receipt(command, snapshot)) {
-      return operation === "status" ? result({ status: "complete" }) : conflict()
-    }
-    const pending = this.attempt
-    if (!pending || !sameAttempt(pending, { owner, integrationID, attemptID })) {
-      return result({ status: "expired" }, operation === "status" ? 200 : 409)
-    }
-    const active = snapshot.credentials.find(item => item.integrationID === integrationID)
-    if (active?.label === pending.label) return this.recovered(command, pending)
-    if (active?.id !== pending.replace) return conflict()
-    return this.use(async client => {
-      const input = { integrationID, attemptID, location }
-      const oauth = client.integration.oauth
-      if (operation === "cancel") {
-        this.attempt = undefined
-        await oauth.cancel(input)
-        return result({ ok: true })
-      }
-      if (operation === "complete") {
-        await oauth.complete({ ...input, code: command.code })
-        return result({ ok: true })
-      }
-      const { data: { status } } = await oauth.status(input)
-      if (status === "complete") {
-        await this.commit(client, snapshot, { id: integrationID, label: pending.label, type: "oauth" })
-        this.completed = { ...pending, expires: Date.now() + 300_000 }
-        this.attempt = undefined
-      }
-      if (status === "expired" || status === "failed") this.attempt = undefined
-      return result({ status })
+    const plan = backend.agentProvidersPollPlan({
+      command,
+      snapshot,
+      now: Date.now(),
+      attempt: this.attempt ?? null,
+      completed: this.completed ?? null,
     })
+    if (plan.action === "recovered") {
+      this.completed = plan.completed as Attempt
+      this.attempt = undefined
+      return replyPlan(plan)
+    }
+    if (plan.action === "cancel") {
+      return this.use(async client => {
+        if (plan.clearAttempt) this.attempt = undefined
+        await client.integration.oauth.cancel({
+          integrationID: command.integrationID,
+          attemptID: command.attemptID,
+          location,
+        })
+        return replyPlan(plan)
+      })
+    }
+    if (plan.action === "complete") {
+      return this.use(async client => {
+        await client.integration.oauth.complete({
+          integrationID: command.integrationID,
+          attemptID: command.attemptID,
+          location,
+          code: command.code,
+        })
+        return replyPlan(plan)
+      })
+    }
+    if (plan.action === "status") {
+      return this.use(async client => {
+        const { data: { status } } = await client.integration.oauth.status({
+          integrationID: command.integrationID,
+          attemptID: command.attemptID,
+          location,
+        })
+        const outcome = backend.agentProvidersPollStatus({ status, pending: plan.pending, now: Date.now() })
+        if (outcome.commit) {
+          await this.commit(client, snapshot, {
+            id: plan.integrationID,
+            label: (plan.pending as Attempt).label,
+            type: "oauth",
+          })
+        }
+        if (outcome.setCompleted) this.completed = outcome.completed as Attempt
+        if (outcome.clearAttempt) this.attempt = undefined
+        return replyPlan(outcome)
+      })
+    }
+    return replyPlan(plan)
   }
 
   private async commit(client: ProviderClient, snapshot: ProviderSnapshot, { id, label, type }: { id: string; label: string; type: "key" | "oauth" }) {
     const entries = await client.credential.list()
-    const saved = entries.find(item => item.integrationID === id && item.label === label && item.value.type === type)
-    if (!saved || (type === "oauth" && !isDeviceCredential(saved))) throw new Error("OpenCode credential missing")
-    await this.store.save(snapshot, id, saved)
+    const plan = backend.agentProvidersCommitPlan<CredentialEntry>({ entries, id, label, type })
+    if (!plan.ok) throw new Error(plan.error)
+    await this.store.save(snapshot, id, plan.credential)
   }
 }
