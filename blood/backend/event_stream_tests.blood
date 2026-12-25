@@ -1,0 +1,175 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/event_stream.blood.
+
+priv fn est_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "open" { event_stream_open_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "enqueue" { event_stream_enqueue_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "post" { event_stream_post_enqueue_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "drop" { event_stream_drop_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "heartbeat" { event_stream_heartbeat_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "job" { event_stream_job_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reschedule" { event_stream_reschedule_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn est_constants() -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = event_stream_constants_abi(mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn est_response() -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = event_stream_response_plan_abi(mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn est_last(input: str) -> str {
+    js_number_to_string(event_stream_last_event_id_abi(std.bytes.of_str(input)))
+}
+
+test "event_stream constants and response plan are exact" {
+    assert est_constants() ==
+        r#"{"heartbeatJobID":"sse:heartbeat","heartbeatFN":"heartbeat","heartbeatIntervalMs":15000,"connectedChunk":": connected\n\n","heartbeatChunk":": heartbeat\n\n"}"#
+    assert est_response() ==
+        r#"{"status":200,"headers":{"content-type":"text/event-stream","cache-control":"no-cache","connection":"keep-alive"}}"#
+}
+
+test "event_stream last event id matches Number(header ?? 0) || 0" {
+    assert est_last(r#"{"header":"12"}"#) == "12"
+    assert est_last(r#"{"header":"  12  "}"#) == "12"
+    assert est_last(r#"{"header":""}"#) == "0"
+    assert est_last(r#"{"header":"0"}"#) == "0"
+    assert est_last(r#"{"header":"-0"}"#) == "0"
+    assert est_last(r#"{"header":"0x10"}"#) == "16"
+    assert est_last(r#"{"header":"1e3"}"#) == "1000"
+    assert est_last(r#"{"header":"1.5"}"#) == "1.5"
+    assert est_last(r#"{"header":"1e-400"}"#) == "0"
+    assert est_last(r#"{"header":"abc"}"#) == "0"
+    assert est_last(r#"{"header":"NaN"}"#) == "0"
+    assert est_last(r#"{"header":"Infinity"}"#) == "Infinity"
+    assert est_last(r#"{"header":"+Infinity"}"#) == "Infinity"
+    assert est_last(r#"{"header":"-Infinity"}"#) == "-Infinity"
+    assert est_last(r#"{"header":null}"#) == "0"
+    assert est_last("{}") == "0"
+    assert est_last("{") == "0"
+}
+
+test "event_stream open plan emits reset before replay and connected frame" {
+    let replay = r#"[{"seq":4,"event":{"type":"assistant","text":"four"}},{"seq":5,"event":{"type":"settled"}}]"#
+    let input = "{\"lastID\":2,\"oldestPresent\":true,\"oldest\":5,\"replay\":${replay}}"
+    assert est_out("open", input) ==
+        r#"{"reset":true,"chunks":["event: reset\ndata: {\"type\":\"reset\"}\n\n","id: 4\nevent: assistant\ndata: {\"type\":\"assistant\",\"text\":\"four\"}\n\n","id: 5\nevent: settled\ndata: {\"type\":\"settled\"}\n\n",": connected\n\n"]}"#
+}
+
+test "event_stream open plan reset boundary and missing oldest" {
+    let replay = r#"[{"seq":4,"event":{"type":"assistant","text":"four"}}]"#
+    // lastID < oldest - 1: 3 < 4 resets, 4 < 4 does not.
+    let reset_3 = est_out("open", "{\"lastID\":3,\"oldestPresent\":true,\"oldest\":5,\"replay\":${replay}}")
+    assert reset_3.starts_with(r#"{"reset":true,"chunks":["event: reset"#)
+    let reset_4 = est_out("open", "{\"lastID\":4,\"oldestPresent\":true,\"oldest\":5,\"replay\":${replay}}")
+    assert reset_4.starts_with(r#"{"reset":false,"chunks":["id: 4"#)
+    // No oldest, zero or negative cursor, and non-finite cursor never reset.
+    assert est_out("open", "{\"lastID\":2,\"oldestPresent\":false,\"oldest\":5,\"replay\":[]}") ==
+        r#"{"reset":false,"chunks":[": connected\n\n"]}"#
+    assert est_out("open", "{\"lastID\":0,\"oldestPresent\":true,\"oldest\":5,\"replay\":[]}") ==
+        r#"{"reset":false,"chunks":[": connected\n\n"]}"#
+    assert est_out("open", "{\"lastID\":-1,\"oldestPresent\":true,\"oldest\":5,\"replay\":[]}") ==
+        r#"{"reset":false,"chunks":[": connected\n\n"]}"#
+    assert est_out("open", "{\"lastID\":{\"__aboiteauNonFiniteNumber__\":true},\"oldestPresent\":true,\"oldest\":5,\"replay\":[]}") ==
+        r#"{"reset":false,"chunks":[": connected\n\n"]}"#
+    // oldest = 1 gives oldest - 1 = 0, so positive cursors do not reset.
+    assert est_out("open", "{\"lastID\":1,\"oldestPresent\":true,\"oldest\":1,\"replay\":[]}") ==
+        r#"{"reset":false,"chunks":[": connected\n\n"]}"#
+}
+
+test "event_stream open plan preserves frame fields and seq edge cases" {
+    let input = r#"{"lastID":0,"oldestPresent":false,"oldest":0,"replay":[
+        {"event":{"type":"permission","requestID":"r1","action":"shell","resources":["ls"]}},
+        {"seq":null,"event":{"type":"assistant","text":"hi"}},
+        {"seq":{"__aboiteauNonFiniteNumber__":true},"event":{"type":"settled"}},
+        {"seq":7,"event":{"text":"no-type"}}
+    ]}"#
+    let output = est_out("open", input)
+    assert output.contains(r#"event: permission\ndata: {\"type\":\"permission\",\"requestID\":\"r1\",\"action\":\"shell\",\"resources\":[\"ls\"]}\n\n"#)
+    assert output.contains(r#""id: 0\nevent: assistant\ndata: {\"type\":\"assistant\",\"text\":\"hi\"}\n\n""#)
+    assert output.contains(r#""id: 0\nevent: settled\ndata: {\"type\":\"settled\"}\n\n""#)
+    assert output.contains(r#""id: 7\nevent: undefined\ndata: {\"text\":\"no-type\"}\n\n""#)
+    assert output.contains(r#"": connected\n\n""#)
+    assert !output.contains(r#"id: 7\nevent: permission"#)
+}
+
+test "event_stream open plan refuses malformed wrappers" {
+    assert est_out("open", "{") == "REFUSED:-2"
+    assert est_out("open", "[]") == "REFUSED:-2"
+    assert est_out("open", "{}") == "REFUSED:-2"
+    assert est_out("open", r#"{"replay":{}}"#) == "REFUSED:-2"
+    assert est_out("open", r#"{"replay":[null]}"#) == "REFUSED:-2"
+    assert est_out("open", r#"{"replay":[{"seq":1}]}"#) == "REFUSED:-2"
+}
+
+test "event_stream enqueue decisions honor membership and slow threshold" {
+    assert est_out("enqueue", r#"{"subscribed":false,"desiredSize":-70000}"#) == r#"{"action":"ignore"}"#
+    assert est_out("enqueue", r#"{"subscribed":true,"desiredSize":-65536}"#) == r#"{"action":"enqueue"}"#
+    assert est_out("enqueue", r#"{"subscribed":true,"desiredSize":-65537}"#) == r#"{"action":"drop-close"}"#
+    assert est_out("enqueue", r#"{"subscribed":true,"desiredSize":0}"#) == r#"{"action":"enqueue"}"#
+    assert est_out("enqueue", r#"{"subscribed":true,"desiredSize":null}"#) == r#"{"action":"enqueue"}"#
+    assert est_out("enqueue", r#"{"subscribed":true}"#) == r#"{"action":"enqueue"}"#
+    assert est_out("enqueue", r#"{"subscribed":true,"desiredSize":"bad"}"#) == r#"{"action":"enqueue"}"#
+    assert est_out("enqueue", r#"{"desiredSize":0}"#) == "REFUSED:-2"
+    assert est_out("enqueue", "{") == "REFUSED:-2"
+    assert est_out("post", r#"{"desiredSize":-65536}"#) == r#"{"action":"keep"}"#
+    assert est_out("post", r#"{"desiredSize":-65537}"#) == r#"{"action":"drop-close"}"#
+    assert est_out("post", r#"{"desiredSize":null}"#) == r#"{"action":"keep"}"#
+    assert est_out("post", "[]") == "REFUSED:-2"
+}
+
+test "event_stream drop plan only closes removed subscribers" {
+    assert est_out("drop", r#"{"deleted":true,"close":true}"#) == r#"{"removed":true,"close":true}"#
+    assert est_out("drop", r#"{"deleted":true,"close":false}"#) == r#"{"removed":true,"close":false}"#
+    assert est_out("drop", r#"{"deleted":false,"close":true}"#) == r#"{"removed":false,"close":false}"#
+    assert est_out("drop", r#"{"deleted":false,"close":false}"#) == r#"{"removed":false,"close":false}"#
+    assert est_out("drop", r#"{"close":true}"#) == "REFUSED:-2"
+    assert est_out("drop", "{") == "REFUSED:-2"
+}
+
+test "event_stream heartbeat plan cancels, keeps and pushes exact job descriptor" {
+    assert est_out("heartbeat", r#"{"subscribers":0,"scheduled":true,"now":1000}"#) ==
+        r#"{"action":"cancel","job":null}"#
+    assert est_out("heartbeat", r#"{"subscribers":0,"scheduled":false,"now":1000}"#) ==
+        r#"{"action":"cancel","job":null}"#
+    assert est_out("heartbeat", r#"{"subscribers":2,"scheduled":true,"now":1000}"#) ==
+        r#"{"action":"keep","job":null}"#
+    assert est_out("heartbeat", r#"{"subscribers":2,"scheduled":false,"now":1000}"#) ==
+        r#"{"action":"push","job":{"id":"sse:heartbeat","fn":"heartbeat","time":16000,"retry":{"maxAttempts":1},"singleflight":true}}"#
+    assert est_out("heartbeat", r#"{"subscribers":1,"scheduled":false,"now":-1}"#) ==
+        r#"{"action":"push","job":{"id":"sse:heartbeat","fn":"heartbeat","time":14999,"retry":{"maxAttempts":1},"singleflight":true}}"#
+    assert est_out("heartbeat", r#"{"subscribers":1,"scheduled":false}"#) == "REFUSED:-2"
+    assert est_out("heartbeat", "{") == "REFUSED:-2"
+}
+
+test "event_stream job plans match function, frame and reschedule rules" {
+    assert est_out("job", r#"{"fn":"other"}"#) ==
+        r#"{"sendHeartbeat":false,"chunk":""}"#
+    assert est_out("job", r#"{"fn":"heartbeat"}"#) ==
+        r#"{"sendHeartbeat":true,"chunk":": heartbeat\n\n"}"#
+    assert est_out("job", r#"{"fn":"heartbeat","subscribers":0,"now":1000}"#) ==
+        r#"{"sendHeartbeat":true,"chunk":": heartbeat\n\n"}"#
+    assert est_out("job", "{}") == "REFUSED:-2"
+    assert est_out("job", "[]") == "REFUSED:-2"
+    assert est_out("reschedule", r#"{"fn":"other","subscribers":2,"now":1000}"#) ==
+        r#"{"rescheduleAt":null}"#
+    assert est_out("reschedule", r#"{"fn":"heartbeat","subscribers":0,"now":1000}"#) ==
+        r#"{"rescheduleAt":null}"#
+    assert est_out("reschedule", r#"{"fn":"heartbeat","subscribers":2,"now":1000}"#) ==
+        r#"{"rescheduleAt":16000}"#
+    assert est_out("reschedule", r#"{"fn":"heartbeat","subscribers":1,"now":0}"#) ==
+        r#"{"rescheduleAt":15000}"#
+    assert est_out("reschedule", "{") == "REFUSED:-2"
+}

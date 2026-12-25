@@ -26,6 +26,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turns.ts` | Work-turn links, objective evidence, publication, settings, tenancy, forms, permissions, review evidence, recovery, commit, runtime upgrade and turn methods |
 | `src/blood/api-turn-replies.ts` | Turn receipt, queue projection, cancel, status-projection, passive-route and transfer-source decision methods |
 | `src/blood/api-turn-retry.ts` | Same-turn retry active/resume/gate/schedule/delivery decision methods |
+| `src/blood/api-event-stream.ts` | Conversation event-stream constants, cursor/open/response, enqueue/post/drop, heartbeat and reschedule decision methods |
+| `src/blood/wasm-event-stream.ts` | Wasm export signatures for conversation event-stream decision methods |
 | `src/blood/api-conversation-turn-observation.ts` | Conversation turn-observation active/fresh/expectation, skip/busy/resume, stale/settlement/timeout, poll/cadence, branch and stop-observation methods |
 | `src/blood/api-budget-reservations.ts` | Conversation budget-reservation acquire plan/response/saved, dispatch plan/observation and release plan/response decision methods |
 | `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
@@ -185,6 +187,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/failure-policy.ts` | `failure_policy.blood` | case-insensitive terminal/retryable pattern classification, word-boundary tokens, retry-reason whitespace collapse and 240-unit bound, retry delay table, retry status projection | `TurnFailure`/`ConversationState` types |
 | `src/conversation/slack-reply-segments.ts` | `slack_reply_segments.blood` | UTF-16 code-unit Markdown segmentation: byte/char limits, line/fence detection, surrogate/CRLF-safe cuts, fence reopening, Slack notification neutralisation, bounded fallback | constants read from Blood; no JS regex or string slicing |
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
+| `src/conversation/event-stream.ts` | `event_stream.blood` (reusing `events.blood`, `slack_forms.blood`, `conversation_admissions.blood`, `messages.blood` and `abi.blood` helpers) | Last-Event-ID `Number(header ?? "0") \|\| 0` normalization (hex/binary/octal, whitespace, -0, NaN, Infinity), reset/replay/connected open frame plans and response headers, subscriber membership/slow-queue/post-enqueue/drop plans, heartbeat cancel/keep/push job descriptor, heartbeat frame and pre/post-delivery reschedule plans | EventReplayStore reads, ReadableStream/Response construction, TextEncoder encoding, lifecycle job RPC, Date.now() clocks, subscriber Set membership and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
@@ -468,8 +471,8 @@ Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 170 domain modules, 294 `.blood` sources, 124 `*_tests.blood` suites,
-1,677 `@export` wrappers, 1,134 Blood tests and 136,329 lines of Blood.
+Blood backend totals: 170 domain modules, 295 `.blood` sources, 125 `*_tests.blood` suites,
+1,670 `@export` wrappers, 1,144 Blood tests and 136,853 lines of Blood.
 
 ## Performance
 
@@ -2869,9 +2872,55 @@ conversation maintenance/settings-usage routes; the near-term provider follow-up
 is `src/conversation/provider-onboarding.ts` once its validation seams are
 isolated.
 
+### Wave added on 2026-12-25 (conversation event-stream decisions)
+
+A 66-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/event-stream.ts` (imports rewritten to this checkout's
+`events` module and a minimal `LifecycleCapability` stand-in so it loads
+outside workerd) with the Blood-backed wrapper in the same Bun process using
+in-memory replay stores, observable lifecycle job traces, fake stream
+controllers, a fixed clock and captured response status/headers/frame text.
+Store calls (`oldestSeq`, `eventsAfter(lastID)`), chunk ordering, reset
+precedence, subscriber membership, pre/post-enqueue slow-queue drops, close
+throw handling, heartbeat cancel/keep/push descriptors, `jobs.get`/`cancel`/
+`push` traces, post-delivery slow-drop rescheduling, `onStart` cancellation,
+publish catch paths, store and push failures matched exactly (0 diffs) across
+the full Last-Event-ID matrix (absent/null/empty/zero/positive/negative/
+clamped/hex/whitespace/NaN/±Infinity) and oldest-sequence variants.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, median of 7
+rounds, microseconds per call; TypeScript column is the equivalent original
+expression/frame loop):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `eventStreamLastEventId("2")` | 0.008 us | 0.468 us | 58.78x |
+| `eventStreamOpenPlan` (reset + 2 replay) | 4.398 us | 7.645 us | 1.74x |
+| `eventStreamEnqueuePlan(true, -65536)` | 0.017 us | 0.753 us | 44.32x |
+| `eventStreamHeartbeatPlan(1, false, 1000)` | 0.016 us | 1.236 us | 75.86x |
+| `eventStreamJobPlan("heartbeat")` | 0.006 us | 0.651 us | 118.02x |
+| `eventStreamReschedulePlan("heartbeat", 1, 1000)` | 0.007 us | 0.970 us | 148.04x |
+| `eventStreamConstants()` | 0.010 us | 0.629 us | 63.54x |
+| `eventStreamResponsePlan()` | 0.009 us | 0.170 us | 18.02x |
+
+Last-Event-ID parsing, reset/replay/connected ordered frame plans (reusing
+`events.blood` `format_sse_text` and `slow_subscriber`), response status/header
+plans, enqueue/post-enqueue/drop decisions, heartbeat job descriptors and
+reschedule plans now run in `event_stream.blood`. TypeScript retains
+`EventReplayStore` reads, `ReadableStream`/`Response` construction,
+`TextEncoder` encoding, lifecycle job RPC, clocks (`Date.now`), subscriber
+`Set` membership and async error/catch orchestration. Reused instead of
+duplicating: `events.blood` (`format_sse_text`, `slow_subscriber`),
+`slack_forms.blood` (`js_number`, `js_number_to_string`),
+`conversation_admissions.blood` field readers, `messages.blood`
+`json_property` and `abi.blood` text/JSON helpers. The module adds no top-level
+wasm initialization. The next single-file candidate remains
+`src/github-review-preview.ts`, alongside `src/conversation/session-host.ts`
+and the remaining conversation maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 14,598,623 bytes raw, 3,853,182 bytes gzip (sha256 `37d864560076023356955d81cf7535346e13072b17ad45ef9c4e920ec0c6d8a9`).
+- `blood/backend/aboiteau_backend.wasm`: 14,633,528 bytes raw, sha256 `4f9cc08733f77f4eb1c6ba9fb298f0dd758b0357a844b17a8e378963c8955838`.
 - Fresh-process import + instantiation of `src/blood/backend.ts`: 117.9 ms median (7 runs, 117.6–120.8 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages

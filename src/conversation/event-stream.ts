@@ -3,7 +3,8 @@ import {
   type LifecycleJobContext,
   type LifecycleJobOutcome,
 } from "agents/lifecycle"
-import { formatSse, isSlowSubscriber, type ConversationEvent } from "../events"
+import { backend } from "../blood/backend"
+import { formatSse, type ConversationEvent } from "../events"
 
 export interface EventReplayEntry {
   seq: number
@@ -16,13 +17,10 @@ export interface EventReplayStore {
   eventsAfter(lastID: number): Promise<EventReplayEntry[]>
 }
 
-const HEARTBEAT_JOB_ID = "sse:heartbeat"
-const HEARTBEAT_FN = "heartbeat"
-const HEARTBEAT_INTERVAL_MS = 15_000
-
 /** HTTP/SSE subscribers and heartbeat scheduling; no runtime or container access. */
 export class ConversationEventStream extends LifecycleCapability {
   private readonly store: EventReplayStore
+  private readonly constants = backend.eventStreamConstants()
   private readonly subscribers = new Set<ReadableStreamDefaultController<Uint8Array>>()
   private heartbeatTail: Promise<void> = Promise.resolve()
 
@@ -33,24 +31,26 @@ export class ConversationEventStream extends LifecycleCapability {
 
   /** Process-local subscribers disappear on eviction, so discard orphaned heartbeats. */
   async onStart(): Promise<void> {
-    await this.lifecycle.jobs.cancel(HEARTBEAT_JOB_ID)
+    await this.lifecycle.jobs.cancel(this.constants.heartbeatJobID)
   }
 
   async open(request: Request): Promise<Response> {
-    const lastID = Number(request.headers.get("last-event-id") ?? "0") || 0
+    const lastID = backend.eventStreamLastEventId(request.headers.get("last-event-id"))
     const oldest = await this.store.oldestSeq()
     const replay = await this.store.eventsAfter(lastID)
     const encoder = new TextEncoder()
     let ref: ReadableStreamDefaultController<Uint8Array> | undefined
+    const plan = backend.eventStreamOpenPlan({
+      lastID,
+      oldestPresent: oldest !== undefined,
+      oldest: oldest ?? 0,
+      replay,
+    })
 
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
         ref = controller
-        if (lastID > 0 && oldest !== undefined && lastID < oldest - 1) {
-          controller.enqueue(encoder.encode(formatSse({ type: "reset" })))
-        }
-        for (const entry of replay) controller.enqueue(encoder.encode(formatSse(entry.event, entry.seq)))
-        controller.enqueue(encoder.encode(": connected\n\n"))
+        for (const chunk of plan.chunks) controller.enqueue(encoder.encode(chunk))
         this.subscribers.add(controller)
         void this.reconcileHeartbeat().catch(() => {
           this.drop(controller, true)
@@ -68,12 +68,10 @@ export class ConversationEventStream extends LifecycleCapability {
       size: (chunk) => chunk?.byteLength ?? 0,
     })
 
+    const responsePlan = backend.eventStreamResponsePlan()
     const response = new Response(stream, {
-      headers: {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-      },
+      status: responsePlan.status,
+      headers: responsePlan.headers,
     })
     // Stream start runs synchronously, but heartbeat persistence is async.
     // Make open's boundary observable to callers once that subscription owns
@@ -93,21 +91,25 @@ export class ConversationEventStream extends LifecycleCapability {
   }
 
   async onJob(context: LifecycleJobContext): Promise<LifecycleJobOutcome | void> {
-    if (context.job.fn !== HEARTBEAT_FN) return
-    const chunk = new TextEncoder().encode(": heartbeat\n\n")
+    const plan = backend.eventStreamJobPlan(context.job.fn)
+    if (!plan.sendHeartbeat) return
+    const chunk = new TextEncoder().encode(plan.chunk)
     for (const controller of this.subscribers) this.enqueue(controller, chunk)
-    if (this.subscribers.size === 0) return
-    return { rescheduleAt: Date.now() + HEARTBEAT_INTERVAL_MS }
+    const reschedule = backend.eventStreamReschedulePlan(context.job.fn, this.subscribers.size, Date.now())
+    if (reschedule.rescheduleAt === null) return
+    return { rescheduleAt: reschedule.rescheduleAt }
   }
 
   async onJobError(context: LifecycleJobContext): Promise<LifecycleJobOutcome | void> {
-    if (context.job.fn !== HEARTBEAT_FN || this.subscribers.size === 0) return
-    return { rescheduleAt: Date.now() + HEARTBEAT_INTERVAL_MS }
+    const plan = backend.eventStreamReschedulePlan(context.job.fn, this.subscribers.size, Date.now())
+    if (plan.rescheduleAt === null) return
+    return { rescheduleAt: plan.rescheduleAt }
   }
 
   private enqueue(controller: ReadableStreamDefaultController<Uint8Array>, chunk: Uint8Array): void {
-    if (!this.subscribers.has(controller)) return
-    if (isSlowSubscriber(controller.desiredSize)) {
+    const preflight = backend.eventStreamEnqueuePlan(this.subscribers.has(controller), controller.desiredSize)
+    if (preflight.action === "ignore") return
+    if (preflight.action === "drop-close") {
       this.drop(controller, true)
       return
     }
@@ -115,15 +117,18 @@ export class ConversationEventStream extends LifecycleCapability {
       controller.enqueue(chunk)
       // Check after enqueue too: one oversized frame can exceed the byte
       // budget without a later event arriving to trigger another preflight.
-      if (isSlowSubscriber(controller.desiredSize)) this.drop(controller, true)
+      const postflight = backend.eventStreamPostEnqueuePlan(controller.desiredSize)
+      if (postflight.action === "drop-close") this.drop(controller, true)
     } catch {
       this.drop(controller, false)
     }
   }
 
   private drop(controller: ReadableStreamDefaultController<Uint8Array>, close: boolean): void {
-    if (!this.subscribers.delete(controller)) return
-    if (close) {
+    const removed = this.subscribers.delete(controller)
+    const plan = backend.eventStreamDropPlan(removed, close)
+    if (!plan.removed) return
+    if (plan.close) {
       try {
         controller.close()
       } catch {
@@ -139,18 +144,15 @@ export class ConversationEventStream extends LifecycleCapability {
   private reconcileHeartbeat(): Promise<void> {
     const next = this.heartbeatTail.catch(() => {}).then(async () => {
       const jobs = this.lifecycle.jobs
-      if (this.subscribers.size === 0) {
-        await jobs.cancel(HEARTBEAT_JOB_ID)
+      const subscribers = this.subscribers.size
+      const scheduled = subscribers === 0 ? false : Boolean(jobs.get(this.constants.heartbeatJobID))
+      const plan = backend.eventStreamHeartbeatPlan(subscribers, scheduled, Date.now())
+      if (plan.action === "cancel") {
+        await jobs.cancel(this.constants.heartbeatJobID)
         return
       }
-      if (jobs.get(HEARTBEAT_JOB_ID)) return
-      await jobs.push({
-        id: HEARTBEAT_JOB_ID,
-        fn: HEARTBEAT_FN,
-        time: Date.now() + HEARTBEAT_INTERVAL_MS,
-        retry: { maxAttempts: 1 },
-        singleflight: true,
-      })
+      if (plan.action === "keep") return
+      if (plan.job) await jobs.push(plan.job)
     })
     this.heartbeatTail = next
     return next
