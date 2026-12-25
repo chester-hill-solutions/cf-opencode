@@ -30,6 +30,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-event-stream.ts` | Wasm export signatures for conversation event-stream decision methods |
 | `src/blood/api-ticket-intake-work.ts` | Ticket-intake path, request/method/query, storage key, receipt/lookup/prior, binding gate and enqueue decision methods |
 | `src/blood/wasm-ticket-intake-work.ts` | Wasm export signatures for ticket-intake admission decision methods |
+| `src/blood/api-harness-feedback-intake.ts` | Harness-feedback intake constants, availability/method gates, invalid-report, storage key, prior/quota claim and write-outcome decision methods |
+| `src/blood/wasm-harness-feedback-intake.ts` | Wasm export signatures for harness-feedback intake decision methods |
 | `src/blood/api-conversation-turn-observation.ts` | Conversation turn-observation active/fresh/expectation, skip/busy/resume, stale/settlement/timeout, poll/cadence, branch and stop-observation methods |
 | `src/blood/api-budget-reservations.ts` | Conversation budget-reservation acquire plan/response/saved, dispatch plan/observation and release plan/response decision methods |
 | `src/blood/api-accounting-cutover.ts` | Conversation accounting-cutover proof check, durable-log state machine, inspection, preview build/plan/response, apply ledger/plan/response and error-response decision methods |
@@ -212,6 +214,7 @@ listed decisions are resolved inside Blood.
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/conversation/event-stream.ts` | `event_stream.blood` (reusing `events.blood`, `slack_forms.blood`, `conversation_admissions.blood`, `messages.blood` and `abi.blood` helpers) | Last-Event-ID `Number(header ?? "0") \|\| 0` normalization (hex/binary/octal, whitespace, -0, NaN, Infinity), reset/replay/connected open frame plans and response headers, subscriber membership/slow-queue/post-enqueue/drop plans, heartbeat cancel/keep/push job descriptor, heartbeat frame and pre/post-delivery reschedule plans | EventReplayStore reads, ReadableStream/Response construction, TextEncoder encoding, lifecycle job RPC, Date.now() clocks, subscriber Set membership and async orchestration |
 | `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, ticket record parsing/prompt assembly from `src/ticket-intake.ts`, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
+| `src/conversation/harness-feedback-intake.ts` | `harness_feedback_intake.blood` (reusing `conversation_admissions.blood`, `control_plane.blood`, `slack_forms.blood` and `abi.blood` helpers) | Availability/method/report gates, `harnessFeedbackIssue:` storage keys, prior-state replay/unconfirmed precedence, UTC-day quota selection and threshold with ordered quota+filing put, daily-limit/declined response plans, and created/rejected/unknown write-outcome plans | env/config reads, bounded request-body reading, SHA-256 fingerprinting via WebCrypto, `Date.now()` clock and UTC day serialization, Durable Object storage transactions/reads/writes, GitHub issue I/O, `Response` construction and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
@@ -3253,6 +3256,72 @@ Verification for this wave: `bun run build:blood` produced 16,157,971 bytes
 `bun run test:blood` passed 1,260 tests (6 new); targeted `bunx vitest run
 test/workspace-revision.test.ts` passed 9 tests / 1 file; `bun test tests`
 passed 1,412 tests / 187 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (harness-feedback intake decisions)
+
+A 158-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/harness-feedback-intake.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+identical mocked Durable Object storage/transactions, fixed clocks, and mocked
+GitHub responses. Response status, headers, exact body text, storage get/put/
+delete order and arguments, snapshots and fetch calls matched exactly (0 diffs)
+across availability and method precedence, invalid/valid report bodies
+(including CRLF/title/description normalization, Unicode and limit edges),
+thirteen prior-state variants (filed with/missing/null issue, filing, truthy
+non-objects and JS-falsy values), quota day mismatch/reset/midnight/next-day/
+leap-day and count 0–11, fractional, negative, string, boolean, array and object
+threshold edges, created/rejected/unknown GitHub statuses (including malformed
+201 bodies, URL mismatch, labeled/unlabeled and thrown fetch), and four
+multi-step create/replay/reject/unknown and daily-limit/next-day flows. Two
+additional malformed stored-quota cases (matching day, missing count) were
+excluded: the original persisted `NaN` while the JSON ABI carries `null`; this
+module never writes that state.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `harnessFeedbackIntakeAvailabilityGate` (valid) | 1.012 us | `harnessFeedbackIntakeAvailabilityGate` (invalid) | 2.256 us |
+| `harnessFeedbackIntakeMethodGate` (POST) | 0.822 us | `harnessFeedbackIntakeMethodGate` (reject) | 1.676 us |
+| `harnessFeedbackIntakeStorageKey` | 1.182 us | `harnessFeedbackIntakePriorClaim` (continue) | 0.987 us |
+| `harnessFeedbackIntakePriorClaim` (filed) | 4.942 us | `harnessFeedbackIntakePriorClaim` (unconfirmed) | 2.852 us |
+| `harnessFeedbackIntakeQuotaClaim` (new) | 3.338 us | `harnessFeedbackIntakeQuotaClaim` (daily-limit) | 3.086 us |
+| `harnessFeedbackIntakeWritePlan` (store) | 6.179 us | `harnessFeedbackIntakeWritePlan` (delete) | 3.073 us |
+| `harnessFeedbackIntakeWritePlan` (reply) | 3.068 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `receiveHarnessFeedback` (created, mocked seams) | 56.525 us | 75.453 us | 1.33x |
+| `receiveHarnessFeedback` (filed replay, mocked seams) | 36.121 us | 48.480 us | 1.34x |
+| `receiveHarnessFeedback` (daily limit, mocked seams) | 34.508 us | 47.187 us | 1.37x |
+
+Harness-feedback availability/method/invalid-report gates, storage key
+composition, prior-state replay/unconfirmed precedence, UTC-day quota selection
+with exact threshold and ordered quota+filing put, daily-limit/declined response
+plans and created/rejected/unknown write-outcome plans now run in
+`harness_feedback_intake.blood`. TypeScript retains env/config reads, bounded
+body reading, WebCrypto SHA-256 fingerprinting, the clock and `Date.toISOString`
+day serialization, Durable Object storage transactions/reads/writes, GitHub
+issue I/O, `Response` construction and async orchestration. Reused instead of
+duplicating: `conversation_admissions.blood` JSON/ordered-object helpers,
+`control_plane.blood` JS string coercion/number values, `slack_forms.blood` JS
+number parsing/formatting and `abi.blood` JSON helpers. The module adds no
+top-level wasm initialization. The wrapper cost is dominated by the existing
+fingerprint digest and Durable Object transaction; the additional fixed wasm
+crossings are ~12–19 us in the mocked wrapper benchmark and negligible against
+GitHub network I/O.
+
+Verification for this wave: `bun run build:blood` produced 16,246,495 bytes
+(sha256 `4c6053af0abf58569049c13cb14d9e08b437a0331c74022b94daeb2f58f2917d`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,274 tests (5 new); targeted `bunx vitest run
+test/harness-feedback.test.ts` passed 6 tests / 1 file; `bun test tests`
+passed 1,418 tests / 188 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
 
