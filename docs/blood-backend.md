@@ -112,6 +112,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
 | `src/blood/api-memory-shadow.ts` | Shadow-memory constants, deployment configuration, ordered record projection, list normalization and append-plan decision methods |
 | `src/blood/wasm-memory-shadow.ts` | Wasm export signatures for shadow-memory review decision methods |
+| `src/blood/api-memory-port.ts` | Memory-port constants, context URL/projection, ordered remember/forget bodies, write-outcome and prompt-block decision methods |
+| `src/blood/wasm-memory-port.ts` | Wasm export signatures for memory-port request and projection decisions |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -254,6 +256,7 @@ listed decisions are resolved inside Blood.
 | `src/lifecycle.ts` | `lifecycle.blood` | stale action classification and timeout/settle windows | `ConversationState` type |
 | `src/memory.ts` | `memory.blood` | text normalisation and instruction/invisible/credential refusal, scope user, duplicate/limit/character checks, usage, rendering, action parsing | storage reads/writes and route Responses |
 | `src/conversation/memory-shadow.ts` | `memory_shadow.blood` (reusing `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | shadow constants, deployment URL/API-key truthiness gate and nullish model default, source/decision validation, ordered record projection with absent-field omission and trailing fallback error, stored-list array normalization and bounded newest-first append planning | storage reads/writes, clocks (`Date.now`), decision provider calls/timeouts/catch fallback, error message coercion, request construction and async orchestration |
+| `src/conversation/memory-port.ts` | `memory_port.blood` (reusing `workspace_profile.blood` `encode_uri_component`, `message_pipeline.blood` `mp_js_to_string`, `memory.blood` `memory_render_value`, `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | settings URL/method/content-type/error constants, truthy-user context query with `encodeURIComponent`, nullish context team/user projection, ordered remember/forget bodies with conditional user/by omission and JS truthiness, write-outcome ok/entry precedence with `??` fallback error, soul/team/user prompt-block assembly with empty-block filtering | settings DO `fetch` seam, `response.json()` parsing/catch, unavailable error throwing, native null-body property-read TypeError, async orchestration |
 | `src/native-execution.ts` | `native_execution.blood` | sample-to-summary projection | types |
 | `src/onboarding.ts` | `onboarding.blood` | segment grammar, proxy allowlist, connected-provider check | types |
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
