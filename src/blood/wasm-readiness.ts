@@ -1,0 +1,55 @@
+/** Wasm export signatures for conversation readiness decisions. */
+export interface ReadinessWasmExports {
+  readiness_constants(input: number, length: number, out: number, outLength: number): number
+  readiness_workspace_restore_query(input: number, length: number, out: number, outLength: number): number
+  readiness_source_restore_transport_code(input: number, length: number, out: number, outLength: number): number
+  readiness_source_restore_failure_detail(input: number, length: number, out: number, outLength: number): number
+  readiness_source_checkpoint_failure_code(input: number, length: number, out: number, outLength: number): number
+  readiness_source_failure_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_source_reconcile_result_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_restore_failure_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_restore_success_log(input: number, length: number, out: number, outLength: number): number
+  readiness_account_renew_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_account_refresh_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_account_refresh_result(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_settings_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_container_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_isolated_settings_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_isolated_settings_result(input: number, length: number, out: number, outLength: number): number
+  readiness_configuration_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_configuration_broker_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_isolation_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_settings_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_revision_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_failure(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_setup_failure(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_setup_source_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_setup_create_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_prepare_container_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_prepare_image_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_busy(input: number, length: number): number
+  readiness_changes_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_identity_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_container_bound_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_settings_restart_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_settings_restart_error(input: number, length: number, out: number, outLength: number): number
+  readiness_fast_path_gate(input: number, length: number): number
+  readiness_running_internet_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_configure_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_configure_body(input: number, length: number, out: number, outLength: number): number
+  readiness_start_failure_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_container_start_error(input: number, length: number, out: number, outLength: number): number
+  readiness_start_proof_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_upgrade_image_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_upgrade_quiescence_gate(input: number, length: number, out: number, outLength: number): number
+  readiness_upgrade_transaction_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_setup(input: number, length: number, out: number, outLength: number): number
+  readiness_provider_sync_after_start(input: number, length: number, out: number, outLength: number): number
+  readiness_restore_fetch_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_restore_branch_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_seed_body_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_seed_failure_plan(input: number, length: number, out: number, outLength: number): number
+  readiness_settings_version_patch(input: number, length: number, out: number, outLength: number): number
+  readiness_container_ready_log(input: number, length: number, out: number, outLength: number): number
+}

@@ -1,0 +1,1902 @@
+namespace aboiteau.backend
+
+// Pure readiness policy from src/conversation/readiness.ts.
+//
+// Container configuration/restore/start decisions, prerequisite and upgrade
+// gates, busy/settings-restart/fast-path planning, provider settings/isolation
+// and credential-sync plans, source-restore failure classification, and exact
+// log/error projections live here. Durable Object storage and store access,
+// container control HTTP and OpenCode network I/O, archive crypto/hashing,
+// clocks (Date.now), error classes/throws and async orchestration stay in
+// TypeScript. Existing Blood modules are reused for conversation keys/tenancy
+// (tenancy.blood), JSON/bool helpers (conversation_admissions.blood) and
+// JavaScript-order sorting (objective_evidence.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   readiness_constants
+//   readiness_workspace_restore_query
+//   readiness_source_restore_transport_code
+//   readiness_source_restore_failure_detail
+//   readiness_source_checkpoint_failure_code
+//   readiness_source_failure_plan
+//   readiness_source_reconcile_result_plan
+//   readiness_restore_failure_plan
+//   readiness_restore_success_log
+//   readiness_account_renew_plan
+//   readiness_account_refresh_gate
+//   readiness_account_refresh_result
+//   readiness_provider_settings_plan
+//   readiness_provider_container_gate
+//   readiness_isolated_settings_gate
+//   readiness_isolated_settings_result
+//   readiness_configuration_gate
+//   readiness_configuration_broker_gate
+//   readiness_isolation_gate
+//   readiness_provider_sync_plan
+//   readiness_provider_sync_settings_gate
+//   readiness_provider_sync_revision_gate
+//   readiness_provider_sync_failure
+//   readiness_provider_setup_failure
+//   readiness_provider_setup_source_gate
+//   readiness_provider_setup_create_plan
+//   readiness_prepare_container_gate
+//   readiness_prepare_image_gate
+//   readiness_busy
+//   readiness_changes_plan
+//   readiness_identity_gate
+//   readiness_container_bound_gate
+//   readiness_settings_restart_plan
+//   readiness_settings_restart_error
+//   readiness_fast_path_gate
+//   readiness_running_internet_gate
+//   readiness_configure_plan
+//   readiness_configure_body
+//   readiness_start_failure_plan
+//   readiness_container_start_error
+//   readiness_start_proof_plan
+//   readiness_upgrade_image_gate
+//   readiness_upgrade_quiescence_gate
+//   readiness_upgrade_transaction_plan
+//   readiness_provider_sync_setup
+//   readiness_provider_sync_after_start
+//   readiness_restore_fetch_plan
+//   readiness_restore_branch_plan
+//   readiness_seed_body_plan
+//   readiness_seed_failure_plan
+//   readiness_settings_version_patch
+//   readiness_container_ready_log
+
+const RD_ONBOARDING_KEY: str = "onboarding"
+const RD_OPENCODE_PORT: f64 = 4000.0
+const RD_CONTROL_PORT: f64 = 4001.0
+const RD_CONTAINER_START_TIMEOUT_MS: f64 = 1_500_000.0
+const RD_WORKSPACE_RESTORE_TIMEOUT_MS: f64 = 600_000.0
+const RD_STATE_RESTORE_TIMEOUT_MS: f64 = 60_000.0
+const RD_SEED_TIMEOUT_MS: f64 = 60_000.0
+const RD_SOURCE_RESTORE_TIMEOUT_MS: f64 = 30_000.0
+const RD_STATUS_TIMEOUT_MS: f64 = 10_000.0
+const RD_CONFIGURE_TIMEOUT_MS: f64 = 10_000.0
+const RD_RUNTIME_UPGRADE_PENDING_KEY: str = "runtimeUpgradePending"
+const RD_RUNTIME_UPGRADE_COMPLETION_KEY: str = "runtimeUpgradeCompletion"
+
+const RD_ERROR_IDENTITY: str = "conversation identity unavailable; runtime preparation is blocked"
+const RD_ERROR_UPGRADE_PENDING: str = "runtime upgrade is pending; an operator must resume verification before this conversation can run"
+const RD_ERROR_UPGRADE_OWNER: str = "runtime upgrade intent belongs to another conversation"
+const RD_ERROR_UPGRADE_IMAGE: str = "configured evented image does not match the pending upgrade"
+const RD_ERROR_INTERNET_UPGRADE: str = "Internet policy changed during upgrade. Restart the workspace before resuming."
+const RD_ERROR_NO_CONTAINER: str = "no container bound"
+const RD_ERROR_SETTINGS_CAPTURE: str = "settings changed but checkpoint failed; keeping the current container"
+const RD_ERROR_SETTINGS_STOP: str = "container stop was not confirmed; keeping the current runtime"
+const RD_ERROR_SETTINGS_LEASE: str = "container lease release is pending; keeping restart blocked"
+const RD_ERROR_RUNNING_INTERNET: str = "Running workspace Internet policy was not verified"
+const RD_ERROR_CONFIGURATION_REFUSED: str = "container configuration was refused"
+const RD_ERROR_BROKER_UNSUPPORTED: str = "Container image does not support isolated credentials"
+const RD_ERROR_ISOLATION_FRESH: str = "Isolated jobs require a fresh workspace"
+const RD_ERROR_ACCOUNT_REFRESH: str = "Account refresh unavailable"
+const RD_ERROR_PROVIDER_ISOLATION: str = "Unsupported provider isolation"
+const RD_ERROR_PROVIDER_CHANGED: str = "Provider configuration changed"
+const RD_ERROR_PROVIDER_CONTAINER: str = "agent providers need an isolated container"
+const RD_ERROR_PROVIDER_SYNC: str = "Agent provider synchronization failed. Check Settings and retry."
+const RD_ERROR_PROVIDER_SETUP: str = "provider setup sync failed; reconnect providers with !setup"
+const RD_ERROR_AGENT_SETTINGS: str = "agent settings unavailable"
+const RD_ERROR_PROVIDERS_CHANGED: str = "providers changed during startup"
+const RD_ERROR_SOURCE_UNAVAILABLE: str = "source unavailable"
+const RD_ERROR_SOURCE_INVALID: str = "invalid source"
+const RD_ERROR_PROVIDER_CREDENTIALS: str = "invalid provider credentials"
+const RD_ERROR_PROOF_INVALID: str = "container start returned no valid accounting runtime proof"
+const RD_ERROR_EVENT_PERSISTENCE: str = "evented canary runtime did not confirm persistent events"
+const RD_ERROR_RESTORE_IMAGE: str = "restored runtime image does not match the pending upgrade"
+const RD_ERROR_RESTORE_QUIESCENCE: str = "restored runtime quiescence does not match the saved upgrade intent"
+const RD_ERROR_UPGRADE_CHANGED: str = "runtime upgrade intent changed during restore verification"
+const RD_ERROR_CHECKPOINT_UNAVAILABLE: str = "checkpoint_unavailable"
+const RD_ERROR_INVALID_PROOF: str = "invalid_proof"
+const RD_ERROR_SOURCE_HEAD_MISMATCH: str = "head_mismatch"
+const RD_STATUS_UNAVAILABLE: str = "unavailable"
+const RD_STATUS_CONFLICT: str = "conflict"
+
+// ---------------------------------------------------------------------------
+// Input shapes
+
+@derive(Copy, std.Json)
+pub struct RdConstantsIn {}
+
+@derive(std.Json)
+pub struct RdWorkspaceRestoreQueryIn {
+    checkpoint: std.json.Value = .Null
+    requiresSource: bool = false
+}
+
+@derive(std.Json)
+pub struct RdTransportCodeIn {
+    isError: bool = false
+    name: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdFailureDetailIn {
+    proof: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdSourceCheckpointCodeIn {
+    isReadError: bool = false
+    code: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdSourceFailurePlanIn {
+    phase: str = ""
+    status: Option<f64> = .None
+    transportCode: Option<str> = .None
+    durationMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdSourceReconcileIn {
+    proof: std.json.Value = .Null
+    status: f64 = 0.0
+    durationMs: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdRestoreFailureIn {
+    part: str = ""
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdRestoreSuccessLogIn {
+    part: str = ""
+    durationMs: f64 = 0.0
+    proof: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRenewIn {
+    agentPresent: bool = false
+    expiresPresent: bool = false
+    expires: Option<f64> = .None
+    now: Option<f64> = .None
+    refreshMargin: f64 = 0.0
+    isProviderAccount: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRefreshGateIn {
+    ok: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdAccountRefreshResultIn {
+    expires: f64 = 0.0
+    now: f64 = 0.0
+    revisionPresent: bool = false
+    revision: Option<f64> = .None
+    settingsRevisionPresent: bool = false
+    settingsRevision: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct RdProviderSettingsIn {
+    account: bool = false
+    agentPresent: bool = false
+    defaults: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderContainerGateIn {
+    needed: bool = false
+    containerUrlPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdIsolatedGateIn {
+    eligible: bool = false
+    transportEnabled: bool = false
+}
+
+@derive(std.Json)
+pub struct RdIsolatedResultIn {
+    settings: std.json.Value = .Null
+    brokerModel: str = ""
+    proofRevisionPresent: bool = false
+    proofRevision: Option<f64> = .None
+    settingsRevisionPresent: bool = false
+    settingsRevision: Option<f64> = .None
+    brokerToken: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdConfigurationGateIn {
+    ok: bool = false
+    bound: bool = false
+    brokerTokenPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigurationBrokerGateIn {
+    broker: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdIsolationGateIn {
+    tokenPresent: bool = false
+    conflictPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncPlanIn {
+    agentPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncSettingsGateIn {
+    settingsAvailable: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncRevisionGateIn {
+    revisionPresent: bool = false
+    revision: Option<f64> = .None
+    expectedPresent: bool = false
+    expected: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdEmptyIn {}
+
+@derive(std.Json)
+pub struct RdProviderSetupSourceGateIn {
+    sourceOk: bool = false
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdProviderSetupCreateIn {
+    source: std.json.Value = .Null
+    local: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdPrepareContainerGateIn {
+    pendingPresent: bool = false
+    resuming: bool = false
+    pendingConversationID: Option<str> = .None
+    identityID: str = ""
+}
+
+@derive(std.Json)
+pub struct RdPrepareImageGateIn {
+    pendingPresent: bool = false
+    image: Option<str> = .None
+    targetImage: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdBusyIn {
+    key: str = ""
+    state: std.json.Value = .Null
+    networkChanged: bool = false
+    pumping: bool = false
+    onboardingOperations: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdChangesIn {
+    key: str = ""
+    state: std.json.Value = .Null
+    changed: bool = false
+    upgrading: bool = false
+    pumping: bool = false
+    onboardingOperations: f64 = 0.0
+    stateSettingsVersionPresent: bool = false
+    stateSettingsVersion: std.json.Value = .Null
+    settingsVersion: f64 = 0.0
+    isProviderAccount: bool = false
+}
+
+@derive(std.Json)
+pub struct RdIdentityGateIn {
+    key: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdContainerBoundGateIn {
+    containerPresent: bool = false
+    containerUrlPresent: bool = false
+    transportEnabled: bool = false
+}
+
+@derive(std.Json)
+pub struct RdSettingsRestartPlanIn {
+    containerPresent: bool = false
+    versionChanged: bool = false
+    containerRunning: bool = false
+    busy: bool = false
+    upgradePendingPresent: bool = false
+    runtimeReady: bool = false
+    apiPortPresent: bool = false
+    generationPresent: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdSettingsRestartErrorIn {
+    step: str = ""
+}
+
+@derive(std.Json)
+pub struct RdFastPathIn {
+    upgradePendingPresent: bool = false
+    runtimeReady: bool = false
+    apiPortPresent: bool = false
+    generationPresent: bool = false
+    containerPresent: bool = false
+    containerRunning: bool = false
+    versionChanged: bool = false
+    providerSyncNeeded: bool = false
+    busy: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RdRunningInternetGateIn {
+    changed: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigurePlanIn {
+    upgradePendingPresent: bool = false
+    initialized: std.json.Value = .Null
+    versionChanged: bool = false
+    deferSettingsRestart: bool = false
+    repository: std.json.Value = .Null
+    busy: bool = false
+}
+
+@derive(std.Json)
+pub struct RdConfigureBodyIn {
+    brokerToken: Option<str> = .None
+    settings: std.json.Value = .Null
+    repository: std.json.Value = .Null
+    bindingOnly: bool = false
+    githubToken: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdStartFailurePlanIn {
+    ok: bool = false
+    repository: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RdContainerStartErrorIn {
+    text: str = ""
+}
+
+@derive(std.Json)
+pub struct RdStartProofIn {
+    repository: std.json.Value = .Null
+    proof: std.json.Value = .Null
+    accountingPolicyId: str = ""
+    imageVariant: Option<str> = .None
+    conversationID: str = ""
+    configuredEventedImagePresent: bool = false
+    configuredEventedImage: std.json.Value = .Null
+    currentGeneration: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeImageGateIn {
+    targetImage: Option<str> = .None
+    pendingTargetImage: Option<str> = .None
+    imageVariant: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeQuiescenceGateIn {
+    runtimeGeneration: Option<str> = .None
+    contextDigest: Option<str> = .None
+    proofGeneration: Option<str> = .None
+    pendingContextDigest: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdUpgradeTransactionIn {
+    currentPlanID: Option<str> = .None
+    expectedPlanID: Option<str> = .None
+    currentConversationID: Option<str> = .None
+    conversationID: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RdProviderSyncSetupIn {
+    providerSyncAt: Option<f64> = .None
+    key: str = ""
+    skipCredentials: bool = false
+    previous: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdProviderSyncAfterIn {
+    eligible: bool = false
+    providerSyncAt: Option<f64> = .None
+    busy: bool = false
+    runtimeChanged: bool = false
+    needed: bool = false
+}
+
+@derive(std.Json)
+pub struct RdRestoreFetchIn {
+    initialized: std.json.Value = .Null
+    upgradePendingPresent: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct RdRestoreBranchIn {
+    checkpointPresent: bool = false
+    upgradePendingPresent: bool = false
+    skipCredentials: bool = false
+}
+
+@derive(std.Json)
+pub struct RdSeedBodyIn {
+    seedPresent: bool = false
+    bodyPresent: bool = false
+    encrypted: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct RdSeedFailureIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RdSettingsVersionPatchIn {
+    upgradePendingPresent: bool = false
+    stateSettingsVersionPresent: bool = false
+    stateSettingsVersion: std.json.Value = .Null
+    settingsVersion: f64 = 0.0
+    deferSettingsRestart: bool = false
+}
+
+@derive(std.Json)
+pub struct RdContainerReadyLogIn {
+    durationMs: f64 = 0.0
+    restoreWorkspaceMs: Option<f64> = .None
+    restoreStateMs: Option<f64> = .None
+    proof: std.json.Value = .Null
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON and JavaScript-semantics helpers
+
+priv fn rd_number_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn rd_is_list(value: std.json.Value) -> bool {
+    match value {
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn rd_object_copy(value: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match value {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    .Object { keys, values }
+}
+
+priv fn rd_error_out(error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "error", .Str { value: error.clone() })
+}
+
+priv fn rd_truthy_number(value: f64) -> bool {
+    if std.f64.is_nan(value) { return false }
+    value != 0.0
+}
+
+priv fn rd_opt_number_truthy(value: Option<f64>) -> bool {
+    match value {
+        .Some(found) => rd_truthy_number(found),
+        .None => false,
+    }
+}
+
+priv fn rd_opt_number_equal(left: Option<f64>, right: Option<f64>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn rd_opt_str_equal(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .Some(a) => match right {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match right {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn rd_present_numbers_equal(a_present: bool, a: Option<f64>, b_present: bool, b: Option<f64>) -> bool {
+    if a_present != b_present { return false }
+    if !a_present { return true }
+    rd_opt_number_equal(a, b)
+}
+
+priv fn rd_strict_value_equals_number(value: std.json.Value, expected: f64) -> bool {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => parsed == expected,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn rd_same_value_zero(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right {
+            .Null => true,
+            _ => false,
+        },
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            _ => false,
+        },
+        .Str { value: a } => match right {
+            .Str { value: b } => a == b,
+            _ => false,
+        },
+        .Number { value: a } => match right {
+            .Number { value: b } => match number_as_f64(a) {
+                .Some(af) => match number_as_f64(b) {
+                    .Some(bf) => af == bf,
+                    .None => false,
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn rd_set_contains(items: Vec<std.json.Value>, needle: std.json.Value) -> bool {
+    for item in items {
+        if rd_same_value_zero(item, needle) { return true }
+    }
+    false
+}
+
+priv fn rd_object_keys_sorted(value: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { names.push(keys[i].clone()) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { names.push(js_number_to_string(i.to_f64())) }
+        },
+        .Str { value: text } => {
+            let count = utf16_length(text)
+            for i in 0..count { names.push(js_number_to_string(i.to_f64())) }
+        },
+        _ => {}
+    }
+    names.sort_by { left, right => objective_evidence_compare(left, right) }
+    names
+}
+
+priv fn rd_names_value(names: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for name in names {
+        items.push(.Str { value: name.clone() })
+    }
+    .List { items }
+}
+
+priv fn rd_timings_value(proof: std.json.Value) -> Option<std.json.Value> {
+    if !proof.is_object() { return .None }
+    match ca_opt_field(proof, "timings") {
+        .Some(timings) => {
+            if json_truthy(timings) && (timings.is_object() || rd_is_list(timings)) {
+                .Some(timings)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn rd_failure_detail_value(proof: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    if proof.is_object() {
+        let out = match ca_opt_field(proof, "base") { .Some(value) => ca_set(out, "base", value), .None => out }
+        let out = match ca_opt_field(proof, "head") { .Some(value) => ca_set(out, "head", value), .None => out }
+        match ca_opt_field(proof, "code") { .Some(value) => ca_set(out, "code", value), .None => out }
+    } else {
+        out
+    }
+}
+
+priv fn rd_detail_with_code(code: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "code", code)
+}
+
+priv fn rd_missing_event_log(proof: std.json.Value, conversation_id: str, image_present: bool, image: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "conversationID", .Str { value: conversation_id.clone() })
+    let out = ca_set(out, "proofFields", rd_names_value(rd_object_keys_sorted(proof)))
+    let image_value = if image_present { image } else { ca_undefined_value() }
+    ca_set(out, "configuredEventedImage", image_value)
+}
+
+// ---------------------------------------------------------------------------
+// Constants and simple projections
+
+pub fn readiness_constants_value() -> str {
+    "{\"opencodePort\":4000,\"controlPort\":4001,\"onboardingKey\":\"onboarding\",\"containerStartTimeoutMs\":1500000,\"workspaceRestoreTimeoutMs\":600000,\"stateRestoreTimeoutMs\":60000,\"seedTimeoutMs\":60000,\"sourceRestoreTimeoutMs\":30000,\"statusTimeoutMs\":10000,\"configureTimeoutMs\":10000,\"runtimeUpgradePendingKey\":\"runtimeUpgradePending\",\"runtimeUpgradeCompletionKey\":\"runtimeUpgradeCompletion\"}"
+}
+
+priv fn rd_workspace_restore_query_value(input: RdWorkspaceRestoreQueryIn) -> str {
+    if input.requiresSource { return "?part=workspace" }
+    let split = ca_truthy_field(input.checkpoint, "split")
+    if !split { return "" }
+    let state_present = ca_truthy_field(input.checkpoint, "state")
+    if state_present { "?part=workspace" } else { "?part=workspace&final=1" }
+}
+
+priv fn rd_transport_code_value(input: RdTransportCodeIn) -> str {
+    if !input.isError { return "network" }
+    match input.name {
+        .Some(name) => if name == "TimeoutError" || name == "AbortError" { "timeout" } else { "network" },
+        .None => "network",
+    }
+}
+
+pub fn source_restore_failure_detail_value(proof: std.json.Value) -> std.json.Value {
+    rd_failure_detail_value(proof)
+}
+
+// ---------------------------------------------------------------------------
+// Source restore and checkpoint restore decisions
+
+priv fn rd_source_failure_result(reason: str, detail: std.json.Value, log: std.json.Value, cancel_body: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "reason", .Str { value: reason.clone() })
+    let out = ca_set(out, "detail", detail)
+    let out = ca_set(out, "log", log)
+    ca_set(out, "cancelBody", .Bool { value: cancel_body })
+}
+
+priv fn rd_source_failure_log(duration_ms: f64, status: str, code: std.json.Value) -> std.json.Value {
+    let log = ca_empty_object()
+    let log = ca_set(log, "durationMs", rd_number_value(duration_ms))
+    let log = ca_set(log, "status", .Str { value: status.clone() })
+    ca_set(log, "code", code)
+}
+
+priv fn rd_source_failure_plan_value(input: RdSourceFailurePlanIn) -> std.json.Value {
+    if input.phase == "transport" {
+        let code_text = match input.transportCode.clone() { .Some(value) => value, .None => "" }
+        let detail = rd_detail_with_code(.Str { value: code_text.clone() })
+        let log = rd_source_failure_log(input.durationMs, RD_STATUS_UNAVAILABLE, .Str { value: code_text })
+        return rd_source_failure_result(RD_STATUS_UNAVAILABLE, detail, log, false)
+    }
+    if input.phase == "http" {
+        let status = match input.status { .Some(value) => value, .None => 0.0 }
+        let conflict = status == 409.0
+        let reason = if conflict { RD_STATUS_CONFLICT } else { RD_STATUS_UNAVAILABLE }
+        let detail = rd_detail_with_code(rd_number_value(status))
+        let log = rd_source_failure_log(input.durationMs, reason, rd_number_value(status))
+        return rd_source_failure_result(reason, detail, log, true)
+    }
+    let detail = rd_detail_with_code(.Str { value: RD_ERROR_INVALID_PROOF })
+    let log = rd_source_failure_log(input.durationMs, RD_STATUS_UNAVAILABLE, .Str { value: RD_ERROR_INVALID_PROOF })
+    rd_source_failure_result(RD_STATUS_UNAVAILABLE, detail, log, false)
+}
+
+pub fn source_reconcile_result_plan_value(input: RdSourceReconcileIn) -> std.json.Value {
+    let proof = input.proof
+    let log = rd_object_copy(proof)
+    let log = ca_set(log, "durationMs", rd_number_value(input.durationMs))
+    let log = ca_set(log, "code", rd_number_value(input.status))
+    let skipped = match ca_opt_field(proof, "status") {
+        .Some(.Str { value }) => value == "skipped",
+        _ => false,
+    }
+    let detail = if skipped { rd_failure_detail_value(proof) } else { ca_empty_object() }
+    let clear_patch = ca_empty_object()
+    let clear_patch = ca_set(clear_patch, "sourceRestoreFailure", ca_undefined_value())
+    let out = ca_empty_object()
+    let out = ca_set(out, "block", .Bool { value: skipped })
+    let out = ca_set(out, "reason", .Str { value: if skipped { RD_ERROR_SOURCE_HEAD_MISMATCH } else { "" } })
+    let out = ca_set(out, "detail", detail)
+    let out = ca_set(out, "log", log)
+    ca_set(out, "clearPatch", clear_patch)
+}
+
+priv fn restore_failure_plan_value(input: RdRestoreFailureIn) -> std.json.Value {
+    let log = ca_empty_object()
+    let log = ca_set(log, "part", .Str { value: input.part.clone() })
+    let log = ca_set(log, "status", rd_number_value(input.status))
+    let out = ca_empty_object()
+    let message = "${input.part} restore failed: ${js_number_to_string(input.status)}"
+    let out = ca_set(out, "message", .Str { value: message })
+    ca_set(out, "log", log)
+}
+
+priv fn restore_success_log_value(input: RdRestoreSuccessLogIn) -> std.json.Value {
+    let log = ca_empty_object()
+    let log = ca_set(log, "part", .Str { value: input.part.clone() })
+    let log = ca_set(log, "durationMs", rd_number_value(input.durationMs))
+    match rd_timings_value(input.proof) {
+        .Some(timings) => ca_set(log, "timings", timings),
+        .None => log,
+    }
+}
+
+pub fn source_checkpoint_failure_code_value(input: RdSourceCheckpointCodeIn) -> str {
+    if !input.isReadError { return RD_ERROR_CHECKPOINT_UNAVAILABLE.clone() }
+    match input.code {
+        .Some(code) => code.clone(),
+        .None => RD_ERROR_CHECKPOINT_UNAVAILABLE.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account renewal and provider settings decisions
+
+priv fn rd_account_renew_plan_value(input: RdAccountRenewIn) -> std.json.Value {
+    let refresh = false
+    if input.agentPresent && input.expiresPresent && !input.isProviderAccount {
+        let expires = match input.expires { .Some(value) => value, .None => 0.0 }
+        let now = match input.now { .Some(value) => value, .None => 0.0 }
+        if !(expires > now + input.refreshMargin) {
+            refresh = true
+        }
+    }
+    let out = ca_empty_object()
+    ca_set(out, "refresh", .Bool { value: refresh })
+}
+
+priv fn rd_account_refresh_gate_value(input: RdAccountRefreshGateIn) -> std.json.Value {
+    if input.ok { rd_error_out("") } else { rd_error_out(RD_ERROR_ACCOUNT_REFRESH) }
+}
+
+priv fn rd_account_refresh_result_value(input: RdAccountRefreshResultIn) -> std.json.Value {
+    let clear_sync = input.expires <= input.now
+    let same = rd_present_numbers_equal(input.revisionPresent, input.revision, input.settingsRevisionPresent, input.settingsRevision)
+    let out = ca_empty_object()
+    let out = ca_set(out, "clearProviderSync", .Bool { value: clear_sync })
+    ca_set(out, "reloadSettings", .Bool { value: !same })
+}
+
+priv fn rd_provider_settings_plan_value(input: RdProviderSettingsIn) -> std.json.Value {
+    let settings = rd_object_copy(input.defaults)
+    let settings = if input.account {
+        let updated = ca_set(settings, "workspaceRepo", .Str { value: "" })
+        ca_set(updated, "version", rd_number_value(1.0))
+    } else {
+        settings
+    }
+    let field_name = if input.agentPresent { "providerRevision" } else { "opencodeConnectedAt" }
+    let onboarding = ca_opt_field(settings, "onboarding")
+    let sync_at: Option<std.json.Value> = match onboarding {
+        .Some(value) => if value.is_object() { ca_opt_field(value, field_name) } else { .None },
+        .None => .None,
+    }
+    let sync_truthy = match sync_at.clone() {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+    let needs_isolated = input.account || (input.agentPresent && sync_truthy)
+    let sync_value = match sync_at {
+        .Some(value) => value,
+        .None => ca_undefined_value(),
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "settings", settings)
+    let out = ca_set(out, "providerSyncAt", sync_value)
+    let out = ca_set(out, "skipCredentials", .Bool { value: input.account })
+    ca_set(out, "needsIsolatedContainer", .Bool { value: needs_isolated })
+}
+
+priv fn rd_provider_container_gate_value(input: RdProviderContainerGateIn) -> std.json.Value {
+    if input.needed && input.containerUrlPresent { rd_error_out(RD_ERROR_PROVIDER_CONTAINER) }
+    else { rd_error_out("") }
+}
+
+priv fn rd_isolated_settings_gate_value(input: RdIsolatedGateIn) -> std.json.Value {
+    if !input.eligible || input.transportEnabled { rd_error_out(RD_ERROR_PROVIDER_ISOLATION) }
+    else { rd_error_out("") }
+}
+
+priv fn rd_isolated_settings_result_value(input: RdIsolatedResultIn) -> std.json.Value {
+    let same = rd_present_numbers_equal(input.proofRevisionPresent, input.proofRevision, input.settingsRevisionPresent, input.settingsRevision)
+    if !same {
+        let out = ca_empty_object()
+        let out = ca_set(out, "error", .Str { value: RD_ERROR_PROVIDER_CHANGED })
+        let out = ca_set(out, "skipCredentials", .Bool { value: false })
+        let out = ca_set(out, "settings", .Null)
+        let out = ca_set(out, "providerSyncAt", .Null)
+        return ca_set(out, "brokerToken", .Null)
+    }
+    let settings = rd_object_copy(input.settings)
+    let settings = ca_set(settings, "model", .Str { value: input.brokerModel.clone() })
+    let token_value: std.json.Value = match input.brokerToken {
+        .Some(token) => .Str { value: token.clone() },
+        .None => ca_undefined_value(),
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "error", .Str { value: "" })
+    let out = ca_set(out, "skipCredentials", .Bool { value: true })
+    let out = ca_set(out, "settings", settings)
+    let out = ca_set(out, "providerSyncAt", ca_undefined_value())
+    ca_set(out, "brokerToken", token_value)
+}
+
+priv fn rd_configuration_gate_value(input: RdConfigurationGateIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if !input.ok {
+        if input.bound {
+            let out = ca_set(out, "action", .Str { value: "conflict" })
+            let out = ca_set(out, "error", .Str { value: "" })
+            return ca_set(out, "cancelBody", .Bool { value: false })
+        }
+        let out = ca_set(out, "action", .Str { value: "error" })
+        let out = ca_set(out, "error", .Str { value: RD_ERROR_CONFIGURATION_REFUSED })
+        return ca_set(out, "cancelBody", .Bool { value: true })
+    }
+    let action = if input.brokerTokenPresent { "checkBroker" } else { "ok" }
+    let out = ca_set(out, "action", .Str { value: action.clone() })
+    let out = ca_set(out, "error", .Str { value: "" })
+    ca_set(out, "cancelBody", .Bool { value: false })
+}
+
+priv fn rd_configuration_broker_gate_value(input: RdConfigurationBrokerGateIn) -> std.json.Value {
+    let supported = match input.broker {
+        .Str { value } => value == "v1",
+        _ => false,
+    }
+    if supported { rd_error_out("") } else { rd_error_out(RD_ERROR_BROKER_UNSUPPORTED) }
+}
+
+priv fn rd_isolation_gate_value(input: RdIsolationGateIn) -> std.json.Value {
+    if input.tokenPresent && input.conflictPresent { rd_error_out(RD_ERROR_ISOLATION_FRESH) }
+    else { rd_error_out("") }
+}
+
+priv fn rd_provider_sync_plan_value(input: RdProviderSyncPlanIn) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "mode", .Str { value: if input.agentPresent { "agent" } else { "onboarding" } })
+}
+
+priv fn rd_provider_sync_settings_gate_value(input: RdProviderSyncSettingsGateIn) -> std.json.Value {
+    if input.settingsAvailable { rd_error_out("") } else { rd_error_out(RD_ERROR_AGENT_SETTINGS) }
+}
+
+priv fn rd_provider_sync_revision_gate_value(input: RdProviderSyncRevisionGateIn) -> std.json.Value {
+    let same = rd_present_numbers_equal(input.revisionPresent, input.revision, input.expectedPresent, input.expected)
+    if same { rd_error_out("") } else { rd_error_out(RD_ERROR_PROVIDERS_CHANGED) }
+}
+
+priv fn rd_provider_setup_source_gate_value(input: RdProviderSetupSourceGateIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if !input.sourceOk {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        return ca_set(out, "error", .Str { value: RD_ERROR_SOURCE_UNAVAILABLE })
+    }
+    if !rd_is_list(input.source) {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        return ca_set(out, "error", .Str { value: RD_ERROR_SOURCE_INVALID })
+    }
+    let out = ca_set(out, "ok", .Bool { value: true })
+    ca_set(out, "error", .Str { value: "" })
+}
+
+priv fn rd_provider_setup_fail() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: false })
+    let out = ca_set(out, "error", .Str { value: RD_ERROR_PROVIDER_CREDENTIALS })
+    let creates: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    ca_set(out, "creates", .List { items: creates })
+}
+
+priv fn rd_provider_setup_create_plan_value(input: RdProviderSetupCreateIn) -> std.json.Value {
+    if !rd_is_list(input.source) || !rd_is_list(input.local) { return rd_provider_setup_fail() }
+    let local_items = match input.local.clone() { .List { items } => items, _ => return rd_provider_setup_fail() }
+    let source_items = match input.source.clone() { .List { items } => items, _ => return rd_provider_setup_fail() }
+    let active: Vec<std.json.Value> = []
+    for i in 0..local_items.len() {
+        let item = local_items[i].clone()
+        match item {
+            .Null => { return rd_provider_setup_fail() },
+            .Object { .. } => {
+                let active_truthy = match ca_opt_field(item, "active") {
+                    .Some(value) => json_truthy(value),
+                    .None => false,
+                }
+                if active_truthy {
+                    match ca_opt_field(item, "integrationID") {
+                        .Some(value) => active.push(value),
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    let creates: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..source_items.len() {
+        let item = source_items[i].clone()
+        let active_truthy = match item {
+            .Null => false,
+            .Object { .. } => match ca_opt_field(item, "active") {
+                .Some(value) => json_truthy(value),
+                .None => false,
+            },
+            _ => false,
+        }
+        if !active_truthy { continue }
+        let value = match ca_opt_field(item, "value") {
+            .Some(found) => found,
+            .None => { return rd_provider_setup_fail() },
+        }
+        if value is .Null { return rd_provider_setup_fail() }
+        let value_type = match ca_opt_field(value, "type") {
+            .Some(.Str { value: kind }) => kind,
+            _ => "",
+        }
+        if value_type != "key" { continue }
+        let integration = match ca_opt_field(item, "integrationID") {
+            .Some(found) => found,
+            .None => { continue },
+        }
+        if !json_truthy(integration) { continue }
+        if rd_set_contains(active, integration) { continue }
+        let create = ca_empty_object()
+        let id_value = match ca_opt_field(item, "id") { .Some(found) => found, .None => ca_undefined_value() }
+        let create = ca_set(create, "id", id_value)
+        let create = ca_set(create, "integrationID", integration)
+        let label_value = match ca_opt_field(item, "label") { .Some(found) => found, .None => ca_undefined_value() }
+        let create = ca_set(create, "label", label_value)
+        let create = ca_set(create, "value", value)
+        let create = ca_set(create, "activate", .Bool { value: true })
+        creates.push(create)
+        active.push(integration)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "error", .Str { value: "" })
+    ca_set(out, "creates", .List { items: creates })
+}
+
+// ---------------------------------------------------------------------------
+// Prepare-container, busy, changes and container-bound gates
+
+priv fn rd_ok_error_value(ok: bool, error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: ok })
+    ca_set(out, "error", .Str { value: error.clone() })
+}
+
+priv fn rd_prepare_container_gate_value(input: RdPrepareContainerGateIn) -> std.json.Value {
+    if input.pendingPresent {
+        if !input.resuming { return rd_ok_error_value(false, RD_ERROR_UPGRADE_PENDING) }
+        let same = rd_opt_str_equal(input.pendingConversationID, .Some(input.identityID.clone()))
+        if !same { return rd_ok_error_value(false, RD_ERROR_UPGRADE_OWNER) }
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_prepare_image_gate_value(input: RdPrepareImageGateIn) -> std.json.Value {
+    if input.pendingPresent && !rd_opt_str_equal(input.image, input.targetImage) {
+        return rd_ok_error_value(false, RD_ERROR_UPGRADE_IMAGE)
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_busy_value(input: RdBusyIn) -> bool {
+    if input.pumping { return true }
+    if input.key == RD_ONBOARDING_KEY && input.onboardingOperations > 0.0 { return true }
+    let state = input.state
+    let reservation = ca_opt_field(state, "budgetReservation")
+    let held = if input.networkChanged {
+        match reservation.clone() {
+            .Some(value) => if value.is_object() {
+                match ca_opt_field(value, "dispatched") {
+                    .Some(flag) => json_truthy(flag),
+                    .None => false,
+                }
+            } else { false },
+            .None => false,
+        }
+    } else {
+        match reservation {
+            .Some(value) => json_truthy(value),
+            .None => false,
+        }
+    }
+    if held { return true }
+    match ca_opt_field(state, "phase") {
+        .Some(.Str { value }) => value == "running" || value == "settling",
+        _ => false,
+    }
+}
+
+priv fn rd_changes_plan_value(input: RdChangesIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.changed && input.upgrading {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        let out = ca_set(out, "error", .Str { value: RD_ERROR_INTERNET_UPGRADE })
+        let out = ca_set(out, "busy", .Bool { value: false })
+        let out = ca_set(out, "versionChanged", .Bool { value: false })
+        return ca_set(out, "observeUnchanged", .Bool { value: false })
+    }
+    let version_changed = input.changed || (input.stateSettingsVersionPresent &&
+        !rd_strict_value_equals_number(input.stateSettingsVersion, input.settingsVersion))
+    let busy_value = rd_busy_value(RdBusyIn {
+        key: input.key.clone(),
+        state: input.state.clone(),
+        networkChanged: input.changed,
+        pumping: input.pumping,
+        onboardingOperations: input.onboardingOperations,
+    })
+    let observe_unchanged = !version_changed && !input.isProviderAccount
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "error", .Str { value: "" })
+    let out = ca_set(out, "busy", .Bool { value: busy_value })
+    let out = ca_set(out, "versionChanged", .Bool { value: version_changed })
+    ca_set(out, "observeUnchanged", .Bool { value: observe_unchanged })
+}
+
+priv fn rd_identity_gate_value(input: RdIdentityGateIn) -> std.json.Value {
+    let key = match input.key { .Some(value) => value.clone(), .None => "" }
+    let out = ca_empty_object()
+    if key.len() == 0 {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        let out = ca_set(out, "error", .Str { value: RD_ERROR_IDENTITY })
+        return ca_set(out, "key", .Str { value: "" })
+    }
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "error", .Str { value: "" })
+    ca_set(out, "key", .Str { value: key })
+}
+
+priv fn rd_container_bound_gate_value(input: RdContainerBoundGateIn) -> std.json.Value {
+    if !input.containerPresent && !input.containerUrlPresent && !input.transportEnabled {
+        return rd_ok_error_value(false, RD_ERROR_NO_CONTAINER)
+    }
+    rd_ok_error_value(true, "")
+}
+
+// ---------------------------------------------------------------------------
+// Settings restart, fast path and configure decisions
+
+priv fn rd_repo_bound_value(repository: std.json.Value) -> bool {
+    if !repository.is_object() { return false }
+    match ca_opt_field(repository, "status") {
+        .Some(.Str { value }) => value == "bound",
+        _ => false,
+    }
+}
+
+priv fn rd_restart_result(action: str, defer: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", .Str { value: action.clone() })
+    ca_set(out, "defer", .Bool { value: defer })
+}
+
+priv fn rd_settings_restart_plan_value(input: RdSettingsRestartPlanIn) -> std.json.Value {
+    let repo_present = json_truthy(input.repository)
+    let repo_bound = rd_repo_bound_value(input.repository)
+    if input.containerPresent && input.versionChanged && input.containerRunning && input.busy {
+        if input.runtimeReady && input.apiPortPresent && input.generationPresent && (!repo_present || repo_bound) {
+            return rd_restart_result("returnApiPort", false)
+        }
+        return rd_restart_result("defer", true)
+    }
+    if !input.upgradePendingPresent && input.containerPresent && input.versionChanged && input.containerRunning {
+        return rd_restart_result("restart", false)
+    }
+    rd_restart_result("none", false)
+}
+
+priv fn rd_settings_restart_error_value(input: RdSettingsRestartErrorIn) -> str {
+    if input.step == "capture" { return RD_ERROR_SETTINGS_CAPTURE.clone() }
+    if input.step == "stop" { return RD_ERROR_SETTINGS_STOP.clone() }
+    if input.step == "lease" { return RD_ERROR_SETTINGS_LEASE.clone() }
+    ""
+}
+
+priv fn rd_fast_path_value(input: RdFastPathIn) -> bool {
+    if input.upgradePendingPresent { return false }
+    if !input.runtimeReady || !input.apiPortPresent || !input.generationPresent { return false }
+    if input.containerPresent && !input.containerRunning { return false }
+    if input.versionChanged { return false }
+    if input.providerSyncNeeded && !input.busy { return false }
+    let repo_present = json_truthy(input.repository)
+    if repo_present && !(input.busy && rd_repo_bound_value(input.repository)) { return false }
+    true
+}
+
+priv fn rd_running_internet_gate_value(input: RdRunningInternetGateIn) -> std.json.Value {
+    if input.changed { rd_error_out(RD_ERROR_RUNNING_INTERNET) } else { rd_error_out("") }
+}
+
+priv fn rd_configure_plan_value(input: RdConfigurePlanIn) -> std.json.Value {
+    let repo_present = json_truthy(input.repository)
+    let initialized = json_truthy(input.initialized)
+    let binding_only = repo_present && (input.busy || input.upgradePendingPresent)
+    let configure = (!input.upgradePendingPresent &&
+        (!initialized || (input.versionChanged && !input.deferSettingsRestart))) || repo_present
+    let out = ca_empty_object()
+    let out = ca_set(out, "configure", .Bool { value: configure })
+    ca_set(out, "bindingOnly", .Bool { value: binding_only })
+}
+
+priv fn rd_configure_body_value(input: RdConfigureBodyIn) -> std.json.Value {
+    let out_keys: buf<str> = std.buf.new<str>()
+    let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let broker_value: std.json.Value = match input.brokerToken {
+        .Some(token) => .Str { value: token.clone() },
+        .None => ca_undefined_value(),
+    }
+    ca_set_field(mut out_keys, mut out_values, "brokerToken", broker_value)
+    let repo_present = json_truthy(input.repository)
+    if !input.bindingOnly && input.settings.is_object() {
+        match input.settings {
+            .Object { keys: setting_keys, values: setting_values } => {
+                let n = std.num.min<u64>(setting_keys.len(), setting_values.len())
+                for i in 0..n {
+                    let key = setting_keys[i].clone()
+                    if repo_present && (key == "workspaceRepo" || key == "workspaceBranch") { continue }
+                    ca_set_field(mut out_keys, mut out_values, key, setting_values[i].clone())
+                }
+            },
+            _ => {}
+        }
+    }
+    match input.githubToken {
+        .Some(token) => if token.len() > 0 {
+            ca_set_field(mut out_keys, mut out_values, "githubToken", .Str { value: token.clone() })
+        },
+        .None => {}
+    }
+    if repo_present {
+        ca_set_field(mut out_keys, mut out_values, "workspaceRepository", input.repository)
+    }
+    .Object { keys: out_keys, values: out_values }
+}
+
+// ---------------------------------------------------------------------------
+// Container start and proof decisions
+
+priv fn rd_start_failure_plan_value(input: RdStartFailurePlanIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.ok {
+        return ca_set(out, "action", .Str { value: "ok" })
+    }
+    if json_truthy(input.repository) {
+        return ca_set(out, "action", .Str { value: "conflict" })
+    }
+    ca_set(out, "action", .Str { value: "error" })
+}
+
+priv fn rd_container_start_error_value(input: RdContainerStartErrorIn) -> str {
+    "container start failed: ${input.text}"
+}
+
+priv fn rd_start_proof_result(action: str, error: str, missing: bool, log: std.json.Value,
+    generation: str, event_persistence: bool, runtime_changed: bool) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", .Str { value: action.clone() })
+    let out = ca_set(out, "error", .Str { value: error.clone() })
+    let out = ca_set(out, "missingEventPersistence", .Bool { value: missing })
+    let out = ca_set(out, "log", log)
+    let out = ca_set(out, "generation", .Str { value: generation.clone() })
+    let out = ca_set(out, "eventPersistence", .Bool { value: event_persistence })
+    ca_set(out, "runtimeChanged", .Bool { value: runtime_changed })
+}
+
+priv fn rd_start_proof_plan_value(input: RdStartProofIn) -> std.json.Value {
+    let repository_present = json_truthy(input.repository)
+    let proof = input.proof
+    let proof_object = proof.is_object()
+    let has_workspace_repository = if proof_object {
+        ca_opt_field(proof, "workspaceRepository").is_some()
+    } else { false }
+    if !repository_present && proof_object && has_workspace_repository {
+        return rd_start_proof_result("conflict", "", false, .Null, "", false, false)
+    }
+    let ok_field = match ca_opt_field(proof, "ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let accounting = match ca_opt_field(proof, "accountingPolicy") {
+        .Some(.Str { value }) => value == input.accountingPolicyId,
+        _ => false,
+    }
+    let generation_opt: Option<str> = match ca_opt_field(proof, "opencodeGeneration") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value) } else { .None },
+        _ => .None,
+    }
+    let valid = ok_field && accounting && generation_opt.is_some()
+    if !valid {
+        if repository_present {
+            return rd_start_proof_result("conflict", "", false, .Null, "", false, false)
+        }
+        return rd_start_proof_result("error", RD_ERROR_PROOF_INVALID, false, .Null, "", false, false)
+    }
+    let generation = match generation_opt { .Some(value) => value, .None => "" }
+    let event_persistence = match ca_opt_field(proof, "eventPersistence") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    let evented = match input.imageVariant {
+        .Some(value) => value == "evented",
+        .None => false,
+    }
+    if evented && !event_persistence {
+        let log = rd_missing_event_log(proof, input.conversationID, input.configuredEventedImagePresent, input.configuredEventedImage)
+        return rd_start_proof_result("error", RD_ERROR_EVENT_PERSISTENCE, true, log, generation, false, false)
+    }
+    let runtime_changed = match input.currentGeneration {
+        .Some(value) => value != generation,
+        .None => true,
+    }
+    rd_start_proof_result("ok", "", false, .Null, generation, event_persistence, runtime_changed)
+}
+
+priv fn rd_upgrade_image_gate_value(input: RdUpgradeImageGateIn) -> std.json.Value {
+    let target_present = match input.targetImage.clone() {
+        .Some(value) => value.len() > 0,
+        .None => false,
+    }
+    let same_target = rd_opt_str_equal(input.targetImage, input.pendingTargetImage)
+    let evented = rd_opt_str_equal(input.imageVariant, .Some("evented"))
+    if !target_present || !same_target || !evented {
+        return rd_ok_error_value(false, RD_ERROR_RESTORE_IMAGE)
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_upgrade_quiescence_gate_value(input: RdUpgradeQuiescenceGateIn) -> std.json.Value {
+    let generation_same = rd_opt_str_equal(input.runtimeGeneration, input.proofGeneration)
+    let digest_same = rd_opt_str_equal(input.contextDigest, input.pendingContextDigest)
+    if !generation_same || !digest_same {
+        return rd_ok_error_value(false, RD_ERROR_RESTORE_QUIESCENCE)
+    }
+    rd_ok_error_value(true, "")
+}
+
+priv fn rd_upgrade_transaction_value(input: RdUpgradeTransactionIn) -> std.json.Value {
+    let plan_same = rd_opt_str_equal(input.currentPlanID, input.expectedPlanID)
+    let owner_same = rd_opt_str_equal(input.currentConversationID, input.conversationID)
+    let out = ca_empty_object()
+    if !plan_same || !owner_same {
+        let out = ca_set(out, "ok", .Bool { value: false })
+        return ca_set(out, "error", .Str { value: RD_ERROR_UPGRADE_CHANGED })
+    }
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "error", .Str { value: "" })
+    let out = ca_set(out, "pendingKey", .Str { value: RD_RUNTIME_UPGRADE_PENDING_KEY })
+    ca_set(out, "completionKey", .Str { value: RD_RUNTIME_UPGRADE_COMPLETION_KEY })
+}
+
+priv fn rd_provider_sync_setup_value(input: RdProviderSyncSetupIn) -> std.json.Value {
+    let has_sync_at = rd_opt_number_truthy(input.providerSyncAt)
+    let eligible = has_sync_at && input.key != RD_ONBOARDING_KEY && !input.skipCredentials
+    let needed = eligible && !rd_opt_number_equal(input.previous, input.providerSyncAt)
+    let out = ca_empty_object()
+    let out = ca_set(out, "eligible", .Bool { value: eligible })
+    let out = ca_set(out, "clearStored", .Bool { value: !eligible })
+    ca_set(out, "needed", .Bool { value: needed })
+}
+
+priv fn rd_provider_sync_after_value(input: RdProviderSyncAfterIn) -> std.json.Value {
+    let has_sync_at = rd_opt_number_truthy(input.providerSyncAt)
+    let clear_stored = input.eligible && has_sync_at && input.runtimeChanged && input.busy
+    let sync_now = input.eligible && has_sync_at && !input.busy && (input.needed || input.runtimeChanged)
+    let out = ca_empty_object()
+    let out = ca_set(out, "clearStored", .Bool { value: clear_stored })
+    ca_set(out, "syncNow", .Bool { value: sync_now })
+}
+
+priv fn rd_restore_fetch_plan_value(input: RdRestoreFetchIn) -> std.json.Value {
+    let initialized = json_truthy(input.initialized)
+    let out = ca_empty_object()
+    if initialized {
+        let out = ca_set(out, "fetch", .Bool { value: false })
+        return ca_set(out, "source", .Str { value: "" })
+    }
+    let source = if input.upgradePendingPresent { "upgrade" } else { "latest" }
+    let out = ca_set(out, "fetch", .Bool { value: true })
+    ca_set(out, "source", .Str { value: source })
+}
+
+priv fn rd_restore_branch_plan_value(input: RdRestoreBranchIn) -> std.json.Value {
+    let restore = input.checkpointPresent
+    let seed = !input.checkpointPresent && !input.upgradePendingPresent && !input.skipCredentials
+    let clear = ca_empty_object()
+    let clear = ca_set(clear, "checkpointFingerprint", ca_undefined_value())
+    let clear = ca_set(clear, "checkpointStateFingerprint", ca_undefined_value())
+    let out = ca_empty_object()
+    let out = ca_set(out, "restore", .Bool { value: restore })
+    let out = ca_set(out, "seed", .Bool { value: seed })
+    ca_set(out, "clearFingerprints", clear)
+}
+
+priv fn rd_seed_body_plan_value(input: RdSeedBodyIn) -> std.json.Value {
+    let process = input.seedPresent && input.bodyPresent
+    let decrypt = process && match input.encrypted {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "process", .Bool { value: process })
+    ca_set(out, "decrypt", .Bool { value: decrypt })
+}
+
+priv fn rd_seed_failure_plan_value(input: RdSeedFailureIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.ok { return ca_set(out, "log", .Null) }
+    let log = ca_empty_object()
+    let log = ca_set(log, "status", rd_number_value(input.status))
+    ca_set(out, "log", log)
+}
+
+priv fn rd_settings_version_patch_value(input: RdSettingsVersionPatchIn) -> std.json.Value {
+    let patch = false
+    if !input.upgradePendingPresent && !input.deferSettingsRestart {
+        if !input.stateSettingsVersionPresent {
+            patch = true
+        } else {
+            patch = !rd_strict_value_equals_number(input.stateSettingsVersion, input.settingsVersion)
+        }
+    }
+    let out = ca_empty_object()
+    ca_set(out, "patch", .Bool { value: patch })
+}
+
+priv fn rd_container_ready_log_value(input: RdContainerReadyLogIn) -> std.json.Value {
+    let log = ca_empty_object()
+    let log = ca_set(log, "durationMs", rd_number_value(input.durationMs))
+    let log = match input.restoreWorkspaceMs {
+        .Some(value) => ca_set(log, "restoreWorkspaceMs", rd_number_value(value)),
+        .None => log,
+    }
+    let log = match input.restoreStateMs {
+        .Some(value) => ca_set(log, "restoreStateMs", rd_number_value(value)),
+        .None => log,
+    }
+    match rd_timings_value(input.proof) {
+        .Some(timings) => ca_set(log, "startTimings", timings),
+        .None => log,
+    }
+}
+
+pub fn readiness_provider_sync_failure_value() -> str {
+    RD_ERROR_PROVIDER_SYNC.clone()
+}
+
+pub fn readiness_provider_setup_failure_value() -> str {
+    RD_ERROR_PROVIDER_SETUP.clone()
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn readiness_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(readiness_constants_value(), mut out)
+}
+
+pub fn readiness_workspace_restore_query_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdWorkspaceRestoreQueryIn = try { std.json.decode_bytes<RdWorkspaceRestoreQueryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_workspace_restore_query_value(parsed)), mut out)
+}
+
+pub fn readiness_source_restore_transport_code_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdTransportCodeIn = try { std.json.decode_bytes<RdTransportCodeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_transport_code_value(parsed)), mut out)
+}
+
+pub fn readiness_source_restore_failure_detail_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdFailureDetailIn = try { std.json.decode_bytes<RdFailureDetailIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_failure_detail_value(parsed.proof)), mut out)
+}
+
+pub fn readiness_source_checkpoint_failure_code_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceCheckpointCodeIn = try { std.json.decode_bytes<RdSourceCheckpointCodeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(source_checkpoint_failure_code_value(parsed)), mut out)
+}
+
+pub fn readiness_source_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceFailurePlanIn = try { std.json.decode_bytes<RdSourceFailurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_source_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_source_reconcile_result_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSourceReconcileIn = try { std.json.decode_bytes<RdSourceReconcileIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(source_reconcile_result_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreFailureIn = try { std.json.decode_bytes<RdRestoreFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(restore_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_success_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreSuccessLogIn = try { std.json.decode_bytes<RdRestoreSuccessLogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(restore_success_log_value(parsed)), mut out)
+}
+
+pub fn readiness_account_renew_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRenewIn = try { std.json.decode_bytes<RdAccountRenewIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_renew_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_account_refresh_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRefreshGateIn = try { std.json.decode_bytes<RdAccountRefreshGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_refresh_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_account_refresh_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdAccountRefreshResultIn = try { std.json.decode_bytes<RdAccountRefreshResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_account_refresh_result_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_settings_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSettingsIn = try { std.json.decode_bytes<RdProviderSettingsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_settings_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderContainerGateIn = try { std.json.decode_bytes<RdProviderContainerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_container_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolated_settings_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolatedGateIn = try { std.json.decode_bytes<RdIsolatedGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolated_settings_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolated_settings_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolatedResultIn = try { std.json.decode_bytes<RdIsolatedResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolated_settings_result_value(parsed)), mut out)
+}
+
+pub fn readiness_configuration_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurationGateIn = try { std.json.decode_bytes<RdConfigurationGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configuration_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_configuration_broker_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurationBrokerGateIn = try { std.json.decode_bytes<RdConfigurationBrokerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configuration_broker_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_isolation_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIsolationGateIn = try { std.json.decode_bytes<RdIsolationGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_isolation_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncPlanIn = try { std.json.decode_bytes<RdProviderSyncPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_settings_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncSettingsGateIn = try { std.json.decode_bytes<RdProviderSyncSettingsGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_settings_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_revision_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncRevisionGateIn = try { std.json.decode_bytes<RdProviderSyncRevisionGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_revision_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<str>(readiness_provider_sync_failure_value()), mut out)
+}
+
+pub fn readiness_provider_setup_failure_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    write_text(std.json.encode<str>(readiness_provider_setup_failure_value()), mut out)
+}
+
+pub fn readiness_provider_setup_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSetupSourceGateIn = try { std.json.decode_bytes<RdProviderSetupSourceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_setup_source_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_setup_create_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSetupCreateIn = try { std.json.decode_bytes<RdProviderSetupCreateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_setup_create_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_prepare_container_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdPrepareContainerGateIn = try { std.json.decode_bytes<RdPrepareContainerGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_prepare_container_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_prepare_image_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdPrepareImageGateIn = try { std.json.decode_bytes<RdPrepareImageGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_prepare_image_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_busy_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdBusyIn = try { std.json.decode_bytes<RdBusyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if rd_busy_value(parsed) { 1 } else { 0 }
+}
+
+pub fn readiness_changes_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdChangesIn = try { std.json.decode_bytes<RdChangesIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_changes_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_identity_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdIdentityGateIn = try { std.json.decode_bytes<RdIdentityGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_identity_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_container_bound_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerBoundGateIn = try { std.json.decode_bytes<RdContainerBoundGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_container_bound_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_restart_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsRestartPlanIn = try { std.json.decode_bytes<RdSettingsRestartPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_settings_restart_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_restart_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsRestartErrorIn = try { std.json.decode_bytes<RdSettingsRestartErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_settings_restart_error_value(parsed)), mut out)
+}
+
+pub fn readiness_fast_path_gate_abi(input: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdFastPathIn = try { std.json.decode_bytes<RdFastPathIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    if rd_fast_path_value(parsed) { 1 } else { 0 }
+}
+
+pub fn readiness_running_internet_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRunningInternetGateIn = try { std.json.decode_bytes<RdRunningInternetGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_running_internet_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_configure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigurePlanIn = try { std.json.decode_bytes<RdConfigurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_configure_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdConfigureBodyIn = try { std.json.decode_bytes<RdConfigureBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_configure_body_value(parsed)), mut out)
+}
+
+pub fn readiness_start_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdStartFailurePlanIn = try { std.json.decode_bytes<RdStartFailurePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_start_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_container_start_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerStartErrorIn = try { std.json.decode_bytes<RdContainerStartErrorIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<str>(rd_container_start_error_value(parsed)), mut out)
+}
+
+pub fn readiness_start_proof_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdStartProofIn = try { std.json.decode_bytes<RdStartProofIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_start_proof_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_image_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeImageGateIn = try { std.json.decode_bytes<RdUpgradeImageGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_image_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_quiescence_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeQuiescenceGateIn = try { std.json.decode_bytes<RdUpgradeQuiescenceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_quiescence_gate_value(parsed)), mut out)
+}
+
+pub fn readiness_upgrade_transaction_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdUpgradeTransactionIn = try { std.json.decode_bytes<RdUpgradeTransactionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_upgrade_transaction_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_setup_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncSetupIn = try { std.json.decode_bytes<RdProviderSyncSetupIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_setup_value(parsed)), mut out)
+}
+
+pub fn readiness_provider_sync_after_start_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdProviderSyncAfterIn = try { std.json.decode_bytes<RdProviderSyncAfterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_provider_sync_after_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_fetch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreFetchIn = try { std.json.decode_bytes<RdRestoreFetchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_restore_fetch_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_restore_branch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdRestoreBranchIn = try { std.json.decode_bytes<RdRestoreBranchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_restore_branch_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_seed_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSeedBodyIn = try { std.json.decode_bytes<RdSeedBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_seed_body_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_seed_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSeedFailureIn = try { std.json.decode_bytes<RdSeedFailureIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_seed_failure_plan_value(parsed)), mut out)
+}
+
+pub fn readiness_settings_version_patch_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdSettingsVersionPatchIn = try { std.json.decode_bytes<RdSettingsVersionPatchIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_settings_version_patch_value(parsed)), mut out)
+}
+
+pub fn readiness_container_ready_log_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RdContainerReadyLogIn = try { std.json.decode_bytes<RdContainerReadyLogIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(rd_container_ready_log_value(parsed)), mut out)
+}
+
+@export("readiness_constants")
+pub fn wasm_readiness_constants(input: [u8], mut out: [u8]) -> i32 { readiness_constants_abi(input, mut out) }
+
+@export("readiness_workspace_restore_query")
+pub fn wasm_readiness_workspace_restore_query(input: [u8], mut out: [u8]) -> i32 { readiness_workspace_restore_query_abi(input, mut out) }
+
+@export("readiness_source_restore_transport_code")
+pub fn wasm_readiness_source_restore_transport_code(input: [u8], mut out: [u8]) -> i32 { readiness_source_restore_transport_code_abi(input, mut out) }
+
+@export("readiness_source_restore_failure_detail")
+pub fn wasm_readiness_source_restore_failure_detail(input: [u8], mut out: [u8]) -> i32 { readiness_source_restore_failure_detail_abi(input, mut out) }
+
+@export("readiness_source_checkpoint_failure_code")
+pub fn wasm_readiness_source_checkpoint_failure_code(input: [u8], mut out: [u8]) -> i32 { readiness_source_checkpoint_failure_code_abi(input, mut out) }
+
+@export("readiness_source_failure_plan")
+pub fn wasm_readiness_source_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_source_failure_plan_abi(input, mut out) }
+
+@export("readiness_source_reconcile_result_plan")
+pub fn wasm_readiness_source_reconcile_result_plan(input: [u8], mut out: [u8]) -> i32 { readiness_source_reconcile_result_plan_abi(input, mut out) }
+
+@export("readiness_restore_failure_plan")
+pub fn wasm_readiness_restore_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_failure_plan_abi(input, mut out) }
+
+@export("readiness_restore_success_log")
+pub fn wasm_readiness_restore_success_log(input: [u8], mut out: [u8]) -> i32 { readiness_restore_success_log_abi(input, mut out) }
+
+@export("readiness_account_renew_plan")
+pub fn wasm_readiness_account_renew_plan(input: [u8], mut out: [u8]) -> i32 { readiness_account_renew_plan_abi(input, mut out) }
+
+@export("readiness_account_refresh_gate")
+pub fn wasm_readiness_account_refresh_gate(input: [u8], mut out: [u8]) -> i32 { readiness_account_refresh_gate_abi(input, mut out) }
+
+@export("readiness_account_refresh_result")
+pub fn wasm_readiness_account_refresh_result(input: [u8], mut out: [u8]) -> i32 { readiness_account_refresh_result_abi(input, mut out) }
+
+@export("readiness_provider_settings_plan")
+pub fn wasm_readiness_provider_settings_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_settings_plan_abi(input, mut out) }
+
+@export("readiness_provider_container_gate")
+pub fn wasm_readiness_provider_container_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_container_gate_abi(input, mut out) }
+
+@export("readiness_isolated_settings_gate")
+pub fn wasm_readiness_isolated_settings_gate(input: [u8], mut out: [u8]) -> i32 { readiness_isolated_settings_gate_abi(input, mut out) }
+
+@export("readiness_isolated_settings_result")
+pub fn wasm_readiness_isolated_settings_result(input: [u8], mut out: [u8]) -> i32 { readiness_isolated_settings_result_abi(input, mut out) }
+
+@export("readiness_configuration_gate")
+pub fn wasm_readiness_configuration_gate(input: [u8], mut out: [u8]) -> i32 { readiness_configuration_gate_abi(input, mut out) }
+
+@export("readiness_configuration_broker_gate")
+pub fn wasm_readiness_configuration_broker_gate(input: [u8], mut out: [u8]) -> i32 { readiness_configuration_broker_gate_abi(input, mut out) }
+
+@export("readiness_isolation_gate")
+pub fn wasm_readiness_isolation_gate(input: [u8], mut out: [u8]) -> i32 { readiness_isolation_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_plan")
+pub fn wasm_readiness_provider_sync_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_plan_abi(input, mut out) }
+
+@export("readiness_provider_sync_settings_gate")
+pub fn wasm_readiness_provider_sync_settings_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_settings_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_revision_gate")
+pub fn wasm_readiness_provider_sync_revision_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_revision_gate_abi(input, mut out) }
+
+@export("readiness_provider_sync_failure")
+pub fn wasm_readiness_provider_sync_failure(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_failure_abi(input, mut out) }
+
+@export("readiness_provider_setup_failure")
+pub fn wasm_readiness_provider_setup_failure(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_failure_abi(input, mut out) }
+
+@export("readiness_provider_setup_source_gate")
+pub fn wasm_readiness_provider_setup_source_gate(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_source_gate_abi(input, mut out) }
+
+@export("readiness_provider_setup_create_plan")
+pub fn wasm_readiness_provider_setup_create_plan(input: [u8], mut out: [u8]) -> i32 { readiness_provider_setup_create_plan_abi(input, mut out) }
+
+@export("readiness_prepare_container_gate")
+pub fn wasm_readiness_prepare_container_gate(input: [u8], mut out: [u8]) -> i32 { readiness_prepare_container_gate_abi(input, mut out) }
+
+@export("readiness_prepare_image_gate")
+pub fn wasm_readiness_prepare_image_gate(input: [u8], mut out: [u8]) -> i32 { readiness_prepare_image_gate_abi(input, mut out) }
+
+@export("readiness_busy")
+pub fn wasm_readiness_busy(input: [u8]) -> i32 { readiness_busy_abi(input) }
+
+@export("readiness_changes_plan")
+pub fn wasm_readiness_changes_plan(input: [u8], mut out: [u8]) -> i32 { readiness_changes_plan_abi(input, mut out) }
+
+@export("readiness_identity_gate")
+pub fn wasm_readiness_identity_gate(input: [u8], mut out: [u8]) -> i32 { readiness_identity_gate_abi(input, mut out) }
+
+@export("readiness_container_bound_gate")
+pub fn wasm_readiness_container_bound_gate(input: [u8], mut out: [u8]) -> i32 { readiness_container_bound_gate_abi(input, mut out) }
+
+@export("readiness_settings_restart_plan")
+pub fn wasm_readiness_settings_restart_plan(input: [u8], mut out: [u8]) -> i32 { readiness_settings_restart_plan_abi(input, mut out) }
+
+@export("readiness_settings_restart_error")
+pub fn wasm_readiness_settings_restart_error(input: [u8], mut out: [u8]) -> i32 { readiness_settings_restart_error_abi(input, mut out) }
+
+@export("readiness_fast_path_gate")
+pub fn wasm_readiness_fast_path_gate(input: [u8]) -> i32 { readiness_fast_path_gate_abi(input) }
+
+@export("readiness_running_internet_gate")
+pub fn wasm_readiness_running_internet_gate(input: [u8], mut out: [u8]) -> i32 { readiness_running_internet_gate_abi(input, mut out) }
+
+@export("readiness_configure_plan")
+pub fn wasm_readiness_configure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_configure_plan_abi(input, mut out) }
+
+@export("readiness_configure_body")
+pub fn wasm_readiness_configure_body(input: [u8], mut out: [u8]) -> i32 { readiness_configure_body_abi(input, mut out) }
+
+@export("readiness_start_failure_plan")
+pub fn wasm_readiness_start_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_start_failure_plan_abi(input, mut out) }
+
+@export("readiness_container_start_error")
+pub fn wasm_readiness_container_start_error(input: [u8], mut out: [u8]) -> i32 { readiness_container_start_error_abi(input, mut out) }
+
+@export("readiness_start_proof_plan")
+pub fn wasm_readiness_start_proof_plan(input: [u8], mut out: [u8]) -> i32 { readiness_start_proof_plan_abi(input, mut out) }
+
+@export("readiness_upgrade_image_gate")
+pub fn wasm_readiness_upgrade_image_gate(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_image_gate_abi(input, mut out) }
+
+@export("readiness_upgrade_quiescence_gate")
+pub fn wasm_readiness_upgrade_quiescence_gate(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_quiescence_gate_abi(input, mut out) }
+
+@export("readiness_upgrade_transaction_plan")
+pub fn wasm_readiness_upgrade_transaction_plan(input: [u8], mut out: [u8]) -> i32 { readiness_upgrade_transaction_plan_abi(input, mut out) }
+
+@export("readiness_provider_sync_setup")
+pub fn wasm_readiness_provider_sync_setup(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_setup_abi(input, mut out) }
+
+@export("readiness_provider_sync_after_start")
+pub fn wasm_readiness_provider_sync_after_start(input: [u8], mut out: [u8]) -> i32 { readiness_provider_sync_after_start_abi(input, mut out) }
+
+@export("readiness_restore_fetch_plan")
+pub fn wasm_readiness_restore_fetch_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_fetch_plan_abi(input, mut out) }
+
+@export("readiness_restore_branch_plan")
+pub fn wasm_readiness_restore_branch_plan(input: [u8], mut out: [u8]) -> i32 { readiness_restore_branch_plan_abi(input, mut out) }
+
+@export("readiness_seed_body_plan")
+pub fn wasm_readiness_seed_body_plan(input: [u8], mut out: [u8]) -> i32 { readiness_seed_body_plan_abi(input, mut out) }
+
+@export("readiness_seed_failure_plan")
+pub fn wasm_readiness_seed_failure_plan(input: [u8], mut out: [u8]) -> i32 { readiness_seed_failure_plan_abi(input, mut out) }
+
+@export("readiness_settings_version_patch")
+pub fn wasm_readiness_settings_version_patch(input: [u8], mut out: [u8]) -> i32 { readiness_settings_version_patch_abi(input, mut out) }
+
+@export("readiness_container_ready_log")
+pub fn wasm_readiness_container_ready_log(input: [u8], mut out: [u8]) -> i32 { readiness_container_ready_log_abi(input, mut out) }
