@@ -123,6 +123,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-native-check-tools.ts` | Wasm export signatures for OpenCode native-check tool decision methods |
 | `src/blood/wasm-conversation-internet.ts` | Wasm export signatures for conversation Internet start/change decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
+| `src/blood/wasm-workspace-access-root.ts` | Wasm export signatures for repo-root workspace-access catalog and status decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
 | `src/blood/api-webhook-settings.ts` | Webhook-settings field mapping, strict edit validation, fence/owner/version/action gates, preview, view and post-credential apply decision methods |

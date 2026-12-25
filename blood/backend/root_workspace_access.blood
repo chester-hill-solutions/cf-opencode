@@ -1,0 +1,1852 @@
+namespace aboiteau.backend
+
+// Pure workspace-access catalog, URL-resolution and status-body policy from
+// src/workspace-access.ts (repo root; src/conversation/workspace-access.ts is
+// covered by workspace_access.blood).
+//
+// Constants/regex patterns, Slack field-order projection, environment-provider
+// and connection catalog JSON parsing/validation (zod-equivalent trim, URL,
+// duplicate and safe-destination rules), provider prefix/URL workspace-ID
+// resolution, connection/provider lookup, Slack link extraction canonicalization
+// and single-workspace selection, API-key validation, status fetch descriptor,
+// response outcome mapping, and status JSON parse/reviver-redaction/projection
+// shaping/size gate live here. TypeScript retains WebCrypto capability
+// generation, fetch/body-bounded network I/O, TextDecoder, AbortSignal
+// timeouts, Response handling, error swallowing and orchestration.
+//
+// Reused instead of duplicating: workspace_access.blood valid_workspace_access_key,
+// abi.blood read_json/write_text/trim_js/is_js_whitespace/utf16_length/
+// hex_value_any_case/number_as_f64, conversation_admissions.blood ordered
+// JSON/object helpers, slack_forms.blood js_number_to_string and
+// workspace_team_store.blood wts_js_lowercase.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
+// top-level shape returns -2, a too-small output buffer returns -1):
+//   workspace_access_root_constants {}
+//     -> constants and regex pattern strings
+//   workspace_access_root_slack_environment {}
+//     -> {"fields":[ordered env keys]}
+//   workspace_access_root_providers {raw}
+//     -> validated provider array (errors/duplicates -> [])
+//   workspace_access_root_connections {raw}
+//     -> validated safe connection array (errors/duplicates -> [])
+//   workspace_access_root_resolve {lookup,connections,providers}
+//     -> {kind:"connection",index} | {kind:"provider",index,workspace,label,url} | {kind:"none"}
+//   workspace_access_root_url_from_slack {text,catalog}
+//     -> {"url":string|null}
+//   workspace_access_root_valid_key {key}
+//     -> bool (scalar export)
+//   workspace_access_root_status_plan {connection,key}
+//     -> fetch descriptor {url,method,headers,redirect,timeoutMs,byteLimit}
+//   workspace_access_root_status_response {ok,status}
+//     -> {"kind":"read"|"denied"|"unavailable"}
+//   workspace_access_root_status_body {text,key,projection}
+//     -> {"ok":bool,"data":value}
+
+const WAR_ACTION: str = "connect_workspace"
+const WAR_CONNECT_PATH: str = "/connect/workspace"
+const WAR_ACCESS_INTERNAL_PATH: str = "/workspace-access"
+const WAR_MIGRATE_PATH: str = "/workspace-access/migrate"
+const WAR_STATUS_AGENT_PATH: str = "/agent/workspace-status"
+const WAR_TURN_ID_PATTERN: str = "^turn_[a-f0-9-]{36}$"
+const WAR_CAPABILITY_PATTERN: str = "^[a-f0-9]{64}$"
+const WAR_ACTOR_ID_PATTERN: str = "^[A-Z][A-Z0-9]{1,63}$"
+const WAR_WORKSPACE_SLUG_PATTERN: str = "^[a-z0-9][a-z0-9_-]{0,63}$"
+const WAR_SAFE_FIELD_PATTERN: str = "^[A-Za-z][A-Za-z0-9_]{0,63}$"
+const WAR_WORKSPACE_ID_PATTERN: str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
+const WAR_STATUS_TIMEOUT_MS: f64 = 8000.0
+const WAR_STATUS_MAX_BYTES: f64 = 32768.0
+const WAR_PROJECTION_MAX_BYTES: f64 = 2097152.0
+const WAR_PROJECTION_ROWS: u64 = 100
+const WAR_CATALOG_LIMIT: u64 = 32
+const WAR_FIELDS_MIN: u64 = 1
+const WAR_FIELDS_MAX: u64 = 12
+const WAR_LABEL_MAX: u64 = 100
+const WAR_PROVIDER_LABEL_MAX: u64 = 80
+const WAR_URL_MAX: u64 = 512
+const WAR_WORKSPACE_PATH_MAX: u64 = 128
+const WAR_STATUS_PATH_MAX: u64 = 256
+
+@derive(std.Json)
+pub struct WaRootRawIn {
+    raw: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootResolveIn {
+    lookup: str = ""
+    connections: std.json.Value = .Null
+    providers: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootSlackIn {
+    text: str = ""
+    catalog: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WaRootKeyIn {
+    key: str = ""
+}
+
+@derive(std.Json)
+pub struct WaRootStatusPlanIn {
+    connection: std.json.Value = .Null
+    key: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WaRootStatusResponseIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WaRootStatusBodyIn {
+    text: str = ""
+    key: str = ""
+    projection: std.json.Value = .Null
+}
+
+pub struct WarUrl {
+    origin: str
+    pathname: str
+    has_credentials: bool
+    hash_nonempty: bool
+}
+
+pub struct WarHostPort {
+    host: str
+    port: i64
+}
+
+// ---------------------------------------------------------------------------
+// JSON/value helpers
+
+priv fn war_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn war_num(value: f64) -> std.json.Value {
+    if std.f64.is_finite(value) {
+        .Number { value: std.json.Number { text: js_number_to_string(value) } }
+    } else {
+        .Null
+    }
+}
+
+/// Last property with this key, matching JSON.parse duplicate-key last-wins.
+priv fn war_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = n
+            while i > 0 {
+                i -= 1
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn war_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match war_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None
+    }
+}
+
+priv fn war_list_value(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .List { items: out }
+}
+
+priv fn war_list_field(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let found = match war_field(value, key) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    match found {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn war_codepoint_length(text: str) -> u64 {
+    let n: u64 = 0
+    for _c in text.chars() { n += 1 }
+    n
+}
+
+priv fn war_is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn war_ascii_lower(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_scalar((b - 'A' + 'a').to_u32())
+        } else {
+            out.push_scalar(b.to_u32())
+        }
+    }
+    out
+}
+
+/// JavaScript trim() followed by URL-validator tab/newline removal.
+priv fn war_url_trimmed(raw: str) -> str {
+    let trimmed = trim_js(raw)
+    let out: str = ""
+    let segment_start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            out.push(trimmed[segment_start..i])
+            segment_start = i + 1
+        }
+    }
+    if segment_start < trimmed.len() { out.push(trimmed[segment_start..trimmed.len()]) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Regex-equivalent validators
+
+priv fn war_valid_workspace_slug(text: str) -> bool {
+    if text.len() < 1 || text.len() > 64 { return false }
+    let first = text.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn war_valid_safe_field(text: str) -> bool {
+    if text.len() < 1 || text.len() > 64 { return false }
+    let first = text.byte(0)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn war_valid_workspace_id(text: str) -> bool {
+    if text.len() < 1 || text.len() > 100 { return false }
+    let first = text.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn war_provider_path_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// ^\/(?:[A-Za-z0-9_-]+\/)+$
+priv fn war_valid_provider_path(text: str) -> bool {
+    if text.len() < 3 { return false }
+    if text.byte(0) != '/' || text.byte(text.len() - 1) != '/' { return false }
+    let segment: u64 = 0
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if segment == 0 { return false }
+            segment = 0
+        } else if war_provider_path_char(c) {
+            segment += 1
+        } else {
+            return false
+        }
+    }
+    segment == 0
+}
+
+priv fn war_find_literal(text: str, start: u64, needle: str) -> i64 {
+    if needle.len() == 0 || start >= text.len() || start + needle.len() > text.len() { return -1 }
+    let last = text.len() - needle.len()
+    let i: u64 = start
+    while i <= last {
+        let matches: bool = for j in 0..needle.len() {
+            if text.byte(i + j) != needle.byte(j) { break false }
+        } else { true }
+        if matches { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+/// ^\/(?:[A-Za-z0-9_-]+\/)*\{workspace\}(?:\/[A-Za-z0-9_-]+)*$
+priv fn war_valid_status_path(text: str) -> bool {
+    if text.len() < 12 || text.byte(0) != '/' { return false }
+    let at = war_find_literal(text, 1, "{workspace}")
+    if at < 0 { return false }
+    let at_u = at.to_u64()
+    if at_u > 1 {
+        if text.byte(at_u - 1) != '/' { return false }
+        let segment: u64 = 0
+        for i in 1..at_u {
+            let c = text.byte(i)
+            if c == '/' {
+                if segment == 0 { return false }
+                segment = 0
+            } else if war_provider_path_char(c) {
+                segment += 1
+            } else {
+                return false
+            }
+        }
+        if segment != 0 { return false }
+    }
+    let suffix_start = at_u + 11
+    if suffix_start >= text.len() { return true }
+    if text.byte(suffix_start) != '/' { return false }
+    let segment: u64 = 0
+    for i in (suffix_start + 1)..text.len() {
+        let c = text.byte(i)
+        if c == '/' {
+            if segment == 0 { return false }
+            segment = 0
+        } else if war_provider_path_char(c) {
+            segment += 1
+        } else {
+            return false
+        }
+    }
+    segment > 0
+}
+
+// ---------------------------------------------------------------------------
+// URL parser (WHATWG https subset used by workspace-access policy)
+
+priv fn war_url_preprocess(input: str) -> str {
+    let len = input.len()
+    let start: u64 = 0
+    while start < len && input.byte(start) <= 0x20 { start += 1 }
+    let end: u64 = len
+    while end > start && input.byte(end - 1) <= 0x20 { end -= 1 }
+    let out: str = ""
+    let segment_start = start
+    let i = start
+    while i < end {
+        let b = input.byte(i)
+        if b == 9 || b == 10 || b == 13 {
+            out.push(input[segment_start..i])
+            segment_start = i + 1
+        }
+        i += 1
+    }
+    if segment_start < end { out.push(input[segment_start..end]) }
+    out
+}
+
+priv fn war_split_preserve(text: str, separator: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == separator {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn war_punycode_adapt(delta: u64, numpoints: u64, first: bool) -> u64 {
+    let d0 = if first { delta / 700 } else { delta / 2 }
+    let d1 = d0 + d0 / numpoints
+    let k: u64 = 0
+    let d = d1
+    while d > 455 {
+        d /= 35
+        k += 36
+    }
+    k + (36 * d) / (d + 38)
+}
+
+priv fn war_punycode_digit(d: u64) -> u8 {
+    if d < 26 { (97 + d).to_u8() } else { (22 + d).to_u8() }
+}
+
+priv fn war_punycode_digit_value(b: u8) -> Option<u64> {
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u64()) }
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64()) }
+    if b >= '0' && b <= '9' { return .Some(26 + (b - '0').to_u64()) }
+    .None
+}
+
+priv fn war_punycode_encode(label: str) -> Option<str> {
+    let cps: Vec<std.text.Char> = []
+    for c in label.chars() { cps.push(c) }
+    let total = cps.len()
+    let out: str = ""
+    let basic: u64 = 0
+    for i in 0..total {
+        if cps[i] < 0x80u32 {
+            out.push_scalar(cps[i])
+            basic += 1
+        }
+    }
+    let h: u64 = basic
+    if basic > 0 && h < total { out.push("-") }
+    let n: u64 = 0x80
+    let delta: u64 = 0
+    let bias: u64 = 72
+    while h < total {
+        let found: bool = false
+        let m: std.text.Char = cps[0]
+        for i in 0..total {
+            let cp = cps[i]
+            if cp.to_u64() >= n {
+                if !found || cp < m {
+                    m = cp
+                    found = true
+                }
+            }
+        }
+        if !found { return .None }
+        delta += (m.to_u64() - n) * (h + 1)
+        n = m.to_u64()
+        for i in 0..total {
+            let cp = cps[i].to_u64()
+            if cp < n {
+                delta += 1
+            } else if cp == n {
+                let q: u64 = delta
+                let k: u64 = 36
+                loop {
+                    let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+                    if q < t { break }
+                    out.push_scalar(war_punycode_digit(t + ((q - t) % (36 - t))).to_u32())
+                    q = (q - t) / (36 - t)
+                    k += 36
+                }
+                out.push_scalar(war_punycode_digit(q).to_u32())
+                bias = war_punycode_adapt(delta, h + 1, h == basic)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    .Some(out)
+}
+
+priv fn war_punycode_decode(payload: str) -> Option<Vec<u32>> {
+    if payload.len() == 0 { return .None }
+    let delimiter: i64 = -1
+    for i in 0..payload.len() {
+        if payload.byte(i) == '-' { delimiter = i.to_i64() }
+    }
+    let out: Vec<u32> = []
+    let encoded_start: u64 = 0
+    if delimiter >= 0 {
+        let d = delimiter.to_u64()
+        for i in 0..d {
+            let b = payload.byte(i)
+            if b >= 0x80 { return .None }
+            out.push(b.to_u32())
+        }
+        encoded_start = d + 1
+    }
+    let n: u64 = 0x80
+    let i: u64 = 0
+    let bias: u64 = 72
+    let idx: u64 = encoded_start
+    while idx < payload.len() {
+        let oldi = i
+        let w: u64 = 1
+        let k: u64 = 36
+        loop {
+            if idx >= payload.len() { return .None }
+            let b = payload.byte(idx)
+            idx += 1
+            let digit = match war_punycode_digit_value(b) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            if digit > 0xFFFF_FFFFu64 || w > 0xFFFF_FFFFu64 { return .None }
+            i += digit * w
+            if i > 0xFFFF_FFFFu64 { return .None }
+            let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+            if digit < t { break }
+            w *= (36 - t)
+            k += 36
+        }
+        let total = out.len() + 1
+        bias = war_punycode_adapt(i - oldi, total, oldi == 0)
+        n += i / total
+        i = i % total
+        if n > 0x10FFFFu64 || (n >= 0xD800u64 && n <= 0xDFFFu64) { return .None }
+        try { out.insert(i, n.to_u32())? } catch { std.NotFound { .. } => { return .None } }
+    }
+    .Some(out)
+}
+
+priv fn war_punycode_valid(payload: str) -> bool {
+    let decoded = match war_punycode_decode(payload) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if decoded.len() == 0 { return false }
+    let text: str = ""
+    for i in 0..decoded.len() {
+        let cp = decoded[i]
+        if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+        text.push_scalar(cp)
+    }
+    match war_punycode_encode(text) {
+        .Some(encoded) => encoded == payload,
+        .None => false
+    }
+}
+
+priv fn war_percent_decode_host(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= raw.len() { return .None }
+            let hi = hex_value_any_case(raw.byte(i + 1))
+            let lo = hex_value_any_case(raw.byte(i + 2))
+            if hi < 0 || lo < 0 { return .None }
+            out.push_byte((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn war_ipv4_number(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let radix: u64 = 10
+    let start: u64 = 0
+    if text.len() >= 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        radix = 16
+        start = 2
+        if start == text.len() { return .Some(0) }
+    } else if text.len() > 1 && text.byte(0) == '0' {
+        radix = 8
+        start = 1
+    }
+    let value: u64 = 0
+    for i in start..text.len() {
+        let b = text.byte(i)
+        let digit: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+        else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i64() }
+        else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i64() }
+        else { -1 }
+        if digit < 0 || digit.to_u64() >= radix { return .None }
+        let d = digit.to_u64()
+        if value > (0xFFFF_FFFFu64 - d) / radix { return .Some(0x1_0000_0000u64) }
+        value = value * radix + d
+    }
+    .Some(value)
+}
+
+priv fn war_ipv4_parse(parts: Vec<str>, count: u64) -> Option<str> {
+    if count == 0 || count > 4 { return .None }
+    let numbers: Vec<u64> = []
+    for i in 0..count {
+        let n = match war_ipv4_number(parts[i]) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if i + 1 < count && n > 255 { return .None }
+        numbers.push(n)
+    }
+    let last = numbers[count - 1]
+    let limit: u64 = 1
+    for _ in 0..(5 - count) { limit *= 256 }
+    if last >= limit { return .None }
+    let value: u64 = last
+    for i in 0..(count - 1) {
+        let shift = 8 * (3 - i)
+        value += numbers[i] << shift
+    }
+    let a = (value >> 24) & 255
+    let b = (value >> 16) & 255
+    let c = (value >> 8) & 255
+    let d = value & 255
+    let out: str = ""
+    std.text.push_u64(mut out, a)
+    out.push(".")
+    std.text.push_u64(mut out, b)
+    out.push(".")
+    std.text.push_u64(mut out, c)
+    out.push(".")
+    std.text.push_u64(mut out, d)
+    .Some(out)
+}
+
+priv fn war_forbidden_host_byte(b: u8) -> bool {
+    if b <= 0x20 || b >= 0x7F { return true }
+    b == 35 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 64 || b == 91 || b == 92 || b == 93 || b == 94 || b == 124 || b == 37
+}
+
+priv fn war_domain_to_ascii(input: str) -> Option<str> {
+    let mapped: str = ""
+    for c in input.chars() {
+        let cp = c
+        if cp == 0x3002u32 || cp == 0xFF0Eu32 || cp == 0xFF61u32 {
+            mapped.push(".")
+        } else if cp == 0x3000u32 {
+            mapped.push(" ")
+        } else if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+            mapped.push_scalar(cp - 0xFF01u32 + 0x21u32)
+        } else if cp == 0x200Bu32 || cp == 0xFEFFu32 {
+            // UTS46 ignored code points.
+        } else {
+            mapped.push_scalar(cp)
+        }
+    }
+    let lowered = wts_js_lowercase(mapped)
+    let labels = war_split_preserve(lowered, '.')
+    let out: str = ""
+    for i in 0..labels.len() {
+        if i > 0 { out.push(".") }
+        let label = labels[i]
+        if label.len() == 0 { continue }
+        if war_is_ascii(label) {
+            if label.starts_with("xn--") {
+                if !war_punycode_valid(label[4..label.len()]) { return .None }
+            }
+            out.push(label)
+        } else {
+            let encoded = match war_punycode_encode(label) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            out.push("xn--")
+            out.push(encoded)
+        }
+    }
+    if out.len() == 0 { return .None }
+    for i in 0..out.len() {
+        if war_forbidden_host_byte(out.byte(i)) { return .None }
+    }
+    let parts = war_split_preserve(out, '.')
+    let n_orig = parts.len()
+    let trailing_empty = n_orig > 1 && parts[n_orig - 1].len() == 0
+    let count = if trailing_empty { n_orig - 1 } else { n_orig }
+    if count == 0 { return .None }
+    let last_label = parts[count - 1]
+    match war_ipv4_number(last_label) {
+        .None => .Some(out),
+        .Some(_) => war_ipv4_parse(parts, count)
+    }
+}
+
+priv fn war_parse_ipv6_serialize(text: str) -> Option<str> {
+    if text.len() == 0 { return .None }
+    let pieces: [u16; 8] = [0; 8]
+    let piece_index: u64 = 0
+    let compress: i64 = -1
+    let pointer: u64 = 0
+    if text.byte(0) == ':' {
+        if text.len() < 2 || text.byte(1) != ':' { return .None }
+        pointer = 2
+        piece_index = 1
+        compress = 1
+    }
+    while pointer < text.len() {
+        if piece_index == 8 { return .None }
+        if text.byte(pointer) == ':' {
+            if compress >= 0 { return .None }
+            pointer += 1
+            piece_index += 1
+            compress = piece_index.to_i64()
+            continue
+        }
+        let value: u64 = 0
+        let length: u64 = 0
+        while length < 4 && pointer < text.len() {
+            let b = text.byte(pointer)
+            let d: i64 = if b >= '0' && b <= '9' { (b - '0').to_i64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i64() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i64() }
+            else { -1 }
+            if d < 0 { break }
+            value = value * 16 + d.to_u64()
+            pointer += 1
+            length += 1
+        }
+        if pointer < text.len() && text.byte(pointer) == '.' {
+            if length == 0 { return .None }
+            pointer -= length
+            if piece_index > 6 { return .None }
+            let numbers_seen: u64 = 0
+            while pointer < text.len() {
+                let ipv4_piece: i64 = -1
+                if numbers_seen > 0 {
+                    if text.byte(pointer) == '.' && numbers_seen < 4 {
+                        pointer += 1
+                    } else {
+                        return .None
+                    }
+                }
+                if pointer >= text.len() || text.byte(pointer) < '0' || text.byte(pointer) > '9' { return .None }
+                while pointer < text.len() && text.byte(pointer) >= '0' && text.byte(pointer) <= '9' {
+                    let d = (text.byte(pointer) - '0').to_i64()
+                    let next = if ipv4_piece < 0 { d } else { ipv4_piece * 10 + d }
+                    if next > 255 { return .None }
+                    ipv4_piece = next
+                    pointer += 1
+                }
+                let piece_value = ipv4_piece.to_u64()
+                if numbers_seen == 0 {
+                    pieces[piece_index] = (piece_value * 256).to_u16()
+                } else if numbers_seen == 1 {
+                    pieces[piece_index] = (pieces[piece_index].to_u64() + piece_value).to_u16()
+                    piece_index += 1
+                } else if numbers_seen == 2 {
+                    pieces[piece_index] = (piece_value * 256).to_u16()
+                } else {
+                    pieces[piece_index] = (pieces[piece_index].to_u64() + piece_value).to_u16()
+                    piece_index += 1
+                }
+                numbers_seen += 1
+            }
+            if numbers_seen != 4 { return .None }
+            break
+        } else if pointer < text.len() && text.byte(pointer) == ':' {
+            pointer += 1
+            if pointer == text.len() { return .None }
+        } else if pointer < text.len() {
+            return .None
+        }
+        pieces[piece_index] = value.to_u16()
+        piece_index += 1
+    }
+    if compress >= 0 {
+        let c = compress.to_u64()
+        let swaps: u64 = piece_index - c
+        let mut_index: u64 = 7
+        let mut_swaps = swaps
+        while mut_index != 0 && mut_swaps > 0 {
+            let other = c + mut_swaps - 1
+            let tmp = pieces[mut_index]
+            pieces[mut_index] = pieces[other]
+            pieces[other] = tmp
+            mut_index -= 1
+            mut_swaps -= 1
+        }
+    } else if piece_index != 8 {
+        return .None
+    }
+    let best_start: i64 = -1
+    let best_len: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        if pieces[i] == 0 {
+            let start = i
+            let run: u64 = 0
+            while i < 8 && pieces[i] == 0 { i += 1; run += 1 }
+            if run > best_len && run > 1 {
+                best_start = start.to_i64()
+                best_len = run
+            }
+        } else {
+            i += 1
+        }
+    }
+    let out: str = ""
+    let pos: u64 = 0
+    while pos < 8 {
+        if best_start >= 0 && pos == best_start.to_u64() {
+            out.push("::")
+            pos += best_len
+            continue
+        }
+        if pos > 0 && !out.ends_with(":") { out.push(":") }
+        let value = pieces[pos].to_u64()
+        if value == 0 {
+            out.push("0")
+        } else {
+            let mut_val: u64 = value
+            let digits: str = ""
+            while mut_val > 0 {
+                let d = mut_val & 15
+                let ch = if d < 10 { (48 + d).to_u8() } else { (97 + d - 10).to_u8() }
+                digits.push_scalar(ch.to_u32())
+                mut_val >>= 4
+            }
+            let n = digits.len()
+            for k in 0..n {
+                out.push_scalar(digits.byte(n - 1 - k).to_u32())
+            }
+        }
+        pos += 1
+    }
+    .Some(out)
+}
+
+priv fn war_parse_port(raw: str, present: bool) -> Option<i64> {
+    if !present || raw.len() == 0 { return .Some(-1) }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 { return .None }
+    }
+    if value == 443 { return .Some(-1) }
+    .Some(value.to_i64())
+}
+
+priv fn war_parse_hostport(raw: str) -> Option<WarHostPort> {
+    if raw.len() == 0 { return .None }
+    if raw.byte(0) == '[' {
+        let close: i64 = -1
+        for i in 1..raw.len() {
+            if raw.byte(i) == ']' { close = i.to_i64(); break }
+        }
+        if close < 0 { return .None }
+        let c = close.to_u64()
+        let inner = raw[1..c]
+        let serialized = match war_parse_ipv6_serialize(inner) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let port: i64 = -1
+        if c + 1 < raw.len() {
+            if raw.byte(c + 1) != ':' { return .None }
+            let parsed = match war_parse_port(raw[c + 2..raw.len()], true) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            port = parsed
+        }
+        return .Some(WarHostPort { host: "[${serialized}]", port })
+    }
+    let host_raw = raw
+    let port_raw = ""
+    let port_present: bool = false
+    let colon: i64 = -1
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' { colon = i.to_i64(); break }
+    }
+    if colon >= 0 {
+        let ci = colon.to_u64()
+        host_raw = raw[0..ci]
+        port_raw = raw[ci + 1..raw.len()]
+        port_present = true
+    }
+    if host_raw.len() == 0 { return .None }
+    let decoded = match war_percent_decode_host(host_raw) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let host = match war_domain_to_ascii(decoded) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let port = match war_parse_port(port_raw, port_present) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    .Some(WarHostPort { host, port })
+}
+
+priv fn war_path_needs_encoding(b: u8) -> bool {
+    // WHATWG path percent-encode set (query set + ?, ^, `, {, }).
+    if b <= 0x20 || b >= 0x7F { return true }
+    b == 34 || b == 60 || b == 62 || b == 63 || b == 94 || b == 96 || b == 123 || b == 125
+}
+
+priv fn war_encode_path_segment(segment: str) -> str {
+    let out: str = ""
+    let digits: str = "0123456789ABCDEF"
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if war_path_needs_encoding(b) {
+            out.push("%")
+            out.push_scalar(digits.byte((b >> 4).to_u64()).to_u32())
+            out.push_scalar(digits.byte((b & 15).to_u64()).to_u32())
+        } else {
+            out.push_scalar(b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn war_parse_path(text: str, start: u64, path_end: u64) -> str {
+    let raw_start = start
+    if raw_start >= path_end { return "/" }
+    let first = text.byte(raw_start)
+    if first == '/' || first == 92 { raw_start += 1 }
+    let raw_bytes = std.bytes.Bytes.with_capacity(path_end - raw_start)
+    let i = raw_start
+    while i < path_end {
+        let b = text.byte(i)
+        if b == 92 { raw_bytes.push_byte(47) } else { raw_bytes.push_byte(b) }
+        i += 1
+    }
+    let raw = try { raw_bytes.to_str()? } catch { std.Malformed { .. } => { return "/" } }
+    let segments = war_split_preserve(raw, '/')
+    let out_segments: Vec<str> = []
+    for si in 0..segments.len() {
+        let segment = segments[si]
+        let is_last = si + 1 == segments.len()
+        let lower = war_ascii_lower(segment)
+        let single = lower == "." || lower == "%2e"
+        let double = lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e"
+        if single {
+            if is_last { out_segments.push("") }
+        } else if double {
+            if out_segments.len() > 0 { out_segments.truncate(out_segments.len() - 1) }
+            if is_last { out_segments.push("") }
+        } else {
+            out_segments.push(war_encode_path_segment(segment))
+        }
+    }
+    let out: str = "/"
+    for i in 0..out_segments.len() {
+        if i > 0 { out.push("/") }
+        out.push(out_segments[i])
+    }
+    out
+}
+
+priv fn war_parse_url(input: str) -> Option<WarUrl> {
+    let text = war_url_preprocess(input)
+    if text.len() < 6 { return .None }
+    let scheme: str = "https"
+    for i in 0..5 {
+        let b = text.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b - 'A' + 'a' } else { b }
+        if lower != scheme.byte(i) { return .None }
+    }
+    if text.byte(5) != ':' { return .None }
+    let pos: u64 = 6
+    while pos < text.len() && (text.byte(pos) == '/' || text.byte(pos) == 92) { pos += 1 }
+    let auth_start = pos
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if b == '/' || b == 92 || b == '?' || b == '#' { break }
+        pos += 1
+    }
+    let auth_end = pos
+    if auth_end == auth_start { return .None }
+    let authority = text[auth_start..auth_end]
+    let last_at: i64 = -1
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { last_at = i.to_i64() }
+    }
+    let hostport: str = ""
+    let has_credentials: bool = false
+    if last_at >= 0 {
+        let at = last_at.to_u64()
+        let userinfo = authority[0..at]
+        let colon: i64 = -1
+        for i in 0..userinfo.len() {
+            if userinfo.byte(i) == ':' { colon = i.to_i64(); break }
+        }
+        if colon >= 0 {
+            let ci = colon.to_u64()
+            has_credentials = ci > 0 || (userinfo.len() > ci + 1)
+        } else {
+            has_credentials = userinfo.len() > 0
+        }
+        hostport = authority[at + 1..authority.len()]
+    } else {
+        hostport = authority
+    }
+    let hp = match war_parse_hostport(hostport) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let base_origin: str = "https://${hp.host}"
+    let origin: str = if hp.port >= 0 {
+        "${base_origin}:${js_number_to_string(hp.port.to_f64())}"
+    } else {
+        base_origin
+    }
+    let hash_at: i64 = -1
+    let query_at: i64 = -1
+    let mut_i = auth_end
+    while mut_i < text.len() {
+        let b = text.byte(mut_i)
+        if b == '#' && hash_at < 0 {
+            hash_at = mut_i.to_i64()
+        } else if b == '?' && query_at < 0 && hash_at < 0 {
+            query_at = mut_i.to_i64()
+        }
+        mut_i += 1
+    }
+    let mut_path_end = text.len()
+    if hash_at >= 0 && hash_at.to_u64() < mut_path_end { mut_path_end = hash_at.to_u64() }
+    if query_at >= 0 && query_at.to_u64() < mut_path_end { mut_path_end = query_at.to_u64() }
+    let pathname = if auth_end < mut_path_end {
+        war_parse_path(text, auth_end, mut_path_end)
+    } else {
+        "/"
+    }
+    let hash_nonempty = if hash_at >= 0 { hash_at.to_u64() + 1 < text.len() } else { false }
+    .Some(WarUrl { origin, pathname, has_credentials, hash_nonempty })
+}
+
+// ---------------------------------------------------------------------------
+// Catalog parsing (zod-equivalent)
+
+priv fn war_parse_projection(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let collection = match war_str_field(value, "collection") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !war_valid_safe_field(collection) { return .None }
+    let fields = match war_list_field(value, "fields") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if fields.len() < WAR_FIELDS_MIN || fields.len() > WAR_FIELDS_MAX { return .None }
+    let out_fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..fields.len() {
+        match fields[i] {
+            .Str { value: field } => {
+                if !war_valid_safe_field(field) { return .None }
+                out_fields.push(.Str { value: field.clone() })
+            },
+            _ => { return .None }
+        }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "collection", war_str(collection))
+    Option.Some(ca_set(out, "fields", .List { items: out_fields }))
+}
+
+priv fn war_parse_auth(value: std.json.Value) -> Option<std.json.Value> {
+    match war_field(value, "auth") {
+        .None => .Some(war_str("bearer")),
+        .Some(.Str { value: auth }) => {
+            if auth == "bearer" || auth == "api-key" { .Some(war_str(auth)) } else { .None }
+        },
+        _ => .None
+    }
+}
+
+priv fn war_parse_connection(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let workspace = match war_str_field(value, "workspace") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !war_valid_workspace_slug(workspace) { return .None }
+    let label_raw = match war_str_field(value, "label") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let label = trim_js(label_raw)
+    let label_len = war_codepoint_length(label)
+    if label_len < 1 || label_len > WAR_LABEL_MAX { return .None }
+    let url_raw = match war_str_field(value, "url") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let url = war_url_trimmed(url_raw)
+    match war_parse_url(url) {
+        .Some(_) => {},
+        .None => { return .None }
+    }
+    if war_codepoint_length(url) > WAR_URL_MAX { return .None }
+    let auth = match war_parse_auth(value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "workspace", war_str(workspace))
+    let out = ca_set(out, "label", war_str(label))
+    let out = ca_set(out, "url", war_str(url))
+    let out = ca_set(out, "auth", auth)
+    let projection: Option<std.json.Value> = match war_field(value, "projection") {
+        .Some(proj) => match war_parse_projection(proj) {
+            .Some(v) => Option.Some(v),
+            .None => { return .None }
+        },
+        .None => Option.None
+    }
+    Option.Some(match projection {
+        .Some(proj) => ca_set(out, "projection", proj),
+        .None => out
+    })
+}
+
+priv fn war_parse_provider(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let id = match war_str_field(value, "id") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !war_valid_workspace_slug(id) { return .None }
+    let label_raw = match war_str_field(value, "label") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let label = trim_js(label_raw)
+    let label_len = war_codepoint_length(label)
+    if label_len < 1 || label_len > WAR_PROVIDER_LABEL_MAX { return .None }
+    let origin_raw = match war_str_field(value, "origin") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let origin = war_url_trimmed(origin_raw)
+    let parsed_origin = match war_parse_url(origin) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if parsed_origin.origin != origin { return .None }
+    let workspace_path = match war_str_field(value, "workspacePath") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if war_codepoint_length(workspace_path) > WAR_WORKSPACE_PATH_MAX { return .None }
+    if !war_valid_provider_path(workspace_path) { return .None }
+    let status_path = match war_str_field(value, "statusPath") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if war_codepoint_length(status_path) > WAR_STATUS_PATH_MAX { return .None }
+    if !war_valid_status_path(status_path) { return .None }
+    let auth = match war_parse_auth(value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "id", war_str(id))
+    let out = ca_set(out, "label", war_str(label))
+    let out = ca_set(out, "origin", war_str(origin))
+    let out = ca_set(out, "workspacePath", war_str(workspace_path))
+    let out = ca_set(out, "statusPath", war_str(status_path))
+    let out = ca_set(out, "auth", auth)
+    let projection: Option<std.json.Value> = match war_field(value, "projection") {
+        .Some(proj) => match war_parse_projection(proj) {
+            .Some(v) => Option.Some(v),
+            .None => { return .None }
+        },
+        .None => Option.None
+    }
+    Option.Some(match projection {
+        .Some(proj) => ca_set(out, "projection", proj),
+        .None => out
+    })
+}
+
+priv fn war_json_text_root(raw: std.json.Value) -> Option<std.json.Value> {
+    match raw {
+        .Str { value: text } => read_json(std.bytes.of_str(text)),
+        _ => .None
+    }
+}
+
+priv fn war_providers_value(raw: std.json.Value) -> std.json.Value {
+    let empty: Vec<std.json.Value> = []
+    let root = match war_json_text_root(raw) {
+        .Some(v) => v,
+        .None => { return war_list_value(empty) }
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => { return war_list_value(empty) }
+    }
+    if items.len() > WAR_CATALOG_LIMIT { return war_list_value(empty) }
+    let parsed: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = match war_parse_provider(items[i].clone()) {
+            .Some(v) => v,
+            .None => { return war_list_value(empty) }
+        }
+        parsed.push(item)
+    }
+    for i in 0..parsed.len() {
+        let id_i = match war_str_field(parsed[i], "id") { .Some(v)=>v, .None=>"" }
+        for j in (i + 1)..parsed.len() {
+            let id_j = match war_str_field(parsed[j], "id") { .Some(v)=>v, .None=>"" }
+            if id_i == id_j { return war_list_value(empty) }
+        }
+    }
+    war_list_value(parsed)
+}
+
+priv fn war_connections_value(raw: std.json.Value) -> std.json.Value {
+    let empty: Vec<std.json.Value> = []
+    let root = match war_json_text_root(raw) {
+        .Some(v) => v,
+        .None => { return war_list_value(empty) }
+    }
+    let items = match root {
+        .List { items } => items,
+        _ => { return war_list_value(empty) }
+    }
+    if items.len() > WAR_CATALOG_LIMIT { return war_list_value(empty) }
+    let parsed: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = match war_parse_connection(items[i].clone()) {
+            .Some(v) => v,
+            .None => { return war_list_value(empty) }
+        }
+        parsed.push(item)
+    }
+    for i in 0..parsed.len() {
+        let ws_i = match war_str_field(parsed[i], "workspace") { .Some(v)=>v, .None=>"" }
+        for j in (i + 1)..parsed.len() {
+            let ws_j = match war_str_field(parsed[j], "workspace") { .Some(v)=>v, .None=>"" }
+            if ws_i == ws_j { return war_list_value(empty) }
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..parsed.len() {
+        let url = match war_str_field(parsed[i], "url") { .Some(v)=>v, .None=>"" }
+        let parsed_url = match war_parse_url(url) {
+            .Some(v) => v,
+            .None => { return war_list_value(empty) }
+        }
+        if !parsed_url.has_credentials && !parsed_url.hash_nonempty {
+            kept.push(parsed[i].clone())
+        }
+    }
+    war_list_value(kept)
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+
+priv fn war_replace_first(text: str, needle: str, replacement: str) -> str {
+    let at = war_find_literal(text, 0, needle)
+    if at < 0 { return text.clone() }
+    let a = at.to_u64()
+    "${text[0..a]}${replacement}${text[a + needle.len()..text.len()]}"
+}
+
+priv fn war_provider_workspace_id(lookup: str, provider: std.json.Value) -> Option<str> {
+    let id = match war_str_field(provider, "id") { .Some(v)=>v, .None=>{ return .None } }
+    let prefix = "${id}/"
+    if lookup.starts_with(prefix) {
+        return .Some(lookup[prefix.len()..lookup.len()].clone())
+    }
+    let origin = match war_str_field(provider, "origin") { .Some(v)=>v, .None=>{ return .None } }
+    let workspace_path = match war_str_field(provider, "workspacePath") { .Some(v)=>v, .None=>{ return .None } }
+    let url = match war_parse_url(lookup) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if url.origin != origin { return .None }
+    if !url.pathname.starts_with(workspace_path) { return .None }
+    if url.has_credentials { return .None }
+    let rest = url.pathname[workspace_path.len()..url.pathname.len()]
+    let slash: i64 = -1
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' { slash = i.to_i64(); break }
+    }
+    if slash >= 0 {
+        .Some(rest[0..slash.to_u64()].clone())
+    } else {
+        .Some(rest.clone())
+    }
+}
+
+priv fn war_provider_url_workspace(provider: std.json.Value, url: WarUrl) -> Option<str> {
+    let id = match war_str_field(provider, "id") { .Some(v)=>v, .None=>{ return .None } }
+    let origin = match war_str_field(provider, "origin") { .Some(v)=>v, .None=>{ return .None } }
+    let workspace_path = match war_str_field(provider, "workspacePath") { .Some(v)=>v, .None=>{ return .None } }
+    if url.origin != origin { return .None }
+    if url.has_credentials { return .None }
+    if !url.pathname.starts_with(workspace_path) { return .None }
+    let rest = url.pathname[workspace_path.len()..url.pathname.len()]
+    let slash: i64 = -1
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' { slash = i.to_i64(); break }
+    }
+    let workspace_id = if slash >= 0 { rest[0..slash.to_u64()].clone() } else { rest.clone() }
+    if !war_valid_workspace_id(workspace_id) { return .None }
+    .Some("${id}/${workspace_id}")
+}
+
+priv fn war_provider_connection(value: std.json.Value, index: u64, workspace_id: str) -> Option<std.json.Value> {
+    let id = match war_str_field(value, "id") { .Some(v)=>v, .None=>{ return .None } }
+    let label = match war_str_field(value, "label") { .Some(v)=>v, .None=>{ return .None } }
+    let origin = match war_str_field(value, "origin") { .Some(v)=>v, .None=>{ return .None } }
+    let status_path = match war_str_field(value, "statusPath") { .Some(v)=>v, .None=>{ return .None } }
+    let workspace = "${id}/${workspace_id}"
+    let status_url = "${origin}${war_replace_first(status_path, "{workspace}", workspace_id)}"
+    let out = ca_empty_object()
+    let out = ca_set(out, "kind", war_str("provider"))
+    let out = ca_set(out, "index", war_num(index.to_f64()))
+    let out = ca_set(out, "workspace", war_str(workspace))
+    let out = ca_set(out, "label", war_str("${label} workspace"))
+    Option.Some(ca_set(out, "url", war_str(status_url)))
+}
+
+priv fn war_resolve_value(lookup: str, connections: std.json.Value, providers: std.json.Value) -> std.json.Value {
+    let mut_conns: Option<Vec<std.json.Value>> = .None
+    match connections {
+        .List { items } => {
+            let list: Vec<std.json.Value> = []
+            for i in 0..items.len() { list.push(items[i].clone()) }
+            mut_conns = .Some(list)
+        },
+        _ => {}
+    }
+    match mut_conns {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let entry = list[i]
+                if entry.is_object() {
+                    let ws = war_str_field(entry, "workspace")
+                    let matched = match ws {
+                        .Some(v) => v == lookup,
+                        .None => false
+                    }
+                    if matched {
+                        let out = ca_empty_object()
+                        let out = ca_set(out, "kind", war_str("connection"))
+                        return ca_set(out, "index", war_num(i.to_f64()))
+                    }
+                }
+            }
+        },
+        .None => {}
+    }
+    let mut_providers: Option<Vec<std.json.Value>> = .None
+    match providers {
+        .List { items } => {
+            let list: Vec<std.json.Value> = []
+            for i in 0..items.len() { list.push(items[i].clone()) }
+            mut_providers = .Some(list)
+        },
+        _ => {}
+    }
+    match mut_providers {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let entry = list[i]
+                if !entry.is_object() { continue }
+                let workspace_id = match war_provider_workspace_id(lookup, entry) {
+                    .Some(v) => v,
+                    .None => { continue }
+                }
+                if !war_valid_workspace_id(workspace_id) { continue }
+                match war_provider_connection(entry, i, workspace_id) {
+                    .Some(value) => { return value },
+                    .None => { continue }
+                }
+            }
+        },
+        .None => {}
+    }
+    let out = ca_empty_object()
+    ca_set(out, "kind", war_str("none"))
+}
+
+priv fn war_url_result(url: Option<str>) -> std.json.Value {
+    let out = ca_empty_object()
+    match url {
+        .Some(value) => ca_set(out, "url", war_str(value)),
+        .None => ca_set(out, "url", .Null)
+    }
+}
+
+priv fn war_slack_url_value(text: str, catalog: std.json.Value) -> std.json.Value {
+    let providers_value = match catalog {
+        .Str { .. } => war_providers_value(catalog),
+        _ => war_list_value([])
+    }
+    let providers = match providers_value {
+        .List { items } => {
+            let list: Vec<std.json.Value> = []
+            for i in 0..items.len() { list.push(items[i].clone()) }
+            list
+        },
+        _ => []
+    }
+    if providers.len() == 0 { return war_url_result(.None) }
+    let found_workspace: str = ""
+    let found_canonical: str = ""
+    let found_count: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let p = war_find_literal(text, i, "https://")
+        if p < 0 { break }
+        let start = p.to_u64()
+        let j: u64 = start + 8
+        while j < text.len() {
+            let decoded = std.text.decode_char(text, j)
+            let cp = decoded.c
+            let excluded = is_js_whitespace(cp) || cp == 124u32 || cp == 60u32 || cp == 62u32 || cp == 40u32 || cp == 41u32
+            if excluded { break }
+            j += decoded.len
+        }
+        if j == start + 8 {
+            i = start + 1
+            continue
+        }
+        let link = text[start..j].clone()
+        i = j
+        let end: u64 = link.len()
+        while end > 0 {
+            let b = link.byte(end - 1)
+            if b == 46 || b == 44 || b == 33 || b == 63 { end -= 1 } else { break }
+        }
+        if end == 0 { continue }
+        let cleaned = link[0..end]
+        let url = match war_parse_url(cleaned) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        let canonical = "${url.origin}${url.pathname}"
+        let matched: Option<str> = .None
+        for pi in 0..providers.len() {
+            match war_provider_url_workspace(providers[pi], url) {
+                .Some(ws) => { matched = .Some(ws); break },
+                .None => {}
+            }
+        }
+        let workspace = match matched {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if found_count == 0 {
+            found_workspace = workspace
+            found_canonical = canonical
+            found_count = 1
+        } else if workspace == found_workspace {
+            found_canonical = canonical
+        } else {
+            return war_url_result(.None)
+        }
+    }
+    if found_count == 1 { war_url_result(.Some(found_canonical)) } else { war_url_result(.None) }
+}
+
+// ---------------------------------------------------------------------------
+// Status fetch descriptor, response outcome and body parse/redact/shape
+
+priv fn war_status_plan_value(connection: std.json.Value, key: str) -> std.json.Value {
+    let url: str = ""
+    let auth_bearer: bool = false
+    let projection_truthy: bool = false
+    if connection.is_object() {
+        match war_str_field(connection, "url") {
+            .Some(v) => { url = v },
+            .None => {}
+        }
+        match war_str_field(connection, "auth") {
+            .Some(v) => { auth_bearer = v == "bearer" },
+            .None => {}
+        }
+        match war_field(connection, "projection") {
+            .Some(v) => { projection_truthy = json_truthy(v) },
+            .None => {}
+        }
+    }
+    let headers = ca_empty_object()
+    let headers = if auth_bearer {
+        ca_set(headers, "authorization", war_str("Bearer ${key}"))
+    } else {
+        ca_set(headers, "x-api-key", war_str(key))
+    }
+    let headers = ca_set(headers, "accept", war_str("application/json"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "url", war_str(url))
+    let out = ca_set(out, "method", war_str("GET"))
+    let out = ca_set(out, "headers", headers)
+    let out = ca_set(out, "redirect", war_str("manual"))
+    let out = ca_set(out, "timeoutMs", war_num(WAR_STATUS_TIMEOUT_MS))
+    let byte_limit = if projection_truthy { WAR_PROJECTION_MAX_BYTES } else { WAR_STATUS_MAX_BYTES }
+    ca_set(out, "byteLimit", war_num(byte_limit))
+}
+
+priv fn war_status_response_value(ok: bool, status: f64) -> std.json.Value {
+    let kind: str = if ok { "read" }
+    else if status == 401.0 || status == 403.0 { "denied" }
+    else { "unavailable" }
+    let out = ca_empty_object()
+    ca_set(out, "kind", war_str(kind))
+}
+
+priv fn war_normalize(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys[i].clone()
+                let item = war_normalize(values[i].clone())
+                ca_set_field(mut out_keys, mut out_values, key, item)
+            }
+            .Object { keys: out_keys, values: out_values }
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(war_normalize(items[i].clone())) }
+            .List { items: out }
+        },
+        other => other.clone()
+    }
+}
+
+priv fn war_index_name(index: u64) -> str {
+    let name: str = ""
+    std.text.push_u64(mut name, index)
+    name
+}
+
+priv fn war_redact(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value {
+        .Str { value: text } => .Some(.Str { value: text.replace(key, "[redacted]") }),
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let name = war_index_name(i)
+                if name.contains(key) { return .None }
+                let redacted = match war_redact(items[i].clone(), key) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                out.push(redacted)
+            }
+            .Some(.List { items: out })
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i].contains(key) { return .None }
+            }
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let redacted = match war_redact(values[i].clone(), key) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                out_keys.push(keys[i].clone())
+                out_values.push(redacted)
+            }
+            .Some(.Object { keys: out_keys, values: out_values })
+        },
+        other => .Some(other.clone())
+    }
+}
+
+priv fn war_scalar_value(value: std.json.Value) -> bool {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => true,
+        _ => false
+    }
+}
+
+priv fn war_json_string_length(text: str) -> u64 {
+    let n: u64 = 2
+    for c in text.chars() {
+        let cp = c
+        if cp == 34 || cp == 92 || cp == 8 || cp == 9 || cp == 10 || cp == 12 || cp == 13 {
+            n += 2
+        } else if cp < 32 {
+            n += 6
+        } else if cp >= 0xD800 && cp <= 0xDFFF {
+            n += 6
+        } else if cp > 0xFFFF {
+            n += 2
+        } else {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn war_json_length(value: std.json.Value) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool { value: flag } => if flag { 4 } else { 5 },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(n) => if std.f64.is_finite(n) { utf16_length(js_number_to_string(n)) } else { 4 },
+            .None => 4
+        },
+        .Str { value: text } => war_json_string_length(text),
+        .List { items } => {
+            let n: u64 = 2
+            for i in 0..items.len() {
+                if i > 0 { n += 1 }
+                n += war_json_length(items[i].clone())
+            }
+            n
+        },
+        .Object { keys, values } => {
+            let n: u64 = 2
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..count {
+                if i > 0 { n += 1 }
+                n += war_json_string_length(keys[i])
+                n += 1
+                n += war_json_length(values[i].clone())
+            }
+            n
+        }
+    }
+}
+
+priv fn war_status_body_fail() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: false })
+    ca_set(out, "data", .Null)
+}
+
+priv fn war_status_body_ok(data: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    ca_set(out, "data", data)
+}
+
+priv fn war_status_body_value(text: str, key: str, projection: std.json.Value) -> std.json.Value {
+    if key.len() == 0 { return war_status_body_fail() }
+    let parsed = match read_json(std.bytes.of_str(text)) {
+        .Some(v) => v,
+        .None => { return war_status_body_fail() }
+    }
+    let normalized = war_normalize(parsed)
+    let redacted = match war_redact(normalized, key) {
+        .Some(v) => v,
+        .None => { return war_status_body_fail() }
+    }
+    let shaped: std.json.Value = .Null
+    if json_truthy(projection) {
+        if !projection.is_object() { return war_status_body_fail() }
+        let collection = match war_str_field(projection, "collection") {
+            .Some(v) => v,
+            .None => { return war_status_body_fail() }
+        }
+        let field_values = match war_list_field(projection, "fields") {
+            .Some(v) => v,
+            .None => { return war_status_body_fail() }
+        }
+        let field_names: Vec<str> = []
+        for fi in 0..field_values.len() {
+            match field_values[fi] {
+                .Str { value: name } => field_names.push(name.clone()),
+                _ => { return war_status_body_fail() }
+            }
+        }
+        if !redacted.is_object() { return war_status_body_fail() }
+        let rows_value = match war_field(redacted, collection) {
+            .Some(v) => v,
+            .None => { return war_status_body_fail() }
+        }
+        let rows = match rows_value {
+            .List { items } => items,
+            _ => { return war_status_body_fail() }
+        }
+        // Validate every row even beyond the projected 100.
+        for ri in 0..rows.len() {
+            if !rows[ri].is_object() { return war_status_body_fail() }
+        }
+        let total = rows.len()
+        let projected: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let limit = std.num.min<u64>(total, WAR_PROJECTION_ROWS)
+        for ri in 0..limit {
+            let row = rows[ri]
+            let row_keys: buf<str> = std.buf.new<str>()
+            let row_values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for fi in 0..field_names.len() {
+                let field = field_names[fi]
+                match war_field(row, field) {
+                    .Some(value) => {
+                        if war_scalar_value(value) {
+                            ca_set_field(mut row_keys, mut row_values, field, value)
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            projected.push(.Object { keys: row_keys, values: row_values })
+        }
+        let out = ca_empty_object()
+        let out = ca_set(out, "total", war_num(total.to_f64()))
+        let out = ca_set(out, collection, .List { items: projected })
+        shaped = out
+    } else {
+        shaped = redacted
+    }
+    if war_json_length(shaped) > WAR_STATUS_MAX_BYTES.to_u64() { return war_status_body_fail() }
+    war_status_body_ok(shaped)
+}
+
+// ---------------------------------------------------------------------------
+// Value entry points
+
+pub fn war_constants_value() -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", war_str(WAR_ACTION))
+    let out = ca_set(out, "connectPath", war_str(WAR_CONNECT_PATH))
+    let out = ca_set(out, "accessInternalPath", war_str(WAR_ACCESS_INTERNAL_PATH))
+    let out = ca_set(out, "migratePath", war_str(WAR_MIGRATE_PATH))
+    let out = ca_set(out, "statusAgentPath", war_str(WAR_STATUS_AGENT_PATH))
+    let out = ca_set(out, "turnIdPattern", war_str(WAR_TURN_ID_PATTERN))
+    let out = ca_set(out, "capabilityPattern", war_str(WAR_CAPABILITY_PATTERN))
+    let out = ca_set(out, "actorIdPattern", war_str(WAR_ACTOR_ID_PATTERN))
+    let out = ca_set(out, "workspaceSlugPattern", war_str(WAR_WORKSPACE_SLUG_PATTERN))
+    let out = ca_set(out, "safeFieldPattern", war_str(WAR_SAFE_FIELD_PATTERN))
+    let out = ca_set(out, "workspaceIdPattern", war_str(WAR_WORKSPACE_ID_PATTERN))
+    let out = ca_set(out, "statusTimeoutMs", war_num(WAR_STATUS_TIMEOUT_MS))
+    let out = ca_set(out, "statusMaxBytes", war_num(WAR_STATUS_MAX_BYTES))
+    let out = ca_set(out, "projectionMaxBytes", war_num(WAR_PROJECTION_MAX_BYTES))
+    let out = ca_set(out, "projectionRows", war_num(WAR_PROJECTION_ROWS.to_f64()))
+    let out = ca_set(out, "catalogLimit", war_num(WAR_CATALOG_LIMIT.to_f64()))
+    let out = ca_set(out, "fieldsMin", war_num(WAR_FIELDS_MIN.to_f64()))
+    let out = ca_set(out, "fieldsMax", war_num(WAR_FIELDS_MAX.to_f64()))
+    let out = ca_set(out, "labelMax", war_num(WAR_LABEL_MAX.to_f64()))
+    let out = ca_set(out, "providerLabelMax", war_num(WAR_PROVIDER_LABEL_MAX.to_f64()))
+    let out = ca_set(out, "urlMax", war_num(WAR_URL_MAX.to_f64()))
+    let out = ca_set(out, "workspacePathMax", war_num(WAR_WORKSPACE_PATH_MAX.to_f64()))
+    ca_set(out, "statusPathMax", war_num(WAR_STATUS_PATH_MAX.to_f64()))
+}
+
+pub fn war_slack_environment_value() -> std.json.Value {
+    let fields: Vec<std.json.Value> = [
+        war_str("SLACK_BOT_TOKEN"),
+        war_str("SLACK_BOT_USER_ID"),
+        war_str("WORKSPACE_STATUS_ORIGIN"),
+        war_str("WORKSPACE_STATUS_PROVIDERS")
+    ]
+    let out = ca_empty_object()
+    ca_set(out, "fields", war_list_value(fields))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_access_root_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(war_constants_value()), mut out)
+}
+
+pub fn workspace_access_root_slack_environment_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(std.json.encode<std.json.Value>(war_slack_environment_value()), mut out)
+}
+
+pub fn workspace_access_root_providers_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let raw = match war_field(document, "raw") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_providers_value(raw)), mut out)
+}
+
+pub fn workspace_access_root_connections_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let raw = match war_field(document, "raw") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_connections_value(raw)), mut out)
+}
+
+pub fn workspace_access_root_resolve_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let lookup = match war_str_field(document, "lookup") { .Some(v) => v, .None => "" }
+    let connections = match war_field(document, "connections") { .Some(v) => v, .None => std.json.Value.Null }
+    let providers = match war_field(document, "providers") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_resolve_value(lookup, connections, providers)), mut out)
+}
+
+pub fn workspace_access_root_url_from_slack_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let text = match war_str_field(document, "text") { .Some(v) => v, .None => "" }
+    let catalog = match war_field(document, "catalog") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_slack_url_value(text, catalog)), mut out)
+}
+
+pub fn workspace_access_root_valid_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    if valid_workspace_access_key(key) { 1 } else { 0 }
+}
+
+pub fn workspace_access_root_status_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let connection = match war_field(document, "connection") { .Some(v) => v, .None => std.json.Value.Null }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    write_text(std.json.encode<std.json.Value>(war_status_plan_value(connection, key)), mut out)
+}
+
+pub fn workspace_access_root_status_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let parsed: WaRootStatusResponseIn = try { std.json.decode_bytes<WaRootStatusResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(war_status_response_value(parsed.ok, parsed.status)), mut out)
+}
+
+pub fn workspace_access_root_status_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let text = match war_str_field(document, "text") { .Some(v) => v, .None => "" }
+    let key = match war_str_field(document, "key") { .Some(v) => v, .None => "" }
+    let projection = match war_field(document, "projection") { .Some(v) => v, .None => std.json.Value.Null }
+    write_text(std.json.encode<std.json.Value>(war_status_body_value(text, key, projection)), mut out)
+}
+
+@export("workspace_access_root_constants")
+pub fn wasm_workspace_access_root_constants(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_constants_abi(input, mut out) }
+
+@export("workspace_access_root_slack_environment")
+pub fn wasm_workspace_access_root_slack_environment(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_slack_environment_abi(input, mut out) }
+
+@export("workspace_access_root_providers")
+pub fn wasm_workspace_access_root_providers(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_providers_abi(input, mut out) }
+
+@export("workspace_access_root_connections")
+pub fn wasm_workspace_access_root_connections(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_connections_abi(input, mut out) }
+
+@export("workspace_access_root_resolve")
+pub fn wasm_workspace_access_root_resolve(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_resolve_abi(input, mut out) }
+
+@export("workspace_access_root_url_from_slack")
+pub fn wasm_workspace_access_root_url_from_slack(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_url_from_slack_abi(input, mut out) }
+
+@export("workspace_access_root_valid_key")
+pub fn wasm_workspace_access_root_valid_key(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_access_root_valid_key_abi(input, mut out) == 1
+}
+
+@export("workspace_access_root_status_plan")
+pub fn wasm_workspace_access_root_status_plan(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_plan_abi(input, mut out) }
+
+@export("workspace_access_root_status_response")
+pub fn wasm_workspace_access_root_status_response(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_response_abi(input, mut out) }
+
+@export("workspace_access_root_status_body")
+pub fn wasm_workspace_access_root_status_body(input: [u8], mut out: [u8]) -> i32 { workspace_access_root_status_body_abi(input, mut out) }
