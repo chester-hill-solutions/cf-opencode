@@ -54,6 +54,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-readiness.ts` | Conversation readiness constants, source/restore failure plans, busy/changes/restart/fast-path/configure/start/proof/upgrade gates, provider settings/isolation/credential-sync plans and log projections |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-check-stream.ts` | Wasm export signatures for workspace-check stream framing decision methods |
+| `src/blood/api-github-review-runner.ts` | GitHub review runner constants, wake, process/config, currency, reserve, dispatch, finish, settlement and recovery decision methods |
+| `src/blood/wasm-github-review-runner.ts` | Wasm export signatures for GitHub review runner decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
@@ -219,6 +221,7 @@ listed decisions are resolved inside Blood.
 | `src/accounting-policy.ts` | `accounting_policy.blood` | OpenCode version guard, ordered config precedence, malformed-entry diagnostics and message text | runtime package pin, async client/server info gate |
 | `src/conversation/github-review-accounting.ts` | `github_review_accounting.blood` | provider config parsing, reserve/usage pricing, date and amount checks, acknowledgement matching and reserve outcome | fetch/Response orchestration and adapter class |
 | `src/conversation/github-review-journal.ts` | `github_review_journal.blood` (reusing `github_review_trigger.blood` `match_review`, `abi.blood` JSON/UTF helpers and `slack_forms.blood` JS number formatting; turn creation reuses `turns.blood` through the TS `newTurn` wrapper) | journal constants/defaults, scope equality and rule delivery ownership, receipt seeding with event field projection and explicit undefined markers, save revision strict gate, enqueue decision precedence (occurrence dedupe, paused vs match-reason skip, queue cap 25), skip receipt dedupe and 80-entry recent truncation, queue plan (runID/occurrence key, ordered pending entry/receipt/turn, beginTurn held flag, schedule signal), update plan (ownership error, ordered patch/receipt merge with turnID preservation, undefined clearing and running-transition descriptor), finish plan (ownership no-op, status→turn state mapping, reason inclusion/retention, unconfirmed marker, recent truncation/pending shift and report append descriptor), retire plan (unresolved gates, rule revision increment, ordered queued cancellations and reverse recent prepends), head/resolution/wake gates | storage/DO transactions and reads/writes, UUIDs, `turnDigest` SHA-256, clocks (`Date.now`), store begin/transition/append effects, scheduling, error class/throw mapping and orchestration |
+| `src/conversation/github-review-runner.ts` | `github_review_runner.blood` (reusing `github_review_accounting.blood` reserve cost, `github_review_journal.blood` scope equality, `conversation_admissions.blood` object helpers, `slack_forms.blood` number formatting and `abi.blood` helpers) | runner constants and skip reasons, wake reschedule boundary, process phase order (settle/dispatching uncertainty/continue), reserved-versus-configured nullish resolution and truthy config gate, rule/scope currency checks, reservation admit plan, admission reservation gate, reserve result retry/denied/granted precedence with denied reservation clearing, dispatch receipt and update patch field order, finish ownership no-op and unreported/usage uncertainty gate, settling patch/receipt with undefined reason, settlement finish validation and reported/skipped/blocked classification (six skip reasons plus `wrong-` prefix, finish-reason nullish fallback), reservation recovery/record/release decision gates | locks, journal/accounting reads and writes, report/provider/GitHub network I/O, clock reads (`Date.now`) and UTC date formatting, error-class/throw mapping and orchestration |
 | `src/settings-reservations.ts` | `settings_reservations.blood` | reservation input parsing, retirement keys, ledger/hold/retirement validation, prior/row/final reserve decisions and release retirement | storage transactions, list caps, Response mapping, settings normalization |
 | `src/provider-channel/protocol-messages.ts` | `provider_protocol.blood` | response item/message conversion, tool-call history validation and agent prompt history assembly | zod request schemas, provider protocol normalization and Responses |
 | `src/objective-context-message.ts` | `objective_context_message.blood` | delivery timeline validation and canonical mailbox SHA-256 digest | zod schemas, deadline/current-time gate and mailbox storage |
@@ -383,18 +386,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13040612 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d5706f387cdffb743d09050a9750462d1e3f3988fa6bba269f3b70f7629eea62)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=977 executed=7 passed=977 failed=0 skipped=0 refused=0 cached=970` (exit 0)
+- `bun run build:blood` — `built 13285956 bytes -> blood/backend/aboiteau_backend.wasm (sha256 68f53aef459629271879cb9bff0caf84cebac583e7920e227c03329962f91374)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1006 executed=8 passed=1006 failed=0 skipped=0 refused=0 cached=998` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 91.29 s (exit 0)
-- targeted worker suite (`bunx vitest run test/github-review-automation.test.ts`) — 1 file / 7 tests passed in 8.40 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.36 s (exit 0)
+- targeted GitHub review unit suites (`bun test tests/github-review-*.test.ts`) — 43 pass, 0 fail, 336 expect() calls, 5 files (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size unchanged at 4 existing files over 800 lines)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 149 domain modules, 253 `.blood` sources, 104 `*_tests.blood` suites,
-1439 `@export` wrappers, 977 Blood tests and 118,757 lines of Blood.
+Blood backend totals: 152 domain modules, 259 `.blood` sources, 107 `*_tests.blood` suites,
+1487 `@export` wrappers, 1006 Blood tests and 122,092 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2511,13 +2514,69 @@ wasm initialization. The next single-file candidate is
 mapping and saved-hook projection), alongside `src/conversation/startup-context.ts`
 and the remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (GitHub review runner decisions)
+
+A 46-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/github-review-runner.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+mocked journal/accounting/lock/scope/token/configuration/clock seams and a
+scripted report/recheck shim. Returned values, thrown error names/messages, the
+ordered effect log (journal head/get/update/finish/nextWake, accounting
+reserve/record/release, lock/scope/token/configuration, report/recheck, clock
+reads), and persisted journal state matched exactly (0 diffs) across missing
+and completed wakes, next-wake boundaries (done true/false, undefined, zero),
+missing finish settlement errors, dispatching uncertainty, missing/falsy/reserved
+configuration resolution and lazy configuration calls, disabled/null/mismatched
+rule and scope currency gates, report success/skip/wrong-prefix/blocked/
+unreported outcomes, admission success with existing/new reservations, rule
+changes inside the admit and dispatch locks, reserve retry/denied/granted and
+recheck reasons, settlement recovery retry/denied/granted with and without
+dispatch dates, record/release false gates, no-usage and blocked-with-usage
+reservations, finish head ownership no-op, and admission-then-uncertain flows.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `githubReviewRunnerConstants` | 3.556 us | `githubReviewRunnerWakeAfter` | 2.750 us |
+| `githubReviewRunnerProcessPhase` | 14.616 us | `githubReviewRunnerReservedConfig` | 13.879 us |
+| `githubReviewRunnerConfigGate` | 2.354 us | `githubReviewRunnerRuleCurrent` | 13.747 us |
+| `githubReviewRunnerScopeCurrent` | 14.433 us | `githubReviewRunnerAdmitPlan` | 12.404 us |
+| `githubReviewRunnerAdmissionGate` | 11.493 us | `githubReviewRunnerReservePlan` | 13.046 us |
+| `githubReviewRunnerMarkReceiptPlan` | 34.002 us | `githubReviewRunnerDispatchUpdatePlan` | 27.124 us |
+| `githubReviewRunnerFinishPlan` | 73.117 us | `githubReviewRunnerSettlePlan` | 17.475 us |
+| `githubReviewRunnerSettlementPlan` | 15.197 us | `githubReviewRunnerRecoveryPlan` | 5.643 us |
+
+Every runner decision stays below 0.074 ms per call with a populated
+reservation/source/outcome payload; review automation is a low-frequency
+opt-in path. Runner constants/skip reasons, wake reschedule, process phase
+order, reserved/config resolution and config truthiness gate, rule/scope
+currency checks, admit/admission/reserve/dispatch/finish/settle/settlement/
+recovery plans now live in `github_review_runner.blood`. TypeScript retains
+locks, journal/accounting reads and writes, report/provider/GitHub network
+I/O, clock reads (`Date.now`) and UTC date formatting, error-class/throw
+mapping and orchestration. Reused instead of duplicating:
+`github_review_accounting.blood` `github_review_reserve_cost_value`,
+`github_review_journal.blood` `github_review_journal_same_scope_value`,
+`conversation_admissions.blood` ordered-object helpers,
+`slack_forms.blood` JS number formatting and `abi.blood` JSON helpers;
+`encodeBloodUndefined` moved into `stored-json.ts` and the journal API now
+imports it instead of keeping a copy. The module adds no top-level wasm
+initialization. The next single-file candidate is
+`src/conversation/startup-context.ts` (startup-context intake/gates),
+alongside the remaining conversation maintenance and settings/usage route
+decisions (`github-review-automation.ts` and `webhook-settings.ts` are being
+handled in parallel waves).
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,040,612 bytes
-  (`sha256 d5706f387cdffb743d09050a9750462d1e3f3988fa6bba269f3b70f7629eea62`),
-  zero-import self-contained cdylib; the journal/collector modules add no top-level
-  initialization and load with the single instance. The committed wasm keeps
-  `typecheck`, `test` and deploys working without Blood installed.
+- `blood/backend/aboiteau_backend.wasm` — 13,285,956 bytes
+  (`sha256 68f53aef459629271879cb9bff0caf84cebac583e7920e227c03329962f91374`),
+  zero-import self-contained cdylib; the journal/runner/collector/stream modules
+  add no top-level initialization and load with the single instance. The
+  committed wasm keeps `typecheck`, `test` and deploys working without Blood
+  installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

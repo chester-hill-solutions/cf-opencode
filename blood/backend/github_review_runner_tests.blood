@@ -1,0 +1,330 @@
+namespace aboiteau.backend
+
+priv fn grr_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_review_runner_constants_abi(bytes, mut out) }
+    else if kind == "wake" { github_review_runner_wake_after_abi(bytes, mut out) }
+    else if kind == "phase" { github_review_runner_process_phase_abi(bytes, mut out) }
+    else if kind == "reserved" { github_review_runner_reserved_config_abi(bytes, mut out) }
+    else if kind == "configGate" { github_review_runner_config_gate_abi(bytes, mut out) }
+    else if kind == "ruleCurrent" { github_review_runner_rule_current_abi(bytes, mut out) }
+    else if kind == "scopeCurrent" { github_review_runner_scope_current_abi(bytes, mut out) }
+    else if kind == "admit" { github_review_runner_admit_plan_abi(bytes, mut out) }
+    else if kind == "admissionGate" { github_review_runner_admission_gate_abi(bytes, mut out) }
+    else if kind == "reserve" { github_review_runner_reserve_plan_abi(bytes, mut out) }
+    else if kind == "mark" { github_review_runner_mark_receipt_plan_abi(bytes, mut out) }
+    else if kind == "dispatch" { github_review_runner_dispatch_update_plan_abi(bytes, mut out) }
+    else if kind == "finish" { github_review_runner_finish_plan_abi(bytes, mut out) }
+    else if kind == "settle" { github_review_runner_settle_plan_abi(bytes, mut out) }
+    else if kind == "settlement" { github_review_runner_settlement_plan_abi(bytes, mut out) }
+    else if kind == "recovery" { github_review_runner_recovery_plan_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn grr_undef() -> str {
+    "{\"__aboiteauUndefined__\":true}"
+}
+
+priv fn grr_scope() -> str {
+    r#"{"profileID":"p1","bindingID":"b1","repository":"acme/widget"}"#
+}
+
+priv fn grr_config() -> str {
+    r#"{"model":"m","inputUSDPerMillion":1,"cachedInputUSDPerMillion":0.5,"outputUSDPerMillion":2}"#
+}
+
+priv fn grr_rule(enabled: str, rule_id: str, revision: str) -> str {
+    "{\"repository\":\"acme/widget\",\"repositoryID\":123,\"reviewer\":{\"kind\":\"user\",\"id\":77},\"baseBranch\":\"main\",\"labels\":[\"ready\"],\"ruleID\":${rule_id},\"revision\":${revision},\"enabled\":${enabled},\"task\":\"Review\",\"scope\":${grr_scope()}}"
+}
+
+priv fn grr_run(phase: str, rule: str) -> str {
+    "{\"runID\":\"run-1\",\"rule\":${rule},\"event\":{},\"receipt\":{\"turnID\":\"turn-1\"},\"phase\":\"${phase}\"}"
+}
+
+test "github_review_runner constants, wake boundaries and malformed refusals" {
+    assert grr_out("constants", "{}") == r#"{"retryMs":30000,"skipReasons":["superseded","base_changed","draft","closed","missing-labels","rule_or_scope_changed"]}"#
+    assert grr_out("wake", r#"{"done":true,"next":1000}"#) == r#"{"rescheduleAt":1000}"#
+    assert grr_out("wake", r#"{"done":false,"next":1000}"#) == r#"{"rescheduleAt":31000}"#
+    assert grr_out("wake", r#"{"done":false,"next":0}"#) == r#"{"rescheduleAt":30000}"#
+    assert grr_out("wake", r#"{"done":true,"next":0}"#) == r#"{"rescheduleAt":0}"#
+    assert grr_out("wake", r#"{"done":false,"next":1.5}"#) == r#"{"rescheduleAt":30001.5}"#
+    assert grr_out("wake", r#"{"done":false,"next":null}"#) == r#"{"rescheduleAt":null}"#
+    assert grr_out("wake", r#"{"done":true}"#) == r#"{"rescheduleAt":null}"#
+    assert grr_out("wake", "{\"done\":false,\"next\":${grr_undef()}}") == r#"{"rescheduleAt":null}"#
+    assert grr_out("wake", r#"{"done":false,"next":"1000"}"#) == "REFUSED:-2"
+    assert grr_out("wake", r#"{"next":1000}"#) == "REFUSED:-2"
+    assert grr_out("wake", "{") == "REFUSED:-2"
+    assert grr_out("wake", "[]") == "REFUSED:-2"
+    assert grr_out("phase", "{") == "REFUSED:-2"
+    assert grr_out("phase", "[]") == "REFUSED:-2"
+    assert grr_out("reserved", "null") == "REFUSED:-2"
+    assert grr_out("admissionGate", "[]") == "REFUSED:-2"
+}
+
+test "github_review_runner process phase and config resolution gates" {
+    let rule = grr_rule("true", r#""rule-1""#, "3")
+    assert grr_out("phase", "{\"run\":${grr_run("settling", rule)}}") == r#"{"action":"settle"}"#
+    assert grr_out("phase", "{\"run\":${grr_run("dispatching", rule)}}") == r#"{"action":"uncertain","reason":"dispatch_recovered"}"#
+    assert grr_out("phase", "{\"run\":${grr_run("queued", rule)}}") == r#"{"action":"continue"}"#
+    assert grr_out("phase", "{\"run\":${grr_run("reserving", rule)}}") == r#"{"action":"continue"}"#
+    assert grr_out("phase", r#"{"run":{"phase":7}}"#) == r#"{"action":"continue"}"#
+
+    let config = grr_config()
+    let with_reserved = "{\"run\":{\"reservation\":{\"config\":${config},\"costUSD\":1}}}"
+    assert grr_out("reserved", with_reserved) == "{\"present\":true,\"config\":${config}}"
+    assert grr_out("reserved", r#"{"run":{"reservation":{"config":null}}}"#) == r#"{"present":false,"config":null}"#
+    assert grr_out("reserved", "{\"run\":{\"reservation\":{\"config\":${grr_undef()}}}}") == r#"{"present":false,"config":null}"#
+    assert grr_out("reserved", r#"{"run":{"reservation":null}}"#) == r#"{"present":false,"config":null}"#
+    assert grr_out("reserved", r#"{"run":{}}"#) == r#"{"present":false,"config":null}"#
+    assert grr_out("reserved", r#"{"run":{"reservation":{"config":false}}}"#) == r#"{"present":true,"config":false}"#
+    assert grr_out("reserved", r#"{"run":{"reservation":{"config":0}}}"#) == r#"{"present":true,"config":0}"#
+    assert grr_out("reserved", r#"{"run":{"reservation":{"config":""}}}"#) == r#"{"present":true,"config":""}"#
+
+    assert grr_out("configGate", "{\"config\":${config}}") == "{\"action\":\"configured\",\"config\":${config}}"
+    assert grr_out("configGate", r#"{"config":null}"#) == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", r#"{"config":false}"#) == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", r#"{"config":0}"#) == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", r#"{"config":""}"#) == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", "{\"config\":${grr_undef()}}") == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", "{}") == r#"{"action":"blocked"}"#
+    assert grr_out("configGate", r#"{"config":[]}"#) == r#"{"action":"configured","config":[]}"#
+    assert grr_out("configGate", r#"{"config":{}}"#) == r#"{"action":"configured","config":{}}"#
+}
+
+test "github_review_runner rule and scope currency checks follow strict equality" {
+    let rule = grr_rule("true", r#""rule-1""#, "3")
+    let run = grr_run("queued", rule)
+    let input = "{\"rule\":${rule},\"run\":${run}}"
+    assert grr_out("ruleCurrent", input) == "true"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("false", r#""rule-1""#, "3")},\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("1", r#""rule-1""#, "3")},\"run\":${run}}") == "true"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("${grr_undef()}", r#""rule-1""#, "3")},\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":null,\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":{},\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("true", r#""other""#, "3")},\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("true", r#""rule-1""#, "4")},\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("true", r#""rule-1""#, "3.0")},\"run\":${run}}") == "true"
+    assert grr_out("ruleCurrent", "{\"rule\":${grr_rule("true", r#""rule-1""#, "null")},\"run\":${run}}") == "false"
+    let no_id = r#"{"enabled":true,"revision":3}"#
+    let run_no_id = "{\"rule\":${no_id}}"
+    assert grr_out("ruleCurrent", "{\"rule\":${no_id},\"run\":${run_no_id}}") == "true"
+    assert grr_out("ruleCurrent", r#"{"rule":{"enabled":true,"ruleID":"r"},"run":{"rule":{"ruleID":"r"}}}"#) == "true"
+    assert grr_out("ruleCurrent", "{\"rule\":[],\"run\":${run}}") == "false"
+    assert grr_out("ruleCurrent", "[]") == "REFUSED:-2"
+
+    let scope_input = "{\"scope\":${grr_scope()},\"run\":${run}}"
+    assert grr_out("scopeCurrent", scope_input) == "true"
+    assert grr_out("scopeCurrent", "{\"scope\":null,\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"scope\":${grr_undef()},\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"scope\":{\"profileID\":\"p1\",\"bindingID\":\"b1\",\"repository\":\"other\"},\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"scope\":{\"profileID\":\"p2\",\"bindingID\":\"b1\",\"repository\":\"acme/widget\"},\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"scope\":{\"profileID\":\"p1\",\"bindingID\":\"b2\",\"repository\":\"acme/widget\"},\"run\":${run}}") == "false"
+    assert grr_out("scopeCurrent", "{\"scope\":{\"profileID\":\"p1\",\"bindingID\":\"b1\",\"repository\":\"acme/widget\",\"extra\":1},\"run\":${run}}") == "true"
+    assert grr_out("scopeCurrent", r#"{"scope":{"profileID":"p1"},"run":{"rule":{"scope":{"profileID":"p1","bindingID":"b1"}}}}"#) == "false"
+    assert grr_out("scopeCurrent", r#"{"scope":{"a":1},"run":{"rule":{"scope":{"a":2}}}}"#) == "true"
+    assert grr_out("scopeCurrent", r#"{"scope":{},"run":{"rule":{}}}"#) == "false"
+    assert grr_out("scopeCurrent", r#"{"scope":{},"run":{"rule":{"scope":{}}}}"#) == "true"
+    assert grr_out("scopeCurrent", r#"{"scope":{},"run":{}}"#) == "false"
+}
+
+test "github_review_runner admit plan builds reservation and preserves existing runs" {
+    let config = grr_config()
+    let run = "{\"runID\":\"run-1\",\"rule\":{},\"phase\":\"queued\"}"
+    assert grr_out("admit", "{\"run\":${run},\"config\":${config}}") ==
+        r#"{"patch":{"phase":"reserving","reservation":{"config":{"model":"m","inputUSDPerMillion":1,"cachedInputUSDPerMillion":0.5,"outputUSDPerMillion":2},"costUSD":0.148192}}}"#
+    let existing = "{\"runID\":\"run-1\",\"reservation\":{\"config\":{\"model\":\"m\"},\"costUSD\":2,\"date\":\"2026-01-02\"},\"phase\":\"queued\"}"
+    assert grr_out("admit", "{\"run\":${existing},\"config\":${config}}") ==
+        r#"{"patch":{"phase":"reserving","reservation":{"config":{"model":"m"},"costUSD":2,"date":"2026-01-02"}}}"#
+    let null_reservation = "{\"run\":{\"runID\":\"run-1\",\"reservation\":null},\"config\":{\"inputUSDPerMillion\":0,\"outputUSDPerMillion\":0}}"
+    assert grr_out("admit", null_reservation) ==
+        r#"{"patch":{"phase":"reserving","reservation":{"config":{"inputUSDPerMillion":0,"outputUSDPerMillion":0},"costUSD":0}}}"#
+    let false_reservation = "{\"run\":{\"runID\":\"run-1\",\"reservation\":false},\"config\":${config}}"
+    assert grr_out("admit", false_reservation) == r#"{"patch":{"phase":"reserving","reservation":false}}"#
+    assert grr_out("admit", r#"{"run":null}"#) == "REFUSED:-2"
+    assert grr_out("admit", r#"{"run":{}}"#) ==
+        "{\"patch\":{\"phase\":\"reserving\",\"reservation\":{\"config\":${grr_undef()},\"costUSD\":0}}}"
+    assert grr_out("admit", "{\"run\":{\"reservation\":{\"config\":null}},\"config\":null}") ==
+        r#"{"patch":{"phase":"reserving","reservation":{"config":null}}}"#
+}
+
+test "github_review_runner admission gate and reserve plans map every result kind" {
+    let changed = r#"{"action":"changed","reason":"rule_or_scope_changed"}"#
+    assert grr_out("admissionGate", r#"{"active":null}"#) == changed
+    assert grr_out("admissionGate", "{}") == changed
+    assert grr_out("admissionGate", r#"{"active":false}"#) == changed
+    assert grr_out("admissionGate", r#"{"active":{}}"#) == changed
+    assert grr_out("admissionGate", r#"{"active":{"runID":"r","reservation":null}}"#) == changed
+    assert grr_out("admissionGate", "{\"active\":{\"runID\":\"r\",\"reservation\":${grr_undef()}}}") == changed
+    assert grr_out("admissionGate", r#"{"active":{"runID":"r","reservation":false}}"#) == changed
+    assert grr_out("admissionGate", r#"{"active":{"runID":"r","reservation":{"costUSD":1}}}"#) ==
+        r#"{"action":"reserve","runID":"r","costUSD":1}"#
+    assert grr_out("admissionGate", r#"{"active":{"runID":"r","reservation":{"costUSD":0}}}"#) ==
+        r#"{"action":"reserve","runID":"r","costUSD":0}"#
+    assert grr_out("admissionGate", r#"{"active":{"reservation":{"costUSD":1}}}"#) ==
+        "{\"action\":\"reserve\",\"runID\":${grr_undef()},\"costUSD\":1}"
+
+    let active = r#"{"runID":"run-1","reservation":{"config":{"model":"m"},"costUSD":1}}"#
+    assert grr_out("reserve", "{\"active\":${active},\"result\":{\"kind\":\"retry\"}}") ==
+        r#"{"action":"error","error":"GitHub review reservation acknowledgement unavailable"}"#
+    assert grr_out("reserve", "{\"active\":${active},\"result\":{\"kind\":\"denied\"}}") ==
+        "{\"action\":\"denied\",\"reason\":\"budget_denied\",\"patch\":{\"phase\":\"queued\",\"reservation\":${grr_undef()}}}"
+    assert grr_out("reserve", "{\"active\":${active},\"result\":{\"kind\":\"granted\",\"date\":\"2026-01-02\"}}") ==
+        r#"{"action":"granted","reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02"}}"#
+    assert grr_out("reserve", "{\"active\":${active},\"result\":{\"kind\":\"unexpected\",\"date\":\"2026-02-03\"}}") ==
+        r#"{"action":"granted","reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-02-03"}}"#
+    let dated_active = r#"{"runID":"run-1","reservation":{"config":{"model":"m"},"date":null,"costUSD":1}}"#
+    assert grr_out("reserve", "{\"active\":${dated_active},\"result\":{\"kind\":\"granted\",\"date\":\"2026-01-02\"}}") ==
+        r#"{"action":"granted","reservation":{"config":{"model":"m"},"date":"2026-01-02","costUSD":1}}"#
+    assert grr_out("reserve", "{\"active\":${active},\"result\":{\"kind\":\"granted\"}}") ==
+        "{\"action\":\"granted\",\"reservation\":{\"config\":{\"model\":\"m\"},\"costUSD\":1,\"date\":${grr_undef()}}}"
+    assert grr_out("reserve", r#"{"result":{"kind":"denied"}}"#) == "REFUSED:-2"
+    assert grr_out("reserve", "{\"active\":${active},\"result\":null}") == "REFUSED:-2"
+}
+
+test "github_review_runner dispatch receipt and update plans keep field order" {
+    let run = r#"{"runID":"run-1","rule":{}}"#
+    let reservation = r#"{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02"}"#
+    let source = r#"{"repository":"acme/widget","headSHA":"abc"}"#
+    assert grr_out("mark", "{\"run\":${run},\"reservation\":${reservation},\"source\":${source}}") ==
+        r#"{"patch":{"reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02"}},"receipt":{"reservation":{"id":"run-1","date":"2026-01-02"},"source":{"repository":"acme/widget","headSHA":"abc"}}}"#
+    assert grr_out("mark", r#"{"run":{"rule":{}},"reservation":{},"source":null}"#) ==
+        "{\"patch\":{\"reservation\":{}},\"receipt\":{\"reservation\":{\"id\":${grr_undef()},\"date\":${grr_undef()}},\"source\":null}}"
+    assert grr_out("mark", "{\"run\":${run},\"source\":${grr_undef()}}") ==
+        "{\"patch\":{\"reservation\":${grr_undef()}},\"receipt\":{\"reservation\":{\"id\":\"run-1\",\"date\":${grr_undef()}},\"source\":${grr_undef()}}}"
+    assert grr_out("mark", r#"{"run":[]}"#) == "REFUSED:-2"
+
+    let receipt = r#"{"reservation":{"id":"run-1","date":"2026-01-02"},"source":{"repository":"acme/widget"}}"#
+    assert grr_out("dispatch", "{\"reservation\":${reservation},\"receipt\":${receipt},\"today\":\"2026-01-03\"}") ==
+        r#"{"patch":{"phase":"dispatching","reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02","dispatchedDate":"2026-01-03"}},"receipt":{"reservation":{"id":"run-1","date":"2026-01-02"},"source":{"repository":"acme/widget"},"status":"running"}}"#
+    let existing = r#"{"config":{"model":"m"},"dispatchedDate":"old","costUSD":1}"#
+    let existing_receipt = r#"{"status":"old","reservation":{"id":"r"}}"#
+    assert grr_out("dispatch", "{\"reservation\":${existing},\"receipt\":${existing_receipt},\"today\":\"new\"}") ==
+        r#"{"patch":{"phase":"dispatching","reservation":{"config":{"model":"m"},"dispatchedDate":"new","costUSD":1}},"receipt":{"status":"running","reservation":{"id":"r"}}}"#
+    assert grr_out("dispatch", r#"{"today":"2026-01-03"}"#) ==
+        "{\"patch\":{\"phase\":\"dispatching\",\"reservation\":{\"dispatchedDate\":\"2026-01-03\"}},\"receipt\":{\"status\":\"running\"}}"
+    assert grr_out("dispatch", "[]") == "REFUSED:-2"
+}
+
+test "github_review_runner finish plan handles ownership, unreported uncertainty and settling" {
+    let run = r#"{"runID":"run-1","rule":{}}"#
+    assert grr_out("finish", "{\"current\":null,\"run\":${run},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"}}") ==
+        r#"{"action":"noop"}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-2\"},\"run\":${run},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"}}") ==
+        r#"{"action":"noop"}"#
+    assert grr_out("finish", "{\"current\":null,\"run\":{\"rule\":{}},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"}}") ==
+        "{\"action\":\"settling\",\"patch\":{\"phase\":\"settling\",\"finish\":{\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"},\"reason\":${grr_undef()}}},\"receipt\":{\"status\":\"settling\"}}"
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"},\"reason\":\"override\"}") ==
+        r#"{"action":"settling","patch":{"phase":"settling","finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":"override"}},"receipt":{"status":"settling"}}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\"},\"reason\":null}") ==
+        r#"{"action":"settling","patch":{"phase":"settling","finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":null}},"receipt":{"status":"settling"}}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"provider_unconfirmed\",\"usage\":null}}") ==
+        r#"{"action":"uncertain","reason":"provider_unconfirmed"}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\"}}") ==
+        r#"{"action":"uncertain","reason":"invalid_reply"}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"provider_not_contacted\"}}") ==
+        "{\"action\":\"settling\",\"patch\":{\"phase\":\"settling\",\"finish\":{\"outcome\":{\"kind\":\"unreported\",\"reason\":\"provider_not_contacted\"},\"reason\":${grr_undef()}}},\"receipt\":{\"status\":\"settling\"}}"
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":{\"prompt_tokens\":1}}}") ==
+        "{\"action\":\"settling\",\"patch\":{\"phase\":\"settling\",\"finish\":{\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":{\"prompt_tokens\":1}},\"reason\":${grr_undef()}}},\"receipt\":{\"status\":\"settling\"}}"
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":false}}") ==
+        r#"{"action":"uncertain","reason":"invalid_reply"}"#
+    assert grr_out("finish", "{\"current\":{\"runID\":\"run-1\"},\"run\":${run},\"outcome\":{\"kind\":\"reported\",\"usage\":null}}") ==
+        "{\"action\":\"settling\",\"patch\":{\"phase\":\"settling\",\"finish\":{\"outcome\":{\"kind\":\"reported\",\"usage\":null},\"reason\":${grr_undef()}}},\"receipt\":{\"status\":\"settling\"}}"
+    assert grr_out("finish", "{\"run\":[]}") == "REFUSED:-2"
+}
+
+test "github_review_runner settle plan validates finish, reports and skip reasons" {
+    assert grr_out("settle", "{}") == r#"{"action":"error","error":"GitHub review settlement has no stored result"}"#
+    assert grr_out("settle", r#"{"finish":null}"#) == r#"{"action":"error","error":"GitHub review settlement has no stored result"}"#
+    assert grr_out("settle", r#"{"finish":false}"#) == r#"{"action":"error","error":"GitHub review settlement has no stored result"}"#
+    assert grr_out("settle", "{\"finish\":${grr_undef()}}") == r#"{"action":"error","error":"GitHub review settlement has no stored result"}"#
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"reported","report":"Hello","usage":null}}}"#) ==
+        "{\"action\":\"settle\",\"outcome\":{\"kind\":\"reported\",\"report\":\"Hello\",\"usage\":null},\"status\":\"completed\",\"reason\":${grr_undef()},\"report\":\"Hello\"}"
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"reported"}}}"#) ==
+        "{\"action\":\"settle\",\"outcome\":{\"kind\":\"reported\"},\"status\":\"completed\",\"reason\":${grr_undef()},\"report\":${grr_undef()}}"
+    let outcome = r#"{"kind":"blocked","reason":"wrong-reviewer"}"#
+    assert grr_out("settle", "{\"finish\":{\"outcome\":${outcome}}}") ==
+        "{\"action\":\"settle\",\"outcome\":${outcome},\"status\":\"skipped\",\"reason\":\"wrong-reviewer\",\"report\":${grr_undef()}}"
+    let reasons = ["superseded","base_changed","draft","closed","missing-labels","rule_or_scope_changed"]
+    let i = 0
+    while i < reasons.len() {
+        let reason = reasons[i]
+        let input = "{\"finish\":{\"outcome\":{\"kind\":\"blocked\",\"reason\":\"${reason}\"}}}"
+        assert grr_out("settle", input).contains("\"status\":\"skipped\"")
+        i = i + 1
+    }
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"wrong-anything"}}}"#).contains("\"status\":\"skipped\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"provider_not_configured"}}}"#).contains("\"status\":\"blocked\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"unreported","reason":"provider_unconfirmed"}}}"#).contains("\"status\":\"blocked\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":"rule_or_scope_changed"}}"#).contains("\"status\":\"skipped\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":"provider_not_configured"}}"#).contains("\"status\":\"blocked\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":""}}"#).contains("\"status\":\"blocked\",\"reason\":\"\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"draft"},"reason":null}}"#).contains("\"status\":\"skipped\",\"reason\":\"draft\"")
+    assert grr_out("settle", r#"{"finish":{"outcome":{"kind":"blocked","reason":"DRAFT"}}}"#).contains("\"status\":\"blocked\"")
+    assert grr_out("settle", "[]") == "REFUSED:-2"
+}
+
+test "github_review_runner settlement plan classifies recovery and record gates" {
+    let outcome = r#"{"kind":"reported","usage":{"prompt_tokens":2,"completion_tokens":1},"reason":""}"#
+    assert grr_out("settlement", r#"{"reservation":null,"outcome":{}}"#) == r#"{"action":"done"}"#
+    assert grr_out("settlement", r#"{"outcome":{}}"#) == r#"{"action":"done"}"#
+    assert grr_out("settlement", r#"{"reservation":false,"outcome":{}}"#) == r#"{"action":"done"}"#
+
+    let no_date = r#"{"config":{"model":"m"},"costUSD":1}"#
+    let res = grr_out("settlement", "{\"reservation\":${no_date},\"outcome\":${outcome}}")
+    assert res.contains("\"action\":\"continue\"")
+    assert res.contains("\"needsRecovery\":true")
+    assert res.contains("\"needsRecord\":true")
+    assert res.contains("\"recordReady\":false")
+    assert res.contains("\"date\":${grr_undef()}")
+    assert res.contains("\"recordDate\":${grr_undef()}")
+    assert res.contains("\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}")
+
+    let empty_date = r#"{"config":{"model":"m"},"costUSD":1,"date":""}"#
+    let res2 = grr_out("settlement", "{\"reservation\":${empty_date},\"outcome\":${outcome}}")
+    assert res2.contains("\"needsRecovery\":true")
+    assert res2.contains("\"date\":\"\"")
+
+    let dated = r#"{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02","dispatchedDate":"2026-01-02"}"#
+    let res3 = grr_out("settlement", "{\"reservation\":${dated},\"outcome\":${outcome}}")
+    assert res3.contains("\"needsRecovery\":false")
+    assert res3.contains("\"needsRecord\":true")
+    assert res3.contains("\"recordReady\":true")
+    assert res3.contains("\"date\":\"2026-01-02\"")
+    assert res3.contains("\"recordDate\":\"2026-01-02\"")
+
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"blocked\",\"reason\":\"draft\",\"usage\":{\"prompt_tokens\":1}}}").contains("\"needsRecord\":false")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":null}}").contains("\"needsRecord\":false")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":false}}").contains("\"needsRecord\":false")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":0}}").contains("\"needsRecord\":false")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":[]}}").contains("\"needsRecord\":true")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"unreported\",\"reason\":\"invalid_reply\",\"usage\":{}}}").contains("\"needsRecord\":true")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"usage\":{}}}").contains("\"needsRecord\":true")
+    assert grr_out("settlement", "{\"reservation\":${dated},\"outcome\":{\"kind\":\"blocked\"}}").contains("\"needsRecord\":false")
+    let no_dispatch = r#"{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02","dispatchedDate":""}"#
+    assert grr_out("settlement", "{\"reservation\":${no_dispatch},\"outcome\":${outcome}}").contains("\"recordReady\":false")
+    assert grr_out("settlement", r#"{"reservation":[],"outcome":{}}"#).contains("\"action\":\"continue\"")
+    assert grr_out("settlement", r#"{"reservation":[],"outcome":{}}"#).contains("\"needsRecovery\":true")
+    assert grr_out("settlement", "[]") == "REFUSED:-2"
+}
+
+test "github_review_runner recovery plan handles retry, denial and granted dates" {
+    let reservation = r#"{"config":{"model":"m"},"costUSD":1}"#
+    assert grr_out("recovery", "{\"reservation\":${reservation},\"result\":{\"kind\":\"retry\"}}") == r#"{"action":"abort"}"#
+    assert grr_out("recovery", "{\"reservation\":${reservation},\"result\":{\"kind\":\"denied\"}}") == r#"{"action":"done"}"#
+    assert grr_out("recovery", "{\"reservation\":${reservation},\"result\":{\"kind\":\"granted\",\"date\":\"2026-01-02\"}}") ==
+        r#"{"action":"continue","date":"2026-01-02","patch":{"reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-01-02"}}}"#
+    let with_date = r#"{"config":{"model":"m"},"date":null,"costUSD":1}"#
+    assert grr_out("recovery", "{\"reservation\":${with_date},\"result\":{\"kind\":\"granted\",\"date\":\"2026-01-02\"}}") ==
+        r#"{"action":"continue","date":"2026-01-02","patch":{"reservation":{"config":{"model":"m"},"date":"2026-01-02","costUSD":1}}}"#
+    assert grr_out("recovery", "{\"reservation\":${reservation},\"result\":{\"kind\":\"unexpected\",\"date\":\"2026-02-03\"}}") ==
+        r#"{"action":"continue","date":"2026-02-03","patch":{"reservation":{"config":{"model":"m"},"costUSD":1,"date":"2026-02-03"}}}"#
+    assert grr_out("recovery", "{\"reservation\":${reservation},\"result\":{\"kind\":\"granted\"}}") ==
+        "{\"action\":\"continue\",\"date\":${grr_undef()},\"patch\":{\"reservation\":{\"config\":{\"model\":\"m\"},\"costUSD\":1,\"date\":${grr_undef()}}}}"
+    assert grr_out("recovery", "{\"result\":{\"kind\":\"granted\",\"date\":\"d\"}}") ==
+        r#"{"action":"continue","date":"d","patch":{"reservation":{"date":"d"}}}"#
+    assert grr_out("recovery", "[]") == "REFUSED:-2"
+}

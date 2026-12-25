@@ -9,6 +9,16 @@ function isUndefinedMarker(value: unknown): boolean {
   return keys.length === 1 && keys[0] === UNDEFINED_MARKER && record[UNDEFINED_MARKER] === true
 }
 
+/** Preserve own undefined values across the JSON boundary; Blood echoes the marker back. */
+export function encodeBloodUndefined(value: unknown): unknown {
+  if (value === undefined) return { [UNDEFINED_MARKER]: true }
+  if (Array.isArray(value)) return value.map(encodeBloodUndefined)
+  if (value === null || typeof value !== "object") return value
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) out[key] = encodeBloodUndefined(item)
+  return out
+}
+
 /** Restore explicit Blood undefined markers so optional keys stay present. */
 export function decodeBloodUndefined(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(decodeBloodUndefined)
