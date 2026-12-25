@@ -1,6 +1,6 @@
 import type { Env } from "./env"
-import { bearerAuthorized } from "./control-auth"
-import { CHECK_UUID, parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution } from "./workspace-check-dispatch"
+import { backend } from "./blood/backend"
+import { parseWorkspaceCheckCollectorClaimRequest, parseWorkspaceCheckExecution, WorkspaceCheckDispatchError } from "./workspace-check-dispatch"
 import { readWorkspaceCheckBytes } from "./conversation/workspace-checks"
 import {
   parseWorkspaceOfflineSetupReport, workspaceOfflineSetupReportSHA256,
@@ -12,48 +12,62 @@ import { forwardWorkspaceSetupReport } from "./workspace-setup-report-forward"
 
 export interface CheckCollectorOwner { conversationKey: string; collectorID: string; claimRequestID: string; imageID: string; claimedAt: number }
 export interface OfflineSetupCollectorConfig { collectorID: string; imageID: string; platform: "linux/amd64" | "linux/arm64" }
-const KEY = /^[A-Za-z0-9:.\\_-]{1,256}$/
-const IMAGE = /^sha256:[a-f0-9]{64}$/
-const setupReportPath = new RegExp(`^/api/check-collector/conversations/([^/]+)/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}$`)
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } })
-function validCollectorToken(env: Env): boolean {
-  const token = env.CHECK_COLLECTOR_TOKEN
-  return !!token && token.length >= 32 && !/[\s\x00-\x1f\x7f]/.test(token) && token !== env.API_TOKEN
+
+interface ReplyPlan { kind: string; status: number; body: string; allow: string; cacheControl: string }
+interface AccessPlan { action: string; reply: ReplyPlan; collectorID: string; imageID: string }
+interface RoutePlan { kind: string; reply: ReplyPlan; key: string; attemptID: string; operation: string; source: boolean }
+type ActorCall = (key: string, path: string, init?: RequestInit) => Promise<Response>
+type OwnerCall = (operation: string, body?: unknown) => Promise<Response>
+interface RouteContext { request: Request; access: AccessPlan; actor: ActorCall; ownerCall: OwnerCall }
+
+function reply(plan: ReplyPlan): Response {
+  if (plan.kind === "text") return new Response(plan.body, { status: plan.status, headers: plan.allow ? { allow: plan.allow } : {} })
+  return Response.json(JSON.parse(plan.body) as unknown, { status: plan.status, headers: { "cache-control": plan.cacheControl } })
 }
-function machineIdentityPin(value: string | undefined): string | undefined {
-  if (value !== undefined && !/^[a-f0-9]{64}$/.test(value)) throw new Error("Check collector is not configured")
-  return value
+
+function collectorEnv(env: Env) {
+  return {
+    collectorToken: env.CHECK_COLLECTOR_TOKEN,
+    apiToken: env.API_TOKEN,
+    mcpToken: env.MCP_TOKEN,
+    collectorID: env.CHECK_COLLECTOR_ID,
+    imageID: env.CHECK_RUNNER_IMAGE_ID,
+    setupImageID: env.CHECK_SETUP_IMAGE_ID,
+    timeoutText: env.CHECK_RUNNER_TIMEOUT_MS,
+    platform: env.CHECK_RUNNER_PLATFORM,
+    machineIdentity: env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256 === undefined ? undefined
+      : typeof env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256 === "string" ? env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256 : "",
+  }
 }
-function withMachineIdentity<T extends { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64" }>(config: T, identity: string | undefined) {
-  return identity === undefined ? config : { ...config, machineIdentitySHA256: identity }
-}
+
 export function checkCollectorConfig(env: Env): { collectorID: string; imageID: string; timeoutMs: number; platform: "linux/amd64" | "linux/arm64"; machineIdentitySHA256?: string } {
-  const timeoutMs = Number(env.CHECK_RUNNER_TIMEOUT_MS ?? "120000")
-  const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
-  const machineIdentitySHA256 = machineIdentityPin(env.CHECK_RUNNER_MACHINE_IDENTITY_SHA256)
-  if (!validCollectorToken(env) ||
-    !env.CHECK_COLLECTOR_ID || !CHECK_UUID.test(env.CHECK_COLLECTOR_ID) || !env.CHECK_RUNNER_IMAGE_ID || !IMAGE.test(env.CHECK_RUNNER_IMAGE_ID) ||
-    !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000 || (platform !== "linux/amd64" && platform !== "linux/arm64")) throw new Error("Check collector is not configured")
-  return withMachineIdentity({ collectorID: env.CHECK_COLLECTOR_ID, imageID: env.CHECK_RUNNER_IMAGE_ID, timeoutMs, platform }, machineIdentitySHA256)
+  const result = backend.workspaceCheckCollectorConfig(collectorEnv(env))
+  if (!result.ok || result.value === null) throw new Error(result.error)
+  return result.value
 }
 /** Offline setup reports use an independent image pin, but the collector identity and platform remain shared. */
 export function checkOfflineSetupCollectorConfig(env: Env): OfflineSetupCollectorConfig | undefined {
-  if (!validCollectorToken(env) || env.CHECK_COLLECTOR_TOKEN === env.MCP_TOKEN) return undefined
-  const { CHECK_COLLECTOR_ID: collectorID, CHECK_SETUP_IMAGE_ID: imageID } = env
-  const platform = env.CHECK_RUNNER_PLATFORM ?? "linux/amd64"
-  if (!collectorID || !CHECK_UUID.test(collectorID) || !imageID || !IMAGE.test(imageID) ||
-    (platform !== "linux/amd64" && platform !== "linux/arm64")) return undefined
-  return { collectorID, imageID, platform }
+  return backend.workspaceCheckCollectorOfflineConfig(collectorEnv(env)) ?? undefined
 }
 export function sameCheckCollectorOwner(left: CheckCollectorOwner, right: CheckCollectorOwner): boolean {
-  return left.conversationKey === right.conversationKey && left.collectorID === right.collectorID && left.claimRequestID === right.claimRequestID && left.imageID === right.imageID
+  return backend.workspaceCheckCollectorOwnerMatches({ left, right })
+}
+function ownerForBlood(value: unknown): unknown {
+  if (value === undefined) return { __aboiteauUndefined__: true }
+  if (value === null || typeof value !== "object") return value
+  if (Array.isArray(value)) return value
+  const out: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) out[key] = item === undefined ? { __aboiteauUndefined__: true } : item
+  return out
 }
 export function parseCheckCollectorOwner(value: unknown): CheckCollectorOwner {
-  const body = value as Record<string, unknown>
-  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 5 || typeof body.conversationKey !== "string" || !KEY.test(body.conversationKey) ||
-    !Number.isSafeInteger(body.claimedAt) || (body.claimedAt as number) < 0) throw new Error("Invalid collector owner")
-  const claim = parseWorkspaceCheckCollectorClaimRequest({ collectorID: body.collectorID, claimRequestID: body.claimRequestID, imageID: body.imageID })
-  return { conversationKey: body.conversationKey, ...claim, claimedAt: body.claimedAt as number }
+  const result = backend.workspaceCheckCollectorParseOwner(ownerForBlood(value))
+  if (!result.ok || result.value === null) {
+    if (result.code === "WorkspaceCheckDispatchError") throw new WorkspaceCheckDispatchError()
+    throw new Error(result.error)
+  }
+  return result.value
 }
 
 async function readSetupReport(request: Request): Promise<WorkspaceOfflineSetupReport | undefined> {
@@ -63,11 +77,6 @@ async function readSetupReport(request: Request): Promise<WorkspaceOfflineSetupR
   } catch { return undefined }
 }
 
-function sameSetupCollector(report: WorkspaceOfflineSetupReport, config: OfflineSetupCollectorConfig): boolean {
-  return report.collectorID === config.collectorID && report.receipt.request.imageID === config.imageID &&
-    report.receipt.platform === config.platform
-}
-
 async function forwardSetupReport(env: Env, key: string, report: WorkspaceOfflineSetupReport): Promise<Response> {
   return forwardWorkspaceSetupReport(env, key, {
     path: `/workspace/check-collector/${WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT}`, body: report,
@@ -75,114 +84,131 @@ async function forwardSetupReport(env: Env, key: string, report: WorkspaceOfflin
   })
 }
 
-function setupConversationKey(rawKey: string): string | undefined {
-  try {
-    const key = decodeURIComponent(rawKey)
-    return KEY.test(key) ? key : undefined
-  } catch { return undefined }
-}
-
 async function handleOfflineSetupReport(request: Request, env: Env, rawKey: string): Promise<Response> {
-  const token = env.CHECK_COLLECTOR_TOKEN
-  if (!token || !bearerAuthorized(request.headers.get("authorization") ?? "", token)) return json({ error: "unauthorized" }, 401)
-  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-  const config = checkOfflineSetupCollectorConfig(env)
-  if (!config) return json({ error: "offline setup reporting is not configured" }, 503)
-  const key = setupConversationKey(rawKey)
-  if (!key) return json({ error: "invalid conversation key" }, 400)
+  const plan = backend.workspaceCheckCollectorOfflinePlan({
+    env: collectorEnv(env),
+    authorization: request.headers.get("authorization") ?? "",
+    method: request.method,
+    rawKey,
+  })
+  if (plan.action === "reply") return reply(plan.reply)
   const report = await readSetupReport(request)
-  if (!report) return json({ error: "invalid offline setup report" }, 400)
-  if (!sameSetupCollector(report, config)) return json({ error: "offline setup collector configuration mismatch" }, 403)
-  try { return await forwardSetupReport(env, key, report) }
-  catch { return json({ error: "offline setup report is unavailable" }, 503) }
+  if (!report) {
+    return reply(backend.workspaceCheckCollectorOfflineReportPlan({
+      present: false, report: null, collectorID: plan.collectorID, imageID: plan.imageID, platform: plan.platform,
+    }).reply)
+  }
+  const gate = backend.workspaceCheckCollectorOfflineReportPlan({
+    present: true, report, collectorID: plan.collectorID, imageID: plan.imageID, platform: plan.platform,
+  })
+  if (gate.action === "reply") return reply(gate.reply)
+  try { return await forwardSetupReport(env, plan.key, report) }
+  catch { return reply(backend.workspaceCheckCollectorCatchReply({ kind: "offlineForward" })) }
 }
 
 /** Keep setup reporting separate from ordinary collector claims and global ownership. */
 export function handleCheckCollectorRequest(request: Request, env: Env, pathname: string): Promise<Response> {
-  const setupKey = setupReportPath.exec(pathname)?.[1]
-  return workspaceProjectSetupReportIngress(request, env, pathname) ?? (setupKey ? handleOfflineSetupReport(request, env, setupKey) : handleCheckCollector(request, env))
+  const route = backend.workspaceCheckCollectorRequestRoute({ pathname })
+  return workspaceProjectSetupReportIngress(request, env, pathname) ?? (route.kind === "offline" ? handleOfflineSetupReport(request, env, route.rawKey) : handleCheckCollector(request, env))
+}
+
+async function claimResponse(key: string, { request, access, actor, ownerCall }: RouteContext): Promise<Response> {
+  const body = parseWorkspaceCheckCollectorClaimRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readWorkspaceCheckBytes(request.body, 2048))))
+  const plan = backend.workspaceCheckCollectorClaimBodyPlan({
+    collectorID: body.collectorID, imageID: body.imageID,
+    configCollectorID: access.collectorID, configImageID: access.imageID,
+  })
+  if (plan.action === "reply") return reply(plan.reply)
+  const owner: CheckCollectorOwner = { ...body, conversationKey: key, claimedAt: Date.now() }
+  if (plan.action === "lookupOwner") {
+    const previous = await ownerCall("")
+    const previousGate = backend.workspaceCheckCollectorOwnerGate({ ok: previous.ok })
+    if (previousGate.action === "reply") return reply(previousGate.reply)
+    const stored = (await previous.json() as { owner: CheckCollectorOwner | null }).owner
+    const storedGate = backend.workspaceCheckCollectorClaimStoredOwnerGate({
+      key, collectorID: body.collectorID, claimRequestID: body.claimRequestID, imageID: body.imageID, stored,
+    })
+    if (storedGate.action === "reply") return reply(storedGate.reply)
+  }
+  const acquire = await ownerCall("/acquire", owner)
+  const acquireGate = backend.workspaceCheckCollectorAcquireGate({ ok: acquire.ok, status: acquire.status })
+  if (acquireGate.action === "reply") return reply(acquireGate.reply)
+  // An ambiguous actor response retains the global owner; never infer no execution.
+  const result = await actor(key, "/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+  if (!result.ok) return result
+  const ack = await result.json() as { claim: unknown }
+  const release = backend.workspaceCheckCollectorClaimReleaseAction({ ack })
+  if (release === "throw") throw new TypeError("collector acknowledgement is unavailable")
+  if (release === "release") await ownerCall("/release", owner)
+  return json(ack)
+}
+
+async function executeResponse(route: RoutePlan, { request, access, actor, ownerCall }: RouteContext): Promise<Response> {
+  const body = await readWorkspaceCheckBytes(request.body, 200_000)
+  const result = await actor(route.key, `/attempts/${route.attemptID}/${route.operation}`, { method: "POST", headers: { "content-type": "application/json" }, body: new Uint8Array(body) })
+  if (!result.ok) return result
+  const ack = await result.json() as { execution: unknown }
+  const execution = parseWorkspaceCheckExecution(ack.execution)
+  const plan = backend.workspaceCheckCollectorCompletionPlan({ attemptID: route.attemptID, collectorID: access.collectorID, execution })
+  if (plan.action === "reply") return reply(plan.reply)
+  if (plan.releaseRequired) {
+    const current = await ownerCall("")
+    const currentGate = backend.workspaceCheckCollectorReleaseGate({ ok: current.ok })
+    if (currentGate.action === "reply") return reply(currentGate.reply)
+    const owner = (await current.json() as { owner: CheckCollectorOwner | null }).owner
+    if (backend.workspaceCheckCollectorReleaseOwnerMatches({ key: route.key, execution, owner })) {
+      const released = await ownerCall("/release", owner)
+      const releaseGate = backend.workspaceCheckCollectorReleaseGate({ ok: released.ok })
+      if (releaseGate.action === "reply") return reply(releaseGate.reply)
+    }
+  }
+  return json({ execution })
+}
+
+async function routedResponse(route: RoutePlan, context: RouteContext): Promise<Response> {
+  if (route.kind === "reply") return reply(route.reply)
+  if (route.kind === "claim") return claimResponse(route.key, context)
+  if (route.kind === "read") return context.actor(route.key, `/attempts/${route.attemptID}/${route.operation}`)
+  return executeResponse(route, context)
 }
 
 /** Host-only HTTP authority: ordinary API authorization cannot reach actor completion. */
 export async function handleCheckCollector(request: Request, env: Env): Promise<Response> {
   try {
-    const config = checkCollectorConfig(env)
-    if (!bearerAuthorized(request.headers.get("authorization") ?? "", env.CHECK_COLLECTOR_TOKEN!)) return json({ error: "unauthorized" }, 401)
+    const access = backend.workspaceCheckCollectorAccessPlan({
+      env: collectorEnv(env),
+      authorization: request.headers.get("authorization") ?? "",
+    })
+    if (access.action === "reply") return reply(access.reply)
     const url = new URL(request.url), settings = legacySettings(env)
-    const actor = (key: string, path: string, init?: RequestInit) => {
+    const cursor = url.searchParams.get("cursor") ?? ""
+    const route = backend.workspaceCheckCollectorApiRoute({ pathname: url.pathname, method: request.method, cursor })
+    const actor: ActorCall = (key, path, init) => {
       const headers = new Headers(init?.headers); headers.set("x-conversation-key", key)
       return env.CONVERSATION.getByName(key).fetch(`https://conversation/workspace/check-collector${path}`, { ...init, headers })
     }
-    const ownerCall = (operation: string, body?: unknown) => settings.fetch(`https://settings/check-collector-owner${operation}`, {
+    const ownerCall: OwnerCall = (operation, body) => settings.fetch(`https://settings/check-collector-owner${operation}`, {
       method: body === undefined ? "GET" : "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
-    if (url.pathname === "/api/check-collector/pending") {
-      if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
-      const cursor = url.searchParams.get("cursor") ?? ""
-      if (cursor && !KEY.test(cursor)) return json({ error: "invalid cursor" }, 400)
-      const page = await settings.fetch(`https://settings/check-conversations?cursor=${encodeURIComponent(cursor)}`)
-      if (!page.ok) return json({ error: "check discovery unavailable" }, 503)
-      const { conversations, nextCursor } = await page.json() as { conversations: { key: string }[]; nextCursor: string | null }
-      const pending: unknown[] = []
-      for (const item of conversations) {
-        const result = await actor(item.key, "/pending")
-        // Do not silently hide an owned/queued actor if its state cannot be read.
-        if (!result.ok) return json({ error: "check discovery unavailable" }, 503)
-        pending.push(...(await result.json() as { pending: unknown[] }).pending)
-      }
-      const ownerResponse = await ownerCall("")
-      if (!ownerResponse.ok) return json({ error: "check owner unavailable" }, 503)
-      return json({ pending, nextCursor, owner: (await ownerResponse.json() as { owner: unknown }).owner })
+    const context: RouteContext = { request, access, actor, ownerCall }
+    if (route.kind !== "pending") return await routedResponse(route, context)
+    const page = await settings.fetch(`https://settings/check-conversations?cursor=${encodeURIComponent(cursor)}`)
+    const pageGate = backend.workspaceCheckCollectorDiscoveryGate({ ok: page.ok })
+    if (pageGate.action === "reply") return reply(pageGate.reply)
+    const { conversations, nextCursor } = await page.json() as { conversations: { key: string }[]; nextCursor: string | null }
+    const pending: unknown[] = []
+    for (const item of conversations) {
+      const result = await actor(item.key, "/pending")
+      // Do not silently hide an owned/queued actor if its state cannot be read.
+      const resultGate = backend.workspaceCheckCollectorDiscoveryGate({ ok: result.ok })
+      if (resultGate.action === "reply") return reply(resultGate.reply)
+      pending.push(...(await result.json() as { pending: unknown[] }).pending)
     }
-    const match = /^\/api\/check-collector\/conversations\/([^/]+)\/(claim|attempts\/([a-f0-9-]+)\/(source|freshness|complete|reconcile))$/.exec(url.pathname)
-    if (!match) return json({ error: "not found" }, 404)
-    let key: string
-    try { key = decodeURIComponent(match[1]!) } catch { return json({ error: "invalid conversation key" }, 400) }
-    if (!KEY.test(key)) return json({ error: "invalid conversation key" }, 400)
-    if (match[2] === "claim") {
-      if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-      const body = parseWorkspaceCheckCollectorClaimRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readWorkspaceCheckBytes(request.body, 2048))))
-      if (body.collectorID !== config.collectorID) return json({ error: "collector mismatch" }, 403)
-      const owner: CheckCollectorOwner = { ...body, conversationKey: key, claimedAt: Date.now() }
-      if (body.imageID !== config.imageID) {
-        const previous = await ownerCall("")
-        if (!previous.ok) return json({ error: "check owner unavailable" }, 503)
-        const stored = (await previous.json() as { owner: CheckCollectorOwner | null }).owner
-        if (!stored || !sameCheckCollectorOwner(stored, owner)) return json({ error: "collector mismatch" }, 403)
-      }
-      const acquire = await ownerCall("/acquire", owner)
-      if (!acquire.ok) return json({ error: "collector has an unresolved global owner", code: "CHECK_COLLECTOR_BUSY" }, acquire.status)
-      // An ambiguous actor response retains the global owner; never infer no execution.
-      const result = await actor(key, "/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
-      if (!result.ok) return result
-      const ack = await result.json() as { claim: unknown }
-      if (ack.claim === null) await ownerCall("/release", owner)
-      return json(ack)
-    }
-    const operation = match[4]!, attemptID = match[3]!
-    if (!CHECK_UUID.test(attemptID)) return json({ error: "invalid attempt" }, 400)
-    if (operation === "source" || operation === "freshness") {
-      if (request.method !== "GET") return new Response("method not allowed", { status: 405, headers: { allow: "GET" } })
-      return actor(key, `/attempts/${attemptID}/${operation}`)
-    }
-    if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } })
-    const body = await readWorkspaceCheckBytes(request.body, 200_000)
-    const result = await actor(key, `/attempts/${attemptID}/${operation}`, { method: "POST", headers: { "content-type": "application/json" }, body: new Uint8Array(body) })
-    if (!result.ok) return result
-    const ack = await result.json() as { execution: unknown }
-    const execution = parseWorkspaceCheckExecution(ack.execution)
-    if (execution.attempt?.attemptID !== attemptID || execution.attempt.collectorID !== config.collectorID) return json({ error: "collector acknowledgement unavailable" }, 503)
-    if (execution.receipt?.cleanupConfirmed || execution.cleanupReconciledAt !== null) {
-      const current = await ownerCall("")
-      if (!current.ok) return json({ error: "collector owner release is pending; retry the same completion" }, 503)
-      const owner = (await current.json() as { owner: CheckCollectorOwner | null }).owner
-      if (owner && owner.conversationKey === key && owner.collectorID === execution.attempt.collectorID && owner.claimRequestID === execution.attempt.claimRequestID) {
-        const released = await ownerCall("/release", owner)
-        if (!released.ok) return json({ error: "collector owner release is pending; retry the same completion" }, 503)
-      }
-    }
-    return json({ execution })
+    const ownerResponse = await ownerCall("")
+    const ownerGate = backend.workspaceCheckCollectorOwnerGate({ ok: ownerResponse.ok })
+    if (ownerGate.action === "reply") return reply(ownerGate.reply)
+    return json({ pending, nextCursor, owner: (await ownerResponse.json() as { owner: unknown }).owner })
   } catch {
-    return json({ error: "Check collector operation is unavailable or invalid." }, 503)
+    return reply(backend.workspaceCheckCollectorCatchReply({ kind: "operation" }))
   }
 }

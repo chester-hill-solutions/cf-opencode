@@ -35,6 +35,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
 | `src/blood/api-workspace-checks.ts` | Immutable workspace-check constants/keys, turn-owner and binding gates, public request and freshness plans, upload/stream/setup/embedded/export/route/error/review evidence decision methods |
+| `src/blood/api-workspace-check-collector.ts` | Workspace-check collector config/owner/route/gate/plan decision methods |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
@@ -47,6 +48,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
+| `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
 | `src/blood/api-reconciliation.ts` | Operator-reconciliation live/build/authority/review gates, observed-actual selection, draft base/body, same-review, apply/retirement/ack/clear plan and reply decision methods |
@@ -194,6 +196,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/slack-adapter.ts` | `slack_adapter.blood` (reusing `adapters_slack.blood`, `slack_command_format.blood`, `slack_images.blood`, `workspace_access.blood`, `work_progress.blood`, `turns.blood`, `delivery_controls.blood`, `backoff.blood`, `slack_forms.blood` and `repository_inspection.blood`) | event precheck/classification, mention stripping and command parsing; target/event routing, workspace-service/leave/setup-url plans, workspace/retention/secure-access/prompt assembly, access identity and workspace context; image selection/compatibility and refusal/queue/error/usage/session/turn/idle text; session reset patch and ownership detail; stop-notice gates/bodies, delivery actions, chunked/permission/final-reply bodies and Slack API retry/result decisions | Slack HTTP/Web API clients and network calls, Request/Response, store/storage/DO reads and writes, runtime/container/OpenCode/session I/O, clocks, hashing, error classes and orchestration |
 | `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
 | `src/conversation/workspace-check-dispatcher.ts` | `workspace_check_dispatcher.blood` | check notification text, usage sample/pin projection, unresolved classification, exported-request matching, prior execution/completion receipt gates, request ID formatting, dispatcher validation gates, route/error precedence, pending/status/notify/claim/complete/reconcile row and response plans | storage/DO and R2/checkpoint I/O, Request/Response assembly, timers/AbortController, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
+| `src/workspace-check-collector.ts` | `workspace_check_collector.blood` (reusing `workspace_check_dispatch.blood`, `workspace_check.blood`, `conversation_key.blood`, `control_auth.blood`, `backoff.blood`, `messages.blood` and `abi.blood` helpers) | collector/offline config validation (token length/whitespace/alias rules, collector/image/platform/timeout bounds and optional machine pin), owner equality and parser shape/claimedAt/claim-request validation with error precedence, offline and host API route/method/cursor/key/UUID precedence, ordered access/offline/claim/stored-owner/acquire/completion/release gates and exact reply envelopes | env field reads, `URL`/`URLSearchParams` extraction, byte/UTF-8/JSON body decoding, settings/actor owner HTTP calls, clocks (`Date.now`), error classes/throw mapping and `Response` construction/orchestration |
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
@@ -349,9 +352,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+- `bun run build:blood` — `built 11753081 bytes -> blood/backend/aboiteau_backend.wasm (sha256 26a5b1e1fa1fb5aa03ba44f1c523c6cd6c250030c11929f39747bd462b96467e)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=893 executed=7 passed=893 failed=0 skipped=0 refused=0 cached=886` (exit 0)
+- `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
+- targeted Worker suites — 2 files, 28 tests passed (`workspace-offline-setup-collector`, `workspace-check-dispatch`); targeted Bun suites — 9 files, 45 tests passed (workspace check CLI/docker/report/machine and offline setup/report/bootstrap); full `test:workers` deferred to parent integration
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 91.88 s (exit 0)
+- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
+- `bun run check:quality` — exit 0 (tenancy boundaries; lint ratchet 785 identities with 11 `workspace-check-collector` allowances retired; strict types 165 diagnostics; DRY 44/361 at 40 tokens and 29/262 at 50 tokens; telemetry; file size)
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
+- differential — archived `git archive HEAD` `src/workspace-check-collector.ts` against the Blood-backed wrapper: 41 handler scenarios (61 requests) plus 39 environment variants, 36 owner-pair comparisons and 24 owner-parse inputs, 0 mismatches
+- full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: <!-- totals updated after integrated build -->
+Blood backend totals: 142 domain modules, 239 `.blood` sources, 97 `*_tests.blood` suites, 1292 `@export` wrappers, 893 Blood tests and 107,832 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2237,9 +2250,70 @@ operator paths. The next single-file candidate is
 alongside the remaining conversation maintenance and settings/usage route
 decisions).
 
+### Wave added on 2026-12-25 (workspace-check collector decisions)
+
+A 41-scenario / 61-request differential run compared the archived `git archive
+HEAD` `src/workspace-check-collector.ts` with the Blood-backed wrapper in the
+same Bun process using mocked settings/actor/owner HTTP seams, deterministic
+owner state and a fixed clock. Response status, headers (`content-type`,
+`cache-control`, `allow`), bodies, thrown errors and effect traces (settings
+registry/owner calls, actor fetch order/methods/bodies, owner state and
+clock-fixed claimedAt) matched exactly across config/auth/route precedence,
+pending discovery page/actor/owner failures, claim collector/image-owner/
+acquire/actor/release/ack paths, completion/reconcile acknowledgement, cleanup
+release and offline setup report/forwarding branches. The pure-function matrix
+compared 39 environment variants, 36 owner-pair comparisons and 24 owner-parse
+inputs; one serialization-boundary difference found during the run
+(`parseCheckCollectorOwner` with own keys whose values are `undefined`) was
+fixed with an explicit undefined marker before the Blood parse, and the rerun
+matched exactly. The module reuses `workspace_check_dispatch.blood`
+(claim-request field validation), `workspace_check.blood` (UUID/image/digest/
+conversation-key patterns), `conversation_key.blood` (`safe_decode_text`),
+`control_auth.blood` (`bearer_authorized`), `backoff.blood`
+(`parse_number`), `messages.blood` (`json_property`) and `abi.blood`
+helpers; TypeScript keeps env field reads, `URL`/`URLSearchParams` extraction,
+byte/UTF-8/JSON body decoding, settings/actor owner HTTP calls, clocks
+(`Date.now`), error classes/throws and `Response` construction.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 3,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `config` | 5.431 us | `catchReply` | 1.097 us |
+| `offlineConfig` | 3.418 us | `discoveryGate` | 1.071 us |
+| `ownerMatches` | 4.269 us | `ownerGate` | 1.065 us |
+| `parseOwner` | 3.198 us | `acquireGate` | 1.317 us |
+| `requestRoute` | 1.079 us | `claimBodyPlan` | 1.572 us |
+| `apiRoute` | 2.204 us | `storedOwnerGate` | 3.739 us |
+| `accessPlan` | 4.606 us | `releaseAction` | 1.134 us |
+| `offlinePlan` | 4.603 us | `completionPlan` | 3.997 us |
+| `offlineReportPlan` | 4.132 us | `releaseGate` | 1.080 us |
+| | | `releaseOwnerMatches` | 4.228 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `checkCollectorConfig` | 0.301 us | 3.784 us | 12.56x |
+| `checkOfflineSetupCollectorConfig` | 0.158 us | 3.088 us | 19.54x |
+| `sameCheckCollectorOwner` | 0.077 us | 3.930 us | 51.06x |
+| `parseCheckCollectorOwner` | 2.632 us | 2.916 us | 1.11x |
+
+All collector decisions stay below 0.006 ms per call; these are low-frequency
+host/admin paths. The next single-file candidate is
+`src/conversation/webhook-settings.ts` (owner/hook validation, event/field
+mapping and saved-hook projection), alongside the in-flight
+`src/conversation/images.ts` and `src/workspace-source-checkpoint.ts` waves.
+
 ### Startup and footprint
 
-<!-- startup/footprint updated after integrated build -->
+- `blood/backend/aboiteau_backend.wasm` — 11,753,081 bytes
+  (`sha256 26a5b1e1fa1fb5aa03ba44f1c523c6cd6c250030c11929f39747bd462b96467e`),
+  zero-import self-contained cdylib; the collector module adds no top-level
+  initialization and loads with the single instance. The committed wasm keeps
+  `typecheck`, `test` and deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
