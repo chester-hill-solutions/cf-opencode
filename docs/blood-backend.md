@@ -42,7 +42,9 @@ messages) live in `blood/backend/`.
 | `src/blood/api-message-pipeline.ts` | HTTP message-pipeline intake/validation, maintenance gate order, delivery branch/settlement, duplicate/queue/admit/replay decisions, dispatch/session-failure effect plans, turn-record creation and accepted/refused/duplicate/unknown response projections |
 | `src/blood/wasm-message-pipeline.ts` | Wasm export signatures for message-pipeline decision methods |
 | `src/blood/api-checkpoints.ts` | Checkpoint prefix/part-key/request plans, quiescence/crypto/decrypt gates, latest manifest/recorded/legacy selection and missing-error plans, split manifest/object/stream validation, prune plans, upload mode/metadata/head gates, require-part/legacy/state/workspace response gates, publication manifest/patch, retry/capture effect plans and telemetry/timing decision methods |
+| `src/blood/api-readiness.ts` | Conversation readiness constants, source/restore failure plans, busy/changes/restart/fast-path/configure/start/proof/upgrade gates, provider settings/isolation/credential-sync plans and log projections |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
+| `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
@@ -218,6 +220,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-sync.ts` | `workspace_sync.blood` | route/method decisions, stored status selection and bindingID scoping, mode input validation and response envelopes, manual/automatic eligibility/busy/warm gates, outcome/record/syncedAt selection, arm/schedule/cancel and control-request plans, exact error strings | storage reads/writes, locks, clocks, token retrieval, GitHub/public head fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel and `Response` construction |
 | `src/conversation/turn-replies.ts`, `src/work-run-transfer.ts` | `turn_replies.blood` | queue entry projection and receipt fragments, replay/conflict/expired and refused response plans, queue refusal/acceptance bodies and statuses (duplicate/queuePosition), cancel response plans, output availability/replay classification, completion/settlement/retry ownership, decoded-id validation, passive route target classification, transfer-source eligibility and `workRunTransferReplyFits` | Request/Response/header glue, URL decode/JSON parse, store/usage/work-order reads, `sha256Hex` hashing, `publicTurn`/`turnProgress`/`turnAttention`/`settlementStatus`/`turnRetryStatus` calls, branch receipt/turn-list and replay/work-order orchestration |
 | `src/conversation/message-pipeline.ts` | `message_pipeline.blood` (reusing `work_order.blood`, `turn_model.blood`, `native_check_grants.blood`, `turns.blood`, `turn_replies.blood` and `conversation_admissions.blood` helpers) | message intake/classification (JS-trimmed text, empty/non-string refusal, nullish delivery default and replaceQueue/steer gates, work-order parse/prompt assembly, model/revision gates, idempotency-key regex with JS string coercion, replay key requirement and native-check grant admission availability/writer/shape order), ordered maintenance gates, steer/interrupt branch and idempotency-topic decisions, key settlement release/mark order, duplicate/queue/admit/claim/replay ordering, dispatch and session-failure ordered effect descriptors, budget-refusal and unknown-dispatch plans, turn-record creation/exclusion marker, and exact accepted/refused/duplicate/delivery/unknown response field order | Request/Response construction, store/storage/DO reads and writes, budget/session/delivery-control/OpenCode/Slack I/O, clocks, UUIDs, SHA-256 `turnDigest`, error classes/throw mapping and orchestration |
+| `src/conversation/readiness.ts` | `readiness.blood` (reusing `conversation_admissions.blood` JSON/bool helpers and `objective_evidence.blood` JavaScript-order sorting) | constants/timeouts, workspace restore query, source-restore transport/failure classification and ordered log/detail/clear plans, restore failure/success log plans, account renewal/refresh boundaries, provider settings spread/isolation/revision and onboarding credential-filter/create plans, configuration/broker/isolation gates, container-start proof/evented-persistence/unexpected-repository/receipt-order decisions, prepare-container and upgrade image/quiescence/transaction gates, busy/phase/reservation/onboarding classification, changes internet/version/observe rules, identity and container-bound gates, settings-restart early-return/defer/restart/error order, fast-path gate, configure plan/body spread order, provider-sync setup/after-start ordering, restore fetch/branch/fingerprint-clear, seed body/decrypt/failure plans, settings-version patch and container-ready log projections | DO storage/transactions and state store, container control HTTP, OpenCode and workspace network I/O, archive crypto/decryption, clocks (`Date.now`), error classes/throws (`AccountingPolicyError`, `WorkspaceRepositoryConflictError`, `RuntimeUpgradeError`, `SourceCheckpointReadError` mapping), logging side effects and async orchestration |
 | `src/conversation/turn-retry.ts` | `turn_retry.blood` | active same-turn retry selection, resume/backoff/baseline decisions, retry eligibility gates (retryable failure, turnID present, cancellation ownership), schedule plans (attempt limit/exhausted suffix, after-message selection, attempt increment, reason, nextAttemptAt backoff, patch/job/counter/event/log fields), delivery prompt plans (missing session skip, prompt text, reservation metadata input) and success/failure patch plans (promptedAt, promptFailures, slow retry, attempt-limit error event) | store patches/getTurn lookup, runtime `withClient`/session prompt/startup metadata, delivery count/event, `jobs.schedule`, `logEvent`, clocks (`Date.now`), error message extraction/truncation and orchestration |
 | `src/conversation/turn-observation.ts` | `conversation_turn_observation.blood` (distinct from `src/turn-observation.ts` / `turn_observation.blood`) | active observation turn selection (phase/turnID/sessionID/turn state and session), fresh tool-activity predicate and observation-age cutoff extension, provider-outcome expectation (closedTurn, dispatched reservation, observed phases), payload staleness/fence/skip precedence, busy and resume-dispatched decisions, stale/settlement/timeout plans (duration log fields, running patch or idle advance, timeout report/count/log, pause message, finish failure), settled-outcome and pump/run-error branches, pending-retry backoff and streaming/settings poll cadence plans with settings fallback, and stop-observation current/requested/observedStop/settled projection | store/storage reads and writes, runtime upgrades/scheduler fences, admissions/runtime pump and deferred-stop calls, timers and clocks (`Date.now`), `logEvent`, counters, missing-session settlement and orchestration |
 | `src/conversation/budget-reservations.ts` | `budget_reservations.blood` | acquire already-dispatched projection, reserve request payload, 429 finite amount normalization and denial message/field ordering, 409 legacy/retired clear decision and error fallback, non-OK/unreadable messages, success reference validation (ok, reservation ID, YYYY-MM-DD grammar), save result and granted projection; dispatch date check and observation plan (poll offset, payload/reason/session); release date/ownership check, request payload, non-OK/unreadable skip and retirement response validation/clear decision | store/storage reads and writes, Settings fetch, `crypto.randomUUID`, clocks (`Date.now`), error message extraction, `WorkspaceRevisionBlocked` rethrow, `mutateConversation` and orchestration |
@@ -299,13 +302,14 @@ transports. Relative to the open tickets:
   validation/intent/result/registration decisions, workspace-check dispatcher
   notification/usage/receipt/notify/claim/complete/reconcile decisions,
   message-pipeline intake/maintenance/delivery/queue/admit/replay/dispatch
-  decisions and checkpoint archive/publication/retry/capture decisions now run
-  in Blood alongside accounting and reservations; `recovery-actions` is already
-  covered by `recovery_actions.blood`. The next high-value ticket-aligned
-  candidates are `src/conversation/slack-adapter.ts`,
-  `src/conversation/automations.ts` and `src/conversation/source-checkpoint.ts`
-  alongside the remaining conversation maintenance and settings/usage route
-  decisions.
+  decisions, checkpoint archive/publication/retry/capture decisions and
+  conversation readiness restore/configure/start/provider-sync decisions now
+  run in Blood alongside accounting and reservations; `recovery-actions` is
+  already covered by `recovery_actions.blood`. The next high-value ticket-aligned
+  candidates are `src/conversation/slack-adapter.ts` and
+  `src/conversation/startup-context.ts` alongside the remaining conversation
+  maintenance and settings/usage route decisions (`automations.ts` and
+  `source-checkpoint.ts` are being handled in parallel waves).
 
 ## Build and test
 
@@ -329,11 +333,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
+Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+- `PATH="$HOME/.blood/bin:$PATH" bun run build:blood` — `built 10686046 bytes -> blood/backend/aboiteau_backend.wasm (sha256 a0ccd2eed1ba3adad2049bc708a2034ddb16359b3efab9f6db99a04e2c840f20)` (exit 0)
+- `PATH="$HOME/.blood/bin:$PATH" bun run test:blood` — `ok listed=0 picked=854 executed=6 passed=854 failed=0 skipped=0 refused=0 cached=848` (exit 0)
+- `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 94.25 s (exit 0)
+- targeted worker suites (`bunx vitest run test/settings-restart.test.ts test/provider-broker.test.ts test/workspace-repository.test.ts test/workspace-egress.test.ts test/container-image.test.ts test/provider-sync.test.ts test/tenancy-seed.test.ts`) — 7 files / 88 tests passed in 17.32 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet tightened by removing four stale `readiness.ts` complexity/max-depth/max-lines allowances with no new debt, strict types, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 
-Blood backend totals: <!-- totals updated after integrated build -->
+Blood backend totals: 136 domain modules, 229 `.blood` sources, 92 `*_tests.blood` suites,
+1,149 `@export` wrappers, 854 Blood tests and 99,512 lines of Blood.
 ## Performance
 
 Measured on 2026-12-22 with Bun 1.4.4 on macOS arm64 (Apple silicon),
@@ -1883,9 +1896,104 @@ microseconds per call):
 
 | Operation | Blood via wasm |
 | --- | ---: |
+### Wave added on 2026-12-24 (conversation readiness decisions)
+
+An 89-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/readiness.ts` with the Blood-backed wrapper in the same Bun
+process using mocked Durable Object storage/transactions, state store,
+container control and OpenCode ports, provider/Settings handles, upgrade and
+checkpoint seams, and a deterministic advancing clock. Returned ports, settings,
+values, thrown error names/messages/codes/details, log envelopes (timestamps
+normalized), store/storage/control/provider traces, state snapshots and
+clock-call counts matched exactly across identity/upgrade/no-container gates,
+cold success and configure body spread order (full/bound/binding-only), source
+restore success/conflict/unavailable/invalid-proof/timeout/abort and checkpoint
+read errors, workspace/state restore failures and timings, seed plaintext/
+encrypted/failed branches, settings restart early-return/defer/restart/failure
+paths, fast-path/repository/busy conditions, configuration/broker/isolation
+failures, broker-account renew/refresh/revision paths, start failure and proof
+precedence (unexpected repository, accounting/generation, evented persistence
+log fields, receipt acknowledgement/conflict), provider onboarding credential
+copy/skip/failure and agent provider sync gates, and upgrade pending restore
+image/quiescence/transaction failures and success. The module reuses
+`conversation_admissions.blood` JSON/bool helpers and `objective_evidence.blood`
+JavaScript-order sorting rather than duplicating those rules;
+`readiness.blood` owns only readiness-specific decisions. Storage/DO
+reads/writes/transactions, container control HTTP, OpenCode/workspace I/O,
+archive crypto/hashing, clocks (`Date.now`), error classes/throws, logging side
+effects and orchestration stay in TypeScript; the wrapper was split into small
+helpers to remove all stale complexity/max-depth/max-lines allowances.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `readinessConstants` | 0.613 us |
+| `readinessWorkspaceRestoreQuery` | 1.220 us |
+| `readinessSourceRestoreTransportCode` | 0.866 us |
+| `readinessSourceRestoreFailureDetail` | 1.979 us |
+| `readinessSourceCheckpointFailureCode` | 0.780 us |
+| `readinessSourceFailurePlan` | 3.367 us |
+| `readinessSourceReconcileResultPlan` | 7.550 us |
+| `readinessRestoreFailurePlan` | 1.807 us |
+| `readinessRestoreSuccessLog` | 2.298 us |
+| `readinessAccountRenewPlan` | 1.451 us |
+| `readinessAccountRefreshGate` | 0.752 us |
+| `readinessAccountRefreshResult` | 1.758 us |
+| `readinessProviderSettingsPlan` | 4.649 us |
+| `readinessProviderContainerGate` | 0.930 us |
+| `readinessIsolatedSettingsGate` | 0.829 us |
+| `readinessIsolatedSettingsResult` | 5.412 us |
+| `readinessConfigurationGate` | 1.217 us |
+| `readinessConfigurationBrokerGate` | 0.731 us |
+| `readinessIsolationGate` | 0.809 us |
+| `readinessProviderSyncPlan` | 0.924 us |
+| `readinessProviderSyncSettingsGate` | 0.721 us |
+| `readinessProviderSyncRevisionGate` | 1.094 us |
+| `readinessProviderSyncFailure` | 0.437 us |
+| `readinessProviderSetupFailure` | 0.437 us |
+| `readinessProviderSetupSourceGate` | 1.070 us |
+| `readinessProviderSetupCreatePlan` | 5.204 us |
+| `readinessPrepareContainerGate` | 1.186 us |
+| `readinessPrepareImageGate` | 1.211 us |
+| `readinessBusy` | 1.392 us |
+| `readinessChangesPlan` | 3.183 us |
+| `readinessIdentityGate` | 1.301 us |
+| `readinessContainerBoundGate` | 1.018 us |
+| `readinessSettingsRestartPlan` | 1.837 us |
+| `readinessSettingsRestartError` | 0.683 us |
+| `readinessFastPathGate` | 1.599 us |
+| `readinessRunningInternetGate` | 0.731 us |
+| `readinessConfigurePlan` | 1.996 us |
+| `readinessConfigureBody` | 3.179 us |
+| `readinessStartFailurePlan` | 0.894 us |
+| `readinessContainerStartError` | 0.682 us |
+| `readinessStartProofPlan` | 4.543 us |
+| `readinessUpgradeImageGate` | 1.226 us |
+| `readinessUpgradeQuiescenceGate` | 1.349 us |
+| `readinessUpgradeTransactionPlan` | 1.680 us |
+| `readinessProviderSyncSetup` | 1.613 us |
+| `readinessProviderSyncAfterStart` | 1.465 us |
+| `readinessRestoreFetchPlan` | 3.079 us |
+| `readinessRestoreBranchPlan` | 2.994 us |
+| `readinessSeedBodyPlan` | 1.262 us |
+| `readinessSeedFailurePlan` | 1.336 us |
+| `readinessSettingsVersionPatch` | 1.372 us |
+| `readinessContainerReadyLog` | 2.714 us |
+
+All measured readiness decisions are sub-8 us; the JSON-boundary costs are
+bounded to the single object crossing per call. Startup and footprint remain
+unchanged apart from the module's added wasm bytes and exports.
+
 ### Startup and footprint
 
-<!-- startup/footprint updated after integrated build -->
+- Committed wasm: `blood/backend/aboiteau_backend.wasm` is **10,686,046 bytes**, sha256
+  `a0ccd2eed1ba3adad2049bc708a2034ddb16359b3efab9f6db99a04e2c840f20`, zero
+  imports. Cold Bun 1.4.4 load on macOS arm64 (compile + instantiate) is about
+  99 ms (93 ms compile, 5.5 ms instantiate); the Worker host receives a
+  precompiled module, so runtime startup is the module-init instantiate/ctors
+  step only.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
