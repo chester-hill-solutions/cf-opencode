@@ -548,7 +548,9 @@ priv fn img_canary_doc(document: std.json.Value) -> bool {
     img_canary_match(canary_key, key)
 }
 
-priv fn img_is_broker_turn(key: Option<str>) -> bool {
+/// Private brokered-job conversation keys share the agent prefix plus the
+/// broker marker; reused by startup-context network classification.
+pub fn broker_turn_key(key: Option<str>) -> bool {
     let text = match key {
         .Some(value) => value,
         .None => { return false }
@@ -716,7 +718,7 @@ pub fn images_snapshot_resume_abi(input: [u8], mut out: [u8]) -> i32 {
         return write_text("{\"ok\":true}", mut out)
     }
     let key = img_string_field(document, "key")
-    if img_is_broker_turn(key) {
+    if broker_turn_key(key) {
         write_text("{\"ok\":false,\"error\":${img_str_json(IMG_SNAPSHOT_BROKER_ERROR)}}", mut out)
     } else {
         write_text("{\"ok\":true}", mut out)
@@ -726,7 +728,7 @@ pub fn images_snapshot_resume_abi(input: [u8], mut out: [u8]) -> i32 {
 pub fn images_broker_turn_abi(input: [u8], mut out: [u8]) -> i32 {
     let document = match img_input(input) { .Some(v) => v, .None => { return -2 } }
     let key = img_string_field(document, "key")
-    write_text("{\"broker\":${img_bool_json(img_is_broker_turn(key))}}", mut out)
+    write_text("{\"broker\":${img_bool_json(broker_turn_key(key))}}", mut out)
 }
 
 pub fn images_prepare_stored_abi(input: [u8], mut out: [u8]) -> i32 {

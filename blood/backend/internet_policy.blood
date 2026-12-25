@@ -365,22 +365,33 @@ pub fn wasm_allows_internet_host(input: [u8], hostname: [u8]) -> bool {
     allows_internet_host(document, host_text)
 }
 
-/// Export: settings JSON {internetBounds?, internet?} -> policy list JSON,
-/// or -2 when either stored policy is invalid.
-@export("internet_policy")
-pub fn wasm_internet_policy(input: [u8], mut out: [u8]) -> i32 {
-    let document = match read_json(input) { .Some(v) => v, .None => { return -3 } }
+/// Settings policy list: parse internetBounds then internet, keeping every
+/// stored restriction and skipping explicit "on". None when either present
+/// policy is invalid.
+pub fn internet_policies_from_settings_value(document: std.json.Value) -> Option<Vec<InternetPolicy>> {
     let policies: Vec<InternetPolicy> = []
     let keys: [str; 2] = ["internetBounds", "internet"]
     for key in keys {
         match json_get(document, key) {
             .Some(raw) => {
                 let result = parse_internet_policy_value(raw)
-                if !result.ok { return -2 }
+                if !result.ok { return .None }
                 if result.policy.mode != "on" { policies.push(move result.policy) }
             },
             .None => {}
         }
+    }
+    .Some(move policies)
+}
+
+/// Export: settings JSON {internetBounds?, internet?} -> policy list JSON,
+/// or -2 when either stored policy is invalid.
+@export("internet_policy")
+pub fn wasm_internet_policy(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -3 } }
+    let policies = match internet_policies_from_settings_value(document) {
+        .Some(value) => value,
+        .None => { return -2 }
     }
     write_text(std.json.encode<Vec<InternetPolicy>>(policies), mut out)
 }

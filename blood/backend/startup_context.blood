@@ -1,0 +1,291 @@
+namespace aboiteau.backend
+
+// Pure startup-context policy from src/conversation/startup-context.ts.
+//
+// Startup source selection, turn-fact projection (branch, repository,
+// checkpoint, restored turn, previous baseline, network policy, budget and
+// timeout), observation gating and metadata assembly live here. The TypeScript
+// wrapper keeps the latest observation, extracts only the fields read below
+// from settings/state, maps the invalid-policy refusal to Error, and calls the
+// portal synchronously. Existing Blood modules are reused for conversation-key
+// parsing (tenancy.blood), branch detection (conversation_key.blood), broker
+// detection (images.blood), Internet policy parsing (internet_policy.blood),
+// timeout constants (lifecycle.blood), JSON/bool helpers
+// (conversation_admissions.blood) and JSON value/number helpers
+// (abi.blood, provider_catalog_cache.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   startup_queued_source <queued object> -> JSON string source
+//   startup_observe {key?, unchanged, settings, state}
+//     -> {"ok":true,"observation":null|{session,operation,facts}}
+//        | {"ok":false,"error":str}
+//   startup_metadata {observed, session?, operation?, source?}
+//     -> {"aboiteau":{...}}
+
+const SC_INVALID_INTERNET_ERROR: str = "Invalid sandbox Internet policy"
+
+pub fn startup_queued_source_value(value: std.json.Value) -> str {
+    match ca_opt_field(value, "automation") {
+        .Some(auto) => {
+            if auto.is_object() && ca_opt_field(auto, "webhookOwner").is_some() {
+                return "webhook"
+            }
+            if json_truthy(auto) { return "automation" }
+        },
+        .None => {},
+    }
+    match ca_field_string(value, "source") {
+        .Some(text) => if text == "slack" { "slack" } else { "http" },
+        .None => "http",
+    }
+}
+
+priv fn sc_network_value(key: Option<str>, settings: std.json.Value, unchanged: bool) -> Option<str> {
+    // None means a stored Internet policy is invalid.
+    if !unchanged { return .Some("unknown") }
+    let key_text = match key {
+        .Some(value) => value.clone(),
+        .None => { return .Some("unknown") }
+    }
+    if parse_conversation_key_text(.Some(key_text.clone())).is_none() {
+        return .Some("unknown")
+    }
+    if broker_turn_key(.Some(key_text)) { return .Some("off") }
+    let policies = match internet_policies_from_settings_value(settings) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if policies.len() == 0 { return .Some("on") }
+    for policy in policies {
+        if policy.mode == "off" { return .Some("off") }
+    }
+    .Some("filtered")
+}
+
+priv fn sc_repository_value(state: std.json.Value, settings: std.json.Value) -> std.json.Value {
+    let fallback: std.json.Value = if ca_truthy_field(settings, "workspaceRepo") {
+        .Str { value: "configured" }
+    } else {
+        .Str { value: "unbound" }
+    }
+    let repository = match ca_opt_field(state, "workspaceRepository") {
+        .Some(value) => value,
+        .None => { return fallback }
+    }
+    if !repository.is_object() { return fallback }
+    match ca_opt_field(repository, "status") {
+        .Some(.Null) => fallback,
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+priv fn sc_checkpoint_value(state: std.json.Value) -> str {
+    if ca_truthy_field(state, "checkpointPending") { return "pending" }
+    if ca_truthy_field(state, "checkpointManifest") || ca_truthy_field(state, "checkpointKey") {
+        return "recorded"
+    }
+    "unknown"
+}
+
+priv fn sc_turn_restored_value(state: std.json.Value) -> bool {
+    let target = ca_opt_field(state, "turnID")
+    let turns = match ca_opt_field(state, "turns") {
+        .Some(.List { items }) => items,
+        _ => { return false }
+    }
+    for i in 0..turns.len() {
+        let row = turns[i]
+        if !row.is_object() { continue }
+        if !ca_strict_option_eq(ca_opt_field(row, "id"), target) { continue }
+        return match ca_opt_field(row, "restored") {
+            .Some(.Bool { value: flag }) => flag,
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn sc_budget_value(settings: std.json.Value) -> str {
+    match ca_field_number(settings, "dailyBudgetUSD") {
+        .Some(limit) => if limit > 0.0 { "capped" } else { "unspecified" },
+        .None => "unspecified",
+    }
+}
+
+priv fn sc_no_observation_result() -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "ok", .Bool { value: true })
+    ca_set(out, "observation", .Null)
+}
+
+priv fn sc_error_result(message: str) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "ok", .Bool { value: false })
+    ca_set(out, "error", .Str { value: message.clone() })
+}
+
+pub fn startup_observe_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let unchanged = match ca_opt_field(document, "unchanged") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => { return .None }
+    }
+    let key: Option<str> = match ca_opt_field(document, "key") {
+        .None => .None,
+        .Some(.Null) => .None,
+        .Some(.Str { value }) => .Some(value),
+        _ => { return .None }
+    }
+    let settings = match ca_opt_field(document, "settings") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None }
+    }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) => if value.is_object() { value } else { return .None },
+        .None => { return .None }
+    }
+    if !ca_truthy_field(state, "sessionID") { return .Some(sc_no_observation_result()) }
+    let reservation = ca_opt_field(state, "budgetReservation")
+    let dispatched = match reservation {
+        .Some(value) => if value.is_object() { ca_truthy_field(value, "dispatched") } else { false },
+        .None => false,
+    }
+    if !dispatched { return .Some(sc_no_observation_result()) }
+    let network = match sc_network_value(key, settings, unchanged) {
+        .Some(text) => text,
+        .None => { return .Some(sc_error_result(SC_INVALID_INTERNET_ERROR)) }
+    }
+    let key_present = key.is_some()
+    let key_text = match key {
+        .Some(value) => value,
+        .None => ""
+    }
+    let branch = is_branch_conversation_text(key_present, key_text)
+    let facts = ca_set(ca_empty_object(), "branch", .Bool { value: branch })
+    let facts = ca_set(facts, "repository", sc_repository_value(state, settings))
+    let facts = ca_set(facts, "checkpoint", .Str { value: sc_checkpoint_value(state) })
+    let facts = ca_set(facts, "restored", .Bool { value: sc_turn_restored_value(state) })
+    let facts = ca_set(facts, "previous", .Bool { value: ca_truthy_field(state, "turnBaseline") })
+    let facts = ca_set(facts, "network", .Str { value: network })
+    let facts = ca_set(facts, "budget", .Str { value: sc_budget_value(settings) })
+    let facts = ca_set(facts, "timeoutMinutes", provider_catalog_number_value(TURN_TIMEOUT_MS / 60_000.0))
+    let session: std.json.Value = match ca_opt_field(state, "sessionID") {
+        .Some(value) => value,
+        .None => .Null
+    }
+    let operation: std.json.Value = match reservation {
+        .Some(value) => match ca_opt_field(value, "reservationID") {
+            .Some(found) => found,
+            .None => .Null
+        },
+        .None => .Null
+    }
+    let observation = ca_set(ca_empty_object(), "session", session)
+    let observation = ca_set(observation, "operation", operation)
+    let observation = ca_set(observation, "facts", facts)
+    let out = ca_set(ca_empty_object(), "ok", .Bool { value: true })
+    .Some(ca_set(out, "observation", observation))
+}
+
+pub fn startup_metadata_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let observed: Option<std.json.Value> = match ca_opt_field(document, "observed") {
+        .Some(.Null) => .None,
+        .Some(value) => if value.is_object() { .Some(value) } else { return .None },
+        .None => .None
+    }
+    let source: std.json.Value = match ca_opt_field(document, "source") {
+        .Some(value) => value,
+        .None => .Null
+    }
+    let session = ca_opt_field(document, "session")
+    let operation = ca_opt_field(document, "operation")
+    let facts: Option<std.json.Value> = match observed {
+        .Some(value) => {
+            let session_ok = ca_strict_option_eq(ca_opt_field(value, "session"), session)
+            let operation_ok = ca_strict_option_eq(ca_opt_field(value, "operation"), operation)
+            if session_ok && operation_ok {
+                match ca_opt_field(value, "facts") {
+                    .Some(found) => if found.is_object() { .Some(found) } else { return .None },
+                    .None => { return .None }
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+    let metadata = ca_set(ca_empty_object(), "v", provider_catalog_number_value(1.0))
+    let metadata = ca_set(metadata, "source", source)
+    let metadata = match facts {
+        .Some(found) => {
+            let out = metadata
+            match found {
+                .Object { keys, values } => {
+                    let n = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        out = ca_set(out, keys[i].clone(), values[i].clone())
+                    }
+                },
+                _ => {}
+            }
+            out
+        },
+        .None => metadata
+    }
+    let out = ca_set(ca_empty_object(), "aboiteau", metadata)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn startup_queued_source_abi(input: [u8], mut out: [u8]) -> i32 {
+    let value = match read_json(input) {
+        .Some(found) => found,
+        .None => { return -2 }
+    }
+    write_text(ca_str_json(startup_queued_source_value(value)), mut out)
+}
+
+pub fn startup_observe_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(found) => found,
+        .None => { return -2 }
+    }
+    let result = match startup_observe_value(document) {
+        .Some(found) => found,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(result), mut out)
+}
+
+pub fn startup_metadata_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) {
+        .Some(found) => found,
+        .None => { return -2 }
+    }
+    let result = match startup_metadata_value(document) {
+        .Some(found) => found,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<std.json.Value>(result), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported wasm ABI
+
+@export("startup_queued_source")
+pub fn wasm_startup_queued_source(input: [u8], mut out: [u8]) -> i32 {
+    startup_queued_source_abi(input, mut out)
+}
+
+@export("startup_observe")
+pub fn wasm_startup_observe(input: [u8], mut out: [u8]) -> i32 {
+    startup_observe_abi(input, mut out)
+}
+
+@export("startup_metadata")
+pub fn wasm_startup_metadata(input: [u8], mut out: [u8]) -> i32 {
+    startup_metadata_abi(input, mut out)
+}
