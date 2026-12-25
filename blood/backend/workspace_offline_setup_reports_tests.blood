@@ -1,0 +1,393 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_offline_setup_reports.blood.
+
+priv fn worpt_collector() -> str { "33333333-3333-4333-8333-333333333333" }
+priv fn worpt_request_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn worpt_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn worpt_commit() -> str { "a".repeat(40) }
+priv fn worpt_tree() -> str { "b".repeat(40) }
+priv fn worpt_source_sha() -> str { "c".repeat(64) }
+priv fn worpt_manifest_sha() -> str { "d".repeat(64) }
+priv fn worpt_lockfile_sha() -> str { "e".repeat(64) }
+priv fn worpt_log_sha() -> str { "a".repeat(64) }
+priv fn worpt_image() -> str { "sha256:${"2".repeat(64)}" }
+priv fn worpt_platform() -> str { "linux/amd64" }
+
+priv fn worpt_config(collector: str, image: str, platform: str) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(collector))
+    text.push(",\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(platform))
+    text.push("}")
+    text
+}
+
+priv fn worpt_request(timeout: str, request_id: str) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(worpt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(worpt_commit()))
+    text.push(",\"argv\":[\"aboiteau-setup-fixture-v1\"],\"imageID\":")
+    text.push(std.json.encode<str>(worpt_image()))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout)
+    text.push("}")
+    text
+}
+
+priv fn worpt_binding(base: str, binding_id: str) -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":"
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(base))
+    text.push("}")
+    text
+}
+
+priv fn worpt_log() -> str {
+    "{\"sha256\":\"${worpt_log_sha()}\",\"bytes\":0,\"capturedBytes\":0,\"truncated\":false}"
+}
+
+priv fn worpt_receipt(started: str, finished: str, timeout: str) -> str {
+    let text: str = "{\"schemaVersion\":1,\"mode\":\"committed_only\",\"provenance\":\"local_operator\",\"request\":"
+    text.push(worpt_request(timeout, worpt_request_id()))
+    text.push(",\"binding\":")
+    text.push(worpt_binding(worpt_commit(), worpt_binding_id()))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(worpt_tree()))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(worpt_source_sha()))
+    text.push(",\"platform\":")
+    text.push(std.json.encode<str>(worpt_platform()))
+    text.push(",\"startedAt\":")
+    text.push(started)
+    text.push(",\"finishedAt\":")
+    text.push(finished)
+    text.push(",\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"worktreeChanges\":\"unverified\",\"baselineChecks\":\"not_run\",\"testOrConfigChanges\":\"not_evaluated\",\"logs\":{\"stdout\":")
+    text.push(worpt_log())
+    text.push(",\"stderr\":")
+    text.push(worpt_log())
+    text.push("}}")
+    text
+}
+
+priv fn worpt_setup(manifest: str, lockfile: str) -> str {
+    let text: str = "{\"profile\":\"bun-offline-fixture-v1\",\"tool\":{\"name\":\"bun\",\"version\":\"1.4.5\"},\"manifest\":{\"path\":\"package.json\",\"sha256\":"
+    text.push(std.json.encode<str>(manifest))
+    text.push("},\"lockfile\":{\"path\":\"bun.lock\",\"sha256\":")
+    text.push(std.json.encode<str>(lockfile))
+    text.push("},\"artifactSHA256\":\"34764cce2dd5f7359bf43b23d9538b38091a23430a5daecd149ff4bf8ac8476a\",\"policy\":{\"network\":\"disabled\",\"lifecycleHooks\":\"disabled\",\"filesystem\":\"disposable\"}}")
+    text
+}
+
+priv fn worpt_receipt_for(receipt: str, manifest: str, lockfile: str) -> str {
+    let text: str = "{\"collectorID\":"
+    text.push(std.json.encode<str>(worpt_collector()))
+    text.push(",\"receipt\":")
+    text.push(receipt)
+    text.push(",\"setup\":")
+    text.push(worpt_setup(manifest, lockfile))
+    text.push("}")
+    text
+}
+
+priv fn worpt_report(started: str, finished: str, timeout: str) -> str {
+    worpt_receipt_for(worpt_receipt(started, finished, timeout), worpt_manifest_sha(), worpt_lockfile_sha())
+}
+
+priv fn worpt_intent(status: str, created: str, binding: str, tree: str, source_sha: str) -> str {
+    let source = if status == "exported" {
+        "{\"treeOID\":${std.json.encode<str>(tree)},\"sourceSHA256\":${std.json.encode<str>(source_sha)}}"
+    } else {
+        "null"
+    }
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(worpt_request_id()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(worpt_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(worpt_commit()))
+    text.push(",\"argv\":[\"aboiteau-setup-fixture-v1\"],\"imageID\":")
+    text.push(std.json.encode<str>(worpt_image()))
+    text.push(",\"timeoutMs\":1000,\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(binding)
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":")
+    text.push(created)
+    text.push(",\"source\":")
+    text.push(source)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn worpt_default_intent() -> str {
+    worpt_intent("exported", "1000", worpt_binding(worpt_commit(), worpt_binding_id()), worpt_tree(), worpt_source_sha())
+}
+
+priv fn worpt_source(intent: str, manifest: str, lockfile: str, commit: str, tree: str, snapshot: str) -> str {
+    let text: str = "{\"intent\":"
+    text.push(intent)
+    text.push(",\"identity\":{\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(snapshot))
+    text.push("},\"manifestSHA256\":")
+    text.push(std.json.encode<str>(manifest))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(lockfile))
+    text.push("}")
+    text
+}
+
+priv fn worpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "requestPlan" { workspace_offline_setup_reports_request_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorPlan" { workspace_offline_setup_reports_error_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "configGate" { workspace_offline_setup_reports_config_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "intentGate" { workspace_offline_setup_reports_intent_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "successPlan" { workspace_offline_setup_reports_success_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "verifiedSource" { workspace_offline_setup_reports_verified_source_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn worpt_flag(kind: str, input: str) -> i32 {
+    if kind == "samePin" { workspace_offline_setup_reports_same_pin_abi(std.bytes.of_str(input)) }
+    else if kind == "validTime" { workspace_offline_setup_reports_valid_time_abi(std.bytes.of_str(input)) }
+    else if kind == "matchesConfig" { workspace_offline_setup_reports_matches_config_abi(std.bytes.of_str(input)) }
+    else if kind == "matchesIntent" { workspace_offline_setup_reports_matches_intent_abi(std.bytes.of_str(input)) }
+    else { -3 }
+}
+
+test "offline setup reports request, error and success plans are exact" {
+    assert worpt_out("requestPlan", "{\"method\":\"POST\",\"configPresent\":true}") ==
+        r#"{"action":"continue","reply":{"kind":"","status":0.0,"body":"","allow":"","cacheControl":""}}"#
+    assert worpt_out("requestPlan", "{\"method\":\"GET\",\"configPresent\":true}") ==
+        r#"{"action":"reply","reply":{"kind":"text","status":405.0,"body":"method not allowed","allow":"POST","cacheControl":"no-store"}}"#
+    // Method rejection precedes configuration availability.
+    assert worpt_out("requestPlan", "{\"method\":\"PUT\",\"configPresent\":false}") ==
+        r#"{"action":"reply","reply":{"kind":"text","status":405.0,"body":"method not allowed","allow":"POST","cacheControl":"no-store"}}"#
+    assert worpt_out("requestPlan", "{\"method\":\"post\",\"configPresent\":true}").contains("\"status\":405.0")
+    assert worpt_out("requestPlan", "{\"method\":\"\",\"configPresent\":true}").contains("\"status\":405.0")
+    assert worpt_out("requestPlan", "{\"method\":\"POST\",\"configPresent\":false}") ==
+        r#"{"action":"reply","reply":{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORTS_DISABLED\"}","allow":"","cacheControl":"no-store"}}"#
+    assert worpt_out("requestPlan", "{\"method\":\"POST\"}") ==
+        r#"{"action":"reply","reply":{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORTS_DISABLED\"}","allow":"","cacheControl":"no-store"}}"#
+    assert worpt_out("requestPlan", "{") == "REFUSED:-2"
+    assert worpt_out("requestPlan", "[]") == "REFUSED:-2"
+
+    assert worpt_out("errorPlan", "{\"kind\":\"disabled\"}") ==
+        r#"{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORTS_DISABLED\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("errorPlan", "{\"kind\":\"invalid_report\",\"status\":400,\"code\":\"IGNORED\"}") ==
+        r#"{"kind":"json","status":400.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"INVALID_OFFLINE_SETUP_REPORT\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("errorPlan", "{\"kind\":\"unexpected\",\"status\":500,\"code\":\"IGNORED\"}") ==
+        r#"{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORT_UNAVAILABLE\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("errorPlan", "{\"kind\":\"report\",\"status\":409,\"code\":\"OFFLINE_SETUP_REPORT_INTENT_MISMATCH\"}") ==
+        r#"{"kind":"json","status":409.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORT_INTENT_MISMATCH\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("errorPlan", "{\"kind\":\"store\",\"status\":429,\"code\":\"WORKSPACE_OFFLINE_SETUP_LIMIT\"}") ==
+        r#"{"kind":"json","status":429.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"WORKSPACE_OFFLINE_SETUP_LIMIT\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("errorPlan", "{\"kind\":\"unknown\"}") ==
+        r#"{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORT_UNAVAILABLE\"}","allow":"","cacheControl":"no-store"}"#
+
+    let ack = "{\"requestID\":\"${worpt_request_id()}\",\"reportSHA256\":\"${worpt_source_sha()}\",\"reportedAt\":3000}"
+    assert worpt_out("successPlan", "{\"ack\":${ack}}") ==
+        r#"{"kind":"json","status":200.0,"body":"{\"requestID\":\"22222222-2222-4222-8222-222222222222\",\"reportSHA256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"reportedAt\":3000}","allow":"","cacheControl":"no-store"}"#
+    // Field order in the input does not change the canonical ack body.
+    let reordered = "{\"reportedAt\":3000,\"reportSHA256\":\"${worpt_source_sha()}\",\"requestID\":\"${worpt_request_id()}\"}"
+    assert worpt_out("successPlan", "{\"ack\":${reordered}}") == worpt_out("successPlan", "{\"ack\":${ack}}")
+    assert worpt_out("successPlan", "{\"ack\":null}") ==
+        r#"{"kind":"json","status":503.0,"body":"{\"error\":\"Offline setup report could not be retained.\",\"code\":\"OFFLINE_SETUP_REPORT_UNAVAILABLE\"}","allow":"","cacheControl":"no-store"}"#
+    assert worpt_out("successPlan", "{\"ack\":{\"requestID\":\"${worpt_request_id()}\",\"reportSHA256\":\"${worpt_source_sha()}\",\"reportedAt\":-1}}").contains("503.0")
+}
+
+test "offline setup reports same pin, report time and config gates preserve boundaries" {
+    let config = worpt_config(worpt_collector(), worpt_image(), worpt_platform())
+    let same = "{\"left\":${config},\"right\":${config}}"
+    assert worpt_flag("samePin", same) == 1
+    // Extra left fields are ignored, matching property comparisons.
+    let extra = worpt_config(worpt_collector(), worpt_image(), worpt_platform()).replace("}", ",\"extra\":1}")
+    assert worpt_flag("samePin", "{\"left\":${extra},\"right\":${config}}") == 1
+    assert worpt_flag("samePin", "{\"left\":null,\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":{},\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":\"${worpt_collector()}\",\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":${config},\"right\":null}") == 0
+    assert worpt_flag("samePin", "{\"left\":${config.replace(worpt_collector(), "44444444-4444-4444-8444-444444444444")},\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":${config.replace(worpt_image(), "sha256:${"1".repeat(64)}")},\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":${config.replace(worpt_platform(), "linux/arm64")},\"right\":${config}}") == 0
+    assert worpt_flag("samePin", "{\"left\":${config},\"right\":${config.replace(worpt_platform(), "linux/arm64")}}") == 0
+    assert worpt_flag("samePin", "") == -2
+    assert worpt_flag("samePin", "[]") == -2
+
+    // Receipt defaults: createdAt/now 5000, started 5000, finished 5010, timeout 1000.
+    let report = worpt_report("5000", "5010", "1000")
+    assert worpt_flag("validTime", "{\"report\":${report},\"createdAt\":5000,\"now\":5000}") == 1
+    // startedAt >= createdAt - 60000
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("5000", "5010", "1000")},\"createdAt\":65000,\"now\":65000}") == 1
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("5000", "5010", "1000")},\"createdAt\":65001,\"now\":65000}") == 0
+    // finishedAt <= now + 60000
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("1000", "2000", "1000")},\"createdAt\":2000,\"now\":-58000}") == 1
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("1000", "2000", "1000")},\"createdAt\":2000,\"now\":-58001}") == 0
+    // Duration <= timeoutMs + 180000
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("1000", "182000", "1000")},\"createdAt\":1000,\"now\":182000}") == 1
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("1000", "182001", "1000")},\"createdAt\":1000,\"now\":182001}") == 0
+    // Larger timeout widens the duration bound by the same amount.
+    assert worpt_flag("validTime", "{\"report\":${worpt_report("1000", "182001", "1001")},\"createdAt\":1000,\"now\":182001}") == 1
+    // Malformed reports never pass.
+    let no_receipt = "{\"collectorID\":\"${worpt_collector()}\"}"
+    assert worpt_flag("validTime", "{\"report\":${no_receipt},\"createdAt\":0,\"now\":0}") == 0
+    assert worpt_flag("validTime", "{\"report\":null,\"createdAt\":0,\"now\":0}") == 0
+    assert worpt_flag("validTime", "\"not-an-object\"") == -2
+
+    assert worpt_flag("matchesConfig", "{\"report\":${report},\"config\":${config}}") == 1
+    assert worpt_flag("matchesConfig", "{\"report\":${report},\"config\":${config.replace(worpt_collector(), "44444444-4444-4444-8444-444444444444")}}") == 0
+    assert worpt_flag("matchesConfig", "{\"report\":${report},\"config\":${config.replace(worpt_image(), "sha256:${"1".repeat(64)}")}}") == 0
+    assert worpt_flag("matchesConfig", "{\"report\":${report},\"config\":${config.replace(worpt_platform(), "linux/arm64")}}") == 0
+    assert worpt_flag("matchesConfig", "{\"report\":${report.replace(worpt_collector(), "44444444-4444-4444-8444-444444444444")},\"config\":${config}}") == 0
+    assert worpt_flag("matchesConfig", "{\"report\":${report},\"config\":null}") == 0
+    assert worpt_flag("matchesConfig", "{\"report\":null,\"config\":${config}}") == 0
+
+    assert worpt_out("configGate", "{\"report\":${report},\"config\":${config}}") ==
+        r#"{"ok":true,"status":0.0,"code":""}"#
+    assert worpt_out("configGate", "{\"report\":${report},\"config\":${config.replace(worpt_image(), "sha256:${"1".repeat(64)}")}}") ==
+        r#"{"ok":false,"status":403.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_MISMATCH"}"#
+    assert worpt_out("configGate", "{\"report\":${report},\"config\":null}") ==
+        r#"{"ok":false,"status":403.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_MISMATCH"}"#
+    assert worpt_out("configGate", "{\"report\":null,\"config\":\"${worpt_collector()}\"}") ==
+        r#"{"ok":false,"status":403.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_MISMATCH"}"#
+    assert worpt_out("configGate", "{}") == r#"{"ok":false,"status":403.0,"code":"OFFLINE_SETUP_REPORT_CONFIG_MISMATCH"}"#
+    assert worpt_out("configGate", "[]") == "REFUSED:-2"
+}
+
+test "offline setup reports intent matching and gate precedence" {
+    let report = worpt_report("5000", "5010", "1000")
+    let binding = worpt_binding(worpt_commit(), worpt_binding_id())
+    let intent = worpt_intent("exported", "5000", binding, worpt_tree(), worpt_source_sha())
+    let input = "{\"report\":${report},\"intent\":${intent},\"now\":5000}"
+    assert worpt_flag("matchesIntent", input) == 1
+    assert worpt_out("intentGate", input) == r#"{"ok":true,"status":0.0,"code":""}"#
+
+    // Missing/undefined intent is 404 before any report mismatch is considered.
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":null,\"now\":5000}") == 0
+    assert worpt_out("intentGate", "{\"report\":${report},\"intent\":null,\"now\":5000}") ==
+        r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+    assert worpt_out("intentGate", "{\"report\":null,\"intent\":null,\"now\":5000}") ==
+        r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+    assert worpt_out("intentGate", "{\"report\":${report},\"now\":5000}") ==
+        r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+    assert worpt_out("intentGate", "{\"report\":${report},\"intent\":\"\",\"now\":5000}") ==
+        r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+
+    // Requested intents and exported intents without source are mismatches.
+    let requested = worpt_intent("requested", "5000", binding, worpt_tree(), worpt_source_sha())
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${requested},\"now\":5000}") == 0
+    assert worpt_out("intentGate", "{\"report\":${report},\"intent\":${requested},\"now\":5000}") ==
+        r#"{"ok":false,"status":409.0,"code":"OFFLINE_SETUP_REPORT_INTENT_MISMATCH"}"#
+    let exported_null_source = intent.replace(",\"source\":{\"treeOID\":\"${worpt_tree()}\",\"sourceSHA256\":\"${worpt_source_sha()}\"}", ",\"source\":null")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${exported_null_source},\"now\":5000}") == 0
+    assert worpt_out("intentGate", "{\"report\":${report},\"intent\":${exported_null_source},\"now\":5000}").contains("409.0")
+
+    // Request field mismatches.
+    let bad_request = intent.replace(worpt_request_id(), "55555555-5555-4555-8555-555555555555")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_request},\"now\":5000}") == 0
+    let bad_binding_id = intent.replace("\"expectedBindingID\":\"${worpt_binding_id()}\"", "\"expectedBindingID\":\"66666666-6666-4666-8666-666666666666\"")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_binding_id},\"now\":5000}") == 0
+    let bad_timeout = intent.replace("\"timeoutMs\":1000", "\"timeoutMs\":1001")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_timeout},\"now\":5000}") == 0
+    let bad_argv = intent.replace("\"aboiteau-setup-fixture-v1\"", "\"bun\"")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_argv},\"now\":5000}") == 0
+    let with_target = intent.replace(",\"schemaVersion\":1", ",\"target\":\"bound_base\",\"schemaVersion\":1")
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${with_target},\"now\":5000}") == 0
+
+    // Binding JSON inequality (even when request fields agree).
+    let other_binding = worpt_binding(worpt_commit(), "77777777-7777-4777-8777-777777777777")
+    let wrong_binding = worpt_intent("exported", "5000", other_binding, worpt_tree(), worpt_source_sha())
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${wrong_binding},\"now\":5000}") == 0
+    let other_base_binding = worpt_binding("9".repeat(40), worpt_binding_id())
+    let wrong_base = worpt_intent("exported", "5000", other_base_binding, worpt_tree(), worpt_source_sha())
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${wrong_base},\"now\":5000}") == 0
+
+    // Source tree and digest mismatches.
+    let bad_tree = worpt_intent("exported", "5000", binding, "9".repeat(40), worpt_source_sha())
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_tree},\"now\":5000}") == 0
+    let bad_source = worpt_intent("exported", "5000", binding, worpt_tree(), "9".repeat(64))
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${bad_source},\"now\":5000}") == 0
+
+    // Time window is applied to intent.createdAt and now.
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${intent},\"now\":-54990}") == 1
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${intent},\"now\":-54991}") == 0
+    assert worpt_out("intentGate", "{\"report\":${report},\"intent\":${intent},\"now\":-54991}") ==
+        r#"{"ok":false,"status":409.0,"code":"OFFLINE_SETUP_REPORT_INTENT_MISMATCH"}"#
+    let late_created = worpt_intent("exported", "65001", binding, worpt_tree(), worpt_source_sha())
+    assert worpt_flag("matchesIntent", "{\"report\":${report},\"intent\":${late_created},\"now\":65001}") == 0
+    // Malformed report/intent shape is a mismatch, not a trap.
+    assert worpt_flag("matchesIntent", "{\"report\":null,\"intent\":${intent},\"now\":5000}") == 0
+    assert worpt_out("intentGate", "{\"report\":null,\"intent\":\"object\",\"now\":5000}").contains("409.0")
+    assert worpt_flag("matchesIntent", "{") == -2
+}
+
+test "offline setup reports verified source checks exact intent, identity and evidence" {
+    let report = worpt_report("5000", "5010", "1000")
+    let expected = worpt_default_intent()
+    let source = worpt_source(expected, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), worpt_source_sha())
+    let good = "{\"report\":${report},\"expected\":${expected},\"source\":${source}}"
+    assert worpt_out("verifiedSource", good) == r#"{"kind":"match"}"#
+
+    // Source intent must JSON-equal expected, including createdAt and status.
+    let different_created = worpt_intent("exported", "1001", worpt_binding(worpt_commit(), worpt_binding_id()), worpt_tree(), worpt_source_sha())
+    let wrong_intent = "{\"report\":${report},\"expected\":${expected},\"source\":${worpt_source(different_created, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), worpt_source_sha())}}"
+    assert worpt_out("verifiedSource", wrong_intent) == r#"{"kind":"mismatch"}"#
+    let requested = worpt_intent("requested", "1000", worpt_binding(worpt_commit(), worpt_binding_id()), worpt_tree(), worpt_source_sha())
+    let wrong_status = "{\"report\":${report},\"expected\":${expected},\"source\":${worpt_source(requested, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), worpt_source_sha())}}"
+    assert worpt_out("verifiedSource", wrong_status) == r#"{"kind":"mismatch"}"#
+    let other_binding = worpt_intent("exported", "1000", worpt_binding(worpt_commit(), "55555555-5555-4555-8555-555555555555"), worpt_tree(), worpt_source_sha())
+    let wrong_binding = "{\"report\":${report},\"expected\":${expected},\"source\":${worpt_source(other_binding, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), worpt_source_sha())}}"
+    assert worpt_out("verifiedSource", wrong_binding) == r#"{"kind":"mismatch"}"#
+    let missing_intent = "{\"report\":${report},\"expected\":${expected},\"source\":{\"identity\":{\"commit\":\"${worpt_commit()}\",\"tree\":\"${worpt_tree()}\",\"snapshotSHA256\":\"${worpt_source_sha()}\"},\"manifestSHA256\":\"${worpt_manifest_sha()}\",\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", missing_intent) == r#"{"kind":"mismatch"}"#
+    let invalid_expected = "{\"report\":${report},\"expected\":null,\"source\":${source}}"
+    assert worpt_out("verifiedSource", invalid_expected) == r#"{"kind":"mismatch"}"#
+
+    // Malformed source containers and missing/non-string evidence hashes throw
+    // in the original and map to 503 unavailable.
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":null}") == r#"{"kind":"invalid"}"#
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":\"string\"}") == r#"{"kind":"mismatch"}"#
+    let null_identity = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"identity\":null,\"manifestSHA256\":\"${worpt_manifest_sha()}\",\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", null_identity) == r#"{"kind":"invalid"}"#
+    let missing_identity = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"manifestSHA256\":\"${worpt_manifest_sha()}\",\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", missing_identity) == r#"{"kind":"invalid"}"#
+    let string_identity = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"identity\":\"string\",\"manifestSHA256\":\"${worpt_manifest_sha()}\",\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", string_identity) == r#"{"kind":"mismatch"}"#
+
+    // Identity commit/tree/snapshot must match expected intent and report receipt.
+    let bad_commit = worpt_source(expected, worpt_manifest_sha(), worpt_lockfile_sha(), "9".repeat(40), worpt_tree(), worpt_source_sha())
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":${bad_commit}}") == r#"{"kind":"mismatch"}"#
+    let bad_tree = worpt_source(expected, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), "9".repeat(40), worpt_source_sha())
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":${bad_tree}}") == r#"{"kind":"mismatch"}"#
+    let bad_snapshot = worpt_source(expected, worpt_manifest_sha(), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), "9".repeat(64))
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":${bad_snapshot}}") == r#"{"kind":"mismatch"}"#
+    let missing_commit = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"identity\":{\"tree\":\"${worpt_tree()}\",\"snapshotSHA256\":\"${worpt_source_sha()}\"},\"manifestSHA256\":\"${worpt_manifest_sha()}\",\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", missing_commit) == r#"{"kind":"mismatch"}"#
+
+    // Evidence must equal workspaceOfflineSetupEvidence(source).
+    let bad_manifest = worpt_source(expected, "9".repeat(64), worpt_lockfile_sha(), worpt_commit(), worpt_tree(), worpt_source_sha())
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":${bad_manifest}}") == r#"{"kind":"mismatch"}"#
+    let bad_lockfile = worpt_source(expected, worpt_manifest_sha(), "9".repeat(64), worpt_commit(), worpt_tree(), worpt_source_sha())
+    assert worpt_out("verifiedSource", "{\"report\":${report},\"expected\":${expected},\"source\":${bad_lockfile}}") == r#"{"kind":"mismatch"}"#
+    let missing_manifest = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"identity\":{\"commit\":\"${worpt_commit()}\",\"tree\":\"${worpt_tree()}\",\"snapshotSHA256\":\"${worpt_source_sha()}\"},\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", missing_manifest) == r#"{"kind":"invalid"}"#
+    let numeric_manifest = "{\"report\":${report},\"expected\":${expected},\"source\":{\"intent\":${expected},\"identity\":{\"commit\":\"${worpt_commit()}\",\"tree\":\"${worpt_tree()}\",\"snapshotSHA256\":\"${worpt_source_sha()}\"},\"manifestSHA256\":123,\"lockfileSHA256\":\"${worpt_lockfile_sha()}\"}}"
+    assert worpt_out("verifiedSource", numeric_manifest) == r#"{"kind":"invalid"}"#
+    let wrong_report_setup = worpt_receipt_for(worpt_receipt("5000", "5010", "1000"), "8".repeat(64), worpt_lockfile_sha())
+    assert worpt_out("verifiedSource", "{\"report\":${wrong_report_setup},\"expected\":${expected},\"source\":${source}}") == r#"{"kind":"mismatch"}"#
+    assert worpt_out("verifiedSource", "{\"report\":null,\"expected\":${expected},\"source\":${source}}") == r#"{"kind":"invalid"}"#
+    assert worpt_out("verifiedSource", "[]") == "REFUSED:-2"
+}

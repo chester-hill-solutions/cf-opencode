@@ -12,6 +12,7 @@ import type { WorkspaceAccessWasmExports } from "./wasm-workspace-access.js"
 import type { WorkspacePublishWasmExports } from "./wasm-workspace-publish.js"
 import type { WorkspaceCheckDispatcherWasmExports } from "./wasm-workspace-check-dispatcher.js"
 import type { WorkspaceCheckCollectorWasmExports } from "./wasm-workspace-check-collector.js"
+import type { WorkspaceOfflineSetupReportsWasmExports } from "./wasm-workspace-offline-setup-reports.js"
 import type { WorkspaceFileToolsWasmExports } from "./wasm-workspace-file-tools.js"
 import type { MessagePipelineWasmExports } from "./wasm-message-pipeline.js"
 import type { CheckpointsWasmExports } from "./wasm-checkpoints.js"
@@ -33,7 +34,7 @@ import type { WebhookDeliveryWasmExports } from "./wasm-webhook-delivery.js"
 import type { GitHubReviewAutomationWasmExports } from "./wasm-github-review-automation.js"
 import type { TurnNativeCheckWasmExports } from "./wasm-turn-native-check.js"
 import type { StartupContextWasmExports } from "./wasm-startup-context.js"
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, WebhookSettingsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, WebhookDeliveryWasmExports, GitHubReviewAutomationWasmExports, TurnNativeCheckWasmExports, StartupContextWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceOfflineSetupReportsWasmExports, WorkspaceCheckStreamWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, WebhookSettingsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports, GitHubReviewJournalWasmExports, WebhookDeliveryWasmExports, GitHubReviewAutomationWasmExports, TurnNativeCheckWasmExports, StartupContextWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
