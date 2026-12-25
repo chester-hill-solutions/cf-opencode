@@ -1,7 +1,8 @@
 /** Durable, recipient-bound offers for transferring a completed Work run. */
 
-import { WORK_RUN_TRANSFER_REPLY_LIMIT, type WorkRunTransferListItem, type WorkRunTransferRecord, type WorkRunTransferSnapshot } from "./work-run-transfer"
+import { backend } from "./blood/backend"
 import type { TenancyDatabase } from "./tenancy"
+import type { WorkRunTransferListItem, WorkRunTransferRecord, WorkRunTransferSnapshot } from "./work-run-transfer"
 
 interface TransferRow {
   id: string
@@ -18,73 +19,46 @@ interface TransferRow {
   claimed_user_id: string | null
 }
 
-const SELECT_COLUMNS = `id, request_id, source_conversation, recipient_sha256,
-  expires_at, source_turn_id, source_finished_at, source_reply_sha256, reply,
-  claimed_at, claimed_tenant_id, claimed_user_id`
-
-function fromRow(row: TransferRow | null): WorkRunTransferRecord | undefined {
-  if (!row) return undefined
-  return {
-    id: row.id,
-    requestID: row.request_id,
-    sourceConversation: row.source_conversation,
-    recipientSHA256: row.recipient_sha256,
-    expiresAt: row.expires_at,
-    source: {
-      turnID: row.source_turn_id,
-      finishedAt: row.source_finished_at,
-      replySHA256: row.source_reply_sha256,
-    },
-    reply: row.reply,
-    claimedAt: row.claimed_at,
-    claimedTenantID: row.claimed_tenant_id,
-    claimedUserID: row.claimed_user_id,
-  }
-}
-
-function assertReplySize(reply: string | null): void {
-  if (reply !== null && new TextEncoder().encode(reply).byteLength > WORK_RUN_TRANSFER_REPLY_LIMIT) {
-    throw new Error(`work run transfer reply exceeds ${WORK_RUN_TRANSFER_REPLY_LIMIT} UTF-8 bytes`)
-  }
-}
-
-function normalizeEmailASCII(email: string): string {
-  return email.trim().replace(/[A-Z]/g, (char) => char.toLowerCase())
-}
+const CONSTANTS = backend.workRunTransferStoreConstants()
 
 export class WorkRunTransferStore {
   constructor(private readonly db: TenancyDatabase) {}
 
   /** Fetch the canonical offer for an idempotency key without mutation. */
   async offerByRequest(requestID: string): Promise<WorkRunTransferRecord | undefined> {
-    return fromRow(await this.db.prepare(
-      `SELECT ${SELECT_COLUMNS} FROM work_run_transfers WHERE request_id = ?1`,
-    ).bind(requestID).first<TransferRow>())
+    const row = await this.db.prepare(
+      `SELECT ${CONSTANTS.selectColumns} FROM work_run_transfers WHERE request_id = ?1`,
+    ).bind(requestID).first<TransferRow>()
+    return backend.workRunTransferStoreRow({ row: row ?? null }) ?? undefined
   }
 
   /** Read only a live invitation for this recipient or an already owned result. */
   async recipientOffer(input: { id: string; now: number; recipientSHA256: string | null; userID: string; tenantID: string }): Promise<WorkRunTransferRecord | undefined> {
-    return fromRow(await this.db.prepare(
-      `SELECT ${SELECT_COLUMNS} FROM work_run_transfers
-       WHERE id = ?1 AND reply IS NOT NULL AND (
-         (claimed_at IS NULL AND expires_at > ?2 AND recipient_sha256 = ?3)
-         OR (claimed_user_id = ?4 AND claimed_tenant_id = ?5)
-       )`,
-    ).bind(input.id, input.now, input.recipientSHA256, input.userID, input.tenantID).first<TransferRow>())
+    const row = await this.db.prepare(
+      `SELECT ${CONSTANTS.selectColumns} FROM work_run_transfers WHERE id = ?1`,
+    ).bind(input.id).first<TransferRow>()
+    return backend.workRunTransferStoreRecipientOffer({
+      row: row ?? null,
+      now: input.now,
+      recipientSHA256: input.recipientSHA256,
+      userID: input.userID,
+      tenantID: input.tenantID,
+    }) ?? undefined
   }
 
   async listClaimed(owner: { userID: string; tenantID: string }): Promise<WorkRunTransferListItem[]> {
     const { results } = await this.db.prepare(
       `SELECT id, source_finished_at AS finishedAt, claimed_at AS claimedAt FROM work_run_transfers
        WHERE claimed_user_id = ?1 AND claimed_tenant_id = ?2 AND claimed_at IS NOT NULL
-       ORDER BY claimed_at DESC, id LIMIT 20`,
+       ORDER BY claimed_at DESC, id LIMIT ${CONSTANTS.listLimit}`,
     ).bind(owner.userID, owner.tenantID).all<WorkRunTransferListItem>()
     return results
   }
 
   /** Insert once per request ID, then return the canonical row, including replays. */
   async insert(record: WorkRunTransferRecord): Promise<WorkRunTransferRecord> {
-    assertReplySize(record.reply)
+    const gate = backend.workRunTransferStoreReplyGate({ reply: record.reply })
+    if (!gate.ok) throw new Error(gate.error)
     // Creation is an operator mutation. Opportunistically clear a bounded
     // number of expired payloads while preserving offer tombstones.
     await this.db.prepare(
@@ -92,7 +66,7 @@ export class WorkRunTransferStore {
        WHERE id IN (
          SELECT id FROM work_run_transfers
          WHERE claimed_at IS NULL AND expires_at <= ?1 AND reply IS NOT NULL
-         LIMIT 100
+         LIMIT ${CONSTANTS.cleanupLimit}
        )`,
     ).bind(Date.now()).run()
     await this.db.prepare(
@@ -117,7 +91,7 @@ export class WorkRunTransferStore {
       record.claimedUserID,
     ).run()
     const canonical = await this.offerByRequest(record.requestID)
-    if (!canonical) throw new Error("work run transfer insert was not retained")
+    if (!canonical) throw new Error(CONSTANTS.insertNotRetainedError)
     return canonical
   }
 
@@ -136,7 +110,7 @@ export class WorkRunTransferStore {
     email: string
     snapshot: WorkRunTransferSnapshot
   }): Promise<WorkRunTransferRecord | undefined> {
-    const normalizedEmail = normalizeEmailASCII(input.email)
+    const normalizedEmail = backend.workRunTransferStoreNormalizeEmail({ email: input.email }).email
     await this.db.prepare(
       `UPDATE work_run_transfers
        SET claimed_at = ?2, claimed_tenant_id = ?5, claimed_user_id = ?4
@@ -170,9 +144,9 @@ export class WorkRunTransferStore {
       input.snapshot.source.finishedAt,
     ).run()
 
-    const row = fromRow(await this.db.prepare(
-      `SELECT ${SELECT_COLUMNS} FROM work_run_transfers
-       WHERE id = ?1 AND claimed_user_id = ?2 AND claimed_tenant_id = ?3
+    const row = await this.db.prepare(
+      `SELECT ${CONSTANTS.selectColumns} FROM work_run_transfers
+       WHERE id = ?1
          AND EXISTS (
            SELECT 1 FROM "user" u
            WHERE u.id = ?2 AND u.email_verified = 1
@@ -185,7 +159,11 @@ export class WorkRunTransferStore {
            SELECT 1 FROM agents a
            WHERE a.id = ?4 AND a.tenant_id = ?3
          )`,
-    ).bind(input.id, input.userID, input.tenantID, input.agentID).first<TransferRow>())
-    return row
+    ).bind(input.id, input.userID, input.tenantID, input.agentID).first<TransferRow>()
+    return backend.workRunTransferStoreClaimedRow({
+      row: row ?? null,
+      userID: input.userID,
+      tenantID: input.tenantID,
+    }) ?? undefined
   }
 }
