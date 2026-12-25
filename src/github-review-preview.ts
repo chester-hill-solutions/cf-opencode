@@ -37,9 +37,14 @@ export async function githubReviewPreview(request: Request, options: GitHubRevie
   if (methodGate.action === "respond") return replyPlan(methodGate.reply)
   const inputPlan = backend.githubReviewPreviewInputPlan(await readInput(request))
   if (inputPlan.action === "respond") return replyPlan(inputPlan.reply)
-  const bindingPlan = backend.githubReviewPreviewBindingPlan(await options.binding())
+  const binding = await options.binding()
+  const bindingPlan = backend.githubReviewPreviewBindingPlan(binding)
   if (bindingPlan.action === "respond") return replyPlan(bindingPlan.reply)
-  if (bindingPlan.action === "throw") throw new TypeError(bindingPlan.error)
+  if (bindingPlan.action === "throw") {
+    // Reproduce the engine's URL error, including platform-specific code and input.
+    if (binding) new URL(binding.repository)
+    throw new TypeError(bindingPlan.error)
+  }
 
   const repository = bindingPlan.repository
   try {

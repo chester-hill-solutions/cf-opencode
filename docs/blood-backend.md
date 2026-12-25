@@ -274,7 +274,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/slack-reply-segments.ts` | `slack_reply_segments.blood` | UTF-16 code-unit Markdown segmentation: byte/char limits, line/fence detection, surrogate/CRLF-safe cuts, fence reopening, Slack notification neutralisation, bounded fallback | constants read from Blood; no JS regex or string slicing |
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/conversation/event-stream.ts` | `event_stream.blood` (reusing `events.blood`, `slack_forms.blood`, `conversation_admissions.blood`, `messages.blood` and `abi.blood` helpers) | Last-Event-ID `Number(header ?? "0") \|\| 0` normalization (hex/binary/octal, whitespace, -0, NaN, Infinity), reset/replay/connected open frame plans and response headers, subscriber membership/slow-queue/post-enqueue/drop plans, heartbeat cancel/keep/push job descriptor, heartbeat frame and pre/post-delivery reschedule plans | EventReplayStore reads, ReadableStream/Response construction, TextEncoder encoding, lifecycle job RPC, Date.now() clocks, subscriber Set membership and async orchestration |
-| `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, ticket record parsing/prompt assembly from `src/ticket-intake.ts`, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
+| `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
 | `src/conversation/harness-feedback-intake.ts` | `harness_feedback_intake.blood` (reusing `conversation_admissions.blood`, `control_plane.blood`, `slack_forms.blood` and `abi.blood` helpers) | Availability/method/report gates, `harnessFeedbackIssue:` storage keys, prior-state replay/unconfirmed precedence, UTC-day quota selection and threshold with ordered quota+filing put, daily-limit/declined response plans, and created/rejected/unknown write-outcome plans | env/config reads, bounded request-body reading, SHA-256 fingerprinting via WebCrypto, `Date.now()` clock and UTC day serialization, Durable Object storage transactions/reads/writes, GitHub issue I/O, `Response` construction and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/github-review-webhook.ts` | `github_review_webhook.blood` (reusing `abi.blood` JSON/UTF-16/JS-trim helpers, `conversation_admissions.blood` ordered-object helpers, `conversation_key.blood` `safe_decode_text`, `work_turn_link.blood` `is_conversation_key`, `publication_contract.blood` `is_publication_uuid` with ASCII lowercasing, `workspace_profile.blood` `encode_uri_component` and `github_review_trigger.blood` `parse_review_event`) | body/timeout constants, webhook path construction and validation, secret-plan validation/message composition, canonical route identity decoding, exact signature/content-type header gates, ordered request-gate precedence (method∈405 → route 404 → master 503 → content-type 400 → signature 401), delivery header/body/event normalization and 204/400 precedence, normalized event field order and forward 202/503 status plan | Request/Response, bounded body reading, UTF-8 decoding/JSON.parse, WebCrypto HMAC import/sign, signature verification, TypeError mapping and async orchestration |
@@ -462,7 +462,7 @@ listed decisions are resolved inside Blood.
 | `src/alert-delivery.ts` | `alert_delivery.blood` (reusing `workspace_check_registration.blood` Slack post URL/method/content-type constants, `conversation_admissions.blood` `ca_set`/`ca_member`/`ca_opt_field`/`ca_truthy_option`/`ca_raw_json`/`ca_str_json`/`ca_bool_json` helpers, `control_plane.blood` `ctrlp_js_string` and `abi.blood` JSON helpers) | severity classification (strict `=== "escalation"`), escalation-channel nullish fallback vs notice channel, token/channel truthiness delivery gate, JS value/string coercion for channel/token/message, Slack post request descriptor (URL/method/authorization/content-type), emoji prefix/text and ordered channel,text JSON body | env field reads preserving original access order and the second `SLACK_BOT_TOKEN` read, global `fetch` I/O, best-effort catch and async orchestration |
 | `src/conversation/harness-feedback-work.ts` | `harness_feedback_work.blood` | Verification, enqueue, retry and receipt plans | Store and issue calls |
 | `src/conversation/runtime-access.ts` | `runtime_access.blood` | Warm access and readiness identity gates | Runtime calls and clocks |
-| `src/github-review-preview.ts` | `github_review_preview.blood` | Input, reviewer and binding checks, trigger matches and reply plans | Bounded body reads, GitHub calls and HTTP responses |
+| `src/github-review-preview.ts` | `github_review_preview.blood` | Input, reviewer and binding checks, trigger matches and reply plans | Bounded body reads, WHATWG pathname parsing, GitHub calls and HTTP responses |
 | `src/github-review-source.ts` | `github_review_source.blood` | Source validation and projection | GitHub requests and native errors |
 | `src/work-run-transfer-route.ts` | `work_run_transfer_route.blood` | Request, claim, snapshot and offer decisions | Storage, authentication I/O and responses |
 | `src/workspace-access.ts` | `root_workspace_access.blood` | Catalog, Slack URL, status and connection selection | Environment and network access |
@@ -472,6 +472,8 @@ listed decisions are resolved inside Blood.
 | `src/automation-webhook-route.ts` | `automation_webhook_route.blood` | Scope, proofs, forwarding and response plans | WebCrypto, settings and HTTP I/O |
 | `src/slack-intake.ts` | `slack_intake.blood` | Mailbox admission, deduplication and status | Storage and HTTP I/O |
 | `src/ticket-intake.ts` | `ticket_intake.blood` | Repository allowlist, issue and source identity, bounded text, label rules, receipt keys, issue JSON and prompt | Public constants and types, JSON and UTF-16 wire conversion |
+| `src/conversation/slack-workspace-context.ts` | `slack_workspace_context.blood` | Retry matching, authored messages, requester, turn and history selection | Digest calls and asynchronous sequencing |
+| `src/slack-notices.ts` | `slack_notices.blood` | Notification text, Block Kit fields, stop states and queue context | UTF-16 transport |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -5370,3 +5372,29 @@ Workers workspace access, conversation Slack adapter and routing passed
 35 tests. Another 180 differential cases matched both the result and the
 ordered WebCrypto digest inputs. Typecheck and quality passed with unchanged
 ratchets.
+
+### Slack notice rendering and GitHub review URLs
+
+`slack_notices.blood` builds the ordered fallback text and Block Kit payload
+for generic notices, pending stop requests and stop outcomes. It reuses
+`mrkdwn_escape` and `has_verified_stop`. The portal quotes lone UTF-16 units
+for transport: plain text retains those units, while the mrkdwn renderer
+retains the original UTF-8 replacement behavior. All 1,145 comparisons with
+the prior wrapper matched, including literal escape tokens, Unicode, empty
+context, queue presence and verified-stop precedence. A queued stop request
+took 1.13 µs before and 2.99 µs after in Bun (median of seven warmed rounds
+of 2,000 calls).
+
+The preview adapter uses the platform URL parser to supply a pathname to
+`github_review_preview.blood`, which removes its first character and handles
+binding and repository selection. This removes the partial URL parser. All
+360 URL checks matched: valid paths used `new URL(...).pathname.slice(1)`
+as the reference, and malformed inputs matched the pre-port handler's error
+name, message, code and input with mocked request and network boundaries.
+
+Cron normalization now expands the multi-character uppercases omitted by
+Blood's simple Unicode mapping. Comparing all 3,037 code points for which
+Bun's uppercase and lowercase mappings differ from the source in at least
+one direction found 94 mismatches before the change and zero after. The
+75 expansion entries use the simple uppercase result as their key, so Greek
+lowercase and titlecase forms share entries.

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { slackNotice } from "../src/slack-notices"
 import {
   chunkText,
   formatSlackContext,
@@ -82,5 +83,16 @@ describe("text helpers", () => {
 
   test("mrkdwnEscape escapes the three characters", () => {
     expect(mrkdwnEscape("a & <b>")).toBe("a &amp; &lt;b&gt;")
+  })
+})
+
+test("Slack notice preserves plain UTF-16 text and escapes the mrkdwn section", () => {
+  const notice = slackNotice("~d800<&\ud800", "🍁", "~\udfff")
+  expect(notice).toEqual({
+    text: "~d800<&\ud800. 🍁 ~\udfff",
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: "*~d800&lt;&amp;�*\n🍁" } },
+      { type: "context", elements: [{ type: "plain_text", text: "~\udfff" }] },
+    ],
   })
 })

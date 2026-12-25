@@ -38,6 +38,7 @@ test "automation_timing normalize cron trims, uppercases and collapses runs" {
         r#"{"value":"*/15 9-17 * JAN,MAR MON-FRI"}"#
     assert atmt_out("normalizeCron", r#"{"text":"\t \t"}"#) == r#"{"value":""}"#
     assert atmt_out("normalizeCron", r#"{"text":"0 9 * * 1-5"}"#) == r#"{"value":"0 9 * * 1-5"}"#
+    assert automation_timing_normalize_cron_text("  ŉ\tǰ  ΐ և ᾀ ᾈ ﬗ ") == "ʼN J̌ Ϊ́ ԵՒ ἈΙ ἈΙ ՄԽ"
     assert atmt_out("normalizeCron", r#"{"text":"é ß ﬁ"}"#) == r#"{"value":"É SS FI"}"#
     for bad in ["{", "", "[]", "null", "{}", r#"{"text":1}"#] {
         assert atmt_out("normalizeCron", bad) == "REFUSED:-2"

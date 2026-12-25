@@ -1,0 +1,48 @@
+namespace aboiteau.backend
+
+// The plain notification includes context even when Block Kit is present.
+priv fn slack_notice_json(title: str, detail: str, context: str) -> str {
+    let fallback = "${title}."
+    if !detail.is_empty() { fallback.push(" ${detail}") }
+    let section = ca_str_json("*${mrkdwn_escape(title)}*\n${mrkdwn_escape(detail)}")
+    let blocks = "{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":${section}}}"
+    if !context.is_empty() {
+        fallback.push(" ${context}")
+        blocks.push(",{\"type\":\"context\",\"elements\":[{\"type\":\"plain_text\",\"text\":${ca_str_json(context)}}]}")
+    }
+    "{\"text\":${ca_str_json(fallback)},\"blocks\":[${blocks}]}"
+}
+
+priv fn slack_stop_notice(turn: std.json.Value) -> str {
+    if has_verified_stop(turn) {
+        return slack_notice_json("Stopped", "Queued follow-ups can continue.", "")
+    }
+    if ca_field_string(turn, "state") == .Some("completed") {
+        return slack_notice_json("Turn completed", "It finished before the stop took effect.", "")
+    }
+    slack_notice_json("Turn ended", "The turn ended while the stop was pending. Use !status for details.", "")
+}
+
+pub fn slack_notice_abi(input: [u8], mut out: [u8]) -> i32 {
+    let .Some(value) = read_json(input) else { return -2 }
+    let body = match ca_field_string(value, "kind") {
+        .Some("notice") => slack_notice_json(ca_field_string(value, "title") ?? "",
+            ca_field_string(value, "detail") ?? "", ca_field_string(value, "context") ?? ""),
+        .Some("requested") => {
+            let detail = if ca_field_string(value, "outcome") == .Some("waiting_for_runtime") {
+                "Waiting to reconnect to the runtime."
+            } else { "Waiting for the runtime to confirm the stop." }
+            let context = if ca_truthy_field(value, "queue") {
+                "Your new follow-up is queued."
+            } else { "Queued follow-ups stay in place while the turn settles." }
+            slack_notice_json("Stop requested", detail, context)
+        },
+        .Some("outcome") => slack_stop_notice(value),
+        _ => { return -2 }
+    }
+    write_text(body, mut out)
+}
+@export("slack_notice")
+pub fn wasm_slack_notice(input: [u8], mut out: [u8]) -> i32 {
+    slack_notice_abi(input, mut out)
+}

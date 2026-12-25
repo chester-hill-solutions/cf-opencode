@@ -53,7 +53,9 @@ export const githubReviewPreviewBackend = {
   githubReviewPreviewBindingPlan(
     binding: { repository?: unknown; bindingID?: unknown } | null | undefined,
   ): GitHubReviewPreviewBindingPlanJson {
-    return callJson({ binding: binding ?? null }, (p, l, o, ol) => wasm.github_review_preview_binding_plan(p, l, o, ol))
+    const url = binding?.repository
+    const pathname = typeof url === "string" && URL.canParse(url) ? new URL(url).pathname : null
+    return callJson({ binding: binding && { pathname, bindingID: binding.bindingID } }, wasm.github_review_preview_binding_plan)
   },
   githubReviewPreviewResultPlan(input: {
     input: GitHubReviewPreviewInputJson

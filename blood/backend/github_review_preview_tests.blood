@@ -151,35 +151,14 @@ test "github_review_preview binding plan extracts repositories and preserves err
     assert gppt_out("binding", r#"{"binding":0}"#) == missing
     assert gppt_out("binding", r#"{"binding":false}"#) == missing
 
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/acme/widget"}}"#) ==
+    assert gppt_out("binding", r#"{"binding":{"pathname":"/acme/widget"}}"#) ==
         r#"{"action":"proceed","repository":"acme/widget","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://GitHub.com/Acme/Widget/?x=1#y"}}"#) ==
-        r#"{"action":"proceed","repository":"Acme/Widget/","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com"}}"#) ==
+    assert gppt_out("binding", r#"{"binding":{"pathname":"/Acme/Widget/","bindingID":"id"}}"#) ==
+        r#"{"action":"proceed","repository":"Acme/Widget/","bindingID":"id"}"#
+    assert gppt_out("binding", r#"{"binding":{"pathname":""}}"#) ==
         r#"{"action":"proceed","repository":"","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/o/r?x"}}"#) ==
-        r#"{"action":"proceed","repository":"o/r","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"http://github.com/o/r"}}"#) ==
-        r#"{"action":"proceed","repository":"o/r","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/../b"}}"#) ==
-        r#"{"action":"proceed","repository":"b","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/b/.."}}"#) ==
-        r#"{"action":"proceed","repository":"a/","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/%2e%2e/b"}}"#) ==
-        r#"{"action":"proceed","repository":"b","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/%2E./b"}}"#) ==
-        r#"{"action":"proceed","repository":"b","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/./b"}}"#) ==
-        r#"{"action":"proceed","repository":"a/b","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a\\b/c"}}"#) ==
-        r#"{"action":"proceed","repository":"a/b/c","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/o/r//"}}"#) ==
-        r#"{"action":"proceed","repository":"o/r//","bindingID":null}"#
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/.."}}"#) ==
-        r#"{"action":"proceed","repository":"","bindingID":null}"#
-
-    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/acme/widget","bindingID":"${GPPT_BINDING}"}}"#) ==
-        r#"{"action":"proceed","repository":"acme/widget","bindingID":"${GPPT_BINDING}"}"#
+    assert gppt_out("binding", r#"{"binding":{"pathname":"abc"}}"#) ==
+        r#"{"action":"proceed","repository":"bc","bindingID":null}"#
 
     let invalid = r#"{"action":"throw","error":"Invalid URL"}"#
     for bad in [
@@ -187,12 +166,8 @@ test "github_review_preview binding plan extracts repositories and preserves err
         r#"{"binding":123}"#,
         r#"{"binding":[]}"#,
         r#"{"binding":{}}"#,
-        r#"{"binding":{"repository":null}}"#,
-        r#"{"binding":{"repository":123}}"#,
-        r#"{"binding":{"repository":""}}"#,
-        r#"{"binding":{"repository":"not a url"}}"#,
-        r#"{"binding":{"repository":"github.com/o/r"}}"#,
-        r#"{"binding":{"repository":"https://"}}"#,
+        r#"{"binding":{"pathname":null}}"#,
+        r#"{"binding":{"pathname":123}}"#,
     ] {
         assert gppt_out("binding", bad) == invalid
     }

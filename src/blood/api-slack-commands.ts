@@ -89,7 +89,34 @@ function textCall(input: unknown, invoke: (p: number, l: number, o: number, ol: 
   return callText(invoke, jsonForBlood(input))
 }
 
+type NoticeBlock =
+  | { type: "section"; text: { type: "mrkdwn"; text: string } }
+  | { type: "context"; elements: [{ type: "plain_text"; text: string }] }
+
+type SlackNoticeInput =
+  | { kind: "notice"; title: string; detail: string; context?: string }
+  | { kind: "requested"; outcome?: string; queue?: object }
+  | { kind: "outcome"; state: string; cancellation?: object }
+
 export const slackCommandsBackend = {
+  slackNotice(input: SlackNoticeInput): { text: string; blocks: NoticeBlock[] } {
+    // Unpaired UTF-16 units survived in plain text but became U+FFFD in mrkdwn.
+    // Quote the escape character too so user text can never impersonate a unit.
+    if (input.kind !== "notice") return callJson(input, wasm.slack_notice)
+    const quote = (text: string) => text.replace(/~|[\uD800-\uDFFF]/gu,
+      unit => unit === "~" ? "~~" : `~${unit.charCodeAt(0).toString(16)}`)
+    const result = callJson<{ text: string; blocks: NoticeBlock[] }>({
+      kind: "notice", title: quote(input.title), detail: quote(input.detail), context: quote(input.context ?? ""),
+    }, wasm.slack_notice)
+    const restore = (text: string, plain: boolean) => text.replace(/~~|~d[89a-f][0-9a-f]{2}/g,
+      token => token === "~~" ? "~" : plain ? String.fromCharCode(parseInt(token.slice(1), 16)) : "\uFFFD")
+    result.text = restore(result.text, true)
+    for (const block of result.blocks) {
+      if (block.type === "context") block.elements[0].text = restore(block.elements[0].text, true)
+      else block.text.text = restore(block.text.text, false)
+    }
+    return result
+  },
   slackCommandHelp(): string {
     return callText((p, l, o, ol) => wasm.slack_command_help(p, l, o, ol), "")
   },

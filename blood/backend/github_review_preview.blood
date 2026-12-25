@@ -11,7 +11,7 @@ namespace aboiteau.backend
 //
 // Reuses abi.blood JSON/UTF-16/JS-trim helpers, conversation_admissions.blood
 // ordered object helpers, agent_policy.blood Cc control detection,
-// agent_tools.blood URL pathname extraction, github_review_report.blood
+// github_review_report.blood
 // reviewer-request selection and github_review_trigger.blood match_review_state.
 //
 // ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or a wrong
@@ -259,75 +259,6 @@ pub fn github_review_preview_input_plan_value(document: std.json.Value) -> Optio
     .Some(ca_set(out, "input", grpv_input_value(parsed)))
 }
 
-/// Absolute scheme://authority URL with a non-empty authority. Binding
-/// repositories are canonical workspace URLs; pathname extraction reuses
-/// agent_tools.blood's new URL(url).pathname.slice(1) helper and then applies
-/// WHATWG path-segment normalization for dot segments.
-priv fn grpv_valid_absolute_url(raw: str) -> bool {
-    if raw.len() < 4u64 { return false }
-    let first = raw.byte(0)
-    let alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
-    if !alpha { return false }
-    let colon: i64 = -1
-    for i in 1..raw.len() {
-        let c = raw.byte(i)
-        if c == ':' {
-            colon = i.to_i64()
-            break
-        }
-        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '+' || c == '-' || c == '.'
-        if !ok { return false }
-    }
-    if colon < 0 { return false }
-    let after = colon.to_u64() + 1u64
-    if after + 1u64 >= raw.len() { return false }
-    let slash = raw.byte(after)
-    let backslash = raw.byte(after + 1u64)
-    if (slash != '/' && slash != '\\') || (backslash != '/' && backslash != '\\') { return false }
-    let authority_start = after + 2u64
-    if authority_start >= raw.len() { return false }
-    let c = raw.byte(authority_start)
-    if c == '/' || c == '\\' || c == '?' || c == '#' { return false }
-    true
-}
-
-priv fn grpv_dot_join(segments: Vec<str>) -> str {
-    let out: str = ""
-    for i in 0..segments.len() {
-        if i > 0u64 { out.push("/") }
-        out.push(segments[i].clone())
-    }
-    out
-}
-
-/// WHATWG special-URL path normalization on the slash-less path slice:
-/// backslashes count as separators, percent-encoded dot segments are dots,
-/// dot segments collapse and a trailing dot segment keeps a trailing slash.
-priv fn grpv_normalize_path(path: str) -> str {
-    let replaced = path.replace("\\", "/")
-    let parts = replaced.split("/")
-    let kept: Vec<str> = []
-    let last_dot: bool = false
-    for part in parts {
-        let lower = std.text.ascii_lower_str(part)
-        let dotted = lower.replace("%2e", ".")
-        if dotted == "." {
-            last_dot = true
-            continue
-        }
-        if dotted == ".." {
-            if kept.len() > 0u64 { let _removed = kept.pop() ?? "" }
-            last_dot = true
-            continue
-        }
-        kept.push(part.clone())
-        last_dot = false
-    }
-    if last_dot { kept.push("") }
-    grpv_dot_join(kept)
-}
-
 pub fn github_review_preview_binding_plan_value(document: std.json.Value) -> Option<std.json.Value> {
     let binding: std.json.Value = match ca_opt_field(document, "binding") {
         .Some(found) => found,
@@ -336,29 +267,16 @@ pub fn github_review_preview_binding_plan_value(document: std.json.Value) -> Opt
     if !json_truthy(binding) {
         return .Some(grpv_respond(grpv_error_reply(409.0, GRPV_MISSING_BINDING_ERROR)))
     }
-    match binding {
-        .Object { .. } => {}
-        _ => {
-            let out = ca_empty_object()
-            let out = ca_set(out, "action", grpv_str("throw"))
-            return .Some(ca_set(out, "error", grpv_str(GRPV_INVALID_URL_ERROR)))
-        },
-    }
-    let raw = match ca_opt_field(binding, "repository") {
-        .Some(.Str { value: text }) => text,
-        _ => {
-            let out = ca_empty_object()
-            let out = ca_set(out, "action", grpv_str("throw"))
-            return .Some(ca_set(out, "error", grpv_str(GRPV_INVALID_URL_ERROR)))
-        },
-    }
-    if !grpv_valid_absolute_url(raw) {
-        let out = ca_empty_object()
-        let out = ca_set(out, "action", grpv_str("throw"))
+    // WHATWG URL pathnames are ASCII. Match pathname.slice(1), including
+    // an empty path or an opaque non-hierarchical scheme.
+    let .Some(path) = ca_field_string(binding, "pathname") else {
+        let out = ca_set(ca_empty_object(), "action", grpv_str("throw"))
         return .Some(ca_set(out, "error", grpv_str(GRPV_INVALID_URL_ERROR)))
     }
-    let normalized_raw = raw.replace("\\", "/")
-    let repository = grpv_normalize_path(at_repo_path(normalized_raw))
+    let repository = if path.is_empty() { "" } else {
+        let first = std.text.decode_char(path, 0)
+        path[first.len..path.len()].clone()
+    }
     let binding_id: std.json.Value = match ca_opt_field(binding, "bindingID") {
         .Some(.Str { value: text }) => grpv_str(text),
         _ => .Null,

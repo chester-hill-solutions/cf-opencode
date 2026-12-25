@@ -98,14 +98,87 @@ pub fn automation_timing_normalize_cron_text(text: str) -> str {
             out.push(" ")
             gap = false
         }
-        if c == 0xDF { out.push("SS") }
-        else if c == 0xFB00 { out.push("FF") }
-        else if c == 0xFB01 { out.push("FI") }
-        else if c == 0xFB02 { out.push("FL") }
-        else if c == 0xFB03 { out.push("FFI") }
-        else if c == 0xFB04 { out.push("FFL") }
-        else if c == 0xFB05 || c == 0xFB06 { out.push("ST") }
-        else { out.push_scalar(c) }
+        // std.text.upper uses simple case mappings. These are the remaining
+        // multi-scalar String.toUpperCase expansions, keyed by the simple
+        // uppercase code point (including Greek titlecase forms).
+        match c {
+            0xDF => out.push("SS"),
+            0x149 => out.push("ʼN"),
+            0x1F0 => out.push("J̌"),
+            0x390 => out.push("Ϊ́"),
+            0x3B0 => out.push("Ϋ́"),
+            0x587 => out.push("ԵՒ"),
+            0x1E96 => out.push("H̱"),
+            0x1E97 => out.push("T̈"),
+            0x1E98 => out.push("W̊"),
+            0x1E99 => out.push("Y̊"),
+            0x1E9A => out.push("Aʾ"),
+            0x1F50 => out.push("Υ̓"),
+            0x1F52 => out.push("Υ̓̀"),
+            0x1F54 => out.push("Υ̓́"),
+            0x1F56 => out.push("Υ̓͂"),
+            0x1F88 => out.push("ἈΙ"),
+            0x1F89 => out.push("ἉΙ"),
+            0x1F8A => out.push("ἊΙ"),
+            0x1F8B => out.push("ἋΙ"),
+            0x1F8C => out.push("ἌΙ"),
+            0x1F8D => out.push("ἍΙ"),
+            0x1F8E => out.push("ἎΙ"),
+            0x1F8F => out.push("ἏΙ"),
+            0x1F98 => out.push("ἨΙ"),
+            0x1F99 => out.push("ἩΙ"),
+            0x1F9A => out.push("ἪΙ"),
+            0x1F9B => out.push("ἫΙ"),
+            0x1F9C => out.push("ἬΙ"),
+            0x1F9D => out.push("ἭΙ"),
+            0x1F9E => out.push("ἮΙ"),
+            0x1F9F => out.push("ἯΙ"),
+            0x1FA8 => out.push("ὨΙ"),
+            0x1FA9 => out.push("ὩΙ"),
+            0x1FAA => out.push("ὪΙ"),
+            0x1FAB => out.push("ὫΙ"),
+            0x1FAC => out.push("ὬΙ"),
+            0x1FAD => out.push("ὭΙ"),
+            0x1FAE => out.push("ὮΙ"),
+            0x1FAF => out.push("ὯΙ"),
+            0x1FB2 => out.push("ᾺΙ"),
+            0x1FBC => out.push("ΑΙ"),
+            0x1FB4 => out.push("ΆΙ"),
+            0x1FB6 => out.push("Α͂"),
+            0x1FB7 => out.push("Α͂Ι"),
+            0x1FC2 => out.push("ῊΙ"),
+            0x1FCC => out.push("ΗΙ"),
+            0x1FC4 => out.push("ΉΙ"),
+            0x1FC6 => out.push("Η͂"),
+            0x1FC7 => out.push("Η͂Ι"),
+            0x1FD2 => out.push("Ϊ̀"),
+            0x1FD3 => out.push("Ϊ́"),
+            0x1FD6 => out.push("Ι͂"),
+            0x1FD7 => out.push("Ϊ͂"),
+            0x1FE2 => out.push("Ϋ̀"),
+            0x1FE3 => out.push("Ϋ́"),
+            0x1FE4 => out.push("Ρ̓"),
+            0x1FE6 => out.push("Υ͂"),
+            0x1FE7 => out.push("Ϋ͂"),
+            0x1FF2 => out.push("ῺΙ"),
+            0x1FFC => out.push("ΩΙ"),
+            0x1FF4 => out.push("ΏΙ"),
+            0x1FF6 => out.push("Ω͂"),
+            0x1FF7 => out.push("Ω͂Ι"),
+            0xFB00 => out.push("FF"),
+            0xFB01 => out.push("FI"),
+            0xFB02 => out.push("FL"),
+            0xFB03 => out.push("FFI"),
+            0xFB04 => out.push("FFL"),
+            0xFB05 => out.push("ST"),
+            0xFB06 => out.push("ST"),
+            0xFB13 => out.push("ՄՆ"),
+            0xFB14 => out.push("ՄԵ"),
+            0xFB15 => out.push("ՄԻ"),
+            0xFB16 => out.push("ՎՆ"),
+            0xFB17 => out.push("ՄԽ"),
+            _ => out.push_scalar(c),
+        }
     }
     out
 }

@@ -17,6 +17,23 @@ import {
 } from "../src/messages"
 
 describe("Blood backend portal", () => {
+  test("review preview uses the host URL pathname, including opaque and encoded paths", () => {
+    for (const repository of [
+      "https://github.com/acme/widget", "https://GitHub.com/Acme/Widget/?x=1#y",
+      "https://github.com", "https://github.com/o/r?x", "http://github.com/o/r",
+      "https://github.com/a/../b", "https://github.com/a/b/..", "https://github.com/a/%2e%2e/b",
+      "https://github.com/a/%2E./b", "https://github.com/a/./b", "https://github.com/a\\b/c",
+      "https://github.com/o/r//", "https://github.com/..", "mailto:a@b", "https://example.test/é/🍁",
+    ]) {
+      expect(backend.githubReviewPreviewBindingPlan({ repository, bindingID: "id" })).toEqual({
+        action: "proceed", repository: new URL(repository).pathname.slice(1), bindingID: "id",
+      })
+    }
+    for (const repository of [null, 123, "", "not a url", "github.com/o/r", "https://", "https://bad:port/o/r"]) {
+      expect(backend.githubReviewPreviewBindingPlan({ repository })).toEqual({ action: "throw", error: "Invalid URL" })
+    }
+  })
+
   test("grows its shared input and output buffers for large strings", () => {
     const left = "a".repeat(20_000)
     const right = "a".repeat(20_000)
@@ -33,6 +50,11 @@ describe("Blood backend portal", () => {
     expect(safeDecode("%")).toBeUndefined()
     expect(safeDecode("%ZZ")).toBeUndefined()
     expect(safeDecode("%FF")).toBeUndefined()
+  })
+
+  test("cron normalization follows JavaScript multi-code-point uppercase mappings", () => {
+    const text = "ŉ  ǰ\tΐ և ᾀ ᾈ ﬗ ß ﬁ"
+    expect(backend.automationTimingNormalizeCron(text)).toBe(text.toUpperCase().replace(/[ \t]+/g, " "))
   })
 
   test("renders cron descriptions and matches through Blood", () => {

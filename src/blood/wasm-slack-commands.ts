@@ -1,5 +1,6 @@
 /** Wasm export signatures for Slack command decisions. */
 export interface SlackCommandWasmExports {
+  slack_notice(input: number, length: number, out: number, outLength: number): number
   slack_command_help(input: number, length: number, out: number, outLength: number): number
   slack_command_route(input: number, length: number, out: number, outLength: number): number
   slack_command_error_reply(input: number, length: number, out: number, outLength: number): number
