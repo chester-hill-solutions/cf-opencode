@@ -95,6 +95,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-github-review-runner.ts` | Wasm export signatures for GitHub review runner decision methods |
 | `src/blood/api-github-review-report.ts` | GitHub review report constants, brief/precheck, reviewer selection, source/recheck/admission, request/failure and parse decision methods |
 | `src/blood/wasm-github-review-report.ts` | Wasm export signatures for GitHub review report decision methods |
+| `src/blood/api-github-workflow-runs.ts` | GitHub workflow-runs constants, request plan, repository identity gate and result projection decision methods |
+| `src/blood/wasm-github-workflow-runs.ts` | Wasm export signatures for GitHub workflow-runs decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
@@ -233,6 +235,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, ticket record parsing/prompt assembly from `src/ticket-intake.ts`, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
 | `src/conversation/harness-feedback-intake.ts` | `harness_feedback_intake.blood` (reusing `conversation_admissions.blood`, `control_plane.blood`, `slack_forms.blood` and `abi.blood` helpers) | Availability/method/report gates, `harnessFeedbackIssue:` storage keys, prior-state replay/unconfirmed precedence, UTC-day quota selection and threshold with ordered quota+filing put, daily-limit/declined response plans, and created/rejected/unknown write-outcome plans | env/config reads, bounded request-body reading, SHA-256 fingerprinting via WebCrypto, `Date.now()` clock and UTC day serialization, Durable Object storage transactions/reads/writes, GitHub issue I/O, `Response` construction and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
+| `src/github-workflow-runs.ts` | `github_workflow_runs.blood` (reusing `github_review_source.blood` shared GET request plan/authorization/lowercase equality/response gate, `workspace_github_ci.blood` run schema/run URL/page limit, `workspace_repository.blood` commit predicate, `conversation_admissions.blood` ordered JSON helpers, `slack_forms.blood` number formatting and `abi.blood` helpers) | repository URL→slug and commit/token input validation, workflow-run GET request plan (endpoint/header/timeout/byte cap), repository identity gate, provider page bounds, exact push/SHA/repository row matching, ISO `updated_at` JS `Date.parse` normalization (fractions, offsets, 24:00, date normalization), shared run schema projection, invalid-row filtering, empty-page handling, duplicate-ID rejection and truncation precedence | GitHub network I/O, `Headers`/`AbortSignal`/`readBoundedJsonResponse` and body cancellation, `GitHubWorkflowRunsError` construction/throw mapping and async orchestration |
 | `src/github-review-report.ts` | `github_review_report.blood` (reusing `github_review_trigger.blood` `match_review`, `conversation_admissions.blood` ordered-object helpers, `slack_forms.blood` JS number formatting and `abi.blood` helpers) | brief validation (conversation truthiness, model regex, JS trim and UTF-8 byte bound), eligibility precheck precedence (`invalid_brief` before event match reasons), requested reviewer user/team selection, immutable source projection field order, stale-source recheck precedence (`source_unavailable` → match reason → `base_changed`), admission gate (`admission_unconfirmed`/`admission_denied`), provider request method/header/timeout/body field-order plan with system instructions and message order, dispatch failure `provider_unconfirmed`/`provider_not_contacted` classification, completion reply usage/choice validation (safe-integer counts, details/cached bounds, total/cached refine, trimmed report code-point bounds, refusal/function_call/tool_calls restrictions) and `reported`/`invalid_reply` outcome precedence | GitHub/provider network I/O, source parsing and JSON diff serialization, SHA-256 hashing/freeze identity, Request/Response/Headers and `AbortSignal`/`readBoundedJsonResponse`, grant/proxy calls, error throwing and async orchestration |
 | `src/internet-policy.ts` | `internet_policy.blood` | hostname canonicalisation/refusal, pattern tokenizer and character classes, bounded DP matcher, policy parsing/error messages, combined allow check, settings policy list |
   | `openInternet` constant |
@@ -3542,5 +3545,65 @@ tests/github-review-source.test.ts tests/github-workflow-runs.test.ts` passed
 / 0 violations; lint ratchet 741 existing identities, no new debt; strict types
 165 existing diagnostics, no new debt; DRY 43/355 at 40 and 29/262 at 50;
 telemetry; file size 4 existing no growth) and `bun run check:config` exited 0;
+`bun run build:ui && bun run check:client-bundle` exited 0; `bun run
+test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (GitHub workflow-run validation and projection decisions)
+
+A 55-scenario differential run compared the archived `git archive HEAD`
+`src/github-workflow-runs.ts` with the Blood-backed wrapper in the same Bun
+process using mocked fetchers, fresh `Response` bodies and request inspection.
+Repository/commit/token validation, fetch call counts, request URL/method/
+redirect/headers/AbortSignal, provider repository identity failures, redirect
+and error-status handling, ISO `updated_at` edges (fractions, offsets, 24:00,
+date normalization, pre-epoch, lowercase `z`, 64-character cap), page bounds,
+invalid-row filtering, duplicate run IDs, empty pages, truncation, name
+trimming/control rejection/code-point limits, field order and
+`GitHubWorkflowRunsError` name/message/code matched exactly (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 1000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `githubWorkflowRunsConstants` | 2.946 us |
+| `githubWorkflowRunsRequestPlan` (valid) | 12.210 us |
+| `githubWorkflowRunsRequestPlan` (invalid) | 1.341 us |
+| `githubWorkflowRunsRepositoryGate` | 0.828 us |
+| `githubWorkflowRunsResult` (2 rows) | 22.108 us |
+
+Same-process wrapper comparison (warmed, median of 7 rounds, mocked fetcher
+returning a fresh 200 JSON `Response`):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `readGitHubWorkflowRuns` (valid, mocked fetch) | 160.729 us | 264.348 us | 1.64x |
+
+Repository URL-to-slug extraction, commit/token validation, the workflow-run
+GET request plan, repository identity gate, provider page validation,
+push/SHA/repository row matching, nested ISO timestamp parsing, run schema
+projection via the existing workspace GitHub CI schema, duplicate rejection and
+truncation projection now run in `github_workflow_runs.blood`. TypeScript
+retains GitHub network I/O via `readGitHubReviewRepository` and fetch,
+`Headers`/`AbortSignal`/`readBoundedJsonResponse` and body cancellation,
+response gate delegation, `GitHubWorkflowRunsError` construction/throw mapping
+and async orchestration. Reused instead of duplicating: `github_review_source.blood`
+(new public shared GET plan, authorization, lowercase-equality helpers and
+existing response gate), `workspace_github_ci.blood` (new public run-schema
+validator, run URL and public page limit), `workspace_repository.blood`
+commit predicate, `conversation_admissions.blood` ordered JSON helpers,
+`slack_forms.blood` number formatting and `abi.blood` helpers.
+
+Verification for this wave: `bun run build:blood` produced 17,235,531 bytes
+(sha256 `1d0d586febc73f76c74766d89183f3c9fb3440ac7e562dc56aefb051068f555d`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,351 tests (7 new in
+`github_workflow_runs_tests.blood`); targeted `bun test
+tests/github-workflow-runs.test.ts` passed 5 tests; `bun test tests` passed
+1,426 tests / 189 files; `bun run typecheck`, `bun run check:quality`
+(tenancy 505 files / 17 allowlisted / 0 violations; lint ratchet 1,312 files
+with 741 existing identities, no new debt; strict types 165 existing
+diagnostics, no new debt; DRY 43/355 at 40 and 29/262 at 50; telemetry; file
+size 4 existing no growth) and `bun run check:config` exited 0;
 `bun run build:ui && bun run check:client-bundle` exited 0; `bun run
 test:workers` was left to parent integration.
