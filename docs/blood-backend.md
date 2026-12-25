@@ -162,6 +162,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-file-tools.ts` | `workspace_file_tools.blood` | tool names and registration descriptors/schemas, plugin gate, path grants, read/edit/head/observe input validation, canonical edit input and handle/ledger keys, proposed intent, claim/save plans, receipt/result/queue-position validation and projection, edit/inspect/read/head response plans, post failure text and dispatch gate | Request/Response and workspace fetch, ledger transactions, SHA-256/random UUIDs, timeouts, error-class throws and orchestration |
 | `src/conversation/automations.ts` | `automations.blood` (reusing `turns.blood`, `branch_grant.blood`, `workspace_review_evidence.blood`, `work_turn_link.blood`, `conversation_admissions.blood` helpers and `abi.blood`) | control path and route/method precedence, scope/owner/destination fences, rule-fence and manual-run strict validation, stale-schedule and save/removal gates, stored-record and prior-run projection, public run/receipt ordering, live/bounded receipt selection, occurrence/admission/owner decisions, wake/arm scheduling plans, delivery readiness/destination verification/retry/exhaustion plans, stable status-view sorting and decoration, exact error/reply envelopes | Intl schedule planning, storage/DO transactions and locks, clocks, random UUIDs, Slack/GitHub/workspace I/O, error-class/Response construction and orchestration |
 | `src/conversation/control-plane.ts` | `control_plane.blood` (reusing `questions.blood`, `slack_forms.blood`, `workspace_review_evidence.blood`, `conversation_admissions.blood` and `control_auth.blood`/`abi.blood` helpers) | constants and denial feedback JS-trim/UTF-16 bound, answer input validation and fallback order, answer plan state/repository-turn gates, answer error classification precedence, owner/session/phase and pending-form gates, pending-forms access, question precheck/filter/projection and unavailable plans, Slack input/state gates and form selection/secret/field/answer validation, permission scoped/fallback/owner-session/reply-decision/live/error/generic-gate/scoped-result plans and permission telemetry descriptors, repository turn, reply-upgrade/form plans, form observation payload with explicit undefined markers, ok response and Slack catch envelopes | storage/DO reads and writes, transactions and locks, OpenCode client calls, SecretField sealing, clocks (`Date.now`), crypto/token generation, telemetry emission, error classes/throw mapping, `Response` construction and orchestration |
+| `src/conversation/webhook-delivery.ts` | `webhook_delivery.blood` (reusing `automations.blood` route-path constants, `tenancy.blood` conversation-key parsing, `slack_forms.blood` JS number formatting, `provider_catalog_cache.blood` numeric JSON values, `conversation_admissions.blood` JSON/option helpers and `abi.blood`) | route/settings predicates, request/owner/ingest-owner/scope gates, receive hook/path/timestamp gates, 60-second 30-request rate plan, 7-day receipt liveness/key/expiry range/delete/log-key plans, duplicate conflict/replay plans, hook event-pattern validation and scalar payload mapping/projection, evaluation precedence, untrusted task assembly, blocked-entry/receipt/acknowledgement/error response plans | Durable Object storage/transactions/locks, D1 owner-identity reads, SHA-256 digests, random UUIDs, clocks (`Date.now`), `Request.json` parsing, `Response` construction and orchestration |
 | `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
 | `src/email.ts` | `email.blood` | From identity, APP_ORIGIN normalisation, encoded links, text/HTML rendering and escaping, verification/reset copy | Cloudflare EMAIL binding sender |
 | `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
@@ -379,18 +380,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 12447126 bytes -> blood/backend/aboiteau_backend.wasm (sha256 6c8b9f36d9197f56c341b05bd303354cc6423f2320a88ca8a1905e17080cf757)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=941 executed=9 passed=941 failed=0 skipped=0 refused=0 cached=932` (exit 0)
+- `bun run build:blood` — `built 13007854 bytes -> blood/backend/aboiteau_backend.wasm (sha256 0ca474a155396f5edf5e2ec9953597a6dfa75253579c3eb2b129afaa26e511ba)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=978 executed=7 passed=978 failed=0 skipped=0 refused=0 cached=971` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.15 s (exit 0)
-- targeted worker suite (`bunx vitest run test/workspace-repository.test.ts`) — 1 file / 18 tests passed in 8.82 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.86 s (exit 0)
+- targeted worker suite (`bunx vitest run test/automation-webhook.test.ts`) — 1 file / 12 tests passed in 8.28 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 144 domain modules, 245 `.blood` sources, 100 `*_tests.blood` suites,
-1372 `@export` wrappers, 941 Blood tests and 112,808 lines of Blood.
+Blood backend totals: 146 domain modules, 253 `.blood` sources, 104 `*_tests.blood` suites,
+1448 `@export` wrappers, 978 Blood tests and 118,594 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2455,12 +2456,77 @@ candidate is `src/conversation/webhook-settings.ts` (owner/hook validation,
 event/field mapping and saved-hook projection), alongside
 `src/conversation/startup-context.ts` and the remaining conversation
 maintenance/settings-usage routes.
+### Wave added on 2026-12-25 (webhook-delivery decisions)
+
+A 151-check differential run compared the archived `git archive HEAD`
+`src/conversation/webhook-delivery.ts` (imports rebound to this checkout) with
+the Blood-backed wrapper in the same Bun process using mocked Durable Object
+storage/transactions/list ordering, lock/scope/matches, accept/bounded and
+owner-identity D1 seams, a fixed clock and deterministic UUIDs. Returned
+`Response` status/headers/body text, thrown errors, operation traces
+(list/get/getMany/put/delete/accept/scope/matches/lock order), stored snapshots
+and clock/UUID call logs matched exactly (0 diffs) across route/settings
+predicates; scope gate return-current/null/check-owner with missing/invalid/null
+keys and owner match/fetch failures; request method/key/env/agent gates;
+management/ingest owner and scope checks; receive hook/path/timestamp boundaries
+(±300000 ms); 30/29/stale-window rate limiting; accepted/filtered/invalid
+mapping/malformed/paused/scope-mismatch/accept-throw ingest paths; scalar task
+JSON parity (`1.0`, `-0`, escaped strings, emoji and U+2028); duplicate replay
+accepted/skipped/no-run/conflict/expired/one-millisecond-live boundaries; mixed
+expiry-log deletion and live/future receipts; and management view/foreign/missing
+userID paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `webhookDeliveryConstants` | 2.010 us | `webhookIsRoute` | 0.647 us |
+| `webhookIsSettings` | 0.607 us | `webhookRequestGate` | 0.796 us |
+| `webhookOwnerGate` | 1.141 us | `webhookIngestOwnerAllowed` | 3.111 us |
+| `webhookScopeGate` | 1.434 us | `webhookScopeOwnerMatches` | 0.887 us |
+| `webhookReceiveGate` | 2.135 us | `webhookRatePlan` | 1.595 us |
+| `webhookReceiptLive` | 1.268 us | `webhookReceiptKey` | 0.778 us |
+| `webhookExpireRange` | 1.553 us | `webhookExpireKeys` | 3.643 us |
+| `webhookExpiryLogKey` | 1.262 us | `webhookEntryStatus` | 0.600 us |
+| `webhookReceipt` | 1.570 us | `webhookAckPlan` | 2.155 us |
+| `webhookDuplicatePlan` (conflict) | 6.068 us | `webhookDuplicatePlan` (replay) | 6.750 us |
+| `webhookErrorPlan` | 1.097 us | `webhookEvaluate` (paused) | 2.386 us |
+| `webhookEvaluate` (filtered) | 2.681 us | `webhookEvaluate` (accepted) | 3.620 us |
+| `webhookMapHookData` | 3.297 us | `webhookTaskPlan` | 3.079 us |
+| `webhookBlockedEntry` | 5.339 us | | |
+
+Every pure webhook-delivery decision stays at or below 6.8 us on this
+low-frequency ingest path. Route/settings predicates, request/owner/ingest-owner/
+scope gates, hook-path/timestamp fences, 60-second 30-request rate planning,
+7-day receipt liveness/key/expiry range/delete/log-key plans, duplicate
+conflict/replay plans, hook event-pattern validation and scalar payload mapping,
+evaluation precedence, untrusted task assembly, blocked-entry/receipt/
+acknowledgement/error response plans now run in `webhook_delivery.blood`;
+`src/conversation/webhook-delivery.ts` retains Durable Object
+storage/transactions/locks, D1 owner-identity reads, WebCrypto SHA-256 digests,
+`crypto.randomUUID`, clocks (`Date.now`), `Request.json` parsing,
+`Response` construction via `webhookResponse` and orchestration. Reused
+instead of duplicating: `ca_*` ordered JSON/option helpers
+(`conversation_admissions.blood`), `parse_conversation_key_text`
+(`tenancy.blood`), `js_number_to_string` (`slack_forms.blood`),
+`provider_catalog_number_value` (`provider_catalog_cache.blood`),
+`AM_WEBHOOK_*` path constants (`automations.blood`) and
+`utf16_length`/`json_truthy` (`abi.blood`). The mapping contract used by
+evaluation now lives in Blood (`webhookMapHookData` is exposed for reuse);
+`src/conversation/webhook-settings.ts` still keeps its own TypeScript
+`mapHookData` and config validation. The next single-file candidate is
+`src/conversation/webhook-settings.ts` (owner/hook validation, saved-hook
+projection and delegating field mapping to the shared Blood mapping), alongside
+`src/conversation/startup-context.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 11,753,081 bytes
-  (`sha256 26a5b1e1fa1fb5aa03ba44f1c523c6cd6c250030c11929f39747bd462b96467e`),
-  zero-import self-contained cdylib; the collector module adds no top-level
-  initialization and loads with the single instance. The committed wasm keeps
+- `blood/backend/aboiteau_backend.wasm` — 13,007,854 bytes
+  (`sha256 0ca474a155396f5edf5e2ec9953597a6dfa75253579c3eb2b129afaa26e511ba`),
+  zero-import self-contained cdylib; the webhook-delivery module adds no
+  top-level initialization and loads with the single instance. The committed wasm keeps
   `typecheck`, `test` and deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
