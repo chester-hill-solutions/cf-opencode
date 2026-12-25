@@ -1,0 +1,199 @@
+namespace aboiteau.backend
+
+// Pure branch-receipt projection from src/conversation/branch-receipt.ts.
+//
+// The single-snapshot receipt composes the already-ported pieces instead of
+// duplicating them: turn lookup and lost-queue reconciliation reuse
+// turns.blood, progress/attention reuse work_progress.blood, restore-failure
+// parsing reuses workspace_source_checkpoint.blood and checkpoint status
+// projection reuses source_checkpoint.blood. JSON field lookup/truthiness
+// reuse abi.blood and messages.blood. No I/O, clocks, crypto or error classes
+// live here; the TypeScript wrapper only calls the one ABI export.
+//
+// ABI export (UTF-8 JSON in, UTF-8 JSON out; malformed JSON, a null state, an
+// invalid task.turnID or a refused nested progress lookup returns -2, a
+// too-small output buffer returns -1).
+
+pub const BR_UNDEFINED_KEY: str = WSC_UNDEFINED_KEY
+
+priv fn br_json_str(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn br_encode_value(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value)
+}
+
+priv fn br_undefined_json() -> str {
+    "{\"${BR_UNDEFINED_KEY}\":true}"
+}
+
+priv fn br_decode_json(text: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn br_truthy_field(document: std.json.Value, key: str) -> bool {
+    match json_property(document, key) {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+// JS strict equality for JSON primitives, keeping absent (undefined) distinct
+// from null. Arrays and objects are distinct references unless both absent.
+priv fn br_strict_equal(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    match left {
+        .None => match right {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(l) => match right {
+            .None => false,
+            .Some(r) => match l {
+                .Null => match r {
+                    .Null => true,
+                    _ => false,
+                },
+                .Bool { value: a } => match r {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Str { value: a } => match r {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match r {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .List { .. } => false,
+                .Object { .. } => false,
+            },
+        },
+    }
+}
+
+priv fn br_field_json_or_marker(document: std.json.Value, key: str) -> str {
+    match json_property(document, key) {
+        .Some(value) => br_encode_value(value),
+        .None => br_undefined_json(),
+    }
+}
+
+priv fn br_field_or_null(document: std.json.Value, key: str) -> std.json.Value {
+    match json_property(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+// recovery.source?.sha256 ?? null: only an object source can carry sha256.
+priv fn br_source_sha_json(status_doc: std.json.Value) -> str {
+    let source = br_field_or_null(status_doc, "source")
+    if !source.is_object() { return "null" }
+    match json_property(source, "sha256") {
+        .Some(.Null) => "null",
+        .Some(value) => br_encode_value(value),
+        .None => "null",
+    }
+}
+
+// recovery.<failure>?.reason ?? null: primitives and arrays have no reason.
+priv fn br_failure_reason_json(status_doc: std.json.Value, key: str) -> str {
+    let failure = br_field_or_null(status_doc, key)
+    if !failure.is_object() { return "null" }
+    match json_property(failure, "reason") {
+        .Some(.Null) => "null",
+        .Some(value) => br_encode_value(value),
+        .None => "null",
+    }
+}
+
+priv fn br_field_json_or_null(document: std.json.Value, key: str) -> str {
+    br_encode_value(br_field_or_null(document, key))
+}
+
+/// Project the durable source-checkpoint status into the branch recovery view.
+priv fn br_recovery_json(state: std.json.Value) -> str {
+    let raw_restore = br_field_or_null(state, "sourceRestoreFailure")
+    let parsed_restore = parse_source_restore_failure_value(raw_restore)
+    let restore: std.json.Value = if parsed_restore == br_undefined_json() {
+        .Null
+    } else {
+        br_decode_json(parsed_restore)
+    }
+    let status = source_checkpoint_status_value(ScStatusIn { state: state.clone(), restore: restore })
+    let status_doc = br_decode_json(status)
+    let checkpoint_at = br_field_json_or_null(status_doc, "workspaceCheckpointAt")
+    let pending = br_field_json_or_null(status_doc, "checkpointPending")
+    let active = br_field_json_or_null(status_doc, "activityAfterCapture")
+    let restore_failure = br_field_json_or_null(status_doc, "sourceRestoreFailure")
+    "{\"workspaceCheckpointAt\":${checkpoint_at},\"checkpointPending\":${pending},\"sourceSHA256\":${br_source_sha_json(status_doc)},\"activityAfterCapture\":${active},\"sourceRestoreFailure\":${restore_failure},\"sourceFailure\":${br_failure_reason_json(status_doc, "sourceFailure")},\"workspaceFailure\":${br_failure_reason_json(status_doc, "workspaceFailure")}}"
+}
+
+/// Build the public receipt JSON string. None mirrors the nested turn-lookup
+/// ABI refusal (-2) for a missing/non-string turnID or refused progress read.
+pub fn branch_receipt_json_value(state: std.json.Value) -> Option<str> {
+    if state.is_null() { return .None }
+    let binding = br_field_or_null(state, "workspaceRepository")
+    let binding_present = br_truthy_field(state, "workspaceRepository")
+    let task_present = br_truthy_field(state, "branchTask")
+    if !binding_present {
+        let status = if task_present { "unavailable" } else { "unused" }
+        return .Some("{\"binding\":null,\"status\":\"${status}\"}")
+    }
+    if !task_present {
+        return .Some("{\"binding\":${br_encode_value(binding)},\"status\":\"unclaimed\"}")
+    }
+    let task = br_field_or_null(state, "branchTask")
+    let turn_id = match json_property(task, "turnID") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    let stored = match turn_by_id(state, turn_id) {
+        .Some(value) => value,
+        .None => {
+            return .Some("{\"binding\":${br_encode_value(binding)},\"status\":\"unavailable\"}")
+        }
+    }
+    let same_binding = br_strict_equal(json_property(task, "bindingID"), json_property(binding, "bindingID"))
+    let same_digest = br_strict_equal(json_property(stored, "digest"), json_property(task, "digest"))
+    if !same_binding || !same_digest {
+        return .Some("{\"binding\":${br_encode_value(binding)},\"status\":\"unavailable\"}")
+    }
+    let turn = reconcile_lost_queue_turn(state, stored)
+    let progress = match turn_progress_value(state, turn) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let attention = match turn_attention_value(state, turn) {
+        .Some(value) => br_json_str(value),
+        .None => "null",
+    }
+    let id_json = br_field_json_or_marker(turn, "id")
+    let state_json = br_field_json_or_marker(turn, "state")
+    let recovery = br_recovery_json(state)
+    .Some("{\"binding\":${br_encode_value(binding)},\"status\":\"claimed\",\"turn\":{\"id\":${id_json},\"state\":${state_json},\"progress\":${br_json_str(progress.kind)},\"attention\":${attention}},\"recovery\":${recovery}}")
+}
+
+pub fn branch_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    let state = match read_json(input) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    match branch_receipt_json_value(state) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("branch_receipt")
+pub fn wasm_branch_receipt(input: [u8], mut out: [u8]) -> i32 {
+    branch_receipt_abi(input, mut out)
+}
