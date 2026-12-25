@@ -39,8 +39,10 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
+| `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
+| `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -175,6 +177,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/turn-list.ts` | `turns.blood` | bounded turn-list projection via one `turn_list_view` call (recent-20/active/queued filter, reverse order, queuePosition, conversation progress) | top-level status fields and source-checkpoint status |
 | `src/branch-grant.ts` | `branch_grant.blood` | branch slot/grant validation, `sameRun`, target/scope identity derivation, bearer token exclusion and status rules | Zod schemas, D1 lookup, Response mapping, async grant issuing |
 | `src/slack-workspace-commands.ts` | `slack_workspace_commands.blood` | Slack entity decoding, command allowlist, stable request-ID derivation, profile/status/repo/check/publish parsing and reply text | Slack/workspace HTTP calls, Request/Response handling, async orchestration |
+| `src/conversation/slack-adapter.ts` | `slack_adapter.blood` (reusing `adapters_slack.blood`, `slack_command_format.blood`, `slack_images.blood`, `workspace_access.blood`, `work_progress.blood`, `turns.blood`, `delivery_controls.blood`, `backoff.blood`, `slack_forms.blood` and `repository_inspection.blood`) | event precheck/classification, mention stripping and command parsing; target/event routing, workspace-service/leave/setup-url plans, workspace/retention/secure-access/prompt assembly, access identity and workspace context; image selection/compatibility and refusal/queue/error/usage/session/turn/idle text; session reset patch and ownership detail; stop-notice gates/bodies, delivery actions, chunked/permission/final-reply bodies and Slack API retry/result decisions | Slack HTTP/Web API clients and network calls, Request/Response, store/storage/DO reads and writes, runtime/container/OpenCode/session I/O, clocks, hashing, error classes and orchestration |
 | `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
@@ -288,13 +291,14 @@ transports. Relative to the open tickets:
   turn-owner/freshness/upload/embedded/route/review decisions, workspace-access
   request/live-link/scope/observe/resume decisions, workspace-review
   selection/comparison/route/restore decisions, workspace-publish
-  route/binding/access/stage/receipt/evidence decisions and workspace file-tool
-  validation/intent/result/registration decisions now run in Blood alongside
-  accounting and reservations; `recovery-actions` is already covered by
-  `recovery_actions.blood`. The next high-value ticket-aligned candidates are
+  route/binding/access/stage/receipt/evidence decisions, workspace file-tool
+  validation/intent/result/registration decisions and Slack adapter
+  event/routing/brief/prompt/delivery/stop/card/API decisions now run in Blood
+  alongside accounting and reservations; `recovery-actions` is already covered
+  by `recovery_actions.blood`. The next high-value ticket-aligned candidates are
   `src/conversation/checkpoints.ts`, `src/conversation/workspace-check-dispatcher.ts`
-  and `src/conversation/slack-adapter.ts` alongside the remaining conversation
-  maintenance and settings/usage route decisions.
+  and `src/conversation/slack-workspace-context.ts` alongside the remaining
+  conversation maintenance and settings/usage route decisions.
 
 ## Build and test
 
@@ -320,18 +324,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 8938679 bytes -> blood/backend/aboiteau_backend.wasm (sha256 b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=795 executed=27 passed=795 failed=0 skipped=0 refused=0 cached=768` (exit 0)
+- `bun run build:blood` — `built 9534329 bytes -> blood/backend/aboiteau_backend.wasm (sha256 8cdfd75345481739a5e5f487d824dc830eaab409bd9c72f3a76cf045867245b4)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=807 executed=6 passed=807 failed=0 skipped=0 refused=0 cached=801` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.95 s (exit 0)
-- `bun run test:workers` — `161 test files passed, 1171 tests passed` in 236.27 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 97.17 s (exit 0)
+- `bunx vitest run` (14 Slack/workspace worker suites) — `14 files passed, 123 tests passed` (exit 0); full `bun run test:workers` deferred to parent integration
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet tightened — removed 2 unused-var allowances and the `button` max-params allowance, `onEvent` complexity 67→50 and lines 163→138; strict types with no new debt; DRY tightened to 44/362 at the 40-token threshold and 29/263 at 50 tokens; telemetry; file size with no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 134 domain modules, 222 `.blood` sources, 88 `*_tests.blood` suites,
-986 `@export` wrappers, 795 Blood tests and 91,129 lines of Blood.
+Blood backend totals: 134 domain modules, 223 `.blood` sources, 89 `*_tests.blood` suites,
+1026 `@export` wrappers, 807 Blood tests and 93,311 lines of Blood.
 
 ## Performance
 
@@ -1796,10 +1800,99 @@ vault and Settings credential RPC, Slack/workspace HTTP, SHA-256 hashing,
 UUID/capability generation, clocks (`Date.now`), logging/throw mapping, `Response`
 construction and orchestration stay in TypeScript.
 
+### Wave added on 2026-12-24 (Slack adapter decisions)
+
+A 138-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/slack-adapter.ts` with the Blood-backed wrapper in the same
+Bun process with mocked store, admissions, budget, sessions, controls, runtime,
+memory, workspace-command, Slack fetch/API and clock seams, plus a 36-scenario
+post-refactor rerun. Returned response status/body text, thrown error messages,
+host-call order and arguments, stored state (including explicit undefined patch
+keys), posted Slack bodies (JSON field order included), fetch request bodies and
+queued/dispatched turn descriptors (ignoring random turn ids/timestamps) matched
+exactly across image compatibility and image-model selection, chunked posting
+(chunk boundaries, block vs chunk branches, empty/absent thread timestamps),
+final-reply text/Markdown bodies, limits and acknowledgements, Slack API
+success/429 retry/attempt-limit/non-OK/error/missing-token paths, permission
+cards (inspection/shell/unknown actions, missing request id/resources escaping),
+`requireIdle` precedence, `usageText` history and fixed-point boundaries,
+`changeModel`/`changeSession` validation and reset patches, workspace briefs
+and retention prompts, prompt context/memory assembly, `requestStop` and
+`updateStopNotice` gates/bodies, `deliverToSlack` dispatch ordering, and full
+`onEvent` hello/ignore/duplicate/command/upgrade/queue-full/readiness-failure/
+image-context/reservation-refusal branches. One difference found during the
+differential was fixed: the usage heading needed its trailing `*`. A second
+differential rerun after extracting the queue/reservation/delivery helpers
+matched all 36 scenarios.
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `imageCompatibilityMessage` | 1.484 us | 2.441 us | 1.65x |
+| `usageText` (mocked settings/usage) | 0.411 us | 3.432 us | 8.35x |
+| `requireIdle` (idle mocked) | 1.026 us | 2.330 us | 2.27x |
+| `postChunked` (short text) | 0.657 us | 4.061 us | 6.18x |
+| `postPermission` (shell card) | 1.394 us | 23.812 us | 17.09x |
+| `postFinalReply` (text) | 6.352 us | 10.155 us | 1.60x |
+| `postFinalReply` (markdown) | 5.262 us | 10.102 us | 1.92x |
+| `onEvent` (ignored missing text) | 0.455 us | 2.453 us | 5.38x |
+
+The full mocked admitted-prompt path is dominated by existing async turn
+digest/WebCrypto work (56.97 ms original vs 57.69 ms Blood, 1.01x), so the added
+wasm crossings are negligible there.
+
+Direct warmed wasm timings (Bun 1.4.4, macOS arm64, 5,000 iterations via the
+typed portal, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `slackAdapterPrecheck` | 2.164 us | `slackAdapterSessionPatch` | 10.956 us |
+| `slackAdapterTarget` | 1.153 us | `slackAdapterTurn` | 3.204 us |
+| `slackAdapterRoute` | 1.479 us | `slackAdapterStopGate` | 1.580 us |
+| `slackAdapterWorkspaceServices` | 1.108 us | `slackAdapterStopPostBody` | 2.146 us |
+| `slackAdapterMessage` | 0.995 us | `slackAdapterStopStoreNotice` | 1.792 us |
+| `slackAdapterReservationDecision` | 1.132 us | `slackAdapterStopNoticeGate` | 1.838 us |
+| `slackAdapterImageSelection` | 1.678 us | `slackAdapterStopUpdateBody` | 1.753 us |
+| `slackAdapterImageCompatibility` | 2.347 us | `slackAdapterDeliveryAction` | 0.861 us |
+| `slackAdapterSecureAccessBrief` | 1.045 us | `slackAdapterPostChunked` | 3.460 us |
+| `slackAdapterRetentionPrompt` | 1.227 us | `slackAdapterFinalReply` | 2.330 us |
+| `slackAdapterWorkspaceBrief` | 1.485 us | `slackAdapterFinalReplyAck` | 0.916 us |
+| `slackAdapterPromptContext` | 4.084 us | `slackAdapterPermissionPost` | 23.038 us |
+| `slackAdapterPromptFinal` | 1.238 us | `slackAdapterApiRetry` | 1.290 us |
+| `slackAdapterAccessIdentity` | 2.746 us | `slackAdapterApiResult` | 1.164 us |
+| `slackAdapterWorkspaceContext` | 1.019 us | `slackAdapterControlEventId` | 0.954 us |
+| `slackAdapterErrorText` | 0.983 us | `slackAdapterUsageText` | 2.635 us |
+| `slackAdapterQueueFailure` | 1.864 us | `slackAdapterSessionDetail` | 2.557 us |
+| `slackAdapterQueueResult` | 2.154 us | `slackAdapterRequireIdle` | 1.063 us |
+
+Event classification, mention stripping, command parsing, target/event routing,
+workspace-gating, brief/prompt assembly, access identity/context, image
+compatibility, admission/refusal/queue/error/usage text, session/turn/patch
+plans, stop-notice and delivery plans, permission cards, chunking, final-reply
+bodies and Slack API retry/result decisions now run in Blood; Slack HTTP/Web API
+clients and network calls, `Request`/`Response`, store/storage/DO reads and
+writes, runtime/container/OpenCode/session I/O, clocks (`Date.now`),
+`crypto.randomUUID`, SHA-256 digests, error classes and orchestration stay in
+TypeScript. Shared Blood rules reused instead of duplicating: `mrkdwn_escape`,
+`format_slack_context_value` and `chunk_text_units` (`adapters_slack.blood`),
+`parse_slack_command_value` (`slack_command_format.blood`),
+`format_model_suggestions` (`slack_images.blood`),
+`valid_workspace_access_actor` (`workspace_access.blood`),
+`admission_failure_guidance_for` (`work_progress.blood`),
+`is_terminal_turn`/`new_turn` (`turns.blood`),
+`delivery_stop_message_value` (`delivery_controls.blood`),
+`retry_after_seconds` (`backoff.blood`), `js_number_to_string`
+(`slack_forms.blood`), `REPOSITORY_INSPECTION`
+(`repository_inspection.blood`) and `trim_js` (`abi.blood`). The largest
+measured Blood decision is the full permission card at 23 us; most calls stay
+between 0.9 and 4.1 us. The next single-file candidate is
+`src/conversation/slack-workspace-context.ts` (Slack retry-message grammar and
+retained-workspace URL lookup), alongside `src/conversation/workspace-check-dispatcher.ts`
+and the remaining conversation maintenance and settings/usage route decisions.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 8,938,679 bytes raw, 2,452,110 bytes gzip (sha256 `b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 77.4 ms median (7 runs, 76.6–81.0 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish and workspace file-tool policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
+- `blood/backend/aboiteau_backend.wasm`: 9,534,329 bytes raw, 2,597,394 bytes gzip (sha256 `8cdfd75345481739a5e5f487d824dc830eaab409bd9c72f3a76cf045867245b4`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 97.1 ms median (7 runs, 86.7–112.6 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish, workspace file-tool and Slack adapter policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
