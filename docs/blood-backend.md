@@ -5266,3 +5266,28 @@ upstream error 16.72 → 26.18. These local timings exclude network latency.
 `check:blood` passed with zero lint findings; `test:blood` passed 1,429 tests
 (five new). Seven targeted Bun suites passed 60 tests. Typecheck and
 `check:quality` passed without baseline changes.
+
+### Slack access
+
+`slack_access.blood` runs after the existing Slack actor verdict and refusal
+log. It reuses tenancy parsing and prefix construction, requests binding,
+channel and selected-user checks in order, then decides whether the phase
+requires current membership. Only explicit null bypasses policy verification.
+The host keeps credentials, directory and Slack HTTP, timeout, callbacks and
+native list operations. Reading the directory result's policy stays inside the
+retry boundary; malformed lists reject only when the plan reaches them.
+
+A temporary Bun 1.4.4 differential against `git show cccee6b7:src/slack-access.ts`
+matched all 890 outcomes and ordered traces (fixed log timestamps), including
+absent and null policies, malformed results, tenant/channel mismatches, actor
+refusals, all phases and paged membership. Median microseconds per call with
+mocked I/O, fixture setup and tracing (two warm-ups, seven alternating batches
+of 500, before → after): legacy 1.25 → 2.92, null policy 4.32 → 6.26,
+selected intake 4.68 → 12.14, selected dispatch 6.65 → 15.01. The staged
+checks add Wasm calls to preserve native short-circuit errors.
+
+`build:blood` produced 18,071,536 bytes with zero imports, SHA-256
+`87dbb000a4aefeb227ce54dc0090f54f2f5e41d0a93ef2733ca2c2ffd43671a0`.
+`check:blood` passed with zero lint findings; `test:blood` passed 1,434 tests
+(five new).
+Seven targeted Bun suites passed 97 tests. Typecheck and quality passed without ratchet changes.

@@ -1,8 +1,9 @@
+import type { PolicyFacts } from "./blood/api-slack-access"
 import type { Env } from "./env"
 import { admitSlackActor } from "./slack-actor"
 import { fetchChannelMembers } from "./slack-auth"
 import type { SlackPolicy } from "./slack-policy"
-import { agentKeyPrefix, parseConversationKey } from "./tenancy"
+import { backend } from "./blood/backend"
 import { workspaceAction, workspaceDirectory } from "./workspace-team-store"
 
 export type ActorEnv = Pick<Env, "SLACK_TEAM_ID" | "SLACK_ALLOWED_USERS" | "SLACK_ALLOWED_CHANNELS" | "SLACK_BOT_TOKEN"> & Partial<Pick<Env, "SETTINGS">>
@@ -11,25 +12,18 @@ interface Access { teamID: string; bindings: string[]; policy: SlackPolicy | nul
 type Result = "allowed" | "denied" | "retry"
 type Phase = "intake" | "dispatch" | "approval" | "link"
 
-function permits(policy: SlackPolicy, channel: string, user: string) {
-  if (!policy.channelIDs.includes(channel) || (channel.startsWith("D") && !policy.allowDMs)) return false
-  return policy.mode === "members" || (policy.mode === "selected" && policy.userIDs.includes(user))
-}
-
 async function currentMember(env: ActorEnv, channel: string, user: string): Promise<Result> {
   const signal = AbortSignal.timeout(5000)
   const members = await fetchChannelMembers(channel, env.SLACK_BOT_TOKEN ?? "", (input, init) => fetch(input, { ...init, signal }))
-  if (!members) return "retry"
-  return members.has(user) ? "allowed" : "denied"
+  return backend.slackAccessPlan("member", { member: members?.has(user) })
 }
 
 /** Signed, previously bound channels retain their behavior until explicit
  * setup. A saved allowlist pins binding creation time, even for DMs. */
 export async function slackAccess(env: ActorEnv, actor: Principal, key: string | undefined, phase: Phase): Promise<Result> {
   if (!admitSlackActor(env, actor, actor.team)) return "denied"
-  const agent = parseConversationKey(key)
-  if (!agent) return "allowed"
-  if (!validTarget(actor, key, agentKeyPrefix(agent))) return "denied"
+  const agent = backend.slackAccessPlan("target", { key, channel: actor.channel, user: Boolean(actor.user) })
+  if (typeof agent === "string") return agent
   if (!env.SETTINGS) return "retry"
   try {
     const response = await workspaceDirectory({ SETTINGS: env.SETTINGS }, agent.tenantID).fetch(workspaceAction("slack-check"), {
@@ -37,19 +31,37 @@ export async function slackAccess(env: ActorEnv, actor: Principal, key: string |
     })
     if (!response.ok) return "retry"
     const result = await response.json<Access>()
-    return result.policy === null ? "allowed" : verifyPolicy(env, actor, result, phase)
+    // Read policy inside the directory catch. Later list errors reject the
+    // returned promise, as distinct from directory failures which retry.
+    return verifyPolicy(env, actor, result, { policy: result.policy, phase })
   } catch { return "retry" }
 }
 
-async function verifyPolicy(env: ActorEnv, actor: Principal, access: Access, phase: Phase): Promise<Result> {
-  const { channel, user } = actor
-  if (!channel || !user || actor.team !== access.teamID || !access.bindings.includes(channel)) return "denied"
-  if (!access.policy) return "denied"
-  if (!permits(access.policy, channel, user)) return "denied"
-  if (phase === "approval" || phase === "intake") return "allowed"
-  return currentMember(env, channel, user)
+interface PolicyContext { policy: SlackPolicy | null; phase: Phase }
+
+function policyFacts({ channel, user, team }: Principal, access: Access, { policy, phase }: PolicyContext): PolicyFacts {
+  return {
+    nullPolicy: policy === null, configured: Boolean(policy),
+    principal: Boolean(channel && user), sameTeam: team === access.teamID,
+    dm: Boolean(channel?.startsWith("D")), allowDMs: Boolean(policy?.allowDMs),
+    mode: typeof policy?.mode === "string" ? policy.mode : undefined, phase,
+  }
 }
 
-function validTarget({ user, channel }: Principal, key: string | undefined, prefix: string) {
-  return Boolean(user && channel && key?.startsWith(prefix + channel + ":"))
+async function verifyPolicy(env: ActorEnv, actor: Principal, access: Access, context: PolicyContext): Promise<Result> {
+  const { channel = "", user = "" } = actor
+  const { policy } = context
+  const facts = policyFacts(actor, access, context)
+  // At most three list probes followed by the terminal decision.
+  for (let step = 0; step <= 3; step++) {
+    const plan = backend.slackAccessPlan("policy", facts)
+    switch (plan) {
+      case "bindings": facts.bound = access.bindings.includes(channel); break
+      case "channels": if (policy) facts.channelListed = policy.channelIDs.includes(channel); break
+      case "users": if (policy) facts.userListed = policy.userIDs.includes(user); break
+      case "membership": return currentMember(env, channel, user)
+      default: return plan
+    }
+  }
+  throw new Error("Unexpected Slack access plan")
 }

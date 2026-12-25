@@ -1,0 +1,55 @@
+namespace aboiteau.backend
+
+priv fn access_test_plan(fields: str) -> str {
+    let out = Vec.filled<u8>(256, 0)
+    let n = slack_access_plan(std.bytes.of_str("{${fields}}"), mut out.items.slice_mut(0, 256))
+    assert n > 0
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "Slack access scopes only parsed keys and requires an exact channel segment" {
+    assert access_test_plan(r#""step":"target""#) == r#""allowed""#
+    assert access_test_plan(r#""step":"target","key":"tenant:!:agent:a:C:x""#) == r#""allowed""#
+    let target = r#""step":"target","key":"tenant:t:agent:a:C1:x""#
+    assert access_test_plan("${target},\"channel\":\"C1\"") == r#""denied""#
+    assert access_test_plan("${target},\"user\":true,\"channel\":\"C\"") == r#""denied""#
+    assert access_test_plan("${target},\"user\":true,\"channel\":\"C1\"") == r#"{"tenantID":"t","agentID":"a"}"#
+}
+
+test "Slack access null bypasses binding but missing policy does not" {
+    assert access_test_plan(r#""step":"policy","nullPolicy":true"#) == r#""allowed""#
+    assert access_test_plan(r#""step":"policy","principal":true"#) == r#""denied""#
+    let base = r#""step":"policy","principal":true,"sameTeam":true"#
+    assert access_test_plan(base) == r#""bindings""#
+    assert access_test_plan("${base},\"bound\":true") == r#""denied""#
+    assert access_test_plan("${base},\"bound\":false,\"configured\":true") == r#""denied""#
+}
+
+priv const ACCESS_TEST_BOUND: str = r#""step":"policy","principal":true,"sameTeam":true,"bound":true,"configured":true"#
+
+test "Slack access checks channel and DM before selected user" {
+    assert access_test_plan(ACCESS_TEST_BOUND) == r#""channels""#
+    let selected = "${ACCESS_TEST_BOUND},\"mode\":\"selected\",\"dm\":true"
+    assert access_test_plan("${selected},\"channelListed\":false,\"allowDMs\":true") == r#""denied""#
+    assert access_test_plan("${selected},\"channelListed\":true") == r#""denied""#
+    let dm = "${selected},\"channelListed\":true,\"allowDMs\":true"
+    assert access_test_plan(dm) == r#""users""#
+    assert access_test_plan("${dm},\"userListed\":false") == r#""denied""#
+    assert access_test_plan("${dm},\"userListed\":true,\"phase\":\"approval\"") == r#""allowed""#
+}
+
+test "Slack access requires live membership at dispatch and link" {
+    let listed = "${ACCESS_TEST_BOUND},\"channelListed\":true"
+    assert access_test_plan("${listed},\"mode\":\"disabled\"") == r#""denied""#
+    for phase in ["intake", "approval", "dispatch", "link"] {
+        let result = access_test_plan("${listed},\"mode\":\"members\",\"phase\":\"${phase}\"")
+        if phase == "dispatch" || phase == "link" { assert result == r#""membership""# }
+        else { assert result == r#""allowed""# }
+    }
+}
+
+test "Slack access distinguishes unavailable membership from absence" {
+    assert access_test_plan(r#""step":"member""#) == r#""retry""#
+    assert access_test_plan(r#""step":"member","member":false"#) == r#""denied""#
+    assert access_test_plan(r#""step":"member","member":true"#) == r#""allowed""#
+}
