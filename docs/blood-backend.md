@@ -75,6 +75,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-native-check-tools.ts` | OpenCode native-check tool context/identity gates, single-argument and UUID validation and ordered check/writer plugin descriptor/schema plan methods |
 | `src/blood/api-conversation-internet.ts` | Conversation Internet key classification, browser-strip, native-support, startup/filter/broker gates, running-policy verify and label-mismatch decision methods |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
+| `src/blood/api-work-run-transfer-route.ts` | Work-run transfer route plan, auth/request/recipient/claim gates, source/snapshot verification, offer match/replay/insert/receipt, owner/result reply and list decision methods |
+| `src/blood/wasm-work-run-transfer-route.ts` | Wasm export signatures for work-run transfer route decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
 | `src/blood/api-images.ts` | Conversation image-selection instance profiles, settings projection, canary/fresh-routing, start gate/plan, snapshot/broker/resume gates, storage-entry and state freshness validation, prepare/load plans, snapshot clear/capture decision methods |
@@ -3395,4 +3397,72 @@ files / 18 allowlisted / 0 violations; lint ratchet 741 existing identities, no
 new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
 and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
 check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (work-run transfer route decisions)
+
+A 133-scenario differential run compared the archived `git archive HEAD`
+`src/work-run-transfer-route.ts` with the Blood-backed wrapper in the same Bun
+process using mocked auth/session, personal-access, conversation-source, store
+and tenancy seams, deterministic clocks/UUIDs and logged SHA-256 calls.
+Returned `undefined` vs response status/headers/body, every mocked call in
+order, SHA-256 calls, store arguments (scope/claim/insert), `Date.now` and UUID
+effects matched exactly (0 diffs) across path/query/method/configuration/auth
+precedence, preview/create body validation, source 404/409/500/throw/invalid
+JSON/shape/turn-mismatch/hash-mismatch/valid flows, offer replay/conflict/
+source-change/insert receipt/replay/conflict, list rows, recipient offer/result
+ownership and snapshot-integrity paths, claim body gate/offer/claim outcomes and
+thrown store/auth seams folding into the disabled reply. Two malformed stored
+states outside the route contract (undefined `claimedAt`/source fields) were
+not included.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workRunTransferRoutePlan` (authenticate) | 1.354 us | `workRunTransferRoutePlan` (pass) | 1.230 us |
+| `workRunTransferRoutePlan` (method 405) | 1.328 us | `workRunTransferRoutePlan` (unavailable 404) | 1.632 us |
+| `workRunTransferSourceStatus` (200) | 0.709 us | `workRunTransferSourceVerify` (hash) | 0.875 us |
+| `workRunTransferOfferReplay` (match) | 8.746 us | `workRunTransferOfferReplay` (conflict) | 5.350 us |
+| `workRunTransferOfferReply` (valid) | 4.238 us | `workRunTransferResultGate` (valid) | 1.357 us |
+| `workRunTransferResultReply` (valid) | 4.534 us | `workRunTransferListReply` (2 items) | 3.386 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `workRunTransferRoute` preview source valid (mocked seams) | 30.913 us | 50.903 us | 1.65x |
+| `workRunTransferRoute` create insert (mocked seams) | 52.943 us | 80.829 us | 1.53x |
+| `workRunTransferRoute` claim valid (mocked seams) | 26.925 us | 50.095 us | 1.86x |
+| `workRunTransferRoute` list results (mocked seams) | 3.242 us | 13.192 us | 4.07x |
+
+Route/path segmentation, UUID/query/method/configured precedence, recipient vs
+operator auth gating, recipient branch/hash selection (including list
+short-circuit), claim body gating, request-validation error selection, source
+response status and verification gates, snapshot hash gates, offer match/
+replay/insert/receipt projections, owner equality, result/offer reply payload
+field order and list wrapping now run in `work_run_transfer_route.blood`.
+TypeScript retains Request/Response construction, URL parsing/query presence,
+bounded body reads, conversation DO fetches, WebCrypto HMAC recipient hashing
+and SHA-256, store/D1 persistence, existing Zod schema validation in
+`work-run-transfer.ts` (explicitly out of this wave), clocks
+(`Date.now`), random UUIDs, thrown errors and async orchestration. Reused
+instead of duplicating: `conversation_admissions.blood` ordered JSON/field
+helpers (`ca_field_*`, `ca_opt_field`, `ca_str_json`, `ca_num_json`,
+`ca_raw_json`), `slack_forms.blood` JS number formatting through
+`ca_num_json`, `control_auth.blood` `constant_time_equal` and
+`abi.blood` JSON/UTF-16 helpers. The module adds no top-level wasm
+initialization. The wrapper cost is dominated by the mocked async seams and
+existing WebCrypto SHA-256/HMAC digests; the additional fixed wasm crossings
+are ~10–28 us in the mocked wrapper benchmark and negligible against D1/store
+and conversation DO I/O.
+
+Verification for this wave: `bun run build:blood` produced 16,587,215 bytes
+(sha256 `29f5c9dd1cc85310a70731b59f1f79e48c1e3646de678f4104f3ad1875d87ef4`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,288 tests (6 new); targeted `bunx vitest run
+test/auth-signup.test.ts` passed 23 tests / 1 file; `bun test tests` passed
+1,418 tests / 188 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
