@@ -1,0 +1,1132 @@
+namespace aboiteau.backend
+
+// Pure HTTP message-pipeline policy from src/conversation/message-pipeline.ts.
+//
+// Message intake and validation (trim/empty text, delivery mode and replace
+// flags, work-order parsing, model/revision gates, idempotency key grammar and
+// native-check grant admission gates), maintenance gate order, steer/interrupt
+// branch and idempotency-topic decisions, duplicate-delivery and settlement
+// decisions, queue/admit/claim/replay ordering, dispatch and session-failure
+// effect plans, budget-refusal and unknown-dispatch plans, turn-record creation
+// and accepted/refused/duplicate response projections live here. Request /
+// Response construction, store/storage/DO reads and writes, budget/session/
+// delivery-control/OpenCode/Slack I/O, clocks, UUIDs, SHA-256 digests, error
+// classes/throw mapping and orchestration stay in TypeScript. Existing Blood
+// modules are reused for work-order parsing/prompt assembly (work_order.blood),
+// model grammar (turn_model.blood), grant parsing (native_check_grants.blood),
+// turn records/digest bodies (turns.blood) and queue receipts (turn_replies.blood).
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   message_identity_plan
+//     {"input":obj,"availability":{"grants":any,"writer":any},"replay":any}
+//     -> {"ok":true,"body":{text,delivery,model?,workOrder?},"hasKey":bool,
+//         "key"?,"route":"revision"|"delivery"|"queue","prompt":str,
+//         "digestInput":obj,"finalPrompt":str,"transport":any}
+//        | {"ok":false,"status":number,"body":obj}
+//   message_maintenance_plan
+//     {"delivery":"queue"|"steer"|"interrupt"}
+//     -> {"gates":[{kind,status,body}]}
+//   message_delivery_plan
+//     {"delivery":"steer"|"interrupt","keyPresent":bool,"key"?,
+//      "replaceQueuePresent":bool,"replaceQueue"?}
+//     -> {"mode":"steer"|"stop","claim":bool,"topic"?,"stopOptions"?}
+//   message_delivery_after_plan
+//     {"delivery":"steer"|"interrupt","keyPresent":bool,"key"?,"result":obj}
+//     -> {"settle":{action:"none"}|{action:"release"|"mark",topic},
+//         "fetchActiveTurn":bool}
+//   message_delivery_response    {"result":obj,"publicTurn"?:any}
+//                                -> {status,body}
+//   message_duplicate_response   {"state":obj,"key"?:any,"publicTurn"?:any}
+//                                -> {status,body}
+//   message_queue_plan           {"priorPresent":any,"replaceQueue"?:any,
+//                                 "model"?:any,"workOrder"?:any}
+//                                -> {"action":"replay"|"queued"|"admit"}
+//   message_queue_result_action  {"kind":str}
+//                                -> {"action":"refused"|"refusal"|"accepted"}
+//   message_enqueue_options      {"branchBindingID"?:any,"replaceQueue"?:any,
+//                                 "idempotencyKey"?:any,"turn":obj,"workOrder"?:any}
+//                                -> {branchBindingID?,replace,idempotencyKey?,turn,
+//                                    workOrder}
+//   message_turn                 {"id":str,"now"?:number,"state":str,
+//                                 "digest":str,"model"?:any,"nativeUsage"?:any,
+//                                 "grant"?:any}
+//                                -> TurnRecord
+//   message_admit_outcome        {"refused":any,"hasGrant":any,"claimed":any}
+//                                -> {"action":"refused"|"grant-refusal"|
+//                                    "dispatch"|"queued"}
+//   message_claim_decision       {"begunKind":str,"hasGrant"?:any,"key"?:any}
+//                                -> {"action":"created","reserveGrant":bool}
+//                                   | {"action":"refused"}
+//   message_grant_refusal_response {"kind":"admit"|"replay"} -> {status,body}
+//   message_replay_gate          {"hasGrant"?:any,"priorKind":str,"key"?:any,
+//                                 "checked"?:any,"allowed"?:any}
+//                                -> {"action":"refused"}
+//                                   | {"action":"check-grant"}
+//                                   | {"action":"grant-unavailable",status,body}
+//   message_replay_missing_response {} -> {status,body}
+//   message_session_failure_plan {"kind":str,"detail"?:any,"message"?:any,
+//                                 "code"?:any}
+//                                -> {"effects":[...],"response":{status,body}|null}
+//   message_budget_refusal_plan  {"result":obj}
+//                                -> {"effects":[...],"response":{status,body}}
+//   message_dispatch_failure_plan {} -> {"effects":[...],"response":{status,body}}
+//   message_unknown_dispatch_effects
+//     {"turnID":str,"now":number,"baseline"?:any,"errorMessage":any}
+//     -> {"effects":[...]}
+//   message_unknown_dispatch_response {"publicTurn"?:any} -> {status,body}
+//   message_accepted_response    {"sessionID":str,"settings"?:any,
+//                                 "publicTurn"?:any}
+//                                -> {"startStream":bool,"status":number,"body":obj}
+
+const MP_EMPTY_MESSAGE: str = "empty message"
+const MP_INVALID_DELIVERY: str = "invalid delivery options"
+const MP_INVALID_TURN_MODEL: str = "invalid_turn_model"
+const MP_INVALID_KEY: str = "invalid idempotencyKey"
+const MP_KEY_REQUIRED: str = "idempotencyKey is required"
+const MP_INVALID_GRANT_ADMISSION: str = "invalid native check grant admission"
+const MP_GRANTS_UNAVAILABLE: str = "native check grants are unavailable"
+const MP_WRITER_UNAVAILABLE: str = "native workspace writer is unavailable"
+const MP_ADMIT_GRANT_ERROR: str = "native check grant requires an immediately admitted turn"
+const MP_REPLAY_GRANT_ERROR: str = "native check grant receipt is unavailable"
+const MP_SUBMISSION_MISSING: str = "submission_key_missing"
+const MP_DISPATCH_FAILED: str = "could not persist budget dispatch state"
+const MP_UNKNOWN_DISPATCH: str = "prompt dispatch outcome is unknown; reservation retained"
+const MP_UNKNOWN_DISPATCH_PREFIX: str = "prompt dispatch outcome is unknown; reservation retained: "
+const MP_REPOSITORY_CONFLICT: str = "workspace repository verification failed; no message was queued"
+const MP_REPOSITORY_CONFLICT_CODE: str = "WORKSPACE_REPOSITORY_CONFLICT"
+
+// ---------------------------------------------------------------------------
+// Shared JSON, JavaScript-coercion and descriptor helpers
+
+priv fn mp_number_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn mp_truthy_option(candidate: Option<std.json.Value>) -> bool {
+    match candidate {
+        .Some(value) => json_truthy(value),
+        .None => false,
+    }
+}
+
+priv fn mp_truthy_field(document: std.json.Value, key: str) -> bool {
+    mp_truthy_option(ca_opt_field(document, key))
+}
+
+/// JavaScript String(value) for JSON values, including primitive boxing and
+/// Array.prototype.join semantics used by template literals and RegExp.test.
+priv fn mp_js_to_string(candidate: std.json.Value) -> str {
+    match candidate {
+        .Str { value } => value.clone(),
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .List { items } => {
+            let joined = ""
+            for i in 0..items.len() {
+                if i > 0u64 { joined.push(",") }
+                match items[i].clone() {
+                    .Null => {}
+                    other => joined.push(mp_js_to_string(other)),
+                }
+            }
+            joined
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn mp_valid_idempotency_key(text: str) -> bool {
+    if text.len() < 1u64 || text.len() > 128u64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'
+        if !allowed { return false }
+    }
+    true
+}
+
+/// Parse one native-check grant with the shared native_check_grants grammar.
+priv fn mp_parse_grant(value: std.json.Value) -> Option<std.json.Value> {
+    let encoded = native_check_grant_parse_value(value)
+    let parsed = match read_json(std.bytes.of_str(encoded)) { .Some(v) => v, .None => { return .None } }
+    let ok = match json_get(parsed, "ok") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+    if !ok { return .None }
+    json_get(parsed, "value")
+}
+
+priv fn mp_error_body(message: str) -> std.json.Value {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    ca_set(body, "error", .Str { value: message.clone() })
+}
+
+priv fn mp_error_plan(status: f64, message: str) -> std.json.Value {
+    mp_error_response(status, mp_error_body(message))
+}
+
+priv fn mp_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", mp_number_value(status))
+    ca_set(out, "body", body)
+}
+
+priv fn mp_error_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: false })
+    let out = ca_set(out, "status", mp_number_value(status))
+    ca_set(out, "body", body)
+}
+
+priv fn mp_set_opt(base: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(found) => ca_set(base, key, found),
+        .None => base,
+    }
+}
+
+priv fn mp_copy_fields(base: std.json.Value, source: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    match base {
+        .Object { keys: old_keys, values: old_values } => {
+            let n = std.num.min<u64>(old_keys.len(), old_values.len())
+            for i in 0..n {
+                keys.push(old_keys[i].clone())
+                values.push(old_values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                let key = source_keys[i].clone()
+                let value = source_values[i].clone()
+                let replaced = for j in 0..keys.len() {
+                    if keys[j] == key {
+                        values[j] = value.clone()
+                        break true
+                    }
+                } else { false }
+                if !replaced {
+                    keys.push(key)
+                    values.push(value)
+                }
+            }
+        },
+        _ => {}
+    }
+    .Object { keys: keys.clone(), values: values.clone() }
+}
+
+priv fn mp_error_effect(type_name: str, name: str, fields: Option<std.json.Value>) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "type", .Str { value: type_name.clone() })
+    let out = ca_set(out, "name", .Str { value: name.clone() })
+    let out = match fields {
+        .Some(value) => ca_set(out, "fields", value),
+        .None => out,
+    }
+    out
+}
+
+priv fn mp_simple_effect(type_name: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "type", .Str { value: type_name.clone() })
+}
+
+priv fn mp_undo_effect_plan() -> std.json.Value {
+    let effects = std.buf.new<std.json.Value>()
+    effects.push(mp_simple_effect("finish_local"))
+    effects.push(mp_simple_effect("advance_idle"))
+    effects.push(mp_simple_effect("abandon"))
+    .List { items: effects }
+}
+
+// ---------------------------------------------------------------------------
+// Intake validation, grant gates and message description
+
+pub fn message_identity_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let input = match ca_opt_field(document, "input") { .Some(value) => value, .None => { return .None } }
+    let availability = match ca_opt_field(document, "availability") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let replay = mp_truthy_field(document, "replay")
+    let text = match ca_opt_field(input, "text") {
+        .Some(.Str { value }) => trim_js(value),
+        _ => "",
+    }
+    if text.len() == 0 { return .Some(mp_error_plan(400.0, MP_EMPTY_MESSAGE)) }
+    let delivery_value = match ca_opt_field(input, "delivery") {
+        .None => "queue",
+        .Some(.Null) => "queue",
+        .Some(.Str { value }) => value,
+        .Some(_) => "",
+    }
+    let delivery_ok = delivery_value == "queue" || delivery_value == "steer" || delivery_value == "interrupt"
+    if !delivery_ok { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
+    let replace_opt = ca_opt_field(input, "replaceQueue")
+    let replace_present = replace_opt.is_some()
+    if replace_present {
+        match replace_opt.clone() {
+            .Some(.Bool { .. }) => {}
+            _ => { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
+        }
+        if delivery_value == "steer" { return .Some(mp_error_plan(400.0, MP_INVALID_DELIVERY)) }
+    }
+    let work_opt = ca_opt_field(input, "workOrder")
+    let revision_opt = ca_opt_field(input, "revision")
+    let grant_opt = ca_opt_field(input, "nativeCheckGrant")
+    let model_opt = ca_opt_field(input, "model")
+    let key_opt = ca_opt_field(input, "idempotencyKey")
+    let order = parse_message_work_order_value(MessageWorkOrderInput {
+        present: work_opt.is_some(),
+        value: match work_opt.clone() { .Some(value) => value, .None => std.json.Value.Null },
+        goal: text.clone(),
+        delivery: .Str { value: delivery_value.clone() },
+        has_revision: revision_opt.is_some(),
+        has_grant: grant_opt.is_some(),
+    })
+    match order.error {
+        .Some(error_text) => {
+            let message = if error_text == "work_order_goal_too_long" { "work_order_goal_too_long" } else { "invalid_work_order" }
+            return .Some(mp_error_plan(400.0, message))
+        },
+        .None => {}
+    }
+    let work_order: Option<std.json.Value> = if order.has_order {
+        let value = ca_empty_object()
+        let value = ca_set(value, "goal", .Str { value: order.goal ?? "" })
+        let value = match order.context { .Some(v) => ca_set(value, "context", .Str { value: v }), .None => value }
+        let value = match order.constraints { .Some(v) => ca_set(value, "constraints", .Str { value: v }), .None => value }
+        let value = match order.acceptance_criteria { .Some(v) => ca_set(value, "acceptanceCriteria", .Str { value: v }), .None => value }
+        .Some(value)
+    } else {
+        .None
+    }
+    let model: Option<str> = match model_opt.clone() {
+        .None => .None,
+        .Some(.Str { value }) => {
+            if !valid_turn_model_text(value) || delivery_value != "queue" || revision_opt.is_some() {
+                return .Some(mp_error_plan(400.0, MP_INVALID_TURN_MODEL))
+            }
+            .Some(value)
+        },
+        .Some(_) => { return .Some(mp_error_plan(400.0, MP_INVALID_TURN_MODEL)) },
+    }
+    let key_present = key_opt.is_some()
+    let key_value: std.json.Value = match key_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+    let key_truthy = key_present && json_truthy(key_value)
+    if key_present {
+        let key_text = mp_js_to_string(key_value)
+        if !mp_valid_idempotency_key(key_text) { return .Some(mp_error_plan(400.0, MP_INVALID_KEY)) }
+    }
+    let grant_value: std.json.Value = match grant_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+    let parsed_grant: Option<std.json.Value> = if grant_opt.is_some() {
+        mp_parse_grant(grant_value)
+    } else { .None }
+    if grant_opt.is_some() {
+        let shape_valid = key_truthy && delivery_value == "queue" &&
+            !revision_opt.is_some() && !model_opt.is_some() && !replace_present
+        if parsed_grant.is_none() || !shape_valid {
+            return .Some(mp_error_plan(400.0, MP_INVALID_GRANT_ADMISSION))
+        }
+        if !mp_truthy_field(availability, "grants") {
+            return .Some(mp_error_plan(409.0, MP_GRANTS_UNAVAILABLE))
+        }
+        let string_grant = match parsed_grant.clone() { .Some(.Str { .. }) => true, _ => false }
+        if !string_grant && !mp_truthy_field(availability, "writer") {
+            return .Some(mp_error_plan(409.0, MP_WRITER_UNAVAILABLE))
+        }
+    }
+    if replay && !key_truthy { return .Some(mp_error_plan(400.0, MP_KEY_REQUIRED)) }
+    let body = ca_empty_object()
+    let body = ca_set(body, "text", .Str { value: text.clone() })
+    let body = ca_set(body, "delivery", .Str { value: delivery_value.clone() })
+    let body = match model.clone() { .Some(value) => ca_set(body, "model", .Str { value }), .None => body }
+    let body = match work_order.clone() { .Some(value) => ca_set(body, "workOrder", value), .None => body }
+    let user_opt = ca_opt_field(input, "user")
+    let prompt = if mp_truthy_option(user_opt) {
+        let user_text = mp_js_to_string(match user_opt { .Some(value) => value, .None => std.json.Value.Null })
+        "${user_text}: ${text}"
+    } else {
+        text.clone()
+    }
+    let digest_input = ca_empty_object()
+    let digest_input = ca_set(digest_input, "text", .Str { value: prompt.clone() })
+    let digest_input = ca_set(digest_input, "delivery", .Str { value: delivery_value.clone() })
+    let digest_input = match model.clone() { .Some(value) => ca_set(digest_input, "model", .Str { value }), .None => digest_input }
+    let digest_input = match parsed_grant.clone() { .Some(value) => ca_set(digest_input, "nativeCheckGrant", value), .None => digest_input }
+    let digest_input = match work_order.clone() { .Some(value) => ca_set(digest_input, "workOrder", value), .None => digest_input }
+    let final_prompt = match work_order.clone() {
+        .Some(value) => work_order_prompt(prompt, value),
+        .None => prompt.clone(),
+    }
+    let transport = match ca_opt_field(input, "transport") {
+        .None => std.json.Value.Str { value: "http" },
+        .Some(.Null) => std.json.Value.Str { value: "http" },
+        .Some(value) => value,
+    }
+    let route = if revision_opt.is_some() { "revision" }
+        else if delivery_value != "queue" { "delivery" }
+        else { "queue" }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", .Bool { value: true })
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "hasKey", .Bool { value: key_present })
+    let out = match key_opt { .Some(value) => ca_set(out, "key", value), .None => out }
+    let out = ca_set(out, "route", .Str { value: route })
+    let out = ca_set(out, "prompt", .Str { value: prompt })
+    let out = ca_set(out, "digestInput", digest_input)
+    let out = ca_set(out, "finalPrompt", .Str { value: final_prompt })
+    let out = ca_set(out, "transport", transport)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance gate ordering
+
+priv fn mp_maintenance_gate(kind: str, body: std.json.Value) -> std.json.Value {
+    let gate = ca_empty_object()
+    let gate = ca_set(gate, "kind", .Str { value: kind.clone() })
+    let gate = ca_set(gate, "status", mp_number_value(409.0))
+    ca_set(gate, "body", body)
+}
+
+priv fn mp_maintenance_body(ok_field: bool, error_text: str, code: str) -> std.json.Value {
+    let body = ca_empty_object()
+    let body = if ok_field { ca_set(body, "ok", .Bool { value: false }) } else { body }
+    let body = ca_set(body, "error", .Str { value: error_text.clone() })
+    ca_set(body, "code", .Str { value: code.clone() })
+}
+
+pub fn message_maintenance_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "queue" && delivery != "steer" && delivery != "interrupt" { return .None }
+    let gates = std.buf.new<std.json.Value>()
+    gates.push(mp_maintenance_gate("provider_repair",
+        mp_maintenance_body(false, "provider repair pending", "PROVIDER_REPAIR_PENDING")))
+    if delivery != "queue" {
+        gates.push(mp_maintenance_gate("workspace",
+            mp_maintenance_body(false, "workspace maintenance pending", "WORKSPACE_DISCARD_PENDING")))
+    }
+    let upgrade = ca_empty_object()
+    let upgrade = ca_set(upgrade, "ok", .Bool { value: false })
+    let upgrade = ca_set(upgrade, "error", .Str { value: "runtime upgrade is pending; no message was queued" })
+    gates.push(mp_maintenance_gate("upgrade", upgrade))
+    let out = ca_empty_object()
+    .Some(ca_set(out, "gates", .List { items: gates }))
+}
+
+// ---------------------------------------------------------------------------
+// Delivery branch, key settlement and response projections
+
+pub fn message_delivery_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "steer" && delivery != "interrupt" { return .None }
+    let key_present = match ca_opt_field(document, "keyPresent") {
+        .Some(.Bool { value }) => value,
+        .None => false,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let key_truthy = key_present && mp_truthy_option(key_opt)
+    let mode = if delivery == "steer" { "steer" } else { "stop" }
+    let out = ca_empty_object()
+    let out = ca_set(out, "mode", .Str { value: mode.clone() })
+    let out = ca_set(out, "claim", .Bool { value: key_truthy })
+    let out = if key_truthy {
+        let key_value: std.json.Value = match key_opt.clone() { .Some(value) => value, .None => std.json.Value.Null }
+        ca_set(out, "topic", .Str { value: "msg:${mp_js_to_string(key_value)}" })
+    } else { out }
+    if mode == "stop" {
+        let options = ca_empty_object()
+        let options = ca_set(options, "requireActive", .Bool { value: true })
+        let replace_present = match ca_opt_field(document, "replaceQueuePresent") {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        }
+        let replace_opt: Option<std.json.Value> = if replace_present {
+            ca_opt_field(document, "replaceQueue")
+        } else { Option.None }
+        let options = ca_set(options, "replaceQueue",
+            match replace_opt { .Some(value) => value, .None => ca_undefined_value() })
+        let key_option_value = if key_present {
+            match key_opt { .Some(value) => value, .None => ca_undefined_value() }
+        } else { ca_undefined_value() }
+        let options = ca_set(options, "idempotencyKey", key_option_value)
+        out = ca_set(out, "stopOptions", options)
+    }
+    .Some(out)
+}
+
+pub fn message_delivery_after_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let delivery = match ca_field_string(document, "delivery") { .Some(value) => value, .None => { return .None } }
+    if delivery != "steer" && delivery != "interrupt" { return .None }
+    let key_present = match ca_opt_field(document, "keyPresent") {
+        .Some(.Bool { value }) => value,
+        .None => false,
+        _ => { return .None }
+    }
+    let result = match ca_opt_field(document, "result") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let key_truthy = key_present && mp_truthy_option(key_opt)
+    let settle = ca_empty_object()
+    let settle = if !key_truthy {
+        ca_set(settle, "action", .Str { value: "none" })
+    } else {
+        let key_value: std.json.Value = match key_opt { .Some(value) => value, .None => std.json.Value.Null }
+        let topic = "msg:${mp_js_to_string(key_value)}"
+        let ok = mp_truthy_field(result, "ok")
+        let ambiguous = match ca_opt_field(result, "outcome") {
+            .Some(.Str { value }) => value == "ambiguous",
+            _ => false,
+        }
+        let action = if !ok && !ambiguous { "release" } else { "mark" }
+        let settle = ca_set(settle, "action", .Str { value: action })
+        ca_set(settle, "topic", .Str { value: topic })
+    }
+    let fetch_active = mp_truthy_field(result, "ok") && delivery == "steer"
+    let out = ca_empty_object()
+    let out = ca_set(out, "settle", settle)
+    .Some(ca_set(out, "fetchActiveTurn", .Bool { value: fetch_active }))
+}
+
+priv fn mp_result_status(result: std.json.Value) -> f64 {
+    match ca_opt_field(result, "status") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => 200.0,
+        },
+        _ => 200.0,
+    }
+}
+
+pub fn message_delivery_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let result = match ca_opt_field(document, "result") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let body = mp_copy_fields(ca_empty_object(), result)
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    .Some(mp_response(mp_result_status(result), body))
+}
+
+pub fn message_duplicate_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let state = match ca_opt_field(document, "state") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let key_opt = ca_opt_field(document, "key")
+    let items = match ca_opt_field(state, "queue") {
+        .Some(.List { items }) => items,
+        _ => std.buf.new<std.json.Value>(),
+    }
+    let found: i64 = -1
+    for i in 0..items.len() {
+        let entry = items[i].clone()
+        let candidate = ca_opt_field(entry, "idempotencyKey")
+        if ca_strict_option_eq(candidate, key_opt) {
+            found = i.to_i64()
+            break
+        }
+    }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: true })
+    let body = ca_set(body, "duplicate", .Bool { value: true })
+    let body = match ca_opt_field(state, "sessionID") {
+        .Some(value) => ca_set(body, "sessionID", value),
+        .None => body,
+    }
+    let body = if found >= 0 {
+        let index = found.to_u64()
+        let entry = items[index].clone()
+        let id = match ca_opt_field(entry, "id") { .Some(.Str { value }) => value, _ => "" }
+        let projected = ca_empty_object()
+        let projected = ca_set(projected, "id", .Str { value: id })
+        let projected = ca_set(projected, "position", mp_number_value((index + 1u64).to_f64()))
+        let projected = ca_set(projected, "depth", mp_number_value(items.len().to_f64()))
+        let receipt = tr_queue_entry_receipt_value(projected)
+        mp_copy_fields(body, receipt)
+    } else { body }
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    .Some(mp_response(200.0, body))
+}
+
+// ---------------------------------------------------------------------------
+// Queue classification, options and turn-record creation
+
+pub fn message_queue_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let action = if mp_truthy_field(document, "priorPresent") { "replay" }
+        else if mp_truthy_field(document, "replaceQueue") ||
+            mp_truthy_field(document, "model") ||
+            mp_truthy_field(document, "workOrder") { "queued" }
+        else { "admit" }
+    let out = ca_empty_object()
+    .Some(ca_set(out, "action", .Str { value: action }))
+}
+
+pub fn message_queue_result_action_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let kind = match ca_opt_field(document, "kind") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let action = if kind == "replayed" || kind == "conflict" || kind == "expired" { "refused" }
+        else if kind != "enqueued" { "refusal" }
+        else { "accepted" }
+    let out = ca_empty_object()
+    .Some(ca_set(out, "action", .Str { value: action }))
+}
+
+pub fn message_enqueue_options_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let turn = match ca_opt_field(document, "turn") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let out = ca_empty_object()
+    match ca_opt_field(document, "branchBindingID") {
+        .Some(value) if json_truthy(value) => { out = ca_set(out, "branchBindingID", value) },
+        _ => {}
+    }
+    let replace_value = match ca_opt_field(document, "replaceQueue") {
+        .Some(value) => value,
+        .None => ca_undefined_value(),
+    }
+    let out = ca_set(out, "replace", replace_value)
+    match ca_opt_field(document, "idempotencyKey") {
+        .Some(value) if json_truthy(value) => { out = ca_set(out, "idempotencyKey", value) },
+        _ => {}
+    }
+    let out = ca_set(out, "turn", turn)
+    let work_order = match ca_opt_field(document, "workOrder") {
+        .Some(value) => value,
+        .None => ca_undefined_value(),
+    }
+    let out = ca_set(out, "workOrder", work_order)
+    .Some(out)
+}
+
+pub fn message_turn_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let id = match ca_field_string(document, "id") { .Some(value) => value, .None => { return .None } }
+    let state = match ca_field_string(document, "state") { .Some(value) => value, .None => { return .None } }
+    let digest = match ca_field_string(document, "digest") { .Some(value) => value, .None => { return .None } }
+    let now = match ca_field_number(document, "now") { .Some(value) => value, .None => 0.0 }
+    let input = ca_empty_object()
+    let input = ca_set(input, "id", .Str { value: id })
+    let input = ca_set(input, "now", mp_number_value(now))
+    let input = ca_set(input, "state", .Str { value: state })
+    let input = ca_set(input, "delivery", .Str { value: "queue" })
+    let input = ca_set(input, "digest", .Str { value: digest })
+    let input = match ca_opt_field(document, "model") {
+        .Some(value) => ca_set(input, "model", value),
+        .None => input,
+    }
+    let turn = new_turn(input)
+    let excluded = mp_truthy_field(document, "nativeUsage") &&
+        !mp_truthy_option(ca_opt_field(document, "grant"))
+    let turn = if excluded {
+        ca_set(turn, "nativeExecutionExcluded", .Bool { value: true })
+    } else { turn }
+    .Some(turn)
+}
+
+// ---------------------------------------------------------------------------
+// Admission, claim and grant-refusal decisions
+
+pub fn message_admit_outcome_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let action = if mp_truthy_field(document, "refused") { "refused" }
+        else if mp_truthy_field(document, "hasGrant") && !mp_truthy_field(document, "claimed") { "grant-refusal" }
+        else if mp_truthy_field(document, "claimed") { "dispatch" }
+        else { "queued" }
+    let out = ca_empty_object()
+    .Some(ca_set(out, "action", .Str { value: action }))
+}
+
+pub fn message_claim_decision_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let begun_kind = match ca_field_string(document, "begunKind") { .Some(value) => value, .None => { return .None } }
+    let out = ca_empty_object()
+    if begun_kind != "created" {
+        return .Some(ca_set(out, "action", .Str { value: "refused" }))
+    }
+    let reserve = mp_truthy_field(document, "hasGrant") &&
+        mp_truthy_option(ca_opt_field(document, "key"))
+    let out = ca_set(out, "action", .Str { value: "created" })
+    .Some(ca_set(out, "reserveGrant", .Bool { value: reserve }))
+}
+
+pub fn message_grant_refusal_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let kind = match ca_field_string(document, "kind") { .Some(value) => value, .None => { return .None } }
+    if kind == "admit" { return .Some(mp_response(409.0, mp_error_body(MP_ADMIT_GRANT_ERROR))) }
+    if kind == "replay" { return .Some(mp_response(503.0, mp_error_body(MP_REPLAY_GRANT_ERROR))) }
+    .None
+}
+
+pub fn message_replay_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let prior_kind = match ca_field_string(document, "priorKind") { .Some(value) => value, .None => { return .None } }
+    let has_grant = mp_truthy_field(document, "hasGrant")
+    let key_truthy = mp_truthy_option(ca_opt_field(document, "key"))
+    let out = ca_empty_object()
+    if !has_grant || prior_kind != "replayed" || !key_truthy {
+        return .Some(ca_set(out, "action", .Str { value: "refused" }))
+    }
+    if !mp_truthy_field(document, "checked") {
+        return .Some(ca_set(out, "action", .Str { value: "check-grant" }))
+    }
+    if mp_truthy_field(document, "allowed") {
+        return .Some(ca_set(out, "action", .Str { value: "refused" }))
+    }
+    let out = ca_set(out, "action", .Str { value: "grant-unavailable" })
+    let out = ca_set(out, "status", mp_number_value(503.0))
+    let out = ca_set(out, "body", mp_error_body(MP_REPLAY_GRANT_ERROR))
+    .Some(out)
+}
+
+pub fn message_replay_missing_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    let body = ca_set(body, "error", .Str { value: MP_SUBMISSION_MISSING })
+    let body = ca_set(body, "disposition", .Str { value: "missing" })
+    .Some(mp_response(410.0, body))
+}
+
+// ---------------------------------------------------------------------------
+// Session failure, budget refusal and dispatch failure effect plans
+
+pub fn message_session_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let kind = match ca_field_string(document, "kind") { .Some(value) => value, .None => { return .None } }
+    let effects = std.buf.new<std.json.Value>()
+    effects.push(mp_simple_effect("finish_local"))
+    effects.push(mp_error_effect("count", "admission.failed", .None))
+    let fields = ca_empty_object()
+    let fields = ca_set(fields, "transport", .Str { value: "http" })
+    effects.push(mp_error_effect("log_event", "admission.failed", .Some(fields)))
+    let patch = ca_empty_object()
+    let patch = ca_set(patch, "phase", .Str { value: "idle" })
+    let patch = ca_set(patch, "admissionID", ca_undefined_value())
+    let patch = ca_set(patch, "admissionStartedAt", ca_undefined_value())
+    let patch_effect = ca_empty_object()
+    let patch_effect = ca_set(patch_effect, "type", .Str { value: "patch" })
+    let patch_effect = ca_set(patch_effect, "patch", patch)
+    effects.push(patch_effect)
+    effects.push(mp_simple_effect("abandon"))
+    let response: std.json.Value = if kind == "repository_conflict" {
+        let body = ca_empty_object()
+        let body = ca_set(body, "ok", .Bool { value: false })
+        let body = ca_set(body, "error", .Str { value: MP_REPOSITORY_CONFLICT })
+        let body = ca_set(body, "code", .Str { value: MP_REPOSITORY_CONFLICT_CODE })
+        let body = match ca_opt_field(document, "detail") {
+            .Some(value) if json_truthy(value) => ca_set(body, "detail", value),
+            _ => body,
+        }
+        mp_response(409.0, body)
+    } else if kind == "repository_unavailable" {
+        let body = ca_empty_object()
+        let body = ca_set(body, "ok", .Bool { value: false })
+        let body = mp_set_opt(body, "error", ca_opt_field(document, "message"))
+        let body = mp_set_opt(body, "code", ca_opt_field(document, "code"))
+        mp_response(503.0, body)
+    } else {
+        .Null
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "effects", .List { items: effects })
+    .Some(ca_set(out, "response", response))
+}
+
+pub fn message_budget_refusal_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let result = match ca_opt_field(document, "result") {
+        .Some(value) if value.is_object() => value,
+        _ => { return .None }
+    }
+    let kind = match ca_field_string(result, "kind") { .Some(value) => value, .None => "" }
+    let effects = std.buf.new<std.json.Value>()
+    let response: std.json.Value = if kind == "already-dispatched" {
+        effects.push(mp_simple_effect("resume_dispatched"))
+        let body = ca_empty_object()
+        let body = ca_set(body, "ok", .Bool { value: false })
+        let body = mp_set_opt(body, "error", ca_opt_field(result, "message"))
+        let body = mp_set_opt(body, "reservation", ca_opt_field(result, "kind"))
+        mp_response(503.0, body)
+    } else {
+        effects.push(mp_simple_effect("finish_local"))
+        effects.push(mp_simple_effect("advance_idle"))
+        effects.push(mp_simple_effect("abandon"))
+        if kind == "denied" {
+            let body = ca_empty_object()
+            let body = ca_set(body, "ok", .Bool { value: false })
+            let body = mp_set_opt(body, "error", ca_opt_field(result, "message"))
+            let body = mp_set_opt(body, "spentUSD", ca_opt_field(result, "spentUSD"))
+            let body = mp_set_opt(body, "reservedUSD", ca_opt_field(result, "reservedUSD"))
+            let body = mp_set_opt(body, "budgetUSD", ca_opt_field(result, "budgetUSD"))
+            mp_response(429.0, body)
+        } else {
+            let body = ca_empty_object()
+            let body = ca_set(body, "ok", .Bool { value: false })
+            let body = mp_set_opt(body, "error", ca_opt_field(result, "message"))
+            let body = mp_set_opt(body, "reservation", ca_opt_field(result, "kind"))
+            mp_response(503.0, body)
+        }
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "effects", .List { items: effects })
+    .Some(ca_set(out, "response", response))
+}
+
+pub fn message_dispatch_failure_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    let body = ca_set(body, "error", .Str { value: MP_DISPATCH_FAILED })
+    let body = ca_set(body, "reservation", .Str { value: "unavailable" })
+    let out = ca_empty_object()
+    let out = ca_set(out, "effects", mp_undo_effect_plan())
+    .Some(ca_set(out, "response", mp_response(503.0, body)))
+}
+
+// ---------------------------------------------------------------------------
+// Unknown-dispatch and accepted response plans
+
+pub fn message_unknown_dispatch_effects_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let turn_id = match ca_field_string(document, "turnID") { .Some(value) => value, .None => { return .None } }
+    let now = match ca_field_number(document, "now") { .Some(value) => value, .None => { return .None } }
+    let error_value = match ca_opt_field(document, "errorMessage") { .Some(value) => value, .None => { return .None } }
+    let error_text = mp_js_to_string(error_value)
+    let effects = std.buf.new<std.json.Value>()
+    let record = ca_empty_object()
+    let record = ca_set(record, "type", .Str { value: "record_accepted" })
+    let record = ca_set(record, "outcome", .Str { value: "ambiguous" })
+    let record = match ca_opt_field(document, "baseline") {
+        .Some(value) => ca_set(record, "baseline", value),
+        .None => record,
+    }
+    effects.push(record)
+    let turn_patch = ca_empty_object()
+    let turn_patch = ca_set(turn_patch, "state", .Str { value: "unknown" })
+    let turn_patch = ca_set(turn_patch, "finishedAt", mp_number_value(now))
+    let transition = ca_empty_object()
+    let transition = ca_set(transition, "type", .Str { value: "transition_turn" })
+    let transition = ca_set(transition, "turnID", .Str { value: turn_id })
+    let transition = ca_set(transition, "patch", turn_patch)
+    effects.push(transition)
+    let patch = ca_empty_object()
+    let patch = ca_set(patch, "turnID", ca_undefined_value())
+    let patch_effect = ca_empty_object()
+    let patch_effect = ca_set(patch_effect, "type", .Str { value: "patch" })
+    let patch_effect = ca_set(patch_effect, "patch", patch)
+    effects.push(patch_effect)
+    let event = ca_empty_object()
+    let event = ca_set(event, "type", .Str { value: "error" })
+    let event = ca_set(event, "message", .Str { value: "${MP_UNKNOWN_DISPATCH_PREFIX}${error_text}" })
+    let deliver = ca_empty_object()
+    let deliver = ca_set(deliver, "type", .Str { value: "deliver" })
+    let deliver = ca_set(deliver, "event", event)
+    effects.push(deliver)
+    let out = ca_empty_object()
+    .Some(ca_set(out, "effects", .List { items: effects }))
+}
+
+pub fn message_unknown_dispatch_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: false })
+    let body = ca_set(body, "error", .Str { value: MP_UNKNOWN_DISPATCH })
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    .Some(mp_response(502.0, body))
+}
+
+pub fn message_accepted_response_value(document: std.json.Value) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    let session_id = match ca_field_string(document, "sessionID") { .Some(value) => value, .None => { return .None } }
+    let start_stream = match ca_opt_field(document, "settings") {
+        .Some(settings) if settings.is_object() => mp_truthy_field(settings, "streaming"),
+        _ => false,
+    }
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", .Bool { value: true })
+    let body = ca_set(body, "replayed", .Bool { value: false })
+    let body = ca_set(body, "sessionID", .Str { value: session_id })
+    let body = match ca_opt_field(document, "publicTurn") {
+        .Some(value) if json_truthy(value) => ca_set(body, "turn", value),
+        _ => body,
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "startStream", .Bool { value: start_stream })
+    let out = ca_set(out, "status", mp_number_value(200.0))
+    .Some(ca_set(out, "body", body))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn message_identity_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_identity_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_identity_plan")
+pub fn wasm_message_identity_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_identity_plan_abi(input, mut out)
+}
+
+pub fn message_maintenance_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_maintenance_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_maintenance_plan")
+pub fn wasm_message_maintenance_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_maintenance_plan_abi(input, mut out)
+}
+
+pub fn message_delivery_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_delivery_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_delivery_plan")
+pub fn wasm_message_delivery_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_delivery_plan_abi(input, mut out)
+}
+
+pub fn message_delivery_after_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_delivery_after_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_delivery_after_plan")
+pub fn wasm_message_delivery_after_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_delivery_after_plan_abi(input, mut out)
+}
+
+pub fn message_delivery_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_delivery_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_delivery_response")
+pub fn wasm_message_delivery_response(input: [u8], mut out: [u8]) -> i32 {
+    message_delivery_response_abi(input, mut out)
+}
+
+pub fn message_duplicate_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_duplicate_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_duplicate_response")
+pub fn wasm_message_duplicate_response(input: [u8], mut out: [u8]) -> i32 {
+    message_duplicate_response_abi(input, mut out)
+}
+
+pub fn message_queue_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_queue_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_queue_plan")
+pub fn wasm_message_queue_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_queue_plan_abi(input, mut out)
+}
+
+pub fn message_queue_result_action_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_queue_result_action_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_queue_result_action")
+pub fn wasm_message_queue_result_action(input: [u8], mut out: [u8]) -> i32 {
+    message_queue_result_action_abi(input, mut out)
+}
+
+pub fn message_enqueue_options_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_enqueue_options_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_enqueue_options")
+pub fn wasm_message_enqueue_options(input: [u8], mut out: [u8]) -> i32 {
+    message_enqueue_options_abi(input, mut out)
+}
+
+pub fn message_turn_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_turn_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_turn")
+pub fn wasm_message_turn(input: [u8], mut out: [u8]) -> i32 {
+    message_turn_abi(input, mut out)
+}
+
+pub fn message_admit_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_admit_outcome_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_admit_outcome")
+pub fn wasm_message_admit_outcome(input: [u8], mut out: [u8]) -> i32 {
+    message_admit_outcome_abi(input, mut out)
+}
+
+pub fn message_claim_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_claim_decision_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_claim_decision")
+pub fn wasm_message_claim_decision(input: [u8], mut out: [u8]) -> i32 {
+    message_claim_decision_abi(input, mut out)
+}
+
+pub fn message_grant_refusal_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_grant_refusal_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_grant_refusal_response")
+pub fn wasm_message_grant_refusal_response(input: [u8], mut out: [u8]) -> i32 {
+    message_grant_refusal_response_abi(input, mut out)
+}
+
+pub fn message_replay_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_replay_gate_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_replay_gate")
+pub fn wasm_message_replay_gate(input: [u8], mut out: [u8]) -> i32 {
+    message_replay_gate_abi(input, mut out)
+}
+
+pub fn message_replay_missing_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_replay_missing_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_replay_missing_response")
+pub fn wasm_message_replay_missing_response(input: [u8], mut out: [u8]) -> i32 {
+    message_replay_missing_response_abi(input, mut out)
+}
+
+pub fn message_session_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_session_failure_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_session_failure_plan")
+pub fn wasm_message_session_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_session_failure_plan_abi(input, mut out)
+}
+
+pub fn message_budget_refusal_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_budget_refusal_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_budget_refusal_plan")
+pub fn wasm_message_budget_refusal_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_budget_refusal_plan_abi(input, mut out)
+}
+
+pub fn message_dispatch_failure_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_dispatch_failure_plan_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_dispatch_failure_plan")
+pub fn wasm_message_dispatch_failure_plan(input: [u8], mut out: [u8]) -> i32 {
+    message_dispatch_failure_plan_abi(input, mut out)
+}
+
+pub fn message_unknown_dispatch_effects_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_unknown_dispatch_effects_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_unknown_dispatch_effects")
+pub fn wasm_message_unknown_dispatch_effects(input: [u8], mut out: [u8]) -> i32 {
+    message_unknown_dispatch_effects_abi(input, mut out)
+}
+
+pub fn message_unknown_dispatch_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_unknown_dispatch_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_unknown_dispatch_response")
+pub fn wasm_message_unknown_dispatch_response(input: [u8], mut out: [u8]) -> i32 {
+    message_unknown_dispatch_response_abi(input, mut out)
+}
+
+pub fn message_accepted_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    let result = match message_accepted_response_value(document) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(result), mut out)
+}
+
+@export("message_accepted_response")
+pub fn wasm_message_accepted_response(input: [u8], mut out: [u8]) -> i32 {
+    message_accepted_response_abi(input, mut out)
+}
+

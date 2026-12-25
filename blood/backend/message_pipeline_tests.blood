@@ -1,0 +1,399 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/message_pipeline.blood.
+
+priv fn mpt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "identity" { message_identity_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "maintenance" { message_maintenance_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "delivery" { message_delivery_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deliveryAfter" { message_delivery_after_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deliveryResponse" { message_delivery_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "duplicate" { message_duplicate_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queuePlan" { message_queue_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queueResult" { message_queue_result_action_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "enqueueOptions" { message_enqueue_options_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "turn" { message_turn_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "admitOutcome" { message_admit_outcome_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claim" { message_claim_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "grantRefusal" { message_grant_refusal_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "replayGate" { message_replay_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "replayMissing" { message_replay_missing_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionFailure" { message_session_failure_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "budgetRefusal" { message_budget_refusal_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "dispatchFailure" { message_dispatch_failure_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unknownEffects" { message_unknown_dispatch_effects_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "unknownResponse" { message_unknown_dispatch_response_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "accepted" { message_accepted_response_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn mpt_repeat(unit: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(unit) }
+    out
+}
+
+priv fn mpt_identity(input: str) -> str {
+    "{\"input\":${input},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":false}"
+}
+
+test "message pipeline malformed wrappers and required fields" {
+    assert mpt_out("identity", "{") == "REFUSED:-2"
+    assert mpt_out("identity", "[]") == "REFUSED:-2"
+    assert mpt_out("identity", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("identity", r#"{"input":{}}"#) == "REFUSED:-2"
+    assert mpt_out("identity", r#"{"input":{},"availability":null}"#) == "REFUSED:-2"
+    assert mpt_out("maintenance", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("maintenance", r#"{"delivery":"other"}"#) == "REFUSED:-2"
+    assert mpt_out("delivery", r#"{"delivery":"queue","keyPresent":false}"#) == "REFUSED:-2"
+    assert mpt_out("delivery", r#"{"delivery":"steer","keyPresent":"yes"}"#) == "REFUSED:-2"
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":false,"result":null}"#) == "REFUSED:-2"
+    assert mpt_out("deliveryResponse", r#"{"result":null}"#) == "REFUSED:-2"
+    assert mpt_out("duplicate", r#"{"state":null}"#) == "REFUSED:-2"
+    assert mpt_out("queuePlan", "[]") == "REFUSED:-2"
+    assert mpt_out("queueResult", "[]") == "REFUSED:-2"
+    assert mpt_out("enqueueOptions", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("enqueueOptions", r#"{"turn":null}"#) == "REFUSED:-2"
+    assert mpt_out("turn", r#"{"id":"x","state":"accepted"}"#) == "REFUSED:-2"
+    assert mpt_out("turn", r#"{"id":"x","state":"accepted","digest":5}"#) == "REFUSED:-2"
+    assert mpt_out("admitOutcome", "[]") == "REFUSED:-2"
+    assert mpt_out("claim", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("grantRefusal", r#"{"kind":"other"}"#) == "REFUSED:-2"
+    assert mpt_out("replayGate", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("replayMissing", "[]") == "REFUSED:-2"
+    assert mpt_out("sessionFailure", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("budgetRefusal", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("budgetRefusal", r#"{"result":null}"#) == "REFUSED:-2"
+    assert mpt_out("dispatchFailure", "[]") == "REFUSED:-2"
+    assert mpt_out("unknownEffects", r#"{}"#) == "REFUSED:-2"
+    assert mpt_out("unknownEffects", r#"{"turnID":"t","now":"1","errorMessage":"x"}"#) == "REFUSED:-2"
+    assert mpt_out("accepted", r#"{}"#) == "REFUSED:-2"
+}
+
+test "message_identity_plan trims text and rejects empty or invalid delivery first" {
+    assert mpt_out("identity", mpt_identity(r#"{}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"empty message"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":5}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"empty message"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"  \t\n "}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"empty message"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"\uFEFF\u00A0"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"empty message"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello"}"#)) ==
+        r#"{"ok":true,"body":{"text":"hello","delivery":"queue"},"hasKey":false,"route":"queue","prompt":"hello","digestInput":{"text":"hello","delivery":"queue"},"finalPrompt":"hello","transport":"http"}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"  hello  ","delivery":null}"#)) ==
+        r#"{"ok":true,"body":{"text":"hello","delivery":"queue"},"hasKey":false,"route":"queue","prompt":"hello","digestInput":{"text":"hello","delivery":"queue"},"finalPrompt":"hello","transport":"http"}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","delivery":"surprise"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid delivery options"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","delivery":5}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid delivery options"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","replaceQueue":null}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid delivery options"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","replaceQueue":"true"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid delivery options"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","delivery":"steer","replaceQueue":false}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid delivery options"}}"#
+    // Queue delivery stays inspectable under workspace maintenance; steer routes to delivery.
+    let steer = mpt_out("identity", mpt_identity(r#"{"text":"hello","delivery":"steer"}"#))
+    assert steer == r#"{"ok":true,"body":{"text":"hello","delivery":"steer"},"hasKey":false,"route":"delivery","prompt":"hello","digestInput":{"text":"hello","delivery":"steer"},"finalPrompt":"hello","transport":"http"}"#
+    let revision = mpt_out("identity", mpt_identity(r#"{"text":"hello","revision":{}}"#))
+    assert revision == r#"{"ok":true,"body":{"text":"hello","delivery":"queue"},"hasKey":false,"route":"revision","prompt":"hello","digestInput":{"text":"hello","delivery":"queue"},"finalPrompt":"hello","transport":"http"}"#
+}
+
+test "message_identity_plan validates work order before model and builds exact prompt order" {
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","workOrder":{"allowPush":true}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_work_order"}}"#
+    // An empty work order parses as no order rather than an error.
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","workOrder":{}}"#)) ==
+        r#"{"ok":true,"body":{"text":"goal","delivery":"queue"},"hasKey":false,"route":"queue","prompt":"goal","digestInput":{"text":"goal","delivery":"queue"},"finalPrompt":"goal","transport":"http"}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","delivery":"steer","workOrder":{"context":"x"}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_work_order"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","revision":{},"workOrder":{"context":"x"}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_work_order"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","nativeCheckGrant":"workspace-test-v1","idempotencyKey":"k","workOrder":{"context":"x"}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_work_order"}}"#
+    // Work order/parse errors win over an invalid model.
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","model":"bad model","workOrder":{"nope":1}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_work_order"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","model":"bad model"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_turn_model"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","model":null}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_turn_model"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","delivery":"steer","model":"provider/model"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_turn_model"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"goal","revision":{},"model":"provider/model"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid_turn_model"}}"#
+    let long_goal = mpt_repeat("g", 2001)
+    assert mpt_out("identity", mpt_identity("{\"text\":\"${long_goal}\",\"workOrder\":{\"retainGoal\":true}}")) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"work_order_goal_too_long"}}"#
+    let order = mpt_out("identity", mpt_identity(r#"{"text":" goal ","user":"alice","workOrder":{"context":" source ","constraints":" c ","acceptanceCriteria":" a "}}"#))
+    assert order == r#"{"ok":true,"body":{"text":"goal","delivery":"queue","workOrder":{"goal":"goal","context":"source","constraints":"c","acceptanceCriteria":"a"}},"hasKey":false,"route":"queue","prompt":"alice: goal","digestInput":{"text":"alice: goal","delivery":"queue","workOrder":{"goal":"goal","context":"source","constraints":"c","acceptanceCriteria":"a"}},"finalPrompt":"alice: goal\n\nSelected context and source:\nsource\n\nConstraints:\nc\n\nAcceptance criteria:\na","transport":"http"}"#
+    let model = mpt_out("identity", mpt_identity(r#"{"text":"goal","model":"provider/model","idempotencyKey":"k1"}"#))
+    assert model == r#"{"ok":true,"body":{"text":"goal","delivery":"queue","model":"provider/model"},"hasKey":true,"key":"k1","route":"queue","prompt":"goal","digestInput":{"text":"goal","delivery":"queue","model":"provider/model"},"finalPrompt":"goal","transport":"http"}"#
+    let user_number = mpt_out("identity", mpt_identity(r#"{"text":"hello","user":5}"#))
+    assert user_number.contains(r#""prompt":"5: hello""#)
+    let user_object = mpt_out("identity", mpt_identity(r#"{"text":"hello","user":{}}"#))
+    assert user_object.contains(r#""prompt":"[object Object]: hello""#)
+    let transport = mpt_out("identity", mpt_identity(r#"{"text":"hello","transport":"slack"}"#))
+    assert transport.contains(r#""transport":"slack""#)
+    let transport_null = mpt_out("identity", mpt_identity(r#"{"text":"hello","transport":null}"#))
+    assert transport_null.contains(r#""transport":"http""#)
+}
+
+test "message_identity_plan enforces key grammar and replay key requirement" {
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":"a"}"#)).contains(r#""hasKey":true,"key":"a""#)
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":"A_b-c:9"}"#)).contains(r#""key":"A_b-c:9""#)
+    let max_key = mpt_repeat("k", 128)
+    assert mpt_out("identity", mpt_identity("{\"text\":\"hello\",\"idempotencyKey\":\"${max_key}\"}")).contains(r#""hasKey":true"#)
+    let too_long = mpt_repeat("k", 129)
+    assert mpt_out("identity", mpt_identity("{\"text\":\"hello\",\"idempotencyKey\":\"${too_long}\"}")) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":""}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":"bad key"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":"bad/key"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":{}}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    // RegExp.test coerces numbers/booleans/null/arrays to strings.
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":5}"#)).contains(r#""hasKey":true,"key":5"#)
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":null}"#)).contains(r#""hasKey":true,"key":null"#)
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":["k"]}"#)).contains(r#""hasKey":true"#)
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","idempotencyKey":["k","2"]}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    let replay = "{\"input\":{\"text\":\"goal\"},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":true}"
+    assert mpt_out("identity", replay) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"idempotencyKey is required"}}"#
+    let replay_invalid = "{\"input\":{\"text\":\"goal\",\"idempotencyKey\":\"bad key\"},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":true}"
+    assert mpt_out("identity", replay_invalid) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid idempotencyKey"}}"#
+    let replay_ok = "{\"input\":{\"text\":\"goal\",\"idempotencyKey\":\"k1\"},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":true}"
+    assert mpt_out("identity", replay_ok) ==
+        r#"{"ok":true,"body":{"text":"goal","delivery":"queue"},"hasKey":true,"key":"k1","route":"queue","prompt":"goal","digestInput":{"text":"goal","delivery":"queue"},"finalPrompt":"goal","transport":"http"}"#
+    // Replay key requirement comes after grant admission shape validation.
+    let replay_grant = "{\"input\":{\"text\":\"goal\",\"nativeCheckGrant\":\"workspace-test-v1\"},\"availability\":{\"grants\":true,\"writer\":true},\"replay\":true}"
+    assert mpt_out("identity", replay_grant) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+}
+
+test "message_identity_plan enforces native grant shape, availability and writer order" {
+    let write_grant = r#"{"scope":"workspace-write-v1","paths":["src/b.ts","a.ts"]}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","nativeCheckGrant":5,"idempotencyKey":"k"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","delivery":"steer","nativeCheckGrant":"workspace-test-v1","idempotencyKey":"k"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","model":"provider/model","nativeCheckGrant":"workspace-test-v1","idempotencyKey":"k"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","replaceQueue":true,"nativeCheckGrant":"workspace-test-v1","idempotencyKey":"k"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+    assert mpt_out("identity", mpt_identity(r#"{"text":"hello","nativeCheckGrant":"workspace-test-v1"}"#)) ==
+        r#"{"ok":false,"status":400,"body":{"ok":false,"error":"invalid native check grant admission"}}"#
+    let unavailable = "{\"input\":{\"text\":\"hello\",\"nativeCheckGrant\":\"workspace-test-v1\",\"idempotencyKey\":\"k\"},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":false}"
+    assert mpt_out("identity", unavailable) ==
+        r#"{"ok":false,"status":409,"body":{"ok":false,"error":"native check grants are unavailable"}}"#
+    let no_writer = "{\"input\":{\"text\":\"hello\",\"nativeCheckGrant\":${write_grant},\"idempotencyKey\":\"k\"},\"availability\":{\"grants\":true,\"writer\":false},\"replay\":false}"
+    assert mpt_out("identity", no_writer) ==
+        r#"{"ok":false,"status":409,"body":{"ok":false,"error":"native workspace writer is unavailable"}}"#
+    let both_unavailable = "{\"input\":{\"text\":\"hello\",\"nativeCheckGrant\":${write_grant},\"idempotencyKey\":\"k\"},\"availability\":{\"grants\":false,\"writer\":false},\"replay\":false}"
+    assert mpt_out("identity", both_unavailable) ==
+        r#"{"ok":false,"status":409,"body":{"ok":false,"error":"native check grants are unavailable"}}"#
+    let test_ok = "{\"input\":{\"text\":\"hello\",\"nativeCheckGrant\":\"workspace-test-v1\",\"idempotencyKey\":\"k\"},\"availability\":{\"grants\":true,\"writer\":false},\"replay\":false}"
+    assert mpt_out("identity", test_ok) ==
+        r#"{"ok":true,"body":{"text":"hello","delivery":"queue"},"hasKey":true,"key":"k","route":"queue","prompt":"hello","digestInput":{"text":"hello","delivery":"queue","nativeCheckGrant":"workspace-test-v1"},"finalPrompt":"hello","transport":"http"}"#
+    let write_ok = "{\"input\":{\"text\":\"goal\",\"nativeCheckGrant\":${write_grant},\"idempotencyKey\":\"native-check:1\"},\"availability\":{\"grants\":true,\"writer\":true},\"replay\":false}"
+    assert mpt_out("identity", write_ok) ==
+        r#"{"ok":true,"body":{"text":"goal","delivery":"queue"},"hasKey":true,"key":"native-check:1","route":"queue","prompt":"goal","digestInput":{"text":"goal","delivery":"queue","nativeCheckGrant":{"scope":"workspace-write-v1","paths":["a.ts","src/b.ts"]}},"finalPrompt":"goal","transport":"http"}"#
+}
+
+test "message_maintenance_plan orders gates and omits workspace for queue" {
+    assert mpt_out("maintenance", r#"{"delivery":"steer"}"#) ==
+        r#"{"gates":[{"kind":"provider_repair","status":409,"body":{"error":"provider repair pending","code":"PROVIDER_REPAIR_PENDING"}},{"kind":"workspace","status":409,"body":{"error":"workspace maintenance pending","code":"WORKSPACE_DISCARD_PENDING"}},{"kind":"upgrade","status":409,"body":{"ok":false,"error":"runtime upgrade is pending; no message was queued"}}]}"#
+    assert mpt_out("maintenance", r#"{"delivery":"interrupt"}"#) ==
+        r#"{"gates":[{"kind":"provider_repair","status":409,"body":{"error":"provider repair pending","code":"PROVIDER_REPAIR_PENDING"}},{"kind":"workspace","status":409,"body":{"error":"workspace maintenance pending","code":"WORKSPACE_DISCARD_PENDING"}},{"kind":"upgrade","status":409,"body":{"ok":false,"error":"runtime upgrade is pending; no message was queued"}}]}"#
+    assert mpt_out("maintenance", r#"{"delivery":"queue"}"#) ==
+        r#"{"gates":[{"kind":"provider_repair","status":409,"body":{"error":"provider repair pending","code":"PROVIDER_REPAIR_PENDING"}},{"kind":"upgrade","status":409,"body":{"ok":false,"error":"runtime upgrade is pending; no message was queued"}}]}"#
+}
+
+test "message_delivery_plan selects branch, topic and stop options with undefined markers" {
+    assert mpt_out("delivery", r#"{"delivery":"steer","keyPresent":false,"replaceQueuePresent":false}"#) ==
+        r#"{"mode":"steer","claim":false}"#
+    assert mpt_out("delivery", r#"{"delivery":"steer","keyPresent":true,"key":"k1","replaceQueuePresent":false}"#) ==
+        r#"{"mode":"steer","claim":true,"topic":"msg:k1"}"#
+    assert mpt_out("delivery", r#"{"delivery":"interrupt","keyPresent":true,"key":5,"replaceQueuePresent":true,"replaceQueue":true}"#) ==
+        r#"{"mode":"stop","claim":true,"topic":"msg:5","stopOptions":{"requireActive":true,"replaceQueue":true,"idempotencyKey":5}}"#
+    assert mpt_out("delivery", r#"{"delivery":"interrupt","keyPresent":false,"replaceQueuePresent":false}"#) ==
+        r#"{"mode":"stop","claim":false,"stopOptions":{"requireActive":true,"replaceQueue":{"__aboiteauUndefined__":true},"idempotencyKey":{"__aboiteauUndefined__":true}}}"#
+    assert mpt_out("delivery", r#"{"delivery":"interrupt","keyPresent":true,"key":null,"replaceQueuePresent":true,"replaceQueue":false}"#) ==
+        r#"{"mode":"stop","claim":false,"stopOptions":{"requireActive":true,"replaceQueue":false,"idempotencyKey":null}}"#
+    assert mpt_out("delivery", r#"{"delivery":"interrupt","keyPresent":true,"key":"","replaceQueuePresent":false}"#) ==
+        r#"{"mode":"stop","claim":false,"stopOptions":{"requireActive":true,"replaceQueue":{"__aboiteauUndefined__":true},"idempotencyKey":""}}"#
+}
+
+test "message_delivery_after_plan decides key settlement and active-turn fetch order" {
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":false,"result":{"ok":true,"status":200,"delivery":"steer"}}"#) ==
+        r#"{"settle":{"action":"none"},"fetchActiveTurn":true}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":true,"key":null,"result":{"ok":true,"status":200}}"#) ==
+        r#"{"settle":{"action":"none"},"fetchActiveTurn":true}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":true,"key":"k1","result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"steer"}}"#) ==
+        r#"{"settle":{"action":"release","topic":"msg:k1"},"fetchActiveTurn":false}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":true,"key":"k1","result":{"ok":false,"status":409,"outcome":"waiting_for_runtime"}}"#) ==
+        r#"{"settle":{"action":"release","topic":"msg:k1"},"fetchActiveTurn":false}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"interrupt","keyPresent":true,"key":5,"result":{"ok":false,"status":502,"outcome":"ambiguous"}}"#) ==
+        r#"{"settle":{"action":"mark","topic":"msg:5"},"fetchActiveTurn":false}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"steer","keyPresent":true,"key":"k1","result":{"ok":true,"status":200,"delivery":"steer","outcome":"acknowledged","consumed":null}}"#) ==
+        r#"{"settle":{"action":"mark","topic":"msg:k1"},"fetchActiveTurn":true}"#
+    assert mpt_out("deliveryAfter", r#"{"delivery":"interrupt","keyPresent":true,"key":"k1","result":{"ok":true,"status":200}}"#) ==
+        r#"{"settle":{"action":"mark","topic":"msg:k1"},"fetchActiveTurn":false}"#
+}
+
+test "message_delivery_response and duplicate response preserve spread order and turn" {
+    assert mpt_out("deliveryResponse", r#"{"result":{"ok":true,"status":200,"delivery":"steer","outcome":"acknowledged"},"publicTurn":{"id":"turn_1"}}"#) ==
+        r#"{"status":200,"body":{"ok":true,"status":200,"delivery":"steer","outcome":"acknowledged","turn":{"id":"turn_1"}}}"#
+    assert mpt_out("deliveryResponse", r#"{"result":{"ok":false,"status":409,"error":"no_active_turn","delivery":"steer"},"publicTurn":null}"#) ==
+        r#"{"status":409,"body":{"ok":false,"status":409,"error":"no_active_turn","delivery":"steer"}}"#
+    assert mpt_out("deliveryResponse", r#"{"result":{"ok":true,"delivery":"steer"}}"#) ==
+        r#"{"status":200,"body":{"ok":true,"delivery":"steer"}}"#
+    assert mpt_out("duplicate", r#"{"state":{"sessionID":"ses_1","queue":[{"id":"q2","idempotencyKey":"k1"},{"id":"q3","idempotencyKey":"k2"}]},"key":"k2"}"#) ==
+        r#"{"status":200,"body":{"ok":true,"duplicate":true,"sessionID":"ses_1","queued":true,"delivery":"queue","queue":{"id":"q3","position":2,"depth":2}}}"#
+    assert mpt_out("duplicate", r#"{"state":{"queue":[]},"key":"k1","publicTurn":null}"#) ==
+        r#"{"status":200,"body":{"ok":true,"duplicate":true}}"#
+    assert mpt_out("duplicate", r#"{"state":{"sessionID":null,"queue":[{"id":"q1","idempotencyKey":5}]},"key":"5","publicTurn":{"id":"turn_1"}}"#) ==
+        r#"{"status":200,"body":{"ok":true,"duplicate":true,"sessionID":null,"turn":{"id":"turn_1"}}}"#
+    assert mpt_out("duplicate", r#"{"state":{"queue":[{"id":"q1","idempotencyKey":5}]},"key":5}"#) ==
+        r#"{"status":200,"body":{"ok":true,"duplicate":true,"queued":true,"delivery":"queue","queue":{"id":"q1","position":1,"depth":1}}}"#
+    assert mpt_out("duplicate", r#"{"state":{"queue":[{"id":"q1"}]},"key":null}"#) ==
+        r#"{"status":200,"body":{"ok":true,"duplicate":true}}"#
+}
+
+test "message_queue_plan and result action order prior lookup before structured queue" {
+    assert mpt_out("queuePlan", r#"{"priorPresent":true,"replaceQueue":true,"model":"m","workOrder":{}}"#) ==
+        r#"{"action":"replay"}"#
+    assert mpt_out("queuePlan", r#"{"priorPresent":false,"replaceQueue":true}"#) ==
+        r#"{"action":"queued"}"#
+    assert mpt_out("queuePlan", r#"{"priorPresent":false,"model":"provider/model"}"#) ==
+        r#"{"action":"queued"}"#
+    assert mpt_out("queuePlan", r#"{"priorPresent":false,"model":"","workOrder":null,"replaceQueue":false}"#) ==
+        r#"{"action":"admit"}"#
+    assert mpt_out("queuePlan", r#"{"priorPresent":false,"workOrder":{"goal":"g"}}"#) ==
+        r#"{"action":"queued"}"#
+    for kind in ["replayed", "conflict", "expired"] {
+        assert mpt_out("queueResult", "{\"kind\":\"${kind}\"}") == r#"{"action":"refused"}"#
+    }
+    for kind in ["queue_full", "admission_in_progress", "unavailable", "other"] {
+        assert mpt_out("queueResult", "{\"kind\":\"${kind}\"}") == r#"{"action":"refusal"}"#
+    }
+    assert mpt_out("queueResult", r#"{"kind":"enqueued"}"#) == r#"{"action":"accepted"}"#
+    assert mpt_out("queueResult", r#"{"kind":5}"#) == r#"{"action":"refusal"}"#
+}
+
+test "message_enqueue_options emits options fields in order with undefined markers" {
+    assert mpt_out("enqueueOptions", r#"{"branchBindingID":"b1","replaceQueue":true,"idempotencyKey":"k1","turn":{"id":"turn_1"},"workOrder":{"goal":"g"}}"#) ==
+        r#"{"branchBindingID":"b1","replace":true,"idempotencyKey":"k1","turn":{"id":"turn_1"},"workOrder":{"goal":"g"}}"#
+    assert mpt_out("enqueueOptions", r#"{"turn":{"id":"turn_1"}}"#) ==
+        r#"{"replace":{"__aboiteauUndefined__":true},"turn":{"id":"turn_1"},"workOrder":{"__aboiteauUndefined__":true}}"#
+    assert mpt_out("enqueueOptions", r#"{"branchBindingID":"","replaceQueue":false,"idempotencyKey":"","turn":{"id":"turn_1"}}"#) ==
+        r#"{"replace":false,"turn":{"id":"turn_1"},"workOrder":{"__aboiteauUndefined__":true}}"#
+    assert mpt_out("enqueueOptions", r#"{"branchBindingID":null,"replaceQueue":null,"idempotencyKey":false,"turn":{"id":"turn_1"},"workOrder":null}"#) ==
+        r#"{"replace":null,"turn":{"id":"turn_1"},"workOrder":null}"#
+}
+
+test "message_turn creates the shared turn record and exclusion marker" {
+    assert mpt_out("turn", r#"{"id":"abc","now":100,"state":"queued","digest":"d","model":"provider/model","nativeUsage":true,"grant":null}"#) ==
+        r#"{"id":"turn_abc","state":"queued","acceptedAt":100,"delivery":"queue","digest":"d","requestedModel":"provider/model","nativeExecutionExcluded":true}"#
+    assert mpt_out("turn", r#"{"id":"abc","now":100,"state":"accepted","digest":"d","nativeUsage":true,"grant":"workspace-test-v1"}"#) ==
+        r#"{"id":"turn_abc","state":"accepted","acceptedAt":100,"delivery":"queue","digest":"d"}"#
+    assert mpt_out("turn", r#"{"id":"abc","state":"accepted","digest":"d"}"#) ==
+        r#"{"id":"turn_abc","state":"accepted","acceptedAt":0,"delivery":"queue","digest":"d"}"#
+    assert mpt_out("turn", r#"{"id":"abc","now":7,"state":"queued","digest":"d","model":"","nativeUsage":false,"grant":null}"#) ==
+        r#"{"id":"turn_abc","state":"queued","acceptedAt":7,"delivery":"queue","digest":"d"}"#
+}
+
+test "message_admit_outcome, claim decision and grant refusal responses preserve precedence" {
+    assert mpt_out("admitOutcome", r#"{"refused":true,"hasGrant":true,"claimed":false}"#) == r#"{"action":"refused"}"#
+    assert mpt_out("admitOutcome", r#"{"refused":false,"hasGrant":true,"claimed":false}"#) == r#"{"action":"grant-refusal"}"#
+    assert mpt_out("admitOutcome", r#"{"refused":false,"hasGrant":true,"claimed":true}"#) == r#"{"action":"dispatch"}"#
+    assert mpt_out("admitOutcome", r#"{"refused":false,"hasGrant":false,"claimed":false}"#) == r#"{"action":"queued"}"#
+    assert mpt_out("admitOutcome", r#"{"refused":false,"hasGrant":0,"claimed":true}"#) == r#"{"action":"dispatch"}"#
+    assert mpt_out("claim", r#"{"begunKind":"created","hasGrant":true,"key":"k1"}"#) ==
+        r#"{"action":"created","reserveGrant":true}"#
+    assert mpt_out("claim", r#"{"begunKind":"created","hasGrant":"workspace-test-v1","key":"k1"}"#) ==
+        r#"{"action":"created","reserveGrant":true}"#
+    assert mpt_out("claim", r#"{"begunKind":"created","hasGrant":true,"key":null}"#) ==
+        r#"{"action":"created","reserveGrant":false}"#
+    assert mpt_out("claim", r#"{"begunKind":"created","hasGrant":false,"key":"k1"}"#) ==
+        r#"{"action":"created","reserveGrant":false}"#
+    for kind in ["replayed", "conflict", "expired"] {
+        assert mpt_out("claim", "{\"begunKind\":\"${kind}\",\"hasGrant\":true,\"key\":\"k1\"}") == r#"{"action":"refused"}"#
+    }
+    assert mpt_out("grantRefusal", r#"{"kind":"admit"}"#) ==
+        r#"{"status":409,"body":{"ok":false,"error":"native check grant requires an immediately admitted turn"}}"#
+    assert mpt_out("grantRefusal", r#"{"kind":"replay"}"#) ==
+        r#"{"status":503,"body":{"ok":false,"error":"native check grant receipt is unavailable"}}"#
+}
+
+test "message_replay_gate and missing response preserve grant-check and missing ordering" {
+    assert mpt_out("replayGate", r#"{"hasGrant":false,"priorKind":"replayed","key":"k1"}"#) == r#"{"action":"refused"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"conflict","key":"k1"}"#) == r#"{"action":"refused"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"replayed","key":null}"#) == r#"{"action":"refused"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"replayed","key":"k1"}"#) == r#"{"action":"check-grant"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"replayed","key":"k1","checked":false,"allowed":true}"#) ==
+        r#"{"action":"check-grant"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"replayed","key":"k1","checked":true,"allowed":true}"#) ==
+        r#"{"action":"refused"}"#
+    assert mpt_out("replayGate", r#"{"hasGrant":true,"priorKind":"replayed","key":"k1","checked":true,"allowed":false}"#) ==
+        r#"{"action":"grant-unavailable","status":503,"body":{"ok":false,"error":"native check grant receipt is unavailable"}}"#
+    assert mpt_out("replayMissing", r#"{}"#) ==
+        r#"{"status":410,"body":{"ok":false,"error":"submission_key_missing","disposition":"missing"}}"#
+}
+
+test "message_session_failure_plan orders effects and maps error classifications" {
+    let conflict = mpt_out("sessionFailure", r#"{"kind":"repository_conflict","detail":"branch moved"}"#)
+    assert conflict == r#"{"effects":[{"type":"finish_local"},{"type":"count","name":"admission.failed"},{"type":"log_event","name":"admission.failed","fields":{"transport":"http"}},{"type":"patch","patch":{"phase":"idle","admissionID":{"__aboiteauUndefined__":true},"admissionStartedAt":{"__aboiteauUndefined__":true}}},{"type":"abandon"}],"response":{"status":409,"body":{"ok":false,"error":"workspace repository verification failed; no message was queued","code":"WORKSPACE_REPOSITORY_CONFLICT","detail":"branch moved"}}}"#
+    let blank_detail = mpt_out("sessionFailure", r#"{"kind":"repository_conflict","detail":""}"#)
+    assert blank_detail.contains(r#""response":{"status":409,"body":{"ok":false,"error":"workspace repository verification failed; no message was queued","code":"WORKSPACE_REPOSITORY_CONFLICT"}}"#)
+    let unavailable = mpt_out("sessionFailure", r#"{"kind":"repository_unavailable","message":"import unavailable","code":"WORKSPACE_REPOSITORY_IMPORT_UNAVAILABLE"}"#)
+    assert unavailable == r#"{"effects":[{"type":"finish_local"},{"type":"count","name":"admission.failed"},{"type":"log_event","name":"admission.failed","fields":{"transport":"http"}},{"type":"patch","patch":{"phase":"idle","admissionID":{"__aboiteauUndefined__":true},"admissionStartedAt":{"__aboiteauUndefined__":true}}},{"type":"abandon"}],"response":{"status":503,"body":{"ok":false,"error":"import unavailable","code":"WORKSPACE_REPOSITORY_IMPORT_UNAVAILABLE"}}}"#
+    let other = mpt_out("sessionFailure", r#"{"kind":"other"}"#)
+    assert other == r#"{"effects":[{"type":"finish_local"},{"type":"count","name":"admission.failed"},{"type":"log_event","name":"admission.failed","fields":{"transport":"http"}},{"type":"patch","patch":{"phase":"idle","admissionID":{"__aboiteauUndefined__":true},"admissionStartedAt":{"__aboiteauUndefined__":true}}},{"type":"abandon"}],"response":null}"#
+}
+
+test "message_budget_refusal_plan and dispatch failure plan order undo effects" {
+    assert mpt_out("budgetRefusal", r#"{"result":{"kind":"denied","message":"no budget","spentUSD":5,"reservedUSD":0,"budgetUSD":5}}"#) ==
+        r#"{"effects":[{"type":"finish_local"},{"type":"advance_idle"},{"type":"abandon"}],"response":{"status":429,"body":{"ok":false,"error":"no budget","spentUSD":5,"reservedUSD":0,"budgetUSD":5}}}"#
+    assert mpt_out("budgetRefusal", r#"{"result":{"kind":"already-dispatched","message":"dispatched","reservation":{}}}"#) ==
+        r#"{"effects":[{"type":"resume_dispatched"}],"response":{"status":503,"body":{"ok":false,"error":"dispatched","reservation":"already-dispatched"}}}"#
+    assert mpt_out("budgetRefusal", r#"{"result":{"kind":"conflict","message":"conflict"}}"#) ==
+        r#"{"effects":[{"type":"finish_local"},{"type":"advance_idle"},{"type":"abandon"}],"response":{"status":503,"body":{"ok":false,"error":"conflict","reservation":"conflict"}}}"#
+    assert mpt_out("budgetRefusal", r#"{"result":{"kind":"unavailable","message":"offline"}}"#) ==
+        r#"{"effects":[{"type":"finish_local"},{"type":"advance_idle"},{"type":"abandon"}],"response":{"status":503,"body":{"ok":false,"error":"offline","reservation":"unavailable"}}}"#
+    assert mpt_out("dispatchFailure", r#"{}"#) ==
+        r#"{"effects":[{"type":"finish_local"},{"type":"advance_idle"},{"type":"abandon"}],"response":{"status":503,"body":{"ok":false,"error":"could not persist budget dispatch state","reservation":"unavailable"}}}"#
+}
+
+test "message_unknown_dispatch_plan effects and responses keep exact event text" {
+    assert mpt_out("unknownEffects", r#"{"turnID":"turn_1","now":500,"baseline":"base","errorMessage":"boom"}"#) ==
+        r#"{"effects":[{"type":"record_accepted","outcome":"ambiguous","baseline":"base"},{"type":"transition_turn","turnID":"turn_1","patch":{"state":"unknown","finishedAt":500}},{"type":"patch","patch":{"turnID":{"__aboiteauUndefined__":true}}},{"type":"deliver","event":{"type":"error","message":"prompt dispatch outcome is unknown; reservation retained: boom"}}]}"#
+    assert mpt_out("unknownEffects", r#"{"turnID":"turn_1","now":500,"errorMessage":null}"#) ==
+        r#"{"effects":[{"type":"record_accepted","outcome":"ambiguous"},{"type":"transition_turn","turnID":"turn_1","patch":{"state":"unknown","finishedAt":500}},{"type":"patch","patch":{"turnID":{"__aboiteauUndefined__":true}}},{"type":"deliver","event":{"type":"error","message":"prompt dispatch outcome is unknown; reservation retained: null"}}]}"#
+    assert mpt_out("unknownResponse", r#"{"publicTurn":{"id":"turn_1","state":"unknown"}}"#) ==
+        r#"{"status":502,"body":{"ok":false,"error":"prompt dispatch outcome is unknown; reservation retained","turn":{"id":"turn_1","state":"unknown"}}}"#
+    assert mpt_out("unknownResponse", r#"{"publicTurn":null}"#) ==
+        r#"{"status":502,"body":{"ok":false,"error":"prompt dispatch outcome is unknown; reservation retained"}}"#
+}
+
+test "message_accepted_response starts streaming only for truthy settings.streaming" {
+    assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":{"streaming":true},"publicTurn":{"id":"turn_1"}}"#) ==
+        r#"{"startStream":true,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1","turn":{"id":"turn_1"}}}"#
+    assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":{"streaming":false},"publicTurn":null}"#) ==
+        r#"{"startStream":false,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1"}}"#
+    assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":null}"#) ==
+        r#"{"startStream":false,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1"}}"#
+    assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":"streaming"}"#) ==
+        r#"{"startStream":false,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1"}}"#
+    assert mpt_out("accepted", r#"{"sessionID":"ses_1","settings":{"streaming":"yes"}}"#) ==
+        r#"{"startStream":true,"status":200,"body":{"ok":true,"replayed":false,"sessionID":"ses_1"}}"#
+}

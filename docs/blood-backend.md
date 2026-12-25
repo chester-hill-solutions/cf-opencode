@@ -39,6 +39,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
+| `src/blood/api-message-pipeline.ts` | HTTP message-pipeline intake/validation, maintenance gate order, delivery branch/settlement, duplicate/queue/admit/replay decisions, dispatch/session-failure effect plans, turn-record creation and accepted/refused/duplicate/unknown response projections |
+| `src/blood/wasm-message-pipeline.ts` | Wasm export signatures for message-pipeline decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
@@ -212,6 +214,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-lifecycle.ts` | `workspace_lifecycle.blood` | profile update/expected-tuple/name/retention validation, legacy-cleanup schema and intent checks, discard request/pending/current/alias/completion conflict decisions, ordered record and profile descriptors, route/method and error envelopes | storage reads/writes/transactions, clocks and random UUIDs, initial profile SHA-256 derivation, `cleanupOwned` calls and `Response` construction |
 | `src/conversation/workspace-sync.ts` | `workspace_sync.blood` | route/method decisions, stored status selection and bindingID scoping, mode input validation and response envelopes, manual/automatic eligibility/busy/warm gates, outcome/record/syncedAt selection, arm/schedule/cancel and control-request plans, exact error strings | storage reads/writes, locks, clocks, token retrieval, GitHub/public head fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel and `Response` construction |
 | `src/conversation/turn-replies.ts`, `src/work-run-transfer.ts` | `turn_replies.blood` | queue entry projection and receipt fragments, replay/conflict/expired and refused response plans, queue refusal/acceptance bodies and statuses (duplicate/queuePosition), cancel response plans, output availability/replay classification, completion/settlement/retry ownership, decoded-id validation, passive route target classification, transfer-source eligibility and `workRunTransferReplyFits` | Request/Response/header glue, URL decode/JSON parse, store/usage/work-order reads, `sha256Hex` hashing, `publicTurn`/`turnProgress`/`turnAttention`/`settlementStatus`/`turnRetryStatus` calls, branch receipt/turn-list and replay/work-order orchestration |
+| `src/conversation/message-pipeline.ts` | `message_pipeline.blood` (reusing `work_order.blood`, `turn_model.blood`, `native_check_grants.blood`, `turns.blood`, `turn_replies.blood` and `conversation_admissions.blood` helpers) | message intake/classification (JS-trimmed text, empty/non-string refusal, nullish delivery default and replaceQueue/steer gates, work-order parse/prompt assembly, model/revision gates, idempotency-key regex with JS string coercion, replay key requirement and native-check grant admission availability/writer/shape order), ordered maintenance gates, steer/interrupt branch and idempotency-topic decisions, key settlement release/mark order, duplicate/queue/admit/claim/replay ordering, dispatch and session-failure ordered effect descriptors, budget-refusal and unknown-dispatch plans, turn-record creation/exclusion marker, and exact accepted/refused/duplicate/delivery/unknown response field order | Request/Response construction, store/storage/DO reads and writes, budget/session/delivery-control/OpenCode/Slack I/O, clocks, UUIDs, SHA-256 `turnDigest`, error classes/throw mapping and orchestration |
 | `src/conversation/turn-retry.ts` | `turn_retry.blood` | active same-turn retry selection, resume/backoff/baseline decisions, retry eligibility gates (retryable failure, turnID present, cancellation ownership), schedule plans (attempt limit/exhausted suffix, after-message selection, attempt increment, reason, nextAttemptAt backoff, patch/job/counter/event/log fields), delivery prompt plans (missing session skip, prompt text, reservation metadata input) and success/failure patch plans (promptedAt, promptFailures, slow retry, attempt-limit error event) | store patches/getTurn lookup, runtime `withClient`/session prompt/startup metadata, delivery count/event, `jobs.schedule`, `logEvent`, clocks (`Date.now`), error message extraction/truncation and orchestration |
 | `src/conversation/turn-observation.ts` | `conversation_turn_observation.blood` (distinct from `src/turn-observation.ts` / `turn_observation.blood`) | active observation turn selection (phase/turnID/sessionID/turn state and session), fresh tool-activity predicate and observation-age cutoff extension, provider-outcome expectation (closedTurn, dispatched reservation, observed phases), payload staleness/fence/skip precedence, busy and resume-dispatched decisions, stale/settlement/timeout plans (duration log fields, running patch or idle advance, timeout report/count/log, pause message, finish failure), settled-outcome and pump/run-error branches, pending-retry backoff and streaming/settings poll cadence plans with settings fallback, and stop-observation current/requested/observedStop/settled projection | store/storage reads and writes, runtime upgrades/scheduler fences, admissions/runtime pump and deferred-stop calls, timers and clocks (`Date.now`), `logEvent`, counters, missing-session settlement and orchestration |
 | `src/conversation/budget-reservations.ts` | `budget_reservations.blood` | acquire already-dispatched projection, reserve request payload, 429 finite amount normalization and denial message/field ordering, 409 legacy/retired clear decision and error fallback, non-OK/unreadable messages, success reference validation (ok, reservation ID, YYYY-MM-DD grammar), save result and granted projection; dispatch date check and observation plan (poll offset, payload/reason/session); release date/ownership check, request payload, non-OK/unreadable skip and retirement response validation/clear decision | store/storage reads and writes, Settings fetch, `crypto.randomUUID`, clocks (`Date.now`), error message extraction, `WorkspaceRevisionBlocked` rethrow, `mutateConversation` and orchestration |
@@ -288,12 +291,13 @@ transports. Relative to the open tickets:
   turn-owner/freshness/upload/embedded/route/review decisions, workspace-access
   request/live-link/scope/observe/resume decisions, workspace-review
   selection/comparison/route/restore decisions, workspace-publish
-  route/binding/access/stage/receipt/evidence decisions and workspace file-tool
-  validation/intent/result/registration decisions now run in Blood alongside
-  accounting and reservations; `recovery-actions` is already covered by
-  `recovery_actions.blood`. The next high-value ticket-aligned candidates are
-  `src/conversation/checkpoints.ts`, `src/conversation/workspace-check-dispatcher.ts`
-  and `src/conversation/slack-adapter.ts` alongside the remaining conversation
+  route/binding/access/stage/receipt/evidence decisions, workspace file-tool
+  validation/intent/result/registration decisions and message-pipeline intake/
+  maintenance/delivery/queue/admit/replay/dispatch decisions now run in Blood
+  alongside accounting and reservations; `recovery-actions` is already covered
+  by `recovery_actions.blood`. With checkpoints and workspace-check-dispatcher
+  waves in flight, the next high-value ticket-aligned candidates are
+  `src/conversation/slack-adapter.ts` alongside the remaining conversation
   maintenance and settings/usage route decisions.
 
 ## Build and test
@@ -320,18 +324,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 8938679 bytes -> blood/backend/aboiteau_backend.wasm (sha256 b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=795 executed=27 passed=795 failed=0 skipped=0 refused=0 cached=768` (exit 0)
+- `bun run build:blood` — `built 9058559 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d8014889c77f350e5c753b6dae5e3457d954a907054fd08f17d30260d761ce3a)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=813 executed=6 passed=813 failed=0 skipped=0 refused=0 cached=807` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.95 s (exit 0)
-- `bun run test:workers` — `161 test files passed, 1171 tests passed` in 236.27 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 91.41 s (exit 0)
+- targeted worker suites (`bunx vitest run test/message-delivery.test.ts test/message-replay.test.ts test/idempotency.test.ts test/turns.test.ts test/native-check-grants.test.ts`) — 5 files / 24 tests passed in 11.35 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
-- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 134 domain modules, 222 `.blood` sources, 88 `*_tests.blood` suites,
-986 `@export` wrappers, 795 Blood tests and 91,129 lines of Blood.
+Blood backend totals: 134 domain modules, 223 `.blood` sources, 89 `*_tests.blood` suites,
+999 `@export` wrappers, 813 Blood tests and 92,699 lines of Blood.
 
 ## Performance
 
@@ -1796,10 +1800,47 @@ vault and Settings credential RPC, Slack/workspace HTTP, SHA-256 hashing,
 UUID/capability generation, clocks (`Date.now`), logging/throw mapping, `Response`
 construction and orchestration stay in TypeScript.
 
+### Wave added on 2026-12-24 (message-pipeline decisions)
+
+A 115-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/message-pipeline.ts` with the Blood-backed wrapper in the same
+Bun process using mocked store/admission/delivery-control/session/budget/recovery/
+grant seams, a fixed clock and deterministic UUIDs. Returned status bodies (as
+exact serialized text), thrown error names/messages, and operation traces
+(storage reads/writes, admission claim/enqueue/record/resume calls, budget and
+session calls, prompt/deliver/count/settings/startStream effects, grant lookup
+and reservation calls) matched exactly across intake validation ordering,
+JS trim/whitespace and string-coercion key boundaries, work-order/model/grant
+precedence, maintenance gate ordering, queue/replay/conflict/expired flows,
+steer/interrupt/duplicate delivery, budget refusals, session failure classes,
+prompt ambiguity, effect descriptor order and streaming selection. The module
+reuses `work_order.blood`, `turn_model.blood`, `native_check_grants.blood`,
+`turns.blood`, `turn_replies.blood` and `conversation_admissions.blood` helpers
+instead of duplicating those rules; intake/projection decisions now share one
+`message_identity_plan` call and the ordered effect plans replace inline
+branching while TypeScript keeps I/O, clocks, UUIDs, SHA-256 digests, error
+classes and `Response` construction.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `messageIdentityPlan` (trim + user + work order) | 10.710 us |
+| `messageIdentityPlan` (key + model) | 6.258 us |
+| `messageMaintenancePlan` (steer) | 4.996 us |
+| `messageDeliveryPlan` (stop + key) | 2.390 us |
+| `messageDeliveryAfterPlan` (mark) | 2.503 us |
+| `messageDeliveryResponse` (turn) | 3.258 us |
+| `messageDuplicateResponse` (queue) | 5.932 us |
+| `messageQueuePlan` (queued) | 0.830 us |
+| `messageTurn` (queued) | 3.931 us |
+| `messageAcceptedResponse` (stream) | 3.075 us |
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 8,938,679 bytes raw, 2,452,110 bytes gzip (sha256 `b72acffdac022de9afab6b03aac309f95487be4c4a8c6cdedb9bdb7135fd921f`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 77.4 ms median (7 runs, 76.6–81.0 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish and workspace file-tool policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
+- `blood/backend/aboiteau_backend.wasm`: 9,058,559 bytes raw, 2,493,674 bytes gzip (sha256 `d8014889c77f350e5c753b6dae5e3457d954a907054fd08f17d30260d761ce3a`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 79.3 ms median (7 runs, 78.9–79.9 ms). The merged wasm includes the workspace-check, workspace-access, workspace-review, workspace-publish, workspace file-tool and message-pipeline policies (with the runtime ABI surface split into `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`).
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
