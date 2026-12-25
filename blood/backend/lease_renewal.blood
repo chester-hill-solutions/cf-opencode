@@ -1,0 +1,127 @@
+namespace aboiteau.backend
+
+// Pure one-step lease:renew decision policy from
+// src/conversation/lease-renewal.ts.
+//
+// Decides, from the status-presence result and the native/container/reason
+// inputs, the exact ordered list of port operations for the Durable Object to
+// perform. It does not duplicate conversation_lease.blood's durable intent
+// transitions or lease_state.blood's record validation: the caller already
+// read the record and only presence (undefined versus any value) selects the
+// renewal path. Reads, hooks and effects stay in TypeScript.
+//
+// ABI export (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   conversation_lease_renewal_plan
+//     {"present":bool,"reason":str|null,
+//      "nativeEnabled"?:bool,"containerRunning"?:bool|null}
+//     -> {"action":"return","steps":[]}
+//        | {"action":"need-native","steps":[]}
+//        | {"action":"need-running","steps":[]}
+//        | {"action":"adopt","steps":["ensureHeld"]}
+//        | {"action":"release-unused","steps":["releaseUnused"]}
+//        | {"action":"maintain","steps":["beforeRenew","maintain"]}
+//   nativeEnabled may be omitted only when the adopt branch is not reached;
+//   then the response is need-native. containerRunning may be omitted when the
+//   adopt branch still needs to query nativeEnabled (or native is disabled);
+//   once native is enabled, an omitted containerRunning returns need-running.
+//   This mirrors the original short-circuit reads and lets TypeScript query
+//   each port lazily.
+
+const LR_ADOPT_REASON: str = "adopt-running-lease"
+
+@derive(Copy)
+struct LrInput {
+    present: bool
+    adopt_reason: bool
+    native_present: bool
+    native_enabled: bool
+    running_queried: bool
+    running_present: bool
+    running: bool
+}
+
+priv fn lr_parse(document: std.json.Value) -> Option<LrInput> {
+    let present = match json_get(document, "present") {
+        .Some(.Bool { value }) => value,
+        _ => { return .None }
+    }
+    let adopt_reason: bool = match json_get(document, "reason") {
+        .None => false,
+        .Some(.Null) => false,
+        .Some(.Str { value }) => value == LR_ADOPT_REASON,
+        _ => { return .None }
+    }
+    let native_present: bool = false
+    let native_enabled: bool = false
+    match json_get(document, "nativeEnabled") {
+        .None => {}
+        .Some(.Null) => {}
+        .Some(.Bool { value }) => {
+            native_present = true
+            native_enabled = value
+        },
+        _ => { return .None }
+    }
+    let running_queried: bool = false
+    let running_present: bool = false
+    let running: bool = false
+    match json_get(document, "containerRunning") {
+        .None => {}
+        .Some(.Null) => {
+            running_queried = true
+        },
+        .Some(.Bool { value }) => {
+            running_queried = true
+            running_present = true
+            running = value
+        },
+        _ => { return .None }
+    }
+    .Some(LrInput { present, adopt_reason, native_present, native_enabled,
+        running_queried, running_present, running })
+}
+
+pub fn conversation_lease_renewal_plan_value(document: std.json.Value) -> Option<str> {
+    let input = match lr_parse(document) {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    if !input.present {
+        if !input.adopt_reason {
+            return .Some("{\"action\":\"return\",\"steps\":[]}")
+        }
+        if !input.native_present {
+            return .Some("{\"action\":\"need-native\",\"steps\":[]}")
+        }
+        if !input.native_enabled {
+            return .Some("{\"action\":\"return\",\"steps\":[]}")
+        }
+        if !input.running_queried {
+            return .Some("{\"action\":\"need-running\",\"steps\":[]}")
+        }
+        if input.running_present && input.running {
+            return .Some("{\"action\":\"adopt\",\"steps\":[\"ensureHeld\"]}")
+        }
+        return .Some("{\"action\":\"return\",\"steps\":[]}")
+    }
+    // The platform already stopped the binding, so nothing can hold the slot.
+    if input.running_present && !input.running {
+        return .Some("{\"action\":\"release-unused\",\"steps\":[\"releaseUnused\"]}")
+    }
+    .Some("{\"action\":\"maintain\",\"steps\":[\"beforeRenew\",\"maintain\"]}")
+}
+
+pub fn conversation_lease_renewal_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    match conversation_lease_renewal_plan_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("conversation_lease_renewal_plan")
+pub fn wasm_conversation_lease_renewal_plan(input: [u8], mut out: [u8]) -> i32 {
+    conversation_lease_renewal_plan_abi(input, mut out)
+}
