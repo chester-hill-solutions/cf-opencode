@@ -95,6 +95,39 @@ messages) live in `blood/backend/`.
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
+| `src/blood/api-agent-tools.ts` | Typed portal methods for agent tools decisions |
+| `src/blood/api-github-review-automation.ts` | Typed portal methods for github review automation decisions |
+| `src/blood/api-github-review-journal.ts` | Typed portal methods for github review journal decisions |
+| `src/blood/api-webhook-delivery.ts` | Typed portal methods for webhook delivery decisions |
+| `src/blood/api-workspace-check-dispatcher.ts` | Typed portal methods for workspace check dispatcher decisions |
+| `src/blood/api-workspace-check-source.ts` | Typed portal methods for workspace check source decisions |
+| `src/blood/api-workspace-check-stream.ts` | Typed portal methods for workspace check stream decisions |
+| `src/blood/api-workspace-lifecycle.ts` | Typed portal methods for workspace lifecycle decisions |
+| `src/blood/api-workspace-offline-setup-report-store.ts` | Typed portal methods for workspace offline setup report store decisions |
+| `src/blood/api-workspace-offline-setup-reports.ts` | Typed portal methods for workspace offline setup reports decisions |
+| `src/blood/api-workspace-project-setup-report-store.ts` | Typed portal methods for workspace project setup report store decisions |
+| `src/blood/api-workspace-project-setup-source.ts` | Typed portal methods for workspace project setup source decisions |
+| `src/blood/api-workspace-sync.ts` | Typed portal methods for workspace sync decisions |
+| `src/blood/wasm-accounting-cutover.ts` | Wasm export signatures for accounting cutover methods |
+| `src/blood/wasm-agent-tools.ts` | Wasm export signatures for agent tools methods |
+| `src/blood/wasm-budget-reservations.ts` | Wasm export signatures for budget reservations methods |
+| `src/blood/wasm-conversation-admissions.ts` | Wasm export signatures for conversation admissions methods |
+| `src/blood/wasm-conversation-lease.ts` | Wasm export signatures for conversation lease methods |
+| `src/blood/wasm-conversation-runtime-upgrades.ts` | Wasm export signatures for conversation runtime upgrades methods |
+| `src/blood/wasm-conversation-turn-observation.ts` | Wasm export signatures for conversation turn observation methods |
+| `src/blood/wasm-delivery-controls.ts` | Wasm export signatures for delivery controls methods |
+| `src/blood/wasm-github-review-automation.ts` | Wasm export signatures for github review automation methods |
+| `src/blood/wasm-github-review-journal.ts` | Wasm export signatures for github review journal methods |
+| `src/blood/wasm-webhook-delivery.ts` | Wasm export signatures for webhook delivery methods |
+| `src/blood/wasm-workspace-check-dispatcher.ts` | Wasm export signatures for workspace check dispatcher methods |
+| `src/blood/wasm-workspace-check-source.ts` | Wasm export signatures for workspace check source methods |
+| `src/blood/wasm-workspace-file-tools.ts` | Wasm export signatures for workspace file tools methods |
+| `src/blood/wasm-workspace-offline-setup-report-store.ts` | Wasm export signatures for workspace offline setup report store methods |
+| `src/blood/wasm-workspace-offline-setup-reports.ts` | Wasm export signatures for workspace offline setup reports methods |
+| `src/blood/wasm-workspace-project-setup-report-store.ts` | Wasm export signatures for workspace project setup report store methods |
+| `src/blood/wasm-workspace-project-setup-source.ts` | Wasm export signatures for workspace project setup source methods |
+| `src/blood/wasm-workspace-publish.ts` | Wasm export signatures for workspace publish methods |
+| `src/blood/wasm-workspace-review.ts` | Wasm export signatures for workspace review methods |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
@@ -306,6 +339,11 @@ listed decisions are resolved inside Blood.
 | `src/workspace-source-checkpoint.ts` | `workspace_source_checkpoint.blood` (reusing `workspace_patch.blood` limits, `slack_forms.blood` JS number formatting and `abi.blood` JSON helpers) | path/version/label tables (restore reasons, next steps, bounded cause codes, checkpoint route errors, checkpoint phases/reasons), legacy enum parsing and versioned restore-failure record validation (schemaVersion/reason/at safe-integer, HTTP 100–599 or cause vocabulary, case-insensitive 40/64-hex commits, detail key order), short-commit display, failure detail precedence (HTTP/status/cause label, head_mismatch expected/actual commits and equal-short-commit suffix), message/display field order and optional fields, restore-result proof validation (status/reason gates, non-negative safe-integer counts, reconciled/skipped stray-field checks, base/head/code validation and exact error), checkpoint-failure label/display maps with undefined preservation | WebCrypto SHA-256 hashing, clocks (`Date.now`), `Error` construction/throw mapping, JS prototype edge compatibility for non-object failure values and orchestration |
 | `src/workspace-preflight.ts` | `workspace_preflight.blood` (reusing `workspace_repository.blood` commit validation and `abi.blood` UTF-16/JSON helpers) | read-only/unverified report gate, repository head/branch/dirty/kind validation, bounded string/list/name/tool/finding/suggestion/feedback validation with exact error-message precedence, setup/check suggestion policy, blocker/status consistency and exact nested key-order report projection | public interfaces/types and `Error` throw mapping |
 
+| `src/conversation/github-review-runner.ts` | `github_review_runner.blood` (reusing `github_review_journal.blood`, `github_review_trigger.blood` and `abi.blood` helpers) | wake reschedule boundary, process phase order, lazy reserved-vs-configured config resolution and truthy gate, rule/scope currency checks, reservation admit plan and admission gate, reserve retry/denied/granted precedence with denied reservation clearing, dispatch receipt/update field-order plans, finish ownership no-op/unreported uncertainty/settling patch with undefined reason, settlement outcome classification and recovery/record/release decisions | locks, journal/accounting I/O, report/provider/GitHub network I/O, clocks/UTC date formatting, error mapping and orchestration |
+| `src/conversation/provider-onboarding.ts` | `provider_onboarding.blood` (reusing `onboarding.blood`, `provider_catalog_cache.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | credential/status gates with exact 403/405 precedence and envelopes, active static-key credential filtering/order, provider connection status, debug empty gate and full field-order projections, route prefix slicing and catalogue detection, settings-restart gate, proxy request/response plans and all 503 failure envelopes | storage/store/identity/provider I/O, control-port fetch, clocks, error classes/throws, Response construction and orchestration |
+| `src/conversation/workspace-project-setup-report-store.ts` | `workspace_project_setup_report_store.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood` and `abi.blood` helpers) | constants/key/prefix and exact key gate, ack/report record probe/finalize plans with field order and explicit undefined markers, intent/binding matching, retain replay/conflict/stale gates and capacity boundaries, list capacity/ordering/row key checks, save and clear plans | storage/DO reads/writes and transactions, admission I/O, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
+| `src/conversation/workspace-project-setup-source.ts` | `workspace_project_setup_source.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood`, `workspace_repository.blood` and `abi.blood`) | approval-backed pinned source plan/descriptor projection (package.json and bun.lock bounds and digest selection), identity gates, unique path/mode file selection, base64 length guard, decoded size/digest gates, Git object OID equality, ordered blob match plan, stream oid/seen gate and intent/report match decision with invalid-digest classification | Buffer base64 decoding, SHA-256/Git object hashing, seen-set state, error/WorkspaceCheckValidationError mapping and orchestration |
+
 ## What remains in TypeScript
 
 - **Cloudflare runtime integration**: Durable Objects, alarms, D1, R2, KV,
@@ -381,22 +419,20 @@ transports. Relative to the open tickets:
   source-checkpoint capture/download/verification/status decisions, Slack
   adapter event/routing/brief/prompt/delivery/stop/card/API decisions,
   control-plane answer/form/permission/question/observation decisions,
-  operator-reconciliation preview/apply/ack/clear decisions and container
-  image-selection/start/freshness/snapshot decisions now run in Blood
-  alongside accounting and reservations; `recovery-actions` is already
-  covered by `recovery_actions.blood`. Startup-context source selection,
-  turn-fact observation and metadata assembly now run in Blood; the next
-  high-value ticket-aligned candidate is `src/github-review-preview.ts`
-  alongside the remaining conversation maintenance and settings/usage route
-  decisions.
-  decisions, checkpoint archive/publication/retry/capture decisions and
-  conversation readiness restore/configure/start/provider-sync decisions now
-  run in Blood alongside accounting and reservations; `recovery-actions` is
-  already covered by `recovery_actions.blood`. The next high-value ticket-aligned
-  candidates are `src/conversation/slack-adapter.ts` and
-  `src/conversation/startup-context.ts` alongside the remaining conversation
-  maintenance and settings/usage route decisions (`automations.ts` and
-  `source-checkpoint.ts` are being handled in parallel waves).
+  operator-reconciliation preview/apply/ack/clear decisions, container
+  image-selection/start/freshness/snapshot decisions, startup-context
+  selection/observation/metadata decisions, workspace project setup/offline
+  setup source/report/route/store decisions, workspace-check
+  registration/collector/source/stream/preflight/repository-route decisions,
+  archive-key ring selection, branch-receipt projections, provider
+  repair/onboarding, repository-import, GitHub review journal/automation/
+  runner, turn-native-check, webhook delivery/settings, Slack adapter,
+  conversation readiness, control-plane and conversation-automation decisions
+  now run in Blood alongside accounting and reservations; `recovery-actions`
+  is already covered by `recovery_actions.blood`. The next high-value
+  ticket-aligned candidates are `src/github-review-preview.ts`,
+  `src/workspace-team-store.ts` and the remaining conversation maintenance and
+  settings/usage route decisions.
 
 ## Build and test
 
@@ -422,21 +458,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 14121161 bytes -> blood/backend/aboiteau_backend.wasm (sha256 682883c3157e8f9e79c192c218a75af088ed8862cec2712a68475d8fdfdd4749)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1090 executed=7 passed=1090 failed=0 skipped=0 refused=0 cached=1083` (exit 0)
+- `bun run build:blood` — `built 14598623 bytes -> blood/backend/aboiteau_backend.wasm (sha256 37d864560076023356955d81cf7535346e13072b17ad45ef9c4e920ec0c6d8a9)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1134 executed=18 passed=1134 failed=0 skipped=0 refused=0 cached=1116` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted provider-repair worker suite (`bunx vitest run test/provider-repair.test.ts`) — 10 pass, 0 fail, 1 file in 11.85 s (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 101.63 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 89.03 s (exit 0)
+- `bun run test:workers` — 161 test files passed, 1171 tests passed in 254.39 s (exit 0)
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 431 files / 18 allowlisted legacy sites / 0 violations, lint ratchet tightened to 759 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 443 files / 18 allowlisted legacy sites / 0 violations, lint ratchet at 758 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY 43/355 at 40 tokens and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
-- full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 160 domain modules, 281 `.blood` sources, 118 `*_tests.blood` suites,
-1619 `@export` wrappers, 1090 Blood tests and 131,919 lines of Blood.
+Blood backend totals: 170 domain modules, 294 `.blood` sources, 124 `*_tests.blood` suites,
+1,677 `@export` wrappers, 1,134 Blood tests and 136,329 lines of Blood.
 
-## Performance
 ## Performance
 
 Measured on 2026-12-22 with Bun 1.4.4 on macOS arm64 (Apple silicon),
@@ -2837,12 +2871,8 @@ isolated.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 14,121,161 bytes
-  (`sha256 682883c3157e8f9e79c192c218a75af088ed8862cec2712a68475d8fdfdd4749`),
-  zero-import self-contained cdylib; the journal/collector/automation/registration/
-  preflight-route/provider-repair modules add no top-level initialization and load
-  with the single instance. The committed wasm keeps `typecheck`, `test` and
-  deploys working without Blood installed.
+- `blood/backend/aboiteau_backend.wasm`: 14,598,623 bytes raw, 3,853,182 bytes gzip (sha256 `37d864560076023356955d81cf7535346e13072b17ad45ef9c4e920ec0c6d8a9`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 117.9 ms median (7 runs, 117.6–120.8 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
