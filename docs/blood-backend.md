@@ -35,6 +35,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
 | `src/blood/api-workspace-checks.ts` | Immutable workspace-check constants/keys, turn-owner and binding gates, public request and freshness plans, upload/stream/setup/embedded/export/route/error/review evidence decision methods |
+| `src/blood/api-workspace-check-stream.ts` | Workspace-check stream constants, output plan, line framing/classification envelope, chunk/line/flush limits and finish gate decision methods (raw line bytes for malformed-UTF-8 classification) |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
@@ -50,6 +51,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-images.ts` | Conversation image-selection instance profiles, settings projection, canary/fresh-routing, start gate/plan, snapshot/broker/resume gates, storage-entry and state freshness validation, prepare/load plans, snapshot clear/capture decision methods |
 | `src/blood/api-readiness.ts` | Conversation readiness constants, source/restore failure plans, busy/changes/restart/fast-path/configure/start/proof/upgrade gates, provider settings/isolation/credential-sync plans and log projections |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
+| `src/blood/wasm-workspace-check-stream.ts` | Wasm export signatures for workspace-check stream framing decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
@@ -201,6 +203,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
 | `src/conversation/workspace-check-dispatcher.ts` | `workspace_check_dispatcher.blood` | check notification text, usage sample/pin projection, unresolved classification, exported-request matching, prior execution/completion receipt gates, request ID formatting, dispatcher validation gates, route/error precedence, pending/status/notify/claim/complete/reconcile row and response plans | storage/DO and R2/checkpoint I/O, Request/Response assembly, timers/AbortController, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
+| `src/workspace-check-stream.ts` | `workspace_check_stream.blood` (reusing `workspace_check_snapshot.blood`, `workspace_check.blood`, `objective_evidence.blood` and `messages.blood` JSON helpers) | JSON-lines stream constants, byte/line limits, output plan (header prefix/separators/close), start/object/end line classification, header canonical prefix validation, object shape/canonical-line/strict-OID-order validation, UTF-8/JSON error classification, chunk/line/flush/finish gates | storage/R2/DO I/O, ReadableStream/TransformStream plumbing, SHA-256 hashing, stateful snapshot graph builder/object digest, TextDecoder/JSON.parse type/error mapping, error-class throws and orchestration |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
 | `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
@@ -367,18 +370,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 11280841 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d785d9052eee5219afb504c4acc8fa145569bdac4de04a042d42aedb6a9ec070)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=874 executed=19 passed=874 failed=0 skipped=0 refused=0 cached=855` (exit 0)
+- `bun run build:blood` — `built 12404616 bytes -> blood/backend/aboiteau_backend.wasm (sha256 a48634619271eca131eecde49f1838d359994d86ce79922940c10e91ff14ee92)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=938 executed=57 passed=938 failed=0 skipped=0 refused=0 cached=881` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 99.26 s (exit 0)
-- targeted worker suites (`bunx vitest run test/workspace-repository.test.ts test/checkpoint-manager.test.ts`) — 2 files / 22 tests passed in 10.96 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 96.42 s (exit 0)
+- targeted worker suites (`bunx vitest run test/workspace-checks.test.ts test/workspace-offline-setup-collector.test.ts test/workspace-project-setup-collector.test.ts`) — 3 files / 26 tests passed in 11.48 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types with no new debt, DRY unchanged at 44/362 at the 40-token threshold and 29/263 at 50 tokens, telemetry, file size)
+- `bun run check:quality` — exit 0 (tenancy boundaries 0 violations, lint ratchet 785 existing identities no new debt, strict types 165 existing diagnostics no new debt, DRY 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 139 domain modules, 235 `.blood` sources, 95 `*_tests.blood` suites,
-1236 `@export` wrappers, 874 Blood tests and 104,198 lines of Blood.
+Blood backend totals: 144 domain modules, 245 `.blood` sources, 100 `*_tests.blood` suites,
+1367 `@export` wrappers, 938 Blood tests and 112,686 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2394,9 +2397,62 @@ them. The next single-file candidate is `src/conversation/webhook-settings.ts`
 (owner/hook validation, event/field mapping and saved-hook projection),
 alongside `src/conversation/reconciliation.ts`.
 
+### Wave added on 2026-12-25 (workspace-check stream framing decisions)
+
+A 109-scenario differential run compared the archived `git archive HEAD`
+`src/workspace-check-stream.ts` (only its `./workspace-check-snapshot` import
+pointed at the same snapshot module) with the Blood-backed wrapper in the same
+Bun process. Stream output bytes/chunks/pull boundaries, identities, observed
+object/tree callback order and thrown error names/messages matched exactly
+(0 diffs) across multi-object SHA-1 and SHA-256 snapshots, handcrafted headers
+with reordered/shuffled nested repository fields and unicode/quote/backslash
+values, omitted header fields and wire-limit boundaries. Verified streams matched
+for whole/single-byte/7-byte/newline/empty-chunk splits and mutations: truncation,
+extra bytes/newlines, CRLF, bad header JSON/shape/prefix/whitespace/overlength,
+object JSON/whitespace/reordering/order-swap/duplicates/comma framing, end-line
+mismatches, invalid UTF-8 in header/object/end lines, invalid declared byte
+values (zero/negative/fractional/non-finite/unsafe/strings/null/undefined/
+over-wire), and over-`maxLine` complete/incomplete lines.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `constants` | 0.895 us | `plan` | 6.066 us |
+| `start` | 0.529 us | `addLineStart` | 7.153 us |
+| `addLineObject` | 1.244 us | `addLineEnd` | 0.308 us |
+| `chunk` | 0.673 us | `line` | 0.731 us |
+| `flush` | 0.649 us | `finishGate` | 0.601 us |
+
+Same-process wrapper creation comparison (warmed, interleaved median of 7 rounds):
+`streamWorkspaceCheckSnapshot` 0.296 us original vs 6.668 us via Blood (body
+streaming remains lazy), and `verifyWorkspaceCheckStream` creation 0.508 us vs
+1.057 us. End-to-end verification of a 3 MiB blob wire (4,195,281 bytes) measured
+8.03 ms original vs 10.26 ms via wasm because each object line crosses the ABI
+for framing/validation before the TypeScript graph digest; still ~2.2 ms per
+4 MiB wire and dominated by stream/crypto work.
+
+The new `workspace_check_stream.blood` owns stream constants, byte/line limits,
+the ordered output plan (canonical header line/separators/close), line framing
+state classification and finish gates, header parse/canonical-prefix validation,
+object shape/canonical-line/strict-OID-order validation, UTF-8/JSON failure
+classification and chunk/line/flush limit decisions; it reuses
+`workspace_check_snapshot.blood` for header parsing/canonical JSON and limits,
+`workspace_check.blood` for OID/field helpers, `objective_evidence.blood` for
+UTF-16 string ordering and `messages.blood`/`abi.blood` JSON helpers.
+`src/workspace-check-stream.ts` retains storage/R2/DO I/O, ReadableStream and
+TransformStream plumbing, SHA-256 hashing, the stateful snapshot graph builder,
+TextDecoder/JSON.parse error-class mapping and orchestration. The next
+single-file candidate is `src/conversation/webhook-settings.ts` (owner/hook
+validation, event/field mapping and saved-hook projection), alongside
+`src/conversation/reconciliation.ts`.
+
 ### Startup and footprint
 
 <!-- startup/footprint updated after integrated build -->
+Current built wasm: 12,404,616 bytes (sha256
+`a48634619271eca131eecde49f1838d359994d86ce79922940c10e91ff14ee92`), zero imports.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
