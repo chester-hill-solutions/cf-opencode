@@ -814,6 +814,15 @@ pub fn workspace_preflight_failure_json(message: str) -> str {
     "{\"ok\":false,\"error\":${std.json.encode<str>(message)},\"value\":null}"
 }
 
+/// Validate and project a decoded preflight value, returning the canonical
+/// report JSON or the exact rejection message. Shared with the route wrapper.
+pub fn workspace_preflight_validate_value(value: std.json.Value) -> Result<str, str> {
+    match wpf_parse_preflight(value) {
+        .Ok(report) => .Ok(workspace_preflight_report_json(report)),
+        .Err(error) => .Err(error),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ABI export
 
@@ -822,8 +831,8 @@ pub fn workspace_preflight_parse_abi(input: [u8], mut out: [u8]) -> i32 {
         .Some(v) => v,
         .None => { return -2 }
     }
-    let result = match wpf_parse_preflight(value) {
-        .Ok(report) => workspace_preflight_success_json(workspace_preflight_report_json(report)),
+    let result = match workspace_preflight_validate_value(value) {
+        .Ok(report) => workspace_preflight_success_json(report),
         .Err(error) => workspace_preflight_failure_json(error),
     }
     write_text(result, mut out)

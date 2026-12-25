@@ -1,0 +1,189 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/workspace_preflight_route.blood.
+
+priv fn wprt_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n: i32 = if kind == "route" { wpr_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "gate" { wpr_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "control" { wpr_control_plan_abi(mut out) }
+    else if kind == "responseGate" { wpr_response_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "classify" { wpr_response_classify_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "responsePlan" { wpr_response_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failure" { wpr_failure_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wprt_report() -> str {
+    r#"{"schemaVersion":1,"mode":"read_only","status":"needs_verification","repository":{"kind":"git","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"main","dirty":null},"tools":[{"name":"bun","available":true}],"project":{"packageManager":"bun","scripts":["test"],"manifests":["package.json"],"guidance":[],"dependencies":"present"},"suggestions":[],"findings":[{"code":"worktree_changes_unverified","severity":"warning","message":"Local changes were not inspected."}],"verification":{"setup":"not_run","checks":"not_run"},"feedback":null}"#
+}
+
+priv fn wprt_feedback_available() -> str {
+    r#"{"reporting":"available","reason":"enabled","supervisor":null,"optIn":null}"#
+}
+
+priv fn wprt_report_with_feedback(feedback: str) -> str {
+    wprt_report().replace("\"feedback\":null", "\"feedback\":${feedback}")
+}
+
+priv fn wprt_not_running_body() -> str {
+    r#"{"error":"WORKSPACE_NOT_RUNNING","code":"WORKSPACE_NOT_RUNNING","message":"Workspace inspection requires an already running workspace. Use the existing message/start workflow first."}"#
+}
+
+priv fn wprt_unavailable_body() -> str {
+    r#"{"error":"WORKSPACE_PREFLIGHT_UNAVAILABLE","code":"WORKSPACE_PREFLIGHT_UNAVAILABLE","message":"Workspace inspection is unavailable; retry later."}"#
+}
+
+priv fn wprt_gate_reply() -> str {
+    "{\"action\":\"reply\",\"status\":409.0,\"cacheControl\":\"no-store\",\"body\":${std.json.encode<str>(wprt_not_running_body())},\"allow\":\"\"}"
+}
+
+priv fn wprt_reply(status: f64, body: str) -> str {
+    "{\"status\":${std.json.encode<f64>(status)},\"cacheControl\":\"no-store\",\"body\":${std.json.encode<str>(body)},\"allow\":\"\"}"
+}
+
+priv fn wprt_response_passthrough() -> str {
+    r#"{"action":"passthrough","error":"","body":"","cacheControl":"no-store","contentType":"","deleteContentLength":false}"#
+}
+
+priv fn wprt_response_error(error: str) -> str {
+    "{\"action\":\"error\",\"error\":${std.json.encode<str>(error)},\"body\":\"\",\"cacheControl\":\"no-store\",\"contentType\":\"\",\"deleteContentLength\":false}"
+}
+
+priv fn wprt_response_report(body: str) -> str {
+    "{\"action\":\"report\",\"error\":\"\",\"body\":${std.json.encode<str>(body)},\"cacheControl\":\"no-store\",\"contentType\":\"application/json\",\"deleteContentLength\":true}"
+}
+
+test "workspace preflight route accepts only GET and preserves reply header policy" {
+    assert wprt_out("route", r#"{"method":"GET"}"#) ==
+        r#"{"action":"inspect","status":0.0,"cacheControl":"","body":"","allow":""}"#
+    for method in ["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "get", "Get", ""] {
+        let input = "{\"method\":${std.json.encode<str>(method)}}"
+        assert wprt_out("route", input) ==
+            r#"{"action":"method_not_allowed","status":405.0,"cacheControl":"","body":"{\"error\":\"method not allowed\"}","allow":"GET"}"#
+    }
+    for bad in ["{", "", "[]", "null", "{}", r#"{"method":1}"#, r#"{"method":null}"#] {
+        assert wprt_out("route", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace preflight gate requires warm runtime and non-empty control token" {
+    assert wprt_out("gate", r#"{"warm":true,"controlToken":"token"}"#) ==
+        r#"{"action":"proceed","status":0.0,"cacheControl":"","body":"","allow":""}"#
+    assert wprt_out("gate", r#"{"warm":true,"controlToken":" "}"#) ==
+        r#"{"action":"proceed","status":0.0,"cacheControl":"","body":"","allow":""}"#
+    let expected_reply = wprt_gate_reply()
+    for input in [
+        r#"{"warm":false,"controlToken":"token"}"#,
+        r#"{"warm":true,"controlToken":""}"#,
+        r#"{"warm":false,"controlToken":""}"#,
+        r#"{}"#,
+        r#"{"warm":true}"#,
+        r#"{"controlToken":"token"}"#,
+    ] {
+        assert wprt_out("gate", input) == expected_reply
+    }
+    for bad in ["{", "[]", r#"{"warm":"true","controlToken":"x"}"#, r#"{"warm":true,"controlToken":1}"#] {
+        assert wprt_out("gate", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace preflight control plan pins request and bounded read limits" {
+    assert wprt_out("control", "") ==
+        r#"{"url":"http://container/workspace/preflight","method":"GET","timeoutMs":10000.0,"redirect":"manual","maxBodyBytes":262144.0,"readTimeoutMs":10000.0,"cacheControl":"no-store"}"#
+}
+
+test "workspace preflight response gate parses only status 200 with a body" {
+    assert wprt_out("responseGate", r#"{"status":200,"bodyPresent":true}"#) == r#"{"action":"parse"}"#
+    for input in [
+        r#"{"status":200,"bodyPresent":false}"#,
+        r#"{"status":201,"bodyPresent":true}"#,
+        r#"{"status":202,"bodyPresent":true}"#,
+        r#"{"status":422,"bodyPresent":true}"#,
+        r#"{"status":0,"bodyPresent":true}"#,
+        r#"{}"#,
+    ] {
+        assert wprt_out("responseGate", input) == r#"{"action":"passthrough"}"#
+    }
+    for bad in ["{", "[]", r#"{"status":"200","bodyPresent":true}"#] {
+        assert wprt_out("responseGate", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace preflight response classification requires object schemaVersion one" {
+    for value in [
+        r#"{"schemaVersion":1}"#,
+        r#"{"schemaVersion":1.0,"extra":true}"#,
+        r#"{"feedback":null,"schemaVersion":1}"#,
+    ] {
+        assert wprt_out("classify", "{\"value\":${value}}") == r#"{"action":"validate"}"#
+    }
+    for value in [
+        "null", "true", "false", "0", "1", r#""1""#, "[]", "[{\"schemaVersion\":1}]",
+        "{}", r#"{"schemaVersion":2}"#, r#"{"schemaVersion":0}"#, r#"{"schemaVersion":1.5}"#,
+        r#"{"schemaVersion":"1"}"#, r#"{"schemaVersion":true}"#, r#"{"schemaVersion":null}"#,
+    ] {
+        assert wprt_out("classify", "{\"value\":${value}}") == r#"{"action":"passthrough"}"#
+    }
+    for bad in ["{", "[]", r#"{"value":1"#] {
+        assert wprt_out("classify", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace preflight response plan overlays feedback and projects the canonical report" {
+    let report = wprt_report()
+    let available = wprt_feedback_available()
+    let expected = wprt_report_with_feedback(available)
+    assert wprt_out("responsePlan", "{\"value\":${report},\"feedback\":${available}}") == wprt_response_report(expected)
+    // The conversation feedback overrides any container-provided value before validation.
+    let invalid_feedback = r#"{"reporting":"available","reason":"not_opted_in","supervisor":null,"optIn":null}"#
+    let record = wprt_report_with_feedback(invalid_feedback)
+    assert wprt_out("responsePlan", "{\"value\":${record},\"feedback\":${available}}") == wprt_response_report(expected)
+    // Container record values are stripped from the projected report and feedback may stay null.
+    let extra = wprt_report().replace("\"schemaVersion\":1", "\"secret\":\"drop\",\"schemaVersion\":1")
+    assert wprt_out("responsePlan", "{\"value\":${extra},\"feedback\":null}") == wprt_response_report(report)
+    let opt_in = r#"{"variable":"HARNESS_FEEDBACK_REPORTERS","conversationKey":"C1:thread","missing":[]}"#
+    let unavailable = "{\"reporting\":\"unavailable\",\"reason\":\"not_opted_in\",\"supervisor\":null,\"optIn\":${opt_in}}"
+    assert wprt_out("responsePlan", "{\"value\":${report},\"feedback\":${unavailable}}") ==
+        wprt_response_report(wprt_report_with_feedback(unavailable))
+
+    let bad_mode = wprt_report().replace("\"mode\":\"read_only\"", "\"mode\":\"execute\"")
+    assert wprt_out("responsePlan", "{\"value\":${bad_mode},\"feedback\":null}") ==
+        wprt_response_error("workspace preflight must remain unverified and read only")
+    let blocked_warning = wprt_report().replace("\"status\":\"needs_verification\"", "\"status\":\"blocked\"")
+    assert wprt_out("responsePlan", "{\"value\":${blocked_warning},\"feedback\":null}") ==
+        wprt_response_error("inconsistent workspace preflight status")
+    assert wprt_out("responsePlan", "{\"value\":${report},\"feedback\":[]}") ==
+        wprt_response_error("invalid workspace preflight")
+    assert wprt_out("responsePlan", "{\"value\":${report},\"feedback\":\"yes\"}") ==
+        wprt_response_error("invalid workspace preflight")
+
+    for value in [
+        "null", "[]", "true", "0", r#""text""#, "{}", r#"{"schemaVersion":2}"#, r#"{"schemaVersion":"1"}"#,
+    ] {
+        assert wprt_out("responsePlan", "{\"value\":${value},\"feedback\":null}") == wprt_response_passthrough()
+    }
+    assert wprt_out("responsePlan", "{}") == wprt_response_passthrough()
+    for bad in ["{", "[]", r#"{"value":}"#] {
+        assert wprt_out("responsePlan", bad) == "REFUSED:-2"
+    }
+}
+
+test "workspace preflight failure gate maps missing or stopped runtime to not running and else unavailable" {
+    let running = wprt_reply(409.0, wprt_not_running_body())
+    for input in [
+        r#"{"warm":false,"running":true}"#,
+        r#"{"warm":false,"running":false}"#,
+        r#"{"warm":true,"running":false}"#,
+        r#"{}"#,
+    ] {
+        assert wprt_out("failure", input) == running
+    }
+    assert wprt_out("failure", r#"{"warm":true,"running":true}"#) ==
+        wprt_reply(503.0, wprt_unavailable_body())
+    for bad in ["{", "[]", r#"{"warm":"true","running":true}"#] {
+        assert wprt_out("failure", bad) == "REFUSED:-2"
+    }
+}
