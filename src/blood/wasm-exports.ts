@@ -25,8 +25,9 @@ import type { ReadinessWasmExports } from "./wasm-readiness.js"
 import type { WorkspaceSourceCheckpointWasmExports } from "./wasm-workspace-source-checkpoint.js"
 import type { WorkspaceRepositoryRouteWasmExports } from "./wasm-workspace-repository-route.js"
 import type { AgentToolsWasmExports } from "./wasm-agent-tools.js"
+import type { WorkspacePreflightWasmExports } from "./wasm-workspace-preflight.js"
 
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceCheckCollectorWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports, AgentToolsWasmExports, WorkspacePreflightWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void
