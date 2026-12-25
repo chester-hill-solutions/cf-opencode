@@ -48,6 +48,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
+| `src/blood/api-repository-inspection.ts` | Repository-inspection conversation constants, upgrade/owner/request/apply/client/redirect gates, active-grant/grant plans, reply/ack/result plans and reply-gate decision methods |
 | `src/blood/api-workspace-project-setup-routes.ts` | Workspace project setup route method/config gates, intent body validation/projection, approval-change comparison, report/intent/time gates and error-plan decision methods |
 | `src/blood/wasm-workspace-project-setup-routes.ts` | Wasm export signatures for workspace project setup route decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
@@ -92,6 +93,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-branch-receipt.ts` | Wasm export signature for branch-receipt projection |
 | `src/blood/wasm-workspace-repository-route.ts` | Wasm export signatures for workspace repository-route decision methods |
 | `src/blood/wasm-repository-import.ts` | Wasm export signatures for repository-import decision methods |
+| `src/blood/wasm-repository-inspection.ts` | Wasm export signatures for repository-inspection conversation decision methods |
 | `src/blood/wasm-workspace-preflight.ts` | Wasm export signature for workspace-preflight validation and projection |
 | `src/blood/wasm-workspace-preflight-route.ts` | Wasm export signatures for workspace-preflight route decision methods |
 | `src/blood/wasm-provider-onboarding.ts` | Wasm export signatures for provider-onboarding decision methods |
@@ -255,6 +257,7 @@ listed decisions are resolved inside Blood.
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
 | `src/rate-limit.ts` | `rate_limit.blood` | client key header precedence and forwarded CSV trim | binding call and 429 response |
 | `src/repository-inspection.ts` | `repository_inspection.blood` | relative path safety, protected segments, Cc/Cf rejection, permission summary request parsing | types |
+| `src/conversation/repository-inspection.ts` | `repository_inspection.blood` (reusing its path/request parser and `InspectionRequestOut`, `turns.blood` `turn_by_id`, `conversation_admissions.blood` ordered-object/strict-equality/number helpers, `provider_catalog_cache.blood` number values and `abi.blood`) | inspection owner classification (phase/session/turn/binding/turn-state/cancellation), pending-request ownership, active-grant binding/session/expiry boundary, repository-inspection/shell/apply/client request gates, grant reuse or creation with prior uses carry and exact field order, authorize-use matching/acknowledgement presence/200-use audit bound, redirect and once permission-reply field-order plans, post-transition binding/pending/expiry gate, acknowledgement mapping/order and result/error precedence | Durable Object/store reads and `transitionTurn`/`clearPermission` effects, admission lock, pending-runtime-upgrade callback, OpenCode `permission.get`/`reply`, `Response` construction, clocks (`Date.now` passed as `now`), `TypeError` mapping for an absent client permission summary and orchestration |
 | `src/slack-images.ts` | `slack_images.blood` | model capability checks, suggestion filtering/limit 5, provider/id formatting, PNG/JPEG sniffing | download, redirects, stream caps, base64, URL and MIME normalisation |
 | `src/slack-thread-ownership.ts` | `thread_ownership.blood` | claim/lookup body parsing and stored row validation | Durable Object storage and route |
 | `src/workspace-patch.ts` | `workspace_patch.blood` | OID revision checks, filename/header formatting, patch header parsing, repository and byte-count validation | thrown error mapping and diff subarray |
