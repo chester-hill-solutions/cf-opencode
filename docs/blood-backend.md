@@ -2924,6 +2924,57 @@ decisions), alongside `src/workspace-team-store.ts`,
 `src/conversation/session-host.ts` and the remaining conversation maintenance/
 settings-usage routes.
 
+### Wave added on 2026-12-25 (harness-feedback-work decisions)
+
+A 48-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/harness-feedback-work.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+in-memory Durable Object storage/transactions and locks, a mocked conversation
+store and admissions port, fixed `Date.now` values, deterministic
+`crypto.randomUUID` values, mocked GitHub `fetch` responses, captured
+`console.log` events and ordered effect logs. Path classification, issue-work
+dispatch precedence, admit/defer method gates, key derivation and authorization,
+workspace/verification/enqueue gates, receipts and replays, pending reuse/
+creation/expiry, status/dueAt log field order, verification entry/lookup/retry/
+exhaustion/backoff advance plans, malformed JSON and malformed delivery
+TypeError behavior, storage contents, effect order, responses and logs matched
+exactly (0 diffs) across all scenarios.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 1000 iterations
+per round, median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `harnessFeedbackWorkPath` | 0.533 us | `harnessFeedbackIssueWorkPath` | 0.485 us |
+| `harnessFeedbackIssueWorkAction` | 1.997 us | `harnessFeedbackWorkRoute` | 0.732 us |
+| `harnessFeedbackMethodGate` | 0.973 us | `harnessFeedbackDelivery` | 5.771 us |
+| `harnessFeedbackReceiptPlan` | 1.427 us | `harnessFeedbackGetPlan` | 1.590 us |
+| `harnessFeedbackPriorPlan` | 1.685 us | `harnessFeedbackVerificationRequired` | 0.463 us |
+| `harnessFeedbackVerificationGate` | 3.370 us | `harnessFeedbackWorkspaceGate` | 3.244 us |
+| `harnessFeedbackEnqueueGate` | 1.242 us | `harnessFeedbackPendingReuse` | 5.363 us |
+| `harnessFeedbackPendingNew` | 6.422 us | `harnessFeedbackDeferResponse` | 4.893 us |
+| `harnessFeedbackVerifyEntry` | 5.557 us | `harnessFeedbackLookupPlan` | 1.385 us |
+| `harnessFeedbackAdmitRetry` | 1.127 us | `harnessFeedbackAdvancePlan` | 12.230 us |
+
+Path and issue-work route/dispatch/agent precedence, method gates, delivery key
+coercion/authorization and prompt construction, receipt/replay/conflict/error
+plans, workspace and verification gates, deferred-pending reuse/creation and
+exact response/log field order, verification entry/lookup classification,
+admission retry mapping and advance delete/write/exhausted/backoff plans now
+run in `harness_feedback_work.blood`. TypeScript retains Durable Object
+storage/transactions/locks, conversation store reads, clocks (`Date.now`),
+UUIDs (`crypto.randomUUID`), `newTurn`/`turnDigest` hashing, GitHub lookup
+I/O, scheduler/logEvent effects, `Response` construction, error classes/throw
+mapping (including native property-access TypeError behavior for malformed
+delivery shapes) and async orchestration. Reused instead of duplicating:
+`workspace_repository.blood` selection equality, `conversation_key.blood`
+branch classification, `agent_tools.blood` path classification,
+`control_plane.blood` JS string coercion,
+`conversation_admissions.blood` JSON/ordered-object/strict-equality helpers,
+`slack_forms.blood` JS number formatting and `abi.blood` JSON/UTF-16 helpers.
+The module adds no top-level wasm initialization. Built wasm:
+15,348,951 bytes raw (sha256 `cbbeac56a5a0b1436eca3df4fc72954749d00fde98b9374ed438586ff759a1d3`).
+
 ### Startup and footprint
 
 - `blood/backend/aboiteau_backend.wasm`: 14,826,210 bytes raw, 3,918,970 bytes gzip (sha256 `ad4ef6261c9fb33d248f6ac461bbd109f67e500c45e3d57a8d7d85670e9a84e0`).
