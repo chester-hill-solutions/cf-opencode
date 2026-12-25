@@ -1,0 +1,43 @@
+/** Wasm export signatures for Slack adapter decisions. */
+export interface SlackAdapterWasmExports {
+  slack_adapter_precheck(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_target(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_route(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_upgrade_pending(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_workspace_services(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_leave(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_setup_url(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_message(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_reservation_decision(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_image_selection(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_image_compatibility(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_secure_access_brief(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_retention_prompt(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_workspace_brief(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_prompt_context(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_prompt_final(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_access_identity(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_workspace_context(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_error_text(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_queue_failure(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_queue_result(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_require_idle(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_usage_text(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_session_detail(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_session_patch(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_turn(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_stop_gate(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_stop_post_body(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_stop_store_notice(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_stop_notice_gate(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_stop_update_body(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_delivery_refresh(input: number, length: number): number
+  slack_adapter_delivery_action(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_post_chunked(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_final_reply(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_final_reply_ack(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_permission_post(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_api_retry(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_api_result(input: number, length: number, out: number, outLength: number): number
+  slack_adapter_control_event_id(input: number, length: number, out: number, outLength: number): number
+}
