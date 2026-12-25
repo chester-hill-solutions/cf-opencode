@@ -1,0 +1,395 @@
+namespace aboiteau.backend
+
+// Pure store decisions from src/work-run-transfer-store.ts.
+//
+// Column lists, list/cleanup bounds and exact error texts, row-to-record
+// projection, reply byte validation, ASCII/trim email normalization, recipient
+// offer eligibility (live invitation or already-owned claim) and claimed-owner
+// projection live here. D1 prepare/bind/run/first/all, SQL atomic claim guards
+// and EXISTS joins, Date.now clocks, Error throwing and orchestration stay in
+// TypeScript. Reuses turn_replies.blood TR_TRANSFER_REPLY_LIMIT,
+// alerts.blood format_number, abi.blood JSON/UTF helpers/trim_js and
+// std.text.ascii_lower_str.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   work_run_transfer_store_constants
+//     {} -> {selectColumns, replyLimit, listLimit, cleanupLimit,
+//            replyTooLargeError, insertNotRetainedError}
+//   work_run_transfer_store_reply_gate
+//     {"reply": str|null} -> {ok, error}
+//   work_run_transfer_store_normalize_email
+//     {"email": str} -> {email}
+//   work_run_transfer_store_row
+//     {"row": TransferRow|null} -> WorkRunTransferRecord|null
+//   work_run_transfer_store_recipient_offer
+//     {"row": TransferRow|null, "now": number, "recipientSHA256": str|null,
+//      "userID": str, "tenantID": str} -> WorkRunTransferRecord|null
+//   work_run_transfer_store_claimed_row
+//     {"row": TransferRow|null, "userID": str, "tenantID": str}
+//     -> WorkRunTransferRecord|null
+
+pub const WTS_SELECT_COLUMNS: str = "id, request_id, source_conversation, recipient_sha256,\n  expires_at, source_turn_id, source_finished_at, source_reply_sha256, reply,\n  claimed_at, claimed_tenant_id, claimed_user_id"
+pub const WTS_LIST_LIMIT: u64 = 20
+pub const WTS_CLEANUP_LIMIT: u64 = 100
+pub const WTS_INSERT_NOT_RETAINED_ERROR: str = "work run transfer insert was not retained"
+
+@derive(std.Json)
+pub struct WtsConstantsOut {
+    selectColumns: str
+    replyLimit: f64
+    listLimit: f64
+    cleanupLimit: f64
+    replyTooLargeError: str
+    insertNotRetainedError: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WtsReplyGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WtsEmailOut {
+    email: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WtsSourceOut {
+    turnID: str
+    finishedAt: f64
+    replySHA256: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WtsRecordOut {
+    id: str
+    requestID: str
+    sourceConversation: str
+    recipientSHA256: str
+    expiresAt: f64
+    source: WtsSourceOut
+    reply: Option<str>
+    claimedAt: Option<f64>
+    claimedTenantID: Option<str>
+    claimedUserID: Option<str>
+}
+
+struct WtsRow {
+    id: str
+    request_id: str
+    source_conversation: str
+    recipient_sha256: str
+    expires_at: f64
+    source_turn_id: str
+    source_finished_at: f64
+    source_reply_sha256: str
+    reply: Option<str>
+    claimed_at: Option<f64>
+    claimed_tenant_id: Option<str>
+    claimed_user_id: Option<str>
+}
+
+priv fn wts_reply_too_large_error() -> str {
+    "work run transfer reply exceeds ${format_number(TR_TRANSFER_REPLY_LIMIT.to_f64())} UTF-8 bytes"
+}
+
+priv fn wts_required_string(document: std.json.Value, key: str) -> Option<str> {
+    match json_get(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn wts_required_number(document: std.json.Value, key: str) -> Option<f64> {
+    match json_get(document, key) {
+        .Some(.Number { value }) => number_as_f64(value),
+        _ => .None,
+    }
+}
+
+priv fn wts_nullable_string(document: std.json.Value, key: str) -> Option<Option<str>> {
+    match json_get(document, key) {
+        .None => .Some(.None),
+        .Some(.Null) => .Some(.None),
+        .Some(.Str { value }) => .Some(.Some(value)),
+        _ => .None,
+    }
+}
+
+priv fn wts_nullable_number(document: std.json.Value, key: str) -> Option<Option<f64>> {
+    match json_get(document, key) {
+        .None => .Some(.None),
+        .Some(.Null) => .Some(.None),
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => .Some(.Some(parsed)),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn wts_parse_row(candidate: std.json.Value) -> Option<WtsRow> {
+    if !candidate.is_object() { return .None }
+    let id = match wts_required_string(candidate, "id") { .Some(v) => v, .None => { return .None } }
+    let request_id = match wts_required_string(candidate, "request_id") { .Some(v) => v, .None => { return .None } }
+    let source_conversation = match wts_required_string(candidate, "source_conversation") { .Some(v) => v, .None => { return .None } }
+    let recipient_sha256 = match wts_required_string(candidate, "recipient_sha256") { .Some(v) => v, .None => { return .None } }
+    let expires_at = match wts_required_number(candidate, "expires_at") { .Some(v) => v, .None => { return .None } }
+    let source_turn_id = match wts_required_string(candidate, "source_turn_id") { .Some(v) => v, .None => { return .None } }
+    let source_finished_at = match wts_required_number(candidate, "source_finished_at") { .Some(v) => v, .None => { return .None } }
+    let source_reply_sha256 = match wts_required_string(candidate, "source_reply_sha256") { .Some(v) => v, .None => { return .None } }
+    let reply = match wts_nullable_string(candidate, "reply") { .Some(v) => v, .None => { return .None } }
+    let claimed_at = match wts_nullable_number(candidate, "claimed_at") { .Some(v) => v, .None => { return .None } }
+    let claimed_tenant_id = match wts_nullable_string(candidate, "claimed_tenant_id") { .Some(v) => v, .None => { return .None } }
+    let claimed_user_id = match wts_nullable_string(candidate, "claimed_user_id") { .Some(v) => v, .None => { return .None } }
+    .Some(WtsRow {
+        id,
+        request_id,
+        source_conversation,
+        recipient_sha256,
+        expires_at,
+        source_turn_id,
+        source_finished_at,
+        source_reply_sha256,
+        reply,
+        claimed_at,
+        claimed_tenant_id,
+        claimed_user_id,
+    })
+}
+
+/// Decodes the wrapper's row field. Outer None is malformed; inner None is a
+/// missing/falsy row, matching the TypeScript projection's null/undefined path.
+priv fn wts_row_from_document(document: std.json.Value) -> Option<Option<WtsRow>> {
+    if !document.is_object() { return .None }
+    let candidate: std.json.Value = match json_get(document, "row") {
+        .Some(value) => value,
+        .None => .Null,
+    }
+    if !json_truthy(candidate) { return .Some(.None) }
+    if !candidate.is_object() { return .None }
+    match wts_parse_row(candidate) {
+        .Some(row) => .Some(.Some(row)),
+        .None => .None,
+    }
+}
+
+priv fn wts_project(move row: WtsRow) -> WtsRecordOut {
+    WtsRecordOut {
+        id: row.id,
+        requestID: row.request_id,
+        sourceConversation: row.source_conversation,
+        recipientSHA256: row.recipient_sha256,
+        expiresAt: row.expires_at,
+        source: WtsSourceOut {
+            turnID: row.source_turn_id,
+            finishedAt: row.source_finished_at,
+            replySHA256: row.source_reply_sha256,
+        },
+        reply: row.reply,
+        claimedAt: row.claimed_at,
+        claimedTenantID: row.claimed_tenant_id,
+        claimedUserID: row.claimed_user_id,
+    }
+}
+
+pub fn work_run_transfer_store_constants_value() -> WtsConstantsOut {
+    WtsConstantsOut {
+        selectColumns: WTS_SELECT_COLUMNS.clone(),
+        replyLimit: TR_TRANSFER_REPLY_LIMIT.to_f64(),
+        listLimit: WTS_LIST_LIMIT.to_f64(),
+        cleanupLimit: WTS_CLEANUP_LIMIT.to_f64(),
+        replyTooLargeError: wts_reply_too_large_error(),
+        insertNotRetainedError: WTS_INSERT_NOT_RETAINED_ERROR.clone(),
+    }
+}
+
+pub fn work_run_transfer_store_reply_gate_value(reply: Option<str>) -> WtsReplyGateOut {
+    match reply {
+        .Some(text) => if text.len() > TR_TRANSFER_REPLY_LIMIT {
+            WtsReplyGateOut { ok: false, error: wts_reply_too_large_error() }
+        } else {
+            WtsReplyGateOut { ok: true, error: "" }
+        },
+        .None => WtsReplyGateOut { ok: true, error: "" },
+    }
+}
+
+pub fn work_run_transfer_store_normalize_email_value(email: str) -> WtsEmailOut {
+    WtsEmailOut { email: std.text.ascii_lower_str(trim_js(email)) }
+}
+
+pub fn work_run_transfer_store_recipient_eligible(
+    record: WtsRecordOut,
+    now: f64,
+    recipient_sha256: Option<str>,
+    user_id: str,
+    tenant_id: str,
+) -> bool {
+    if record.reply.is_none() { return false }
+    let unclaimed = record.claimedAt.is_none()
+    if unclaimed && record.expiresAt > now {
+        match recipient_sha256 {
+            .Some(expected) => if record.recipientSHA256 == expected { return true },
+            .None => {}
+        }
+    }
+    match record.claimedUserID {
+        .Some(claimed_user) => if claimed_user == user_id {
+            match record.claimedTenantID {
+                .Some(claimed_tenant) => claimed_tenant == tenant_id,
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn work_run_transfer_store_claimed(record: WtsRecordOut, user_id: str, tenant_id: str) -> bool {
+    match record.claimedUserID {
+        .Some(claimed_user) => if claimed_user == user_id {
+            match record.claimedTenantID {
+                .Some(claimed_tenant) => claimed_tenant == tenant_id,
+                .None => false,
+            }
+        } else {
+            false
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn work_run_transfer_store_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<WtsConstantsOut>(work_run_transfer_store_constants_value()), mut out)
+}
+
+pub fn work_run_transfer_store_reply_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let reply = match wts_nullable_string(document, "reply") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<WtsReplyGateOut>(work_run_transfer_store_reply_gate_value(reply)), mut out)
+}
+
+pub fn work_run_transfer_store_normalize_email_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let email = match wts_required_string(document, "email") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<WtsEmailOut>(work_run_transfer_store_normalize_email_value(email)), mut out)
+}
+
+pub fn work_run_transfer_store_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let row = match wts_row_from_document(document) {
+        .Some(.Some(value)) => value,
+        .Some(.None) => { return write_text("null", mut out) },
+        .None => { return -2 },
+    }
+    write_text(std.json.encode<WtsRecordOut>(wts_project(move row)), mut out)
+}
+
+pub fn work_run_transfer_store_recipient_offer_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let row = match wts_row_from_document(document) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let now = match wts_required_number(document, "now") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let recipient_sha256 = match wts_nullable_string(document, "recipientSHA256") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let user_id = match wts_required_string(document, "userID") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let tenant_id = match wts_required_string(document, "tenantID") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let parsed_row = match row {
+        .Some(value) => value,
+        .None => { return write_text("null", mut out) },
+    }
+    let record = wts_project(move parsed_row)
+    if !work_run_transfer_store_recipient_eligible(record, now, recipient_sha256, user_id, tenant_id) {
+        return write_text("null", mut out)
+    }
+    write_text(std.json.encode<WtsRecordOut>(record), mut out)
+}
+
+pub fn work_run_transfer_store_claimed_row_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let row = match wts_row_from_document(document) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let user_id = match wts_required_string(document, "userID") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let tenant_id = match wts_required_string(document, "tenantID") {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    let parsed_row = match row {
+        .Some(value) => value,
+        .None => { return write_text("null", mut out) },
+    }
+    let record = wts_project(move parsed_row)
+    if !work_run_transfer_store_claimed(record, user_id, tenant_id) {
+        return write_text("null", mut out)
+    }
+    write_text(std.json.encode<WtsRecordOut>(record), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("work_run_transfer_store_constants")
+pub fn wasm_work_run_transfer_store_constants(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_constants_abi(input, mut out)
+}
+
+@export("work_run_transfer_store_reply_gate")
+pub fn wasm_work_run_transfer_store_reply_gate(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_reply_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_store_normalize_email")
+pub fn wasm_work_run_transfer_store_normalize_email(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_normalize_email_abi(input, mut out)
+}
+
+@export("work_run_transfer_store_row")
+pub fn wasm_work_run_transfer_store_row(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_row_abi(input, mut out)
+}
+
+@export("work_run_transfer_store_recipient_offer")
+pub fn wasm_work_run_transfer_store_recipient_offer(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_recipient_offer_abi(input, mut out)
+}
+
+@export("work_run_transfer_store_claimed_row")
+pub fn wasm_work_run_transfer_store_claimed_row(input: [u8], mut out: [u8]) -> i32 {
+    work_run_transfer_store_claimed_row_abi(input, mut out)
+}

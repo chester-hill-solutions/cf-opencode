@@ -55,6 +55,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
 | `src/blood/api-repository-inspection.ts` | Repository-inspection conversation constants, upgrade/owner/request/apply/client/redirect gates, active-grant/grant plans, reply/ack/result plans and reply-gate decision methods |
 | `src/blood/api-opencode-device.ts` | OpenCode device credential recognition, renewal plan/request, response gate, token normalization and apply decisions |
+| `src/blood/api-work-run-transfer-store.ts` | Work-run transfer store constants, reply byte gate, row projection, email normalization, recipient offer eligibility and claimed-owner decision methods |
 | `src/blood/api-workspace-project-setup-routes.ts` | Workspace project setup route method/config gates, intent body validation/projection, approval-change comparison, report/intent/time gates and error-plan decision methods |
 | `src/blood/wasm-workspace-project-setup-routes.ts` | Wasm export signatures for workspace project setup route decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
@@ -101,6 +102,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-repository-import.ts` | Wasm export signatures for repository-import decision methods |
 | `src/blood/wasm-repository-inspection.ts` | Wasm export signatures for repository-inspection conversation decision methods |
 | `src/blood/wasm-opencode-device.ts` | Wasm export signatures for OpenCode device credential decision methods |
+| `src/blood/wasm-work-run-transfer-store.ts` | Wasm export signatures for work-run transfer store decision methods |
 | `src/blood/wasm-workspace-preflight.ts` | Wasm export signature for workspace-preflight validation and projection |
 | `src/blood/wasm-workspace-preflight-route.ts` | Wasm export signatures for workspace-preflight route decision methods |
 | `src/blood/wasm-provider-onboarding.ts` | Wasm export signatures for provider-onboarding decision methods |
@@ -391,6 +393,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-project-setup-report-store.ts` | `workspace_project_setup_report_store.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood` and `abi.blood` helpers) | constants/key/prefix and exact key gate, ack/report record probe/finalize plans with field order and explicit undefined markers, intent/binding matching, retain replay/conflict/stale gates and capacity boundaries, list capacity/ordering/row key checks, save and clear plans | storage/DO reads/writes and transactions, admission I/O, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
 | `src/conversation/workspace-project-setup-source.ts` | `workspace_project_setup_source.blood` (reusing `workspace_project_setup_report.blood`, `workspace_check.blood`, `workspace_repository.blood` and `abi.blood`) | approval-backed pinned source plan/descriptor projection (package.json and bun.lock bounds and digest selection), identity gates, unique path/mode file selection, base64 length guard, decoded size/digest gates, Git object OID equality, ordered blob match plan, stream oid/seen gate and intent/report match decision with invalid-digest classification | Buffer base64 decoding, SHA-256/Git object hashing, seen-set state, error/WorkspaceCheckValidationError mapping and orchestration |
 | `src/conversation/turn-execution.ts` | `turn_execution.blood` (reusing `settlement.blood`, `messages.blood`, `turns.blood`, `slack_forms.blood`, `workspace_review_evidence.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | constants, stream-start/settings/state/end and SSE event-name classification/seen-count/pump/usage triggers, pump latch/phase/observe-tool/requested-stop/continuation plans, stalled-settlement detection, pause and stalled-close patch/counter/log/event plans with explicit undefined markers, finish-trace attributes, completion-prelude/turnCompletion idempotence/terminal-usage gates, public-reply selection, budget-release/outcome/report-failure/slack-reply/settled-event/archive-event/queue-wake/memory-review/telemetry plans, verified-stop reuse, permission-id projection/inspection-grant gates/notification skip-send/backoff/event order and failure envelopes, Slack question precheck/state/prepare/retry-filter/post action-block bodies (UTF-16 slicing and 2000-unit action filter)/retry backoff/announce slice and failure envelopes | store/DO reads and writes, transactions and `mutateConversation`, runtime/OpenCode/container network I/O and streams, `AbortController`/timers/timeouts, clocks (`Date.now`), error message extraction/classes, delivery counts/events/logging/telemetry emission, `ConversationTurnRetry` delegation and orchestration |
+| `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
 
@@ -3396,3 +3399,70 @@ new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
 and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
 check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (work-run transfer store decisions)
+
+A 46-scenario differential run (1,019 store calls per implementation,
+including a 972-combination relaxed-schema recipient-offer matrix) compared the
+archived `git archive HEAD` `src/work-run-transfer-store.ts` with the
+Blood-backed wrapper in the same Bun process through an in-memory
+`bun:sqlite` D1 shim and fixed `Date.now`. It covered offer row projection
+(null/missing/unicode/claimed), insert fresh and replay with null/empty/maximum
+ASCII and 2-byte UTF-8 replies, oversize rejection before cleanup, the bounded
+100-row expired-payload cleanup, insert-not-retained failure, listClaimed
+ordering/ties/limit/ownership, recipient live/expired strict boundary/digest/
+owned branches plus relaxed rows, and claim success/failure snapshot, expiry,
+recipient digest, verified-account, tenant-owner, agent-tenant, email
+normalization, retry and relaxed claimed-at-null cases. Results, thrown error
+messages and full `work_run_transfers` table dumps matched exactly (0 diffs).
+
+Direct Blood call timings (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call; 1000 iterations for the 64 KiB reply
+gate):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workRunTransferStoreConstants` | 0.655 us |
+| `workRunTransferStoreRow` | 3.305 us |
+| `workRunTransferStoreRecipientOffer` (live) | 3.969 us |
+| `workRunTransferStoreRecipientOffer` (claimed) | 3.927 us |
+| `workRunTransferStoreNormalizeEmail` | 0.757 us |
+| `workRunTransferStoreReplyGate` (small) | 0.647 us |
+| `workRunTransferStoreReplyGate` (64 KiB) | 46.303 us |
+| `workRunTransferStoreClaimedRow` | 3.651 us |
+
+Same-process wrapper comparison against the archived store with a stub D1 seam
+(warmed, 2000 iterations, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `offerByRequest` | 0.125 us | 3.450 us | 27.5x |
+| `recipientOffer` (live) | 0.176 us | 4.322 us | 24.5x |
+| `claim` (owned retry) | 0.235 us | 4.669 us | 19.9x |
+
+Column/limit constants, exact error texts, row projection, reply byte gate,
+email normalization, recipient eligibility and claimed-owner checks now run in
+`work_run_transfer_store.blood`. TypeScript retains D1 prepare/bind/run/first/
+all, the SQL atomic claim snapshot guard and EXISTS joins, cleanup clock
+(`Date.now`), Error throwing and orchestration. Reused instead of duplicating:
+`turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood`
+`format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and
+`std.text.ascii_lower_str`. The wrapper reads constants once at module load;
+no new top-level wasm initialization was added and `runtime.ts` is unchanged.
+Moving the recipient-offer filter from SQL to Blood after the primary-key read
+and moving the claim-read owner comparison to Blood was verified against the
+archived SQL in the differential run.
+
+Verification for this wave: `bun run build:blood` produced 16,347,053 bytes
+(sha256 `912472d852d79feacd4fbdcaf190d70a0fb25b521300b557b582e63ce67b9138`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,287 tests (5 new); targeted `bun test
+tests/blood-backend.test.ts` passed 8 tests; targeted `bunx vitest run
+test/auth-signup.test.ts` passed 23 tests; `bun test tests` passed 1,418
+tests / 188 files; `bun run typecheck`, `bun run check:quality` (tenancy 489
+files / 18 allowlisted / 0 violations; lint ratchet 1,295 files / 741 existing
+identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
+43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth) and
+`bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
