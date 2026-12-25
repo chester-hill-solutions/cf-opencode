@@ -108,6 +108,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
 | `src/blood/api-memory-shadow.ts` | Shadow-memory constants, deployment configuration, ordered record projection, list normalization and append-plan decision methods |
 | `src/blood/wasm-memory-shadow.ts` | Wasm export signatures for shadow-memory review decision methods |
+| `src/blood/api-memory-port.ts` | Memory-port constants, context URL/projection, ordered remember/forget bodies, write-outcome and prompt-block decision methods |
+| `src/blood/wasm-memory-port.ts` | Wasm export signatures for memory-port request and projection decisions |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -248,6 +250,7 @@ listed decisions are resolved inside Blood.
 | `src/lifecycle.ts` | `lifecycle.blood` | stale action classification and timeout/settle windows | `ConversationState` type |
 | `src/memory.ts` | `memory.blood` | text normalisation and instruction/invisible/credential refusal, scope user, duplicate/limit/character checks, usage, rendering, action parsing | storage reads/writes and route Responses |
 | `src/conversation/memory-shadow.ts` | `memory_shadow.blood` (reusing `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | shadow constants, deployment URL/API-key truthiness gate and nullish model default, source/decision validation, ordered record projection with absent-field omission and trailing fallback error, stored-list array normalization and bounded newest-first append planning | storage reads/writes, clocks (`Date.now`), decision provider calls/timeouts/catch fallback, error message coercion, request construction and async orchestration |
+| `src/conversation/memory-port.ts` | `memory_port.blood` (reusing `workspace_profile.blood` `encode_uri_component`, `message_pipeline.blood` `mp_js_to_string`, `memory.blood` `memory_render_value`, `conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`) | settings URL/method/content-type/error constants, truthy-user context query with `encodeURIComponent`, nullish context team/user projection, ordered remember/forget bodies with conditional user/by omission and JS truthiness, write-outcome ok/entry precedence with `??` fallback error, soul/team/user prompt-block assembly with empty-block filtering | settings DO `fetch` seam, `response.json()` parsing/catch, unavailable error throwing, native null-body property-read TypeError, async orchestration |
 | `src/native-execution.ts` | `native_execution.blood` | sample-to-summary projection | types |
 | `src/onboarding.ts` | `onboarding.blood` | segment grammar, proxy allowlist, connected-provider check | types |
 | `src/opencode-key-validation.ts` | `opencode_key_validation.blood` | issuer catalogue shape validation | HTTP request, streaming cap, timeout, rejection reasons |
@@ -3127,6 +3130,63 @@ test/workspace-egress.test.ts test/internet-policy.test.ts` passed 10 tests /
 typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
 build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
 left to parent integration.
+
+### Wave added on 2026-12-25 (memory-port request and projection decisions)
+
+A 143-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/memory-port.ts` with the Blood-backed wrapper in the same Bun
+process using mocked settings/fetch seams, `Response` stubs and ordered fetch
+call logs. Returned values (including field order), thrown error names/messages
+and fetch arguments matched exactly (0 diffs) across truthy/falsy/unicode and
+array/object user queries, context responses with missing/null/falsy/primitive
+payloads, malformed JSON, non-ok statuses and settings/fetch throws,
+remember/forget bodies with conditional user/by and JSON escaping, write
+outcomes covering truthy/falsy entries, error/null fallback precedence and
+invalid JSON, and memory-context rendering for absent/falsy/non-object memory,
+team-only, user-only and combined blocks. A final spot check after the null
+body read guard also matched.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `memoryPortContextUrl` (`U1`) | 0.540 us | `memoryPortContextResult` (team+user) | 3.014 us |
+| `memoryPortRememberBody` (user) | 1.091 us | `memoryPortForgetBody` (user) | 0.987 us |
+| `memoryPortWriteOutcome` (entry) | 1.912 us | `memoryPortRenderContext` (team+user) | 6.084 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `memoryServices.context` (valid stub) | 0.157 us | 3.821 us | 24.3x |
+| `memoryServices.remember` (valid stub) | 0.265 us | 3.369 us | 12.7x |
+| `memoryServices.forget` (failure stub) | 0.262 us | 2.459 us | 9.4x |
+| `renderMemoryContext` (team+user) | 3.769 us | 6.153 us | 1.6x |
+
+Memory-port settings URL/method/content-type/errors, truthy-user query
+encoding, nullish context list projection, ordered remember/forget bodies,
+write-outcome precedence and soul/team/user prompt blocks now run in
+`memory_port.blood`. TypeScript retains the settings DO `fetch` seam,
+`response.json()` parsing/catch, unavailable-error throwing, the native
+`body.team` null read, response stub orchestration and async flow. Reused
+instead of duplicating: `workspace_profile.blood` `encode_uri_component`,
+`message_pipeline.blood` `mp_js_to_string` (promoted from file-private to
+shared), `memory.blood` `memory_render_value`,
+`conversation_admissions.blood` JSON/ordered-object helpers and `abi.blood`.
+The module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 15,883,006 bytes
+(sha256 `e625d1d134a7420386eaa82372945fc53fb3d581378b1a10198430a0680f181d`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,246 tests (8 new); targeted `bun test
+tests/memory-port.test.ts` passed 6 tests and `bunx vitest run
+test/memory.test.ts test/memory-shadow.test.ts
+test/conversation-slack-adapter.test.ts` passed 37 tests / 3 files; `bun test
+tests` passed 1,418 tests / 188 files; `bun run typecheck`, `bun run
+check:quality`, `bun run check:config` and `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
 
 ### Startup and footprint
 

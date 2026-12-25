@@ -116,7 +116,7 @@ priv fn mp_truthy_field(document: std.json.Value, key: str) -> bool {
 
 /// JavaScript String(value) for JSON values, including primitive boxing and
 /// Array.prototype.join semantics used by template literals and RegExp.test.
-priv fn mp_js_to_string(candidate: std.json.Value) -> str {
+pub fn mp_js_to_string(candidate: std.json.Value) -> str {
     match candidate {
         .Str { value } => value.clone(),
         .Null => "null",

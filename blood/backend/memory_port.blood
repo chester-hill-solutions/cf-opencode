@@ -1,0 +1,315 @@
+namespace aboiteau.backend
+
+// Pure memory-port request and projection decisions from
+// src/conversation/memory-port.ts.
+//
+// The settings URL/query (encodeURIComponent), context payload projection,
+// ordered remember/forget POST bodies with conditional user/by omission,
+// write-outcome precedence with fallback error, and soul/team/user prompt-block
+// assembly live here. TypeScript retains the settings DO fetch seam, response
+// JSON parsing/catch, unavailable error throwing and async orchestration.
+//
+// Reuses workspace_profile.blood encode_uri_component, memory.blood
+// memory_render_value, conversation_admissions.blood JSON/ordered-object
+// helpers and abi.blood UTF-8/JSON helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, a too-small output buffer returns -1):
+//   memory_port_constants (no input)
+//     -> {url,method,contentType,unavailableError,writeError}
+//   memory_port_context_url {user?}
+//     -> absolute URL text (query only when user is truthy)
+//   memory_port_context_result {payload}
+//     -> {"team":...,"user":...} (nullish entries -> [])
+//   memory_port_remember_body {scope?,text?,user?}
+//     -> JSON request body text in field order with user/by when truthy
+//   memory_port_forget_body {scope?,index?,user?}
+//     -> JSON request body text in field order with user when truthy
+//   memory_port_write_outcome {ok,payload?}
+//     -> {"ok":true,"entry":...} | {"ok":false,"error":...}
+//   memory_port_render_context {soul,memory?}
+//     -> rendered prompt block text (empty when memory is absent/falsy)
+
+pub const MP_URL: str = "https://settings/memory"
+pub const MP_METHOD: str = "POST"
+pub const MP_CONTENT_TYPE: str = "application/json"
+pub const MP_UNAVAILABLE_ERROR: str = "memory is unavailable"
+pub const MP_WRITE_ERROR: str = "memory write failed"
+
+pub fn memory_port_constants_value() -> str {
+    let out: str = "{"
+    let out = ca_member(out, "url", ca_str_json(MP_URL))
+    let out = ca_member(out, "method", ca_str_json(MP_METHOD))
+    let out = ca_member(out, "contentType", ca_str_json(MP_CONTENT_TYPE))
+    let out = ca_member(out, "unavailableError", ca_str_json(MP_UNAVAILABLE_ERROR))
+    let out = ca_member(out, "writeError", ca_str_json(MP_WRITE_ERROR))
+    out.push("}")
+    out
+}
+
+/// Context GET URL: optional ?user= only when user is JavaScript-truthy.
+pub fn memory_port_context_url_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let out: str = MP_URL.clone()
+    match ca_opt_field(document, "user") {
+        .Some(user) => if json_truthy(user) {
+            out.push("?user=")
+            out.push(encode_uri_component(mp_js_to_string(user)))
+        },
+        .None => {}
+    }
+    .Some(out)
+}
+
+/// Original body.team ?? [] / body.user ?? [] projection.
+pub fn memory_port_context_result_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let payload = match ca_opt_field(document, "payload") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+        let team_value: Option<std.json.Value> = if payload.is_object() {
+        match ca_opt_field(payload, "team") {
+            .Some(.Null) => .None,
+            .Some(value) => .Some(value),
+            .None => .None,
+        }
+    } else { .None }
+    let user_value: Option<std.json.Value> = if payload.is_object() {
+        match ca_opt_field(payload, "user") {
+            .Some(.Null) => .None,
+            .Some(value) => .Some(value),
+            .None => .None,
+        }
+    } else { .None }
+    let out: str = "{"
+    let out = match team_value {
+        .Some(value) => ca_member(out, "team", ca_raw_json(value)),
+        .None => ca_member(out, "team", "[]"),
+    }
+    let out = match user_value {
+        .Some(value) => ca_member(out, "user", ca_raw_json(value)),
+        .None => ca_member(out, "user", "[]"),
+    }
+    out.push("}")
+    .Some(out)
+}
+
+/// Ordered remember body: action, scope, text, then user and by when user is truthy.
+pub fn memory_port_remember_body_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let out: str = "{"
+    let out = ca_member(out, "action", ca_str_json("remember"))
+    let out = match ca_opt_field(document, "scope") {
+        .Some(value) => ca_member(out, "scope", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(document, "text") {
+        .Some(value) => ca_member(out, "text", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(document, "user") {
+        .Some(value) => if json_truthy(value) {
+            let user_json = ca_raw_json(value)
+            let with_user = ca_member(out, "user", user_json)
+            ca_member(with_user, "by", user_json)
+        } else { out },
+        .None => out,
+    }
+    out.push("}")
+    .Some(out)
+}
+
+/// Ordered forget body: action, scope, index, then user when user is truthy.
+pub fn memory_port_forget_body_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let out: str = "{"
+    let out = ca_member(out, "action", ca_str_json("forget"))
+    let out = match ca_opt_field(document, "scope") {
+        .Some(value) => ca_member(out, "scope", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(document, "index") {
+        .Some(value) => ca_member(out, "index", ca_raw_json(value)),
+        .None => out,
+    }
+    let out = match ca_opt_field(document, "user") {
+        .Some(value) => if json_truthy(value) {
+            ca_member(out, "user", ca_raw_json(value))
+        } else { out },
+        .None => out,
+    }
+    out.push("}")
+    .Some(out)
+}
+
+priv fn mp_write_failure(payload: std.json.Value) -> str {
+    let error_json: str = match ca_opt_field(payload, "error") {
+        .Some(.Null) => ca_str_json(MP_WRITE_ERROR),
+        .Some(value) => ca_raw_json(value),
+        .None => ca_str_json(MP_WRITE_ERROR),
+    }
+    let out: str = "{"
+    let out = ca_member(out, "ok", "false")
+    let out = ca_member(out, "error", error_json)
+    out.push("}")
+    out
+}
+
+/// Original !response.ok || !payload?.entry precedence and ?? fallback error.
+pub fn memory_port_write_outcome_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let ok = match ca_field_bool(document, "ok") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let payload = match ca_opt_field(document, "payload") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let entry: Option<std.json.Value> = if payload.is_object() {
+        match json_get(payload, "entry") {
+            .Some(value) => if json_truthy(value) { .Some(value) } else { .None },
+            .None => .None,
+        }
+    } else { .None }
+    if ok {
+        match entry {
+            .Some(value) => {
+                let out: str = "{"
+                let out = ca_member(out, "ok", "true")
+                let out = ca_member(out, "entry", ca_raw_json(value))
+                out.push("}")
+                return .Some(out)
+            },
+            .None => {}
+        }
+    }
+    .Some(mp_write_failure(payload))
+}
+
+priv fn mp_memory_field(memory: std.json.Value, key: str) -> std.json.Value {
+    if !memory.is_object() { return .Null }
+    match ca_opt_field(memory, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+/// Soul first, then team, then user; empty blocks dropped and joined by blank line.
+pub fn memory_port_render_context_value(document: std.json.Value) -> Option<str> {
+    if !document.is_object() { return .None }
+    let soul = match ca_field_string(document, "soul") {
+        .Some(value) => value,
+        .None => { return .None }
+    }
+    let memory = match ca_opt_field(document, "memory") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    if !json_truthy(memory) { return .Some("") }
+    let team = memory_render_value(MemoryRenderInput {
+        scope: "team",
+        entries: mp_memory_field(memory, "team"),
+    })
+    let user = memory_render_value(MemoryRenderInput {
+        scope: "user",
+        entries: mp_memory_field(memory, "user"),
+    })
+    let blocks: Vec<str> = []
+    let soul_block = "<soul>\n${soul}\n</soul>"
+    if soul_block.len() > 0 { blocks.push(soul_block) }
+    if team.len() > 0 { blocks.push(team) }
+    if user.len() > 0 { blocks.push(user) }
+    .Some(std.text.join(blocks, "\n\n"))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn memory_port_constants_abi(mut out: [u8]) -> i32 {
+    write_text(memory_port_constants_value(), mut out)
+}
+
+@export("memory_port_constants")
+pub fn wasm_memory_port_constants(mut out: [u8]) -> i32 {
+    memory_port_constants_abi(mut out)
+}
+
+pub fn memory_port_context_url_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_context_url_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_context_url")
+pub fn wasm_memory_port_context_url(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_context_url_abi(input, mut out)
+}
+
+pub fn memory_port_context_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_context_result_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_context_result")
+pub fn wasm_memory_port_context_result(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_context_result_abi(input, mut out)
+}
+
+pub fn memory_port_remember_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_remember_body_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_remember_body")
+pub fn wasm_memory_port_remember_body(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_remember_body_abi(input, mut out)
+}
+
+pub fn memory_port_forget_body_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_forget_body_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_forget_body")
+pub fn wasm_memory_port_forget_body(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_forget_body_abi(input, mut out)
+}
+
+pub fn memory_port_write_outcome_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_write_outcome_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_write_outcome")
+pub fn wasm_memory_port_write_outcome(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_write_outcome_abi(input, mut out)
+}
+
+pub fn memory_port_render_context_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    match memory_port_render_context_value(document) {
+        .Some(text) => write_text(text, mut out),
+        .None => -2,
+    }
+}
+
+@export("memory_port_render_context")
+pub fn wasm_memory_port_render_context(input: [u8], mut out: [u8]) -> i32 {
+    memory_port_render_context_abi(input, mut out)
+}
