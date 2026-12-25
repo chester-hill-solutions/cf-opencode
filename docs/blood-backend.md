@@ -22,6 +22,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-base.ts` | Base, budget, lease, queue, usage, GitHub review and publication-receipt methods |
 | `src/blood/api-alert-scheduling.ts` | Scheduled-alert constants, source-failure/partial log descriptors, check request and escalation/failure-log plan methods |
 | `src/blood/wasm-alert-scheduling.ts` | Wasm export signatures for scheduled-alert decision methods |
+| `src/blood/api-automation-timing.ts` | Automation-timing cron normalization, cadence, same-schedule, saved-rule plan and preview plan/projection methods |
+| `src/blood/wasm-automation-timing.ts` | Wasm export signatures for automation-timing decision methods |
 | `src/blood/api-grants.ts` | Native-check grant and admission decision methods |
 | `src/blood/api-policy.ts` | Policy, Slack, memory, repository-inspection, automation and Slack-command methods |
 | `src/blood/api-work.ts` | Workspace patch/profile/revision/check and conversation-state methods |
@@ -230,6 +232,7 @@ listed decisions are resolved inside Blood.
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
+| `src/automation-timing.ts` | `automation_timing.blood` (reusing `automation_cron.blood` `cron_parse`, `conversation_admissions.blood` ordered-object and JS-string helpers, `provider_catalog_cache.blood` number projection and `abi.blood` JSON/trim helpers) | cron text trim/uppercase/space-collapse normalization (including common special-casing expansions), cadence v1/v2 selection and key order, nine-field same-schedule comparison with nullish/default handling, saved-rule plan (unchanged gate, revision increment, effectiveAt reuse/now, ruleID reuse vs generation descriptor, default missed-run policy, cron-next validation gate and exact error), preview rule plan/count, and preview result field order/description/cron error precedence | zod schema declarations/structural validation, Intl schedule planning/validation and cursor computation, `crypto.randomUUID`, planner loop orchestration and error throwing |
 | `src/backoff.ts` | `backoff.blood` | JavaScript-Number subset for Retry-After (incl. `0x`/`0o`/`0b`), fallback 1, non-finite/negative refusal, cap | `null` → `""` |
 | `src/budget.ts` | `budget.blood` | disabled cap ≤ 0, non-finite handling, ceiling at `spent >= cap`, next UTC-midnight + one-minute slack with past guard | none |
 | `src/control-auth.ts` | `control_auth.blood` | length-independent equality, bearer prefix check, lowercase hex encoding | SHA-256 via WebCrypto |
