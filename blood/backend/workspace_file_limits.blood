@@ -32,6 +32,17 @@ pub fn checked_edit_text_bytes(utf16: [u8]) -> i32 {
     bytes.to_i32()
 }
 
+/// Same checks as checked_edit_text_bytes for already-decoded UTF-8 text plus
+/// the raw JSON token's surrogate-escape validity. The raw JSON check keeps
+/// lone surrogate escapes rejected even though Blood strings cannot hold them.
+pub fn checked_edit_text_value(text: str, raw_surrogates_valid: bool) -> i32 {
+    if utf16_length(text) > MAX_EDIT_FILE_BYTES { return -1 }
+    if !raw_surrogates_valid { return -2 }
+    let bytes = text.len()
+    if bytes > MAX_EDIT_FILE_BYTES { return -3 }
+    bytes.to_i32()
+}
+
 @export("checked_edit_text")
 pub fn wasm_checked_edit_text(utf16: [u8]) -> i32 {
     checked_edit_text_bytes(utf16)
