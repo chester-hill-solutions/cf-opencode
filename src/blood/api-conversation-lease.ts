@@ -1,4 +1,5 @@
-import { callText, jsonForBlood, wasm } from "./runtime.js"
+import { wasm } from "./runtime.js"
+import { callDecodedJson } from "./undefined-json.js"
 
 export interface ConversationLeaseConstantsJson {
   key: string
@@ -155,90 +156,62 @@ export type ConversationLeaseReleaseOutcomeJson =
   | { action: "failed"; effects: ConversationLeaseEffectJson[]; result: false }
   | { action: "released"; effects: ConversationLeaseEffectJson[]; result: true }
 
-const UNDEFINED_MARKER = "__aboiteauUndefined__"
-
-function isUndefinedMarker(value: unknown): boolean {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
-  const record = value as Record<string, unknown>
-  const keys = Object.keys(record)
-  return keys.length === 1 && keys[0] === UNDEFINED_MARKER && record[UNDEFINED_MARKER] === true
-}
-
-function decodeLeaseJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(decodeLeaseJson)
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      out[key] = isUndefinedMarker(item) ? undefined : decodeLeaseJson(item)
-    }
-    return out
-  }
-  return value
-}
-
-function callLeaseJson<T>(
-  input: unknown,
-  invoke: (input: number, length: number, out: number, outLength: number) => number,
-): T {
-  return decodeLeaseJson(JSON.parse(callText(invoke, jsonForBlood(input)))) as T
-}
-
 export const conversationLeaseBackend = {
   conversationLeaseConstants(): ConversationLeaseConstantsJson {
-    return callLeaseJson({}, (p, l, o, ol) => wasm.conversation_lease_constants(p, l, o, ol))
+    return callDecodedJson({}, (p, l, o, ol) => wasm.conversation_lease_constants(p, l, o, ol))
   },
   conversationLeaseStatus(input: unknown): ConversationLeaseStatusJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_status(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_status(p, l, o, ol))
   },
   conversationLeaseEnsureHeld(input: unknown): ConversationLeaseEnsureHeldJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_ensure_held(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_ensure_held(p, l, o, ol))
   },
   conversationLeaseDisabledRelease(input: unknown): ConversationLeaseDisabledReleaseJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_disabled_release(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_disabled_release(p, l, o, ol))
   },
   conversationLeaseCurrent(input: unknown): ConversationLeaseCurrentJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_current(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_current(p, l, o, ol))
   },
   conversationLeaseExpiry(input: unknown): ConversationLeaseExpiryJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_expiry(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_expiry(p, l, o, ol))
   },
   conversationLeaseRenew(input: unknown): ConversationLeaseRenewJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_renew(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_renew(p, l, o, ol))
   },
   conversationLeaseMaintain(input: unknown): ConversationLeaseMaintainJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_maintain(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_maintain(p, l, o, ol))
   },
   conversationLeaseReleasedBranch(input: unknown): ConversationLeaseReleasedBranchJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_released_branch(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_released_branch(p, l, o, ol))
   },
   conversationLeaseReleasePending(input: unknown): ConversationLeaseReleasePendingJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_release_pending(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_release_pending(p, l, o, ol))
   },
   conversationLeaseStopGate(input: unknown): ConversationLeaseStopGateJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_stop_gate(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_stop_gate(p, l, o, ol))
   },
   conversationLeaseStopDecision(input: unknown): ConversationLeaseStopDecisionJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_stop_decision(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_stop_decision(p, l, o, ol))
   },
   conversationLeaseReleaseUnusedGate(input: unknown): ConversationLeaseReleaseUnusedGateJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_release_unused_gate(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_release_unused_gate(p, l, o, ol))
   },
   conversationLeaseReleaseStart(input: unknown): ConversationLeaseReleaseStartJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_release_start(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_release_start(p, l, o, ol))
   },
   conversationLeaseReleaseUnchecked(input: unknown): ConversationLeaseReleaseUncheckedJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_release_unchecked(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_release_unchecked(p, l, o, ol))
   },
   conversationLeaseAcknowledges(input: unknown): boolean {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_acknowledges(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_acknowledges(p, l, o, ol))
   },
   conversationLeaseAcquireStart(input: unknown): ConversationLeaseAcquireStartJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_acquire_start(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_acquire_start(p, l, o, ol))
   },
   conversationLeaseAcquireOutcome(input: unknown): ConversationLeaseAcquireOutcomeJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_acquire_outcome(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_acquire_outcome(p, l, o, ol))
   },
   conversationLeaseReleaseOutcome(input: unknown): ConversationLeaseReleaseOutcomeJson {
-    return callLeaseJson(input, (p, l, o, ol) => wasm.conversation_lease_release_outcome(p, l, o, ol))
+    return callDecodedJson(input, (p, l, o, ol) => wasm.conversation_lease_release_outcome(p, l, o, ol))
   },
 }

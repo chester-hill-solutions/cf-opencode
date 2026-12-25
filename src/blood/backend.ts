@@ -18,6 +18,8 @@
 import { accountingCutoverBackend } from "./api-accounting-cutover.js"
 import { conversationRuntimeUpgradesBackend } from "./api-conversation-runtime-upgrades.js"
 import { conversationLeaseBackend } from "./api-conversation-lease.js"
+import { conversationAdmissionsBackend } from "./api-conversation-admissions.js"
+import { conversationAdmissionRuntimeBackend } from "./api-conversation-admission-runtime.js"
 import { baseBackend } from "./api-base.js"
 import { budgetReservationsBackend } from "./api-budget-reservations.js"
 import { conversationTurnObservationBackend } from "./api-conversation-turn-observation.js"
@@ -34,4 +36,4 @@ import { workspaceSyncBackend } from "./api-workspace-sync.js"
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend, ...conversationAdmissionsBackend, ...conversationAdmissionRuntimeBackend }

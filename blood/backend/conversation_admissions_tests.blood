@@ -1,0 +1,458 @@
+namespace aboiteau.backend
+
+// Blood regression tests for conversation_admissions.blood and
+// conversation_admission_runtime.blood.
+
+priv fn cat_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "busy" { admission_is_busy_phase_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "existing" { admission_existing_branch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "enqueueGate" { admission_enqueue_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prepare" { admission_enqueue_prepare_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockedGate" { admission_enqueue_blocked_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockedState" { admission_enqueue_blocked_state_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "branchGate" { admission_branch_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "waitingGate" { admission_waiting_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "branchRequest" { admission_branch_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "waiting" { admission_waiting_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "beginPlan" { admission_begin_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "storeJob" { admission_store_job_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "beginGate" { admission_begin_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "beginAfter" { admission_begin_after_store_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "accepted" { admission_accepted_effect_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "notice" { admission_queued_notice_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retryPlan" { admission_schedule_retry_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "wakeTarget" { admission_wake_head_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "wakePlan" { admission_wake_head_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "revisionPlan" { admission_block_revision_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimRecovery" { admission_claim_recovery_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimUpgrade" { admission_claim_upgrade_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimMaintenance" { admission_claim_maintenance_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimState" { admission_claim_state_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claimStart" { admission_claim_start_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "drainBlocked" { admission_drain_blocked_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "drainTelemetry" { admission_drain_telemetry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "headEligible" { admission_claim_head_eligible_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "headTime" { admission_claim_head_time_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "queuedTurn" { admission_queued_turn_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionPlan" { admission_queued_session_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionFailure" { admission_session_failure_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "finishFailed" { admission_finish_failed_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failureGate" { admission_failure_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "releaseRevision" { admission_release_revision_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockEntry" { admission_automation_block_entry_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "verifyDefault" { admission_automation_verify_default_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcileStart" { admission_reconcile_start_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcileReleased" { admission_reconcile_released_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reconcileLocal" { admission_reconcile_local_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "classifyPre" { admission_classify_acquired_pre_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "classifyGranted" { admission_classify_granted_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockPlan" { admission_automation_block_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockTurn" { admission_automation_block_turn_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "failedTurn" { admission_failed_turn_patch_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blockAdvance" { admission_automation_block_advance_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deniedDecision" { admission_budget_denied_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "deniedRetry" { admission_budget_denied_retry_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reserve" { admission_reserve_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "afterMarker" { admission_after_marker_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ambiguous" { admission_dispatch_ambiguous_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "success" { admission_dispatch_success_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "markDecision" { admission_mark_automation_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bookkeepingFail" { admission_bookkeeping_failure_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "bookkeepingRecover" { admission_bookkeeping_recovery_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "settled" { admission_accepted_settled_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resumeAdvance" { admission_resume_dispatched_advance_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "resumeWake" { admission_resume_dispatched_wake_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "startTime" { admission_start_run_time_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "startPlan" { admission_start_run_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "turnStarted" { admission_turn_started_telemetry_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "conversation_admissions wraps malformed input and validates required fields" {
+    assert cat_out("busy", "{") == "REFUSED:-2"
+    assert cat_out("busy", "[]") == "REFUSED:-2"
+    assert cat_out("existing", "{}") == "REFUSED:-2"
+    assert cat_out("prepare", r#"{"id":"q1","planNow":1,"entryNow":2,"text":"x"}"#) == "REFUSED:-2"
+    assert cat_out("prepare", r#"{"id":"q1","planNow":1,"entryNow":2,"text":5,"queueLimit":2}"#) == "REFUSED:-2"
+    assert cat_out("blockedState", r#"{"state":{},"limit":5}"#) == r#"{"kind":"admission_in_progress","depth":0,"limit":5}"#
+    assert cat_out("blockedState", r#"{"state":null,"limit":5}"#) == "REFUSED:-2"
+    assert cat_out("waiting", r#"{"state":{},"options":{}}"#) == "REFUSED:-2"
+    assert cat_out("storeJob", r#"{"result":{},"entryID":"q1"}"#) == "REFUSED:-2"
+    assert cat_out("notice", r#"{"position":"1","state":null}"#) == "REFUSED:-2"
+    assert cat_out("wakePlan", r#"{"nextAttemptAt":1,"reason":"r"}"#) == "REFUSED:-2"
+    assert cat_out("claimStart", r#"{"admissionID":"a"}"#) == "REFUSED:-2"
+    assert cat_out("headTime", r#"{"state":{},"queued":{},"now":"1"}"#) == "REFUSED:-2"
+    assert cat_out("sessionFailure", r#"{"queued":{}}"#) == "REFUSED:-2"
+    assert cat_out("beginGate", r#"{"begun":null}"#) == "REFUSED:-2"
+    assert cat_out("reserve", r#"{"queued":{},"reservation":{}}"#) == "REFUSED:-2"
+    assert cat_out("startPlan", r#"{"current":{},"dispatchedAt":"1"}"#) == "REFUSED:-2"
+    assert cat_out("verifyDefault", r#"{"kind":"other"}"#) == "REFUSED:-2"
+}
+
+test "busy phase and existing branch outcomes preserve exact precedence" {
+    assert cat_out("busy", r#"{"phase":"admitting"}"#) == "true"
+    assert cat_out("busy", r#"{"phase":"running"}"#) == "true"
+    assert cat_out("busy", r#"{"phase":"settling"}"#) == "true"
+    assert cat_out("busy", r#"{"phase":"queued"}"#) == "true"
+    assert cat_out("busy", r#"{"phase":"idle"}"#) == "false"
+    assert cat_out("busy", r#"{"phase":null}"#) == "false"
+    assert cat_out("busy", r#"{}"#) == "false"
+    assert cat_out("busy", r#"{"phase":5}"#) == "false"
+    let turn = r#"{"id":"t1","digest":"d1"}"#
+    assert cat_out("existing", "{\"state\":{},\"turn\":${turn},\"bindingID\":\"b1\"}") == "null"
+    assert cat_out("existing", "{\"state\":{\"branchTask\":{\"bindingID\":\"b2\",\"turnID\":\"t1\",\"digest\":\"d1\"},\"turns\":[${turn}]},\"turn\":${turn},\"bindingID\":\"b1\"}") == r#"{"kind":"expired"}"#
+    assert cat_out("existing", "{\"state\":{\"branchTask\":{\"bindingID\":\"b1\",\"turnID\":\"t0\",\"digest\":\"other\"}},\"turn\":${turn},\"bindingID\":\"b1\"}") == r#"{"kind":"conflict","turnID":"t0"}"#
+    assert cat_out("existing", "{\"state\":{\"branchTask\":{\"bindingID\":\"b1\",\"turnID\":\"t1\",\"digest\":\"d1\"},\"turns\":[{\"id\":\"t1\",\"state\":\"queued\"}]},\"turn\":${turn},\"bindingID\":\"b1\"}") == r#"{"kind":"replayed","turn":{"id":"t1","state":"queued"}}"#
+    assert cat_out("existing", "{\"state\":{\"branchTask\":{\"bindingID\":\"b1\",\"turnID\":\"t1\",\"digest\":\"d1\"},\"turns\":[]},\"turn\":${turn},\"bindingID\":\"b1\"}") == r#"{"kind":"expired"}"#
+    assert cat_out("existing", "{\"state\":{\"turns\":[${turn}]},\"turn\":${turn},\"bindingID\":\"b1\"}") == r#"{"kind":"expired"}"#
+    assert cat_out("existing", r#"{"state":{"queue":[{"id":"q1"}]},"turn":{"id":"t1","digest":"d1"},"bindingID":"b1"}"#) == r#"{"kind":"expired"}"#
+    assert cat_out("existing", r#"{"state":{"branchTask":null,"turns":[]},"turn":{"id":"t1","digest":"d1"},"bindingID":"b1"}"#) == "null"
+}
+
+test "enqueue gate, entry preparation and blocked branches" {
+    assert cat_out("enqueueGate", r#"{"recoveryActive":true,"pendingUpgrade":true}"#) == r#"{"action":"unavailable","outcome":{"kind":"unavailable","message":"conversation recovery is active"}}"#
+    assert cat_out("enqueueGate", r#"{"recoveryActive":false}"#) == r#"{"action":"check-upgrade"}"#
+    assert cat_out("enqueueGate", r#"{"recoveryActive":false,"pendingUpgrade":true}"#) == r#"{"action":"unavailable","outcome":{"kind":"unavailable","message":"runtime upgrade is pending"}}"#
+    assert cat_out("enqueueGate", r#"{"recoveryActive":false,"pendingUpgrade":false}"#) == r#"{"action":"continue"}"#
+    let minimal = cat_out("prepare", r#"{"id":"q1","planNow":100,"entryNow":101,"text":"hello","queueLimit":7}"#)
+    assert minimal == r#"{"plan":{"nextAttemptAt":5100,"queueLimit":7},"entry":{"id":"q1","enqueuedAt":101,"source":"http","text":"hello","attempts":0,"nextAttemptAt":5100}}"#
+    let slack = r#"{"channel":"C1","replyTs":"1.2"}"#
+    let auto = r#"{"runID":"run1","scope":{"profileID":"p","bindingID":null}}"#
+    let full = cat_out("prepare", "{\"id\":\"q2\",\"planNow\":10,\"entryNow\":11.5,\"text\":\"a\\\"b\",\"slack\":${slack},\"queueLimit\":3,\"options\":{\"idempotencyKey\":\"k1\",\"turn\":{\"id\":\"t1\"},\"automation\":${auto}}}")
+    let expected = "{\"plan\":{\"nextAttemptAt\":5010,\"queueLimit\":3},\"entry\":{\"id\":\"q2\",\"enqueuedAt\":11.5,\"source\":\"slack\",\"text\":\"a\\\"b\",\"idempotencyKey\":\"k1\",\"turnID\":\"t1\",\"slack\":${slack},\"automation\":${auto},\"attempts\":0,\"nextAttemptAt\":5010}}"
+    assert full == expected
+    assert cat_out("prepare", r#"{"id":"q3","planNow":0,"entryNow":0,"text":"","slack":null,"queueLimit":1,"options":{"idempotencyKey":"","slack":false,"turn":null,"automation":{}}}"#) == r#"{"plan":{"nextAttemptAt":5000,"queueLimit":1},"entry":{"id":"q3","enqueuedAt":0,"source":"http","text":"","automation":{},"attempts":0,"nextAttemptAt":5000}}"#
+    assert cat_out("blockedGate", r#"{"pendingMaintenance":true,"replace":true,"admitting":true}"#) == r#"{"action":"outcome","outcome":{"kind":"unavailable","message":"workspace maintenance is pending"}}"#
+    assert cat_out("blockedGate", r#"{"pendingMaintenance":false,"replace":true,"admitting":true}"#) == r#"{"action":"need-state"}"#
+    assert cat_out("blockedGate", r#"{"pendingMaintenance":false,"replace":true,"admitting":false}"#) == r#"{"action":"continue"}"#
+    assert cat_out("blockedGate", r#"{"pendingMaintenance":false,"replace":false,"admitting":true}"#) == r#"{"action":"continue"}"#
+    assert cat_out("blockedState", r#"{"state":{"queue":[{"id":"a"},{"id":"b"}]},"limit":2}"#) == r#"{"kind":"admission_in_progress","depth":2,"limit":2}"#
+}
+
+test "branch gate, waiting gate, branch request and waiting outcomes" {
+    let turn = r#"{"id":"t1","digest":"d1"}"#
+    assert cat_out("branchGate", r#"{"state":{},"options":{}}"#) == r#"{"action":"outcome","outcome":{"kind":"expired"}}"#
+    assert cat_out("branchGate", "{\"state\":{},\"options\":{\"turn\":${turn},\"branchBindingID\":\"\"}}") == r#"{"action":"outcome","outcome":{"kind":"expired"}}"#
+    assert cat_out("branchGate", "{\"state\":{\"workspaceRepository\":{\"bindingID\":\"b2\"}},\"options\":{\"turn\":${turn},\"branchBindingID\":\"b1\"}}") == r#"{"action":"outcome","outcome":{"kind":"expired"}}"#
+    assert cat_out("branchGate", "{\"state\":{\"workspaceRepository\":{\"bindingID\":\"b1\"},\"turns\":[{\"id\":\"x\"}]},\"options\":{\"turn\":${turn},\"branchBindingID\":\"b1\"}}") == r#"{"action":"outcome","outcome":{"kind":"expired"}}"#
+    assert cat_out("branchGate", "{\"state\":{\"workspaceRepository\":{\"bindingID\":\"b1\"}},\"options\":{\"turn\":${turn},\"branchBindingID\":\"b1\"}}") == r#"{"action":"continue","patch":{"branchTask":{"bindingID":"b1","turnID":"t1","digest":"d1"}}}"#
+    assert cat_out("waitingGate", r#"{"options":{"idempotencyKey":"k"}}"#) == "true"
+    assert cat_out("waitingGate", r#"{"options":{"idempotencyKey":""}}"#) == "false"
+    assert cat_out("waitingGate", r#"{"options":{}}"#) == "false"
+    assert cat_out("branchRequest", r#"{"options":{"branchBindingID":"b"}}"#) == "true"
+    assert cat_out("branchRequest", r#"{"options":{}}"#) == "false"
+    let entry = r#"{"id":"q2","idempotencyKey":"k1","turnID":"t1","attempts":0}"#
+    let state = "{\"queue\":[{\"id\":\"q1\"},${entry}],\"turns\":[{\"id\":\"t1\",\"digest\":\"d1\",\"state\":\"queued\"}]}"
+    assert cat_out("waiting", "{\"state\":${state},\"options\":{\"idempotencyKey\":\"k1\",\"turn\":{\"digest\":\"d1\"}},\"limit\":5}") == r#"{"kind":"replayed","turn":{"id":"t1","digest":"d1","state":"queued"}}"#
+    assert cat_out("waiting", "{\"state\":${state},\"options\":{\"idempotencyKey\":\"k1\",\"turn\":{\"digest\":\"other\"}},\"limit\":5}") == r#"{"kind":"conflict","turnID":"t1"}"#
+    assert cat_out("waiting", r#"{"state":{"queue":[{"id":"q9","idempotencyKey":"k9"}],"turns":[]},"options":{"idempotencyKey":"k9"},"limit":4}"#) == r#"{"kind":"enqueued","id":"q9","position":1,"depth":1,"limit":4,"duplicate":true}"#
+    assert cat_out("waiting", r#"{"state":{"queue":[],"turns":[]},"options":{"idempotencyKey":"missing"},"limit":4}"#) == "null"
+    assert cat_out("waiting", r#"{"state":{},"options":{},"limit":4}"#) == "null"
+}
+
+test "begin/store/outcome plans preserve field order and abandon rules" {
+    let options = r#"{"turn":{"id":"t1","state":"queued","queueID":"old","digest":"d1"},"idempotencyKey":"k"}"#
+    assert cat_out("beginPlan", r#"{"entry":{"id":"q1"},"options":{}}"#) == r#"{"action":"store"}"#
+    assert cat_out("beginPlan", "{\"entry\":{\"id\":\"q1\"},\"options\":${options}}") == r#"{"action":"begin","turn":{"id":"t1","state":"queued","queueID":"q1","digest":"d1"}}"#
+    let result = r#"{"kind":"enqueued","id":"q1","position":1,"depth":1,"limit":3}"#
+    assert cat_out("storeJob", "{\"result\":${result},\"entryID\":\"q1\",\"replace\":false,\"nextAttemptAt\":5000}") == r#"{"job":{"kind":"admission:retry","at":5000,"payload":{"queueID":"q1","reason":"queued-admission"}}}"#
+    assert cat_out("storeJob", "{\"result\":${result},\"entryID\":\"q1\",\"replace\":true,\"nextAttemptAt\":5000}") == r#"{"job":{"kind":"admission:retry","at":5000,"payload":{"queueID":"q1","reason":"queued-admission-replaced"}}}"#
+    let second = r#"{"kind":"enqueued","id":"q2","position":2,"depth":2,"limit":3}"#
+    assert cat_out("storeJob", "{\"result\":${second},\"entryID\":\"q2\",\"replace\":false,\"nextAttemptAt\":5}") == r#"{"job":null}"#
+    assert cat_out("storeJob", r#"{"result":{"kind":"queue_full","depth":3,"limit":3},"entryID":"q","replace":false,"nextAttemptAt":5}"#) == r#"{"job":null}"#
+    assert cat_out("beginGate", r#"{"begun":{"kind":"created","turn":{"id":"t1"}}}"#) == r#"{"action":"store"}"#
+    assert cat_out("beginGate", r#"{"begun":{"kind":"replayed","turn":{"id":"t1","state":"queued"}}}"#) == r#"{"action":"return","outcome":{"kind":"replayed","turn":{"id":"t1","state":"queued"}}}"#
+    assert cat_out("beginGate", r#"{"begun":{"kind":"conflict","turnID":"t9"}}"#) == r#"{"action":"return","outcome":{"kind":"conflict","turnID":"t9"}}"#
+    assert cat_out("beginAfter", "{\"result\":{\"kind\":\"queue_full\",\"depth\":3,\"limit\":3},\"begun\":{\"kind\":\"created\",\"turn\":{\"id\":\"t1\"}}}") == r#"{"action":"abandon","outcome":{"kind":"queue_full","depth":3,"limit":3}}"#
+    assert cat_out("beginAfter", "{\"result\":${result},\"begun\":{\"kind\":\"created\",\"turn\":{\"id\":\"t1\",\"state\":\"queued\"}}}") == r#"{"action":"complete","outcome":{"kind":"enqueued","id":"q1","position":1,"depth":1,"limit":3,"turn":{"id":"t1","state":"queued"}}}"#
+}
+
+test "accepted effect and queued notices match exact Slack text and blocks" {
+    assert cat_out("accepted", r#"{"outcome":{"kind":"replayed","turn":{}}}"#) == r#"{"announce":false}"#
+    assert cat_out("accepted", r#"{"outcome":{"kind":"enqueued","duplicate":true,"position":1}}"#) == r#"{"announce":false}"#
+    assert cat_out("accepted", r#"{"outcome":{"kind":"enqueued","position":2}}"#) == r#"{"announce":true,"position":2,"count":"queue.enqueued","telemetry":{"event":"queue.enqueued","result":"scheduled","reasonCode":"queued"}}"#
+    let generic = cat_out("notice", r#"{"position":3,"state":null}"#)
+    assert generic == "{\"text\":\"Queued. I’ll start when your message reaches the front and this thread is ready. Position 3 when queued\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*Queued*\\nI’ll start when your message reaches the front and this thread is ready.\"}},{\"type\":\"context\",\"elements\":[{\"type\":\"plain_text\",\"text\":\"Position 3 when queued\"}]}]}"
+    let paused = cat_out("notice", r#"{"position":1,"state":{"settlementError":"stuck","budgetReservation":{"dispatched":true}}}"#)
+    assert paused.contains("Waiting for the previous turn’s usage to settle. Use !status for details.")
+    assert !paused.contains("free runtime slot")
+    let capacity = cat_out("notice", r#"{"position":1,"state":{"queue":[{"lastError":"container capacity reached"}]}}"#)
+    assert capacity.contains("Waiting for a free runtime slot. I’ll check again in about 30 seconds.")
+    assert !capacity.contains("Container busy")
+    let other = cat_out("notice", r#"{"position":2,"state":{"settlementError":"stuck","budgetReservation":{"dispatched":false},"queue":[{"lastError":"other"}]}}"#)
+    assert other.contains("I’ll start when your message reaches the front")
+    assert !other.contains("Waiting for")
+}
+
+test "retry plans and wake-head timing" {
+    let queued = r#"{"id":"q1","attempts":1,"lastError":"old"}"#
+    assert cat_out("retryPlan", "{\"queued\":${queued},\"retryAt\":9000,\"updates\":{\"attempts\":2,\"lastError\":\"new\"},\"reason\":\"queue-session-retry\"}") ==
+        r#"{"updates":{"attempts":2,"lastError":"new","nextAttemptAt":9000},"advance":"queued","job":{"kind":"admission:retry","at":9000,"payload":{"queueID":"q1","reason":"queue-session-retry"}}}"#
+    assert cat_out("retryPlan", "{\"queued\":${queued},\"retryAt\":5,\"updates\":{\"nextAttemptAt\":1,\"lastError\":\"x\"},\"reason\":\"r\"}") ==
+        r#"{"updates":{"nextAttemptAt":5,"lastError":"x"},"advance":"queued","job":{"kind":"admission:retry","at":5,"payload":{"queueID":"q1","reason":"r"}}}"#
+    assert cat_out("retryPlan", "{\"queued\":${queued},\"retryAt\":5,\"reason\":\"r\"}") ==
+        r#"{"updates":{"nextAttemptAt":5},"advance":"queued","job":{"kind":"admission:retry","at":5,"payload":{"queueID":"q1","reason":"r"}}}"#
+    assert cat_out("wakeTarget", r#"{"state":{},"reason":"x"}"#) == r#"{"action":"none"}"#
+    assert cat_out("wakeTarget", r#"{"state":{"queue":[]},"reason":"x"}"#) == r#"{"action":"none"}"#
+    assert cat_out("wakeTarget", r#"{"state":{"queue":[null]},"reason":"x"}"#) == r#"{"action":"none"}"#
+    assert cat_out("wakeTarget", r#"{"state":{"queue":[{"id":"q1","nextAttemptAt":null}]},"reason":"x"}"#) == r#"{"action":"schedule","queueID":"q1","nextAttemptAt":0,"reason":"x"}"#
+    assert cat_out("wakeTarget", r#"{"state":{"queue":[{"nextAttemptAt":250}]},"reason":"queued-after-retry-limit"}"#) == r#"{"action":"schedule","nextAttemptAt":250,"reason":"queued-after-retry-limit"}"#
+    assert cat_out("wakePlan", r#"{"queueID":"q1","nextAttemptAt":250,"reason":"r","now":100}"#) == r#"{"kind":"admission:retry","at":250,"payload":{"queueID":"q1","reason":"r"}}"#
+    assert cat_out("wakePlan", r#"{"queueID":"q1","nextAttemptAt":250,"reason":"r","now":250}"#) == r#"{"kind":"admission:retry","at":250,"payload":{"queueID":"q1","reason":"r"}}"#
+    assert cat_out("wakePlan", r#"{"nextAttemptAt":-5,"reason":"r","now":100}"#) == r#"{"kind":"admission:retry","at":100,"payload":{"reason":"r"}}"#
+    assert cat_out("revisionPlan", r#"{"code":"WORKSPACE_REVISION_REMOTE_CHANGED"}"#) == r#"{"telemetry":{"event":"queue.failed","result":"failed","reasonCode":"WORKSPACE_REVISION_REMOTE_CHANGED"},"wakeReason":"queued-after-revision-block"}"#
+}
+
+test "claim gates, claim start plan, drain gate and telemetry" {
+    assert cat_out("claimRecovery", r#"{"recoveryActive":true}"#) == "true"
+    assert cat_out("claimRecovery", r#"{"recoveryActive":0}"#) == "false"
+    assert cat_out("claimUpgrade", r#"{"pendingUpgrade":true}"#) == "true"
+    assert cat_out("claimMaintenance", r#"{"pendingMaintenance":"yes"}"#) == "true"
+    assert cat_out("claimState", r#"{"state":{"queue":[{"id":"q"}]}}"#) == "true"
+    assert cat_out("claimState", r#"{"state":{"phase":"settling"}}"#) == "true"
+    assert cat_out("claimState", r#"{"state":{"phase":"idle","queue":[]}}"#) == "false"
+    assert cat_out("claimState", r#"{"state":{}}"#) == "false"
+    assert cat_out("claimStart", r#"{"admissionID":"adm1","now":1000}"#) ==
+        r#"{"patch":{"phase":"admitting","admissionID":"adm1","admissionStartedAt":1000},"job":{"kind":"recovery:wake","at":3000,"payload":{"admissionID":"adm1","reason":"inflight-admission-recovery"}},"telemetry":{"event":"admission.started","result":"started"}}"#
+    assert cat_out("drainBlocked", r#"{"admitting":true,"pumping":false,"active":false}"#) == "true"
+    assert cat_out("drainBlocked", r#"{"admitting":false,"pumping":true,"active":false}"#) == "true"
+    assert cat_out("drainBlocked", r#"{"admitting":false,"pumping":false,"active":true}"#) == "true"
+    assert cat_out("drainBlocked", r#"{"admitting":false,"pumping":false,"active":false}"#) == "false"
+    assert cat_out("drainTelemetry", "{}") == r#"{"event":"admission.started","result":"started","reasonCode":"queued_admission"}"#
+}
+
+test "head claim eligibility and time fences preserve phase and reservation ordering" {
+    let state = r#"{"phase":"queued","queue":[{"id":"q1","nextAttemptAt":500}]}"#
+    assert cat_out("headEligible", "{\"state\":${state},\"pendingMaintenance\":true}") == r#"{"action":"none"}"#
+    assert cat_out("headEligible", "{\"state\":{\"queue\":[]},\"pendingMaintenance\":false}") == r#"{"action":"none"}"#
+    assert cat_out("headEligible", "{\"state\":${state},\"admitting\":true}") == r#"{"action":"none"}"#
+    assert cat_out("headEligible", "{\"state\":${state},\"pumping\":true}") == r#"{"action":"none"}"#
+    assert cat_out("headEligible", "{\"state\":${state},\"active\":true}") == r#"{"action":"none"}"#
+    assert cat_out("headEligible", r#"{"state":{"queue":[{"id":"q1"}],"budgetReservation":{"dispatched":true}}}"#) == r#"{"action":"none"}"#
+    assert cat_out("headEligible", "{\"state\":${state},\"admitting\":false}") == r#"{"action":"check-time","queued":{"id":"q1","nextAttemptAt":500}}"#
+    assert cat_out("headTime", "{\"state\":${state},\"queued\":{\"id\":\"q1\",\"nextAttemptAt\":500},\"now\":499}") == r#"{"action":"none"}"#
+    assert cat_out("headTime", "{\"state\":${state},\"queued\":{\"id\":\"q1\",\"nextAttemptAt\":500},\"now\":500}") == r#"{"action":"claim","queued":{"id":"q1","nextAttemptAt":500},"advance":"admitting"}"#
+    assert cat_out("headTime", r#"{"state":{"phase":"running"},"queued":{"id":"q1"},"now":1}"#) == r#"{"action":"none"}"#
+    assert cat_out("headTime", r#"{"state":{"phase":"settling"},"queued":{"id":"q1"},"now":1}"#) == r#"{"action":"none"}"#
+    assert cat_out("headTime", r#"{"state":{"phase":"admitting"},"queued":{"id":"q1"},"now":1}"#) == r#"{"action":"none"}"#
+    assert cat_out("headTime", r#"{"state":{},"queued":{"id":"q1","nextAttemptAt":-4},"now":0}"#) == r#"{"action":"claim","queued":{"id":"q1","nextAttemptAt":-4},"advance":"admitting"}"#
+}
+
+test "queued turn and session plans select revision, transport and model" {
+    assert cat_out("queuedTurn", r#"{"queued":{"turnID":"t1"}}"#) == r#"{"fetch":true,"turnID":"t1"}"#
+    assert cat_out("queuedTurn", r#"{"queued":{"turnID":""}}"#) == r#"{"fetch":false}"#
+    assert cat_out("queuedTurn", r#"{"queued":{}}"#) == r#"{"fetch":false}"#
+    let slack = r#"{"channel":"C1"}"#
+    assert cat_out("sessionPlan", "{\"queued\":{\"text\":\"hi\",\"slack\":${slack}},\"turn\":null}") ==
+        "{\"action\":\"ensure\",\"text\":\"hi\",\"transport\":\"slack\",\"slack\":${slack},\"verify\":false}"
+    assert cat_out("sessionPlan", r#"{"queued":{"text":"hi"},"turn":{"requestedModel":"m1","revision":null}}"#) ==
+        r#"{"action":"ensure","text":"hi","transport":"http","model":"m1","revision":null,"verify":false}"#
+    let revision = r#"{"bindingID":"b1","base":"a","commit":"b","tree":"c","remoteHead":null,"sessionID":"ses1"}"#
+    assert cat_out("sessionPlan", "{\"queued\":{\"text\":\"hi\"},\"turn\":{\"requestedModel\":\"m1\",\"revision\":${revision}}}") ==
+        "{\"action\":\"resume\",\"sessionID\":\"ses1\",\"revision\":${revision},\"verify\":true,\"model\":\"m1\"}"
+    assert cat_out("sessionPlan", r#"{"queued":{"text":"hi"},"turn":{"revision":{}}}"#) ==
+        "{\"action\":\"resume\",\"sessionID\":{\"__aboiteauUndefined__\":true},\"revision\":{},\"verify\":true}"
+}
+
+test "session failure precedence and finish-failed plans" {
+    let queued = r#"{"id":"q1","attempts":2,"text":"x"}"#
+    assert cat_out("sessionFailure", "{\"queued\":${queued},\"modelUnavailable\":true,\"revisionBlocked\":true,\"revisionCode\":\"CODE\",\"capacity\":true,\"message\":\"m\"}") ==
+        r#"{"action":"finish","reason":"model_unavailable","attempts":2}"#
+    assert cat_out("sessionFailure", "{\"queued\":${queued},\"revisionBlocked\":true,\"revisionCode\":\"WORKSPACE_REVISION_REMOTE_CHANGED\",\"capacity\":true,\"message\":\"m\"}") ==
+        r#"{"action":"block_revision","code":"WORKSPACE_REVISION_REMOTE_CHANGED"}"#
+    assert cat_out("sessionFailure", "{\"queued\":${queued},\"capacity\":true,\"message\":\"m\"}") ==
+        r#"{"action":"capacity","delayMs":30000,"updates":{"lastError":"container capacity reached"},"reason":"queue-capacity-retry","telemetry":{"event":"queue.capacity","attempt":2,"result":"scheduled","reasonCode":"capacity"}}"#
+    assert cat_out("sessionFailure", "{\"queued\":${queued},\"message\":\"boom\"}") ==
+        r#"{"action":"retry","delayMs":15000,"updates":{"attempts":3,"lastError":"boom"},"reason":"queue-session-retry"}"#
+    assert cat_out("sessionFailure", "{\"queued\":{\"attempts\":3},\"message\":\"boom\"}") ==
+        r#"{"action":"retry","delayMs":20000,"updates":{"attempts":4,"lastError":"boom"},"reason":"queue-session-retry"}"#
+    assert cat_out("sessionFailure", "{\"queued\":{\"attempts\":4},\"message\":\"boom\"}") ==
+        r#"{"action":"fail_session","attempts":5}"#
+    let slack = r#"{"channel":"C1","replyTs":"1.1"}"#
+    assert cat_out("finishFailed", "{\"queued\":{\"slack\":${slack}},\"message\":\"boom\",\"attempts\":2,\"reason\":\"model_unavailable\"}") ==
+        "{\"failReason\":\"model_unavailable\",\"wakeReason\":\"queued-after-model-unavailable\",\"count\":\"queue.failed\",\"telemetry\":{\"event\":\"queue.failed\",\"attempt\":2,\"result\":\"failed\",\"reasonCode\":\"model_unavailable\"},\"event\":{\"type\":\"error\",\"message\":\"queued message could not start: boom\"},\"eventOptions\":{\"slack\":false},\"slackPost\":{\"channel\":\"C1\",\"text\":\"⚠️ Couldn't start the session: boom\",\"replyTs\":\"1.1\"}}"
+    assert cat_out("finishFailed", r#"{"queued":{},"message":"boom","attempts":5,"reason":"session_start_retry_limit"}"#) ==
+        r#"{"failReason":"session_start_retry_limit","wakeReason":"queued-after-retry-limit","count":"queue.failed","telemetry":{"event":"queue.failed","attempt":5,"result":"failed","reasonCode":"retry_limit"},"event":{"type":"error","message":"queued message could not start: boom"},"eventOptions":{"slack":false},"slackPost":null}"#
+    assert cat_out("failureGate", r#"{"queued":{"automation":{"runID":"r"}}}"#) == r#"{"action":"block_automation","reason":"session_unavailable"}"#
+    assert cat_out("failureGate", r#"{"queued":{}}"#) == r#"{"action":"block_revision","code":"WORKSPACE_REVISION_SESSION_UNAVAILABLE"}"#
+}
+
+test "revision release gate and automation owner entry decisions" {
+    let claim_state = r#"{"phase":"admitting","queue":[{"id":"q1","turnID":"t1"}],"turns":[{"id":"t1","state":"queued","revision":{"sessionID":"s"}}],"budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":false}}"#
+    assert cat_out("releaseRevision", "{\"state\":${claim_state},\"queued\":{\"id\":\"q1\"}}") ==
+        r#"{"action":"release","reservation":{"reservationID":"r1","date":"2026-11-14","dispatched":false}}"#
+    assert cat_out("releaseRevision", r#"{"state":{"phase":"admitting","queue":[{"id":"q1","turnID":"t1"}],"turns":[{"id":"t1","state":"queued","revision":{"sessionID":"s"}}],"budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":true}},"queued":{"id":"q1"}}"#) == r#"{"action":"skip"}"#
+    assert cat_out("releaseRevision", r#"{"state":{"phase":"admitting","queue":[{"id":"q1","turnID":"t1"}],"turns":[{"id":"t1","state":"queued","revision":{"sessionID":"s"}}],"budgetReservation":{"reservationID":"r1","dispatched":false}},"queued":{"id":"q1"}}"#) == r#"{"action":"skip"}"#
+    assert cat_out("releaseRevision", r#"{"state":{"phase":"queued","queue":[{"id":"q1","turnID":"t1"}],"turns":[{"id":"t1","state":"queued","revision":{"sessionID":"s"}}],"budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":false}},"queued":{"id":"q1"}}"#) == r#"{"action":"skip"}"#
+    assert cat_out("releaseRevision", r#"{"state":{"phase":"admitting","queue":[{"id":"q1","turnID":"t1"}],"turns":[{"id":"t1","state":"failed","revision":{"sessionID":"s"}}],"budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":false}},"queued":{"id":"q1"}}"#) == r#"{"action":"skip"}"#
+    assert cat_out("releaseRevision", r#"{"state":{},"queued":{"id":"q1"}}"#) == r#"{"action":"skip"}"#
+    assert cat_out("blockEntry", r#"{"queued":{}}"#) == r#"{"action":"return"}"#
+    assert cat_out("blockEntry", r#"{"queued":{"automation":{"runID":"run1","scope":{}}}}"#) == r#"{"action":"reconcile","runID":"run1"}"#
+    assert cat_out("blockEntry", r#"{"queued":{"automation":{"scope":{}}}}"#) == r#"{"action":"reconcile","runID":null}"#
+    assert cat_out("verifyDefault", r#"{"kind":"missing"}"#) == r#"{"outcome":"scope_changed"}"#
+    assert cat_out("verifyDefault", r#"{"kind":"failed"}"#) == r#"{"outcome":"repository_unavailable"}"#
+}
+
+test "automation hold reconciliation and classification preserve disposition details" {
+    let hold = r#"{"reservationID":"r1","dispatched":false}"#
+    let dated = r#"{"reservationID":"r1","date":"2026-11-14","dispatched":false}"#
+    let dispatched = r#"{"reservationID":"r1","date":"2026-11-14","dispatched":true}"#
+    assert cat_out("reconcileStart", r#"{"hold":null}"#) == r#"{"action":"finished","attempt":{"disposition":"not-started","detail":"no budget attempt is persisted"}}"#
+    assert cat_out("reconcileStart", "{\"hold\":${dispatched}}") ==
+        "{\"action\":\"finished\",\"attempt\":{\"disposition\":\"committed\",\"retained\":${dispatched},\"detail\":\"the provider request may have been sent\"}}"
+    assert cat_out("reconcileStart", "{\"hold\":${dated}}") == "{\"action\":\"release\",\"hold\":${dated}}"
+    assert cat_out("reconcileStart", "{\"hold\":${hold}}") == "{\"action\":\"local\",\"hold\":${hold}}"
+    assert cat_out("reconcileReleased", r#"{"released":true}"#) == r#"{"action":"finished","attempt":{"disposition":"not-started","detail":"the durable hold was retired"}}"#
+    assert cat_out("reconcileReleased", r#"{"released":false}"#) == r#"{"action":"local"}"#
+    assert cat_out("reconcileLocal", "{\"hold\":${hold},\"beforeLookup\":null}") == r#"{"action":"finished","attempt":{"disposition":"not-started","detail":"the local hold was cleared"}}"#
+    let other = r#"{"reservationID":"r2","dispatched":false}"#
+    assert cat_out("reconcileLocal", "{\"hold\":${hold},\"beforeLookup\":${other}}") ==
+        "{\"action\":\"finished\",\"attempt\":{\"disposition\":\"unknown\",\"retained\":${other},\"detail\":\"local hold ownership changed during reconciliation\"}}"
+    assert cat_out("reconcileLocal", "{\"hold\":${hold},\"beforeLookup\":${hold}}") == r#"{"action":"acquire"}"#
+    let result = "{\"kind\":\"already-dispatched\",\"message\":\"m\",\"reservation\":${dispatched}}"
+    assert cat_out("classifyPre", "{\"result\":${result},\"current\":${dispatched}}") ==
+        "{\"action\":\"attempt\",\"attempt\":{\"disposition\":\"committed\",\"retained\":${dispatched},\"detail\":\"Settings reports the attempt already dispatched\"}}"
+    assert cat_out("classifyPre", "{\"result\":{\"kind\":\"granted\",\"reservation\":${dispatched}},\"current\":${dispatched}}") ==
+        "{\"action\":\"release\",\"reservation\":${dispatched}}"
+    assert cat_out("classifyPre", "{\"result\":{\"kind\":\"denied\",\"message\":\"m\"},\"current\":${dispatched}}") ==
+        "{\"action\":\"attempt\",\"attempt\":{\"disposition\":\"unknown\",\"retained\":${dispatched},\"detail\":\"Settings denied the hold but local ownership changed\"}}"
+    assert cat_out("classifyPre", r#"{"result":{"kind":"denied","message":"m"},"current":null}"#) ==
+        r#"{"action":"attempt","attempt":{"disposition":"failed","detail":"Settings denied the hold"}}"#
+    assert cat_out("classifyPre", "{\"result\":{\"kind\":\"conflict\",\"message\":\"m\"},\"current\":${dispatched}}") ==
+        "{\"action\":\"attempt\",\"attempt\":{\"disposition\":\"unknown\",\"retained\":${dispatched},\"detail\":\"Settings reported an ownership conflict\"}}"
+    assert cat_out("classifyPre", r#"{"result":{"kind":"conflict","message":"m"},"current":null}"#) ==
+        r#"{"action":"attempt","attempt":{"disposition":"not-started","detail":"Settings retired the attempt"}}"#
+    assert cat_out("classifyPre", "{\"result\":{\"kind\":\"unavailable\",\"message\":\"m\"},\"current\":${dispatched}}") ==
+        "{\"action\":\"attempt\",\"attempt\":{\"disposition\":\"unknown\",\"retained\":${dispatched},\"detail\":\"budget authority is unavailable\"}}"
+    assert cat_out("classifyPre", r#"{"result":{"kind":"unavailable","message":"m"},"current":null}"#) ==
+        r#"{"action":"attempt","attempt":{"disposition":"unknown","detail":"budget authority is unavailable"}}"#
+    assert cat_out("classifyGranted", r#"{"released":true,"retained":null}"#) == r#"{"disposition":"not-started","detail":"the durable hold was retired"}"#
+    assert cat_out("classifyGranted", "{\"released\":false,\"retained\":${dispatched}}") ==
+        "{\"disposition\":\"unknown\",\"retained\":${dispatched},\"detail\":\"the durable hold exists but its release was not acknowledged\"}"
+    assert cat_out("classifyGranted", r#"{"released":false,"retained":null}"#) ==
+        r#"{"disposition":"unknown","detail":"the durable hold exists but its release was not acknowledged"}"#
+}
+
+test "automation block cleanup plans and budget decisions" {
+    let attempt_committed = r#"{"disposition":"committed","retained":{"reservationID":"r1","dispatched":true},"detail":"the provider request may have been sent"}"#
+    let attempt_unknown = r#"{"disposition":"unknown","detail":"budget authority is unavailable"}"#
+    assert cat_out("blockPlan", "{\"queued\":{\"id\":\"q1\"},\"attempt\":${attempt_committed}}") ==
+        r#"{"action":"retry","delayMs":30000,"updates":{"lastError":"budget attempt committed: the provider request may have been sent; hold r1 retained"},"reason":"automation-hold-committed"}"#
+    assert cat_out("blockPlan", "{\"queued\":{\"id\":\"q1\"},\"attempt\":${attempt_unknown}}") ==
+        r#"{"action":"retry","delayMs":30000,"updates":{"lastError":"budget attempt unknown: budget authority is unavailable; no local hold"},"reason":"automation-release-retry"}"#
+    assert cat_out("blockPlan", r#"{"queued":{"id":"q1"},"attempt":{"disposition":"not-started","detail":"x"}}"#) == r#"{"action":"cleanup"}"#
+    assert cat_out("blockPlan", r#"{"queued":{"id":"q1"},"attempt":{"disposition":"failed","detail":"x"}}"#) == r#"{"action":"cleanup"}"#
+    assert cat_out("blockTurn", r#"{"queued":{"turnID":"t1"}}"#) == r#"{"transition":true,"turnID":"t1"}"#
+    assert cat_out("blockTurn", r#"{"queued":{"turnID":""}}"#) == r#"{"transition":false}"#
+    assert cat_out("blockTurn", r#"{"queued":{}}"#) == r#"{"transition":false}"#
+    assert cat_out("failedTurn", r#"{"now":123}"#) == r#"{"state":"failed","finishedAt":123}"#
+    assert cat_out("blockAdvance", r#"{"state":{"queue":[{"id":"q2"}]}}"#) == r#"{"phase":"queued","wakeReason":"queued-after-automation-block"}"#
+    assert cat_out("blockAdvance", r#"{"state":{"queue":[]}}"#) == r#"{"phase":"idle","wakeReason":"queued-after-automation-block"}"#
+    assert cat_out("blockAdvance", r#"{"state":{}}"#) == r#"{"phase":"idle","wakeReason":"queued-after-automation-block"}"#
+    assert cat_out("deniedDecision", r#"{"queued":{"automation":{"runID":"r"}}}"#) == r#"{"action":"block_automation","reason":"budget_denied"}"#
+    assert cat_out("deniedDecision", r#"{"queued":{}}"#) == r#"{"action":"retry"}"#
+    let now: f64 = 86_400_000.0
+    let slack = r#"{"channel":"C1","replyTs":"1.1"}"#
+    assert cat_out("deniedRetry", "{\"queued\":{\"slack\":${slack}},\"message\":\"daily budget reached ($1.00 spent)\",\"now\":${now}}") ==
+        "{\"retryAt\":172860000,\"updates\":{\"lastError\":\"daily budget reached\"},\"reason\":\"queue-budget-reset\",\"slackPost\":{\"channel\":\"C1\",\"text\":\"⚠️ daily budget reached ($1.00 spent). I'll retry this queued message after the daily reset.\",\"replyTs\":\"1.1\"}}"
+    assert cat_out("deniedRetry", "{\"queued\":{\"slack\":${slack},\"lastError\":\"daily budget reached\"},\"message\":\"m\",\"now\":${now}}") ==
+        "{\"retryAt\":172860000,\"updates\":{\"lastError\":\"daily budget reached\"},\"reason\":\"queue-budget-reset\",\"slackPost\":null}"
+    assert cat_out("deniedRetry", "{\"queued\":{},\"message\":\"m\",\"now\":${now}}") ==
+        "{\"retryAt\":172860000,\"updates\":{\"lastError\":\"daily budget reached\"},\"reason\":\"queue-budget-reset\",\"slackPost\":null}"
+}
+
+test "reserve decisions cover denied, retry, already-dispatched and granted branches" {
+    let slack = r#"{"channel":"C1","replyTs":"1.1"}"#
+    assert cat_out("reserve", "{\"queued\":{\"slack\":${slack}},\"reservation\":{\"kind\":\"denied\",\"message\":\"no budget\"}}") ==
+        r#"{"action":"denied","message":"no budget"}"#
+    assert cat_out("reserve", "{\"queued\":{\"slack\":${slack}},\"reservation\":{\"kind\":\"unavailable\",\"message\":\"m\"}}") ==
+        "{\"action\":\"retry_budget\",\"delayMs\":30000,\"updates\":{\"lastError\":\"m\"},\"reason\":\"queue-budget-retry\",\"slackPost\":{\"channel\":\"C1\",\"text\":\"⚠️ Queued message is waiting for budget authority: m.\",\"replyTs\":\"1.1\"}}"
+    assert cat_out("reserve", "{\"queued\":{\"slack\":${slack},\"lastError\":\"m\"},\"reservation\":{\"kind\":\"conflict\",\"message\":\"m\"}}") ==
+        r#"{"action":"retry_budget","delayMs":30000,"updates":{"lastError":"m"},"reason":"queue-budget-retry","slackPost":null}"#
+    assert cat_out("reserve", r#"{"queued":{},"reservation":{"kind":"conflict","message":"m"}}"#) ==
+        r#"{"action":"retry_budget","delayMs":30000,"updates":{"lastError":"m"},"reason":"queue-budget-retry","slackPost":null}"#
+    assert cat_out("reserve", "{\"queued\":{\"slack\":${slack}},\"reservation\":{\"kind\":\"already-dispatched\",\"message\":\"m\",\"reservation\":{\"reservationID\":\"r1\",\"dispatched\":true}}}") ==
+        "{\"action\":\"already_dispatched\",\"slackPost\":{\"channel\":\"C1\",\"text\":\"⚠️ The queued message is waiting for a previous prompt with an unresolved dispatch result.\",\"replyTs\":\"1.1\"}}"
+    assert cat_out("reserve", r#"{"queued":{},"reservation":{"kind":"already-dispatched","message":"m"}}"#) ==
+        r#"{"action":"already_dispatched","slackPost":null}"#
+    let granted = r#"{"reservationID":"r1","date":"2026-11-14","dispatched":false}"#
+    assert cat_out("reserve", "{\"queued\":{},\"reservation\":{\"kind\":\"granted\",\"reservation\":${granted}}}") ==
+        "{\"action\":\"granted\",\"reservation\":${granted}}"
+    assert cat_out("reserve", r#"{"queued":{},"reservation":{"kind":"unknown"}}"#) == r#"{"action":"granted","reservation":null}"#
+}
+
+test "dispatch marker, ambiguous, success and automation scope plans" {
+    assert cat_out("afterMarker", r#"{"marked":"scope_changed"}"#) == r#"{"action":"scope_changed"}"#
+    assert cat_out("afterMarker", r#"{"marked":false}"#) ==
+        r#"{"action":"marker_retry","delayMs":30000,"updates":{"lastError":"could not persist dispatch state"},"reason":"queue-dispatch-marker-retry"}"#
+    assert cat_out("afterMarker", r#"{"marked":null}"#) ==
+        r#"{"action":"marker_retry","delayMs":30000,"updates":{"lastError":"could not persist dispatch state"},"reason":"queue-dispatch-marker-retry"}"#
+    assert cat_out("afterMarker", r#"{"marked":true}"#) == r#"{"action":"prompt","wakeReason":"queued-after-head-dispatch"}"#
+    assert cat_out("afterMarker", r#"{"marked":"other"}"#) == r#"{"action":"prompt","wakeReason":"queued-after-head-dispatch"}"#
+    let slack = r#"{"channel":"C1","replyTs":"1.1"}"#
+    assert cat_out("ambiguous", r#"{"queued":{},"message":"boom"}"#) ==
+        r#"{"dispatchOutcome":"ambiguous","count":"queue.dispatch_ambiguous","telemetry":{"event":"queue.dispatch_ambiguous","result":"failed","reasonCode":"dispatch_ambiguous"},"event":{"type":"error","message":"queued prompt dispatch outcome is unknown; reservation retained: boom"},"slackPost":null}"#
+    assert cat_out("ambiguous", "{\"queued\":{\"slack\":${slack}},\"message\":\"boom\"}") ==
+        "{\"dispatchOutcome\":\"ambiguous\",\"count\":\"queue.dispatch_ambiguous\",\"telemetry\":{\"event\":\"queue.dispatch_ambiguous\",\"result\":\"failed\",\"reasonCode\":\"dispatch_ambiguous\"},\"event\":{\"type\":\"error\",\"message\":\"queued prompt dispatch outcome is unknown; reservation retained: boom\"},\"slackPost\":{\"channel\":\"C1\",\"text\":\"⚠️ Queued prompt dispatch outcome is unknown; its reservation is retained and it will not be retried automatically.\",\"replyTs\":\"1.1\"}}"
+    assert cat_out("success", r#"{"queued":{"attempts":3}}"#) ==
+        r#"{"dispatchOutcome":"acknowledged","count":"queue.drained","telemetry":{"event":"queue.drained","attempt":3,"result":"succeeded","reasonCode":"dispatch_acknowledged"}}"#
+    assert cat_out("markDecision", r#"{"matched":true}"#) == r#"{"action":"mark"}"#
+    assert cat_out("markDecision", r#"{"matched":false}"#) == r#"{"action":"scope_changed"}"#
+    assert cat_out("markDecision", r#"{}"#) == r#"{"action":"scope_changed"}"#
+}
+
+test "record-accepted bookkeeping, settled telemetry and resume-dispatched plans" {
+    let undef = r#"{"__aboiteauUndefined__":true}"#
+    assert cat_out("bookkeepingFail", r#"{"baseline":"base"}"#) ==
+        "{\"telemetry\":{\"event\":\"turn.start.failed\",\"result\":\"failed\",\"reasonCode\":\"bookkeeping_failed\"},\"patch\":{\"phase\":\"running\",\"turnBaseline\":\"base\",\"lastReply\":${undef},\"lastSlackReply\":${undef}}}"
+    assert cat_out("bookkeepingFail", "{}") ==
+        "{\"telemetry\":{\"event\":\"turn.start.failed\",\"result\":\"failed\",\"reasonCode\":\"bookkeeping_failed\"},\"patch\":{\"phase\":\"running\",\"turnBaseline\":${undef},\"lastReply\":${undef},\"lastSlackReply\":${undef}}}"
+    let state = r#"{"sessionID":"ses1","budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":false}}"#
+    assert cat_out("bookkeepingRecover", "{\"state\":${state},\"now\":100}") ==
+        r#"{"kind":"turn:observe","at":2100,"payload":{"reservationID":"r1","reservationDate":"2026-11-14","sessionID":"ses1","reason":"accepted-turn-bookkeeping-recovery"}}"#
+    assert cat_out("bookkeepingRecover", r#"{"state":null,"now":100}"#) ==
+        "{\"kind\":\"turn:observe\",\"at\":2100,\"payload\":{\"reservationID\":${undef},\"reservationDate\":${undef},\"sessionID\":${undef},\"reason\":\"accepted-turn-bookkeeping-recovery\"}}"
+    assert cat_out("settled", "{\"dispatchOutcome\":\"acknowledged\",\"state\":${state}}") ==
+        r#"{"emit":true,"telemetry":{"event":"admission.settled","sessionID":"ses1","turnID":"r1","result":"settled","reasonCode":"dispatch_acknowledged"}}"#
+    assert cat_out("settled", "{\"dispatchOutcome\":\"ambiguous\",\"state\":${state}}") ==
+        r#"{"emit":true,"telemetry":{"event":"admission.settled","sessionID":"ses1","turnID":"r1","result":"settled","reasonCode":"dispatch_ambiguous"}}"#
+    assert cat_out("settled", r#"{"dispatchOutcome":null,"state":null}"#) == r#"{"emit":false}"#
+    assert cat_out("settled", r#"{"state":{}}"#) == r#"{"emit":false}"#
+    assert cat_out("settled", "{\"dispatchOutcome\":\"other\",\"state\":null}") ==
+        "{\"emit\":true,\"telemetry\":{\"event\":\"admission.settled\",\"sessionID\":${undef},\"turnID\":${undef},\"result\":\"settled\",\"reasonCode\":\"dispatch_ambiguous\"}}"
+    assert cat_out("resumeAdvance", "{}") == r#"{"advance":"running","fallbackPatch":{"phase":"running"}}"#
+    assert cat_out("resumeWake", "{\"scheduleRecovery\":false,\"state\":{}}") == r#"{"schedule":false}"#
+    assert cat_out("resumeWake", "{\"scheduleRecovery\":false}") == r#"{"schedule":false}"#
+    assert cat_out("resumeWake", "{\"scheduleRecovery\":true,\"state\":${state}}") ==
+        r#"{"schedule":true,"kind":"recovery:wake","delayMs":2000,"payload":{"reservationID":"r1","reservationDate":"2026-11-14","sessionID":"ses1","reason":"dispatched-turn-recovery"}}"#
+    assert cat_out("resumeWake", "{\"scheduleRecovery\":true,\"state\":{}}") ==
+        "{\"schedule\":true,\"kind\":\"recovery:wake\",\"delayMs\":2000,\"payload\":{\"reservationID\":${undef},\"reservationDate\":${undef},\"sessionID\":${undef},\"reason\":\"dispatched-turn-recovery\"}}"
+}
+
+test "start-run timing, patch/turn/job plans and turn-started telemetry" {
+    let undef = r#"{"__aboiteauUndefined__":true}"#
+    let dispatched_state = r#"{"runStartedAt":123,"budgetReservation":{"reservationID":"r1","dispatched":true}}"#
+    assert cat_out("startTime", "{\"state\":${dispatched_state}}") == r#"{"action":"use","value":123}"#
+    assert cat_out("startTime", r#"{"state":{"runStartedAt":0,"budgetReservation":{"dispatched":true}}}"#) == r#"{"action":"now"}"#
+    assert cat_out("startTime", r#"{"state":{"runStartedAt":-1,"budgetReservation":{"dispatched":true}}}"#) == r#"{"action":"now"}"#
+    assert cat_out("startTime", r#"{"state":{"runStartedAt":"123","budgetReservation":{"dispatched":true}}}"#) == r#"{"action":"now"}"#
+    assert cat_out("startTime", r#"{"state":{"runStartedAt":123,"budgetReservation":{"dispatched":false}}}"#) == r#"{"action":"now"}"#
+    assert cat_out("startTime", r#"{"state":{"runStartedAt":123}}"#) == r#"{"action":"now"}"#
+    let current = r#"{"turnID":"t1","sessionID":"ses1","runStartedAt":50,"budgetReservation":{"reservationID":"r1","date":"2026-11-14","dispatched":true}}"#
+    let expected = "{\"patch\":{\"lastReply\":${undef},\"lastSlackReply\":${undef},\"runStartedAt\":100,\"turnBaseline\":\"base\",\"closedTurn\":${undef},\"turnCompletion\":${undef},\"turnRetry\":${undef}},\"advance\":\"running\",\"fallbackPatch\":{\"phase\":\"running\"},\"hasTurn\":true,\"turnID\":\"t1\",\"turnPatch\":{\"state\":\"running\",\"startedAt\":50,\"sessionID\":\"ses1\"},\"job\":{\"kind\":\"turn:observe\",\"delayMs\":2000,\"payload\":{\"sessionID\":\"ses1\",\"reservationID\":\"r1\",\"reservationDate\":\"2026-11-14\",\"reason\":\"turn-started\"}}}"
+    assert cat_out("startPlan", "{\"current\":${current},\"turnBaseline\":\"base\",\"dispatchedAt\":100}") == expected
+    let current_null_start = r#"{"turnID":"t1","runStartedAt":null,"budgetReservation":{"dispatched":true}}"#
+    assert cat_out("startPlan", "{\"current\":${current_null_start},\"dispatchedAt\":100}") ==
+        "{\"patch\":{\"lastReply\":${undef},\"lastSlackReply\":${undef},\"runStartedAt\":100,\"turnBaseline\":${undef},\"closedTurn\":${undef},\"turnCompletion\":${undef},\"turnRetry\":${undef}},\"advance\":\"running\",\"fallbackPatch\":{\"phase\":\"running\"},\"hasTurn\":true,\"turnID\":\"t1\",\"turnPatch\":{\"state\":\"running\",\"startedAt\":100},\"job\":{\"kind\":\"turn:observe\",\"delayMs\":2000,\"payload\":{\"sessionID\":${undef},\"reservationID\":${undef},\"reservationDate\":${undef},\"reason\":\"turn-started\"}}}"
+    let no_turn = r#"{"sessionID":"ses1"}"#
+    assert cat_out("startPlan", "{\"current\":${no_turn},\"dispatchedAt\":5}") ==
+        "{\"patch\":{\"lastReply\":${undef},\"lastSlackReply\":${undef},\"runStartedAt\":5,\"turnBaseline\":${undef},\"closedTurn\":${undef},\"turnCompletion\":${undef},\"turnRetry\":${undef}},\"advance\":\"running\",\"fallbackPatch\":{\"phase\":\"running\"},\"hasTurn\":false,\"job\":{\"kind\":\"turn:observe\",\"delayMs\":2000,\"payload\":{\"sessionID\":\"ses1\",\"reservationID\":${undef},\"reservationDate\":${undef},\"reason\":\"turn-started\"}}}"
+    let started_state = r#"{"sessionID":"ses1","budgetReservation":{"reservationID":"r1"}}"#
+    assert cat_out("turnStarted", "{\"state\":${started_state}}") ==
+        r#"{"event":"turn.started","sessionID":"ses1","turnID":"r1","result":"started","reasonCode":"dispatch_accepted"}"#
+    assert cat_out("turnStarted", r#"{"state":{}}"#) ==
+        "{\"event\":\"turn.started\",\"sessionID\":${undef},\"turnID\":${undef},\"result\":\"started\",\"reasonCode\":\"dispatch_accepted\"}"
+}

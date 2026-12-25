@@ -19,7 +19,7 @@ import type { ConversationEvent } from "../events"
 import type { ConversationUsage } from "./usage"
 import type { ConversationCheckpoints } from "./checkpoints"
 import type { ConversationControlPlane } from "./control-plane"
-import { mutateConversation, type ConversationTransactionStorage } from "./mutation"
+import { errorMessage, mutateConversation, type ConversationTransactionStorage } from "./mutation"
 import type { AdmissionJobs } from "./admissions"
 import type { HarnessSettings } from "../settings"
 import { answerHint, describeForm, formButtons, type Form } from "../slack-forms"
@@ -789,7 +789,3 @@ function stalledSettlement(state: ConversationState): boolean {
   return Date.now() - started > STALLED_SETTLEMENT_MS
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try { return JSON.stringify(error) } catch { return String(error) }
-}

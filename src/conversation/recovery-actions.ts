@@ -1,4 +1,5 @@
 import { backend } from "../blood/backend"
+import { errorMessage } from "./mutation"
 import { ConversationStore, type BudgetReservation, type ConversationState } from "../state"
 import type { ConversationUsage } from "./usage"
 import { classifyRecovery, recoveryQueueSummary, recoverySnapshotID, type RecoveryAuthority, type RecoverySchedulerEvidence } from "../recovery"
@@ -58,15 +59,6 @@ export function orphanFreeState(state: ConversationState): Pick<ConversationStat
       permissionNotifications: state.permissionNotifications,
     },
   })
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
-  }
 }
 
 /** Recovery status and operator actions for one conversation. */

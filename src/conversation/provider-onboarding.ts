@@ -1,4 +1,5 @@
 import { hasConnectedProvider } from "../onboarding"
+import { errorMessage } from "./mutation"
 import { makeClient, portFetch } from "../opencode"
 import { ConversationStore } from "../state"
 import type { ConversationRuntime } from "./runtime"
@@ -12,11 +13,6 @@ export interface ConversationProviderOnboardingOptions {
   access: Pick<ConversationRuntimeAccess, "useReady" | "useWarm">
   withClient<T>(operation: (client: OpenCodeClient) => Promise<T>, recoverOnRejection?: boolean): Promise<T>
   store: ConversationStore
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try { return JSON.stringify(error) } catch { return String(error) }
 }
 
 /** Owns provider diagnostics, credentials exposure, and onboarding proxy requests. */

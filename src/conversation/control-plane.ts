@@ -1,4 +1,5 @@
 import { isFormAlreadySettledError, isFormInvalidAnswerError, isFormNotFoundError, isPermissionNotFoundError } from "@opencode/client"
+import { errorMessage } from "./mutation"
 import type { makeClient } from "../opencode"
 import { traceId } from "../telemetry"
 import { ConversationStore, type ConversationState } from "../state"
@@ -459,11 +460,3 @@ export class ConversationControlPlane {
   }
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
-  }
-}
