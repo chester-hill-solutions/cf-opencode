@@ -1,0 +1,332 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/workspace_source_checkpoint.blood.
+
+priv fn wsct_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { workspace_source_checkpoint_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "errorLabel" { source_checkpoint_error_label_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "record" { source_restore_failure_record_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parseFailure" { parse_source_restore_failure_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "shortCommit" { short_commit_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "detail" { source_restore_failure_detail_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "message" { source_restore_failure_message_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "display" { source_restore_failure_display_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parseRestore" { parse_source_restore_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checkpointDisplay" { checkpoint_failure_display_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wsct_bool(kind: str, input: str) -> bool {
+    let out: [u8; 1] = [0; 1]
+    let n: i32 = if kind == "isRestoreFailure" { source_restore_is_failure_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "isCheckpointError" { source_checkpoint_is_error_abi(std.bytes.of_str(input), mut out) }
+    else { return false }
+    n == 1
+}
+
+priv fn wsct_undefined_json() -> str {
+    "{\"__aboiteauUndefined__\":true}"
+}
+
+priv fn wsct_invalid_restore(input: str) -> bool {
+    wsct_out("parseRestore", input) ==
+        "{\"ok\":false,\"error\":\"Invalid source restore result.\",\"result\":null}"
+}
+
+test "workspace source checkpoint constants table" {
+    let expected = r#"{"sourceCheckpointPath":"/workspace/review/source-checkpoint","sourceRestorePath":"/workspace/review/source-restore","patchLimit":4195328,"recoveryTerm":"Source recovery","restoreFailureVersion":1,"restoreFailures":["unavailable","conflict","head_mismatch"],"restoreFailureLabels":{"unavailable":"The source checkpoint or reconciliation is unavailable.","conflict":"The restored workspace conflicts with the source checkpoint.","head_mismatch":"The restored checkout is not at the source checkpoint commit."},"restoreFailureNextSteps":{"unavailable":"Retry the recovery; if it keeps failing, download the source checkpoint and recover the workspace manually.","conflict":"Resolve the workspace conflict manually and retry, or start a new conversation.","head_mismatch":"Reset the checkout to the expected commit, or start a new conversation."},"restoreFailureCodes":["network","timeout","invalid_proof","tree_mismatch","checkpoint_invalid","checkpoint_missing","checkpoint_unavailable","checkpoint_corrupt"],"restoreFailureCodeLabels":{"network":"The runtime could not be reached.","timeout":"The runtime did not answer in time.","invalid_proof":"The runtime returned an unreadable reconciliation result.","tree_mismatch":"The checkout tree does not match the source checkpoint.","checkpoint_invalid":"The saved source checkpoint is invalid.","checkpoint_missing":"The saved source checkpoint is missing.","checkpoint_unavailable":"The saved source checkpoint could not be read.","checkpoint_corrupt":"The saved source checkpoint failed verification."},"checkpointErrors":["source_checkpoint_missing","source_checkpoint_changed","source_checkpoint_corrupt","source_checkpoint_unavailable"],"checkpointErrorLabels":{"source_checkpoint_missing":"The saved source checkpoint is missing. Capture a new checkpoint or start a new conversation.","source_checkpoint_changed":"The saved source checkpoint changed. Refresh Work and download it again.","source_checkpoint_corrupt":"The saved source checkpoint failed verification. Capture a new checkpoint or start a new conversation.","source_checkpoint_unavailable":"The saved source checkpoint could not be read. Retry; if it keeps failing, start a new conversation."},"restoreSkipReasons":["head_mismatch"],"restoreSkipCodes":["tree_mismatch"],"checkpointFailurePhases":["source","prepare","workspace","state","publish"],"checkpointFailureReasons":["timeout","unavailable","size_limit"],"checkpointPhaseLabels":{"source":"Source capture","prepare":"Workspace preparation","workspace":"Workspace capture","state":"Conversation state","publish":"Publication"},"checkpointReasonLabels":{"timeout":"timed out","unavailable":"unavailable","size_limit":"exceeded the size limit"}}"#
+    assert wsct_out("constants", "{}") == expected
+}
+
+test "source restore failure and checkpoint error vocabularies" {
+    assert wsct_bool("isRestoreFailure", r#""unavailable""#)
+    assert wsct_bool("isRestoreFailure", r#""conflict""#)
+    assert wsct_bool("isRestoreFailure", r#""head_mismatch""#)
+    assert !wsct_bool("isRestoreFailure", r#""checkpoint_missing""#)
+    assert !wsct_bool("isRestoreFailure", r#""""#)
+    assert !wsct_bool("isRestoreFailure", "null")
+    assert !wsct_bool("isRestoreFailure", "1")
+    assert !wsct_bool("isRestoreFailure", r#"["conflict"]"#)
+
+    assert wsct_bool("isCheckpointError", r#""source_checkpoint_missing""#)
+    assert wsct_bool("isCheckpointError", r#""source_checkpoint_changed""#)
+    assert wsct_bool("isCheckpointError", r#""source_checkpoint_corrupt""#)
+    assert wsct_bool("isCheckpointError", r#""source_checkpoint_unavailable""#)
+    assert !wsct_bool("isCheckpointError", r#""conflict""#)
+    assert !wsct_bool("isCheckpointError", r#""raw_enum""#)
+    assert !wsct_bool("isCheckpointError", "503")
+    assert !wsct_bool("isCheckpointError", "null")
+
+    assert wsct_out("errorLabel", r#""source_checkpoint_missing""#) ==
+        std.json.encode<str>("The saved source checkpoint is missing. Capture a new checkpoint or start a new conversation.")
+    assert wsct_out("errorLabel", r#""source_checkpoint_changed""#) ==
+        std.json.encode<str>("The saved source checkpoint changed. Refresh Work and download it again.")
+    assert wsct_out("errorLabel", r#""source_checkpoint_corrupt""#) ==
+        std.json.encode<str>("The saved source checkpoint failed verification. Capture a new checkpoint or start a new conversation.")
+    assert wsct_out("errorLabel", r#""source_checkpoint_unavailable""#) ==
+        std.json.encode<str>("The saved source checkpoint could not be read. Retry; if it keeps failing, start a new conversation.")
+    assert wsct_out("errorLabel", r#""raw_enum""#) == wsct_undefined_json()
+    assert wsct_out("errorLabel", "503") == wsct_undefined_json()
+    assert wsct_out("errorLabel", "null") == wsct_undefined_json()
+}
+
+test "parse source restore failure accepts legacy and bounded records" {
+    assert wsct_out("parseFailure", r#""conflict""#) ==
+        r#"{"schemaVersion":1,"reason":"conflict","at":0}"#
+    assert wsct_out("parseFailure", r#""unavailable""#) ==
+        r#"{"schemaVersion":1,"reason":"unavailable","at":0}"#
+    assert wsct_out("parseFailure", r#""head_mismatch""#) ==
+        r#"{"schemaVersion":1,"reason":"head_mismatch","at":0}"#
+
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b40 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let ordered = "{\"schemaVersion\":1,\"reason\":\"head_mismatch\",\"at\":5,\"code\":409,\"base\":\"${a40}\",\"head\":\"${b40}\"}"
+    let shuffled = "{\"head\":\"${b40}\",\"base\":\"${a40}\",\"reason\":\"head_mismatch\",\"code\":409,\"at\":5,\"schemaVersion\":1,\"extra\":true}"
+    assert wsct_out("parseFailure", ordered) == ordered
+    assert wsct_out("parseFailure", shuffled) == ordered
+
+    let upper64 = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let record = "{\"schemaVersion\":1,\"reason\":\"conflict\",\"at\":9007199254740991,\"code\":\"checkpoint_corrupt\",\"base\":\"${upper64}\",\"head\":\"${upper64}\"}"
+    assert wsct_out("parseFailure", record) == record
+    assert wsct_out("parseFailure", r#"{"schemaVersion":1,"reason":"unavailable","at":0,"code":100}"#) ==
+        r#"{"schemaVersion":1,"reason":"unavailable","at":0,"code":100}"#
+    assert wsct_out("parseFailure", r#"{"schemaVersion":1,"reason":"unavailable","at":0,"code":599}"#) ==
+        r#"{"schemaVersion":1,"reason":"unavailable","at":0,"code":599}"#
+    assert wsct_out("parseFailure", r#"{"schemaVersion":1,"reason":"unavailable","at":1,"extra":{"ignored":true}}"#) ==
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1}"#
+    assert wsct_out("parseFailure", r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":null}"#) ==
+        wsct_undefined_json()
+}
+
+test "parse source restore failure rejects malformed header and detail" {
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a39 = "a".repeat(39)
+    let g40 = "g".repeat(40)
+    for invalid in [
+        "null", "true", "1", r#""gone""#, r#""""#, "[]", "{}",
+        r#"{"schemaVersion":2,"reason":"unavailable","at":1}"#,
+        r#"{"schemaVersion":"1","reason":"unavailable","at":1}"#,
+        r#"{"schemaVersion":1,"reason":"gone","at":1}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":-1}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1.5}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":9007199254740992}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":"1"}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable"}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":99}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":600}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":409.5}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":"raw_enum"}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":false}"#,
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"base":"nope"}"#,
+        "{\"schemaVersion\":1,\"reason\":\"unavailable\",\"at\":1,\"base\":\"${a39}\"}",
+        "{\"schemaVersion\":1,\"reason\":\"unavailable\",\"at\":1,\"base\":\"${g40}\"}",
+        r#"{"schemaVersion":1,"reason":"unavailable","at":1,"head":5}"#,
+        "{\"schemaVersion\":1,\"reason\":\"unavailable\",\"at\":1,\"head\":\"${a40}x\"}",
+    ] {
+        assert wsct_out("parseFailure", invalid) == wsct_undefined_json()
+    }
+}
+
+test "source restore failure record preserves detail order and schema" {
+    assert wsct_out("record", r#"{"reason":"conflict","detail":{},"at":7}"#) ==
+        r#"{"schemaVersion":1,"reason":"conflict","at":7}"#
+    assert wsct_out("record", r#"{"reason":"head_mismatch","detail":{"base":"a","head":"b","code":409},"at":0}"#) ==
+        r#"{"schemaVersion":1,"reason":"head_mismatch","at":0,"base":"a","head":"b","code":409}"#
+    assert wsct_out("record", r#"{"reason":"unavailable","detail":{"code":"checkpoint_missing"},"at":12}"#) ==
+        r#"{"schemaVersion":1,"reason":"unavailable","at":12,"code":"checkpoint_missing"}"#
+    assert wsct_out("record", r#"{"reason":"conflict","at":3}"#) ==
+        r#"{"schemaVersion":1,"reason":"conflict","at":3}"#
+}
+
+test "short commit validates case-insensitive 40 and 64 hex IDs" {
+    let a39 = "a".repeat(39)
+    let a65 = "a".repeat(65)
+    let g40 = "g".repeat(40)
+    let a40 = "abcdef0123456789abcdef0123456789abcdef01"
+    let a64 = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789"
+    assert wsct_out("shortCommit", "\"${a40}\"") == std.json.encode<str>("abcdef0")
+    assert wsct_out("shortCommit", "\"${a64}\"") == std.json.encode<str>("ABCDEF0")
+    assert wsct_out("shortCommit", "\"${a39}\"") == wsct_undefined_json()
+    assert wsct_out("shortCommit", "\"${a65}\"") == wsct_undefined_json()
+    assert wsct_out("shortCommit", "\"${g40}\"") == wsct_undefined_json()
+    assert wsct_out("shortCommit", r#""""#) == wsct_undefined_json()
+    assert wsct_out("shortCommit", "null") == wsct_undefined_json()
+    assert wsct_out("shortCommit", "123") == wsct_undefined_json()
+}
+
+test "source restore failure detail precedence and commit comparisons" {
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b40 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let a7 = "a".repeat(7)
+    let b33 = "b".repeat(33)
+    let a41 = "${a7}${b33}"
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":503}"#) ==
+        std.json.encode<str>("The runtime answered HTTP 503.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"network"}"#) ==
+        std.json.encode<str>("The runtime could not be reached.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"timeout"}"#) ==
+        std.json.encode<str>("The runtime did not answer in time.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"invalid_proof"}"#) ==
+        std.json.encode<str>("The runtime returned an unreadable reconciliation result.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"tree_mismatch"}"#) ==
+        std.json.encode<str>("The checkout tree does not match the source checkpoint.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"checkpoint_invalid"}"#) ==
+        std.json.encode<str>("The saved source checkpoint is invalid.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"checkpoint_missing"}"#) ==
+        std.json.encode<str>("The saved source checkpoint is missing.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"checkpoint_unavailable"}"#) ==
+        std.json.encode<str>("The saved source checkpoint could not be read.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"checkpoint_corrupt"}"#) ==
+        std.json.encode<str>("The saved source checkpoint failed verification.")
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":"unknown"}"#) == wsct_undefined_json()
+    assert wsct_out("detail", r#"{"reason":"unavailable","code":""}"#) == wsct_undefined_json()
+    assert wsct_out("detail", r#"{"reason":"unavailable"}"#) == wsct_undefined_json()
+
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"code\":409,\"base\":\"${a40}\",\"head\":\"${b40}\"}") ==
+        std.json.encode<str>("Expected commit aaaaaaa; the checkout is at bbbbbbb.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"base\":\"${a40}\",\"head\":\"${a40}\"}") ==
+        std.json.encode<str>("The checkout is at aaaaaaa.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"code\":409,\"base\":\"${a40}\",\"head\":\"${a40}\"}") ==
+        std.json.encode<str>("The checkout is at aaaaaaa. The runtime answered HTTP 409.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"code\":\"tree_mismatch\",\"base\":\"${a40}\",\"head\":\"${a40}\"}") ==
+        std.json.encode<str>("The checkout is at aaaaaaa. The checkout tree does not match the source checkpoint.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"code\":409,\"base\":\"${a40}\",\"head\":\"${a41}\"}") ==
+        std.json.encode<str>("The checkout is at aaaaaaa. The runtime answered HTTP 409.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"code\":500,\"base\":\"${a40}\"}") ==
+        std.json.encode<str>("The runtime answered HTTP 500.")
+    assert wsct_out("detail", "{\"reason\":\"head_mismatch\",\"base\":\"${a40}\"}") == wsct_undefined_json()
+    assert wsct_out("detail", "{\"reason\":\"conflict\",\"code\":\"checkpoint_missing\",\"base\":\"${a40}\",\"head\":\"${b40}\"}") ==
+        std.json.encode<str>("The saved source checkpoint is missing.")
+    assert wsct_out("detail", "null") == wsct_undefined_json()
+}
+
+test "source restore failure message and display projections" {
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b40 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert wsct_out("message", "null") == std.json.encode<str>("Source recovery is blocked.")
+    assert wsct_out("message", r#"{"schemaVersion":2,"reason":"conflict","at":1}"#) ==
+        std.json.encode<str>("Source recovery is blocked.")
+    assert wsct_out("message", r#""conflict""#) ==
+        std.json.encode<str>("Source recovery is blocked. The restored workspace conflicts with the source checkpoint. Resolve the workspace conflict manually and retry, or start a new conversation.")
+    assert wsct_out("message", r#"{"schemaVersion":1,"reason":"unavailable","at":1}"#) ==
+        std.json.encode<str>("Source recovery is blocked. The source checkpoint or reconciliation is unavailable. Retry the recovery; if it keeps failing, download the source checkpoint and recover the workspace manually.")
+    assert wsct_out("message", r#"{"schemaVersion":1,"reason":"head_mismatch","at":1}"#) ==
+        std.json.encode<str>("Source recovery is blocked. The restored checkout is not at the source checkpoint commit. Reset the checkout to the expected commit, or start a new conversation.")
+    assert wsct_out("message", r#"{"schemaVersion":1,"reason":"unavailable","at":1,"code":503}"#) ==
+        std.json.encode<str>("Source recovery is blocked. The source checkpoint or reconciliation is unavailable. Retry the recovery; if it keeps failing, download the source checkpoint and recover the workspace manually. The runtime answered HTTP 503.")
+    assert wsct_out("message", "{\"schemaVersion\":1,\"reason\":\"head_mismatch\",\"at\":1,\"code\":409,\"base\":\"${a40}\",\"head\":\"${b40}\"}") ==
+        std.json.encode<str>("Source recovery is blocked. The restored checkout is not at the source checkpoint commit. Reset the checkout to the expected commit, or start a new conversation. Expected commit aaaaaaa; the checkout is at bbbbbbb.")
+    assert wsct_out("message", "{\"schemaVersion\":1,\"reason\":\"head_mismatch\",\"at\":1,\"code\":409,\"base\":\"${a40}\",\"head\":\"${a40}\"}") ==
+        std.json.encode<str>("Source recovery is blocked. The restored checkout is not at the source checkpoint commit. Reset the checkout to the expected commit, or start a new conversation. The checkout is at aaaaaaa. The runtime answered HTTP 409.")
+
+    assert wsct_out("display", "null") == "null"
+    assert wsct_out("display", r#""gone""#) == "null"
+    assert wsct_out("display", r#""conflict""#) ==
+        r#"{"label":"The restored workspace conflicts with the source checkpoint.","nextStep":"Resolve the workspace conflict manually and retry, or start a new conversation.","at":0}"#
+    assert wsct_out("display", r#"{"schemaVersion":1,"reason":"unavailable","at":9,"code":503}"#) ==
+        r#"{"label":"The source checkpoint or reconciliation is unavailable.","nextStep":"Retry the recovery; if it keeps failing, download the source checkpoint and recover the workspace manually.","detail":"The runtime answered HTTP 503.","at":9}"#
+    assert wsct_out("display", "{\"schemaVersion\":1,\"reason\":\"head_mismatch\",\"at\":5,\"code\":409,\"base\":\"${a40}\",\"head\":\"${b40}\"}") ==
+        "{\"label\":\"The restored checkout is not at the source checkpoint commit.\",\"nextStep\":\"Reset the checkout to the expected commit, or start a new conversation.\",\"detail\":\"Expected commit aaaaaaa; the checkout is at bbbbbbb.\",\"at\":5,\"base\":\"${a40}\",\"head\":\"${b40}\"}"
+    let same = "{\"schemaVersion\":1,\"reason\":\"head_mismatch\",\"at\":0,\"base\":\"${a40}\",\"head\":\"${a40}\"}"
+    assert wsct_out("display", same) ==
+        "{\"label\":\"The restored checkout is not at the source checkpoint commit.\",\"nextStep\":\"Reset the checkout to the expected commit, or start a new conversation.\",\"detail\":\"The checkout is at aaaaaaa.\",\"at\":0,\"base\":\"${a40}\",\"head\":\"${a40}\"}"
+}
+
+test "parse source restore accepts only documented proof shapes" {
+    let counts = r#""created":0,"updated":1,"removed":2,"unchanged":3"#
+    assert wsct_out("parseRestore", "{\"status\":\"reconciled\",${counts},\"extra\":true}") ==
+        r#"{"ok":true,"error":"","result":{"status":"reconciled","created":0,"updated":1,"removed":2,"unchanged":3}}"#
+    assert wsct_out("parseRestore", r#"{"status":"reconciled","created":9007199254740991,"updated":0,"removed":0,"unchanged":0}"#) ==
+        r#"{"ok":true,"error":"","result":{"status":"reconciled","created":9007199254740991,"updated":0,"removed":0,"unchanged":0}}"#
+    assert wsct_out("parseRestore", "{\"status\":\"skipped\",\"reason\":\"head_mismatch\",${counts}}") ==
+        r#"{"ok":true,"error":"","result":{"status":"skipped","reason":"head_mismatch","created":0,"updated":1,"removed":2,"unchanged":3}}"#
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b40 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert wsct_out("parseRestore", "{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"base\":\"${a40}\",\"head\":\"${b40}\",\"code\":\"tree_mismatch\",${counts},\"extra\":1}") ==
+        "{\"ok\":true,\"error\":\"\",\"result\":{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"created\":0,\"updated\":1,\"removed\":2,\"unchanged\":3,\"base\":\"${a40}\",\"head\":\"${b40}\",\"code\":\"tree_mismatch\"}}"
+    let upper64 = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    assert wsct_out("parseRestore", "{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"base\":\"${upper64}\",\"code\":\"tree_mismatch\",\"created\":0,\"updated\":0,\"removed\":0,\"unchanged\":99}") ==
+        "{\"ok\":true,\"error\":\"\",\"result\":{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"created\":0,\"updated\":0,\"removed\":0,\"unchanged\":99,\"base\":\"${upper64}\",\"code\":\"tree_mismatch\"}}"
+}
+
+test "parse source restore rejects malformed, unbounded and stray fields" {
+    let a40 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a39 = "a".repeat(39)
+    let g40 = "g".repeat(40)
+    let counts = r#""created":0,"updated":0,"removed":0,"unchanged":1"#
+    assert wsct_invalid_restore("null")
+    assert wsct_invalid_restore("[]")
+    assert wsct_invalid_restore(r#""reconciled""#)
+    assert wsct_invalid_restore("1")
+    assert wsct_invalid_restore("true")
+    assert wsct_invalid_restore("{}")
+    assert wsct_invalid_restore(r#"{"status":"reconciled"}"#)
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"reason\":\"head_mismatch\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"reason\":null,${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"base\":\"${a40}\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"head\":\"${a40}\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"code\":\"tree_mismatch\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"reconciled\",\"code\":null,${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"other\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",${counts}}")
+    assert wsct_invalid_restore("{\"reason\":\"head_mismatch\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"code\":\"other\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"code\":1,${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"code\":null,${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"base\":\"nope\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"base\":\"${a39}\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"head\":\"${g40}\",${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"base\":null,${counts}}")
+    assert wsct_invalid_restore("{\"status\":\"skipped\",\"reason\":\"head_mismatch\",\"head\":5,${counts}}")
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":-1,"updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":1.5,"updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":9007199254740992,"updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":"0","updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":null,"updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":true,"updated":0,"removed":0,"unchanged":0}"#)
+    assert wsct_invalid_restore(r#"{"status":"skipped","reason":"head_mismatch","created":0,"updated":0,"removed":0}"#)
+}
+
+test "checkpoint failure display labels and undefined markers" {
+    assert wsct_out("checkpointDisplay", "null") == "null"
+    assert wsct_out("checkpointDisplay", "false") == "null"
+    assert wsct_out("checkpointDisplay", "0") == "null"
+    assert wsct_out("checkpointDisplay", r#""""#) == "null"
+    assert wsct_out("checkpointDisplay", r#"{"phase":"source","reason":"timeout","at":0}"#) ==
+        r#"{"phase":"Source capture","reason":"timed out","at":0}"#
+    assert wsct_out("checkpointDisplay", r#"{"phase":"prepare","reason":"unavailable","at":7}"#) ==
+        r#"{"phase":"Workspace preparation","reason":"unavailable","at":7}"#
+    assert wsct_out("checkpointDisplay", r#"{"phase":"workspace","reason":"size_limit","at":8}"#) ==
+        r#"{"phase":"Workspace capture","reason":"exceeded the size limit","at":8}"#
+    assert wsct_out("checkpointDisplay", r#"{"phase":"state","reason":"timeout","at":9}"#) ==
+        r#"{"phase":"Conversation state","reason":"timed out","at":9}"#
+    assert wsct_out("checkpointDisplay", r#"{"phase":"publish","reason":"timeout","at":10}"#) ==
+        r#"{"phase":"Publication","reason":"timed out","at":10}"#
+    let markers = r#"{"phase":{"__aboiteauUndefined__":true},"reason":{"__aboiteauUndefined__":true},"at":{"__aboiteauUndefined__":true}}"#
+    assert wsct_out("checkpointDisplay", "{}") == markers
+    assert wsct_out("checkpointDisplay", r#"{"phase":"other","reason":"other","at":null}"#) ==
+        r#"{"phase":{"__aboiteauUndefined__":true},"reason":{"__aboiteauUndefined__":true},"at":null}"#
+    assert wsct_out("checkpointDisplay", r#""truthy""#) == markers
+    assert wsct_out("checkpointDisplay", r#"{"phase":"source","reason":"timeout","at":"later"}"#) ==
+        r#"{"phase":"Source capture","reason":"timed out","at":"later"}"#
+}
+
+test "workspace source checkpoint ABI refuses malformed JSON" {
+    let out: [u8; 64] = [0; 64]
+    assert parse_source_restore_failure_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_checkpoint_error_label_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_restore_failure_detail_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_restore_failure_message_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_restore_failure_display_abi(std.bytes.of_str("{"), mut out) == -2
+    assert short_commit_abi(std.bytes.of_str("{"), mut out) == -2
+    assert parse_source_restore_abi(std.bytes.of_str("{"), mut out) == -2
+    assert checkpoint_failure_display_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_restore_failure_record_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_restore_is_failure_abi(std.bytes.of_str("{"), mut out) == -2
+    assert source_checkpoint_is_error_abi(std.bytes.of_str("{"), mut out) == -2
+    let tiny: [u8; 1] = [0; 1]
+    assert parse_source_restore_failure_abi(std.bytes.of_str(r#""conflict""#), mut tiny) == -1
+}
