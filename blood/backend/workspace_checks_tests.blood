@@ -1,0 +1,408 @@
+namespace aboiteau.backend
+
+priv fn wct_test_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { workspace_checks_constants_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "keys" { workspace_checks_keys_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "parse_owner" { workspace_checks_parse_owner_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owner_lookup_gate" { workspace_checks_owner_lookup_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "binding_decision" { workspace_checks_binding_decision_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "assert_binding" { workspace_checks_assert_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "binding_conflict" { workspace_checks_binding_conflict_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "public_request" { workspace_checks_public_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "freshness_status" { workspace_checks_freshness_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "embedded_freshness_status" { workspace_checks_embedded_freshness_status_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "freshness_body" { workspace_checks_freshness_body_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "read_start" { workspace_checks_read_start_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "read_chunk" { workspace_checks_read_chunk_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "upload_descriptor" { workspace_checks_upload_descriptor_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stored_source_metadata" { workspace_checks_stored_source_metadata_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stored_stream_length" { workspace_checks_stored_stream_length_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stream_accept" { workspace_checks_stream_accept_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "source_metadata" { workspace_checks_source_metadata_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stream_setup_input" { workspace_checks_stream_setup_input_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offline_source_gate" { workspace_checks_offline_source_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offline_symlink_gate" { workspace_checks_offline_symlink_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "offline_result_gate" { workspace_checks_offline_result_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "source_available_gate" { workspace_checks_source_available_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "head_source_gate" { workspace_checks_head_source_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "recover_upload_gate" { workspace_checks_recover_upload_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "project_setup_gate" { workspace_checks_project_setup_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "project_setup_binding" { workspace_checks_project_setup_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "embedded_owner_gate" { workspace_checks_embedded_owner_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reuse_gate" { workspace_checks_reuse_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owner_head_gate" { workspace_checks_owner_head_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "embedded_head_gate" { workspace_checks_embedded_head_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "head_shape" { workspace_checks_head_shape_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "verified_snapshot_gate" { workspace_checks_verified_snapshot_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "head_fence" { workspace_checks_head_fence_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requested_intent" { workspace_checks_requested_intent_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "export_update" { workspace_checks_export_update_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "match_source_gate" { workspace_checks_match_source_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "persist_intent_gate" { workspace_checks_persist_intent_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "intent_limit" { workspace_checks_intent_limit_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "list_gate" { workspace_checks_list_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "list_row" { workspace_checks_list_row_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "eligible_binding" { workspace_checks_eligible_binding_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "busy_gate" { workspace_checks_busy_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "create_existing" { workspace_checks_create_existing_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "create_reply" { workspace_checks_create_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "snapshot_refusal" { workspace_checks_snapshot_refusal_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "crypto_key_gate" { workspace_checks_crypto_key_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "warm_gate" { workspace_checks_warm_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "get_action" { workspace_checks_get_action_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "source_retained" { workspace_checks_source_retained_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { workspace_checks_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "error_reply" { workspace_checks_error_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "review_warm_gate" { workspace_checks_review_warm_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "review_evidence" { workspace_checks_review_evidence_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "review_payload" { workspace_checks_review_payload_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wct_test_match(input: str) -> bool {
+    let out: [u8; 1] = [0; 1]
+    workspace_checks_turn_owner_matches_abi(std.bytes.of_str(input), mut out) == 1
+}
+
+priv fn wct_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wct_other() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn wct_commit() -> str { "a".repeat(40) }
+priv fn wct_tree() -> str { "b".repeat(40) }
+priv fn wct_digest() -> str { "c".repeat(64) }
+priv fn wct_image() -> str { "sha256:${"1".repeat(64)}" }
+priv fn wct_binding() -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${wct_id()}\",\"status\":\"bound\",\"baseCommit\":\"${wct_commit()}\"}"
+}
+priv fn wct_binding_id() -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${wct_other()}\",\"status\":\"bound\",\"baseCommit\":\"${wct_commit()}\"}"
+}
+priv fn wct_owner(revision: str) -> str {
+    "{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${revision}\"}"
+}
+priv fn wct_request(target: bool) -> str {
+    let target_text = if target { ",\"target\":\"bound_base\"" } else { "" }
+    "{\"requestID\":\"${wct_id()}\",\"expectedBindingID\":\"${wct_id()}\",\"commitOID\":\"${wct_commit()}\",\"argv\":[\"bun\",\"test\"],\"imageID\":\"${wct_image()}\",\"timeoutMs\":1000${target_text}}"
+}
+priv fn wct_intent(status: str) -> str {
+    let source = if status == "exported" { "{\"treeOID\":\"${wct_tree()}\",\"sourceSHA256\":\"${wct_digest()}\"}" } else { "null" }
+    "{\"requestID\":\"${wct_id()}\",\"expectedBindingID\":\"${wct_id()}\",\"commitOID\":\"${wct_commit()}\",\"argv\":[\"bun\",\"test\"],\"imageID\":\"${wct_image()}\",\"timeoutMs\":1000,\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":${wct_binding()},\"status\":\"${status}\",\"checksNotRun\":true,\"createdAt\":10,\"source\":${source},\"worktreeChanges\":\"unverified\"}"
+}
+priv fn wct_source() -> str {
+    "{\"workspaceRepository\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\",\"snapshotSHA256\":\"${wct_digest()}\"}"
+}
+priv fn wct_state(pending: str, phase: str) -> str {
+    "{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"phase\":\"${phase}\",\"budgetReservation\":{\"reservationID\":\"${wct_other()}\",\"dispatched\":true},\"turns\":[{\"id\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"state\":\"running\",\"reservationID\":\"${wct_other()}\"}],\"pending\":${pending},\"workspaceRepository\":${wct_binding()}}"
+}
+
+test "workspace_checks constants, keys and turn owner matching" {
+    assert wct_test_out("constants", "") ==
+        r#"{"rowPrefix":"workspaceCheck:","ownerPrefix":"workspaceCheckOwner:","maxIntents":10.0,"legacySourceBytes":8388608.0,"sourceTimeoutMs":30000.0,"headTimeoutMs":10000.0,"reviewTimeoutMs":30000.0,"exportTimeoutMs":90000.0,"sourceUnavailableStatus":503.0,"sourceUnavailableCode":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE","sourceTimeoutStatus":503.0,"sourceTimeoutCode":"WORKSPACE_CHECK_SOURCE_TIMEOUT","sizeLimitStatus":413.0,"sizeLimitCode":"WORKSPACE_CHECK_SIZE_LIMIT"}"#
+    assert wct_test_out("keys", "{\"workspaceID\":\"ws1\",\"id\":\"id1\"}") ==
+        r#"{"rowKey":"workspaceCheck:id1","ownerKey":"workspaceCheckOwner:id1","sourceKey":"workspaces/ws1/checks/id1.json"}"#
+    let owner = wct_owner(wct_id())
+    let input = "{\"state\":${wct_state("{}", "running")},\"owner\":${owner},\"binding\":${wct_binding()}}"
+    assert wct_test_match(input)
+    assert !wct_test_match(input.replace("\"phase\":\"running\"", "\"phase\":\"idle\""))
+    assert !wct_test_match(input.replace("\"state\":\"running\"", "\"state\":\"completed\""))
+    assert !wct_test_match(input.replace("\"dispatched\":true", "\"dispatched\":false"))
+    assert !wct_test_match(input.replace("\"reservationID\":\"${wct_other()}\"", "\"reservationID\":\"${wct_id()}\""))
+    assert !wct_test_match(input.replace("\"pending\":{}", "\"pending\":{\"x\":1}"))
+    assert !wct_test_match(input.replace("\"pending\":{}", "\"pending\":{},\"checkpointPending\":true"))
+    assert !wct_test_match(input.replace("\"sessionID\":\"ses_fixture\",\"operationID\"", "\"sessionID\":\"ses_other\",\"operationID\""))
+    assert !wct_test_match(input.replace("\"pending\":{}", "\"pending\":{},\"lifecycleJobsSealed\":true"))
+    let repo_mismatch = input.replace("\"workspaceRepository\":${wct_binding()}", "\"workspaceRepository\":${wct_binding_id()}")
+    assert !wct_test_match(repo_mismatch)
+    let canceled = input.replace("\"reservationID\":\"${wct_other()}\"}", "\"reservationID\":\"${wct_other()}\",\"cancellation\":{\"requested\":true}}" )
+    assert !wct_test_match(canceled)
+    let safe_state = "{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"phase\":\"running\",\"budgetReservation\":{\"reservationID\":\"${wct_other()}\",\"dispatched\":true},\"turns\":[{\"id\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"state\":\"dispatched\",\"reservationID\":\"${wct_other()}\",\"cancellation\":{\"requested\":true}}],\"pending\":{},\"workspaceRepository\":${wct_binding()}}"
+    assert !wct_test_match("{\"state\":${safe_state},\"owner\":${owner},\"binding\":${wct_binding()}}")
+    assert !wct_test_match("{\"state\":null,\"owner\":${owner},\"binding\":${wct_binding()}}")
+}
+
+test "workspace_checks owner validation and binding gates preserve errors" {
+    assert wct_test_out("parse_owner", "{\"value\":${wct_owner(wct_id())}}") ==
+        "{\"ok\":true,\"owner\":{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"ses_fixture\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\"}}"
+    assert wct_test_out("parse_owner", "{\"value\":{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\"}}") == "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("parse_owner", "{\"value\":{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"${"s".repeat(257)}\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\"}}") == "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("parse_owner", "{\"value\":{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"${"s".repeat(256)}\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\"}}") != "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("parse_owner", "{\"value\":{\"turnID\":\"turn_${wct_id()}\",\"sessionID\":\"x\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\",\"extra\":1}}") == "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("parse_owner", "{\"value\":{\"turnID\":\"${wct_id()}\",\"sessionID\":\"x\",\"operationID\":\"${wct_other()}\",\"revisionID\":\"${wct_id()}\"}}") == "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("parse_owner", "{\"value\":null}") == "{\"ok\":false,\"owner\":null}"
+    assert wct_test_out("owner_lookup_gate", "{\"ownerPresent\":true,\"intentPresent\":false}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_STATE_UNAVAILABLE"}"#
+    assert wct_test_out("owner_lookup_gate", "{\"ownerPresent\":false,\"intentPresent\":false}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    let rep = "{\"workspaceRepository\":${wct_binding()}}"
+    assert wct_test_out("binding_decision", "{\"workspaceRepository\":${wct_binding()},\"binding\":${wct_binding()}}") == r#"{"kind":"match"}"#
+    assert wct_test_out("binding_decision", "{\"workspaceRepository\":${wct_binding()},\"binding\":${wct_binding_id()}}") == r#"{"kind":"mismatch"}"#
+    assert wct_test_out("binding_decision", "{\"workspaceRepository\":null,\"binding\":${wct_binding()}}") == r#"{"kind":"invalid"}"#
+    assert wct_test_out("assert_binding", rep) == "{\"ok\":true,\"status\":0,\"code\":\"\",\"binding\":${wct_binding()}}"
+    let expected_ok = "{\"workspaceRepository\":${wct_binding()},\"expectedBinding\":${wct_binding()}}"
+    assert wct_test_out("assert_binding", expected_ok) == "{\"ok\":true,\"status\":0,\"code\":\"\",\"binding\":${wct_binding()}}"
+    let expected_bad = "{\"workspaceRepository\":${wct_binding()},\"expectedBinding\":${wct_binding_id()}}"
+    assert wct_test_out("assert_binding", expected_bad) == r#"{"ok":false,"status":409,"code":"WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT","binding":null}"#
+    assert wct_test_out("assert_binding", "{\"workspaceRepository\":null}") == r#"{"ok":false,"status":409,"code":"WORKSPACE_CHECK_TURN_AUTHORITY_CONFLICT","binding":null}"#
+    assert wct_test_out("binding_conflict", "{\"current\":${wct_binding()},\"selected\":${wct_binding()}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("binding_conflict", "{\"current\":${wct_binding()},\"selected\":${wct_binding_id()}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_BINDING_CONFLICT"}"#
+}
+
+test "workspace_checks public request and freshness projections" {
+    let request = wct_request(false)
+    assert wct_test_out("public_request", "{\"value\":${request}}") == "{\"ok\":true,\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"request\":${request}}"
+    let base = wct_request(true)
+    assert wct_test_out("public_request", "{\"value\":${base}}") == r#"{"ok":false,"kind":"error","status":403,"code":"WORKSPACE_CHECK_BASE_OPERATOR_REQUIRED","request":null}"#
+    assert wct_test_out("public_request", "{\"value\":null}") == r#"{"ok":false,"kind":"invalid","status":0,"code":"","request":null}"#
+    assert wct_test_out("public_request", "{\"value\":{\"requestID\":\"${wct_id()}\"}}") == r#"{"ok":false,"kind":"invalid","status":0,"code":"","request":null}"#
+    let intent = wct_intent("exported")
+    assert wct_test_out("freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"head\":{\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}}") == r#"{"status":"current","observedCommitOID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","observedTreeOID":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+    assert wct_test_out("freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"head\":{\"commit\":\"${"d".repeat(40)}\",\"tree\":\"${wct_tree()}\"}}") == r#"{"status":"stale","observedCommitOID":"dddddddddddddddddddddddddddddddddddddddd","observedTreeOID":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+    let wrong_tree = "{\"intent\":${intent},\"bindingMatches\":true,\"head\":{\"commit\":\"${wct_commit()}\",\"tree\":\"${"d".repeat(40)}\"}}"
+    assert wct_test_out("freshness_status", wrong_tree).contains("\"status\":\"stale\"")
+    assert wct_test_out("freshness_status", "{\"intent\":${intent},\"bindingMatches\":false,\"head\":null}") == r#"{"status":"stale","observedCommitOID":null,"observedTreeOID":null}"#
+    assert wct_test_out("freshness_status", "{\"intent\":${intent},\"bindingMatches\":null,\"head\":null}") == r#"{"status":"unknown","observedCommitOID":null,"observedTreeOID":null}"#
+    assert wct_test_out("freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"head\":{\"commit\":\"${wct_commit()}\"}}").contains("\"status\":\"unknown\"")
+    let owner_rev = wct_other()
+    let head_ok = "{\"revisionID\":\"${owner_rev}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert wct_test_out("embedded_freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"ownerRevision\":\"${owner_rev}\",\"head\":${head_ok}}").contains("\"status\":\"current\"")
+    let head_old = "{\"revisionID\":\"${wct_id()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert wct_test_out("embedded_freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"ownerRevision\":\"${owner_rev}\",\"head\":${head_old}}").contains("\"status\":\"stale\"")
+    assert wct_test_out("embedded_freshness_status", "{\"intent\":${intent},\"bindingMatches\":true,\"ownerRevision\":\"${owner_rev}\",\"head\":null}") == r#"{"status":"unknown","observedCommitOID":null,"observedTreeOID":null}"#
+    assert wct_test_out("embedded_freshness_status", "{\"intent\":${intent},\"bindingMatches\":false,\"ownerRevision\":\"${owner_rev}\",\"head\":null}") == r#"{"status":"stale","observedCommitOID":null,"observedTreeOID":null}"#
+    assert wct_test_out("freshness_body", "{\"intent\":${intent},\"status\":\"current\",\"observedCommitOID\":\"${wct_commit()}\",\"observedTreeOID\":\"${wct_tree()}\"}") ==
+        "{\"requestID\":\"${wct_id()}\",\"expectedBindingID\":\"${wct_id()}\",\"commitOID\":\"${wct_commit()}\",\"observedCommitOID\":\"${wct_commit()}\",\"observedTreeOID\":\"${wct_tree()}\",\"status\":\"current\",\"mode\":\"committed_only\",\"checksNotRun\":true,\"worktreeChanges\":\"unverified\"}"
+    let base_intent = "{\"requestID\":\"${wct_id()}\",\"expectedBindingID\":\"${wct_id()}\",\"commitOID\":\"${wct_commit()}\",\"argv\":[\"bun\"],\"imageID\":\"${wct_image()}\",\"timeoutMs\":1000,\"target\":\"bound_base\",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":${wct_binding()},\"status\":\"requested\",\"checksNotRun\":true,\"createdAt\":10,\"source\":null,\"worktreeChanges\":\"unverified\"}"
+    assert wct_test_out("freshness_body", "{\"intent\":${base_intent},\"status\":\"unknown\",\"observedCommitOID\":null,\"observedTreeOID\":null}").contains("\"target\":\"bound_base\"}")
+}
+
+test "workspace_checks read, upload and stored-source validation" {
+    assert wct_test_out("read_start", "{\"streamPresent\":false}") == r#"{"ok":false,"timeoutMs":0.0,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("read_start", "{\"streamPresent\":true,\"timeoutMs\":10}") == r#"{"ok":true,"timeoutMs":10.0,"status":0.0,"code":""}"#
+    assert wct_test_out("read_start", "{\"streamPresent\":true,\"timeoutMs\":999999}") == r#"{"ok":true,"timeoutMs":30000.0,"status":0.0,"code":""}"#
+    assert wct_test_out("read_chunk", "{\"current\":1024,\"chunkBytes\":0,\"limit\":1024}") == r#"{"size":1024.0,"exceeded":false,"status":0.0,"code":""}"#
+    assert wct_test_out("read_chunk", "{\"current\":1024,\"chunkBytes\":1,\"limit\":1024}") == r#"{"size":1025.0,"exceeded":true,"status":413.0,"code":"WORKSPACE_CHECK_SIZE_LIMIT"}"#
+    let digest = wct_digest()
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"1024\",\"digest\":\"${digest}\"}") == "{\"ok\":true,\"bytes\":1024.0,\"digest\":\"${digest}\",\"status\":0.0,\"code\":\"\"}"
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"0x10\",\"digest\":\"${digest}\"}").contains("\"bytes\":16.0")
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":false,\"bytesHeader\":\"1024\",\"digest\":\"${digest}\"}") == r#"{"ok":false,"bytes":0.0,"digest":"","status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"1024\",\"digest\":\"${"A".repeat(64)}\"}").contains("\"ok\":false")
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"0\",\"digest\":\"${digest}\"}").contains("\"ok\":false")
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"50331649\",\"digest\":\"${digest}\"}").contains("\"ok\":false")
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"bytesHeader\":\"50331648\",\"digest\":\"${digest}\"}").contains("\"ok\":true")
+    assert wct_test_out("upload_descriptor", "{\"bodyPresent\":true,\"digest\":\"${digest}\"}").contains("\"ok\":false")
+    let meta = "{\"encrypted\":\"1\",\"kind\":\"workspace-check-source\",\"requestID\":\"${wct_id()}\",\"requestSHA256\":\"${digest}\"}"
+    assert wct_test_out("stored_source_metadata", "{\"objectSize\":100,\"metadata\":${meta},\"requestID\":\"${wct_id()}\",\"requestSHA256\":\"${digest}\",\"encryptedLimit\":100}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("stored_source_metadata", "{\"objectSize\":101,\"metadata\":${meta},\"requestID\":\"${wct_id()}\",\"requestSHA256\":\"${digest}\",\"encryptedLimit\":100}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("stored_source_metadata", "{\"objectSize\":100,\"metadata\":{\"encrypted\":\"1\"},\"requestID\":\"${wct_id()}\",\"requestSHA256\":\"${digest}\",\"encryptedLimit\":100}").contains("\"ok\":false")
+    assert wct_test_out("stored_source_metadata", "{\"objectSize\":100,\"metadata\":null,\"requestID\":\"${wct_id()}\",\"requestSHA256\":\"${digest}\",\"encryptedLimit\":100}").contains("\"ok\":false")
+    assert wct_test_out("stored_stream_length", "{\"sourceBytes\":\"1\",\"objectSize\":73}") == r#"{"ok":true,"bytes":1.0,"message":""}"#
+    assert wct_test_out("stored_stream_length", "{\"sourceBytes\":\"1048576\",\"objectSize\":1048648}") == r#"{"ok":true,"bytes":1048576.0,"message":""}"#
+    assert wct_test_out("stored_stream_length", "{\"sourceBytes\":\"1048577\",\"objectSize\":1048681}") == r#"{"ok":true,"bytes":1048577.0,"message":""}"#
+    assert wct_test_out("stored_stream_length", "{\"sourceBytes\":\"1\",\"objectSize\":74}") == r#"{"ok":false,"bytes":0.0,"message":"source length mismatch"}"#
+    for bad in ["\"0\"", "\"-1\"", "\"1.5\"", "null", "\"50331649\"", "\"abc\""] {
+        let input = "{\"sourceBytes\":${bad},\"objectSize\":73}"
+        assert wct_test_out("stored_stream_length", input).contains("\"ok\":false")
+    }
+    let intent = wct_intent("exported")
+    let source = wct_source()
+    assert wct_test_out("stream_accept", "{\"intent\":${intent},\"identity\":${source},\"expectedDigest\":\"${digest}\"}") == r#"{"sourceConflict":false,"digestMismatch":false}"#
+    assert wct_test_out("stream_accept", "{\"intent\":${intent},\"identity\":${source},\"expectedDigest\":\"${"d".repeat(64)}\"}") == r#"{"sourceConflict":false,"digestMismatch":true}"#
+    assert wct_test_out("stream_accept", "{\"intent\":${intent},\"identity\":${source},\"expectedDigest\":null}").contains("\"digestMismatch\":true")
+    assert wct_test_out("stream_accept", "{\"intent\":${intent},\"identity\":{\"workspaceRepository\":${wct_binding()},\"commit\":\"${"d".repeat(40)}\",\"tree\":\"${wct_tree()}\",\"snapshotSHA256\":\"${digest}\"},\"expectedDigest\":\"${digest}\"}") == r#"{"sourceConflict":true,"digestMismatch":false}"#
+    assert wct_test_out("source_metadata", "{\"requestID\":\"r\",\"requestSHA256\":\"q\",\"digest\":\"d\",\"extra\":{\"sourceFormat\":\"json-lines-v1\",\"sourceBytes\":\"12\"},\"keyId\":\"k\"}") ==
+        r#"{"sourceFormat":"json-lines-v1","sourceBytes":"12","encrypted":"1","kind":"workspace-check-source","requestID":"r","requestSHA256":"q","sourceSHA256":"d","keyId":"k"}"#
+    assert wct_test_out("source_metadata", "{\"requestID\":\"r\",\"requestSHA256\":\"q\",\"digest\":\"d\",\"extra\":{},\"keyId\":\"\"}") ==
+        r#"{"encrypted":"1","kind":"workspace-check-source","requestID":"r","requestSHA256":"q","sourceSHA256":"d"}"#
+}
+
+test "workspace_checks offline, setup and stream tree gates" {
+    let tree_ok = "{\"files\":[{\"path\":\"package.json\",\"mode\":\"100644\",\"oid\":\"${wct_tree()}\"},{\"path\":\"bun.lock\",\"mode\":\"100644\",\"oid\":\"${wct_commit()}\"}],\"symlinks\":[]}"
+    assert wct_test_out("stream_setup_input", "{\"tree\":${tree_ok},\"path\":\"package.json\",\"expectedOID\":\"${wct_tree()}\"}") == r#"{"ok":true,"message":""}"#
+    assert wct_test_out("stream_setup_input", "{\"tree\":${tree_ok},\"path\":\"package.json\",\"expectedOID\":\"${wct_commit()}\"}") == r#"{"ok":false,"message":"offline setup input object differs"}"#
+    assert wct_test_out("stream_setup_input", "{\"tree\":${tree_ok.replace("\"mode\":\"100644\"", "\"mode\":\"100755\"")},\"path\":\"package.json\",\"expectedOID\":\"${wct_tree()}\"}") == r#"{"ok":false,"message":"offline setup input object differs"}"#
+    assert wct_test_out("stream_setup_input", "{\"tree\":${tree_ok.replace("\"symlinks\":[]", "\"symlinks\":[{\"path\":\"x\",\"target\":\"y\"}]")},\"path\":\"package.json\",\"expectedOID\":\"${wct_tree()}\"}") == r#"{"ok":false,"message":"offline setup input object differs"}"#
+    assert wct_test_out("stream_setup_input", "{\"tree\":null,\"path\":\"package.json\",\"expectedOID\":\"${wct_tree()}\"}") == r#"{"ok":false,"message":"offline setup input object differs"}"#
+    let exported = wct_intent("exported")
+    assert wct_test_out("offline_source_gate", "{\"value\":${exported}}") == r#"{"ok":true,"status":0.0,"code":"","algorithm":"SHA-1"}"#
+    let exported_sha256 = exported.replace(wct_commit(), "a".repeat(64)).replace(wct_tree(), "b".repeat(64))
+    assert wct_test_out("offline_source_gate", "{\"value\":${exported_sha256}}").contains("\"algorithm\":\"SHA-256\"")
+    let requested = wct_intent("requested")
+    assert wct_test_out("offline_source_gate", "{\"value\":${requested}}") == r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND","algorithm":""}"#
+    assert wct_test_out("offline_source_gate", "{\"value\":null}").contains("\"code\":\"WORKSPACE_CHECK_NOT_FOUND\"")
+    assert wct_test_out("offline_symlink_gate", "{\"count\":0}") == r#"{"ok":true,"message":""}"#
+    assert wct_test_out("offline_symlink_gate", "{\"count\":2}") == r#"{"ok":false,"message":"offline setup source contains symlinks"}"#
+    assert wct_test_out("offline_result_gate", "{\"sourcePresent\":true,\"manifestSHA256\":\"${wct_digest()}\",\"lockfileSHA256\":\"${wct_digest()}\"}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    for bad in ["false,\"manifestSHA256\":\"d\",\"lockfileSHA256\":\"d\"", "true,\"manifestSHA256\":null,\"lockfileSHA256\":\"d\"", "true,\"manifestSHA256\":\"\",\"lockfileSHA256\":\"d\""] {
+        let input = "{\"sourcePresent\":${bad}}"
+        assert wct_test_out("offline_result_gate", input) == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    }
+    assert wct_test_out("source_available_gate", "{\"present\":false}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("source_available_gate", "{\"present\":true}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("head_source_gate", "{\"present\":false}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_HEAD_UNAVAILABLE"}"#
+    assert wct_test_out("recover_upload_gate", "{\"acknowledged\":{\"snapshotSHA256\":\"${wct_digest()}\"},\"digest\":\"${wct_digest()}\"}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("recover_upload_gate", "{\"acknowledged\":{\"snapshotSHA256\":\"${"d".repeat(64)}\"},\"digest\":\"${wct_digest()}\"}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("recover_upload_gate", "{\"acknowledged\":null,\"digest\":\"${wct_digest()}\"}").contains("\"ok\":false")
+    let marker_request = "{\"argv\":[\"aboiteau-project-setup-v1\",\"${wct_digest()}\"]}"
+    assert wct_test_out("project_setup_gate", "{\"request\":${marker_request},\"projectPresent\":true}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("project_setup_gate", "{\"request\":${marker_request},\"projectPresent\":false}") == r#"{"ok":false,"status":409.0,"code":"PROJECT_SETUP_REQUIRES_TYPED_INTENT"}"#
+    assert wct_test_out("project_setup_gate", "{\"request\":${wct_request(false)},\"projectPresent\":true}") == r#"{"ok":false,"status":409.0,"code":"PROJECT_SETUP_REQUIRES_TYPED_INTENT"}"#
+    let marker_target = marker_request.replace("\"argv\"", "\"target\":\"bound_base\",\"argv\"")
+    assert wct_test_out("project_setup_gate", "{\"request\":${marker_target},\"projectPresent\":true}") == r#"{"ok":false,"status":409.0,"code":"PROJECT_SETUP_REQUIRES_TYPED_INTENT"}"#
+    assert wct_test_out("project_setup_gate", "{\"request\":${wct_request(false)},\"projectPresent\":false}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    let psb_ok = "{\"binding\":${wct_binding()},\"approvalRepository\":\"https://github.com/example/fixture\",\"intent\":null}"
+    assert wct_test_out("project_setup_binding", psb_ok) == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("project_setup_binding", "{\"binding\":${wct_binding()},\"approvalRepository\":\"https://github.com/example/other\",\"intent\":null}") == r#"{"ok":false,"status":409.0,"code":"PROJECT_SETUP_BINDING_MISMATCH"}"#
+    assert wct_test_out("project_setup_binding", "{\"binding\":${wct_binding()},\"approvalRepository\":\"https://github.com/example/fixture\",\"intent\":${wct_intent("requested")}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("project_setup_binding", "{\"binding\":${wct_binding_id()},\"approvalRepository\":\"https://github.com/example/fixture\",\"intent\":${wct_intent("requested")}}") == r#"{"ok":false,"status":409.0,"code":"PROJECT_SETUP_BINDING_MISMATCH"}"#
+    assert wct_test_out("embedded_owner_gate", "{\"present\":true}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_EMBEDDED_OWNER_CONFLICT"}"#
+    assert wct_test_out("embedded_owner_gate", "{\"present\":false}") == r#"{"ok":true,"status":0.0,"code":""}"#
+}
+
+test "workspace_checks embedded reuse, head and export gates" {
+    let request = wct_request(false)
+    let owner = wct_owner(wct_id())
+    let requested = wct_intent("requested")
+    let valid = "{\"intent\":${requested},\"retainedOwner\":${owner},\"request\":${request},\"owner\":${owner}}"
+    assert wct_test_out("reuse_gate", valid) == r#"{"ok":true,"status":0.0,"code":"","exported":false}"#
+    assert wct_test_out("reuse_gate", valid.replace(requested, wct_intent("exported"))).contains("\"exported\":true")
+    assert wct_test_out("reuse_gate", "{\"intent\":null,\"retainedOwner\":${owner},\"request\":${request},\"owner\":${owner}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT","exported":false}"#
+    assert wct_test_out("reuse_gate", "{\"intent\":${requested},\"retainedOwner\":null,\"request\":${request},\"owner\":${owner}}").contains("\"ok\":false")
+    let other_owner = wct_owner(wct_other())
+    let mismatch = "{\"intent\":${requested},\"retainedOwner\":${owner},\"request\":${request},\"owner\":${other_owner}}"
+    assert wct_test_out("reuse_gate", mismatch).contains("\"ok\":false")
+    let head = "{\"revisionID\":\"${wct_id()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    let exported = wct_intent("exported")
+    assert wct_test_out("owner_head_gate", "{\"head\":${head},\"owner\":${owner},\"intent\":${exported}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("owner_head_gate", "{\"head\":${head.replace(wct_tree(), "d".repeat(40))},\"owner\":${owner},\"intent\":${exported}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT"}"#
+    assert wct_test_out("owner_head_gate", "{\"head\":${head},\"owner\":${owner},\"intent\":${requested}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("owner_head_gate", "{\"head\":${head.replace(wct_id(), wct_other())},\"owner\":${owner},\"intent\":${requested}}").contains("\"ok\":false")
+    assert wct_test_out("embedded_head_gate", "{\"head\":${head},\"owner\":${owner},\"request\":${request}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("embedded_head_gate", "{\"head\":${head},\"owner\":${owner},\"request\":${request.replace(wct_commit(), "d".repeat(40))}}").contains("\"ok\":false")
+    assert wct_test_out("head_shape", "{\"value\":${head}}") == "{\"ok\":true,\"status\":0.0,\"code\":\"\",\"revisionID\":\"${wct_id()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert wct_test_out("head_shape", "{\"value\":{\"revisionID\":\"bad\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_HEAD_UNAVAILABLE","revisionID":"","commit":"","tree":""}"#
+    assert wct_test_out("head_shape", "{\"value\":{\"revisionID\":\"${wct_id()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${"b".repeat(64)}\"}}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_HEAD_UNAVAILABLE","revisionID":"","commit":"","tree":""}"#
+    assert wct_test_out("head_shape", "{\"value\":null}").contains("\"code\":\"WORKSPACE_CHECK_HEAD_UNAVAILABLE\"")
+    let verified = "{\"workspaceRepository\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    let vsg = "{\"verified\":${verified},\"binding\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert wct_test_out("verified_snapshot_gate", vsg) == r#"{"ok":true,"status":0.0,"code":""}"#
+    let verified_bad = "{\"workspaceRepository\":${wct_binding_id()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert wct_test_out("verified_snapshot_gate", "{\"verified\":${verified_bad},\"binding\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT"}"#
+    let verified_tree = "{\"workspaceRepository\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${"d".repeat(40)}\"}"
+    assert wct_test_out("verified_snapshot_gate", "{\"verified\":${verified_tree},\"binding\":${wct_binding()},\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT"}"#
+    assert wct_test_out("head_fence", "{\"left\":${head},\"right\":${head}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("head_fence", "{\"left\":${head},\"right\":${head.replace(wct_id(), wct_other())}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT"}"#
+    let req_intent_input = "{\"request\":${request},\"binding\":${wct_binding()},\"createdAt\":10}"
+    let req_out = wct_test_out("requested_intent", req_intent_input)
+    assert req_out.starts_with("{\"ok\":true,\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"intent\":")
+    assert req_out.contains("\"status\":\"requested\",\"checksNotRun\":true,\"createdAt\":10,\"source\":null,\"worktreeChanges\":\"unverified\"}")
+    assert wct_test_out("requested_intent", "{\"request\":${request},\"binding\":${wct_binding()},\"createdAt\":-1}").contains("\"kind\":\"invalid\"")
+    assert wct_test_out("requested_intent", "{\"request\":${request},\"binding\":${wct_binding()},\"createdAt\":1.5}").contains("\"kind\":\"invalid\"")
+    assert wct_test_out("requested_intent", "{\"request\":${request},\"binding\":${wct_binding_id()},\"createdAt\":10}").contains("\"kind\":\"invalid\"")
+    let source = wct_source()
+    let eu_ok = "{\"current\":${requested},\"intent\":${requested},\"source\":${source}}"
+    let eu_out = wct_test_out("export_update", eu_ok)
+    assert eu_out.starts_with("{\"ok\":true,\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"intent\":")
+    assert eu_out.contains("\"status\":\"exported\"")
+    assert eu_out.contains("\"source\":{\"treeOID\":\"${wct_tree()}\",\"sourceSHA256\":\"${wct_digest()}\"}")
+    let changed_request = requested.replace("[\"bun\",\"test\"]", "[\"bun\",\"other\"]")
+    assert wct_test_out("export_update", "{\"current\":${changed_request},\"intent\":${requested},\"source\":${source}}") == r#"{"ok":false,"kind":"error","status":409,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT","intent":null}"#
+    let other_repo = "{\"repository\":\"https://github.com/example/other\",\"baseBranch\":\"main\",\"workingBranch\":\"codex/task\",\"schemaVersion\":1,\"bindingID\":\"${wct_id()}\",\"status\":\"bound\",\"baseCommit\":\"${wct_commit()}\"}"
+    let changed_binding = requested.replace(wct_binding(), other_repo)
+    assert wct_test_out("export_update", "{\"current\":${changed_binding},\"intent\":${requested},\"source\":${source}}") == r#"{"ok":false,"kind":"error","status":409,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT","intent":null}"#
+    let bad_source = source.replace(wct_commit(), "d".repeat(40))
+    assert wct_test_out("export_update", "{\"current\":${requested},\"intent\":${requested},\"source\":${bad_source}}") == r#"{"ok":false,"kind":"error","status":409,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT","intent":null}"#
+    assert wct_test_out("export_update", "{\"current\":null,\"intent\":${requested},\"source\":${source}}") == r#"{"ok":false,"kind":"invalid","status":0,"code":"","intent":null}"#
+    assert wct_test_out("match_source_gate", "{\"intent\":${exported},\"source\":${source}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("match_source_gate", "{\"intent\":${exported},\"source\":${bad_source}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_CONFLICT"}"#
+}
+
+test "workspace_checks list, eligibility, busy and create gates" {
+    assert wct_test_out("persist_intent_gate", "{\"existingIntentPresent\":false,\"existingOwnerPresent\":false}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("persist_intent_gate", "{\"existingIntentPresent\":true,\"existingOwnerPresent\":false}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT"}"#
+    assert wct_test_out("persist_intent_gate", "{\"existingIntentPresent\":false,\"existingOwnerPresent\":true}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT"}"#
+    assert wct_test_out("intent_limit", "{\"size\":9}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("intent_limit", "{\"size\":10}") == r#"{"ok":false,"status":429.0,"code":"WORKSPACE_CHECK_INTENT_LIMIT"}"#
+    assert wct_test_out("list_gate", "{\"size\":10}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("list_gate", "{\"size\":11}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_STATE_UNAVAILABLE"}"#
+    let intent = wct_intent("requested")
+    let row_ok = "{\"key\":\"workspaceCheck:${wct_id()}\",\"value\":${intent}}"
+    assert wct_test_out("list_row", row_ok).starts_with("{\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"intent\":")
+    assert wct_test_out("list_row", "{\"key\":\"workspaceCheck:${wct_other()}\",\"value\":${intent}}") == r#"{"kind":"error","status":503,"code":"WORKSPACE_CHECK_STATE_UNAVAILABLE","intent":null}"#
+    assert wct_test_out("list_row", "{\"key\":\"workspaceCheck:${wct_id()}\",\"value\":null}") == r#"{"kind":"invalid","status":0,"code":"","intent":null}"#
+    let eligible = "{\"workspaceRepository\":${wct_binding()},\"bindingID\":\"${wct_id()}\"}"
+    assert wct_test_out("eligible_binding", eligible) == "{\"ok\":true,\"status\":0,\"code\":\"\",\"binding\":${wct_binding()}}"
+    assert wct_test_out("eligible_binding", "{\"workspaceRepository\":${wct_binding()},\"bindingID\":\"${wct_other()}\"}") == r#"{"ok":false,"status":409,"code":"WORKSPACE_CHECK_BINDING_CONFLICT","binding":null}"#
+    assert wct_test_out("eligible_binding", "{\"workspaceRepository\":null,\"bindingID\":\"${wct_id()}\"}") == r#"{"ok":false,"status":409,"code":"WORKSPACE_CHECK_REQUIRES_BOUND_REPOSITORY","binding":null}"#
+    let idle = "{\"phase\":\"idle\",\"pending\":{}}"
+    assert wct_test_out("busy_gate", "{\"blocked\":false,\"state\":${idle}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("busy_gate", "{\"blocked\":true,\"state\":${idle}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_WORKSPACE_BUSY"}"#
+    for body in ["{\"phase\":\"running\",\"pending\":{}}", "{\"phase\":\"running\",\"budgetReservation\":{},\"pending\":{}}", "{\"phase\":\"idle\",\"queue\":[1],\"pending\":{}}", "{\"phase\":\"idle\",\"pending\":{\"x\":1}}", "{\"phase\":\"idle\",\"pending\":{},\"checkpointPending\":true}", "{\"phase\":\"idle\",\"pending\":{},\"lifecycleJobsSealed\":true}"] {
+        assert wct_test_out("busy_gate", "{\"blocked\":false,\"state\":${body}}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_WORKSPACE_BUSY"}"#
+    }
+    assert wct_test_out("busy_gate", "{\"blocked\":false,\"state\":{\"pending\":{}}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("busy_gate", "{\"blocked\":false,\"state\":{\"phase\":null,\"pending\":{}}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("busy_gate", "{\"blocked\":false,\"state\":null}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_WORKSPACE_BUSY"}"#
+    let request = wct_request(false)
+    assert wct_test_out("create_existing", "{\"intent\":null,\"request\":${request}}") == r#"{"kind":"proceed","status":0.0,"code":""}"#
+    assert wct_test_out("create_existing", "{\"intent\":${intent},\"request\":${request}}") == r#"{"kind":"proceed","status":0.0,"code":""}"#
+    let exported = wct_intent("exported")
+    assert wct_test_out("create_existing", "{\"intent\":${exported},\"request\":${request}}") == r#"{"kind":"exported","status":200.0,"code":""}"#
+    assert wct_test_out("create_existing", "{\"intent\":${intent},\"request\":${request.replace(wct_commit(), "d".repeat(40))}}") == r#"{"kind":"conflict","status":409.0,"code":"WORKSPACE_CHECK_REQUEST_CONFLICT"}"#
+    assert wct_test_out("create_existing", "{\"intent\":null,\"request\":null}") == r#"{"kind":"proceed","status":0.0,"code":""}"#
+    assert wct_test_out("create_reply", "{\"intent\":${exported},\"created\":true}").starts_with("{\"status\":201,\"body\":{\"workspaceCheck\":")
+    assert wct_test_out("create_reply", "{\"intent\":${exported},\"created\":false}").starts_with("{\"status\":200,\"body\":{\"workspaceCheck\":")
+    assert wct_test_out("create_reply", "{\"intent\":null,\"created\":false}") == "REFUSED:-2"
+    assert wct_test_out("snapshot_refusal", "{\"responseOk\":true,\"status\":200}") == r#"{"ok":true,"cancel":false,"status":0.0,"code":""}"#
+    assert wct_test_out("snapshot_refusal", "{\"responseOk\":false,\"status\":409}") == r#"{"ok":false,"cancel":true,"status":409.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("snapshot_refusal", "{\"responseOk\":false,\"status\":500}") == r#"{"ok":false,"cancel":true,"status":503.0,"code":"WORKSPACE_CHECK_SOURCE_UNAVAILABLE"}"#
+    assert wct_test_out("crypto_key_gate", "{\"present\":false}") == r#"{"ok":false,"status":503.0,"code":"WORKSPACE_CHECK_ENCRYPTION_REQUIRED"}"#
+    assert wct_test_out("crypto_key_gate", "{\"present\":true}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    assert wct_test_out("warm_gate", "{\"value\":false}") == r#"{"ok":false,"status":409.0,"code":"WORKSPACE_CHECK_RUNTIME_NOT_WARM"}"#
+    assert wct_test_out("warm_gate", "{\"value\":true}") == r#"{"ok":true,"status":0.0,"code":""}"#
+}
+
+test "workspace_checks get, route, error and review plans" {
+    let requested = wct_intent("requested")
+    let exported = wct_intent("exported")
+    assert wct_test_out("get_action", "{\"intent\":null,\"operation\":null}") == r#"{"kind":"error","status":404,"code":"WORKSPACE_CHECK_NOT_FOUND","body":null}"#
+    assert wct_test_out("get_action", "{\"intent\":${requested},\"operation\":null}").starts_with("{\"kind\":\"reply\",\"status\":200,\"code\":\"\",\"body\":{\"workspaceCheck\":")
+    assert wct_test_out("get_action", "{\"intent\":${requested},\"operation\":\"freshness\"}") == r#"{"kind":"freshness","status":0,"code":"","body":null}"#
+    assert wct_test_out("get_action", "{\"intent\":${requested},\"operation\":\"source\"}") == r#"{"kind":"error","status":409,"code":"WORKSPACE_CHECK_NOT_EXPORTED","body":null}"#
+    assert wct_test_out("get_action", "{\"intent\":${exported},\"operation\":\"source\"}") == r#"{"kind":"source","status":0,"code":"","body":null}"#
+    assert wct_test_out("source_retained", "{\"value\":null}") == r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+    assert wct_test_out("source_retained", "{\"value\":${requested}}") == r#"{"ok":false,"status":404.0,"code":"WORKSPACE_CHECK_NOT_FOUND"}"#
+    assert wct_test_out("source_retained", "{\"value\":${exported}}") == r#"{"ok":true,"status":0.0,"code":""}"#
+    let id = wct_id()
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks\",\"method\":\"POST\",\"bodyPresent\":true}").contains("\"kind\":\"create\"")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks\",\"method\":\"GET\",\"bodyPresent\":true}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"POST","code":"","id":"","operation":null}"#
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks\",\"method\":\"POST\",\"bodyPresent\":false}").contains("\"status\":400.0")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks\",\"method\":\"POST\",\"bodyPresent\":false}").contains("Workspace check metadata is invalid.")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/bad\",\"method\":\"POST\",\"bodyPresent\":true}") ==
+        r#"{"kind":"error","status":400.0,"message":"Workspace check operation could not be completed.","allow":"","code":"INVALID_WORKSPACE_CHECK","id":"","operation":null}"#
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}\",\"method\":\"GET\",\"bodyPresent\":false}") ==
+        "{\"kind\":\"get\",\"status\":0.0,\"message\":\"\",\"allow\":\"\",\"code\":\"\",\"id\":\"${id}\",\"operation\":null}"
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}/freshness\",\"method\":\"GET\",\"bodyPresent\":false}").contains("\"operation\":\"freshness\"")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}/source/\",\"method\":\"GET\",\"bodyPresent\":false}").contains("\"operation\":\"source\"")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}/source\",\"method\":\"POST\",\"bodyPresent\":true}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"GET","code":"","id":"","operation":null}"#
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}/other\",\"method\":\"GET\",\"bodyPresent\":false}").contains("\"code\":\"WORKSPACE_CHECK_NOT_FOUND\"")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/${id}/source/extra\",\"method\":\"GET\",\"bodyPresent\":false}").contains("\"code\":\"WORKSPACE_CHECK_NOT_FOUND\"")
+    assert wct_test_out("route", "{\"pathname\":\"/workspace/checks/\",\"method\":\"GET\",\"bodyPresent\":false}") ==
+        r#"{"kind":"method_not_allowed","status":405.0,"message":"method not allowed","allow":"POST","code":"","id":"","operation":null}"#
+    assert wct_test_out("error_reply", "{\"kind\":\"check\",\"code\":\"X\",\"status\":403}") == r#"{"status":403.0,"error":"Workspace check operation could not be completed.","code":"X"}"#
+    assert wct_test_out("error_reply", "{\"kind\":\"invalid\",\"code\":\"\",\"status\":0}") == r#"{"status":400.0,"error":"Workspace check metadata is invalid.","code":"INVALID_WORKSPACE_CHECK"}"#
+    assert wct_test_out("error_reply", "{\"kind\":\"unavailable\",\"code\":\"\",\"status\":0}") == r#"{"status":503.0,"error":"Workspace check data is unavailable or could not be verified.","code":"WORKSPACE_CHECK_UNAVAILABLE"}"#
+    assert wct_test_out("review_warm_gate", "{\"value\":false}") == r#"{"ok":false,"message":"Warm workspace unavailable."}"#
+    assert wct_test_out("review_warm_gate", "{\"value\":true}") == r#"{"ok":true,"message":""}"#
+    assert wct_test_out("review_evidence", "{\"status\":200,\"contentType\":\"application/json\",\"expectedType\":\"application/json\"}") == r#"{"kind":"ok","status":0.0,"message":"","cancel":false}"#
+    assert wct_test_out("review_evidence", "{\"status\":200,\"contentType\":null,\"expectedType\":\"application/json\"}").contains("\"kind\":\"unavailable\"")
+    assert wct_test_out("review_evidence", "{\"status\":409,\"contentType\":null,\"expectedType\":\"application/json\"}") == r#"{"kind":"refused","status":409.0,"message":"","cancel":true}"#
+    assert wct_test_out("review_evidence", "{\"status\":413,\"contentType\":\"text/plain\",\"expectedType\":\"application/json\"}") == r#"{"kind":"refused","status":413.0,"message":"","cancel":true}"#
+    assert wct_test_out("review_evidence", "{\"status\":500,\"contentType\":\"application/json\",\"expectedType\":\"application/json\"}") == r#"{"kind":"unavailable","status":503.0,"message":"Workspace review evidence unavailable.","cancel":true}"#
+    let revision = "{\"base\":\"${wct_commit()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    let payload = wct_test_out("review_payload", "{\"binding\":${wct_binding()},\"revision\":${revision}}")
+    let expected_body = "{\"workspaceRepository\":${wct_binding()},\"base\":\"${wct_commit()}\",\"commit\":\"${wct_commit()}\",\"tree\":\"${wct_tree()}\"}"
+    assert payload == "{\"body\":${std.json.encode<str>(expected_body)}}"
+    assert wct_test_out("review_payload", "{\"binding\":null,\"revision\":${revision}}") == "REFUSED:-2"
+}
