@@ -1,0 +1,385 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_project_setup_source.blood.
+
+priv fn psst_commit() -> str { "a".repeat(40) }
+priv fn psst_tree() -> str { "b".repeat(40) }
+priv fn psst_manifest_oid() -> str { "1".repeat(40) }
+priv fn psst_lockfile_oid() -> str { "2".repeat(40) }
+priv fn psst_manifest_sha() -> str { "d".repeat(64) }
+priv fn psst_lockfile_sha() -> str { "e".repeat(64) }
+priv fn psst_approval_sha() -> str { "7".repeat(64) }
+priv fn psst_source_sha() -> str { "8".repeat(64) }
+priv fn psst_inventory_sha() -> str { "9".repeat(64) }
+priv fn psst_image() -> str { "sha256:${"c".repeat(64)}" }
+priv fn psst_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn psst_request_id() -> str { "22222222-2222-4222-8222-222222222222" }
+priv fn psst_collector_id() -> str { "33333333-3333-4333-8333-333333333333" }
+
+priv fn psst_approval(
+    commit: str,
+    tree: str,
+    manifest_oid: str,
+    lockfile_oid: str,
+    manifest_sha: str,
+    lockfile_sha: str,
+    registry: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"profile\":{\"schemaVersion\":1,\"source\":{\"repository\":\"https://github.com/example/fixture\",\"commit\":"
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"manifestSHA256\":")
+    text.push(std.json.encode<str>(manifest_sha))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(lockfile_sha))
+    text.push("},\"checker\":{\"imageID\":")
+    text.push(std.json.encode<str>(psst_image()))
+    text.push(",\"platform\":\"linux/amd64\",\"bunVersion\":\"1.4.5\"},\"registry\":")
+    text.push(std.json.encode<str>(registry))
+    text.push(",\"cache\":{\"sha256\":\"${"f".repeat(64)}\",\"bytes\":1024}},\"inputs\":{\"manifestOID\":")
+    text.push(std.json.encode<str>(manifest_oid))
+    text.push(",\"lockfileOID\":")
+    text.push(std.json.encode<str>(lockfile_oid))
+    text.push("},\"inventory\":{\"count\":1,\"sha256\":")
+    text.push(std.json.encode<str>(psst_inventory_sha()))
+    text.push("}}")
+    text
+}
+
+priv fn psst_approval_image(
+    image: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":1,\"profile\":{\"schemaVersion\":1,\"source\":{\"repository\":\"https://github.com/example/fixture\",\"commit\":"
+    text.push(std.json.encode<str>(psst_commit()))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(psst_tree()))
+    text.push(",\"manifestSHA256\":")
+    text.push(std.json.encode<str>(psst_manifest_sha()))
+    text.push(",\"lockfileSHA256\":")
+    text.push(std.json.encode<str>(psst_lockfile_sha()))
+    text.push("},\"checker\":{\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"platform\":\"linux/amd64\",\"bunVersion\":\"1.4.5\"},\"registry\":\"https://registry.npmjs.org\",\"cache\":{\"sha256\":\"${"f".repeat(64)}\",\"bytes\":1024}},\"inputs\":{\"manifestOID\":")
+    text.push(std.json.encode<str>(psst_manifest_oid()))
+    text.push(",\"lockfileOID\":")
+    text.push(std.json.encode<str>(psst_lockfile_oid()))
+    text.push("},\"inventory\":{\"count\":1,\"sha256\":")
+    text.push(std.json.encode<str>(psst_inventory_sha()))
+    text.push("}}")
+    text
+}
+
+priv fn psst_default_approval() -> str {
+    psst_approval(psst_commit(), psst_tree(), psst_manifest_oid(), psst_lockfile_oid(),
+        psst_manifest_sha(), psst_lockfile_sha(), "https://registry.npmjs.org")
+}
+
+priv fn psst_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "plan" { workspace_project_setup_source_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "identity" { workspace_project_setup_source_identity_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "requireFile" { workspace_project_setup_source_require_file_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stream" { workspace_project_setup_source_stream_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blobLength" { workspace_project_setup_source_blob_length_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "blobContent" { workspace_project_setup_source_blob_content_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "objectPlan" { workspace_project_setup_source_object_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "objectOid" { workspace_project_setup_source_object_oid_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "match" { workspace_project_setup_source_matches_intent_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn psst_gate(kind: str, input: str) -> str {
+    psst_out(kind, input)
+}
+
+priv fn psst_binding(branch: str) -> str {
+    let text: str = "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":"
+    text.push(std.json.encode<str>(branch))
+    text.push(",\"schemaVersion\":1,\"bindingID\":")
+    text.push(std.json.encode<str>(psst_binding_id()))
+    text.push(",\"status\":\"bound\",\"baseCommit\":")
+    text.push(std.json.encode<str>(psst_commit()))
+    text.push("}")
+    text
+}
+
+priv fn psst_intent(
+    status: str,
+    source: str,
+    argv_sha: str,
+    image: str,
+    timeout: str,
+    binding: str,
+) -> str {
+    let text: str = "{\"requestID\":"
+    text.push(std.json.encode<str>(psst_request_id()))
+    text.push(",\"expectedBindingID\":")
+    text.push(std.json.encode<str>(psst_binding_id()))
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(psst_commit()))
+    text.push(",\"argv\":[")
+    text.push(std.json.encode<str>(WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone()))
+    text.push(",")
+    text.push(std.json.encode<str>(argv_sha))
+    text.push("],\"imageID\":")
+    text.push(std.json.encode<str>(image))
+    text.push(",\"timeoutMs\":")
+    text.push(timeout)
+    text.push(",\"schemaVersion\":1,\"mode\":\"committed_only\",\"binding\":")
+    text.push(binding)
+    text.push(",\"status\":")
+    text.push(std.json.encode<str>(status))
+    text.push(",\"checksNotRun\":true,\"createdAt\":1000,\"source\":")
+    text.push(source)
+    text.push(",\"worktreeChanges\":\"unverified\"}")
+    text
+}
+
+priv fn psst_source(tree: str, source_sha: str) -> str {
+    let text: str = "{\"treeOID\":"
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(source_sha))
+    text.push("}")
+    text
+}
+
+priv fn psst_report(
+    request_id: str,
+    approval_sha: str,
+    commit: str,
+    tree: str,
+    source_sha: str,
+    binding: str,
+    image: str,
+) -> str {
+    let text: str = "{\"schemaVersion\":2,\"collectorID\":"
+    text.push(std.json.encode<str>(psst_collector_id()))
+    text.push(",\"approval\":")
+    text.push(psst_approval_image(image))
+    text.push(",\"receipt\":{\"requestID\":")
+    text.push(std.json.encode<str>(request_id))
+    text.push(",\"approvalSHA256\":")
+    text.push(std.json.encode<str>(approval_sha))
+    text.push(",\"binding\":")
+    text.push(binding)
+    text.push(",\"commitOID\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"treeOID\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"sourceSHA256\":")
+    text.push(std.json.encode<str>(source_sha))
+    text.push(",\"startedAt\":1000,\"finishedAt\":2000,\"outcome\":\"passed\",\"exitCode\":0,\"cleanupConfirmed\":true,\"freshness\":{\"before\":\"matched\",\"after\":\"matched\"},\"inventory\":{\"count\":1,\"sha256\":")
+    text.push(std.json.encode<str>(psst_inventory_sha()))
+    text.push("}}}")
+    text
+}
+
+priv fn psst_match(intent: str, report: str) -> str {
+    let text: str = "{\"intent\":"
+    text.push(intent)
+    text.push(",\"report\":")
+    text.push(report)
+    text.push("}")
+    psst_out("match", text)
+}
+
+priv fn psst_default_intent() -> str {
+    psst_intent("exported", psst_source(psst_tree(), psst_source_sha()), psst_approval_sha(),
+        psst_image(), "120000", psst_binding("aboiteau/check"))
+}
+
+priv fn psst_default_report() -> str {
+    psst_report(psst_request_id(), psst_approval_sha(), psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), psst_image())
+}
+
+test "project setup source plan projects descriptors and validates approval" {
+    let approval = psst_default_approval()
+    let expected = "{\"ok\":true,\"error\":\"\",\"algorithm\":\"SHA-1\",\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"files\":[{\"name\":\"package.json\",\"oid\":\"${psst_manifest_oid()}\",\"digest\":\"${psst_manifest_sha()}\",\"limit\":65536.0},{\"name\":\"bun.lock\",\"oid\":\"${psst_lockfile_oid()}\",\"digest\":\"${psst_lockfile_sha()}\",\"limit\":262144.0}]}"
+    assert psst_out("plan", approval) == expected
+
+    let long_commit = "a".repeat(64)
+    let long_tree = "b".repeat(64)
+    let long_oid_a = "1".repeat(64)
+    let long_oid_b = "2".repeat(64)
+    let long_approval = psst_approval(long_commit, long_tree, long_oid_a, long_oid_b,
+        psst_manifest_sha(), psst_lockfile_sha(), "https://registry.npmjs.org")
+    let long_out = psst_out("plan", long_approval)
+    assert long_out.contains("\"algorithm\":\"SHA-256\"")
+    assert long_out.contains("\"oid\":\"${long_oid_a}\"")
+    assert long_out.contains("\"limit\":262144.0")
+
+    let local = psst_approval(psst_commit(), psst_tree(), psst_manifest_oid(), psst_lockfile_oid(),
+        psst_manifest_sha(), psst_lockfile_sha(), "http://127.0.0.1:4873")
+    assert psst_out("plan", local) == "{\"ok\":false,\"error\":\"Invalid Work project setup evidence.\",\"algorithm\":\"\",\"commit\":\"\",\"tree\":\"\",\"repository\":\"\",\"files\":[]}"
+
+    let short = psst_approval("a".repeat(39), psst_tree(), psst_manifest_oid(), psst_lockfile_oid(),
+        psst_manifest_sha(), psst_lockfile_sha(), "https://registry.npmjs.org")
+    assert psst_out("plan", short).contains("\"ok\":false")
+    assert psst_out("plan", short).contains("Committed project setup profile or dependency graph is unsupported.")
+    assert psst_out("plan", "{") == "REFUSED:-2"
+    assert psst_out("plan", "[]").contains("\"ok\":false")
+}
+
+test "project setup source identity gates compare commit, tree and repository" {
+    let identity = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"workspaceRepository\":{\"repository\":\"https://github.com/example/fixture\"}}"
+    let ok_input = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":${identity}}"
+    assert psst_gate("identity", ok_input) == "{\"ok\":true,\"error\":\"\"}"
+
+    let bad_commit = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":{\"commit\":\"${"f".repeat(40)}\",\"tree\":\"${psst_tree()}\",\"workspaceRepository\":{\"repository\":\"https://github.com/example/fixture\"}}}"
+    assert psst_gate("identity", bad_commit) == "{\"ok\":false,\"error\":\"project setup source identity differs\"}"
+    let bad_tree = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":{\"commit\":\"${psst_commit()}\",\"tree\":\"${"f".repeat(40)}\",\"workspaceRepository\":{\"repository\":\"https://github.com/example/fixture\"}}}"
+    assert psst_gate("identity", bad_tree).contains("project setup source identity differs")
+    let bad_repo = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"workspaceRepository\":{\"repository\":\"https://github.com/example/other\"}}}"
+    assert psst_gate("identity", bad_repo).contains("project setup source identity differs")
+    let no_repo = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"workspaceRepository\":null}}"
+    assert psst_gate("identity", no_repo).contains("project setup source identity differs")
+    let null_identity = "{\"commit\":\"${psst_commit()}\",\"tree\":\"${psst_tree()}\",\"repository\":\"https://github.com/example/fixture\",\"identity\":null}"
+    assert psst_gate("identity", null_identity).contains("project setup source identity differs")
+    assert psst_gate("identity", "{") == "REFUSED:-2"
+}
+
+test "project setup source requires exactly one regular file entry" {
+    let files = "[{\"path\":\"other\",\"mode\":\"100644\"},{\"path\":\"package.json\",\"mode\":\"100644\",\"contentBase64\":\"x\"},{\"path\":\"bun.lock\",\"mode\":\"100644\"}]"
+    assert psst_out("requireFile", "{\"files\":${files},\"path\":\"package.json\"}") == "{\"ok\":true,\"error\":\"\",\"index\":1.0}"
+    assert psst_out("requireFile", "{\"files\":${files},\"path\":\"bun.lock\"}") == "{\"ok\":true,\"error\":\"\",\"index\":2.0}"
+    assert psst_out("requireFile", "{\"files\":${files},\"path\":\"missing\"}") == "{\"ok\":false,\"error\":\"project setup source input differs\",\"index\":-1.0}"
+
+    let duplicate = "[{\"path\":\"package.json\",\"mode\":\"100644\"},{\"path\":\"package.json\",\"mode\":\"100644\"}]"
+    assert psst_out("requireFile", "{\"files\":${duplicate},\"path\":\"package.json\"}").contains("\"ok\":false")
+    let wrong_mode = "[{\"path\":\"package.json\",\"mode\":\"100755\"}]"
+    assert psst_out("requireFile", "{\"files\":${wrong_mode},\"path\":\"package.json\"}").contains("\"ok\":false")
+    let no_mode = "[{\"path\":\"package.json\"}]"
+    assert psst_out("requireFile", "{\"files\":${no_mode},\"path\":\"package.json\"}").contains("\"ok\":false")
+    assert psst_out("requireFile", "{\"files\":null,\"path\":\"package.json\"}").contains("\"ok\":false")
+    assert psst_out("requireFile", "{") == "REFUSED:-2"
+}
+
+test "project setup source blob length gate matches ceil(max / 3) * 4 boundaries" {
+    assert psst_gate("blobLength", "{\"bytesLength\":87384,\"max\":65536}") == "{\"ok\":true,\"error\":\"\"}"
+    assert psst_gate("blobLength", "{\"bytesLength\":87385,\"max\":65536}") == "{\"ok\":false,\"error\":\"project setup source input exceeds limit\"}"
+    assert psst_gate("blobLength", "{\"bytesLength\":0,\"max\":65536}").contains("\"ok\":true")
+
+    assert psst_gate("blobLength", "{\"bytesLength\":349528,\"max\":262144}").contains("\"ok\":true")
+    assert psst_gate("blobLength", "{\"bytesLength\":349529,\"max\":262144}").contains("exceeds limit")
+    assert psst_gate("blobLength", "{\"bytesLength\":4,\"max\":1}").contains("\"ok\":true")
+    assert psst_gate("blobLength", "{\"bytesLength\":5,\"max\":1}").contains("exceeds limit")
+    assert psst_gate("blobLength", "{\"bytesLength\":4,\"max\":3}").contains("\"ok\":true")
+    assert psst_gate("blobLength", "{\"bytesLength\":8,\"max\":4}").contains("\"ok\":true")
+    assert psst_gate("blobLength", "{\"bytesLength\":9,\"max\":4}").contains("exceeds limit")
+    assert psst_gate("blobLength", "{\"bytesLength\":0,\"max\":0}").contains("\"ok\":true")
+    assert psst_gate("blobLength", "{\"bytesLength\":1,\"max\":0}").contains("exceeds limit")
+    assert psst_gate("blobLength", "{\"bytesLength\":-1,\"max\":65536}").contains("input differs")
+    assert psst_gate("blobLength", "{\"bytesLength\":1,\"max\":-1}").contains("input differs")
+    assert psst_gate("blobLength", "{") == "REFUSED:-2"
+}
+
+test "project setup source blob content and object oid gates keep error precedence" {
+    let digest = psst_manifest_sha()
+    assert psst_gate("blobContent", "{\"byteLength\":10,\"sha256\":\"${digest}\",\"digest\":\"${digest}\",\"max\":10}") == "{\"ok\":true,\"error\":\"\"}"
+    assert psst_gate("blobContent", "{\"byteLength\":11,\"sha256\":\"${digest}\",\"digest\":\"${digest}\",\"max\":10}") == "{\"ok\":false,\"error\":\"project setup source input differs\"}"
+    assert psst_gate("blobContent", "{\"byteLength\":10,\"sha256\":\"${digest}\",\"digest\":\"${"0".repeat(64)}\",\"max\":10}") == "{\"ok\":false,\"error\":\"project setup source input differs\"}"
+    assert psst_gate("blobContent", "{\"byteLength\":11,\"sha256\":\"${digest}\",\"digest\":\"${"0".repeat(64)}\",\"max\":10}").contains("input differs")
+    assert psst_gate("blobContent", "{\"byteLength\":0,\"sha256\":\"\",\"digest\":\"\",\"max\":0}").contains("\"ok\":true")
+
+    assert psst_gate("objectOid", "{\"expected\":\"${digest}\",\"actual\":\"${digest}\"}") == "{\"ok\":true,\"error\":\"\"}"
+    assert psst_gate("objectOid", "{\"expected\":\"${digest}\",\"actual\":\"${"0".repeat(64)}\"}") == "{\"ok\":false,\"error\":\"project setup source input object differs\"}"
+    assert psst_gate("blobContent", "{") == "REFUSED:-2"
+}
+
+test "project setup source stream gate checks selection, oid and observed state" {
+    let files = "[{\"path\":\"bun.lock\",\"mode\":\"100644\",\"oid\":\"${psst_lockfile_oid()}\"},{\"path\":\"package.json\",\"mode\":\"100644\",\"oid\":\"${psst_manifest_oid()}\"}]"
+    let ok_input = "{\"files\":${files},\"path\":\"package.json\",\"expectedOid\":\"${psst_manifest_oid()}\",\"seen\":true}"
+    assert psst_gate("stream", ok_input) == "{\"ok\":true,\"error\":\"\"}"
+
+    let unseen = ok_input.replace("\"seen\":true", "\"seen\":false")
+    assert psst_gate("stream", unseen) == "{\"ok\":false,\"error\":\"project setup source input was not observed\"}"
+    let wrong_oid = ok_input.replace("\"expectedOid\":\"${psst_manifest_oid()}\"", "\"expectedOid\":\"${psst_lockfile_oid()}\"")
+    assert psst_gate("stream", wrong_oid) == "{\"ok\":false,\"error\":\"project setup source input was not observed\"}"
+    let wrong_mode = ok_input.replace("\"path\":\"package.json\",\"mode\":\"100644\"", "\"path\":\"package.json\",\"mode\":\"100755\"")
+    assert psst_gate("stream", wrong_mode) == "{\"ok\":false,\"error\":\"project setup source input differs\"}"
+    let missing = "{\"files\":${files},\"path\":\"missing\",\"expectedOid\":\"${psst_manifest_oid()}\",\"seen\":true}"
+    assert psst_gate("stream", missing) == "{\"ok\":false,\"error\":\"project setup source input differs\"}"
+    let duplicate = "[{\"path\":\"package.json\",\"mode\":\"100644\",\"oid\":\"${psst_manifest_oid()}\"},{\"path\":\"package.json\",\"mode\":\"100644\",\"oid\":\"${psst_manifest_oid()}\"}]"
+    assert psst_gate("stream", "{\"files\":${duplicate},\"path\":\"package.json\",\"expectedOid\":\"${psst_manifest_oid()}\",\"seen\":true}") == "{\"ok\":false,\"error\":\"project setup source input differs\"}"
+    let no_oid = "[{\"path\":\"package.json\",\"mode\":\"100644\"}]"
+    assert psst_gate("stream", "{\"files\":${no_oid},\"path\":\"package.json\",\"expectedOid\":\"${psst_manifest_oid()}\",\"seen\":true}") == "{\"ok\":false,\"error\":\"project setup source input was not observed\"}"
+    assert psst_gate("stream", "{") == "REFUSED:-2"
+}
+
+test "project setup source object plan selects matching descriptors in order" {
+    let one = psst_manifest_oid()
+    let two = psst_lockfile_oid()
+    assert psst_out("objectPlan", "{\"type\":\"tree\",\"oid\":\"${one}\",\"oids\":null}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[]}"
+    assert psst_out("objectPlan", "{\"type\":\"commit\",\"oid\":\"${one}\",\"oids\":[\"${one}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${one}\",\"oids\":[\"${one}\",\"${two}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[0.0]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${two}\",\"oids\":[\"${one}\",\"${two}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[1.0]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${one}\",\"oids\":[\"${one}\",\"${one}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[0.0,1.0]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${one}\",\"oids\":[null,\"${two}\",\"${one}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[2.0]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${one}\",\"oids\":[\"${two}\"]}") == "{\"ok\":true,\"error\":\"\",\"indexes\":[]}"
+    assert psst_out("objectPlan", "{\"type\":\"blob\",\"oid\":\"${one}\",\"oids\":null}") == "{\"ok\":false,\"error\":\"project setup source input differs\",\"indexes\":[]}"
+    assert psst_out("objectPlan", "{") == "REFUSED:-2"
+}
+
+test "project setup source matches intent request, binding and source identity" {
+    let intent = psst_default_intent()
+    let report = psst_default_report()
+    assert psst_match(intent, report) == "{\"kind\":\"match\"}"
+
+    let requested = psst_intent("requested", "null", psst_approval_sha(), psst_image(), "120000", psst_binding("aboiteau/check"))
+    assert psst_match(requested, report) == "{\"kind\":\"mismatch\"}"
+    let null_source = intent.replace("\"source\":${psst_source(psst_tree(), psst_source_sha())}", "\"source\":null")
+    assert psst_match(null_source, report) == "{\"kind\":\"mismatch\"}"
+    let target = intent.replace(",\"worktreeChanges\":\"unverified\"}", ",\"target\":\"bound_base\",\"worktreeChanges\":\"unverified\"}")
+    assert psst_match(target, report) == "{\"kind\":\"mismatch\"}"
+
+    let other_sha = "0".repeat(64)
+    let argv_bad = intent.replace(psst_approval_sha(), other_sha)
+    assert psst_match(argv_bad, report) == "{\"kind\":\"mismatch\"}"
+    let image_bad = psst_report(psst_request_id(), psst_approval_sha(), psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), "sha256:${"f".repeat(64)}")
+    assert psst_match(intent, image_bad) == "{\"kind\":\"mismatch\"}"
+    let timeout_bad = intent.replace("\"timeoutMs\":120000", "\"timeoutMs\":1000")
+    assert psst_match(timeout_bad, report) == "{\"kind\":\"mismatch\"}"
+    let request_id_bad = psst_report("44444444-4444-4444-8444-444444444444", psst_approval_sha(), psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), psst_image())
+    assert psst_match(intent, request_id_bad) == "{\"kind\":\"mismatch\"}"
+    let commit_bad = psst_report(psst_request_id(), psst_approval_sha(), "f".repeat(40), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), psst_image())
+    assert psst_match(intent, commit_bad) == "{\"kind\":\"mismatch\"}"
+    let approval_sha_bad = psst_report(psst_request_id(), other_sha, psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), psst_image())
+    assert psst_match(intent, approval_sha_bad) == "{\"kind\":\"mismatch\"}"
+
+    let binding_bad = psst_report(psst_request_id(), psst_approval_sha(), psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/other"), psst_image())
+    assert psst_match(intent, binding_bad) == "{\"kind\":\"mismatch\"}"
+    let intent_binding_bad = psst_intent("exported", psst_source(psst_tree(), psst_source_sha()), psst_approval_sha(),
+        psst_image(), "120000", psst_binding("aboiteau/other"))
+    assert psst_match(intent_binding_bad, report) == "{\"kind\":\"mismatch\"}"
+    let tree_bad = intent.replace("\"treeOID\":\"${psst_tree()}\"", "\"treeOID\":\"${"f".repeat(40)}\"")
+    assert psst_match(tree_bad, report) == "{\"kind\":\"mismatch\"}"
+    let source_bad = intent.replace(psst_source_sha(), other_sha)
+    assert psst_match(source_bad, report) == "{\"kind\":\"mismatch\"}"
+
+    let invalid_digest = psst_report(psst_request_id(), "x", psst_commit(), psst_tree(),
+        psst_source_sha(), psst_binding("aboiteau/check"), psst_image())
+    assert psst_match(intent, invalid_digest) == "{\"kind\":\"invalid\"}"
+    let missing_argv = intent.replace("\"argv\":[\"${WORKSPACE_PROJECT_SETUP_SOURCE_MARKER}\",\"${psst_approval_sha()}\"],", "")
+    assert psst_match(missing_argv, report) == "{\"kind\":\"invalid\"}"
+    let extra_ignored = intent.replace("\"checksNotRun\":true", "\"checksNotRun\":false")
+    assert psst_match(extra_ignored, report) == "{\"kind\":\"match\"}"
+    assert psst_out("match", "{") == "REFUSED:-2"
+    assert psst_out("match", "[]") == "REFUSED:-2"
+}
+
+test "project setup source ABI refuses small output buffers" {
+    let approval = psst_default_approval()
+    let out: [u8; 1] = [0; 1]
+    let n = workspace_project_setup_source_plan_abi(std.bytes.of_str(approval), mut out)
+    assert n == -1
+}
