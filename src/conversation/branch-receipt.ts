@@ -1,31 +1,39 @@
+import { backend } from "../blood/backend"
 import type { ConversationState } from "../conversation-state"
-import { reconcileLostQueueTurn, turnByID } from "../turns"
-import { turnAttention, turnProgress } from "../work-progress"
-import { sourceCheckpointStatus } from "./source-checkpoint"
+import type { TurnState } from "../turns"
+import type { WorkAttention, WorkProgress } from "../work-progress"
+import type { CheckpointFailureReason, SourceRestoreFailure } from "../workspace-source-checkpoint"
+import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
-/** Read a single snapshot. Never substitute the latest operator turn for the delegated one. */
-export function branchReceipt(state: ConversationState) {
-  const { workspaceRepository: binding, branchTask: task } = state
-  if (!binding) return { binding: null, status: task ? "unavailable" : "unused" } as const
-  if (!task) return { binding, status: "unclaimed" } as const
-  const stored = turnByID(state, task.turnID)
-  if (task.bindingID !== binding.bindingID || !stored || stored.digest !== task.digest) {
-    return { binding, status: "unavailable" } as const
-  }
-  const turn = reconcileLostQueueTurn(state, stored)
-  return {
-    binding, status: "claimed",
-    turn: { id: turn.id, state: turn.state, progress: turnProgress(state, turn).kind, attention: turnAttention(state, turn) },
-    recovery: branchRecovery(state),
-  } as const
+type BranchReceiptTurn = {
+  readonly id: string
+  readonly state: TurnState
+  readonly progress: WorkProgress["kind"]
+  readonly attention: WorkAttention | null
 }
 
-function branchRecovery(state: ConversationState) {
-  const recovery = sourceCheckpointStatus(state)
-  return {
-    workspaceCheckpointAt: recovery.workspaceCheckpointAt, checkpointPending: recovery.checkpointPending,
-    sourceSHA256: recovery.source?.sha256 ?? null, activityAfterCapture: recovery.activityAfterCapture,
-    sourceRestoreFailure: recovery.sourceRestoreFailure, sourceFailure: recovery.sourceFailure?.reason ?? null,
-    workspaceFailure: recovery.workspaceFailure?.reason ?? null,
+type BranchReceiptRecovery = {
+  readonly workspaceCheckpointAt: number | null
+  readonly checkpointPending: boolean
+  readonly sourceSHA256: string | null
+  readonly activityAfterCapture: boolean | null
+  readonly sourceRestoreFailure: SourceRestoreFailure | null
+  readonly sourceFailure: CheckpointFailureReason | null
+  readonly workspaceFailure: CheckpointFailureReason | null
+}
+
+type BranchReceipt =
+  | { readonly binding: null; readonly status: "unavailable" | "unused" }
+  | { readonly binding: WorkspaceRepositoryBinding; readonly status: "unclaimed" }
+  | { readonly binding: WorkspaceRepositoryBinding; readonly status: "unavailable" }
+  | {
+    readonly binding: WorkspaceRepositoryBinding
+    readonly status: "claimed"
+    readonly turn: BranchReceiptTurn
+    readonly recovery: BranchReceiptRecovery
   }
+
+/** Read a single snapshot. Never substitute the latest operator turn for the delegated one. */
+export function branchReceipt(state: ConversationState): BranchReceipt {
+  return backend.branchReceipt<BranchReceipt>(state)
 }

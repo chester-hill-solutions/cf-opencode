@@ -1,0 +1,202 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/branch_receipt.blood.
+
+priv fn br_out(input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = branch_receipt_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn br_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn br_commit() -> str { "a".repeat(40) }
+priv fn br_digest() -> str { "d".repeat(64) }
+
+priv fn br_binding() -> str {
+    r#"{"repository":"https://github.com/o/r","baseBranch":"main","workingBranch":"task/x","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+}
+
+priv fn br_task() -> str {
+    "{\"bindingID\":\"${br_id()}\",\"turnID\":\"t1\",\"digest\":\"${br_digest()}\"}"
+}
+
+priv fn br_turn(state: str, extra: str) -> str {
+    let out = "{\"id\":\"t1\""
+    if state.len() > 0 { out.push(",\"state\":\"${state}\"") }
+    if extra.len() > 0 { out.push(",${extra}") }
+    out.push(",\"digest\":\"${br_digest()}\"}")
+    out
+}
+
+priv fn br_state(binding: str, task: str, rest: str) -> str {
+    let out = "{\"workspaceRepository\":${binding},\"branchTask\":${task}"
+    if rest.len() > 0 { out.push(",${rest}") }
+    out.push("}")
+    out
+}
+
+priv fn br_rest(turns_entry: str, extra: str) -> str {
+    let out = "\"turns\":[${turns_entry}]"
+    if extra.len() > 0 { out.push(",${extra}") }
+    out
+}
+
+priv fn br_base_recovery() -> str {
+    r#"{"workspaceCheckpointAt":null,"checkpointPending":false,"sourceSHA256":null,"activityAfterCapture":null,"sourceRestoreFailure":null,"sourceFailure":null,"workspaceFailure":null}"#
+}
+
+priv fn br_recovery(extra: str) -> str {
+    let receipt = br_out(br_state(br_binding(), br_task(), br_rest(br_turn("running", "\"startedAt\":120"), extra)))
+    let marker = "\"recovery\":"
+    let found: Option<u64> = try { .Some(receipt.find(marker)?) } catch { NotFound {} => .None }
+    match found {
+        .Some(at) => receipt[(at + marker.len())..(receipt.len() - 1u64)].clone(),
+        .None => receipt,
+    }
+}
+
+priv fn br_source() -> str {
+    let commit = "c".repeat(40)
+    let tree = "e".repeat(40)
+    "{\"base\":\"${br_commit()}\",\"commit\":\"${commit}\",\"tree\":\"${tree}\",\"bindingID\":\"${br_id()}\",\"capturedAt\":100,\"sha256\":\"aa\",\"bytes\":8,\"key\":\"workspaces/c1/source-a.patch\",\"encrypted\":false}"
+}
+
+test "branch receipt: binding and task selection, truthiness and field order" {
+    assert br_out("{}") == r#"{"binding":null,"status":"unused"}"#
+    assert br_out("[]") == r#"{"binding":null,"status":"unused"}"#
+    assert br_out("5") == r#"{"binding":null,"status":"unused"}"#
+    assert br_out(r#"{"workspaceRepository":null}"#) == r#"{"binding":null,"status":"unused"}"#
+    assert br_out(r#"{"workspaceRepository":false}"#) == r#"{"binding":null,"status":"unused"}"#
+    assert br_out(r#"{"workspaceRepository":0}"#) == r#"{"binding":null,"status":"unused"}"#
+    assert br_out(r#"{"workspaceRepository":""}"#) == r#"{"binding":null,"status":"unused"}"#
+    assert br_out(r#"{"branchTask":{}}"#) == r#"{"binding":null,"status":"unavailable"}"#
+    assert br_out(r#"{"workspaceRepository":null,"branchTask":{}}"#) == r#"{"binding":null,"status":"unavailable"}"#
+    assert br_out(r#"{"workspaceRepository":false,"branchTask":{"turnID":"t1"}}"#) == r#"{"binding":null,"status":"unavailable"}"#
+    assert br_out(br_state(br_binding(), "null", "")) ==
+        "{\"binding\":${br_binding()},\"status\":\"unclaimed\"}"
+    assert br_out(br_state(br_binding(), "false", "")) ==
+        "{\"binding\":${br_binding()},\"status\":\"unclaimed\"}"
+    assert br_out(br_state(br_binding(), "\"\"", "")) ==
+        "{\"binding\":${br_binding()},\"status\":\"unclaimed\"}"
+    assert br_out(br_state(br_binding(), "0", "")) ==
+        "{\"binding\":${br_binding()},\"status\":\"unclaimed\"}"
+    assert br_out(r#"{"workspaceRepository":"hello"}"#) == r#"{"binding":"hello","status":"unclaimed"}"#
+    assert br_out(r#"{"workspaceRepository":[1,2]}"#) == r#"{"binding":[1,2],"status":"unclaimed"}"#
+    assert br_out("") == "REFUSED:-2"
+    assert br_out("null") == "REFUSED:-2"
+}
+
+test "branch receipt: lookup and binding/digest validation precedence" {
+    let unavailable = "{\"binding\":${br_binding()},\"status\":\"unavailable\"}"
+    assert br_out(br_state(br_binding(), br_task(), "")) == unavailable
+    // A non-string turnID refuses like the turn_by_id ABI, before compatibility checks.
+    assert br_out(br_state(br_binding(), "{}", "")) == "REFUSED:-2"
+    assert br_out(br_state(br_binding(), r#"{"turnID":null}"#, "")) == "REFUSED:-2"
+    assert br_out(br_state(br_binding(), r#"{"turnID":1}"#, "")) == "REFUSED:-2"
+    let wrong_binding = "{\"turnID\":\"t1\",\"bindingID\":\"wrong\",\"digest\":\"${br_digest()}\"}"
+    assert br_out(br_state(br_binding(), "{\"turnID\":\"t1\",\"bindingID\":\"wrong\"}", "")) == unavailable
+    assert br_out(br_state(br_binding(), wrong_binding, br_rest(br_turn("queued", "\"acceptedAt\":100"), ""))) == unavailable
+    let wrong_turn = "{\"id\":\"t1\",\"state\":\"queued\",\"acceptedAt\":100,\"digest\":\"wrong\"}"
+    assert br_out(br_state(br_binding(), br_task(), br_rest(wrong_turn, ""))) == unavailable
+    // Strict presence: absent digest differs from null, but absent matches absent.
+    let digest_null_task = "{\"bindingID\":\"${br_id()}\",\"turnID\":\"t1\",\"digest\":null}"
+    let digest_absent_task = "{\"bindingID\":\"${br_id()}\",\"turnID\":\"t1\"}"
+    let digest_null_turn = "{\"id\":\"t1\",\"state\":\"queued\",\"digest\":null}"
+    let digest_absent_turn = "{\"id\":\"t1\",\"state\":\"queued\"}"
+    assert br_out(br_state(br_binding(), digest_null_task, br_rest(digest_null_turn, ""))).contains(r#""status":"claimed""#)
+    assert br_out(br_state(br_binding(), digest_absent_task, br_rest(digest_null_turn, ""))) == unavailable
+    assert br_out(br_state(br_binding(), digest_absent_task, br_rest(digest_absent_turn, ""))).contains(r#""status":"claimed""#)
+    // Strict primitive equality for bindingID; object references never match.
+    let turn_d = "{\"id\":\"t1\",\"state\":\"queued\",\"digest\":\"d\"}"
+    assert br_out(br_state(r#"{"bindingID":1}"#, r#"{"bindingID":1,"turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))).contains(r#""status":"claimed""#)
+    assert br_out(br_state(r#"{"bindingID":1}"#, r#"{"bindingID":"1","turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))).contains(r#""status":"unavailable""#)
+    assert br_out(br_state(r#"{"bindingID":{"x":1}}"#, r#"{"bindingID":{"x":1},"turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))).contains(r#""status":"unavailable""#)
+    assert br_out(br_state(r#"{"x":1}"#, r#"{"turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))).contains(r#""status":"claimed""#)
+    assert br_out(br_state(r#"{"bindingID":null}"#, r#"{"turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))).contains(r#""status":"unavailable""#)
+    // A binding primitive has no bindingID; absent on both sides matches.
+    assert br_out(br_state(r#""hello""#, r#"{"turnID":"t1","digest":"d"}"#, br_rest(turn_d, ""))) ==
+        r#"{"binding":"hello","status":"claimed","turn":{"id":"t1","state":"queued","progress":"queued","attention":null},"recovery":{"workspaceCheckpointAt":null,"checkpointPending":false,"sourceSHA256":null,"activityAfterCapture":null,"sourceRestoreFailure":null,"sourceFailure":null,"workspaceFailure":null}}"#
+}
+
+test "branch receipt: claimed turn reconciliation, progress and attention" {
+    let queued_lost = br_out(br_state(br_binding(), br_task(), br_rest(
+        br_turn("queued", "\"acceptedAt\":100,\"queueID\":\"q1\""), "")))
+    assert queued_lost ==
+        "{\"binding\":${br_binding()},\"status\":\"claimed\",\"turn\":{\"id\":\"t1\",\"state\":\"failed\",\"progress\":\"failed\",\"attention\":null},\"recovery\":${br_base_recovery()}}"
+    let queued_in_queue = br_out(br_state(br_binding(), br_task(),
+        "\"queue\":[{\"id\":\"q1\",\"turnID\":\"t1\"}],${br_rest(br_turn("queued", "\"acceptedAt\":100,\"queueID\":\"q1\""), "")}"))
+    assert queued_in_queue ==
+        "{\"binding\":${br_binding()},\"status\":\"claimed\",\"turn\":{\"id\":\"t1\",\"state\":\"queued\",\"progress\":\"queued\",\"attention\":null},\"recovery\":${br_base_recovery()}}"
+    let running = br_out(br_state(br_binding(), br_task(),
+        "\"turnID\":\"t1\",${br_rest(br_turn("running", "\"startedAt\":200"), "")}"))
+    assert running.contains(r#""turn":{"id":"t1","state":"running","progress":"running","attention":null}"#)
+    let approval = br_out(br_state(br_binding(), br_task(),
+        "\"sessionID\":\"s1\",\"pending\":{\"p1\":\"s1\"},\"turnID\":\"t1\",${br_rest(br_turn("running", "\"startedAt\":200"), "")}"))
+    assert approval.contains(r#""progress":"running","attention":"approval""#)
+    assert approval.contains("\"recovery\":${br_base_recovery()}")
+    let settled = br_out(br_state(br_binding(), br_task(),
+        "\"settlementError\":\"paused\",\"budgetReservation\":{},${br_rest(br_turn("completed", "\"startedAt\":100,\"finishedAt\":300"), "")}"))
+    assert settled.contains(r#""state":"completed","progress":"completed","attention":"settlement""#)
+    let unknown = br_out(br_state(br_binding(), br_task(), "\"turnID\":\"t1\",${br_rest(br_turn("unknown", ""), "")}"))
+    assert unknown.contains(r#""state":"unknown","progress":"unknown","attention":"outcome_unknown""#)
+    let stopped = br_out(br_state(br_binding(), br_task(), br_rest(
+        br_turn("cancelled", "\"startedAt\":100,\"finishedAt\":300,\"cancellation\":{\"requested\":true,\"observedStop\":true,\"settled\":true,\"verified\":true,\"requestedAt\":110,\"observedAt\":120}"), "")))
+    assert stopped.contains(r#""state":"cancelled","progress":"stop_settled","attention":null"#)
+    // A missing turn.state stays an explicit undefined marker across the ABI.
+    let missing_state = br_out(br_state(br_binding(), br_task(), br_rest(br_turn("", "\"acceptedAt\":100"), "")))
+    assert missing_state.contains(r#""turn":{"id":"t1","state":{"__aboiteauUndefined__":true},"progress":"","attention":null}"#)
+    // A non-string state is preserved verbatim while progress degrades safely.
+    let numeric_turn = "{\"id\":\"t1\",\"state\":5,\"acceptedAt\":100,\"digest\":\"${br_digest()}\"}"
+    let numeric_state = br_out(br_state(br_binding(), br_task(), br_rest(numeric_turn, "")))
+    assert numeric_state.contains(r#""state":5,"progress":"","attention":null"#)
+}
+
+test "branch receipt: recovery projection precedence and field order" {
+    let full_extra = "\"sourceCheckpoint\":${br_source()},\"checkpointManifest\":{\"createdAt\":150},\"checkpointPending\":true,\"sourceRestoreFailure\":\"conflict\",\"sourceCheckpointFailure\":{\"at\":1,\"phase\":\"source\",\"reason\":\"timeout\"},\"workspaceCheckpointFailure\":{\"reason\":\"size_limit\"}"
+    assert br_recovery(full_extra) ==
+        "{\"workspaceCheckpointAt\":150,\"checkpointPending\":true,\"sourceSHA256\":\"aa\",\"activityAfterCapture\":true,\"sourceRestoreFailure\":\"conflict\",\"sourceFailure\":\"timeout\",\"workspaceFailure\":\"size_limit\"}"
+
+    // Legacy bare reason, versioned record, invalid value and absent/null.
+    assert br_recovery(r#""sourceRestoreFailure":"head_mismatch""#) ==
+        "{\"workspaceCheckpointAt\":null,\"checkpointPending\":false,\"sourceSHA256\":null,\"activityAfterCapture\":null,\"sourceRestoreFailure\":\"head_mismatch\",\"sourceFailure\":null,\"workspaceFailure\":null}"
+    assert br_recovery(r#""sourceRestoreFailure":{"schemaVersion":1,"reason":"unavailable","at":7,"code":"timeout"}"#)
+        .contains(r#""sourceRestoreFailure":"unavailable""#)
+    assert br_recovery(r#""sourceRestoreFailure":{"schemaVersion":1,"reason":"bogus","at":7}"#)
+        .contains(r#""sourceRestoreFailure":null"#)
+    assert br_recovery(r#""sourceRestoreFailure":null"#).contains(r#""sourceRestoreFailure":null"#)
+    assert br_recovery("") == br_base_recovery()
+
+    // Failure reasons only come from object failures; primitives become null.
+    assert br_recovery(r#""sourceCheckpointFailure":"timeout","workspaceCheckpointFailure":7"#)
+        .contains(r#""sourceFailure":null,"workspaceFailure":null"#)
+    assert br_recovery(r#""sourceCheckpointFailure":{"reason":null},"workspaceCheckpointFailure":{"phase":"state"}"#)
+        .contains(r#""sourceFailure":null,"workspaceFailure":null"#)
+    assert br_recovery(r#""sourceCheckpointFailure":{"reason":"unavailable"},"workspaceCheckpointFailure":{"reason":"timeout"}"#)
+        .contains(r#""sourceFailure":"unavailable","workspaceFailure":"timeout""#)
+    assert br_recovery(r#""sourceCheckpointFailure":{"reason":0},"workspaceCheckpointFailure":{"reason":false}"#)
+        .contains(r#""sourceFailure":0,"workspaceFailure":false"#)
+
+    // Unmatched source: null source fields/activity, independent checkpoint metadata.
+    let pending_binding = "{\"status\":\"pending\",\"bindingID\":\"${br_id()}\",\"baseCommit\":\"${br_commit()}\"}"
+    let unmatched_extra = "\"sourceCheckpoint\":${br_source()},\"checkpointManifest\":{\"createdAt\":0},\"checkpointPending\":\"true\""
+    let unmatched_input = br_state(pending_binding, br_task(), br_rest(br_turn("running", "\"startedAt\":999"), unmatched_extra))
+    let unmatched = br_out(unmatched_input)
+    assert unmatched.contains(r#""recovery":{"workspaceCheckpointAt":0,"checkpointPending":false,"sourceSHA256":null,"activityAfterCapture":null,"sourceRestoreFailure":null,"sourceFailure":null,"workspaceFailure":null}"#)
+
+    // A matched source with no activity records false activity and null checkpoint.
+    let matched_quiet = br_out(br_state(br_binding(), br_task(),
+        br_rest(br_turn("running", "\"startedAt\":99"), "\"sourceCheckpoint\":${br_source()},\"checkpointManifest\":{},\"checkpointPending\":true")))
+    assert matched_quiet.contains("\"recovery\":{\"workspaceCheckpointAt\":null,\"checkpointPending\":true,\"sourceSHA256\":\"aa\",\"activityAfterCapture\":false,\"sourceRestoreFailure\":null,\"sourceFailure\":null,\"workspaceFailure\":null}")
+}
+
+test "branch receipt: ABI refusal and output buffer boundaries" {
+    let input = br_state(br_binding(), br_task(), br_rest(br_turn("queued", "\"acceptedAt\":100"), ""))
+    let small: [u8; 4] = [0; 4]
+    assert branch_receipt_abi(std.bytes.of_str(input), mut small) == -1
+    let malformed: [u8; 2] = [0xff, 0xfe]
+    let out: [u8; 64] = [0; 64]
+    assert branch_receipt_abi(malformed, mut out) == -2
+    assert branch_receipt_abi(std.bytes.of_str("{"), mut out) == -2
+    assert branch_receipt_abi(std.bytes.of_str("null"), mut out) == -2
+}
