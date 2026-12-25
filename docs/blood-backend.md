@@ -45,12 +45,14 @@ messages) live in `blood/backend/`.
 | `src/blood/api-source-checkpoint.ts` | Source-checkpoint path/route/request plans, matching-source/status projections, capture/download/verification gates, failure classification and download error/header decision methods |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
+| `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
+| `src/blood/wasm-control-plane.ts` | Wasm export signatures for conversation control-plane decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -144,6 +146,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-publish.ts` | `workspace_publish.blood` | route/reply and error precedence plans, retained-metadata and binding/access/selection gates, review projection, start/resume/reconcile/stage and push-result/confirm plans, pull-request defaults, receipt/journal projection, evidence selection/composition/update/summary decisions | storage/DO and GitHub/runtime I/O, Response assembly, clocks, error classes and orchestration |
 | `src/conversation/workspace-file-tools.ts` | `workspace_file_tools.blood` | tool names and registration descriptors/schemas, plugin gate, path grants, read/edit/head/observe input validation, canonical edit input and handle/ledger keys, proposed intent, claim/save plans, receipt/result/queue-position validation and projection, edit/inspect/read/head response plans, post failure text and dispatch gate | Request/Response and workspace fetch, ledger transactions, SHA-256/random UUIDs, timeouts, error-class throws and orchestration |
 | `src/conversation/automations.ts` | `automations.blood` (reusing `turns.blood`, `branch_grant.blood`, `workspace_review_evidence.blood`, `work_turn_link.blood`, `conversation_admissions.blood` helpers and `abi.blood`) | control path and route/method precedence, scope/owner/destination fences, rule-fence and manual-run strict validation, stale-schedule and save/removal gates, stored-record and prior-run projection, public run/receipt ordering, live/bounded receipt selection, occurrence/admission/owner decisions, wake/arm scheduling plans, delivery readiness/destination verification/retry/exhaustion plans, stable status-view sorting and decoration, exact error/reply envelopes | Intl schedule planning, storage/DO transactions and locks, clocks, random UUIDs, Slack/GitHub/workspace I/O, error-class/Response construction and orchestration |
+| `src/conversation/control-plane.ts` | `control_plane.blood` (reusing `questions.blood`, `slack_forms.blood`, `workspace_review_evidence.blood`, `conversation_admissions.blood` and `control_auth.blood`/`abi.blood` helpers) | constants and denial feedback JS-trim/UTF-16 bound, answer input validation and fallback order, answer plan state/repository-turn gates, answer error classification precedence, owner/session/phase and pending-form gates, pending-forms access, question precheck/filter/projection and unavailable plans, Slack input/state gates and form selection/secret/field/answer validation, permission scoped/fallback/owner-session/reply-decision/live/error/generic-gate/scoped-result plans and permission telemetry descriptors, repository turn, reply-upgrade/form plans, form observation payload with explicit undefined markers, ok response and Slack catch envelopes | storage/DO reads and writes, transactions and locks, OpenCode client calls, SecretField sealing, clocks (`Date.now`), crypto/token generation, telemetry emission, error classes/throw mapping, `Response` construction and orchestration |
 | `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
 | `src/email.ts` | `email.blood` | From identity, APP_ORIGIN normalisation, encoded links, text/HTML rendering and escaping, verification/reset copy | Cloudflare EMAIL binding sender |
 | `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
@@ -309,15 +312,14 @@ transports. Relative to the open tickets:
   notification/usage/receipt/notify/claim/complete/reconcile decisions,
   message-pipeline intake/maintenance/delivery/queue/admit/replay/dispatch
   decisions, checkpoint archive/publication/retry/capture decisions,
-  source-checkpoint capture/download/verification/status decisions and Slack
-  adapter event/routing/brief/prompt/delivery/stop/card/API decisions now run
+  source-checkpoint capture/download/verification/status decisions, Slack
+  adapter event/routing/brief/prompt/delivery/stop/card/API decisions and
+  control-plane answer/form/permission/question/observation decisions now run
   in Blood alongside accounting and reservations; `recovery-actions` is already
   covered by `recovery_actions.blood`. The next high-value ticket-aligned
-  candidates are `src/conversation/automations.ts`,
-  `src/conversation/reconciliation.ts`, `src/conversation/readiness.ts` and
-  `src/workspace-source-checkpoint.ts` alongside the remaining
-  conversation maintenance and settings/usage route decisions.
-  conversation maintenance and settings/usage route decisions.
+  candidates are `src/conversation/webhook-settings.ts`,
+  `src/workspace-source-checkpoint.ts` and the remaining conversation
+  maintenance and settings/usage route decisions.
 
 ## Build and test
 
@@ -341,11 +343,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
+Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+- `bun run build:blood` — `built 11321222 bytes -> blood/backend/aboiteau_backend.wasm (sha256 74b560828cc20ab81bcdd04b0484f0d57af98a1c6759ef4ebcb46fee2d434682)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=874 executed=7 passed=874 failed=0 skipped=0 refused=0 cached=867` (exit 0)
+- `bun run check:blood` — `ok: check` and `ok: 0 lint findings` (exit 0)
+- targeted Worker suites — 7 files, 56 tests passed (`control-plane`, `questions`, `repository-inspection`, `control-token`, `turn-question-delivery`, `turn-permission-delivery`, `conversation-slack-adapter`); full `test:workers` deferred to parent integration
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 90.11 s (exit 0)
+- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY 44/362 at the 40-token threshold and 29/263 at 50 tokens, telemetry, file size)
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
+- differential — archived `git archive HEAD` `src/conversation/control-plane.ts` against the Blood-backed wrapper: 137 scenarios, 0 mismatches
 
-Blood backend totals: <!-- totals updated after integrated build -->
+Blood backend totals: 140 domain modules, 235 `.blood` sources, 95 `*_tests.blood` suites, 1258 `@export` wrappers, 874 Blood tests and 104,790 lines of Blood.
 
 ## Performance
 
@@ -2110,9 +2121,75 @@ construction and route dispatch. The next single-file candidate is
 `src/conversation/webhook-settings.ts` (owner/hook validation, event/field
 mapping and saved-hook projection).
 
+### Wave added on 2026-12-25 (control-plane decisions)
+
+A 137-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/control-plane.ts` with the Blood-backed wrapper in the same
+Bun process using mocked Durable Object storage/transactions, store
+get/peek/clear calls, OpenCode permission/form clients, admission locks,
+runtime-upgrade checks, observation scheduling, secret writes and a fixed
+clock. Response status/content-type/body text, thrown error names/messages/codes,
+stored state (including explicit undefined markers on the observation payload),
+client call order and arguments, lock ordering, telemetry envelopes
+(timestamps/trace ids stripped) and storage effects matched exactly across
+answer-input validation/fallback order, answer-plan state/repository-turn gates,
+answer-error classification precedence, owner/session/phase and pending-form
+gates, pending-forms access selection, question precheck/filtering/projection/
+unavailable plans, Slack input/state gates and form selection/secret/field/
+option/boolean/number parsing, permission scoped/fallback/owner-session/
+reply-decision/live/error/generic-gate/scoped-result decisions, telemetry
+events, repository turn resolution, reply-upgrade/form reply-vs-cancel plans,
+secret sealing failures and token cache reload.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `controlPlaneConstants` | 3.018 us | `controlPlaneDenialFeedback` | 1.257 us |
+| `controlPlaneAnswerInput` | 3.608 us | `controlPlaneAnswerPlan` | 4.968 us |
+| `controlPlaneAnswerError` | 1.802 us | `controlPlaneOwnerGate` | 2.759 us |
+| `controlPlaneQuestionsPrecheck` | 2.599 us | `controlPlaneQuestionsPlan` | 19.589 us |
+| `controlPlaneSlackInputGate` | 1.642 us | `controlPlaneSlackBlocked` | 3.145 us |
+| `controlPlaneSlackFormPlan` | 7.624 us | `controlPlanePermissionFallback` | 1.181 us |
+| `controlPlanePermissionLivePlan` | 2.725 us | `controlPlanePermissionErrorPlan` | 1.866 us |
+| `controlPlanePermissionGenericGate` | 1.128 us | `controlPlanePermissionScopedResult` | 2.160 us |
+| `controlPlaneReplyFormPlan` | 4.109 us | `controlPlaneFormObservationPlan` | 3.029 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`, mocked seams, fixed clock):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `answerQuestion(stale)` | 0.174 us | 0.223 us | 1.28x |
+| `onSlackForm(invalid)` | 0.226 us | 0.308 us | 1.36x |
+| `onPermission(unknown)` | 0.452 us | 1.707 us | 3.78x |
+| `onQuestions(idle)` | 0.167 us | 0.184 us | 1.10x |
+| `pendingForms(empty)` | 0.236 us | 1.171 us | 4.96x |
+
+The scalar checks stay 1.1–1.4x original because each adds one JSON crossing;
+the unknown-permission and pending-form paths cross two–three decisions and
+pay the wasm boundary on each. Answer input/plan validation, denial
+feedback bounds, owner/session/phase and form gates, question projection and
+Slack form validation, permission telemetry/error/gate/scoped plans, reply
+plans and observation payloads now live in `control_plane.blood`;
+`src/conversation/control-plane.ts` retains token storage/crypto, storage/DO
+reads/writes and locks, OpenCode client I/O, `SecretField` sealing, clocks
+(`Date.now`), telemetry emission, error classes/throws, `Response`
+construction and orchestration. Reused instead of duplicating:
+`project_questions_value` (`questions.blood`), form
+visibility/secret/parse/trim/JS-number helpers (`slack_forms.blood`),
+`review_evidence_slice_utf16` (`workspace_review_evidence.blood`), ordered
+object helpers (`conversation_admissions.blood`) and `bytes_to_hex`
+(`control_auth.blood` via the portal) for token hex output. The next
+single-file candidate is `src/conversation/webhook-settings.ts` (owner/hook
+validation, event/field mapping and saved-hook projection), alongside
+`src/workspace-source-checkpoint.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-<!-- startup/footprint updated after integrated build -->
+The committed wasm is 11,321,222 bytes (sha256 74b560828cc20ab81bcdd04b0484f0d57af98a1c6759ef4ebcb46fee2d434682), a zero-import cdylib still loaded by one top-level instantiate; this wave adds 34 exports, 1,393 lines of `control_plane.blood` and a 433-line, 12-test Blood suite without changing the loader or scratch-buffer ABI.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

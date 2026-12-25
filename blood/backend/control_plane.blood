@@ -1,0 +1,1393 @@
+namespace aboiteau.backend
+
+// Pure control-plane policy from src/conversation/control-plane.ts.
+//
+// Answer input validation, denial feedback trimming/bounds, owner/session/phase
+// gates, pending-form filters, question pre/post plans and projection,
+// repository-inspection turn resolution, Slack form selection/validation,
+// permission reply/error/telemetry plans, token/form response shapes and
+// observation plans live here. Storage/DO transactions and locks, OpenCode
+// calls, clocks (Date.now), crypto/token generation, SecretField sealing,
+// telemetry emission, error classes/throw mapping, Response construction and
+// orchestration stay in TypeScript. Reuses questions.blood project_questions_value,
+// slack_forms.blood parsing/visibility/secret-field/trim/JS-number helpers,
+// workspace_review_evidence.blood UTF-16 slicing and conversation_admissions.blood
+// ordered object helpers.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or an invalid
+// wrapper shape returns -2, an output buffer that is too small returns -1):
+//   control_plane_constants .. control_plane_ok_response
+//   (see the @export wrappers at the end of this file)
+
+pub const CP_PERMISSION_FEEDBACK_MAX: u64 = 500
+pub const CP_DENIED_FEEDBACK: str = "The operator declined this tool call. Continue the original task without it or take a different approach. Do not repeat the same call."
+pub const CP_REPOSITORY_INSPECTION: str = "repository_inspection"
+pub const CP_ALLOW_REPOSITORY_INSPECTION: str = "allow_repository_inspection"
+pub const CP_USE_REPOSITORY_TOOLS: str = "use_repository_tools"
+pub const CP_FORM_COMPLETION_POLL_MS: f64 = 1000.0
+pub const CP_FORM_CANCEL_MESSAGE: str = "Cancelled from Slack"
+pub const CP_UPGRADE_PENDING_REPLY_MESSAGE: str = "A runtime upgrade is pending. Resume it before answering or cancelling a form."
+pub const CP_UPGRADE_PENDING_ERROR: str = "runtime upgrade is pending"
+pub const CP_QUESTIONS_UNAVAILABLE: str = "questions_unavailable"
+pub const CP_SLACK_INVALID_QUESTION: str = "invalid question"
+pub const CP_SLACK_STALE: str = "stale question or wrong channel"
+pub const CP_SLACK_INVALID_ANSWER: str = "invalid question answer"
+pub const CP_SLACK_SECRET: str = "credential_request_requires_work"
+pub const CP_UNKNOWN_REQUEST: str = "unknown request"
+pub const CP_FORM_NOT_PENDING_MESSAGE: str = "This question is no longer waiting for an answer."
+pub const CP_OWNER_STALE_MESSAGE: str = "This question belongs to an older session."
+
+pub struct CtrlpFeedback {
+    present: bool
+    message: str
+}
+
+pub struct CtrlpSession {
+    present: bool
+    id: str
+}
+
+pub struct CtrlpGate {
+    ok: bool
+    code: str
+    message: str
+}
+
+pub struct CtrlpAnswerInput {
+    ok: bool
+    kind: str
+    decision: str
+    turn_present: bool
+    turn_id: str
+    message_present: bool
+    message: str
+    answer_present: bool
+    answer: std.json.Value
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+pub fn ctrlp_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+pub fn ctrlp_str(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+pub fn ctrlp_num(value: f64) -> std.json.Value {
+    provider_catalog_number_value(value)
+}
+
+pub fn ctrlp_field(document: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(document, key) {
+        .Some(value) => value,
+        .None => .Null,
+    }
+}
+
+priv fn ctrlp_bool_field(document: std.json.Value, key: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn ctrlp_option_truthy(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(found) => json_truthy(found),
+        .None => false,
+    }
+}
+
+/// JavaScript String(value) for JSON values (property keys and value coercion).
+pub fn ctrlp_js_string(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone(),
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => js_number_to_string(parsed),
+            .None => "NaN",
+        },
+        .List { items } => {
+            let joined: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { joined.push(",") }
+                match items[i].clone() {
+                    .Null => {}
+                    other => joined.push(ctrlp_js_string(other)),
+                }
+            }
+            joined
+        },
+        .Object { .. } => "[object Object]",
+    }
+}
+
+priv fn ctrlp_field_key(document: std.json.Value, key: str) -> str {
+    match ca_opt_field(document, key) {
+        .Some(value) => ctrlp_js_string(value),
+        .None => "undefined",
+    }
+}
+
+priv fn ctrlp_body_error(error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    ca_set(out, "error", ctrlp_str(error))
+}
+
+priv fn ctrlp_body_error_ok(error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(false))
+    ca_set(out, "error", ctrlp_str(error))
+}
+
+priv fn ctrlp_response(status: f64, body: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", ctrlp_num(status))
+    ca_set(out, "body", body)
+}
+
+pub fn ctrlp_ok_response_value() -> std.json.Value {
+    let body = ca_empty_object()
+    let body = ca_set(body, "ok", ctrlp_bool(true))
+    ctrlp_response(200.0, body)
+}
+
+fn ctrlp_telemetry(event: str, result: str, reason_code: Option<str>) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "event", ctrlp_str(event))
+    let out = ca_set(out, "result", ctrlp_str(result))
+    match reason_code {
+        .Some(code) => ca_set(out, "reasonCode", ctrlp_str(code)),
+        .None => out,
+    }
+}
+
+fn ctrlp_empty_questions_body() -> std.json.Value {
+    let questions: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let body = ca_empty_object()
+    ca_set(body, "questions", .List { items: questions })
+}
+
+fn ctrlp_questions_unavailable_value() -> std.json.Value {
+    ctrlp_response(503.0, ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE))
+}
+
+fn ctrlp_empty_list() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    .List { items }
+}
+
+fn ctrlp_list_values(value: std.json.Value) -> Option<buf<std.json.Value>> {
+    match value {
+        .Null => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            .Some(out)
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants and denial feedback
+
+pub fn control_plane_constants_value() -> str {
+    let out = ca_empty_object()
+    let out = ca_set(out, "permissionFeedbackMax", ctrlp_num(CP_PERMISSION_FEEDBACK_MAX.to_f64()))
+    let out = ca_set(out, "deniedFeedback", ctrlp_str(CP_DENIED_FEEDBACK))
+    let out = ca_set(out, "repositoryInspection", ctrlp_str(CP_REPOSITORY_INSPECTION))
+    let out = ca_set(out, "allowRepositoryInspection", ctrlp_str(CP_ALLOW_REPOSITORY_INSPECTION))
+    let out = ca_set(out, "useRepositoryTools", ctrlp_str(CP_USE_REPOSITORY_TOOLS))
+    let out = ca_set(out, "formCompletionPollMs", ctrlp_num(CP_FORM_COMPLETION_POLL_MS))
+    let out = ca_set(out, "formCancelMessage", ctrlp_str(CP_FORM_CANCEL_MESSAGE))
+    let out = ca_set(out, "upgradePendingReplyMessage", ctrlp_str(CP_UPGRADE_PENDING_REPLY_MESSAGE))
+    ca_raw_json(out)
+}
+
+fn ctrlp_denial_text(candidate: Option<std.json.Value>) -> CtrlpFeedback {
+    match candidate {
+        .Some(.Str { value }) => {
+            let trimmed = trim_js(value)
+            if trimmed.len() == 0 {
+                return CtrlpFeedback { present: false, message: "" }
+            }
+            CtrlpFeedback { present: true, message: review_evidence_slice_utf16(trimmed, CP_PERMISSION_FEEDBACK_MAX) }
+        },
+        _ => CtrlpFeedback { present: false, message: "" },
+    }
+}
+
+pub fn control_plane_denial_feedback_value(document: std.json.Value) -> std.json.Value {
+    let feedback = ctrlp_denial_text(ca_opt_field(document, "message"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "present", ctrlp_bool(feedback.present))
+    ca_set(out, "message", ctrlp_str(feedback.message))
+}
+
+pub fn control_plane_blocking_phase_value(document: std.json.Value) -> bool {
+    let phase = match ca_opt_field(document, "phase") {
+        .Some(.Str { value }) => value,
+        _ => { return false },
+    }
+    phase == "running" || phase == "settling" || phase == "admitting"
+}
+
+fn ctrlp_state_blocking_phase(state: std.json.Value) -> bool {
+    match ca_opt_field(state, "phase") {
+        .Some(.Str { value }) => value == "running" || value == "settling" || value == "admitting",
+        _ => false,
+    }
+}
+
+fn ctrlp_session_info(state: std.json.Value) -> CtrlpSession {
+    match ca_opt_field(state, "sessionID") {
+        .Some(value) => {
+            let truthy = json_truthy(value)
+            if !truthy { return CtrlpSession { present: false, id: "" } }
+            CtrlpSession { present: true, id: ctrlp_js_string(value) }
+        },
+        .None => CtrlpSession { present: false, id: "" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Answer input validation
+
+fn ctrlp_answer_input_invalid() -> CtrlpAnswerInput {
+    CtrlpAnswerInput {
+        ok: false,
+        kind: "",
+        decision: "",
+        turn_present: false,
+        turn_id: "",
+        message_present: false,
+        message: "",
+        answer_present: false,
+        answer: .Null,
+    }
+}
+
+fn ctrlp_answer_input_from_body(body: std.json.Value) -> CtrlpAnswerInput {
+    if !body.is_object() { return ctrlp_answer_input_invalid() }
+    let turn_present: bool = false
+    let turn_id: str = ""
+    match ca_opt_field(body, "turnID") {
+        .None => {}
+        .Some(.Str { value }) => {
+            if value.len() > 0 {
+                turn_present = true
+                turn_id = value
+            } else {
+                return ctrlp_answer_input_invalid()
+            }
+        },
+        .Some(_) => { return ctrlp_answer_input_invalid() },
+    }
+    let decision = match ca_opt_field(body, "decision") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if decision == "once" || decision == "always" {
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "permission",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: false,
+            message: "",
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    if decision == "reject" {
+        let feedback = ctrlp_denial_text(ca_opt_field(body, "message"))
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "permission",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: feedback.present,
+            message: feedback.message,
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    if decision == CP_ALLOW_REPOSITORY_INSPECTION || decision == CP_USE_REPOSITORY_TOOLS {
+        return CtrlpAnswerInput {
+            ok: true,
+            kind: "repository_inspection",
+            decision: decision,
+            turn_present: turn_present,
+            turn_id: turn_id,
+            message_present: false,
+            message: "",
+            answer_present: false,
+            answer: .Null,
+        }
+    }
+    match ca_opt_field(body, "answer") {
+        .Some(answer) => {
+            if answer.is_object() {
+                return CtrlpAnswerInput {
+                    ok: true,
+                    kind: "question",
+                    decision: "",
+                    turn_present: turn_present,
+                    turn_id: turn_id,
+                    message_present: false,
+                    message: "",
+                    answer_present: true,
+                    answer: answer,
+                }
+            }
+            ctrlp_answer_input_invalid()
+        },
+        .None => ctrlp_answer_input_invalid(),
+    }
+}
+
+pub fn control_plane_answer_input_value(document: std.json.Value) -> std.json.Value {
+    let body = match ca_opt_field(document, "body") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let input = ctrlp_answer_input_from_body(body)
+    let answer: std.json.Value = if input.answer_present { input.answer } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(input.ok))
+    let out = ca_set(out, "kind", ctrlp_str(input.kind))
+    let out = ca_set(out, "decision", ctrlp_str(input.decision))
+    let out = ca_set(out, "turnIDPresent", ctrlp_bool(input.turn_present))
+    let out = ca_set(out, "turnID", ctrlp_str(input.turn_id))
+    let out = ca_set(out, "messagePresent", ctrlp_bool(input.message_present))
+    let out = ca_set(out, "message", ctrlp_str(input.message))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(input.answer_present))
+    ca_set(out, "answer", answer)
+}
+
+fn ctrlp_answer_plan(
+    action: str,
+    status: f64,
+    body: std.json.Value,
+    session_id: str,
+    input: CtrlpAnswerInput,
+) -> std.json.Value {
+    let answer: std.json.Value = if input.answer_present { input.answer } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str(action))
+    let out = ca_set(out, "status", ctrlp_num(status))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "sessionID", ctrlp_str(session_id))
+    let out = ca_set(out, "turnIDPresent", ctrlp_bool(input.turn_present))
+    let out = ca_set(out, "turnID", ctrlp_str(input.turn_id))
+    let out = ca_set(out, "decision", ctrlp_str(input.decision))
+    let out = ca_set(out, "messagePresent", ctrlp_bool(input.message_present))
+    let out = ca_set(out, "message", ctrlp_str(input.message))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(input.answer_present))
+    ca_set(out, "answer", answer)
+}
+
+pub fn control_plane_answer_plan_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session = ctrlp_session_info(state)
+    let body = match ca_opt_field(document, "body") {
+        .Some(value) => value,
+        .None => std.json.Value.Null,
+    }
+    let input = ctrlp_answer_input_from_body(body)
+    if !session.present {
+        return ctrlp_answer_plan("stale", 409.0, ctrlp_body_error("stale"), "", ctrlp_answer_input_invalid())
+    }
+    if !input.ok {
+        return ctrlp_answer_plan("invalid", 400.0, ctrlp_body_error("answer or decision is required"), session.id, input)
+    }
+    if input.kind == "repository_inspection" && !input.turn_present {
+        return ctrlp_answer_plan("missing_turn", 400.0,
+            ctrlp_body_error("turnID is required for repository inspection decisions"), session.id, input)
+    }
+    ctrlp_answer_plan(input.kind, 0.0, .Null, session.id, input)
+}
+
+pub fn control_plane_answer_error_value(document: std.json.Value) -> std.json.Value {
+    let conflict: Option<str> = match ca_opt_field(document, "conflict") {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+    match conflict {
+        .Some(code) => { return ctrlp_response(409.0, ctrlp_body_error(code)) },
+        .None => {}
+    }
+    if ctrlp_bool_field(document, "secretField") {
+        return ctrlp_response(400.0, ctrlp_body_error("invalid_answer"))
+    }
+    if ctrlp_bool_field(document, "formNotFound") ||
+        ctrlp_bool_field(document, "formAlreadySettled") ||
+        ctrlp_bool_field(document, "permissionNotFound") {
+        return ctrlp_response(409.0, ctrlp_body_error("not_pending"))
+    }
+    if ctrlp_bool_field(document, "formInvalidAnswer") {
+        return ctrlp_response(400.0, ctrlp_body_error("invalid_answer"))
+    }
+    ctrlp_response(503.0, ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE))
+}
+
+// ---------------------------------------------------------------------------
+// Owner, phase and form gates
+
+fn ctrlp_owner_gate(state: std.json.Value, owner: std.json.Value) -> CtrlpGate {
+    let state_session = ca_opt_field(state, "sessionID")
+    let owner_session = ca_opt_field(owner, "sessionID")
+    if !ca_strict_option_eq(state_session, owner_session) {
+        return CtrlpGate { ok: false, code: "stale", message: CP_OWNER_STALE_MESSAGE.clone() }
+    }
+    let owner_turn = ca_opt_field(owner, "turnID")
+    if ctrlp_option_truthy(owner_turn) {
+        let state_turn = ca_opt_field(state, "turnID")
+        let same_turn = ca_strict_option_eq(state_turn, owner_turn)
+        if !same_turn || !ctrlp_state_blocking_phase(state) {
+            return CtrlpGate { ok: false, code: "foreign_turn", message: "foreign_turn" }
+        }
+    }
+    CtrlpGate { ok: true, code: "", message: "" }
+}
+
+pub fn control_plane_owner_gate_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let owner = ctrlp_field(document, "owner")
+    let gate = ctrlp_owner_gate(state, owner)
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(gate.ok))
+    let out = ca_set(out, "code", ctrlp_str(gate.code))
+    ca_set(out, "message", ctrlp_str(gate.message))
+}
+
+fn ctrlp_pending_form_gate(session_id: str, form: std.json.Value) -> bool {
+    match ca_opt_field(form, "sessionID") {
+        .Some(.Str { value }) => if value != session_id { return false },
+        _ => { return false },
+    }
+    let state = ctrlp_field(form, "state")
+    match ca_opt_field(state, "status") {
+        .Some(.Str { value }) => value == "pending",
+        _ => false,
+    }
+}
+
+pub fn control_plane_pending_form_value(document: std.json.Value) -> bool {
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => { return false },
+    }
+    ctrlp_pending_form_gate(session_id, ctrlp_field(document, "form"))
+}
+
+pub fn control_plane_pending_forms_access_value(document: std.json.Value) -> std.json.Value {
+    let mode = match ca_opt_field(document, "access") {
+        .Some(.Str { value }) => if value == "warm" { "warm" } else { "prepare" },
+        _ => "prepare",
+    }
+    let out = ca_empty_object()
+    ca_set(out, "mode", ctrlp_str(mode))
+}
+
+// ---------------------------------------------------------------------------
+// Questions route plans
+
+pub fn control_plane_questions_precheck_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session = ctrlp_session_info(state)
+    let blocking = ctrlp_state_blocking_phase(state)
+    let action = if session.present && blocking { "read" } else { "empty" }
+    let body: std.json.Value = if action == "empty" { ctrlp_empty_questions_body() } else { .Null }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str(action))
+    let out = ca_set(out, "status", ctrlp_num(200.0))
+    let out = ca_set(out, "body", body)
+    ca_set(out, "sessionID", ctrlp_str(session.id))
+}
+
+pub fn control_plane_questions_unavailable_value(_document: std.json.Value) -> std.json.Value {
+    ctrlp_questions_unavailable_value()
+}
+
+pub fn control_plane_questions_plan_value(document: std.json.Value) -> std.json.Value {
+    let initial = ctrlp_field(document, "initial")
+    let current = ctrlp_field(document, "current")
+    let init_session = ca_opt_field(initial, "sessionID")
+    let cur_session = ca_opt_field(current, "sessionID")
+    let init_turn = ca_opt_field(initial, "turnID")
+    let cur_turn = ca_opt_field(current, "turnID")
+    if !ca_strict_option_eq(init_session, cur_session) || !ca_strict_option_eq(init_turn, cur_turn) {
+        return ctrlp_questions_unavailable_value()
+    }
+    if !ctrlp_state_blocking_phase(current) {
+        return ctrlp_response(200.0, ctrlp_empty_questions_body())
+    }
+    let session_id = match ca_opt_field(initial, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let permissions_value = match ca_opt_field(document, "permissions") {
+        .None => ctrlp_empty_list(),
+        .Some(value) => match ctrlp_list_values(value) {
+            .Some(items) => {
+                let filtered: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let pending = ctrlp_field(current, "pending")
+                for i in 0..items.len() {
+                    let request = items[i].clone()
+                    let key = ctrlp_field_key(request, "id")
+                    let matched = match ca_opt_field(pending, key) {
+                        .Some(.Str { value }) => value == session_id,
+                        _ => false,
+                    }
+                    if matched { filtered.push(items[i].clone()) }
+                }
+                std.json.Value.List { items: filtered }
+            },
+            .None => { return ctrlp_questions_unavailable_value() },
+        },
+    }
+    let forms_value = match ca_opt_field(document, "forms") {
+        .Some(value) => value,
+        .None => ctrlp_empty_list(),
+    }
+    let project_input = ca_empty_object()
+    let project_input = ca_set(project_input, "forms", forms_value)
+    let project_input = ca_set(project_input, "permissions", permissions_value)
+    let project_input = match ca_opt_field(initial, "turnID") {
+        .Some(value) => if json_truthy(value) {
+            ca_set(project_input, "turnID", value)
+        } else { project_input },
+        .None => project_input,
+    }
+    let projected = match project_questions_value(project_input) {
+        .Some(value) => value,
+        .None => { return ctrlp_questions_unavailable_value() },
+    }
+    let body = ca_empty_object()
+    let body = ca_set(body, "questions", projected)
+    ctrlp_response(200.0, body)
+}
+
+// ---------------------------------------------------------------------------
+// Slack form route plans
+
+fn ctrlp_slack_blocked_plan(status: f64, error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", ctrlp_bool(true))
+    let out = ca_set(out, "status", ctrlp_num(status))
+    ca_set(out, "body", ctrlp_body_error(error))
+}
+
+fn ctrlp_slack_input_valid(input: std.json.Value) -> bool {
+    if !json_truthy(input) || !input.is_object() { return false }
+    let session_ok = match ca_opt_field(input, "sessionID") {
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+    let form_ok = match ca_opt_field(input, "formID") {
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+    session_ok && form_ok
+}
+
+pub fn control_plane_slack_input_gate_value(document: std.json.Value) -> std.json.Value {
+    if ctrlp_bool_field(document, "pendingUpgrade") {
+        return ctrlp_slack_blocked_plan(409.0, CP_UPGRADE_PENDING_ERROR)
+    }
+    let input = ctrlp_field(document, "input")
+    if !ctrlp_slack_input_valid(input) {
+        return ctrlp_slack_blocked_plan(400.0, CP_SLACK_INVALID_QUESTION)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", ctrlp_bool(false))
+    let out = ca_set(out, "status", ctrlp_num(0.0))
+    ca_set(out, "body", .Null)
+}
+
+pub fn control_plane_slack_blocked_value(document: std.json.Value) -> std.json.Value {
+    if ctrlp_bool_field(document, "pendingUpgrade") {
+        return ctrlp_slack_blocked_plan(409.0, CP_UPGRADE_PENDING_ERROR)
+    }
+    let input = ctrlp_field(document, "input")
+    if !ctrlp_slack_input_valid(input) {
+        return ctrlp_slack_blocked_plan(400.0, CP_SLACK_INVALID_QUESTION)
+    }
+    let state = ctrlp_field(document, "state")
+    let state_session = ca_opt_field(state, "sessionID")
+    let input_session = ca_opt_field(input, "sessionID")
+    if !ca_strict_option_eq(state_session, input_session) {
+        return ctrlp_slack_blocked_plan(409.0, CP_SLACK_STALE)
+    }
+    let slack_value = ca_opt_field(state, "slack")
+    let slack_truthy = ctrlp_option_truthy(slack_value)
+    if !slack_truthy {
+        return ctrlp_slack_blocked_plan(409.0, CP_SLACK_STALE)
+    }
+    let slack_channel: Option<std.json.Value> = match slack_value {
+        .Some(slack) => if slack.is_object() { ca_opt_field(slack, "channel") } else { Option.None },
+        .None => Option.None,
+    }
+    let input_channel = ca_opt_field(input, "channel")
+    if !ca_strict_option_eq(slack_channel, input_channel) {
+        return ctrlp_slack_blocked_plan(409.0, CP_SLACK_STALE)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", ctrlp_bool(false))
+    let out = ca_set(out, "status", ctrlp_num(0.0))
+    ca_set(out, "body", .Null)
+}
+
+pub fn control_plane_slack_cancel_value(document: std.json.Value) -> bool {
+    let input = ctrlp_field(document, "input")
+    match ca_opt_field(input, "cancel") {
+        .Some(.Bool { value: true }) => true,
+        _ => false,
+    }
+}
+
+pub fn control_plane_slack_form_index_value(document: std.json.Value) -> std.json.Value {
+    let form_id = ca_opt_field(document, "formID")
+    let forms = match ca_opt_field(document, "forms") {
+        .Some(.List { items }) => items,
+        _ => {
+            let out = ca_empty_object()
+            return ca_set(out, "index", ctrlp_num(-1.0))
+        },
+    }
+    let index: i64 = -1
+    for i in 0..forms.len() {
+        let candidate_id = ca_opt_field(forms[i].clone(), "id")
+        if ca_strict_option_eq(candidate_id, form_id) {
+            index = i.to_i64()
+            break
+        }
+    }
+    let out = ca_empty_object()
+    ca_set(out, "index", ctrlp_num(index.to_f64()))
+}
+
+fn ctrlp_secret_form(form: std.json.Value) -> bool {
+    match ca_opt_field(form, "fields") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match ca_opt_field(items[i].clone(), "key") {
+                    .Some(.Str { value }) => if is_secret_field_key(value) { return true },
+                    _ => {}
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn ctrlp_valid_slack_answer(fields: Vec<std.json.Value>, input: std.json.Value) -> bool {
+    if fields.len() != 1 { return false }
+    let field = fields[0].clone()
+    let key_match = ca_strict_option_eq(
+        ca_opt_field(field, "key"),
+        ca_opt_field(input, "field"),
+    )
+    if !key_match { return false }
+    match ca_opt_field(input, "value") {
+        .Some(.Str { .. }) => true,
+        .Some(.Bool { .. }) => true,
+        .Some(.Number { .. }) => true,
+        _ => false,
+    }
+}
+
+fn ctrlp_form_value_json(value: FormValue) -> std.json.Value {
+    match value {
+        .Text { value: text } => .Str { value: text.clone() },
+        .Number { value: number } => ctrlp_num(number),
+        .Bool { value: flag } => ctrlp_bool(flag),
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(.Str { value: items[i].clone() }) }
+            .List { items: out }
+        },
+    }
+}
+
+fn ctrlp_form_answer_value(entries: Vec<AnswerEntry>) -> std.json.Value {
+    let answer = ca_empty_object()
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        answer = ca_set(answer, entry.key, ctrlp_form_value_json(entry.value))
+    }
+    answer
+}
+
+fn ctrlp_slack_form_error_plan(status: f64, error: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("error"))
+    let out = ca_set(out, "status", ctrlp_num(status))
+    let out = ca_set(out, "body", ctrlp_body_error(error))
+    let out = ca_set(out, "error", ctrlp_str(error))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(false))
+    ca_set(out, "answer", .Null)
+}
+
+fn ctrlp_slack_form_reply_plan(answer: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("reply"))
+    let out = ca_set(out, "status", ctrlp_num(0.0))
+    let out = ca_set(out, "body", .Null)
+    let out = ca_set(out, "error", ctrlp_str(""))
+    let out = ca_set(out, "answerPresent", ctrlp_bool(true))
+    ca_set(out, "answer", answer)
+}
+
+pub fn control_plane_slack_form_plan_value(document: std.json.Value) -> std.json.Value {
+    let form = ctrlp_field(document, "form")
+    let input = ctrlp_field(document, "input")
+    if !form.is_object() {
+        return ctrlp_slack_form_error_plan(400.0, CP_SLACK_INVALID_ANSWER)
+    }
+    if ctrlp_secret_form(form) {
+        return ctrlp_slack_form_error_plan(409.0, CP_SLACK_SECRET)
+    }
+    let fields = visible_field_values(form)
+    if !ctrlp_valid_slack_answer(fields, input) {
+        return ctrlp_slack_form_error_plan(400.0, CP_SLACK_INVALID_ANSWER)
+    }
+    let value = match ca_opt_field(input, "value") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    let value_text = ctrlp_js_string(value)
+    let parsed_form = slack_form_from_value(form)
+    let outcome = parse_form_answer_entries(parsed_form, value_text)
+    if !outcome.ok {
+        let error = outcome.error
+        return ctrlp_slack_form_error_plan(400.0, error)
+    }
+    ctrlp_slack_form_reply_plan(ctrlp_form_answer_value(outcome.entries))
+}
+
+pub fn control_plane_slack_catch_plan_value(document: std.json.Value) -> std.json.Value {
+    let message = match ca_opt_field(document, "message") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    ctrlp_response(409.0, ctrlp_body_error(message))
+}
+
+// ---------------------------------------------------------------------------
+// Permission route plans
+
+pub fn control_plane_permission_scoped_value(document: std.json.Value) -> bool {
+    match ca_opt_field(document, "decision") {
+        .Some(.Str { value }) => value == CP_ALLOW_REPOSITORY_INSPECTION || value == CP_USE_REPOSITORY_TOOLS,
+        _ => false,
+    }
+}
+
+pub fn control_plane_permission_unknown_value(_document: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", ctrlp_num(404.0))
+    let out = ca_set(out, "body", ctrlp_body_error_ok(CP_UNKNOWN_REQUEST))
+    ca_set(out, "telemetry", ctrlp_telemetry("permission.reply.blocked", "blocked", .Some("unknown_request")))
+}
+
+pub fn control_plane_permission_fallback_value(document: std.json.Value) -> std.json.Value {
+    let peeked = ctrlp_field(document, "peeked")
+    let fallback = ctrlp_field(document, "inputSessionID")
+    let candidate: std.json.Value = match peeked {
+        .Null => fallback,
+        _ => peeked,
+    }
+    let ok = json_truthy(candidate)
+    let session_id = if ok { ctrlp_js_string(candidate) } else { "" }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(ok))
+    ca_set(out, "sessionID", ctrlp_str(session_id))
+}
+
+pub fn control_plane_permission_owner_session_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let owner = ctrlp_field(document, "owner")
+    let gate = ctrlp_owner_gate(state, owner)
+    if !gate.ok {
+        let out = ca_empty_object()
+        let out = ca_set(out, "ok", ctrlp_bool(false))
+        let out = ca_set(out, "code", ctrlp_str(gate.code))
+        let out = ca_set(out, "message", ctrlp_str(gate.message))
+        return ca_set(out, "sessionID", ctrlp_str(""))
+    }
+    let key = ctrlp_field_key(document, "requestID")
+    let pending = ctrlp_field(state, "pending")
+    let entry = ca_opt_field(pending, key)
+    if !ctrlp_option_truthy(entry) {
+        let out = ca_empty_object()
+        let out = ca_set(out, "ok", ctrlp_bool(false))
+        let out = ca_set(out, "code", ctrlp_str("not_pending"))
+        let out = ca_set(out, "message", ctrlp_str("not_pending"))
+        return ca_set(out, "sessionID", ctrlp_str(""))
+    }
+    let owner_session = ca_opt_field(owner, "sessionID")
+    if !ca_strict_option_eq(entry, owner_session) {
+        let out = ca_empty_object()
+        let out = ca_set(out, "ok", ctrlp_bool(false))
+        let out = ca_set(out, "code", ctrlp_str("foreign_turn"))
+        let out = ca_set(out, "message", ctrlp_str("foreign_turn"))
+        return ca_set(out, "sessionID", ctrlp_str(""))
+    }
+    let session_id = match entry {
+        .Some(.Str { value }) => value.clone(),
+        .Some(other) => ctrlp_js_string(other),
+        .None => "",
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(true))
+    let out = ca_set(out, "code", ctrlp_str(""))
+    let out = ca_set(out, "message", ctrlp_str(""))
+    ca_set(out, "sessionID", ctrlp_str(session_id))
+}
+
+pub fn control_plane_permission_reply_decision_value(document: std.json.Value) -> std.json.Value {
+    let supported = match ca_opt_field(document, "decision") {
+        .Some(.Str { value }) => value == "once" || value == "always" || value == "reject",
+        _ => false,
+    }
+    if supported {
+        let out = ca_empty_object()
+        let out = ca_set(out, "ok", ctrlp_bool(true))
+        let out = ca_set(out, "status", ctrlp_num(0.0))
+        return ca_set(out, "body", .Null)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(false))
+    let out = ca_set(out, "status", ctrlp_num(409.0))
+    ca_set(out, "body", ctrlp_body_error("stale"))
+}
+
+fn ctrlp_permission_respond_plan(
+    status: f64,
+    body: std.json.Value,
+    telemetry: std.json.Value,
+) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("respond"))
+    let out = ca_set(out, "status", ctrlp_num(status))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "messagePresent", ctrlp_bool(false))
+    let out = ca_set(out, "message", ctrlp_str(""))
+    ca_set(out, "telemetry", telemetry)
+}
+
+fn ctrlp_permission_reply_plan(message_present: bool, message: str) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("reply"))
+    let out = ca_set(out, "status", ctrlp_num(0.0))
+    let out = ca_set(out, "body", .Null)
+    let out = ca_set(out, "messagePresent", ctrlp_bool(message_present))
+    let out = ca_set(out, "message", ctrlp_str(message))
+    ca_set(out, "telemetry", .Null)
+}
+
+pub fn control_plane_permission_live_plan_value(document: std.json.Value) -> std.json.Value {
+    let live = ctrlp_field(document, "live")
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let request_id = match ca_opt_field(document, "requestID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let valid = if live.is_object() {
+        let session_match = match ca_opt_field(live, "sessionID") {
+            .Some(.Str { value }) => value == session_id,
+            _ => false,
+        }
+        let id_match = match ca_opt_field(live, "id") {
+            .Some(.Str { value }) => value == request_id,
+            _ => false,
+        }
+        let action_truthy = ctrlp_option_truthy(ca_opt_field(live, "action"))
+        session_match && id_match && action_truthy
+    } else { false }
+    if !valid {
+        return ctrlp_permission_respond_plan(503.0,
+            ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE), .Null)
+    }
+    let decision = match ca_opt_field(document, "decision") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let live_action = match ca_opt_field(live, "action") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if decision == "always" && live_action == CP_REPOSITORY_INSPECTION {
+        return ctrlp_permission_respond_plan(409.0,
+            ctrlp_body_error("repository_inspection_requires_turn_grant"),
+            ctrlp_telemetry("permission.reply.blocked", "blocked", .Some("repository_inspection_requires_turn_grant")))
+    }
+    if decision == "reject" {
+        let feedback = ctrlp_denial_text(ca_opt_field(document, "message"))
+        if feedback.present { return ctrlp_permission_reply_plan(true, feedback.message) }
+        return ctrlp_permission_reply_plan(true, CP_DENIED_FEEDBACK.clone())
+    }
+    ctrlp_permission_reply_plan(false, "")
+}
+
+pub fn control_plane_permission_error_plan_value(document: std.json.Value) -> std.json.Value {
+    let request_id = match ca_opt_field(document, "requestID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let error_id = match ca_opt_field(document, "errorRequestID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let not_found = ctrlp_bool_field(document, "permissionNotFound")
+    let error_present = ctrlp_bool_field(document, "errorRequestIDPresent")
+    if not_found && error_present && error_id == request_id {
+        let out = ca_empty_object()
+        let out = ca_set(out, "action", ctrlp_str("clear"))
+        let out = ca_set(out, "status", ctrlp_num(409.0))
+        let out = ca_set(out, "body", ctrlp_body_error("not_pending"))
+        return ca_set(out, "telemetry", .Null)
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "action", ctrlp_str("fail"))
+    let out = ca_set(out, "status", ctrlp_num(503.0))
+    let out = ca_set(out, "body", ctrlp_body_error(CP_QUESTIONS_UNAVAILABLE))
+    ca_set(out, "telemetry", ctrlp_telemetry("permission.reply.failed", "failed", .Some("upstream_rejected")))
+}
+
+pub fn control_plane_permission_generic_gate_value(document: std.json.Value) -> std.json.Value {
+    if ctrlp_bool_field(document, "pendingUpgrade") {
+        let out = ca_empty_object()
+        let out = ca_set(out, "blocked", ctrlp_bool(true))
+        let out = ca_set(out, "status", ctrlp_num(409.0))
+        let out = ca_set(out, "body", ctrlp_body_error(CP_UPGRADE_PENDING_ERROR))
+        return ca_set(out, "telemetry",
+            ctrlp_telemetry("permission.reply.blocked", "blocked", .Some("runtime_upgrade_pending")))
+    }
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", ctrlp_bool(false))
+    let out = ca_set(out, "status", ctrlp_num(0.0))
+    let out = ca_set(out, "body", .Null)
+    ca_set(out, "telemetry", .Null)
+}
+
+pub fn control_plane_permission_scoped_result_value(document: std.json.Value) -> std.json.Value {
+    let ok = ctrlp_bool_field(document, "ok")
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(ok))
+    if ok {
+        let out = ca_set(out, "success", ctrlp_ok_response_value())
+        return ca_set(out, "telemetry", ctrlp_telemetry("permission.resolved", "approved", .None))
+    }
+    let out = ca_set(out, "success", .Null)
+    ca_set(out, "telemetry",
+        ctrlp_telemetry("permission.resolved", "blocked", .Some("scoped_inspection_refused")))
+}
+
+pub fn control_plane_permission_resolved_telemetry_value(document: std.json.Value) -> std.json.Value {
+    let decision = match ca_opt_field(document, "decision") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let result = if decision == "reject" { "denied" } else { "approved" }
+    ctrlp_telemetry("permission.resolved", result, .None)
+}
+
+pub fn control_plane_permission_clear_failed_value(_document: std.json.Value) -> std.json.Value {
+    ctrlp_telemetry("permission.reply.failed", "failed", .Some("local_clear_failed"))
+}
+
+pub fn control_plane_repository_turn_id_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let turn_id = match ca_opt_field(state, "turnID") {
+        .None => "",
+        .Some(.Null) => "",
+        .Some(.Str { value }) => value.clone(),
+        .Some(value) => ctrlp_js_string(value),
+    }
+    let out = ca_empty_object()
+    ca_set(out, "turnID", ctrlp_str(turn_id))
+}
+
+// ---------------------------------------------------------------------------
+// Form reply and observation plans
+
+pub fn control_plane_reply_upgrade_gate_value(document: std.json.Value) -> std.json.Value {
+    let blocked = ctrlp_bool_field(document, "pendingUpgrade")
+    let out = ca_empty_object()
+    let out = ca_set(out, "blocked", ctrlp_bool(blocked))
+    let message = if blocked { CP_UPGRADE_PENDING_REPLY_MESSAGE } else { "" }
+    ca_set(out, "message", ctrlp_str(message))
+}
+
+pub fn control_plane_reply_form_plan_value(document: std.json.Value) -> std.json.Value {
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let form = ctrlp_field(document, "form")
+    if !ctrlp_pending_form_gate(session_id, form) {
+        let out = ca_empty_object()
+        let out = ca_set(out, "ok", ctrlp_bool(false))
+        let out = ca_set(out, "conflict", ctrlp_str("not_pending"))
+        let out = ca_set(out, "message", ctrlp_str(CP_FORM_NOT_PENDING_MESSAGE))
+        let out = ca_set(out, "action", ctrlp_str(""))
+        return ca_set(out, "cancelMessage", ctrlp_str(""))
+    }
+    let answer = ctrlp_field(document, "answer")
+    let reply = json_truthy(answer)
+    let out = ca_empty_object()
+    let out = ca_set(out, "ok", ctrlp_bool(true))
+    let out = ca_set(out, "conflict", ctrlp_str(""))
+    let out = ca_set(out, "message", ctrlp_str(""))
+    let action = if reply { "reply" } else { "cancel" }
+    let out = ca_set(out, "action", ctrlp_str(action))
+    let cancel_message = if reply { "" } else { CP_FORM_CANCEL_MESSAGE }
+    ca_set(out, "cancelMessage", ctrlp_str(cancel_message))
+}
+
+pub fn control_plane_form_observation_plan_value(document: std.json.Value) -> std.json.Value {
+    let state = ctrlp_field(document, "state")
+    let session_id = match ca_opt_field(document, "sessionID") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let budget = ctrlp_field(state, "budgetReservation")
+    let reservation_id: std.json.Value = if budget.is_object() {
+        match ca_opt_field(budget, "reservationID") {
+            .Some(value) => value,
+            .None => ca_undefined_value(),
+        }
+    } else { ca_undefined_value() }
+    let reservation_date: std.json.Value = if budget.is_object() {
+        match ca_opt_field(budget, "date") {
+            .Some(value) => value,
+            .None => ca_undefined_value(),
+        }
+    } else { ca_undefined_value() }
+    let payload = ca_empty_object()
+    let payload = ca_set(payload, "reservationID", reservation_id)
+    let payload = ca_set(payload, "reservationDate", reservation_date)
+    let payload = ca_set(payload, "sessionID", ctrlp_str(session_id))
+    let payload = ca_set(payload, "reason", ctrlp_str("form-completion-poll"))
+    let out = ca_empty_object()
+    let out = ca_set(out, "delayMs", ctrlp_num(CP_FORM_COMPLETION_POLL_MS))
+    ca_set(out, "payload", payload)
+}
+
+// ---------------------------------------------------------------------------
+// ABI glue
+
+priv fn ctrlp_input_object(input: [u8]) -> Option<std.json.Value> {
+    let document = match read_json(input) {
+        .Some(value) => value,
+        .None => { return .None },
+    }
+    if !document.is_object() { return .None }
+    .Some(document)
+}
+
+pub fn control_plane_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(control_plane_constants_value(), mut out)
+}
+
+pub fn control_plane_ok_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(ca_raw_json(ctrlp_ok_response_value()), mut out)
+}
+
+pub fn control_plane_slack_input_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_input_gate_value(document)), mut out)
+}
+
+pub fn control_plane_denial_feedback_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_denial_feedback_value(document)), mut out)
+}
+
+pub fn control_plane_answer_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_input_value(document)), mut out)
+}
+
+pub fn control_plane_answer_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_plan_value(document)), mut out)
+}
+
+pub fn control_plane_answer_error_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_answer_error_value(document)), mut out)
+}
+
+pub fn control_plane_owner_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_owner_gate_value(document)), mut out)
+}
+
+pub fn control_plane_pending_forms_access_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_pending_forms_access_value(document)), mut out)
+}
+
+pub fn control_plane_questions_precheck_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_precheck_value(document)), mut out)
+}
+
+pub fn control_plane_questions_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_plan_value(document)), mut out)
+}
+
+pub fn control_plane_questions_unavailable_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_questions_unavailable_value(document)), mut out)
+}
+
+pub fn control_plane_slack_blocked_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_blocked_value(document)), mut out)
+}
+
+pub fn control_plane_slack_form_index_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_form_index_value(document)), mut out)
+}
+
+pub fn control_plane_slack_form_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_form_plan_value(document)), mut out)
+}
+
+pub fn control_plane_slack_catch_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_slack_catch_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_unknown_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_unknown_value(document)), mut out)
+}
+
+pub fn control_plane_permission_fallback_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_fallback_value(document)), mut out)
+}
+
+pub fn control_plane_permission_owner_session_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_owner_session_value(document)), mut out)
+}
+
+pub fn control_plane_permission_reply_decision_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_reply_decision_value(document)), mut out)
+}
+
+pub fn control_plane_permission_live_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_live_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_error_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_error_plan_value(document)), mut out)
+}
+
+pub fn control_plane_permission_generic_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_generic_gate_value(document)), mut out)
+}
+
+pub fn control_plane_permission_scoped_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_scoped_result_value(document)), mut out)
+}
+
+pub fn control_plane_permission_resolved_telemetry_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_resolved_telemetry_value(document)), mut out)
+}
+
+pub fn control_plane_permission_clear_failed_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_permission_clear_failed_value(document)), mut out)
+}
+
+pub fn control_plane_repository_turn_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_repository_turn_id_value(document)), mut out)
+}
+
+pub fn control_plane_reply_upgrade_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_reply_upgrade_gate_value(document)), mut out)
+}
+
+pub fn control_plane_reply_form_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_reply_form_plan_value(document)), mut out)
+}
+
+pub fn control_plane_form_observation_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(ca_raw_json(control_plane_form_observation_plan_value(document)), mut out)
+}
+
+pub fn control_plane_blocking_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_blocking_phase_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_pending_form_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_pending_form_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_slack_cancel_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_slack_cancel_value(document) { 1 } else { 0 }
+}
+
+pub fn control_plane_permission_scoped_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = out
+    let document = match ctrlp_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    if control_plane_permission_scoped_value(document) { 1 } else { 0 }
+}
+
+@export("control_plane_constants")
+pub fn wasm_control_plane_constants(input: [u8], mut out: [u8]) -> i32 { control_plane_constants_abi(input, mut out) }
+
+@export("control_plane_blocking_phase")
+pub fn wasm_control_plane_blocking_phase(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_blocking_phase_abi(input, mut out) == 1
+}
+
+@export("control_plane_denial_feedback")
+pub fn wasm_control_plane_denial_feedback(input: [u8], mut out: [u8]) -> i32 { control_plane_denial_feedback_abi(input, mut out) }
+
+@export("control_plane_answer_input")
+pub fn wasm_control_plane_answer_input(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_input_abi(input, mut out) }
+
+@export("control_plane_answer_plan")
+pub fn wasm_control_plane_answer_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_plan_abi(input, mut out) }
+
+@export("control_plane_answer_error")
+pub fn wasm_control_plane_answer_error(input: [u8], mut out: [u8]) -> i32 { control_plane_answer_error_abi(input, mut out) }
+
+@export("control_plane_owner_gate")
+pub fn wasm_control_plane_owner_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_owner_gate_abi(input, mut out) }
+
+@export("control_plane_pending_forms_access")
+pub fn wasm_control_plane_pending_forms_access(input: [u8], mut out: [u8]) -> i32 { control_plane_pending_forms_access_abi(input, mut out) }
+
+@export("control_plane_questions_precheck")
+pub fn wasm_control_plane_questions_precheck(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_precheck_abi(input, mut out) }
+
+@export("control_plane_questions_plan")
+pub fn wasm_control_plane_questions_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_plan_abi(input, mut out) }
+
+@export("control_plane_questions_unavailable")
+pub fn wasm_control_plane_questions_unavailable(input: [u8], mut out: [u8]) -> i32 { control_plane_questions_unavailable_abi(input, mut out) }
+
+@export("control_plane_slack_blocked")
+pub fn wasm_control_plane_slack_blocked(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_blocked_abi(input, mut out) }
+
+@export("control_plane_slack_input_gate")
+pub fn wasm_control_plane_slack_input_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_input_gate_abi(input, mut out) }
+
+@export("control_plane_slack_form_index")
+pub fn wasm_control_plane_slack_form_index(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_form_index_abi(input, mut out) }
+
+@export("control_plane_slack_form_plan")
+pub fn wasm_control_plane_slack_form_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_form_plan_abi(input, mut out) }
+
+@export("control_plane_slack_catch_plan")
+pub fn wasm_control_plane_slack_catch_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_slack_catch_plan_abi(input, mut out) }
+
+@export("control_plane_permission_unknown")
+pub fn wasm_control_plane_permission_unknown(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_unknown_abi(input, mut out) }
+
+@export("control_plane_permission_fallback")
+pub fn wasm_control_plane_permission_fallback(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_fallback_abi(input, mut out) }
+
+@export("control_plane_permission_owner_session")
+pub fn wasm_control_plane_permission_owner_session(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_owner_session_abi(input, mut out) }
+
+@export("control_plane_permission_reply_decision")
+pub fn wasm_control_plane_permission_reply_decision(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_reply_decision_abi(input, mut out) }
+
+@export("control_plane_permission_live_plan")
+pub fn wasm_control_plane_permission_live_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_live_plan_abi(input, mut out) }
+
+@export("control_plane_permission_error_plan")
+pub fn wasm_control_plane_permission_error_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_error_plan_abi(input, mut out) }
+
+@export("control_plane_permission_generic_gate")
+pub fn wasm_control_plane_permission_generic_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_generic_gate_abi(input, mut out) }
+
+@export("control_plane_permission_scoped_result")
+pub fn wasm_control_plane_permission_scoped_result(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_scoped_result_abi(input, mut out) }
+
+@export("control_plane_permission_resolved_telemetry")
+pub fn wasm_control_plane_permission_resolved_telemetry(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_resolved_telemetry_abi(input, mut out) }
+
+@export("control_plane_permission_clear_failed")
+pub fn wasm_control_plane_permission_clear_failed(input: [u8], mut out: [u8]) -> i32 { control_plane_permission_clear_failed_abi(input, mut out) }
+
+@export("control_plane_repository_turn_id")
+pub fn wasm_control_plane_repository_turn_id(input: [u8], mut out: [u8]) -> i32 { control_plane_repository_turn_id_abi(input, mut out) }
+
+@export("control_plane_reply_upgrade_gate")
+pub fn wasm_control_plane_reply_upgrade_gate(input: [u8], mut out: [u8]) -> i32 { control_plane_reply_upgrade_gate_abi(input, mut out) }
+
+@export("control_plane_reply_form_plan")
+pub fn wasm_control_plane_reply_form_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_reply_form_plan_abi(input, mut out) }
+
+@export("control_plane_form_observation_plan")
+pub fn wasm_control_plane_form_observation_plan(input: [u8], mut out: [u8]) -> i32 { control_plane_form_observation_plan_abi(input, mut out) }
+
+@export("control_plane_pending_form")
+pub fn wasm_control_plane_pending_form(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_pending_form_abi(input, mut out) == 1
+}
+
+@export("control_plane_slack_cancel")
+pub fn wasm_control_plane_slack_cancel(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_slack_cancel_abi(input, mut out) == 1
+}
+
+@export("control_plane_permission_scoped")
+pub fn wasm_control_plane_permission_scoped(input: [u8]) -> bool {
+    let out: [u8; 1] = [0; 1]
+    control_plane_permission_scoped_abi(input, mut out) == 1
+}
+
+@export("control_plane_ok_response")
+pub fn wasm_control_plane_ok_response(input: [u8], mut out: [u8]) -> i32 { control_plane_ok_response_abi(input, mut out) }
+
