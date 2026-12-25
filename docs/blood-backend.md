@@ -5203,3 +5203,18 @@ All 141 comparisons matched the previous selection helper, including duplicate
 query parameters, malformed receipts and stale heads. A warmed Bun benchmark
 of a valid query, receipt and head together measured 10.18 µs before and
 31.26 µs after (median of seven rounds of 2,000 iterations).
+
+### Slack workspace review
+
+`slack_review_gate` takes raw argument bytes and two flags (reader available,
+read failed). An empty reply requests one read. TypeScript invokes the reader
+and reports failure without forwarding diagnostics. `format_slack_workspace_review`
+takes `SlackWorkspaceReview` JSON and returns UTF-8 text. Blood checks the observed
+commit and tree, shows the first six current checks in input order, and verifies
+publication and evidence links. Code spans use the evidence UTF-16 slicer before
+Slack escaping. The 3,800-unit limit applies to the complete bound review.
+
+Against `91a53c49`, 642 Bun comparisons matched, including split emoji, command
+errors, invalid links and the 3,799/3,800/3,801-unit boundary. With pending, stale
+and retained publications, warmed median time over five rounds of 200 calls rose
+from 11.19 to 41.33 µs for one check and from 319.08 to 747.76 µs for 80 checks.
