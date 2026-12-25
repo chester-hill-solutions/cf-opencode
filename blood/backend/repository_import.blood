@@ -1,0 +1,1038 @@
+namespace aboiteau.backend
+
+// Pure policy for src/conversation/repository-import.ts.
+//
+// Importer response scope/digest/receipt validation and projection, response
+// status classification, scope and peer-token gates, stored binding/import
+// identity validation and ordering, import scope matching, request payload/
+// header/timeout plans, immutable revision-input construction, revision UUID
+// formatting and mismatch decisions, and persist acknowledgement decisions live
+// here. Network I/O, AbortSignal timeouts, bounded response reading, body
+// cancellation, WebCrypto SHA-256, store reads/writes, error classes/throw
+// mapping and orchestration stay in TypeScript. This module reuses
+// workspace_repository.blood binding/receipt/identity parsers, canonical JSON
+// builders and selection equality, workspace_check.blood UUID/digest checks,
+// publication_contract.blood UUID validation and abi.blood JSON/UTF helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const RI_IMPORT_PATH: str = "https://workspace-importer/workspace/repository/import"
+pub const RI_IMPORT_FETCH_TIMEOUT_MS: f64 = 1_200_000.0
+pub const RI_MAX_RESPONSE_BYTES: f64 = 4096.0
+pub const RI_READ_TIMEOUT_MS: f64 = 5000.0
+pub const RI_REQUEST_METHOD: str = "POST"
+pub const RI_CONTENT_TYPE: str = "application/json"
+pub const RI_REDIRECT: str = "manual"
+
+pub const RI_DETAIL_INVALID_RECEIPT: str = "repository importer returned an invalid receipt"
+pub const RI_DETAIL_SCOPE_UNAVAILABLE: str = "trusted repository import scope is unavailable"
+pub const RI_DETAIL_REFUSED: str = "trusted repository import was refused"
+pub const RI_DETAIL_NO_BINDING: str = "repository import identity has no selected binding"
+pub const RI_DETAIL_IDENTITY_CONFLICT: str = "repository import identity conflicts with the selected binding"
+pub const RI_DETAIL_REVISION_MISMATCH: str = "repository import identity does not match its immutable revision"
+pub const RI_DETAIL_SCOPE_MISMATCH: str = "trusted repository import did not match the selected binding"
+pub const RI_DETAIL_PERSIST_FAILED: str = "repository import identity could not be persisted"
+
+@derive(std.Json)
+pub struct RiConstantsOut {
+    importPath: str
+    timeoutMs: f64
+    maxResponseBytes: f64
+    readTimeoutMs: f64
+}
+
+@derive(Copy, std.Json)
+pub struct RiStatusGateIn {
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RiStatusGateOut {
+    action: str
+    errorKind: str
+    detail: str
+}
+
+@derive(std.Json)
+pub struct RiScopeIn {
+    tenantID: std.json.Value = .Null
+    conversationID: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RiValidOut {
+    valid: bool
+}
+
+@derive(std.Json)
+pub struct RiTokenIn {
+    peerToken: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiParseResponseIn {
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiParseResponseOut {
+    ok: bool
+    errorKind: str
+    detail: str
+    responseJson: str
+}
+
+@derive(std.Json)
+pub struct RiMatchesScopeIn {
+    imported: std.json.Value = .Null
+    binding: std.json.Value = .Null
+    tenantID: std.json.Value = .Null
+    conversationID: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct RiMatchOut {
+    matches: bool
+}
+
+@derive(std.Json)
+pub struct RiStateGateIn {
+    bindingPresent: bool = false
+    binding: std.json.Value = .Null
+    importPresent: bool = false
+    importIdentity: std.json.Value = .Null
+    importerPresent: bool = false
+    tenantID: std.json.Value = .Null
+    conversationID: std.json.Value = .Null
+    peerToken: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiStateGateOut {
+    action: str
+    errorKind: str
+    detail: str
+    expectedInput: str
+    revisionID: str
+    mismatchDetail: str
+    bindingJson: str
+}
+
+@derive(std.Json)
+pub struct RiIdentityGateIn {
+    binding: std.json.Value = .Null
+    identity: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiIdentityGateOut {
+    action: str
+    errorKind: str
+    detail: str
+    expectedInput: str
+    revisionID: str
+    mismatchDetail: str
+}
+
+@derive(std.Json)
+pub struct RiReceiptGateIn {
+    imported: std.json.Value = .Null
+    binding: std.json.Value = .Null
+    tenantID: std.json.Value = .Null
+    conversationID: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiReceiptGateOut {
+    action: str
+    errorKind: str
+    detail: str
+    expectedInput: str
+    revisionID: str
+    mismatchDetail: str
+    receiptJson: str
+    identityJson: str
+}
+
+@derive(std.Json)
+pub struct RiRequestPlanIn {
+    tenantID: str = ""
+    conversationID: str = ""
+    peerToken: str = ""
+    binding: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct RiRequestPlanOut {
+    ok: bool
+    path: str
+    method: str
+    authorization: str
+    contentType: str
+    body: str
+    timeoutMs: f64
+    redirect: str
+    maxResponseBytes: f64
+    readTimeoutMs: f64
+}
+
+@derive(std.Json)
+pub struct RiRevisionInputIn {
+    binding: std.json.Value = .Null
+    commit: str = ""
+    tree: str = ""
+    snapshotSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct RiRevisionInputOut {
+    ok: bool
+    inputJson: str
+}
+
+@derive(std.Json)
+pub struct RiRevisionIdIn {
+    digestHex: str = ""
+}
+
+@derive(std.Json)
+pub struct RiRevisionIdOut {
+    ok: bool
+    revisionID: str
+}
+
+@derive(std.Json)
+pub struct RiVerifyRevisionIn {
+    digestHex: str = ""
+    revisionID: str = ""
+    mismatchDetail: str = ""
+}
+
+@derive(std.Json)
+pub struct RiVerifyOut {
+    ok: bool
+    detail: str
+    revisionID: str
+}
+
+@derive(Copy, std.Json)
+pub struct RiPersistGateIn {
+    acknowledged: bool = false
+}
+
+@derive(std.Json)
+pub struct RiPersistGateOut {
+    ok: bool
+    errorKind: str
+    detail: str
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn ri_str_field(value: std.json.Value, key: str) -> Option<str> {
+    match json_get(value, key) {
+        .Some(.Str { value: text }) => .Some(text),
+        _ => .None,
+    }
+}
+
+priv fn ri_record(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ri_schema_version_one(value: std.json.Value) -> bool {
+    match json_get(value, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(version) => version == 1.0,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Exact own-field closure: object with exactly the listed string keys.
+priv fn ri_exact_keys(value: std.json.Value, keys: [str]) -> bool {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    if (root.kind() ?? .Null) != .Object { return false }
+    if cursor_field_count(root) != keys.len() { return false }
+    if !cursor_only_fields(root, keys) { return false }
+    for name in keys {
+        match cursor_field(root, name) {
+            .Some(_) => {},
+            .None => { return false }
+        }
+    }
+    true
+}
+
+priv fn ri_binding_value(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_binding_cursor(root)
+}
+
+priv fn ri_receipt_value(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_receipt_cursor(root)
+}
+
+priv fn ri_identity_value(value: std.json.Value) -> Option<WorkspaceRepositoryImportIdentityOut> {
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_repository_parse_import_identity_cursor(root)
+}
+
+struct RiIdentityFields {
+    bindingJson: str
+    commit: str
+    tree: str
+    snapshotSHA256: str
+}
+
+priv fn ri_identity_input_json(fields: RiIdentityFields) -> str {
+    let text: str = "{\"schemaVersion\":1,\"binding\":"
+    text.push(fields.bindingJson)
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(fields.commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(fields.tree))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(fields.snapshotSHA256))
+    text.push("}")
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Response status and scope/token gates
+
+pub fn repository_import_constants_value() -> RiConstantsOut {
+    RiConstantsOut {
+        importPath: RI_IMPORT_PATH.clone(),
+        timeoutMs: RI_IMPORT_FETCH_TIMEOUT_MS,
+        maxResponseBytes: RI_MAX_RESPONSE_BYTES,
+        readTimeoutMs: RI_READ_TIMEOUT_MS,
+    }
+}
+
+pub fn repository_import_status_gate_value(status: f64) -> RiStatusGateOut {
+    if status == 408.0 || status == 425.0 || status == 429.0 || status >= 500.0 {
+        return RiStatusGateOut { action: "cancel", errorKind: "unavailable", detail: "" }
+    }
+    if !(status >= 200.0 && status <= 299.0) {
+        return RiStatusGateOut {
+            action: "cancel",
+            errorKind: "conflict",
+            detail: RI_DETAIL_REFUSED.clone(),
+        }
+    }
+    RiStatusGateOut { action: "parse", errorKind: "", detail: "" }
+}
+
+pub fn repository_import_valid_scope_value(tenant_value: std.json.Value, conversation_value: std.json.Value) -> bool {
+    let tenant = match tenant_value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let conversation = match conversation_value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    if tenant.len() == 0u64 || utf16_length(tenant) > 256u64 { return false }
+    if conversation.len() == 0u64 || utf16_length(conversation) > 256u64 { return false }
+    true
+}
+
+pub fn repository_import_valid_peer_token_value(peer_token: std.json.Value) -> bool {
+    let token = match peer_token {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let length = utf16_length(token)
+    if length < 16u64 || length > 4096u64 { return false }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c == 13u8 || c == 10u8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Importer response validation
+
+priv fn ri_response_scope_valid(value: std.json.Value) -> bool {
+    if !ri_schema_version_one(value) { return false }
+    match ri_str_field(value, "tenantID") {
+        .Some(_) => {},
+        .None => { return false }
+    }
+    match ri_str_field(value, "conversationID") {
+        .Some(_) => {},
+        .None => { return false }
+    }
+    let binding_id = match ri_str_field(value, "bindingID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !workspace_check_uuid_text(binding_id) { return false }
+    match json_get(value, "reused") {
+        .Some(.Bool { .. }) => true,
+        _ => false,
+    }
+}
+
+priv fn ri_response_digests_valid(value: std.json.Value) -> bool {
+    let revision_id = match ri_str_field(value, "revisionID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !workspace_check_uuid_text(revision_id) { return false }
+    let commit = match ri_str_field(value, "commit") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !workspace_repository_commit_text(commit) { return false }
+    let tree = match ri_str_field(value, "tree") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !workspace_repository_commit_text(tree) { return false }
+    let snapshot = match ri_str_field(value, "snapshotSHA256") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    workspace_check_digest_text(snapshot)
+}
+
+priv fn ri_parse_response_invalid() -> RiParseResponseOut {
+    RiParseResponseOut {
+        ok: false,
+        errorKind: "conflict",
+        detail: RI_DETAIL_INVALID_RECEIPT.clone(),
+        responseJson: "",
+    }
+}
+
+pub fn repository_import_parse_response_value(value: std.json.Value) -> RiParseResponseOut {
+    let required: [str; 10] = [
+        "schemaVersion", "tenantID", "conversationID", "bindingID", "revisionID",
+        "commit", "tree", "snapshotSHA256", "reused", "binding",
+    ]
+    if !ri_exact_keys(value, required) { return ri_parse_response_invalid() }
+    if !ri_response_scope_valid(value) { return ri_parse_response_invalid() }
+    if !ri_response_digests_valid(value) { return ri_parse_response_invalid() }
+    let binding_value = match json_get(value, "binding") {
+        .Some(v) => v,
+        .None => { return ri_parse_response_invalid() }
+    }
+    if !ri_record(binding_value) { return ri_parse_response_invalid() }
+    let binding = match ri_receipt_value(binding_value) {
+        .Some(v) => v,
+        .None => { return ri_parse_response_invalid() }
+    }
+    let tenant = match ri_str_field(value, "tenantID") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let conversation = match ri_str_field(value, "conversationID") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let binding_id = match ri_str_field(value, "bindingID") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let revision_id = match ri_str_field(value, "revisionID") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let commit = match ri_str_field(value, "commit") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let tree = match ri_str_field(value, "tree") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let snapshot = match ri_str_field(value, "snapshotSHA256") { .Some(v) => v, .None => { return ri_parse_response_invalid() } }
+    let reused = match json_get(value, "reused") {
+        .Some(.Bool { value: flag }) => flag,
+        _ => { return ri_parse_response_invalid() }
+    }
+    let text: str = "{\"tenantID\":"
+    text.push(std.json.encode<str>(tenant))
+    text.push(",\"conversationID\":")
+    text.push(std.json.encode<str>(conversation))
+    text.push(",\"bindingID\":")
+    text.push(std.json.encode<str>(binding_id))
+    text.push(",\"revisionID\":")
+    text.push(std.json.encode<str>(revision_id))
+    text.push(",\"commit\":")
+    text.push(std.json.encode<str>(commit))
+    text.push(",\"tree\":")
+    text.push(std.json.encode<str>(tree))
+    text.push(",\"snapshotSHA256\":")
+    text.push(std.json.encode<str>(snapshot))
+    text.push(",\"reused\":")
+    text.push(if reused { "true" } else { "false" })
+    text.push(",\"binding\":")
+    text.push(workspace_repository_binding_json(binding))
+    text.push("}")
+    RiParseResponseOut { ok: true, errorKind: "", detail: "", responseJson: text }
+}
+
+// ---------------------------------------------------------------------------
+// Import scope matching
+
+pub fn repository_import_matches_scope_value(
+    imported: std.json.Value,
+    binding: std.json.Value,
+    tenant_value: std.json.Value,
+    conversation_value: std.json.Value,
+) -> bool {
+    let tenant = match tenant_value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let conversation = match conversation_value {
+        .Str { value } => value,
+        _ => { return false }
+    }
+    let imported_tenant = match ri_str_field(imported, "tenantID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if imported_tenant != tenant { return false }
+    let imported_conversation = match ri_str_field(imported, "conversationID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if imported_conversation != conversation { return false }
+    let imported_binding_id = match ri_str_field(imported, "bindingID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let binding_binding_id = match ri_str_field(binding, "bindingID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if imported_binding_id != binding_binding_id { return false }
+    let imported_binding = match json_get(imported, "binding") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if !ri_record(imported_binding) { return false }
+    let nested_binding_id = match ri_str_field(imported_binding, "bindingID") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if nested_binding_id != binding_binding_id { return false }
+    if !workspace_repository_same_selection_values(imported_binding, binding) { return false }
+    let imported_binding_base = match ri_str_field(imported_binding, "baseCommit") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let imported_commit = match ri_str_field(imported, "commit") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if imported_binding_base != imported_commit { return false }
+    let binding_status = match ri_str_field(binding, "status") {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if binding_status == "bound" {
+        let binding_base = match ri_str_field(binding, "baseCommit") {
+            .Some(v) => v,
+            .None => { return false }
+        }
+        if imported_commit != binding_base { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Stored binding/identity gates
+
+priv fn ri_state_error(kind: str, detail: str) -> RiStateGateOut {
+    RiStateGateOut {
+        action: "error",
+        errorKind: kind.clone(),
+        detail: detail.clone(),
+        expectedInput: "",
+        revisionID: "",
+        mismatchDetail: "",
+        bindingJson: "",
+    }
+}
+
+priv fn ri_state_done() -> RiStateGateOut {
+    RiStateGateOut {
+        action: "done",
+        errorKind: "",
+        detail: "",
+        expectedInput: "",
+        revisionID: "",
+        mismatchDetail: "",
+        bindingJson: "",
+    }
+}
+
+priv fn ri_identity_error(kind: str, detail: str) -> RiIdentityGateOut {
+    RiIdentityGateOut {
+        action: "error",
+        errorKind: kind.clone(),
+        detail: detail.clone(),
+        expectedInput: "",
+        revisionID: "",
+        mismatchDetail: "",
+    }
+}
+
+priv fn ri_identity_verify(
+    binding: WorkspaceRepositoryBindingOut,
+    identity: WorkspaceRepositoryImportIdentityOut,
+) -> RiIdentityGateOut {
+    let base_commit = match binding.baseCommit.clone() {
+        .Some(v) => v,
+        .None => ""
+    }
+    if binding.status != "bound" || identity.bindingID != binding.bindingID || identity.commit != base_commit {
+        return ri_identity_error("conflict", RI_DETAIL_IDENTITY_CONFLICT.clone())
+    }
+    let commit = identity.commit.clone()
+    let tree = identity.tree.clone()
+    let snapshot = identity.snapshotSHA256.clone()
+    let revision = identity.revisionID.clone()
+    let binding_json = workspace_repository_binding_json(binding)
+    let expected = ri_identity_input_json(RiIdentityFields {
+        bindingJson: binding_json,
+        commit,
+        tree,
+        snapshotSHA256: snapshot,
+    })
+    RiIdentityGateOut {
+        action: "verify_identity",
+        errorKind: "",
+        detail: "",
+        expectedInput: expected,
+        revisionID: revision,
+        mismatchDetail: RI_DETAIL_REVISION_MISMATCH.clone(),
+    }
+}
+
+pub fn repository_import_identity_gate_value(
+    binding_value: std.json.Value,
+    identity_value: std.json.Value,
+) -> RiIdentityGateOut {
+    let binding = match ri_binding_value(binding_value) {
+        .Some(v) => v,
+        .None => { return ri_identity_error("conflict", "") }
+    }
+    let identity = match ri_identity_value(identity_value) {
+        .Some(v) => v,
+        .None => { return ri_identity_error("conflict", "") }
+    }
+    ri_identity_verify(binding, identity)
+}
+
+pub fn repository_import_state_gate_value(input: RiStateGateIn) -> RiStateGateOut {
+    if !input.bindingPresent {
+        if input.importPresent {
+            return ri_state_error("conflict", RI_DETAIL_NO_BINDING.clone())
+        }
+        return ri_state_done()
+    }
+    let binding = match ri_binding_value(input.binding) {
+        .Some(v) => v,
+        .None => { return ri_state_error("conflict", "") }
+    }
+    if input.importPresent {
+        let identity = match ri_identity_value(input.importIdentity) {
+            .Some(v) => v,
+            .None => { return ri_state_error("conflict", "") }
+        }
+        let gate = ri_identity_verify(binding, identity)
+        return RiStateGateOut {
+            action: gate.action,
+            errorKind: gate.errorKind,
+            detail: gate.detail,
+            expectedInput: gate.expectedInput,
+            revisionID: gate.revisionID,
+            mismatchDetail: gate.mismatchDetail,
+            bindingJson: "",
+        }
+    }
+    if !input.importerPresent {
+        if binding.status == "pending" {
+            return ri_state_error("unavailable", "")
+        }
+        return ri_state_done()
+    }
+    if !repository_import_valid_scope_value(input.tenantID, input.conversationID) ||
+        !repository_import_valid_peer_token_value(input.peerToken) {
+        return ri_state_error("conflict", RI_DETAIL_SCOPE_UNAVAILABLE.clone())
+    }
+    RiStateGateOut {
+        action: "request",
+        errorKind: "",
+        detail: "",
+        expectedInput: "",
+        revisionID: "",
+        mismatchDetail: "",
+        bindingJson: workspace_repository_binding_json(binding),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verified receipt and revision verification
+
+priv fn ri_receipt_error() -> RiReceiptGateOut {
+    RiReceiptGateOut {
+        action: "error",
+        errorKind: "conflict",
+        detail: RI_DETAIL_SCOPE_MISMATCH.clone(),
+        expectedInput: "",
+        revisionID: "",
+        mismatchDetail: "",
+        receiptJson: "",
+        identityJson: "",
+    }
+}
+
+pub fn repository_import_receipt_gate_value(input: RiReceiptGateIn) -> RiReceiptGateOut {
+    if !repository_import_matches_scope_value(
+        input.imported,
+        input.binding,
+        input.tenantID,
+        input.conversationID,
+    ) {
+        return ri_receipt_error()
+    }
+    let imported_binding = match json_get(input.imported, "binding") {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let receipt = match ri_receipt_value(imported_binding) {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let commit = match ri_str_field(input.imported, "commit") {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let tree = match ri_str_field(input.imported, "tree") {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let snapshot = match ri_str_field(input.imported, "snapshotSHA256") {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let revision = match ri_str_field(input.imported, "revisionID") {
+        .Some(v) => v,
+        .None => { return ri_receipt_error() }
+    }
+    let binding_id = receipt.bindingID.clone()
+    let receipt_json = workspace_repository_binding_json(receipt)
+    let expected = ri_identity_input_json(RiIdentityFields {
+        bindingJson: receipt_json.clone(),
+        commit: commit.clone(),
+        tree: tree.clone(),
+        snapshotSHA256: snapshot.clone(),
+    })
+    let identity = WorkspaceRepositoryImportIdentityOut {
+        schemaVersion: 1.0,
+        bindingID: binding_id,
+        revisionID: revision.clone(),
+        commit,
+        tree,
+        snapshotSHA256: snapshot,
+    }
+    RiReceiptGateOut {
+        action: "verify_identity",
+        errorKind: "",
+        detail: "",
+        expectedInput: expected,
+        revisionID: revision,
+        mismatchDetail: RI_DETAIL_SCOPE_MISMATCH.clone(),
+        receiptJson: receipt_json,
+        identityJson: workspace_repository_import_identity_json(identity),
+    }
+}
+
+priv fn ri_format_revision_id(digest_hex: str) -> Option<str> {
+    if digest_hex.len() != 64u64 { return .None }
+    for i in 0..64u64 {
+        if !std.enc.is_lower_hex_byte(digest_hex.byte(i)) { return .None }
+    }
+    let prefix: str = ""
+    for i in 0..32u64 {
+        let c: u8 = if i == 12u64 {
+            '8'
+        } else if i == 16u64 {
+            let old = hex_value_lower(digest_hex.byte(16)).to_u64()
+            std.enc.hex_digit_lower(8u64 + (old & 3u64))
+        } else {
+            digest_hex.byte(i)
+        }
+        prefix.push_scalar(c.to_u32())
+    }
+    let out: str = ""
+    out.push(prefix[0..8].clone())
+    out.push("-")
+    out.push(prefix[8..12].clone())
+    out.push("-")
+    out.push(prefix[12..16].clone())
+    out.push("-")
+    out.push(prefix[16..20].clone())
+    out.push("-")
+    out.push(prefix[20..32].clone())
+    .Some(out)
+}
+
+pub fn repository_import_revision_input_value(input: RiRevisionInputIn) -> RiRevisionInputOut {
+    let binding = match ri_receipt_value(input.binding) {
+        .Some(v) => v,
+        .None => return RiRevisionInputOut { ok: false, inputJson: "" }
+    }
+    let binding_json = workspace_repository_binding_json(binding)
+    RiRevisionInputOut {
+        ok: true,
+        inputJson: ri_identity_input_json(RiIdentityFields {
+            bindingJson: binding_json,
+            commit: input.commit.clone(),
+            tree: input.tree.clone(),
+            snapshotSHA256: input.snapshotSHA256.clone(),
+        }),
+    }
+}
+
+pub fn repository_import_revision_id_value(digest_hex: str) -> RiRevisionIdOut {
+    match ri_format_revision_id(digest_hex) {
+        .Some(revision) => RiRevisionIdOut { ok: true, revisionID: revision },
+        .None => RiRevisionIdOut { ok: false, revisionID: "" },
+    }
+}
+
+pub fn repository_import_verify_revision_value(input: RiVerifyRevisionIn) -> RiVerifyOut {
+    let formatted = match ri_format_revision_id(input.digestHex) {
+        .Some(revision) => revision,
+        .None => {
+            return RiVerifyOut {
+                ok: false,
+                detail: input.mismatchDetail.clone(),
+                revisionID: "",
+            }
+        }
+    }
+    if formatted == input.revisionID {
+        return RiVerifyOut { ok: true, detail: "", revisionID: formatted }
+    }
+    RiVerifyOut { ok: false, detail: input.mismatchDetail.clone(), revisionID: formatted }
+}
+
+// ---------------------------------------------------------------------------
+// Request and persistence plans
+
+pub fn repository_import_request_plan_value(input: RiRequestPlanIn) -> RiRequestPlanOut {
+    let binding = match ri_binding_value(input.binding) {
+        .Some(v) => v,
+        .None => {
+            return RiRequestPlanOut {
+                ok: false,
+                path: RI_IMPORT_PATH.clone(),
+                method: RI_REQUEST_METHOD.clone(),
+                authorization: "",
+                contentType: RI_CONTENT_TYPE.clone(),
+                body: "",
+                timeoutMs: RI_IMPORT_FETCH_TIMEOUT_MS,
+                redirect: RI_REDIRECT.clone(),
+                maxResponseBytes: RI_MAX_RESPONSE_BYTES,
+                readTimeoutMs: RI_READ_TIMEOUT_MS,
+            }
+        }
+    }
+    let body: str = "{\"schemaVersion\":1,\"tenantID\":"
+    body.push(std.json.encode<str>(input.tenantID))
+    body.push(",\"conversationID\":")
+    body.push(std.json.encode<str>(input.conversationID))
+    body.push(",\"binding\":")
+    body.push(workspace_repository_binding_json(binding))
+    body.push("}")
+    let authorization: str = "Bearer "
+    authorization.push(input.peerToken)
+    RiRequestPlanOut {
+        ok: true,
+        path: RI_IMPORT_PATH.clone(),
+        method: RI_REQUEST_METHOD.clone(),
+        authorization,
+        contentType: RI_CONTENT_TYPE.clone(),
+        body,
+        timeoutMs: RI_IMPORT_FETCH_TIMEOUT_MS,
+        redirect: RI_REDIRECT.clone(),
+        maxResponseBytes: RI_MAX_RESPONSE_BYTES,
+        readTimeoutMs: RI_READ_TIMEOUT_MS,
+    }
+}
+
+pub fn repository_import_persist_gate_value(acknowledged: bool) -> RiPersistGateOut {
+    if acknowledged {
+        return RiPersistGateOut { ok: true, errorKind: "", detail: "" }
+    }
+    RiPersistGateOut {
+        ok: false,
+        errorKind: "conflict",
+        detail: RI_DETAIL_PERSIST_FAILED.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn repository_import_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<RiConstantsOut>(repository_import_constants_value()), mut out)
+}
+
+pub fn repository_import_status_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiStatusGateIn = try { std.json.decode_bytes<RiStatusGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiStatusGateOut>(repository_import_status_gate_value(parsed.status)), mut out)
+}
+
+pub fn repository_import_valid_scope_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiScopeIn = try { std.json.decode_bytes<RiScopeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let valid = repository_import_valid_scope_value(parsed.tenantID, parsed.conversationID)
+    write_text(std.json.encode<RiValidOut>(RiValidOut { valid }), mut out)
+}
+
+pub fn repository_import_valid_peer_token_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiTokenIn = try { std.json.decode_bytes<RiTokenIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let valid = repository_import_valid_peer_token_value(parsed.peerToken)
+    write_text(std.json.encode<RiValidOut>(RiValidOut { valid }), mut out)
+}
+
+pub fn repository_import_parse_response_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiParseResponseIn = try { std.json.decode_bytes<RiParseResponseIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiParseResponseOut>(repository_import_parse_response_value(parsed.value)), mut out)
+}
+
+pub fn repository_import_matches_scope_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiMatchesScopeIn = try { std.json.decode_bytes<RiMatchesScopeIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let matches = repository_import_matches_scope_value(parsed.imported, parsed.binding, parsed.tenantID, parsed.conversationID)
+    write_text(std.json.encode<RiMatchOut>(RiMatchOut { matches }), mut out)
+}
+
+pub fn repository_import_state_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiStateGateIn = try { std.json.decode_bytes<RiStateGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiStateGateOut>(repository_import_state_gate_value(parsed)), mut out)
+}
+
+pub fn repository_import_identity_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiIdentityGateIn = try { std.json.decode_bytes<RiIdentityGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiIdentityGateOut>(repository_import_identity_gate_value(parsed.binding, parsed.identity)), mut out)
+}
+
+pub fn repository_import_receipt_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiReceiptGateIn = try { std.json.decode_bytes<RiReceiptGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiReceiptGateOut>(repository_import_receipt_gate_value(parsed)), mut out)
+}
+
+pub fn repository_import_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiRequestPlanIn = try { std.json.decode_bytes<RiRequestPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiRequestPlanOut>(repository_import_request_plan_value(parsed)), mut out)
+}
+
+pub fn repository_import_revision_input_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiRevisionInputIn = try { std.json.decode_bytes<RiRevisionInputIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiRevisionInputOut>(repository_import_revision_input_value(parsed)), mut out)
+}
+
+pub fn repository_import_revision_id_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiRevisionIdIn = try { std.json.decode_bytes<RiRevisionIdIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiRevisionIdOut>(repository_import_revision_id_value(parsed.digestHex)), mut out)
+}
+
+pub fn repository_import_verify_revision_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiVerifyRevisionIn = try { std.json.decode_bytes<RiVerifyRevisionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiVerifyOut>(repository_import_verify_revision_value(parsed)), mut out)
+}
+
+pub fn repository_import_persist_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: RiPersistGateIn = try { std.json.decode_bytes<RiPersistGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<RiPersistGateOut>(repository_import_persist_gate_value(parsed.acknowledged)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("repository_import_constants")
+pub fn wasm_repository_import_constants(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_constants_abi(input, mut out)
+}
+
+@export("repository_import_status_gate")
+pub fn wasm_repository_import_status_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_status_gate_abi(input, mut out)
+}
+
+@export("repository_import_valid_scope")
+pub fn wasm_repository_import_valid_scope(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_valid_scope_abi(input, mut out)
+}
+
+@export("repository_import_valid_peer_token")
+pub fn wasm_repository_import_valid_peer_token(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_valid_peer_token_abi(input, mut out)
+}
+
+@export("repository_import_parse_response")
+pub fn wasm_repository_import_parse_response(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_parse_response_abi(input, mut out)
+}
+
+@export("repository_import_matches_scope")
+pub fn wasm_repository_import_matches_scope(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_matches_scope_abi(input, mut out)
+}
+
+@export("repository_import_state_gate")
+pub fn wasm_repository_import_state_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_state_gate_abi(input, mut out)
+}
+
+@export("repository_import_identity_gate")
+pub fn wasm_repository_import_identity_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_identity_gate_abi(input, mut out)
+}
+
+@export("repository_import_receipt_gate")
+pub fn wasm_repository_import_receipt_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_receipt_gate_abi(input, mut out)
+}
+
+@export("repository_import_request_plan")
+pub fn wasm_repository_import_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_request_plan_abi(input, mut out)
+}
+
+@export("repository_import_revision_input")
+pub fn wasm_repository_import_revision_input(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_revision_input_abi(input, mut out)
+}
+
+@export("repository_import_revision_id")
+pub fn wasm_repository_import_revision_id(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_revision_id_abi(input, mut out)
+}
+
+@export("repository_import_verify_revision")
+pub fn wasm_repository_import_verify_revision(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_verify_revision_abi(input, mut out)
+}
+
+@export("repository_import_persist_gate")
+pub fn wasm_repository_import_persist_gate(input: [u8], mut out: [u8]) -> i32 {
+    repository_import_persist_gate_abi(input, mut out)
+}
