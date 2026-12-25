@@ -213,6 +213,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-automation-webhook-route.ts` | Automation webhook scope, forwarding and response plans (Wasm signatures) |
 | `src/blood/api-slack-intake.ts` | Slack intake mailbox admission, deduplication and status (typed portal) |
 | `src/blood/wasm-slack-intake.ts` | Slack intake mailbox admission, deduplication and status (Wasm signatures) |
+| `src/blood/api-ticket-intake.ts` | GitHub ticket delivery and record parsing, repository normalization, receipt key and triage rendering |
+| `src/blood/wasm-ticket-intake.ts` | Wasm signatures for ticket parsing and rendering |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -469,6 +471,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/workspace-review-selection.ts` | `workspace_review.blood` | Revision query validation, bound receipt selection and head matching | URLSearchParams reads and native errors |
 | `src/automation-webhook-route.ts` | `automation_webhook_route.blood` | Scope, proofs, forwarding and response plans | WebCrypto, settings and HTTP I/O |
 | `src/slack-intake.ts` | `slack_intake.blood` | Mailbox admission, deduplication and status | Storage and HTTP I/O |
+| `src/ticket-intake.ts` | `ticket_intake.blood` | Repository allowlist, issue and source identity, bounded text, label rules, receipt keys, issue JSON and prompt | Public constants and types, JSON and UTF-16 wire conversion |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -5286,3 +5289,45 @@ SHA-256 `deb5b28e92d0eefce6b99b6dd9a107bd20cc3ab631ccb331535a91a9e913fe75`.
 Targeted Bun suites (`blood-backend`, `slack-auth`, `slack-forms`) passed 30
 tests; Workers (`slack-intake`, `slack-routing`) passed 21. Typecheck and
 quality passed with unchanged baselines. Full integration gates run separately.
+
+### Wave added on 2026-12-25 (GitHub ticket intake)
+
+`ticket_intake_parse` distinguishes an opened delivery from a forwarded record
+by the presence of `configured`. Deliveries accept absent or null bodies,
+default missing labels to `[]` and keep the first 64 valid names. Records
+require an explicit body and an array of valid label strings. Both use
+`ti_valid_issue_number` from `ticket_intake_work.blood`, the GitHub review
+source comparison against an ASCII target, and shared field, JS trim and
+UTF-16 helpers. The host bounds wire nesting beyond the deepest label object
+and round-trips lone surrogates through unused BMP units when needed.
+`ticket_intake_render` uses `raw_field_or_null` to preserve JSON.stringify
+escaping and number spelling in the ordered issue data and the prompt.
+The other two exports normalize repository URLs and format receipt keys.
+The rebuilt module has zero imports.
+
+A same-process Bun differential against `git show 28d24101:src/ticket-intake.ts`
+matched 4,599 cases, including absent/null fields, malformed labels, safe
+integer bounds, Unicode case folding, controls, CRLF, UTF-16 boundaries,
+lone surrogates, deep extra metadata and exact JSON and prompt strings.
+
+Warmed Bun 1.4.4, macOS arm64, median of seven rounds of 3,000 calls
+per wrapper (µs per call, short issue with one label):
+
+| Operation | Original TS | Blood via wasm |
+| --- | ---: | ---: |
+| Repository normalization | 0.106 | 0.431 |
+| Receipt key | 0.104 | 0.237 |
+| Delivery parsing | 0.537 | 11.236 |
+| Record parsing | 0.446 | 3.850 |
+| Issue JSON | 1.687 | 5.169 |
+| Triage prompt | 1.104 | 2.953 |
+
+The wire conversion adds overhead on these small inputs. `bun run build:blood`
+produced 18,040,968 bytes (SHA-256
+`8b421ae2904a476527ccfc95540363d73548094acbb296abe06bbe303666237e`).
+`bun run check:blood` passed with existing Slack command lint advice.
+`bun run test:blood` passed 1,413 tests including five new ticket tests.
+The targeted Bun suites passed 28 tests.
+The ticket-intake Workers suite passed six tests. Typecheck and quality passed
+without ratchet changes. Separate comparisons matched on 265 numeric boundary
+cases and on a record with all text and label limits filled simultaneously.

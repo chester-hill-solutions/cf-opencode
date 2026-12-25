@@ -85,6 +85,18 @@ describe("ticket intake parsing", () => {
 })
 
 describe("ticket intake record validation", () => {
+  test("preserves UTF-16 boundaries, literal escapes and lone surrogates across the wasm wire", () => {
+    const title = "😀".repeat(127) + "\ud800㐀"
+    const body = "\\ud800\udc00"
+    const parsed = intakeOf(withIssue({ title, body, labels: [{ name: "\udfff" }] }))
+    expect(parsed.issue.title).toBe(title)
+    expect(parsed.issue.body).toBe(body)
+    expect(parsed.issue.labels).toEqual(["\udfff"])
+    expect(parseTicketIntakeRecord(parsed)).toEqual(parsed)
+    expect(parseTicketIntake(withIssue({ title: title + "x" }), REPOSITORY)).toBeUndefined()
+    expect(ticketIntakePrompt(parsed)).toContain(JSON.stringify(body))
+  })
+
   const record = {
     repository: REPOSITORY,
     repositoryID: 4242,
