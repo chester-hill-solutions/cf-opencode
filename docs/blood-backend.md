@@ -46,6 +46,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
+| `src/blood/api-images.ts` | Conversation image-selection instance profiles, settings projection, canary/fresh-routing, start gate/plan, snapshot/broker/resume gates, storage-entry and state freshness validation, prepare/load plans, snapshot clear/capture decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
@@ -55,6 +56,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
 | `src/blood/wasm-control-plane.ts` | Wasm export signatures for conversation control-plane decision methods |
+| `src/blood/wasm-images.ts` | Wasm export signatures for conversation image-selection decision methods |
 | `src/blood/stored-json.ts` | Shared stored-record undefined-marker decoding, decoded/boolean/flag JSON-call helpers reused by admissions and workspace APIs |
 | `src/blood/wasm-exports.ts` | Composed `BloodExports` interface over the per-domain wasm export signature modules |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error; re-exports `BloodExports` |
@@ -244,6 +246,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/checkpoints.ts` | `checkpoints.blood` (reusing `archive_policy.blood`, `workspace_profile.blood` and `objective_evidence.blood`) | constants/prefix/part-key/archive request plans (strict encrypted match, encoded `since`, timeout), source quiescence and crypto-key/decrypt gates, latest manifest/recorded/legacy mode and selection, missing manifest/recorded errors with telemetry reasons, split verification precedence (incomplete, metadata, plaintext policy, object mismatch, stream overflow, empty), prune retention/delete ordering, upload mode/metadata/head verification, require-part and legacy/state/workspace response-gate error precedence, publication manifest/patch field order, retry gate/abandon/recovered/retry ordered effects, capture success/failure patch/telemetry/timing plans and explicit undefined markers | storage/R2/DO reads/writes/transactions, container HTTP/streams, archive crypto/keys/hashing, clocks (`Date.now`), `checkpointFailure` classification and error classes/throws, `withSpan`/telemetry emission, runtime-use wrapper and orchestration |
 | `src/conversation/source-checkpoint.ts` | `source_checkpoint.blood` (reusing `workspace_patch.blood` and `checkpoints.blood`) | constants/path/route/request plans (method/allow precedence, capture request URL/body/header/timeout/redirect and response 413/504/non-OK precedence), matching-source binding/base equality and public receipt projection preserving key order, status field order (workspace checkpoint time, strict pending, activity-after-capture turns, failure/restore nullish projections), `checkpointFailure` size-limit-over-timeout classification, key/presence/metadata/length/digest verification gates with error-code precedence, publish base/binding/patch-key/source-record/patch plans, download plan/recheck/header/error mapping (404/409/503 and corrupt/missing/unavailable precedence) | store/R2/container I/O, streams/timers, archive crypto/keys, SHA-256 hashing, clocks (`Date.now`), restore-record parsing in `workspace-source-checkpoint.ts`, error classes/throws and orchestration |
 | `src/conversation/reconciliation.ts` | `reconciliation.blood` (reusing `recovery.blood`, `operator_reconciliation.blood`, `messages.blood`, `usage.blood`, `workspace_profile.blood` and `slack_forms.blood` helpers) | live/build/authority/review gates (ledger hold ownership, central snapshot/basis/current-budget validation, observed blockers, existing receipt, recovery classification), observed-actual message/baseline/settlement/fence/blocker ordering and evidence reference, draft-base field order/accounting projection/summary formatting, draft body/same-review comparison, apply entry/owner/digest/existing-receipt/retirement/ack/clear plans and marker/reply shape | storage/DO reads and writes, recovery/usage locks, settings/control HTTP fetch, runtime quiescence orchestration, WebCrypto SHA-256 digests, RPC/container calls, error catches and `Response` construction |
+| `src/conversation/images.ts` | `images.blood` (reusing `turns.blood`, `workspace_profile.blood`, `workspace_repository.blood`, `job_state.blood`, `tenancy.blood`, `operator_reconciliation.blood` and `abi.blood` helpers) | container instance profile defaults/standard/custom/unsupported, image settings projection, evented-canary trim/key match and fresh-routing flag, start image selection/error precedence and start option plan (profile/startup env field order), snapshot skip/broker-resume gates, fresh list-entry/fetched/state validation (allowed fields, turn freshness, benign Slack history, pending repository, admission/seen/pending/queue/slack/slackEngaged/transport/announcedForms rules), canary list-entry/fetched/state validation with error precedence, prepare stored/select/fresh-result and load-variant binding plans, snapshot clear/capture projections | storage/DO reads and writes, runtime image binding and container start/snapshot calls, telemetry/clock emission, error throws and orchestration |
 
 ## What remains in TypeScript
 
@@ -317,13 +320,14 @@ transports. Relative to the open tickets:
   decisions, checkpoint archive/publication/retry/capture decisions,
   source-checkpoint capture/download/verification/status decisions, Slack
   adapter event/routing/brief/prompt/delivery/stop/card/API decisions,
-  control-plane answer/form/permission/question/observation decisions and
-  operator-reconciliation preview/apply/ack/clear decisions now run in Blood
+  control-plane answer/form/permission/question/observation decisions,
+  operator-reconciliation preview/apply/ack/clear decisions and container
+  image-selection/start/freshness/snapshot decisions now run in Blood
   alongside accounting and reservations; `recovery-actions` is already
   covered by `recovery_actions.blood`. The next high-value ticket-aligned
   candidates are `src/conversation/webhook-settings.ts`,
-  `src/workspace-source-checkpoint.ts` and the remaining conversation
-  maintenance and settings/usage route decisions.
+  `src/workspace-source-checkpoint.ts`, `src/conversation/readiness.ts` and
+  the remaining conversation maintenance and settings/usage route decisions.
 
 ## Build and test
 
@@ -349,9 +353,20 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+- `bun run build:blood` — `built 11569648 bytes -> blood/backend/aboiteau_backend.wasm (sha256 654ef271384b2428b1fb1ed3eb9996c3c2061d0a68d50c9ec259b008902e22ac)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=895 executed=7 passed=895 failed=0 skipped=0 refused=0 cached=888` (exit 0)
+- `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
+- targeted Worker suites — 2 files, 40 tests passed (`container-image`, `recycle-image`); full `test:workers` deferred to parent integration
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` (exit 0)
+- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet at 789 identities with container-image complexity/non-null/type-escape allowances retired, strict types with no new debt, DRY tightened to 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
+- differential — archived `git archive HEAD` `src/conversation/images.ts` against the Blood-backed wrapper: 72 scenarios, 0 mismatches in returned values/errors, storage operations, runtime binds and persisted state
 
-Blood backend totals: <!-- totals updated after integrated build -->
+The full integrated `bun run test:workers` run is intentionally left to the parent integration.
+
+Blood backend totals: 239 `.blood` files (142 domain sources, 97 `*_tests.blood` suites), 1,295 `@export` wrappers, 895 Blood tests and 107,980 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2237,9 +2252,79 @@ operator paths. The next single-file candidate is
 alongside the remaining conversation maintenance and settings/usage route
 decisions).
 
+### Wave added on 2026-12-25 (conversation image-selection decisions)
+
+A 72-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/images.ts` with the Blood-backed wrapper in the same Bun
+process using mocked Durable Object storage, runtime image binding,
+container images/start/snapshot, env/key/startup callbacks and count seams.
+Returned values and thrown errors, storage operations (`get`/`list`/`put`/
+`delete` order and values), runtime binds, start options and persisted state
+matched exactly across container instance profiles (`undefined`, `""`,
+`custom-1cpu-2gib`, `custom-1cpu-3gib`, `standard-1`, `standard-2`,
+unsupported/null), image settings projection, canary trim/key matching and
+runtime evented selection, start image/error precedence, start option plan
+field order and startup-env inclusion, snapshot skip and broker-resume gates,
+fresh-routing and canary flows over empty/held/history/epoch/legacy/tombstone/
+workspace-lifecycle/benign-Slack/pending-repository/turn states, prepare and
+load binding plans, and snapshot clear/capture outcomes. The only differences
+were pure `env()`/`key()` accessor call counts (the original reads them lazily;
+the Blood-backed wrapper reads them eagerly while storage and runtime effect
+order stays exact).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `imagesContainerInstance` | 0.263 us | `imagesInstanceProfile` | 1.373 us |
+| `imagesSettings` | 2.116 us | `imagesCanary` | 1.080 us |
+| `imagesStartGate` | 1.884 us | `imagesStartPlan` | 1.227 us |
+| `imagesSnapshotGate` | 1.055 us | `imagesSnapshotResume` | 1.752 us |
+| `imagesBrokerTurn` | 1.248 us | `imagesPrepareStored` | 0.894 us |
+| `imagesPrepareSelect` | 0.859 us | `imagesPrepareFreshResult` | 0.557 us |
+| `imagesFreshContainer` | 0.569 us | `imagesFreshEntryDecision(profile)` | 4.022 us |
+| `imagesFreshEntryDecision(epoch)` | 1.269 us | `imagesFreshFetchedDecision(legacy)` | 2.072 us |
+| `imagesFreshState(idle)` | 1.515 us | `imagesCanaryEntryDecision(profile)` | 2.975 us |
+| `imagesCanaryFetchedDecision(legacy)` | 1.856 us | `imagesCanaryState(admitting)` | 4.345 us |
+| `imagesLoadVariant(evented)` | 0.808 us | `imagesSnapshotClear` | 1.013 us |
+| `imagesSnapshotCapture` | 1.020 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`, in-memory storage/runtime/container seams):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `startOptions(base)` | 0.620 us | 4.114 us | 6.64x |
+| `startOptions(evented)` | 0.504 us | 3.068 us | 6.09x |
+| `snapshotHandle(base)` | 1.612 us | 3.223 us | 2.00x |
+| `prepareContainerImageVariant(fresh)` | 1.817 us | 8.226 us | 4.53x |
+| `loadContainerImageVariant(evented)` | 0.844 us | 1.873 us | 2.22x |
+| `clearSnapshot(present)` | 0.665 us | 2.499 us | 3.76x |
+
+Container image selection is a low-frequency cold-start/canary path: every pure
+decision stays under 4.4 us and wrapper paths stay 2.0–6.6x original (absolute
+1.9–8.2 us) because `startOptions` crosses several small Blood decisions.
+Container profiles, settings projection, canary/fresh routing, start image and
+option plans, fresh/canary storage-entry and state validation, snapshot/broker/
+resume gates, prepare/load variant plans and snapshot clear/capture projections
+now live in `images.blood`; `src/conversation/images.ts` retains storage/DO
+reads and writes, runtime image binding and container start/snapshot calls,
+telemetry/clock emission, error throws and orchestration. Reused instead of
+duplicating: `is_fresh_turn_state` (`turns.blood`), `is_lifecycle_metadata`
+(`workspace_profile.blood`), `workspace_repository_parse_binding_cursor`
+(`workspace_repository.blood`), `is_fresh_legacy_alarm_migration_cursor`
+(`job_state.blood`), `parse_conversation_key_text`/`agent_key_prefix_text`
+(`tenancy.blood`), `valid_date_text` (`operator_reconciliation.blood`) and
+`utf16_length`/`json_truthy`/`trim_js` (`abi.blood`). The next single-file
+candidate is `src/conversation/webhook-settings.ts` (owner/hook validation,
+event/field mapping and saved-hook projection), alongside
+`src/workspace-source-checkpoint.ts`, `src/conversation/readiness.ts` and the
+remaining conversation maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-<!-- startup/footprint updated after integrated build -->
+The committed wasm is 11,569,648 bytes (sha256 654ef271384b2428b1fb1ed3eb9996c3c2061d0a68d50c9ec259b008902e22ac), a zero-import cdylib still loaded by one top-level instantiate; this wave adds 22 exports, 1,090 lines of `images.blood` and a 433-line, 9-test Blood suite (+88,789 bytes over 11,480,859) without changing the loader or scratch-buffer ABI.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

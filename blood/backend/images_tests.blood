@@ -1,0 +1,434 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/images.blood.
+
+priv fn imgt_out(kind: str, input: str) -> str {
+    let out: [u8; 32768] = [0; 32768]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "profile" { images_instance_profile_abi(bytes, mut out) }
+    else if kind == "settings" { images_settings_abi(bytes, mut out) }
+    else if kind == "canary" { images_canary_abi(bytes, mut out) }
+    else if kind == "startGate" { images_start_gate_abi(bytes, mut out) }
+    else if kind == "startPlan" { images_start_plan_abi(bytes, mut out) }
+    else if kind == "snapshotGate" { images_snapshot_gate_abi(bytes, mut out) }
+    else if kind == "snapshotResume" { images_snapshot_resume_abi(bytes, mut out) }
+    else if kind == "broker" { images_broker_turn_abi(bytes, mut out) }
+    else if kind == "prepareStored" { images_prepare_stored_abi(bytes, mut out) }
+    else if kind == "prepareSelect" { images_prepare_select_abi(bytes, mut out) }
+    else if kind == "prepareFresh" { images_prepare_fresh_result_abi(bytes, mut out) }
+    else if kind == "freshContainer" { images_fresh_container_abi(bytes, mut out) }
+    else if kind == "freshEntry" { images_fresh_entry_abi(bytes, mut out) }
+    else if kind == "freshFetched" { images_fresh_fetched_abi(bytes, mut out) }
+    else if kind == "freshState" { images_fresh_state_abi(bytes, mut out) }
+    else if kind == "canaryEntry" { images_canary_entry_abi(bytes, mut out) }
+    else if kind == "canaryFetched" { images_canary_fetched_abi(bytes, mut out) }
+    else if kind == "canaryState" { images_canary_state_abi(bytes, mut out) }
+    else if kind == "loadVariant" { images_load_variant_abi(bytes, mut out) }
+    else if kind == "snapshotClear" { images_snapshot_clear_abi(bytes, mut out) }
+    else if kind == "snapshotCapture" { images_snapshot_capture_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn imgt_constant() -> str {
+    let out: [u8; 1024] = [0; 1024]
+    let n = images_container_instance_abi(mut out)
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn imgt_pending_binding() -> str {
+    r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"pending","baseCommit":null}"#
+}
+
+priv fn imgt_bound_binding() -> str {
+    r#"{"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"aboiteau/task-123","schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"bound","baseCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+}
+
+priv fn imgt_active_profile() -> str {
+    r#"{"schemaVersion":1,"profileID":"11111111-1111-4111-8111-111111111111","revision":1,"retention":"persistent","name":null,"status":"active"}"#
+}
+
+priv fn imgt_benign_history() -> str {
+    r#"{"schemaVersion":1,"kind":"benign_only","events":[{"id":"e1","command":"help"}]}"#
+}
+
+priv fn imgt_fresh_record() -> str {
+    r#"{"version":1,"dueAt":null,"scheduled":false,"consumed":true}"#
+}
+
+test "images malformed inputs and constant shape" {
+    assert imgt_constant() == r#"{"vcpu":1,"memoryMib":2048,"diskMb":8192}"#
+    assert imgt_out("profile", "{") == "REFUSED:-2"
+    assert imgt_out("profile", "[]") == "REFUSED:-2"
+    assert imgt_out("profile", "{}") == "REFUSED:-2"
+    assert imgt_out("settings", "null") == "REFUSED:-2"
+    assert imgt_out("canary", r#""x""#) == "REFUSED:-2"
+    assert imgt_out("startGate", "1") == "REFUSED:-2"
+    assert imgt_out("startPlan", r#"{"profilePresent":false}"#) == "REFUSED:-2"
+    assert imgt_out("snapshotGate", "true") == "REFUSED:-2"
+    assert imgt_out("snapshotResume", "false") == "REFUSED:-2"
+    assert imgt_out("broker", r#"[]"#) == "REFUSED:-2"
+    assert imgt_out("prepareStored", "{}") == "REFUSED:-2"
+    assert imgt_out("prepareSelect", "null") == "REFUSED:-2"
+    assert imgt_out("prepareFresh", "{}") == "REFUSED:-2"
+    assert imgt_out("freshContainer", "[]") == "REFUSED:-2"
+    assert imgt_out("freshEntry", r#"{}"#) == "REFUSED:-2"
+    assert imgt_out("freshFetched", r#"{"kind":"epoch"}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"other","value":1}"#) == "REFUSED:-2"
+    assert imgt_out("freshState", r#"{}"#) == "REFUSED:-2"
+    assert imgt_out("canaryEntry", r#"{"key":1}"#) == "REFUSED:-2"
+    assert imgt_out("canaryFetched", r#"{"kind":"other","value":1}"#) == "REFUSED:-2"
+    assert imgt_out("canaryState", "[]") == "REFUSED:-2"
+    assert imgt_out("loadVariant", r#"{}"#) == "REFUSED:-2"
+    assert imgt_out("snapshotClear", r#""x""#) == "REFUSED:-2"
+    assert imgt_out("snapshotCapture", "null") == "REFUSED:-2"
+}
+
+test "images instance profiles and settings projection" {
+    let container = r#"{"ok":true,"kind":"container","instance":{"vcpu":1,"memoryMib":2048,"diskMb":8192}}"#
+    assert imgt_out("profile", r#"{"profilePresent":false}"#) == container
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":""}"#) == container
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"custom-1cpu-2gib"}"#) == container
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"custom-1cpu-3gib"}"#) ==
+        r#"{"ok":true,"kind":"custom","instance":{"vcpu":1,"memoryMib":3072,"diskMb":8192}}"#
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"standard-1"}"#) ==
+        r#"{"ok":true,"kind":"standard","profile":"standard-1"}"#
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"standard-2"}"#) ==
+        r#"{"ok":true,"kind":"standard","profile":"standard-2"}"#
+    let unsupported = r#"{"ok":false,"error":"unsupported container instance profile"}"#
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":null}"#) == unsupported
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"unrecognized"}"#) == unsupported
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"constructor"}"#) == unsupported
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":"__proto__"}"#) == unsupported
+    assert imgt_out("profile", r#"{"profilePresent":true,"profile":1}"#) == unsupported
+
+    assert imgt_out("settings", r#"{"EVENTED_CANARY_KEY":" c ","EVENTED_FRESH_CONVERSATIONS":"true","CONTAINER_INSTANCE_PROFILE":"standard-1","EXTRA":"x"}"#) ==
+        r#"{"EVENTED_CANARY_KEY":" c ","EVENTED_FRESH_CONVERSATIONS":"true","CONTAINER_INSTANCE_PROFILE":"standard-1"}"#
+    assert imgt_out("settings", r#"{"CONTAINER_INSTANCE_PROFILE":"custom-1cpu-3gib"}"#) ==
+        r#"{"CONTAINER_INSTANCE_PROFILE":"custom-1cpu-3gib"}"#
+    assert imgt_out("settings", r#"{"EVENTED_CANARY_KEY":null}"#) == r#"{"EVENTED_CANARY_KEY":null}"#
+    assert imgt_out("settings", r#"{}"#) == r#"{}"#
+}
+
+test "images canary trim, start gate precedence and start plan" {
+    assert imgt_out("canary", r#"{"imageVariant":"evented"}"#) == r#"{"evented":true}"#
+    assert imgt_out("canary", r#"{"imageVariant":"base","canaryKey":" key ","key":"key"}"#) == r#"{"evented":true}"#
+    assert imgt_out("canary", r#"{"canaryKey":" key ","key":" key "}"#) == r#"{"evented":false}"#
+    assert imgt_out("canary", r#"{"canaryKey":"   "}"#) == r#"{"evented":false}"#
+    assert imgt_out("canary", r#"{"canaryKey":"key","key":null}"#) == r#"{"evented":false}"#
+    assert imgt_out("canary", r#"{"imageVariant":"base"}"#) == r#"{"evented":false}"#
+    assert imgt_out("canary", r#"{"imageVariant":"evented","canaryKey":null}"#) == r#"{"evented":true}"#
+
+    assert imgt_out("startGate", r#"{"images":{"base":"base-img","evented":"evented-img"}}"#) ==
+        r#"{"ok":true,"eventedCanary":false,"image":"base-img"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":"base-img","evented":"evented-img"},"canaryKey":" k ","key":"k"}"#) ==
+        r#"{"ok":true,"eventedCanary":true,"image":"evented-img"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":"base-img","evented":"evented-img"},"imageVariant":"evented"}"#) ==
+        r#"{"ok":true,"eventedCanary":true,"image":"evented-img"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":"base-img"}}"#) ==
+        r#"{"ok":true,"eventedCanary":false,"image":"base-img"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":""}}"#) ==
+        r#"{"ok":false,"error":"base container image is not configured"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":" "}}"#) ==
+        r#"{"ok":true,"eventedCanary":false,"image":" "}"#
+    assert imgt_out("startGate", r#"{"images":{"evented":"evented-img"},"imageVariant":"evented"}"#) ==
+        r#"{"ok":true,"eventedCanary":true,"image":"evented-img"}"#
+    assert imgt_out("startGate", r#"{"images":{"base":"base-img"},"imageVariant":"evented"}"#) ==
+        r#"{"ok":false,"error":"evented canary image is not configured"}"#
+    assert imgt_out("startGate", r#"{"images":null}"#) ==
+        r#"{"ok":false,"error":"base container image is not configured"}"#
+    assert imgt_out("startGate", r#"{"images":[]}"#) ==
+        r#"{"ok":false,"error":"base container image is not configured"}"#
+
+    let unsupported = r#"{"ok":false,"error":"unsupported container instance profile"}"#
+    assert imgt_out("startPlan", r#"{"image":"base-img","profilePresent":false,"hasStartupEnv":true}"#) ==
+        r#"{"ok":true,"image":"base-img","instanceKind":"container","includeEnv":true}"#
+    assert imgt_out("startPlan", r#"{"image":"i","profilePresent":true,"profile":"standard-1","hasStartupEnv":false}"#) ==
+        r#"{"ok":true,"image":"i","instanceKind":"standard","profile":"standard-1","includeEnv":false}"#
+    assert imgt_out("startPlan", r#"{"image":"i","profilePresent":true,"profile":"custom-1cpu-3gib","hasStartupEnv":true}"#) ==
+        r#"{"ok":true,"image":"i","instanceKind":"custom","instance":{"vcpu":1,"memoryMib":3072,"diskMb":8192},"includeEnv":true}"#
+    assert imgt_out("startPlan", r#"{"image":"i","profilePresent":true,"profile":null,"hasStartupEnv":true}"#) == unsupported
+    assert imgt_out("startPlan", r#"{"image":"i","profilePresent":true,"profile":"x","hasStartupEnv":true}"#) == unsupported
+}
+
+test "images snapshot skip, broker key and resume gates" {
+    assert imgt_out("snapshotGate", r#"{"binding":"evented"}"#) == r#"{"skip":true}"#
+    assert imgt_out("snapshotGate", r#"{"binding":"base","imageVariant":"evented"}"#) == r#"{"skip":true}"#
+    assert imgt_out("snapshotGate", r#"{"binding":null,"canaryKey":"k","key":"k"}"#) == r#"{"skip":true}"#
+    assert imgt_out("snapshotGate", r#"{"binding":"base","imageVariant":"base","canaryKey":"x","key":"y"}"#) == r#"{"skip":false}"#
+    assert imgt_out("snapshotGate", r#"{}"#) == r#"{"skip":false}"#
+
+    assert imgt_out("broker", r#"{"key":"tenant:t1:agent:a1:/broker-turn-x.y"}"#) == r#"{"broker":true}"#
+    assert imgt_out("broker", r#"{"key":"tenant:t1:agent:a1:slack:C1"}"#) == r#"{"broker":false}"#
+    assert imgt_out("broker", r#"{"key":"C1:dm"}"#) == r#"{"broker":false}"#
+    assert imgt_out("broker", r#"{"key":null}"#) == r#"{"broker":false}"#
+    assert imgt_out("broker", r#"{"key":"tenant::agent:a1:/broker-turn-x"}"#) == r#"{"broker":false}"#
+    assert imgt_out("broker", r#"{"key":"x:tenant:t1:agent:a1:/broker-turn-x"}"#) == r#"{"broker":false}"#
+
+    let broker_key = "tenant:t1:agent:a1:/broker-turn-x.y"
+    assert imgt_out("snapshotResume", r#"{"snapshot":{"id":"s"}}"#) == r#"{"ok":true}"#
+    assert imgt_out("snapshotResume", r#"{"snapshot":null}"#) == r#"{"ok":true}"#
+    assert imgt_out("snapshotResume", "{\"snapshot\":{\"id\":\"s\"},\"key\":\"${broker_key}\"}") ==
+        r#"{"ok":false,"error":"Isolated jobs cannot resume container snapshots"}"#
+    assert imgt_out("snapshotResume", "{\"snapshot\":{\"id\":\"s\"},\"key\":\"tenant:t1:agent:a1:slack:C1\"}") == r#"{"ok":true}"#
+    assert imgt_out("snapshotResume", "{\"snapshot\":false,\"key\":\"${broker_key}\"}") == r#"{"ok":true}"#
+    assert imgt_out("snapshotResume", "{\"snapshot\":[1],\"key\":\"${broker_key}\"}") ==
+        r#"{"ok":false,"error":"Isolated jobs cannot resume container snapshots"}"#
+}
+
+test "images prepare and load variant plans" {
+    let unknown = r#"{"ok":false,"error":"unknown container image binding; refusing to fall back"}"#
+    let evented_missing = r#"{"ok":false,"error":"evented canary image is not configured"}"#
+    assert imgt_out("prepareStored", r#"{"storedPresent":false}"#) == r#"{"ok":true,"action":"evaluate"}"#
+    assert imgt_out("prepareStored", r#"{"storedPresent":false,"stored":null}"#) == r#"{"ok":true,"action":"evaluate"}"#
+    assert imgt_out("prepareStored", r#"{"storedPresent":true,"stored":"evented"}"#) == r#"{"ok":true,"action":"bind_evented"}"#
+    assert imgt_out("prepareStored", r#"{"storedPresent":true,"stored":"base"}"#) == unknown
+    assert imgt_out("prepareStored", r#"{"storedPresent":true,"stored":null}"#) == unknown
+    assert imgt_out("prepareStored", r#"{"storedPresent":true,"stored":1}"#) == unknown
+
+    assert imgt_out("prepareSelect", r#"{"canaryKey":"k","key":"k","freshConversations":"true"}"#) == r#"{"action":"canary_evented"}"#
+    assert imgt_out("prepareSelect", r#"{"key":"k","freshConversations":"true"}"#) == r#"{"action":"check_fresh"}"#
+    assert imgt_out("prepareSelect", r#"{"key":"k","freshConversations":"false"}"#) == r#"{"action":"bind_base"}"#
+    assert imgt_out("prepareSelect", r#"{"key":"k"}"#) == r#"{"action":"bind_base"}"#
+    assert imgt_out("prepareSelect", r#"{"key":"k","freshConversations":"TRUE"}"#) == r#"{"action":"bind_base"}"#
+    assert imgt_out("prepareSelect", r#"{"canaryKey":"   ","key":"   ","freshConversations":"true"}"#) == r#"{"action":"check_fresh"}"#
+
+    assert imgt_out("prepareFresh", r#"{"fresh":true}"#) == r#"{"action":"bind_evented"}"#
+    assert imgt_out("prepareFresh", r#"{"fresh":false}"#) == r#"{"action":"bind_base"}"#
+
+    assert imgt_out("freshContainer", r#"{"running":true}"#) == r#"{"eligible":false}"#
+    assert imgt_out("freshContainer", r#"{"running":1}"#) == r#"{"eligible":false}"#
+    assert imgt_out("freshContainer", r#"{"running":false}"#) == r#"{"eligible":true}"#
+    assert imgt_out("freshContainer", r#"{}"#) == r#"{"eligible":true}"#
+    assert imgt_out("freshContainer", r#"{"running":""}"#) == r#"{"eligible":true}"#
+
+    assert imgt_out("loadVariant", r#"{"storedPresent":true,"stored":"evented","containerEventedImage":"e"}"#) ==
+        r#"{"ok":true,"bind":"evented"}"#
+    assert imgt_out("loadVariant", r#"{"storedPresent":true,"stored":"evented"}"#) == evented_missing
+    assert imgt_out("loadVariant", r#"{"storedPresent":true,"stored":"evented","containerEventedImage":""}"#) == evented_missing
+    assert imgt_out("loadVariant", r#"{"storedPresent":true,"stored":"base","containerEventedImage":"e"}"#) == unknown
+    assert imgt_out("loadVariant", r#"{"storedPresent":true,"stored":null,"containerEventedImage":"e"}"#) == unknown
+    assert imgt_out("loadVariant", r#"{"storedPresent":false,"canaryKey":"k","key":"k","containerRunning":true}"#) ==
+        r#"{"ok":false,"error":"running evented canary container has no durable image binding"}"#
+    assert imgt_out("loadVariant", r#"{"storedPresent":false,"canaryKey":"k","key":"k","containerRunning":false}"#) ==
+        r#"{"ok":true,"bind":null}"#
+    assert imgt_out("loadVariant", r#"{"storedPresent":false,"canaryKey":null,"key":"k","containerRunning":true}"#) ==
+        r#"{"ok":true,"bind":null}"#
+}
+
+test "images fresh storage entry and fetched decisions" {
+    let profile_input = "{\"key\":\"workspaceLifecycle:profile\",\"value\":${imgt_active_profile()}}"
+    assert imgt_out("freshEntry", profile_input) == r#"{"action":"continue"}"#
+    assert imgt_out("freshEntry", r#"{"key":"workspaceLifecycle:profile","value":{"schemaVersion":1}}"#) ==
+        r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"state"}"#) == r#"{"action":"continue"}"#
+    assert imgt_out("freshEntry", r#"{"key":"conversationJobEpoch"}"#) == r#"{"action":"fetch_epoch"}"#
+    assert imgt_out("freshEntry", r#"{"key":"lifecycleLegacyAlarmMigration","value":{"x":1}}"#) ==
+        r#"{"action":"fetch_legacy"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:2024-02-29"}"#) == r#"{"action":"continue"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:2026-02-30"}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:2026-13-01"}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:abcd-ef-gh"}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:2026-1-01"}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"tombstones:2026-01-01 "}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"controlToken"}"#) == r#"{"action":"reject"}"#
+    assert imgt_out("freshEntry", r#"{"key":"workspaceLifecycle:unknown"}"#) == r#"{"action":"reject"}"#
+
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":1}"#) == r#"{"ok":true}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":0}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":-1}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":1.5}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":"1"}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":null}"#) == r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":9007199254740991}"#) == r#"{"ok":true}"#
+    assert imgt_out("freshFetched", r#"{"kind":"epoch","value":9007199254740992}"#) == r#"{"ok":false}"#
+    let legacy_input = "{\"kind\":\"legacy\",\"value\":${imgt_fresh_record()}}"
+    assert imgt_out("freshFetched", legacy_input) == r#"{"ok":true}"#
+    assert imgt_out("freshFetched", r#"{"kind":"legacy","value":{"version":1,"dueAt":null,"scheduled":false,"consumed":false}}"#) ==
+        r#"{"ok":false}"#
+    assert imgt_out("freshFetched", r#"{"kind":"legacy","value":null}"#) == r#"{"ok":false}"#
+}
+
+test "images fresh state accepts only unstarted fields" {
+    assert imgt_out("freshState", r#"{"statePresent":false}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":null}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":false}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":0}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":""}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":[]}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"unknown":1}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"phase":"idle"}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"phase":"admitting"}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"phase":"running"}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"phase":null}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":[]}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":["a"]}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":[1]}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":"a"}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"pending":{}}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"pending":{"a":"b"}}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"pending":null}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"pending":[]}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"queue":[]}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"queue":[1]}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"queue":null}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"permissionNotifications":{}}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"permissionNotifications":{"a":1}}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slackEngaged":true}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slackEngaged":false}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slackEngaged":"yes"}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionID":"a","admissionStartedAt":1}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionID":"a"}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionID":"","admissionStartedAt":1}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionID":"a","admissionStartedAt":0}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionID":"a","admissionStartedAt":1.5}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"admissionStartedAt":1}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"modelOverride":"m"}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"modelOverride":1}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"transport":"http"}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"transport":"slack"}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"transport":"other"}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":{"channel":"C"}}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":{"channel":"C","replyTs":"1"}}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":{"channel":""}}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":{"channel":"C","extra":1}}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":{"channel":"C","replyTs":1}}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"slack":null}}"#) == r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"announcedForms":[]}}"#) == r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"announcedForms":["a"]}}"#) == r#"{"fresh":false}"#
+
+    let pending_repo = imgt_pending_binding()
+    let bound_repo = imgt_bound_binding()
+    assert imgt_out("freshState", "{\"statePresent\":true,\"state\":{\"workspaceRepository\":${pending_repo}}}") ==
+        r#"{"fresh":true}"#
+    assert imgt_out("freshState", "{\"statePresent\":true,\"state\":{\"workspaceRepository\":${bound_repo}}}") ==
+        r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"workspaceRepository":{"bad":1}}}"#) ==
+        r#"{"fresh":false}"#
+
+    let history = imgt_benign_history()
+    assert imgt_out("freshState", "{\"statePresent\":true,\"state\":{\"seen\":[\"e1\"],\"slackControlHistory\":${history}}}") ==
+        r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":["e1"],"slackControlHistory":{"schemaVersion":1,"kind":"benign_only","events":[{"id":"e1","command":"nope"}]}}}"#) ==
+        r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":["e2"],"slackControlHistory":{"schemaVersion":1,"kind":"benign_only","events":[{"id":"e1","command":"help"}]}}}"#) ==
+        r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"seen":["e1"],"slackControlHistory":{"schemaVersion":1,"kind":"benign_only","events":[]}}}"#) ==
+        r#"{"fresh":false}"#
+
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"turnID":"t1","turns":[{"id":"t1","state":"accepted"}]}}"#) ==
+        r#"{"fresh":true}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"turnID":"t1","turns":[{"id":"t1","state":"queued","startedAt":1}]}}"#) ==
+        r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"turnID":"t1","turns":[{"id":"t1","state":"accepted"},{"id":"t2","state":"accepted"}]}}"#) ==
+        r#"{"fresh":false}"#
+    assert imgt_out("freshState", r#"{"statePresent":true,"state":{"turnID":"t2","turns":[{"id":"t1","state":"accepted"}]}}"#) ==
+        r#"{"fresh":false}"#
+}
+
+test "images canary entry, fetched and state validation precedence" {
+    let fresh_error = r#"{"ok":false,"error":"evented canary requires a fresh conversation with no history or holds"}"#
+    let profile_input = "{\"key\":\"workspaceLifecycle:profile\",\"value\":${imgt_active_profile()}}"
+    assert imgt_out("canaryEntry", profile_input) == r#"{"action":"continue"}"#
+    assert imgt_out("canaryEntry", r#"{"key":"state"}"#) == r#"{"action":"continue"}"#
+    assert imgt_out("canaryEntry", r#"{"key":"conversationJobEpoch"}"#) == r#"{"action":"fetch_epoch"}"#
+    assert imgt_out("canaryEntry", r#"{"key":"lifecycleLegacyAlarmMigration"}"#) == r#"{"action":"fetch_legacy"}"#
+    assert imgt_out("canaryEntry", r#"{"key":"tombstones:2024-02-29"}"#) ==
+        "{\"action\":\"throw\",\"error\":\"evented canary requires a fresh conversation with no history or holds\"}"
+    assert imgt_out("canaryEntry", r#"{"key":"controlToken"}"#) ==
+        "{\"action\":\"throw\",\"error\":\"evented canary requires a fresh conversation with no history or holds\"}"
+
+    assert imgt_out("canaryFetched", r#"{"kind":"epoch","value":1}"#) == r#"{"ok":true,"error":""}"#
+    assert imgt_out("canaryFetched", r#"{"kind":"epoch","value":0}"#) == fresh_error
+    assert imgt_out("canaryFetched", r#"{"kind":"epoch","value":"1"}"#) == fresh_error
+    assert imgt_out("canaryFetched", r#"{"kind":"epoch","value":null}"#) == fresh_error
+    let legacy_input = "{\"kind\":\"legacy\",\"value\":${imgt_fresh_record()}}"
+    assert imgt_out("canaryFetched", legacy_input) == r#"{"ok":true,"error":""}"#
+    assert imgt_out("canaryFetched", r#"{"kind":"legacy","value":{"version":1,"dueAt":null,"scheduled":false,"consumed":false}}"#) ==
+        fresh_error
+
+    let trust_error = r#"{"ok":false,"error":"evented canary requires trusted benign control history"}"#
+    let repo_error = r#"{"ok":false,"error":"evented canary requires a fresh pending repository binding"}"#
+    assert imgt_out("canaryState", r#"{}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":null}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":false}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":0}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":""}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting"}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"idle"}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","seen":[]}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","seen":["a"]}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","seen":["a","b"]}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","seen":[1]}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","seen":"a"}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","pending":{}}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","pending":{"a":1}}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","pending":null}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","pending":[]}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","queue":[]}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","queue":[1]}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","queue":null}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","permissionNotifications":{}}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","permissionNotifications":{"a":1}}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slackEngaged":true}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slackEngaged":false}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slackEngaged":"yes"}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","announcedForms":[]}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","announcedForms":["x"]}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","transport":"http"}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","transport":"slack"}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","transport":"x"}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","modelOverride":"m"}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","modelOverride":1}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slack":{"channel":"C","replyTs":"1"}}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slack":{"channel":"C","extra":1}}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","slack":{"channel":"C","replyTs":1}}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","admissionID":"a","admissionStartedAt":1}}"#) == r#"{"ok":true}"#
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","admissionID":"a"}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","admissionID":"a","admissionStartedAt":0}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","admissionStartedAt":1}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","extra":1}}"#) == fresh_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"admitting","turnID":"t1","turns":[{"id":"t1","state":"queued","startedAt":1}]}}"#) ==
+        fresh_error
+
+    assert imgt_out("canaryState", r#"{"state":{"phase":"running","slackControlHistory":{"schemaVersion":1,"kind":"benign_only","events":[{"id":"e1","command":"nope"}]}}}"#) ==
+        trust_error
+    assert imgt_out("canaryState", r#"{"state":{"phase":"running","workspaceRepository":{"bad":1}}}"#) ==
+        repo_error
+    let pending_repo = imgt_pending_binding()
+    assert imgt_out("canaryState", "{\"state\":{\"phase\":\"idle\",\"workspaceRepository\":${pending_repo}}}") ==
+        fresh_error
+    assert imgt_out("canaryState", "{\"state\":{\"phase\":\"admitting\",\"workspaceRepository\":${pending_repo}}}") ==
+        r#"{"ok":true}"#
+    let history = imgt_benign_history()
+    assert imgt_out("canaryState", "{\"state\":{\"phase\":\"admitting\",\"seen\":[\"e1\"],\"slackControlHistory\":${history}}}") ==
+        r#"{"ok":true}"#
+    assert imgt_out("canaryState", "{\"state\":{\"phase\":\"admitting\",\"seen\":[\"e1\"],\"slackControlHistory\":${history},\"slackEngaged\":true}}") ==
+        r#"{"ok":true}"#
+}
+
+test "images snapshot clear and capture projections" {
+    assert imgt_out("snapshotClear", r#"{"existing":{"id":"s","size":1}}"#) == r#"{"cleared":true}"#
+    assert imgt_out("snapshotClear", r#"{"existing":[]}"#) == r#"{"cleared":true}"#
+    assert imgt_out("snapshotClear", r#"{"existing":"x"}"#) == r#"{"cleared":true}"#
+    assert imgt_out("snapshotClear", r#"{"existing":null}"#) == r#"{"cleared":false}"#
+    assert imgt_out("snapshotClear", r#"{"existing":false}"#) == r#"{"cleared":false}"#
+    assert imgt_out("snapshotClear", r#"{"existing":0}"#) == r#"{"cleared":false}"#
+    assert imgt_out("snapshotClear", r#"{"existing":""}"#) == r#"{"cleared":false}"#
+    assert imgt_out("snapshotClear", r#"{}"#) == r#"{"cleared":false}"#
+
+    assert imgt_out("snapshotCapture", r#"{"snapshot":{"id":"s","size":17}}"#) == r#"{"save":true,"bytes":17}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":{"id":"s","size":"17"}}"#) == r#"{"save":true,"bytes":"17"}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":{}}"#) == r#"{"save":true,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":[]}"#) == r#"{"save":true,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":"x"}"#) == r#"{"save":true,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":null}"#) == r#"{"save":false,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":false}"#) == r#"{"save":false,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":0}"#) == r#"{"save":false,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{"snapshot":""}"#) == r#"{"save":false,"bytes":null}"#
+    assert imgt_out("snapshotCapture", r#"{}"#) == r#"{"save":false,"bytes":null}"#
+}
