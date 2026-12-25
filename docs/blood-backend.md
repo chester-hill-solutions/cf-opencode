@@ -40,6 +40,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-runtime-gate.ts` | Runtime use/exclusive gate transition decisions and ordered waiter-admission plan methods |
 | `src/blood/api-delivery-controls.ts` | Conversation delivery-control schedule, steer, stop/interrupt, queue, cancel, deferred-claim/record and stop-message decision methods |
 | `src/blood/api-conversation-lease.ts` | Conversation-side lease constants, status, ensure/renew/maintain gates, release plans, acknowledgement and acquire/release effect decision methods |
+| `src/blood/api-lease-renewal.ts` | Lease-renewal step plan method resolving adopt/release-unused/maintain branches and lazy port-query requests |
+| `src/blood/wasm-lease-renewal.ts` | Wasm export signature for the lease-renewal plan decision method |
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
 | `src/blood/api-workspace-checks.ts` | Immutable workspace-check constants/keys, turn-owner and binding gates, public request and freshness plans, upload/stream/setup/embedded/export/route/error/review evidence decision methods |
@@ -366,6 +368,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/runtime-gate.ts` | `runtime_gate.blood` (reusing `abi.blood` UTF-8/JSON helpers and `conversation_admissions.blood` ordered JSON helpers) | fair gate transition plans: immediate use/exclusive admission precedence and queue fence, synchronous demand epoch accounting, pending-writer accounting, FIFO writer/contiguous-reader batch drain order, release transitions, strict kind/state/queue validation and ordered admitted-waiter descriptors | Promise waiter resolvers, async operation invocation, try/finally release orchestration and Waiter callback queue storage |
 | `src/conversation/runtime-upgrades.ts` | `conversation_runtime_upgrades.blood` (distinct from `src/runtime-upgrade.ts` / `runtime_upgrade.blood`) | pending lookup/ownership and hasPending decisions, live-operation gate, preview pending resume response and blocked conditions (ledger authority/holds/blockers, session change, queue/reservation/checkpoint/phase), buildPlan blockers in exact order (session, idle, queue, reservation, checkpoint, live local operation, pinned evented image regex/target extraction, already evented variant, ledger authority/hold), local snapshot projection with recovery queue summary, plan core/planID input and evented plan fields, runtime proof check/availability, quiescence/after-checkpoint proof gates, preview draft/error envelopes, apply replay/plan/pending/container/receipt decisions, fixed error code/status/message table, apply catch envelope and checkpoint part gate | store/storage reads and writes, runtime/container/lease/checkpoint calls, control port fetch/JSON, `verifyAccountingPolicy`, WebCrypto SHA-256, WebCrypto-backed plan/snapshot hashing, admission/recovery/usage/runtime locks, clocks (`Date.now`), error message extraction and orchestration |
 | `src/conversation/delivery-controls.ts` | `delivery_controls.blood` | schedule job plan (active observe retry payload/timing/reason and FIFO head admission retry timing/payload), steer text trim/refusal, unavailable/admission/active-turn gates, success/failure/ambiguous outcome shapes and event descriptor, stop follow-up trim and phase/turn/active refusal precedence, interrupt target normalization and deferrable cold-stop gate, ordered handler plans (durable intent preparation, queue write/enqueue/replace/clear/retry timing, stop-requested mark, pending/record/claim fences, outcome and exact response shapes), turn cancel target/terminal/queued decisions and queued removal/schedule plans, deferred-stop recovery gate and stop messages | storage/store transactions and mutations, `withLock`, clocks (`Date.now`), `crypto.randomUUID`, SHA-256 `turnDigest`, `newTurn`, provider steer/interrupt calls, job scheduling, event delivery and orchestration |
+| `src/conversation/lease-renewal.ts` | `lease_renewal.blood` (distinct from `conversation_lease.blood`, `leases.blood` and `lease_state.blood`; reuses `abi.blood` JSON/UTF helpers) | one `lease:renew` step decision: absent-intent adoption gate on exact `adopt-running-lease` reason, native-enabled and running-container truthiness (with lazy native/container queries), presence-wins precedence over any reason, strict-false stopped-container release gate (`null`/absent maintenance), and ordered port-operation plans (`ensureHeld`, `releaseUnused`, `beforeRenew`→`maintain`) | `status()` read, `ensureHeld`/`releaseUnused`/optional `beforeRenew`/`maintain` port effects, `nativeEnabled()` config read and container-running property read, step execution and orchestration |
 | `src/conversation/lease.ts` | `conversation_lease.blood` (distinct from `leases.blood` and `lease_state.blood`) | conversation-side lease intent/retry decisions: status unreadable error, ensureHeld disabled/released/current branches, renew/maintain missing/released/acquire classification, releaseAfterStop/releaseUnused gates and stop confirmations, release-pending retry records with cleared errorCode, ordered persist/clear/count/telemetry/throw effect descriptors, acquire pending/acknowledgement timing and 429/non-OK/network/ack failure decisions, release failure/success decisions and acknowledgement JSON object strict `ok === true` validation | storage reads/transactions, Settings fetch, `AbortSignal` timeouts, job schedule/cancel, advisory counters, telemetry emission, `withSpan`, clocks (`Date.now`), serialization queue and orchestration |
 | `src/conversation/admissions.ts` | `conversation_admissions.blood`, `conversation_admission_runtime.blood` | enqueue recovery/maintenance gates, queue entry construction and field order, blocked/branch/waiting-key ordering, branch task expired/conflict/replayed decisions, begin-turn/store-job/abandon plans, accepted outcome announce and queued Slack text/blocks notices, queued retry patches and wake-head timing; claim gates/start plan, drain gates/telemetry, head eligibility/time/phase fences, queued turn/session selection, session-failure precedence and retry/finish plans, revision release/block gates, automation hold reconciliation/disposition classification/cleanup plans, budget denied/conflict/unavailable/already-dispatched/granted decisions, dispatch marker/scope/ambiguous/success plans, accepted-turn bookkeeping failure/settled telemetry, resume-dispatched advance/wake plans and start-run time/patch/turn/job/turn-started plans; reuses `turns.blood` (`waiting_key`, `claimed_queued_revision`), `queue.blood` constants/capacity and `budget.blood` `next_budget_reset` | storage/store transactions and `mutateConversation`, locks, UUIDs, clocks (`Date.now`), error message extraction, `verifyRevision`, session/prompt/settings/startStream, job scheduling, delivery/telemetry emission, budget/session/automation calls, `withLock`/claim scope and orchestration |
 | `src/conversation/workspace-checks.ts` | `workspace_checks.blood` (distinct from `workspace_check.blood`, `workspace_check_dispatch.blood` and `workspace_check_snapshot.blood`) | turn-owner matching (matching binding, active turn match/reserved/safe), owner parsing/identity/grant validation, public check request projection and base-operator refusal, freshness status/body current/stale/unknown and embedded revision rules, read deadline/chunk limits, upload descriptor header/digest validation, stored-source metadata/length/framing and stream source/digest acceptance, source metadata and offline/project setup gates, embedded reuse/recovery/head fencing/requested/exported intent projection, list/create/intent-limit/busy/eligibility/binding-conflict gates, route/method/id/operation plans, exact error/response plans, review evidence classification and review payload projection | storage/R2/DO reads/writes/transactions, decryption/encryption, crypto keys and SHA-256 hashing, container control HTTP/git/network I/O, streams, `AbortSignal`/timeouts, clocks (`Date.now`), error classes/throw mapping, orchestration and `Response` construction |
@@ -3339,3 +3342,54 @@ poll cadence, a 40-message conversation spends about 0.05 ms per poll on the
 batched Blood observation (well under 0.01% of one core), and a 500-message
 conversation about 0.75 ms per poll. The remaining gap to TypeScript is the
 cost of scanning JSON inside Blood on every call.
+
+### Wave added on 2026-12-25 (lease-renewal step plan decisions)
+
+A 635-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/lease-renewal.ts` with the Blood-backed wrapper in the same
+Bun process through mocked `LeaseRenewalPorts` and a property-access Proxy.
+The matrix covered status results (undefined, null, false, true, 0, empty
+string, object), reasons (undefined/null, adopt, renew, empty, wrong case),
+native enabled/disabled, container running true/false/undefined, optional
+`beforeRenew` as function/undefined/null, and throwing port operations. Port
+property reads, `status`/`nativeEnabled`/effect method order, return values and
+error messages matched exactly (0 diffs).
+
+Direct Blood plan calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `conversationLeaseRenewalPlan` (present, maintain) | 1.343 us |
+| `conversationLeaseRenewalPlan` (present, release) | 0.816 us |
+| `conversationLeaseRenewalPlan` (absent, idle) | 0.715 us |
+| `conversationLeaseRenewalPlan` (adopt) | 1.566 us |
+
+Same-process wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `renewConversationLease` (present maintain, close hook) | 0.143 us | 2.882 us | 20.2x |
+
+One-step renewal branch selection (absent adoption gate, present stopped
+release, maintain ordering) and lazy port-query descriptors now run in
+`lease_renewal.blood`. TypeScript retains the `status()` read, `nativeEnabled()`
+call, container-running read, optional close-hook and effect execution, promise
+sequencing and orchestration. Reused instead of duplicating: `abi.blood`
+`read_json`/`write_text`/JSON helpers, and the existing `conversation_lease.blood`
+durable intent transitions and `lease_state.blood` record validation (presence
+alone selects this wrapper's path). No top-level wasm initialization was added.
+The wrapper uses a small step dispatcher and reduce chain to keep lint-ratchet
+complexity and await-in-loop identities at zero new debt.
+
+Verification for this wave: `bun run build:blood` produced 16,089,399 bytes
+(sha256 `a99c45ead81bef02d3870af6fd8ce32f56fb305c49a487227c11ec17a480dd3b`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,257 tests (3 new); targeted `bun test
+tests/lease-renewal.test.ts` passed 4 tests; `bun test tests` passed 1,412
+tests / 187 files; `bun run typecheck`, `bun run check:quality` (tenancy 477
+files / 18 allowlisted / 0 violations; lint ratchet 741 existing identities, no
+new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
+and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
+check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
