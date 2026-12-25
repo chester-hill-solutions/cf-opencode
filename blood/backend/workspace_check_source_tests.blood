@@ -1,0 +1,254 @@
+namespace aboiteau.backend
+
+// Blood regression tests for workspace_check_source.blood.
+
+priv fn wcs_t_commit() -> str { "a".repeat(40) }
+priv fn wcs_t_tree() -> str { "b".repeat(40) }
+priv fn wcs_t_commit64() -> str { "1".repeat(64) }
+priv fn wcs_t_tree64() -> str { "2".repeat(64) }
+priv fn wcs_t_other_commit() -> str { "c".repeat(40) }
+priv fn wcs_t_binding_id() -> str { "11111111-1111-4111-8111-111111111111" }
+priv fn wcs_t_binding_id_bad() -> str { "not-a-uuid" }
+priv fn wcs_t_undefined() -> str { r#"{"__aboiteauUndefined__":true}"# }
+
+priv fn wcs_t_binding(base: str) -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+}
+
+priv fn wcs_t_binding_pinned(base: str) -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"expectedBaseCommit\":\"${base}\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+}
+
+priv fn wcs_t_binding_both_expected(base: str, expected: str) -> str {
+    "{\"repository\":\"https://github.com/example/fixture\",\"baseBranch\":\"main\",\"workingBranch\":\"aboiteau/check\",\"expectedBaseCommit\":\"${expected}\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${base}\"}"
+}
+
+priv fn wcs_t_head(value: str, binding: str, target_json: str) -> str {
+    let text: str = "{\"value\":"
+    text.push(value)
+    text.push(",\"binding\":")
+    text.push(binding)
+    if target_json != "" {
+        text.push(",\"target\":")
+        text.push(target_json)
+    }
+    text.push("}")
+    text
+}
+
+priv fn wcs_t_valid_value(commit: str, tree: str, base: str) -> str {
+    let binding = wcs_t_binding(base)
+    "{\"workspaceRepository\":${binding},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+}
+
+priv fn wcs_t_head_valid(commit: str, tree: str, base: str) -> str {
+    let binding = wcs_t_binding(base)
+    wcs_t_head(wcs_t_valid_value(commit, tree, base), binding, "")
+}
+
+priv fn wcs_t_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "head" { workspace_check_source_head_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "snapshot" { workspace_check_source_snapshot_request_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "checked" { workspace_check_source_checked_head_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn wcs_t_flag(input: str) -> i32 {
+    workspace_check_source_is_oid_abi(std.bytes.of_str(input))
+}
+
+test "workspace check source OID predicate matches the lowercase 40 or 64 hex rule" {
+    assert wcs_t_flag("\"${wcs_t_commit()}\"") == 1
+    assert wcs_t_flag("\"${wcs_t_commit64()}\"") == 1
+    assert wcs_t_flag("\"0000000000000000000000000000000000000000\"") == 1
+    assert wcs_t_flag("\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"") == 1
+    for bad in ["", "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65), "A".repeat(40), "g".repeat(40), "${"a".repeat(40)}\n", " ${"a".repeat(40)}"] {
+        assert wcs_t_flag(std.json.encode<str>(bad)) == 0
+    }
+    for raw in ["null", "1", "true", "false", "[]", "{}", "[\"${wcs_t_commit()}\"]", "{\"oid\":\"${wcs_t_commit()}\"}"] {
+        assert wcs_t_flag(raw) == 0
+    }
+    assert wcs_t_flag("not json") == -2
+    assert workspace_check_source_is_oid_value(.Str { value: wcs_t_commit() })
+    assert !workspace_check_source_is_oid_value(.Null)
+}
+
+test "workspace check source head request selects bounded-base or working path and preserves field order" {
+    let binding = wcs_t_binding(wcs_t_commit())
+    let ancestor = wcs_t_other_commit()
+    let input: str = "{\"binding\":${binding},\"ancestor\":\"${ancestor}\"}"
+    let expected: str = "{\"path\":\"/workspace/checks/head\",\"body\":{\"workspaceRepository\":${binding},\"ancestor\":\"${ancestor}\"}}"
+    assert workspace_check_source_head_request_value(std.json.decode<std.json.Value>(input) ?? .Null) == expected
+    assert wcs_t_out("head", input) == expected
+
+    let base_input: str = "{\"binding\":${binding},\"ancestor\":\"${ancestor}\",\"target\":\"bound_base\"}"
+    let base_expected: str = "{\"path\":\"/workspace/checks/base/head\",\"body\":{\"workspaceRepository\":${binding},\"ancestor\":\"${ancestor}\"}}"
+    assert wcs_t_out("head", base_input) == base_expected
+
+    // Only the exact string bound_base selects the base endpoint.
+    for target in ["\"other\"", "null", "true", "1", wcs_t_undefined()] {
+        let other: str = "{\"binding\":${binding},\"ancestor\":\"${ancestor}\",\"target\":${target}}"
+        assert wcs_t_out("head", other) == expected
+    }
+
+    // Undefined ancestor stays an own undefined marker; missing values also map to marker.
+    let omitted: str = "{\"binding\":${binding}}"
+    let marker_expected: str = "{\"path\":\"/workspace/checks/head\",\"body\":{\"workspaceRepository\":${binding},\"ancestor\":${wcs_t_undefined()}}}"
+    assert wcs_t_out("head", omitted) == marker_expected
+    let null_ancestor: str = "{\"binding\":${binding},\"ancestor\":null}"
+    assert wcs_t_out("head", null_ancestor) ==
+        "{\"path\":\"/workspace/checks/head\",\"body\":{\"workspaceRepository\":${binding},\"ancestor\":null}}"
+    let no_binding = "{\"ancestor\":\"${ancestor}\"}"
+    assert wcs_t_out("head", no_binding) ==
+        "{\"path\":\"/workspace/checks/head\",\"body\":{\"workspaceRepository\":${wcs_t_undefined()},\"ancestor\":\"${ancestor}\"}}"
+    assert wcs_t_out("head", "not json") == "REFUSED:-2"
+    assert wcs_t_out("head", "[]") == "REFUSED:-2"
+}
+
+test "workspace check source snapshot request selects path and body shape" {
+    let binding = wcs_t_binding(wcs_t_commit())
+    let commit = wcs_t_other_commit()
+    let input: str = "{\"intent\":{\"binding\":${binding},\"commitOID\":\"${commit}\"}}"
+    let expected: str = "{\"path\":\"/workspace/checks/snapshot\",\"body\":{\"workspaceRepository\":${binding},\"commit\":\"${commit}\"}}"
+    assert workspace_check_source_snapshot_request_value(std.json.decode<std.json.Value>(input) ?? .Null) == expected
+    assert wcs_t_out("snapshot", input) == expected
+
+    let base_input: str = "{\"intent\":{\"binding\":${binding},\"commitOID\":\"${commit}\",\"target\":\"bound_base\"}}"
+    let base_expected: str = "{\"path\":\"/workspace/checks/base/snapshot\",\"body\":{\"workspaceRepository\":${binding}}}"
+    assert wcs_t_out("snapshot", base_input) == base_expected
+
+    for target in ["\"other\"", "null", "true", "1", wcs_t_undefined()] {
+        let other: str = "{\"intent\":{\"binding\":${binding},\"commitOID\":\"${commit}\",\"target\":${target}}}"
+        assert wcs_t_out("snapshot", other) == expected
+    }
+
+    // Missing commit stays an own undefined marker; null stays null.
+    let no_commit: str = "{\"intent\":{\"binding\":${binding}}}"
+    assert wcs_t_out("snapshot", no_commit) ==
+        "{\"path\":\"/workspace/checks/snapshot\",\"body\":{\"workspaceRepository\":${binding},\"commit\":${wcs_t_undefined()}}}"
+    let null_commit: str = "{\"intent\":{\"binding\":${binding},\"commitOID\":null}}"
+    assert wcs_t_out("snapshot", null_commit) ==
+        "{\"path\":\"/workspace/checks/snapshot\",\"body\":{\"workspaceRepository\":${binding},\"commit\":null}}"
+    let empty_intent = "{\"intent\":{}}"
+    assert wcs_t_out("snapshot", empty_intent) ==
+        "{\"path\":\"/workspace/checks/snapshot\",\"body\":{\"workspaceRepository\":${wcs_t_undefined()},\"commit\":${wcs_t_undefined()}}}"
+    // A non-object intent behaves like property reads on a primitive: fields absent.
+    assert wcs_t_out("snapshot", "{\"intent\":5}") ==
+        "{\"path\":\"/workspace/checks/snapshot\",\"body\":{\"workspaceRepository\":${wcs_t_undefined()},\"commit\":${wcs_t_undefined()}}}"
+    assert wcs_t_out("snapshot", "not json") == "REFUSED:-2"
+    assert wcs_t_out("snapshot", "[]") == "REFUSED:-2"
+}
+
+test "workspace check source checked head accepts matching 40 and 64 OID heads" {
+    let commit = wcs_t_commit()
+    let tree = wcs_t_tree()
+    let ok: str = "{\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+    assert workspace_check_source_checked_head_value(std.json.decode<std.json.Value>(wcs_t_head_valid(commit, tree, commit)) ?? .Null) == ok
+    assert wcs_t_out("checked", wcs_t_head_valid(commit, tree, commit)) == ok
+
+    let commit64 = wcs_t_commit64()
+    let tree64 = wcs_t_tree64()
+    let ok64: str = "{\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"commit\":\"${commit64}\",\"tree\":\"${tree64}\"}"
+    assert wcs_t_out("checked", wcs_t_head_valid(commit64, tree64, commit64)) == ok64
+
+    // Working HEAD may differ from the bound base; bound_base requires exact base commit.
+    let other = wcs_t_other_commit()
+    let head: str = "{\"workspaceRepository\":${wcs_t_binding(commit)},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${other}\",\"tree\":\"${tree}\"}"
+    let working_ok: str = "{\"kind\":\"ok\",\"status\":0,\"code\":\"\",\"commit\":\"${other}\",\"tree\":\"${tree}\"}"
+    assert wcs_t_out("checked", wcs_t_head(head, wcs_t_binding(commit), "")) == working_ok
+    assert wcs_t_out("checked", wcs_t_head(head, wcs_t_binding(commit), "null")) == working_ok
+    assert wcs_t_out("checked", wcs_t_head(head, wcs_t_binding(commit), "\"other\"")) == working_ok
+    assert wcs_t_out("checked", wcs_t_head(head, wcs_t_binding(commit), "\"bound_base\"")) ==
+        "{\"kind\":\"unavailable\",\"status\":409,\"code\":\"WORKSPACE_CHECK_HEAD_UNAVAILABLE\",\"commit\":\"\",\"tree\":\"\"}"
+    assert wcs_t_out("checked", wcs_t_head(wcs_t_valid_value(commit, tree, commit), wcs_t_binding(commit), "\"bound_base\"")) == ok
+
+    // Optional expectedBaseCommit participates in JSON equality.
+    let pinned_binding = wcs_t_binding_pinned(commit)
+    let pinned_value: str = "{\"workspaceRepository\":${pinned_binding},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+    assert wcs_t_out("checked", wcs_t_head(pinned_value, pinned_binding, "")) == ok
+}
+
+test "workspace check source checked head distinguishes nullish, invalid receipt and unavailable head" {
+    let commit = wcs_t_commit()
+    let tree = wcs_t_tree()
+    let invalid: str = "{\"kind\":\"invalid\",\"status\":0,\"code\":\"\",\"commit\":\"\",\"tree\":\"\"}"
+    let nullish: str = "{\"kind\":\"nullish\",\"status\":0,\"code\":\"\",\"commit\":\"\",\"tree\":\"\"}"
+    let unavailable: str = "{\"kind\":\"unavailable\",\"status\":409,\"code\":\"WORKSPACE_CHECK_HEAD_UNAVAILABLE\",\"commit\":\"\",\"tree\":\"\"}"
+    let binding = wcs_t_binding(commit)
+
+    // Nullish value is distinct from a non-object body (which fails receipt validation).
+    assert wcs_t_out("checked", wcs_t_head("null", binding, "")) == nullish
+    assert wcs_t_out("checked", "{\"valueUndefined\":true,\"value\":null,\"binding\":${binding}}") == nullish
+    assert wcs_t_out("checked", "{\"valueUndefined\":true,\"value\":{\"workspaceRepository\":${binding}},\"binding\":${binding}}") == nullish
+    for primitive in ["\"x\"", "5", "true", "false", "[]"] {
+        assert wcs_t_out("checked", wcs_t_head(primitive, binding, "")) == invalid
+    }
+    assert wcs_t_out("checked", "{\"binding\":${binding}}") == nullish
+    assert wcs_t_out("checked", wcs_t_head("{}", binding, "")) == invalid
+
+    // Invalid receipt always wins (checked before mode/worktree/commit/tree/binding).
+    let pending = binding.replace("\"status\":\"bound\"", "\"status\":\"pending\"")
+    assert wcs_t_out("checked", wcs_t_head("{\"workspaceRepository\":${pending},\"mode\":\"bad\"}", binding, "")) == invalid
+    let null_base = binding.replace("\"baseCommit\":\"${commit}\"", "\"baseCommit\":null")
+    assert wcs_t_out("checked", wcs_t_head("{\"workspaceRepository\":${null_base}}", binding, "")) == invalid
+    let bad_id = binding.replace(wcs_t_binding_id(), wcs_t_binding_id_bad())
+    assert wcs_t_out("checked", wcs_t_head("{\"workspaceRepository\":${bad_id}}", binding, "")) == invalid
+    let extra_receipt = binding.replace("}", ",\"extra\":true}")
+    assert wcs_t_out("checked", wcs_t_head("{\"workspaceRepository\":${extra_receipt}}", binding, "")) == invalid
+
+    // JSON.stringify binding equality is sensitive to key order and extra keys.
+    let reordered = "{\"baseBranch\":\"main\",\"repository\":\"https://github.com/example/fixture\",\"workingBranch\":\"aboiteau/check\",\"schemaVersion\":1,\"bindingID\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"bound\",\"baseCommit\":\"${commit}\"}"
+    assert wcs_t_out("checked", wcs_t_head(wcs_t_valid_value(commit, tree, commit), reordered, "")) == unavailable
+    let extra_binding = binding.replace("}", ",\"extra\":true}")
+    assert wcs_t_out("checked", wcs_t_head(wcs_t_valid_value(commit, tree, commit), extra_binding, "")) == unavailable
+    let other_binding = wcs_t_binding(wcs_t_other_commit())
+    assert wcs_t_out("checked", wcs_t_head(wcs_t_valid_value(commit, tree, commit), other_binding, "")) == unavailable
+    let pinned = wcs_t_binding_pinned(commit)
+    assert wcs_t_out("checked", wcs_t_head(wcs_t_valid_value(commit, tree, commit), pinned, "")) == unavailable
+    assert wcs_t_out("checked", wcs_t_head("{\"workspaceRepository\":${pinned},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}", binding, "")) == unavailable
+
+    // Mode, worktreeChanges, commit/tree OID grammar and OID width pairing.
+    let valid_value = "{\"workspaceRepository\":${binding},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${commit}\",\"tree\":\"${tree}\"}"
+    for bad_mode in ["\"executed\"", "null", "1", ""] {
+        let value = if bad_mode == "" { valid_value.replace("\"mode\":\"committed_only\",", "") } else { valid_value.replace("\"mode\":\"committed_only\"", "\"mode\":${bad_mode}") }
+        assert wcs_t_out("checked", wcs_t_head(value, binding, "")) == unavailable
+    }
+    for bad_worktree in ["\"verified\"", "\"unverified \"", "null", "true"] {
+        let value = valid_value.replace("\"worktreeChanges\":\"unverified\"", "\"worktreeChanges\":${bad_worktree}")
+        assert wcs_t_out("checked", wcs_t_head(value, binding, "")) == unavailable
+    }
+    let missing_mode = valid_value.replace("\"mode\":\"committed_only\",", "")
+    assert wcs_t_out("checked", wcs_t_head(missing_mode, binding, "")) == unavailable
+    let missing_worktree = valid_value.replace(",\"worktreeChanges\":\"unverified\"", "")
+    assert wcs_t_out("checked", wcs_t_head(missing_worktree, binding, "")) == unavailable
+
+    for bad_commit in ["\"${"A".repeat(40)}\"", "\"${"a".repeat(39)}\"", "\"${"a".repeat(41)}\"", "\"${"a".repeat(64)}\"", "null", "1", "true"] {
+        let value = valid_value.replace("\"commit\":\"${commit}\"", "\"commit\":${bad_commit}")
+        assert wcs_t_out("checked", wcs_t_head(value, binding, "")) == unavailable
+    }
+    let missing_commit = valid_value.replace("\"commit\":\"${commit}\",", "")
+    assert wcs_t_out("checked", wcs_t_head(missing_commit, binding, "")) == unavailable
+
+    for bad_tree in ["\"${"B".repeat(40)}\"", "\"${"b".repeat(39)}\"", "\"${"b".repeat(64)}\"", "null", "1"] {
+        let value = valid_value.replace("\"tree\":\"${tree}\"", "\"tree\":${bad_tree}")
+        assert wcs_t_out("checked", wcs_t_head(value, binding, "")) == unavailable
+    }
+    let missing_tree = valid_value.replace(",\"tree\":\"${tree}\"", "")
+    assert wcs_t_out("checked", wcs_t_head(missing_tree, binding, "")) == unavailable
+    // 40-byte commit and 64-byte tree fail the equal-length pairing rule.
+    let value64 = "{\"workspaceRepository\":${binding},\"mode\":\"committed_only\",\"worktreeChanges\":\"unverified\",\"commit\":\"${commit}\",\"tree\":\"${wcs_t_tree64()}\"}"
+    assert wcs_t_out("checked", wcs_t_head(value64, binding, "")) == unavailable
+
+    assert wcs_t_out("checked", "not json") == "REFUSED:-2"
+    assert wcs_t_out("checked", "[]") == "REFUSED:-2"
+
+    // Too-small output buffer is -1 for every JSON writer.
+    let tiny: [u8; 4] = [0; 4]
+    let bytes = std.bytes.of_str("{}")
+    assert workspace_check_source_head_request_abi(bytes, mut tiny) == -1
+    assert workspace_check_source_snapshot_request_abi(bytes, mut tiny) == -1
+    assert workspace_check_source_checked_head_abi(bytes, mut tiny) == -1
+}

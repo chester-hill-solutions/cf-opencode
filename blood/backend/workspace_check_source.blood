@@ -1,0 +1,208 @@
+namespace aboiteau.backend
+
+// Pure workspace-check source decisions from
+// src/conversation/workspace-check-source.ts.
+//
+// OID validation, bound-base vs working HEAD request path/body plans, snapshot
+// request path/body plans and checked-HEAD receipt/binding/mode/tree/commit/target
+// validation live here. Error classes and throw mapping, the AbortSignal/timeout
+// transport and control fetch stay in TypeScript. Existing Blood modules
+// (workspace_check, workspace_check_snapshot, workspace_repository,
+// conversation_admissions and abi) are reused for validation, canonical
+// receipt rendering and JSON helpers instead of duplicating their rules.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a non-object wrapper returns
+// -2, a too-small output buffer returns -1):
+//   workspace_check_source_is_oid(input) -> 1 | 0
+//   workspace_check_source_head_request(input, out) -> JSON plan
+//   workspace_check_source_snapshot_request(input, out) -> JSON plan
+//   workspace_check_source_checked_head(input, out) -> JSON decision
+//
+// Undefined values cross as {"__aboiteauUndefined__":true} and are restored by
+// the TypeScript portal (callDecodedJson), preserving own undefined properties
+// in checkHeadRequest/snapshotRequest bodies just like the original literals.
+
+pub const WCS_HEAD_PATH: str = "/workspace/checks/head"
+pub const WCS_SNAPSHOT_PATH: str = "/workspace/checks/snapshot"
+pub const WCS_HEAD_MODE: str = "committed_only"
+pub const WCS_HEAD_WORKTREE: str = "unverified"
+pub const WCS_BOUND_BASE_TARGET: str = "bound_base"
+pub const WCS_HEAD_UNAVAILABLE_STATUS: f64 = 409.0
+pub const WCS_HEAD_UNAVAILABLE_CODE: str = "WORKSPACE_CHECK_HEAD_UNAVAILABLE"
+pub const WCS_UNDEFINED_JSON: str = "{\"__aboiteauUndefined__\":true}"
+
+priv fn wcs_raw_or_undefined(document: std.json.Value, key: str) -> str {
+    match ca_opt_field(document, key) {
+        .Some(value) => ca_raw_json(value),
+        .None => WCS_UNDEFINED_JSON.clone(),
+    }
+}
+
+priv fn wcs_is_bound_base_field(document: std.json.Value, key: str) -> bool {
+    match ca_opt_field(document, key) {
+        .Some(.Str { value }) => value == WCS_BOUND_BASE_TARGET,
+        _ => false,
+    }
+}
+
+priv fn wcs_receipt_from_value(value: std.json.Value) -> Option<WorkspaceRepositoryBindingOut> {
+    if !value.is_object() { return .None }
+    let text = ca_raw_json(value)
+    workspace_repository_parse_receipt_cursor(std.json.Cursor.new(std.bytes.of_str(text)))
+}
+
+priv fn wcs_decision_json(kind: str, status: f64, code: str, commit: str, tree: str) -> str {
+    let out: str = "{\"kind\":"
+    out.push(std.json.encode<str>(kind))
+    out.push(",\"status\":")
+    out.push(format_number(status))
+    out.push(",\"code\":")
+    out.push(std.json.encode<str>(code))
+    out.push(",\"commit\":")
+    out.push(std.json.encode<str>(commit))
+    out.push(",\"tree\":")
+    out.push(std.json.encode<str>(tree))
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// OID predicate
+
+pub fn workspace_check_source_is_oid_value(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: text } => workspace_check_oid_text(text),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request plans
+
+pub fn workspace_check_source_head_request_value(document: std.json.Value) -> str {
+    let bound_base = wcs_is_bound_base_field(document, "target")
+    let path = if bound_base { WORKSPACE_BASE_CHECK_HEAD_PATH } else { WCS_HEAD_PATH }
+    let out: str = "{\"path\":"
+    out.push(std.json.encode<str>(path))
+    out.push(",\"body\":{\"workspaceRepository\":")
+    out.push(wcs_raw_or_undefined(document, "binding"))
+    out.push(",\"ancestor\":")
+    out.push(wcs_raw_or_undefined(document, "ancestor"))
+    out.push("}}")
+    out
+}
+
+pub fn workspace_check_source_snapshot_request_value(document: std.json.Value) -> str {
+    let intent = ca_opt_field(document, "intent") ?? .Null
+    let bound_base = wcs_is_bound_base_field(intent, "target")
+    let path = if bound_base { WORKSPACE_BASE_CHECK_SNAPSHOT_PATH } else { WCS_SNAPSHOT_PATH }
+    let out: str = "{\"path\":"
+    out.push(std.json.encode<str>(path))
+    out.push(",\"body\":{\"workspaceRepository\":")
+    out.push(wcs_raw_or_undefined(intent, "binding"))
+    if !bound_base {
+        out.push(",\"commit\":")
+        out.push(wcs_raw_or_undefined(intent, "commitOID"))
+    }
+    out.push("}}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Checked HEAD validation
+
+pub fn workspace_check_source_checked_head_value(document: std.json.Value) -> str {
+    let value_undefined = ca_field_bool(document, "valueUndefined") ?? false
+    let value = ca_opt_field(document, "value") ?? .Null
+    if value_undefined || (value is .Null) {
+        return wcs_decision_json("nullish", 0.0, "", "", "")
+    }
+    let candidate: std.json.Value = if value.is_object() {
+        ca_opt_field(value, "workspaceRepository") ?? .Null
+    } else {
+        .Null
+    }
+    let receipt = match wcs_receipt_from_value(candidate) {
+        .Some(parsed) => parsed,
+        .None => return wcs_decision_json("invalid", 0.0, "", "", ""),
+    }
+    let binding = ca_opt_field(document, "binding") ?? .Null
+    if workspace_repository_binding_json(receipt) != ca_raw_json(binding) {
+        return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+    }
+    let mode = ca_field_string(value, "mode") ?? ""
+    if mode != WCS_HEAD_MODE {
+        return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+    }
+    let worktree = ca_field_string(value, "worktreeChanges") ?? ""
+    if worktree != WCS_HEAD_WORKTREE {
+        return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+    }
+    let commit = match ca_field_string(value, "commit") {
+        .Some(text) => text,
+        .None => return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", ""),
+    }
+    if !workspace_check_oid_text(commit) {
+        return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+    }
+    let tree = match ca_field_string(value, "tree") {
+        .Some(text) => text,
+        .None => return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", ""),
+    }
+    if !workspace_check_oid_text(tree) || commit.len() != tree.len() {
+        return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+    }
+    let target = ca_field_string(document, "target") ?? ""
+    if target == WCS_BOUND_BASE_TARGET {
+        match receipt.baseCommit {
+            .Some(base) => if commit != base {
+                return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", "")
+            },
+            .None => return wcs_decision_json("unavailable", WCS_HEAD_UNAVAILABLE_STATUS, WCS_HEAD_UNAVAILABLE_CODE, "", ""),
+        }
+    }
+    wcs_decision_json("ok", 0.0, "", commit, tree)
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports (UTF-8 JSON in/out; malformed input -2, small output -1)
+
+pub fn workspace_check_source_is_oid_abi(input: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if workspace_check_source_is_oid_value(document) { 1 } else { 0 }
+}
+
+pub fn workspace_check_source_head_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_check_source_head_request_value(document), mut out)
+}
+
+pub fn workspace_check_source_snapshot_request_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_check_source_snapshot_request_value(document), mut out)
+}
+
+pub fn workspace_check_source_checked_head_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    write_text(workspace_check_source_checked_head_value(document), mut out)
+}
+
+@export("workspace_check_source_is_oid")
+pub fn wasm_workspace_check_source_is_oid(input: [u8]) -> i32 {
+    workspace_check_source_is_oid_abi(input)
+}
+
+@export("workspace_check_source_head_request")
+pub fn wasm_workspace_check_source_head_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_source_head_request_abi(input, mut out)
+}
+
+@export("workspace_check_source_snapshot_request")
+pub fn wasm_workspace_check_source_snapshot_request(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_source_snapshot_request_abi(input, mut out)
+}
+
+@export("workspace_check_source_checked_head")
+pub fn wasm_workspace_check_source_checked_head(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_source_checked_head_abi(input, mut out)
+}
