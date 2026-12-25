@@ -48,6 +48,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-check-registration.ts` | Workspace-check registration GitHub settings scope gate, offline setup pin projection, registry request plan, Slack notify skip/post plan and response acknowledgement decision methods |
 | `src/blood/api-workspace-check-collector.ts` | Workspace-check collector config/owner/route/gate/plan decision methods |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
+| `src/blood/api-workspace-access-root.ts` | Repo-root workspace-access constants/patterns, Slack-extension field order, provider/connection catalog validation, status resolution, Slack link selection, key validation, status fetch/outcome/body redaction-projection-size gate decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-revision.ts` | Conversation workspace-revision submit/session/receipt decision plans and binding/checkout/remote verification gates |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
@@ -113,6 +114,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-native-check-tools.ts` | Wasm export signatures for OpenCode native-check tool decision methods |
 | `src/blood/wasm-conversation-internet.ts` | Wasm export signatures for conversation Internet start/change decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
+| `src/blood/wasm-workspace-access-root.ts` | Wasm export signatures for repo-root workspace-access catalog and status decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
 | `src/blood/api-webhook-settings.ts` | Webhook-settings field mapping, strict edit validation, fence/owner/version/action gates, preview, view and post-credential apply decision methods |
@@ -3464,3 +3466,72 @@ DRY 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth)
 and `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.
+
+### Wave added on 2026-12-25 (root workspace-access catalog and status decisions)
+
+A 358-scenario differential run compared the archived `git archive HEAD`
+`src/workspace-access.ts` with the Blood-backed wrapper in the same Bun process,
+including a second 6,000-check randomized matrix of URLs, provider/connection
+catalogs, Slack messages, status JSON bodies and projections through mocked
+`fetch`. The matrix covered zod-equivalent provider/connection defaults,
+trimming, URL/protocol/origin/safe-destination rules, duplicate catalogs,
+provider prefix/URL workspace resolution (IPv4/IPv6/punycode hosts, dot
+segments, backslashes, ports, credentials, query/hash), Slack link extraction
+and ambiguity, key boundaries, fetch descriptor header order/byte limits,
+status outcome mapping, body-cancel behavior, duplicate keys, redaction,
+property-name rejection, array-index names, projection field order/dedupe/scalar
+filtering, the `total` collection collision, 100-row slicing with full-row
+validation, and the 32 KiB `JSON.stringify` UTF-16 length gate. Results, fetch
+arguments/header order and cancel counts matched exactly (0 diffs).
+
+Direct Blood decision calls via the typed backend (Bun 1.4.4, macOS arm64,
+warmed, 5000 iterations, median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workspaceAccessRootProviders` | 5.393 us |
+| `workspaceAccessRootConnections` | 8.572 us |
+| `workspaceAccessRootResolve` (URL lookup) | 7.924 us |
+| `workspaceAccessRootUrlFromSlack` | 9.374 us |
+| `workspaceAccessRootValidKey` | 0.441 us |
+| `workspaceAccessRootStatusPlan` | 4.631 us |
+| `workspaceAccessRootStatusBody` (20-row projection) | 79.014 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `workspaceStatusProviders` | 1.012 us | 5.394 us | 5.33x |
+| `workspaceStatusConnections` | 1.328 us | 8.627 us | 6.50x |
+| `resolveWorkspaceStatus` | 0.337 us | 8.005 us | 23.74x |
+| `workspaceURLFromSlack` | 1.741 us | 9.666 us | 5.55x |
+| `validWorkspaceKey` | 0.225 us | 0.437 us | 1.95x |
+| `readWorkspaceStatus` (20-row projection, mocked fetch) | 92.885 us | 152.181 us | 1.64x |
+
+Root constants/regex patterns, Slack field-order projection, provider and
+connection catalog validation, provider workspace-ID resolution, Slack link
+canonicalization/single-workspace selection, key validation, status fetch
+descriptor, response outcome mapping and status body parse/redaction/projection/
+size gating now run in `root_workspace_access.blood`. TypeScript retains
+WebCrypto capability generation, fetch/bounded response reading, `TextDecoder`,
+`AbortSignal` timeouts, `Response` handling/body cancellation, error swallowing
+and orchestration. Reused instead of duplicating: `workspace_access.blood`
+`valid_workspace_access_key`, `abi.blood` JSON/trim/UTF-16/whitespace/hex
+helpers, `conversation_admissions.blood` ordered JSON/object helpers,
+`slack_forms.blood` `js_number_to_string` and `workspace_team_store.blood`
+`wts_js_lowercase`. The WHATWG https URL subset covers origin/pathname/
+credential/hash semantics used by the policy, including IPv4, IPv6 compression
+and punycode labels; JSON duplicate keys are normalized last-wins before
+redaction, and the size gate counts JavaScript JSON.stringify UTF-16 units.
+
+Verification for this wave: `bun run build:blood` produced 16,715,439 bytes
+(sha256 `e1c28a2e57a2171068b8cc7922819042e547886f0cd807a8f623260a5c9ad8d2`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,320 tests (10 new in
+`root_workspace_access_tests.blood`); `bun test tests` passed 1,426 tests / 189
+files; `bun run typecheck`, `bun run check:quality` (tenancy 497 files / 18
+allowlisted / 0 violations; lint ratchet 741 existing identities, no new debt;
+strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40 and 29/262
+at 50; telemetry; file size 4 existing no growth) and `bun run check:config`
+exited 0; `bun run build:ui && bun run check:client-bundle` exited 0;
+`bun run test:workers` was left to parent integration.
