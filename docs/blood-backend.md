@@ -563,9 +563,8 @@ transports. Relative to the open tickets:
   alert source fan-out cap/concurrency/validation/legacy/aggregate decisions,
   conversation readiness, control-plane and conversation-automation decisions
   now run in Blood alongside accounting and reservations; `recovery-actions`
-  is already covered by `recovery_actions.blood`. The next high-value
-  ticket-aligned candidates are `src/github-review-preview.ts` and the
-  remaining conversation maintenance and settings/usage route decisions.
+  is already covered by `recovery_actions.blood`. GitHub review preview is also covered. Entry routing, authentication,
+  settings and provider channels still need review.
 
 ## Build and test
 
@@ -589,21 +588,26 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 ## Verification record
 
-Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
+Integrated commit `a5ef0cb5` on macOS arm64. The individual measurements below
+were taken on their respective branches and can differ from this build.
 
-- `bun run build:blood` — `built 14826210 bytes -> blood/backend/aboiteau_backend.wasm (sha256 ad4ef6261c9fb33d248f6ac461bbd109f67e500c45e3d57a8d7d85670e9a84e0)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1142 executed=7 passed=1142 failed=0 skipped=0 refused=0 cached=1135` (exit 0)
-- `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 89.92 s (exit 0)
-- targeted worker suites — 11 files / 93 tests passed (`turn-stream`, `stalled-settlement`, `turn-permission-delivery`, `turn-question-delivery`, `turn-observe-timeout`, `turn-settlement`, `turn-stop-observation`, `turn-reply-delivery`, `slack-commands`, `workspace-access`, `conversation-slack-adapter`); `bun run test:workers` deferred to parent integration
-- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 445 files / 18 allowlisted legacy sites / 0 violations, lint ratchet at 749 existing identities with no new debt (tightened from 758 by removing 9 turn-execution allowances), strict types 165 existing diagnostics with no new debt, DRY 43/355 at 40 tokens and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
-- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
-- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
-- full `bun run test:workers` was intentionally left to the parent integration run
+| Check | Result |
+| --- | --- |
+| Blood build, check and lint | Passed, zero lint findings |
+| Blood tests | 1,444 passed |
+| Bun tests | 1,437 passed in 191 files |
+| Workers integration | 1,173 passed in 161 files |
+| Typecheck, quality and configuration | Passed |
+| UI build and client bundle | Passed |
 
-Blood backend totals: 176 domain modules, 307 `.blood` sources, 131 `*_tests.blood` suites,
-1,779 `@export` wrappers, 1,200 Blood tests and 143,502 lines of Blood.
+The package has 378 Blood files, including 168 test suites, and
+174,228 lines. There are 2,072 `@export` declarations and 2,077
+Wasm exports, including memory and runtime symbols. The artifact has zero imports.
+
+The remaining inventory includes 115 TypeScript files (15,268 lines)
+under `src/` outside the Blood directory without a direct Blood import. This is
+a search aid: type declarations, runtime adapters and modules that delegate
+indirectly are included. Some files with an import still contain decisions.
 
 ## Performance
 
@@ -2637,9 +2641,7 @@ benign-command/history helpers (exposed publicly rather than copied). The route
 is an opt-in binding path, so every pure decision stays under 7.1 us with
 storage/list effects preserving the original read order.
 `src/conversation/webhook-settings.ts` is now ported in the following wave.
-The next single-file candidate is `src/github-review-preview.ts` (preview
-validation and reply decisions), alongside the remaining conversation
-maintenance/settings-usage routes.
+
 ### Wave added on 2026-12-25 (GitHub review journal decisions)
 
 A 67-scenario differential run compared the archived `git archive HEAD`
@@ -3365,8 +3367,11 @@ exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 15,405,100 bytes raw, 4,049,077 bytes gzip (sha256 `a94dd2f8cfbfd5d968512aceec8e2a2122c1bcea5a12b7dfafb3ead881c22782`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 121.2 ms median (7 runs, 119.9–126.0 ms). The integrated wasm contains all ported workspace, conversation, provider and repository policy modules with the ABI composition in `wasm-exports.ts` and shared stored-JSON helpers in `stored-json.ts`.
+- `blood/backend/aboiteau_backend.wasm`: 18,465,856 bytes raw, 4,888,803 bytes gzip (`gzip -n -c`).
+- SHA-256: `459b87c940162af1dae25bd17323f17095b00a6dea2a24872fb452e78046949c`.
+- Fresh Bun process import and instantiation of `src/blood/backend.ts`:
+  163.8 ms median over seven runs (157.2–169.9 ms).
+  This measures the module import inside Bun, excluding process launch.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
