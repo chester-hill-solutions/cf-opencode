@@ -32,6 +32,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turn-retry.ts` | Same-turn retry active/resume/gate/schedule/delivery decision methods |
 | `src/blood/api-event-stream.ts` | Conversation event-stream constants, cursor/open/response, enqueue/post/drop, heartbeat and reschedule decision methods |
 | `src/blood/wasm-event-stream.ts` | Wasm export signatures for conversation event-stream decision methods |
+| `src/blood/api-ticket-intake.ts` | GitHub ticket delivery and record parsing, repository normalization, receipt key and triage rendering |
+| `src/blood/wasm-ticket-intake.ts` | Wasm signatures for ticket parsing and rendering |
 | `src/blood/api-ticket-intake-work.ts` | Ticket-intake path, request/method/query, storage key, receipt/lookup/prior, binding gate and enqueue decision methods |
 | `src/blood/wasm-ticket-intake-work.ts` | Wasm export signatures for ticket-intake admission decision methods |
 | `src/blood/api-harness-feedback-intake.ts` | Harness-feedback intake constants, availability/method gates, invalid-report, storage key, prior/quota claim and write-outcome decision methods |
@@ -241,7 +243,8 @@ listed decisions are resolved inside Blood.
 | `src/conversation/slack-reply-segments.ts` | `slack_reply_segments.blood` | UTF-16 code-unit Markdown segmentation: byte/char limits, line/fence detection, surrogate/CRLF-safe cuts, fence reopening, Slack notification neutralisation, bounded fallback | constants read from Blood; no JS regex or string slicing |
 | `src/events.ts` | `events.blood` | slow-subscriber threshold, cursor-based SSE frame construction (`id`, `event`, original JSON `data`) with `JSON.stringify` parity | header-name constant and event types |
 | `src/conversation/event-stream.ts` | `event_stream.blood` (reusing `events.blood`, `slack_forms.blood`, `conversation_admissions.blood`, `messages.blood` and `abi.blood` helpers) | Last-Event-ID `Number(header ?? "0") \|\| 0` normalization (hex/binary/octal, whitespace, -0, NaN, Infinity), reset/replay/connected open frame plans and response headers, subscriber membership/slow-queue/post-enqueue/drop plans, heartbeat cancel/keep/push job descriptor, heartbeat frame and pre/post-delivery reschedule plans | EventReplayStore reads, ReadableStream/Response construction, TextEncoder encoding, lifecycle job RPC, Date.now() clocks, subscriber Set membership and async orchestration |
-| `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, ticket record parsing/prompt assembly from `src/ticket-intake.ts`, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
+| `src/ticket-intake.ts` | `ticket_intake.blood` | Repository allowlist, issue and source identity, bounded text, label rules, receipt keys, issue JSON and prompt | Public constants and types, JSON and UTF-16 wire conversion |
+| `src/conversation/ticket-intake-work.ts` | `ticket_intake_work.blood` (reusing `slack_forms.blood`, `conversation_admissions.blood` and `abi.blood` helpers) | Admission path predicate, GET/POST/405 method and safe-integer issue-query precedence, `ticketIntakeTurn:` storage keys, receipt body field order and optional conversation-key omission, lookup/prior replay dedupe, bound-repository Slack/transport gates and queue outcome response plans | URL/body JSON parsing, storage/store reads and writes, transaction/lock orchestration, turn digesting and Response construction |
 | `src/conversation/harness-feedback-intake.ts` | `harness_feedback_intake.blood` (reusing `conversation_admissions.blood`, `control_plane.blood`, `slack_forms.blood` and `abi.blood` helpers) | Availability/method/report gates, `harnessFeedbackIssue:` storage keys, prior-state replay/unconfirmed precedence, UTC-day quota selection and threshold with ordered quota+filing put, daily-limit/declined response plans, and created/rejected/unknown write-outcome plans | env/config reads, bounded request-body reading, SHA-256 fingerprinting via WebCrypto, `Date.now()` clock and UTC day serialization, Durable Object storage transactions/reads/writes, GitHub issue I/O, `Response` construction and async orchestration |
 | `src/github-review-trigger.ts` | `github_review_trigger.blood` | payload normalisation and validation (repository, IDs, SHA, labels, reviewer exclusivity, state), deterministic match reasons, revalidation ordering, occurrence identity | HMAC signature verification via WebCrypto, typed result projection |
 | `src/github-review-webhook.ts` | `github_review_webhook.blood` (reusing `abi.blood` JSON/UTF-16/JS-trim helpers, `conversation_admissions.blood` ordered-object helpers, `conversation_key.blood` `safe_decode_text`, `work_turn_link.blood` `is_conversation_key`, `publication_contract.blood` `is_publication_uuid` with ASCII lowercasing, `workspace_profile.blood` `encode_uri_component` and `github_review_trigger.blood` `parse_review_event`) | body/timeout constants, webhook path construction and validation, secret-plan validation/message composition, canonical route identity decoding, exact signature/content-type header gates, ordered request-gate precedence (method∈405 → route 404 → master 503 → content-type 400 → signature 401), delivery header/body/event normalization and 204/400 precedence, normalized event field order and forward 202/503 status plan | Request/Response, bounded body reading, UTF-8 decoding/JSON.parse, WebCrypto HMAC import/sign, signature verification, TypeError mapping and async orchestration |
@@ -3752,3 +3755,45 @@ strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40 tokens and
 `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was left to
 parent integration.
+
+### Wave added on 2026-12-25 (GitHub ticket intake)
+
+`ticket_intake_parse` distinguishes an opened delivery from a forwarded record
+by the presence of `configured`. Deliveries accept absent or null bodies,
+default missing labels to `[]` and keep the first 64 valid names. Records
+require an explicit body and an array of valid label strings. Both use
+`ti_valid_issue_number` from `ticket_intake_work.blood`, the GitHub review
+source comparison against an ASCII target, and shared field, JS trim and
+UTF-16 helpers. The host bounds wire nesting beyond the deepest label object
+and round-trips lone surrogates through unused BMP units when needed.
+`ticket_intake_render` uses `raw_field_or_null` to preserve JSON.stringify
+escaping and number spelling in the ordered issue data and the prompt.
+The other two exports normalize repository URLs and format receipt keys.
+The rebuilt module has zero imports.
+
+A same-process Bun differential against `git show 28d24101:src/ticket-intake.ts`
+matched 4,599 cases, including absent/null fields, malformed labels, safe
+integer bounds, Unicode case folding, controls, CRLF, UTF-16 boundaries,
+lone surrogates, deep extra metadata and exact JSON and prompt strings.
+
+Warmed Bun 1.4.4, macOS arm64, median of seven rounds of 3,000 calls
+per wrapper (µs per call, short issue with one label):
+
+| Operation | Original TS | Blood via wasm |
+| --- | ---: | ---: |
+| Repository normalization | 0.106 | 0.431 |
+| Receipt key | 0.104 | 0.237 |
+| Delivery parsing | 0.537 | 11.236 |
+| Record parsing | 0.446 | 3.850 |
+| Issue JSON | 1.687 | 5.169 |
+| Triage prompt | 1.104 | 2.953 |
+
+The wire conversion adds overhead on these small inputs. `bun run build:blood`
+produced 18,040,968 bytes (SHA-256
+`8b421ae2904a476527ccfc95540363d73548094acbb296abe06bbe303666237e`).
+`bun run check:blood` passed with existing Slack command lint advice.
+`bun run test:blood` passed 1,413 tests including five new ticket tests.
+The targeted Bun suites passed 28 tests.
+The ticket-intake Workers suite passed six tests. Typecheck and quality passed
+without ratchet changes. Separate comparisons matched on 265 numeric boundary
+cases and on a record with all text and label limits filled simultaneously.

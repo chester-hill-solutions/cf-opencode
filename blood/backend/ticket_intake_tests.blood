@@ -1,0 +1,54 @@
+namespace aboiteau.backend
+
+priv fn ti_test_parse(input: str) -> str {
+    let out: [u8; 2048] = [0; 2048]
+    let n = ticket_intake_parse_abi(std.bytes.of_str(input), mut out)
+    if n < 0 { return "refused" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "ticket repository accepts ASCII segments only, with one optional trailing slash" {
+    assert ti_repository("  HTTPS://GITHUB.COM/A._-/B/ ") == .Some("https://github.com/a._-/b")
+    for value in ["https://github.com/", "https://github.com//b", "https://github.com/a/b//", "https://github.com/a/K", "https://github.com/a/b?q"] {
+        assert ti_repository(value).is_none()
+    }
+}
+
+test "ticket bounds use trimmed normalized UTF16 units and reject embedded controls" {
+    assert ti_text("  😀\r\nx\r\tb ", 7) == .Some("😀\nx\n\tb")
+    assert ti_text("😀\r\nx", 3).is_none()
+    assert ti_text("  \r", 3).is_none()
+    assert ti_text("x\u{7f}", 2).is_none()
+}
+
+test "ticket delivery filters labels, accepts absent body and labels, excludes pull requests" {
+    let prefix = r#"{"configured":"https://github.com/a/b","value":{"action":"opened","repository":{"id":9007199254740991,"full_name":"A/B"},"issue":{"number":2,"html_url":"HTTPS://github.com/A/B/issues/2","title":" T ","user":{"login":" a "}"#
+    let expected = r#"{"repository":"https://github.com/a/b","repositoryID":9007199254740991,"issue":{"number":2,"url":"https://github.com/a/b/issues/2","title":"T","body":"","author":"a","labels":[]}}"#
+    assert ti_test_parse("${prefix}}}}") == expected
+    assert ti_test_parse("${prefix},\"body\":null,\"labels\":[{},\"bad\",{\"name\":\" x \"}]}}}") == expected.replace("[]", "[\" x \"]")
+    assert ti_test_parse("${prefix},\"pull_request\":false}}}") == "null"
+    assert ti_test_parse("${prefix},\"body\":\"\"}}}") == "null"
+    assert ti_test_parse("${prefix},\"labels\":null}}}") == "null"
+}
+
+test "ticket record needs an explicit body and an array of valid label names" {
+    let record = r#"{"repository":"https://github.com/a/b","repositoryID":5,"issue":{"number":2,"url":"https://github.com/a/b/issues/2","title":"T","body":"","author":"a","labels":["a"]}}"#
+    let input = "{\"value\":${record}}"
+    assert ti_test_parse(input) == record
+    assert ti_test_parse(input.replace("\"body\":\"\",", "")) == "null"
+    assert ti_test_parse(input.replace("[\"a\"]", "[null]")) == "null"
+    assert ti_test_parse(input.replace(":5,", ":0,")) == "null"
+    assert ti_test_parse(input.replace(":5,", ":9007199254740992,")) == "null"
+}
+
+test "ticket render selects ordered JSON with exact escaping and buffer retry" {
+    let data = std.bytes.of_str(r#"{"prompt":true,"repository":"r","issue":{"title":"x\n","number":3,"author":"a","body":"b","labels":[],"url":"u","extra":true}}"#)
+    let tiny: [u8; 1] = [0; 1]
+    assert ticket_intake_render_abi(data, mut tiny) == -1
+    let out: [u8; 2048] = [0; 2048]
+    let n = ticket_intake_render_abi(data, mut out)
+    assert n > 0
+    let text = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert text.contains("publish_issue_triage")
+    assert text.ends_with(r#"{"number":3,"title":"x\n","body":"b","author":"a","labels":[],"url":"u","repository":"r"}"#)
+}

@@ -7,8 +7,8 @@ namespace aboiteau.backend
 // receipt bodies and field order, replay/prior dedupe, bound-repository gating
 // and queue outcome decisions live here. Reuses slack_forms.blood for
 // JavaScript Number parsing, conversation_admissions.blood JSON helpers and
-// abi.blood truthiness/text helpers. The ticket record parser and prompt
-// builder remain in src/ticket-intake.ts this wave; TypeScript retains URL and
+// abi.blood truthiness/text helpers. ticket_intake.blood shares the issue number gate.
+// TypeScript retains URL and
 // body parsing, storage/store reads and writes, transactions and locks,
 // turn hashing/creation, Response construction and async orchestration.
 //
@@ -129,7 +129,7 @@ pub fn ticket_intake_path_value(input: TiPathIn) -> bool {
     input.path == TI_ADMISSION_PATH
 }
 
-priv fn ti_valid_issue_number(number: f64) -> bool {
+pub fn ti_valid_issue_number(number: f64) -> bool {
     number > 0.0 && std.f64.is_finite(number) && std.f64.floor(number) == number &&
         std.f64.abs(number) <= TI_MAX_SAFE_INTEGER
 }
