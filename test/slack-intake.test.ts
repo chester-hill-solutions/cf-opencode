@@ -4,7 +4,7 @@ import worker from "../src/index"
 import type { Conversation, SlackEventRequest } from "../src/conversation"
 import type { Env } from "../src/env"
 import { ConversationStore } from "../src/state"
-import { drainSlackIntake } from "../src/slack-intake"
+import { drainSlackIntake, handleSlackIntake } from "../src/slack-intake"
 import { clearAlarm } from "./helpers/alarms"
 import { signedSlackEvent } from "./helpers/slack-events"
 
@@ -155,6 +155,40 @@ function settleConversation(key: string) {
 }
 
 describe("signed Slack intake", () => {
+  it("checks bytes before parsing and deduplicates normalized events across field order changes", async () => {
+    const key = "CNORMAL:1"
+    await runInDurableObject(mailbox(key), async (_, { storage }) => {
+      const post = (body: string) => handleSlackIntake(new Request("https://settings/slack/intake", {
+        method: "POST", body,
+      }), storage)
+      expect((await post("😀".repeat(24 * 1024) + "{")).status).toBe(413)
+      const event = { ts: "1", channel: "CNORMAL", type: "message", text: "hello" }
+      const dispatch = { eventID: "E1", event }
+      expect((await post(JSON.stringify({ key, dispatch }).padEnd(96 * 1024))).status).toBe(202)
+      const replay = { ...dispatch, event: { text: "hello", type: "message", channel: "CNORMAL", ts: "1", extra: true } }
+      expect((await post(JSON.stringify({ key, dispatch: replay }))).status).toBe(202)
+      expect(await storage.get("slack-intake:sequence")).toBe(1)
+      await storage.deleteAlarm()
+    })
+  })
+
+  it("preserves escaped UTF-16 units in the receipt and ignores deeply nested extra fields", async () => {
+    const key = "CUTF:1"
+    await runInDurableObject(mailbox(key), async (_, { storage }) => {
+      const text = "\ud800\\ud800\u{f0000}"
+      const event = { type: "message", channel: "CUTF", ts: "1", text }
+      const dispatch = { eventID: "E2", event }
+      const extra = "[".repeat(500) + "0" + "]".repeat(500)
+      const body = `{"key":"${key}","dispatch":${JSON.stringify(dispatch)},"extra":${extra}}`
+      const response = await handleSlackIntake(new Request("https://settings/slack/intake", {
+        method: "POST", body,
+      }), storage)
+      expect(response.status).toBe(202)
+      expect(await storage.get("slack-intake:pending:E2")).toMatchObject({ input: { key, dispatch } })
+      await storage.deleteAlarm()
+    })
+  })
+
   it("reacts after durable acceptance without waiting for Slack or the runtime", async () => {
     const thread = `${CHANNEL}:${EVENT_TS}`
     const persisted = deferredResponse()
