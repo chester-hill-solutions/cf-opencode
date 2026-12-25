@@ -63,6 +63,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-turn-native-check.ts` | Turn-native-check identity/owner/command gates, observation/publication/start result projections and wait decisions |
 | `src/blood/api-native-check-registration.ts` | Native-check registration gate, ordered maintenance/connect plans, revoke availability/body/result plans and passive route precedence decision methods |
 | `src/blood/api-native-check-tools.ts` | OpenCode native-check tool context/identity gates, single-argument and UUID validation and ordered check/writer plugin descriptor/schema plan methods |
+| `src/blood/api-conversation-internet.ts` | Conversation Internet key classification, browser-strip, native-support, startup/filter/broker gates, running-policy verify and label-mismatch decision methods |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
@@ -95,6 +96,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-turn-native-check.ts` | Wasm export signatures for turn-native-check decision methods |
 | `src/blood/wasm-native-check-registration.ts` | Wasm export signatures for native-check registration decision methods |
 | `src/blood/wasm-native-check-tools.ts` | Wasm export signatures for OpenCode native-check tool decision methods |
+| `src/blood/wasm-conversation-internet.ts` | Wasm export signatures for conversation Internet start/change decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
@@ -324,6 +326,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/requests.ts` | `native_check_grants.blood` | `parseNativeCheckGrant` canonical grant parsing, bounded path safety/protected-segment checks, case-insensitive duplicate/prefix conflict rejection and sorted paths | message/Slack request types and grant type surface |
 | `src/conversation/native-check-registration.ts` | `native_check_registration.blood` (reusing `workspace_project_setup_report.blood` intent/report paths, `workspace_offline_setup_report.blood` receipt segment, `workspace_review.blood` restore/check-path constants and predicate) | embedded source/writer grant-creation gate and write-available projection; ordered maintenance probe plan (`upgrade`→`workspace`→`provider_repair`) and short-circuit step decisions; connect effect order (`checks` then `writer`) gated on host/grants; revoke 409 unavailable vs read-body gate, exact 400 one-string-`turnID` body validation (JS unique-key/last-wins), admission result 200/404 `{revoked}` body; passive route path/method/branch precedence and restore-POST exclusion | WeakMap authority registry, `OperatorNativeCheckGrants`/`TurnNativeChecks`/`TurnNativeWriter` construction and host wiring, `Request.json` parsing/short-circuit, admission lock + `grants.revoke`, `Response.json` construction, error propagation and async orchestration |
 | `src/conversation/native-check-tools.ts` | `native_check_tools.blood` (reusing `workspace_file_tools.blood` bounded identifier validation, `workspace_check.blood` UUID validation and `abi.blood`) | OpenCode tool context/identity validation (1–256 identifier charset, missing-context vs missing-identity precedence and field order), single-argument own-key count and UUID validation with JS argument-before-identity error precedence, and ordered check/writer plugin id plus start/result descriptors, keys, exact descriptions, `{codemode:true}` options and input schemas | CodeMode execution closure, `port().start`/`wait` I/O, async result `JSON.stringify`, `onError` awaiting/rethrow and orchestration |
+| `src/conversation/internet.ts` | `conversation_internet.blood` (reusing `tenancy.blood` key parsing/conversation-key value, `images.blood` broker-turn detection, `internet_policy.blood` policy types and `abi.blood`) | workspace/provider-account/broker key classification, browser-required gate and ordered env-key stripping, native inspect support gate, startup branch selection (broker/unchanged/restricted, off-mode detection, filtered CA entrypoint), filter support precedence/ordered effects, broker token/policy/handler/interceptor gate and result projection, broker policy-change gate, running-policy inspect/hash/verify and strict label-mismatch comparison, exact error strings | Durable Object exports/container/handler I/O and reflections, settings reads and `internetPolicy` validation, `policyHash`/`sha256Hex` crypto, option object construction/identity, error throws and async orchestration |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 | `src/conversation/workspace-lifecycle.ts` | `workspace_lifecycle.blood` | profile update/expected-tuple/name/retention validation, legacy-cleanup schema and intent checks, discard request/pending/current/alias/completion conflict decisions, ordered record and profile descriptors, route/method and error envelopes | storage reads/writes/transactions, clocks and random UUIDs, initial profile SHA-256 derivation, `cleanupOwned` calls and `Response` construction |
@@ -3058,6 +3061,66 @@ test/turn-native-check.test.ts` passed 17 tests / 3 files; `bun test tests`
 passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
 `bun run check:config` and `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (conversation Internet start/change decisions)
+
+A 108-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/internet.ts` (imports rewritten to this checkout's modules)
+with the Blood-backed wrapper in the same Bun process using mocked container
+handlers/inspect/intercepts, Durable Object exports, settings/platform/container
+read seams and ordered effect logs. Returned start options/identities, field
+order, errors and effects matched exactly (0 diffs) across workspace/provider
+account/broker/malformed keys and getter reads, on/off/filtered/invalid
+settings, browser required/optional/stripped/no-env/empty-env cases, native
+support and hosted/inspect/intercept/handler failures, broker
+token/policy/handler/intercept precedence, filtered HTTPS/HTTP/handler throws,
+restricted/filtered existing labels/entrypoints, policy-change and
+running-inspect/match/mismatch/invalid-policy/throwing provenance, and
+`internetChanged`/`assertWarmInternet` changed/unchanged/restart-error paths.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `conversationInternetKeyPlan` (workspace) | 1.383 us | `conversationInternetBrowserPlan` (strip) | 3.379 us |
+| `conversationInternetSupportGate` (ok) | 0.722 us | `conversationInternetStartupPlan` (filtered) | 2.164 us |
+| `conversationInternetFilterPlan` (ok) | 0.945 us | `conversationInternetBrokerGate` (ok) | 1.128 us |
+| `conversationInternetBrokerVerifyGate` (ok) | 0.591 us | `conversationInternetRunningGate` (inspect) | 0.781 us |
+| `conversationInternetRunningVerify` (hash) | 0.747 us | `conversationInternetLabelMismatch` (match) | 0.944 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `workspaceStartupOptions` (unrestricted) | 5.905 us | 5.773 us | 0.98x |
+| `internetChanged` (off, not running) | 9.136 us | 11.415 us | 1.25x |
+| `assertWarmInternet` (off, matching) | 12.361 us | 13.069 us | 1.06x |
+
+Workspace/provider-account/broker key classification, external-browser
+required gate and ordered env key stripping, native container support gate,
+startup broker/unchanged/restricted branch selection with off-mode detection
+and filtered CA entrypoint, filtering/broker error precedence and ordered
+effect plans, broker policy-change gate, running-policy inspect/hash/verify
+gates and strict label-mismatch comparison now run in
+`conversation_internet.blood`. TypeScript retains Durable Object
+exports/container/handler reads and I/O, settings reads, `internetPolicy`
+validation, `policyHash`/`sha256Hex` crypto, start-option object
+construction/identity, error throws and async orchestration. Reused instead of
+duplicating: `tenancy.blood` `parse_conversation_key_text` and
+`conversation_key_value`, `images.blood` `broker_turn_key`,
+`internet_policy.blood` policy types and `abi.blood` JSON/UTF-8 helpers. The
+module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 15,770,517 bytes
+(sha256 `b8cd5b00b506dc929c5bb43ed44318f6b265ee733a99f7d910f4a4ebd8677b17`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,222 tests (10 new); targeted `bunx vitest run
+test/workspace-egress.test.ts test/internet-policy.test.ts` passed 10 tests /
+2 files; `bun test tests` passed 1,406 tests / 185 files; `bun run
+typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
+build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
+left to parent integration.
 
 ### Startup and footprint
 
