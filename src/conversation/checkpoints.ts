@@ -1,5 +1,4 @@
 import { archiveKeyRing, configuredMasters, selectArchiveKey } from "./archive-keys"
-import { archiveMetadata } from "../archive-metadata"
 import { archiveKeyId } from "../vault"
 import { plaintextArchivesAllowed, type ArchivePolicyEnv } from "../archive-policy"
 import {
@@ -15,13 +14,9 @@ import { emitConversationTelemetry, type ConversationTelemetryInput } from "./te
 import { ConversationStore, type CheckpointManifest, type ConversationState } from "../state"
 import { checkpointFailure, ConversationSourceCheckpoint } from "./source-checkpoint"
 import type { CheckpointFailure } from "../workspace-source-checkpoint"
+import { backend } from "../blood/backend"
+import type { CheckpointsEffectJson } from "../blood/api-checkpoints"
 export { isSourceCheckpointPath } from "./source-checkpoint"
-
-const CHECKPOINT_RETRY_MS = 30_000
-const CHECKPOINT_RETRY_LIMIT = 3
-const CHECKPOINT_KEEP = 5
-/** Archiving a large bound workspace legitimately takes minutes. */
-const CHECKPOINT_ARCHIVE_TIMEOUT_MS = 600_000
 
 export interface CheckpointRetryPort {
   schedule(at: number, reason: string): Promise<void>
@@ -67,7 +62,7 @@ export class ConversationCheckpoints {
 
   async captureSourceWhenQuiescent(control: () => Promise<ContainerPort>): Promise<boolean> {
     const state = await this.options.store.get()
-    if (state.turnID || state.budgetReservation || state.phase === "running" || state.phase === "admitting") return false
+    if (!backend.checkpointsSourceQuiescent({ state })) return false
     return this.source.capture(control)
   }
 
@@ -75,56 +70,93 @@ export class ConversationCheckpoints {
     emitConversationTelemetry({ ...input, conversationID: this.options.conversationID }, undefined, traceId)
   }
 
+  private emitCheckpointTelemetry(input: Omit<ConversationTelemetryInput, "conversationID">): void {
+    if (input.event === "checkpoint.saved") this.emitTelemetry({ ...input, event: "checkpoint.saved" })
+    else if (input.event === "checkpoint.skipped") this.emitTelemetry({ ...input, event: "checkpoint.skipped" })
+    else if (input.event === "checkpoint.failed") this.emitTelemetry({ ...input, event: "checkpoint.failed" })
+    else if (input.event === "checkpoint.retry") this.emitTelemetry({ ...input, event: "checkpoint.retry" })
+    else if (input.event === "checkpoint.recovered") this.emitTelemetry({ ...input, event: "checkpoint.recovered" })
+    else if (input.event === "checkpoint.abandoned") this.emitTelemetry({ ...input, event: "checkpoint.abandoned" })
+  }
+
   private prefix(): string {
-    return `workspaces/${this.options.conversationID}/`
+    return backend.checkpointsPrefix({ conversationID: this.options.conversationID }).prefix
+  }
+
+  private async applyEffects(effects: CheckpointsEffectJson[]): Promise<void> {
+    const effect = effects[0]
+    if (!effect) return
+    if (effect.kind === "patch") await this.options.store.patch(effect.patch)
+    else if (effect.kind === "retry-cancel") await this.options.retry.cancel()
+    else if (effect.kind === "telemetry") this.emitCheckpointTelemetry(effect.input)
+    else if (effect.kind === "count") void this.options.count(effect.name)
+    else await this.options.deliverError(effect.message).catch(() => {})
+    await this.applyEffects(effects.slice(1))
   }
 
   async latest(): Promise<RestorableCheckpoint | null> {
     const state = await this.options.store.get()
-    const manifest = state.checkpointManifest
-    if (manifest?.workspace) {
-      const workspace = await this.options.bucket.get(manifest.workspace.key)
+    const mode = backend.checkpointsLatestMode({ state })
+    if (mode.kind === "manifest") {
+      const workspaceKey = mode.workspaceKey ?? ""
+      const workspace = await this.options.bucket.get(workspaceKey)
       if (!workspace) {
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "workspace_archive_missing" })
-        throw new Error(`checkpoint manifest workspace is missing: ${manifest.workspace.key}`)
+        const failure = backend.checkpointsLatestMissing({ kind: "workspace", key: workspaceKey, present: false })
+        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
+        throw new Error(failure.error)
       }
-      const stateObject = manifest.state ? await this.options.bucket.get(manifest.state.key) : null
-      if (manifest.state && !stateObject) {
-        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: "state_archive_missing" })
-        throw new Error(`checkpoint manifest state is missing: ${manifest.state.key}`)
+      const stateObject = mode.stateKey !== null ? await this.options.bucket.get(mode.stateKey) : null
+      if (mode.stateKey !== null && !stateObject) {
+        const failure = backend.checkpointsLatestMissing({ kind: "state", key: mode.stateKey, present: false })
+        this.emitTelemetry({ event: "checkpoint.manifest.missing", reasonCode: failure.reasonCode })
+        throw new Error(failure.error)
       }
       return { workspace, state: stateObject, split: true }
     }
     const objects = await this.objects()
-    if (state.checkpointKey) {
-      const recorded = await this.options.bucket.get(state.checkpointKey)
-      if (!recorded) throw new Error(`recorded checkpoint is missing: ${state.checkpointKey}`)
+    if (mode.kind === "recorded") {
+      const recorded = await this.options.bucket.get(mode.recordedKey)
+      if (!recorded) {
+        const failure = backend.checkpointsLatestRecorded({ key: mode.recordedKey, present: false })
+        throw new Error(failure.error)
+      }
       return { workspace: recorded, state: null, split: false }
     }
-    const newest = objects
-      .map((object) => object.key)
-      .filter((key) => /^\d+\.tar\.gz$/.test(key.slice(this.prefix().length)))
-      .sort()
-      .at(-1)
-    const legacy = newest
-      ? await this.options.bucket.get(newest)
-      : await this.options.bucket.get(`workspaces/${this.options.conversationID}.tar.gz`)
+    const selection = backend.checkpointsLegacySelection({
+      conversationID: this.options.conversationID,
+      prefix: this.prefix(),
+      keys: objects.map((object) => object.key),
+    })
+    const legacy = await this.options.bucket.get(selection.key)
     return legacy ? { workspace: legacy, state: null, split: false } : null
   }
 
   /** Validate both portable archives without buffering their plaintext in memory. */
   async verifySplitArchive(manifest: CheckpointManifest, requireEncrypted = false): Promise<void> {
-    if (!manifest.state || manifest.workspace.key === manifest.state.key) throw new Error("split checkpoint is incomplete")
-    for (const part of [manifest.workspace, manifest.state]) {
-      if (!part.key.startsWith(this.prefix()) || !Number.isSafeInteger(part.size) || part.size <= 0 ||
-        typeof part.encrypted !== "boolean") throw new Error("split checkpoint metadata is invalid")
-      if (!part.encrypted && (requireEncrypted || !plaintextArchivesAllowed(this.options.archiveEnv))) {
-        throw new Error("plaintext checkpoint archives are disabled")
-      }
+    const start = backend.checkpointsSplitVerifyStart({
+      manifest,
+      prefix: this.prefix(),
+      requireEncrypted,
+      masterPresent: Boolean(this.options.archiveEnv.VAULT_MASTER_KEY),
+      allowPlaintext: this.options.archiveEnv.ALLOW_PLAINTEXT_ARCHIVES ?? "",
+    })
+    if (!start.ok) throw new Error(start.error)
+    for (const part of start.parts) {
       const object = await this.options.bucket.get(part.key)
-      if (!object || object.size !== part.size || object.customMetadata?.encrypted !== (part.encrypted ? "1" : "0")) {
-        throw new Error("split checkpoint object does not match its manifest")
+      if (!object) {
+        const mismatch = backend.checkpointsSplitObject({
+          present: false, size: 0, metadataEncrypted: null, expectedSize: part.size, encrypted: part.encrypted,
+        })
+        throw new Error(mismatch.error)
       }
+      const mismatch = backend.checkpointsSplitObject({
+        present: true,
+        size: object.size,
+        metadataEncrypted: object.customMetadata?.encrypted ?? null,
+        expectedSize: part.size,
+        encrypted: part.encrypted,
+      })
+      if (!mismatch.ok) throw new Error(mismatch.error)
       const clear = await this.decryptBody(object.body, part.encrypted, object.customMetadata)
       const reader = clear.getReader()
       let bytes = 0
@@ -132,13 +164,15 @@ export class ConversationCheckpoints {
         for (;;) {
           const chunk = await reader.read()
           if (chunk.done) break
-          bytes += chunk.value.byteLength
-          if (!Number.isSafeInteger(bytes)) throw new Error("split checkpoint archive is too large")
+          const step = backend.checkpointsSplitChunk({ bytes, chunkBytes: chunk.value.byteLength })
+          if (step.tooLarge) throw new Error(step.error)
+          bytes = step.bytes
         }
       } finally {
         reader.releaseLock()
       }
-      if (bytes === 0) throw new Error("split checkpoint archive is empty")
+      const end = backend.checkpointsSplitEnd({ bytes })
+      if (!end.ok) throw new Error(end.error)
     }
   }
 
@@ -154,24 +188,26 @@ export class ConversationCheckpoints {
   }
 
   async deleteAll(): Promise<void> {
-    const prefix = this.prefix()
+    const { prefix, legacyKey } = backend.checkpointsPrefix({ conversationID: this.options.conversationID })
     let cursor: string | undefined
     do {
       const page = await this.options.bucket.list({ prefix, cursor })
       for (const object of page.objects) await this.options.bucket.delete(object.key)
       cursor = page.truncated ? page.cursor : undefined
     } while (cursor)
-    await this.options.bucket.delete(`workspaces/${this.options.conversationID}.tar.gz`)
+    await this.options.bucket.delete(legacyKey)
   }
 
   async cryptoKey(): Promise<CryptoKey | undefined> {
     const env = this.options.archiveEnv
-    if (configuredMasters(env).length === 0) {
-      if (plaintextArchivesAllowed(env)) return undefined
-      throw new Error(
-        "VAULT_MASTER_KEY is required to encrypt checkpoints; set it or explicitly allow plaintext archives",
-      )
-    }
+    const configured = configuredMasters(env).length > 0
+    const gate = backend.checkpointsCryptoKeyGate({
+      configured,
+      masterPresent: Boolean(env.VAULT_MASTER_KEY),
+      allowPlaintext: env.ALLOW_PLAINTEXT_ARCHIVES ?? "",
+    })
+    if (gate.action === "none") return undefined
+    if (gate.action === "error") throw new Error(gate.error)
     return (await archiveKeyRing(env, this.options.workspaceID)).active.key
   }
 
@@ -182,33 +218,24 @@ export class ConversationCheckpoints {
   }
 
   async decryptBody(body: ReadableStream, encrypted: boolean, metadata?: { keyId?: string }): Promise<ReadableStream> {
-    if (!encrypted) return body
+    if (!backend.checkpointsDecryptGate({ encrypted })) return body
     const ring = await archiveKeyRing(this.options.archiveEnv, this.options.workspaceID)
     return body.pipeThrough(decryptTransform(selectArchiveKey(ring, metadata?.keyId).key))
   }
 
   async retry(): Promise<boolean> {
     const state = await this.options.store.get()
-    if (!state.checkpointPending) return false
-    if ((state.phase ?? "idle") !== "idle") return false
-    const attempts = state.checkpointAttempts ?? 0
-    if (attempts >= CHECKPOINT_RETRY_LIMIT) {
-      await this.options.store.patch({ checkpointPending: undefined, checkpointAttempts: undefined, checkpointRetryAt: undefined })
-      await this.options.retry.cancel()
-      this.emitTelemetry({ event: "checkpoint.abandoned", attempt: attempts, result: "blocked", reasonCode: "retry_limit" })
-      await this.options.deliverError("workspace checkpoint failed repeatedly; recent changes may not be recoverable").catch(() => {})
-      return false
+    const gate = backend.checkpointsRetryGate({ state })
+    if (gate.action === "noop") return false
+    if (gate.action === "abandon") {
+      const plan = backend.checkpointsRetryAbandon({ attempts: gate.attempts })
+      await this.applyEffects(plan.effects)
+      return plan.result
     }
     const saved = await this.capture()
-    if (saved) {
-      await this.options.store.patch({ checkpointPending: undefined, checkpointAttempts: undefined, checkpointRetryAt: undefined })
-      await this.options.retry.cancel()
-      this.emitTelemetry({ event: "checkpoint.recovered", attempt: attempts, result: "succeeded" })
-      return false
-    }
-    await this.options.store.patch({ checkpointAttempts: attempts + 1 })
-    this.emitTelemetry({ event: "checkpoint.retry", attempt: attempts + 1, reasonCode: "retry_scheduled" })
-    return false
+    const result = backend.checkpointsRetryResult({ attempts: gate.attempts, saved })
+    await this.applyEffects(result.effects)
+    return result.result
   }
 
   capture(): Promise<boolean> {
@@ -233,29 +260,13 @@ export class ConversationCheckpoints {
   private async prune(): Promise<void> {
     const objects = await this.objects()
     const state = await this.options.store.get()
-    const manifest = state.checkpointManifest
-    const active = new Set([
-      state.checkpointKey,
-      manifest?.workspace.key,
-      manifest?.state?.key,
-    ].filter((key): key is string => Boolean(key)))
-    const workspaceKeys: string[] = []
-    const stateKeys: string[] = []
-    for (const { key } of objects) {
-      const basename = key.slice(this.prefix().length)
-      if (/^workspace-\d+\.tar\.gz$/.test(basename)) workspaceKeys.push(key)
-      else if (/^state-\d+\.tar\.gz$/.test(basename)) stateKeys.push(key)
-    }
-    workspaceKeys.sort()
-    stateKeys.sort()
-    const keep = (keys: string[]) => new Set([
-      ...keys.slice(Math.max(0, keys.length - CHECKPOINT_KEEP)),
-      ...keys.filter((key) => active.has(key)),
-    ])
-    const retained = new Set([...keep(workspaceKeys), ...keep(stateKeys)])
-    const stale = [...workspaceKeys, ...stateKeys].filter((key) => !retained.has(key))
-    for (const key of stale) await this.options.bucket.delete(key)
-    if (stale.length) this.emitTelemetry({ event: "checkpoint.pruned", count: stale.length })
+    const plan = backend.checkpointsPrunePlan({
+      prefix: this.prefix(),
+      keys: objects.map((object) => object.key),
+      state,
+    })
+    for (const key of plan.deleteKeys) await this.options.bucket.delete(key)
+    if (plan.count) this.emitTelemetry({ event: "checkpoint.pruned", count: plan.count })
   }
 
   private async uploadPart(
@@ -264,14 +275,24 @@ export class ConversationCheckpoints {
     cryptoKey: CryptoKey | undefined,
     keyId?: string,
   ): Promise<number> {
-    if (!response.body) throw new Error("checkpoint part has no body")
+    const body = response.body
+    if (!body) {
+      const gate = backend.checkpointsUploadGate({ hasBody: false, encrypted: Boolean(cryptoKey), contentLength: null })
+      throw new Error(gate.error)
+    }
+    const gate = backend.checkpointsUploadGate({
+      hasBody: true,
+      encrypted: Boolean(cryptoKey),
+      contentLength: response.headers.get("content-length"),
+    })
+    if (!gate.ok) throw new Error(gate.error)
     const encrypted = Boolean(cryptoKey)
-    const length = Number(response.headers.get("content-length"))
-    const metadata = { customMetadata: archiveMetadata({ encrypted: encrypted ? "1" : "0" }, keyId) }
+    const metadata = { customMetadata: backend.checkpointsArchiveMetadata({ encrypted, keyId }).customMetadata }
+    const length = gate.fixedLength
     let bytes: number
     if (cryptoKey) {
-      if (Number.isFinite(length) && length > 0) {
-        const sealed = response.body.pipeThrough(encryptTransform(cryptoKey))
+      if (gate.mode === "encrypted-stream") {
+        const sealed = body.pipeThrough(encryptTransform(cryptoKey))
         const cipherLength = encryptedLength(length)
         const fixed = new FixedLengthStream(cipherLength)
         const piping = sealed.pipeTo(fixed.writable)
@@ -283,8 +304,8 @@ export class ConversationCheckpoints {
         await this.options.bucket.put(key, sealed, metadata)
         bytes = sealed.byteLength
       }
-    } else if (Number.isFinite(length) && length > 0) {
-      const counted = countedStream(response.body)
+    } else if (gate.mode === "plain-stream") {
+      const counted = countedStream(body)
       const fixed = new FixedLengthStream(length)
       const piping = counted.stream.pipeTo(fixed.writable)
       await Promise.all([this.options.bucket.put(key, fixed.readable, metadata), piping])
@@ -295,56 +316,76 @@ export class ConversationCheckpoints {
       bytes = buffer.byteLength
     }
     const stored = await this.options.bucket.head(key)
-    if (!stored) throw new Error("checkpoint upload disappeared")
-    if (stored.size !== bytes) {
-      await this.options.bucket.delete(key)
-      throw new Error(`checkpoint size mismatch: ${stored.size} != ${bytes}`)
-    }
+    await this.verifyUpload(key, stored, bytes)
     return bytes
   }
 
-  private async requirePart(part: { key: string } | undefined, kind: "workspace" | "state"): Promise<void> {
-    if (!part) return
-    const head = await this.options.bucket.head(part.key)
-    if (head) return
-    this.emitTelemetry({
-      event: "checkpoint.missing",
-      reasonCode: kind === "workspace" ? "workspace_archive_missing" : "state_archive_missing",
+  private async verifyUpload(key: string, stored: { size: number } | null, bytes: number): Promise<void> {
+    const check = backend.checkpointsUploadHead({
+      present: Boolean(stored),
+      storedSize: stored?.size ?? 0,
+      bytes,
     })
-    await this.options.store.patch(
-      kind === "workspace"
-        ? { checkpointFingerprint: undefined, checkpointKey: undefined }
-        : { checkpointStateFingerprint: undefined },
-    )
-    throw new Error("checkpoint was skipped but the archive is missing")
+    if (check.action === "delete-throw") await this.options.bucket.delete(key)
+    if (check.action !== "ok") throw new Error(check.error)
+  }
+
+  private async requirePart(part: { key: string } | undefined, kind: "workspace" | "state"): Promise<void> {
+    const lookup = backend.checkpointsRequirePartLookup({ kind, partKey: part ? part.key : null })
+    if (!lookup.needHead) return
+    const head = await this.options.bucket.head(lookup.key)
+    const miss = backend.checkpointsRequirePartMiss({ kind, headPresent: Boolean(head) })
+    if (miss.ok) return
+    this.emitTelemetry({ event: "checkpoint.missing", reasonCode: miss.reasonCode })
+    await this.options.store.patch(miss.patch)
+    throw new Error(miss.error)
   }
 
   private async captureLegacyWorkspace(response: Response, state: ConversationState, key: string, cryptoKey?: CryptoKey): Promise<number | undefined> {
-    if (response.status === 204) {
-      await this.requirePart(state.checkpointKey ? { key: state.checkpointKey } : undefined, "workspace")
+    const gate = backend.checkpointsLegacyResponse({
+      status: response.status,
+      ok: response.ok,
+      checkpointKey: state.checkpointKey ?? null,
+    })
+    if (gate.action === "skip") {
+      await this.requirePart(gate.existingKey !== null ? { key: gate.existingKey } : undefined, "workspace")
       return undefined
     }
-    if (!response.ok) throw archiveResponseError("workspace", response)
+    if (gate.action === "error") throw new Error(gate.error)
     const bytes = await this.uploadPart(key, response, cryptoKey, await this.keyId())
     const fingerprint = response.headers.get("x-workspace-fingerprint")
-    await this.options.store.patch({ checkpointSize: bytes, checkpointKey: key, checkpointManifest: undefined,
-      checkpointEncrypted: Boolean(cryptoKey), ...(fingerprint ? { checkpointFingerprint: fingerprint } : {}) })
+    await this.options.store.patch(backend.checkpointsLegacyPatch({
+      bytes, key, encrypted: Boolean(cryptoKey), fingerprint,
+    }))
     await this.prune()
     return bytes
   }
 
-  private async captureStatePart(response: Response, manifest: CheckpointManifest | undefined, key: string, cryptoKey?: CryptoKey) {
-    const fingerprint = response.headers.get("x-state-fingerprint") ?? manifest?.stateFingerprint
-    if (response.status === 204) {
-      if (!manifest?.state) {
-        await this.options.store.patch({ checkpointStateFingerprint: undefined })
-        throw new Error("state checkpoint was skipped but no archive exists")
-      }
-      await this.requirePart(manifest.state, "state")
-      return { part: manifest.state, fingerprint, uploaded: false }
+  private async captureStatePart(
+    response: Response,
+    manifest: CheckpointManifest | undefined,
+    key: string,
+    cryptoKey?: CryptoKey,
+  ): Promise<{ part?: CheckpointManifest["state"]; fingerprint?: string; uploaded: boolean }> {
+    const plan = backend.checkpointsStatePart({
+      status: response.status,
+      ok: response.ok,
+      stateHeader: response.headers.get("x-state-fingerprint"),
+      manifestStateFingerprint: manifest?.stateFingerprint ?? null,
+      manifestStatePresent: Boolean(manifest?.state),
+    })
+    if (plan.action === "skipped-no-archive") {
+      await this.options.store.patch(plan.patch)
+      throw new Error(plan.error)
     }
-    if (response.status === 404) return { uploaded: false }
-    if (!response.ok) throw archiveResponseError("state", response)
+    const fingerprint = plan.fingerprint ?? undefined
+    if (plan.action === "existing") {
+      const part = manifest?.state as CheckpointManifest["state"]
+      await this.requirePart(part, "state")
+      return { part, fingerprint, uploaded: false }
+    }
+    if (plan.action === "absent") return { uploaded: false }
+    if (plan.action === "error") throw new Error(plan.error)
     const size = await this.uploadPart(key, response, cryptoKey, await this.keyId())
     return { part: { key, size, encrypted: Boolean(cryptoKey) }, fingerprint, uploaded: true }
   }
@@ -352,46 +393,84 @@ export class ConversationCheckpoints {
   private async captureArchive(keys: ArchiveKeys, markPhase: MarkArchivePhase, cryptoKey?: CryptoKey): Promise<number | undefined> {
     markPhase("prepare")
     const [state, control] = await Promise.all([this.options.store.get(), this.options.getControl()])
-    const matching = state.checkpointEncrypted === Boolean(cryptoKey)
+    const plan = backend.checkpointsArchivePlan({
+      encrypted: Boolean(cryptoKey),
+      checkpointEncrypted: state.checkpointEncrypted ?? null,
+      workspaceFingerprint: state.checkpointFingerprint ?? null,
+      stateFingerprint: state.checkpointStateFingerprint ?? null,
+    })
     markPhase("workspace")
-    const response = await requestArchive(control, "workspace", matching ? state.checkpointFingerprint : undefined)
-    if (response.headers.get("x-aboiteau-checkpoint") !== "split") {
+    const response = await requestArchive(control, plan.workspaceRequest)
+    if (backend.checkpointsArchiveMode({ header: response.headers.get("x-aboiteau-checkpoint") }).mode === "legacy") {
       return this.captureLegacyWorkspace(response, state, keys.workspace, cryptoKey)
     }
 
     const manifest = state.checkpointManifest
     const workspacePart = await this.captureWorkspacePart(response, manifest?.workspace, keys.workspace, cryptoKey)
     markPhase("state")
-    const stateResponse = await requestArchive(control, "state", matching ? state.checkpointStateFingerprint : undefined)
+    const stateResponse = await requestArchive(control, plan.stateRequest)
     const { part: statePart, fingerprint: stateFingerprint, uploaded: uploadedState } = await this.captureStatePart(stateResponse, manifest, keys.state, cryptoKey)
     markPhase("publish")
-    if (response.status === 204 && !uploadedState) return undefined
+    if (backend.checkpointsArchiveSkipped({ workspaceStatus: response.status, uploadedState })) return undefined
 
-    const fingerprint = response.headers.get("x-workspace-fingerprint") ?? manifest?.fingerprint
-    return this.publishSplitArchive({ workspace: workspacePart, state: statePart, fingerprint, stateFingerprint }, Boolean(cryptoKey))
+    return this.publishSplitArchive({
+      workspace: workspacePart,
+      state: statePart,
+      workspaceHeader: response.headers.get("x-workspace-fingerprint"),
+      manifestFingerprint: manifest?.fingerprint,
+      stateFingerprint,
+    }, Boolean(cryptoKey))
   }
 
-  private async publishSplitArchive(parts: Omit<CheckpointManifest, "createdAt">, encrypted: boolean): Promise<number> {
-    const { workspace, state, fingerprint, stateFingerprint } = parts
-    const manifest: CheckpointManifest = { workspace, createdAt: Date.now(), ...(state ? { state } : {}),
-      ...(fingerprint ? { fingerprint } : {}), ...(stateFingerprint ? { stateFingerprint } : {}) }
-    const bytes = workspace.size + (state?.size ?? 0)
-    await this.options.store.patch({ checkpointManifest: manifest, checkpointKey: workspace.key, checkpointSize: bytes, checkpointEncrypted: encrypted,
-      ...(fingerprint ? { checkpointFingerprint: fingerprint } : {}), ...(stateFingerprint ? { checkpointStateFingerprint: stateFingerprint } : {}) })
+  private async publishSplitArchive(
+    parts: {
+      workspace: CheckpointManifest["workspace"]
+      state?: CheckpointManifest["state"]
+      workspaceHeader: string | null
+      manifestFingerprint?: string
+      stateFingerprint?: string
+    },
+    encrypted: boolean,
+  ): Promise<number> {
+    const plan = backend.checkpointsPublishSplit({
+      workspaceKey: parts.workspace.key,
+      workspaceSize: parts.workspace.size,
+      workspaceEncrypted: parts.workspace.encrypted,
+      statePresent: Boolean(parts.state),
+      stateKey: parts.state?.key ?? "",
+      stateSize: parts.state?.size ?? 0,
+      stateEncrypted: Boolean(parts.state?.encrypted),
+      encrypted,
+      now: Date.now(),
+      workspaceHeader: parts.workspaceHeader,
+      manifestFingerprint: parts.manifestFingerprint ?? null,
+      stateFingerprint: parts.stateFingerprint ?? null,
+    })
+    await this.options.store.patch(plan.patch)
     await this.prune()
-    return bytes
+    return plan.bytes
   }
 
-  private async captureWorkspacePart(response: Response, current: CheckpointManifest["workspace"] | undefined, key: string, cryptoKey?: CryptoKey) {
-    if (response.status === 204) {
-      if (!current) {
-        await this.options.store.patch({ checkpointFingerprint: undefined })
-        throw new Error("checkpoint was skipped but no manifest exists")
-      }
-      await this.requirePart(current, "workspace")
-      return current
+  private async captureWorkspacePart(
+    response: Response,
+    current: CheckpointManifest["workspace"] | undefined,
+    key: string,
+    cryptoKey?: CryptoKey,
+  ) {
+    const plan = backend.checkpointsWorkspacePart({
+      status: response.status,
+      ok: response.ok,
+      currentPresent: Boolean(current),
+    })
+    if (plan.action === "no-current") {
+      await this.options.store.patch(plan.patch)
+      throw new Error(plan.error)
     }
-    if (!response.ok) throw archiveResponseError("workspace", response)
+    if (plan.action === "reuse") {
+      await this.requirePart(current, "workspace")
+      return current as CheckpointManifest["workspace"]
+    }
+    if (plan.action === "error") throw new Error(plan.error)
     const size = await this.uploadPart(key, response, cryptoKey, await this.keyId())
     return { key, size, encrypted: Boolean(cryptoKey) }
   }
@@ -400,42 +479,34 @@ export class ConversationCheckpoints {
     return withSpan("conversation.checkpoint", async (span) => {
       const startedAt = Date.now()
       const prefix = this.prefix()
-      const keys = { workspace: `${prefix}workspace-${startedAt}.tar.gz`, state: `${prefix}state-${startedAt}.tar.gz` }
+      const keys = backend.checkpointsArchiveKeys({ prefix, startedAt })
       let phase: CheckpointFailure["phase"] = "prepare"
       const markPhase: MarkArchivePhase = (next) => { phase = next }
       this.emitTelemetry({ event: "checkpoint.started" })
       try {
         const cryptoKey = await this.cryptoKey()
         const bytes = await withRetries(() => this.captureArchive(keys, markPhase, cryptoKey), { attempts: 3, delayMs: 1000 })
-        const outcome = bytes === undefined ? "skipped" : "saved"
-        if (bytes !== undefined) span.setAttribute("checkpoint.bytes", bytes)
-        void this.options.count(`checkpoint.${outcome}`)
-        await this.options.store.patch({
-          checkpointPending: undefined,
-          checkpointAttempts: undefined,
-          checkpointRetryAt: undefined,
-          workspaceCheckpointFailure: undefined,
-        })
-        this.emitTelemetry({
-          event: outcome === "saved" ? "checkpoint.saved" : "checkpoint.skipped",
-          result: outcome === "saved" ? "succeeded" : "skipped",
-          durationMs: Date.now() - startedAt,
-          ...(bytes === undefined ? {} : { bytes }),
-        })
-        return true
+        const plan = backend.checkpointsCaptureSuccessPlan({ bytes: bytes ?? null })
+        if (plan.spanBytes !== null) span.setAttribute("checkpoint.bytes", plan.spanBytes)
+        await this.applyEffects(plan.effects)
+        this.emitCheckpointTelemetry(backend.checkpointsCaptureSuccessTelemetry({
+          bytes: bytes ?? null,
+          startedAt,
+          now: Date.now(),
+        }))
+        return plan.result
       } catch (err) {
         span.recordException(err as Error)
-        void this.options.count("checkpoint.failed")
-        this.emitTelemetry({
-          event: "checkpoint.failed",
-          result: "failed",
-          reasonCode: "capture_failed",
-          durationMs: Date.now() - startedAt,
-        })
-        const retryAt = Date.now() + CHECKPOINT_RETRY_MS
+        const intro = backend.checkpointsCaptureFailureIntro()
+        void this.options.count(intro.count)
+        this.emitCheckpointTelemetry(backend.checkpointsCaptureFailureTelemetry({ startedAt, now: Date.now() }))
+        const timing = backend.checkpointsRetryTiming({ now: Date.now() })
         await this.options.storage.transaction(async () => {
-          await this.options.store.patch({ checkpointPending: true, checkpointRetryAt: retryAt, workspaceCheckpointFailure: checkpointFailure(phase, err) })
-          await this.options.retry.schedule(retryAt, "checkpoint-upload-retry")
+          await this.options.store.patch(backend.checkpointsCaptureFailurePatch({
+            retryAt: timing.at,
+            failure: checkpointFailure(phase, err),
+          }))
+          await this.options.retry.schedule(timing.at, timing.reason)
         })
         return false
       }
@@ -443,14 +514,10 @@ export class ConversationCheckpoints {
   }
 }
 
-function requestArchive(control: ContainerPort, part: "workspace" | "state", since?: string): Promise<Response> {
-  return control.fetch(`http://container/checkpoint?part=${part}&since=${encodeURIComponent(since ?? "")}`, {
-    signal: AbortSignal.timeout(CHECKPOINT_ARCHIVE_TIMEOUT_MS),
+function requestArchive(control: ContainerPort, request: { url: string; timeoutMs: number }): Promise<Response> {
+  return control.fetch(request.url, {
+    signal: AbortSignal.timeout(request.timeoutMs),
   })
-}
-
-function archiveResponseError(part: "workspace" | "state", response: Response): Error {
-  return new Error(response.status === 504 ? `${part} checkpoint timed out` : `${part} checkpoint returned ${response.status}`)
 }
 
 function countedStream(stream: ReadableStream<Uint8Array>): {
