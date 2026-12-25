@@ -1,25 +1,35 @@
 import type { Env } from "./env"
 import type { Alert } from "./alerts"
+import { backend } from "./blood/backend"
 
 /**
  * Post one alert to Slack. A human-needed alert goes to the escalation channel
  * and nowhere else; routine notices stay on the alert channel.
  */
 export async function postAlert(env: Env, alert: Alert): Promise<void> {
-  const escalate = alert.severity === "escalation"
-  const channel = escalate ? env.ESCALATION_CHANNEL ?? env.ALERT_CHANNEL : env.ALERT_CHANNEL
-  if (!env.SLACK_BOT_TOKEN || !channel) return
+  const severity = alert.severity
+  const escalate = backend.alertDeliveryEscalates(severity)
+  const escalationChannel = escalate ? env.ESCALATION_CHANNEL : undefined
+  const alertChannel = escalate && escalationChannel !== undefined && escalationChannel !== null
+    ? undefined
+    : env.ALERT_CHANNEL
+  const token = env.SLACK_BOT_TOKEN
+  const route = backend.alertDeliveryRoute({ severity, token, alertChannel, escalationChannel })
+  if (route.action === "skip") return
   try {
-    await fetch("https://slack.com/api/chat.postMessage", {
-      method: "POST",
+    const payload = backend.alertDeliveryPayload({
+      escalate: route.escalate,
+      channel: route.channel,
+      token: env.SLACK_BOT_TOKEN,
+      message: alert.message,
+    })
+    await fetch(route.url, {
+      method: route.method,
       headers: {
-        authorization: `Bearer ${env.SLACK_BOT_TOKEN}`,
-        "content-type": "application/json",
+        authorization: payload.authorization,
+        "content-type": route.contentType,
       },
-      body: JSON.stringify({
-        channel,
-        text: `${escalate ? ":rotating_light:" : ":warning:"} ${alert.message}`,
-      }),
+      body: payload.body,
     })
   } catch {
     /* alerts are best effort */

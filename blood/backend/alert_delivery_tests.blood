@@ -1,0 +1,136 @@
+namespace aboiteau.backend
+
+// Blood regression tests for alert_delivery.blood.
+
+priv fn adt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { alert_delivery_constants_abi(bytes, mut out) }
+    else if kind == "escalates" { alert_delivery_escalates_abi(bytes, mut out) }
+    else if kind == "route" { alert_delivery_route_abi(bytes, mut out) }
+    else if kind == "payload" { alert_delivery_payload_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn adt_field(json_text: str, field: str) -> str {
+    cursor_string(std.json.Cursor.new(std.bytes.of_str(json_text)), field) ?? "__MISSING__"
+}
+
+priv fn adt_route(severity_json: str, token_json: str, alert_json: str, escalation_json: str) -> str {
+    "{\"severity\":${severity_json},\"token\":${token_json},\"alertChannel\":${alert_json},\"escalationChannel\":${escalation_json}}"
+}
+
+priv fn adt_payload(escalate: bool, channel_json: str, token_json: str, message_json: str) -> str {
+    "{\"escalate\":${if escalate { "true" } else { "false" }},\"channel\":${channel_json},\"token\":${token_json},\"message\":${message_json}}"
+}
+
+test "alert_delivery constants and severity classification are exact" {
+    let constants = r#"{"url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalationSeverity":"escalation","escalationPrefix":":rotating_light:","noticePrefix":":warning:"}"#
+    assert adt_out("constants", "{}") == constants
+    assert adt_out("constants", "{") == constants
+
+    assert adt_out("escalates", r#"{"severity":"escalation"}"#) == "true"
+    for notice in [
+        r#"{"severity":"notice"}"#, r#"{"severity":"Escalation"}"#, r#"{"severity":"escalation "}"#,
+        r#"{"severity":""}"#, r#"{"severity":null}"#, r#"{"severity":1}"#, r#"{"severity":true}"#,
+        r#"{"severity":["escalation"]}"#
+    ] {
+        assert adt_out("escalates", notice) == "false"
+    }
+    assert adt_out("escalates", "{}") == "false"
+    assert adt_out("escalates", "{") == "REFUSED:-2"
+    assert adt_out("escalates", "[]") == "REFUSED:-2"
+}
+
+test "alert_delivery route gates on token and channel and applies nullish fallback only" {
+    let skip = r#"{"action":"skip"}"#
+    assert adt_out("route", adt_route(r#""notice""#, r#""tok""#, r#""C_ALERT""#, r#""C_ESC""#)) ==
+        r#"{"action":"post","url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalate":false,"channel":"C_ALERT"}"#
+    assert adt_out("route", adt_route(r#""escalation""#, r#""tok""#, r#""C_ALERT""#, r#""C_ESC""#)) ==
+        r#"{"action":"post","url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalate":true,"channel":"C_ESC"}"#
+    // Unset/null escalation channel falls back to the alert channel.
+    assert adt_out("route", adt_route(r#""escalation""#, r#""tok""#, r#""C_ALERT""#, "null")) ==
+        r#"{"action":"post","url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalate":true,"channel":"C_ALERT"}"#
+    assert adt_out("route", r#"{"severity":"escalation","token":"tok","alertChannel":"C_ALERT"}"#) ==
+        r#"{"action":"post","url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalate":true,"channel":"C_ALERT"}"#
+    // Empty escalation channel is non-nullish: no fallback, and the empty channel skips.
+    assert adt_out("route", adt_route(r#""escalation""#, r#""tok""#, r#""C_ALERT""#, r#""""#)) == skip
+    // Nullish fallback still requires a token after choosing the channel.
+    assert adt_out("route", r#"{"severity":"escalation","alertChannel":"C_ALERT","escalationChannel":"C_ESC"}"#) == skip
+
+    // Missing/empty/falsy token or channel skips without a request.
+    assert adt_out("route", "{}") == skip
+    for token in ["null", r#""""#, "false", "0"] {
+        assert adt_out("route", adt_route(r#""notice""#, token, r#""C_ALERT""#, r#""C_ESC""#)) == skip
+        assert adt_out("route", adt_route(r#""escalation""#, token, r#""C_ALERT""#, r#""C_ESC""#)) == skip
+    }
+    for channel in ["null", r#""""#, "false", "0"] {
+        assert adt_out("route", adt_route(r#""notice""#, r#""tok""#, channel, r#""C_ESC""#)) == skip
+    }
+    // Null escalation channel falls back; empty/false/0 are non-nullish and skip.
+    assert adt_out("route", adt_route(r#""escalation""#, r#""tok""#, r#""C_ALERT""#, "null")) ==
+        r#"{"action":"post","url":"https://slack.com/api/chat.postMessage","method":"POST","contentType":"application/json","escalate":true,"channel":"C_ALERT"}"#
+    for channel in [r#""""#, "false", "0"] {
+        assert adt_out("route", adt_route(r#""escalation""#, r#""tok""#, r#""C_ALERT""#, channel)) == skip
+    }
+    // Whitespace is truthy in JavaScript and still posts.
+    let whitespace = adt_out("route", adt_route(r#""notice""#, r#"" ""#, r#"" ""#, "null"))
+    assert adt_field(whitespace, "action") == "post"
+    assert adt_field(whitespace, "channel") == " "
+
+    // Non-string truthy channel values are preserved like JSON.stringify.
+    let number_token = adt_out("route", adt_route(r#""notice""#, "5", "5", "null"))
+    assert number_token.contains(r#""channel":5"#)
+    assert adt_out("route", "{") == "REFUSED:-2"
+    assert adt_out("route", "[]") == "REFUSED:-2"
+}
+
+test "alert_delivery payload builds authorization prefix text and ordered Slack body" {
+    assert adt_out("payload", adt_payload(true, r#""C_ESC""#, r#""tok""#, r#""Failed turns: 5 today""#)) ==
+        r#"{"authorization":"Bearer tok","text":":rotating_light: Failed turns: 5 today","body":"{\"channel\":\"C_ESC\",\"text\":\":rotating_light: Failed turns: 5 today\"}"}"#
+    assert adt_out("payload", adt_payload(false, r#""C_ALERT""#, r#""tok""#, r#""""#)) ==
+        r#"{"authorization":"Bearer tok","text":":warning: ","body":"{\"channel\":\"C_ALERT\",\"text\":\":warning: \"}"}"#
+    let simple = adt_out("payload", adt_payload(true, r#""C1""#, r#""tok""#, r#""hello""#))
+    assert adt_field(simple, "authorization") == "Bearer tok"
+    assert adt_field(simple, "text") == ":rotating_light: hello"
+    assert adt_field(simple, "body") == r#"{"channel":"C1","text":":rotating_light: hello"}"#
+
+    // Special characters match JSON.stringify escaping and channel,text field order.
+    let message = "hi\n\"qm\"\\😀\t\u{1}"
+    let escaped_message = std.json.encode<str>(message)
+    let expected_text = ":warning: ${message}"
+    let expected_body = "{\"channel\":\"C\\\"1\",\"text\":${std.json.encode<str>(expected_text)}}"
+    let special = adt_out("payload", adt_payload(false, r#""C\"1""#, r#""t\"k""#, escaped_message))
+    assert adt_field(special, "authorization") == "Bearer t\"k"
+    assert adt_field(special, "text") == expected_text
+    assert adt_field(special, "body") == expected_body
+    assert special == "{\"authorization\":${std.json.encode<str>("Bearer t\"k")},\"text\":${std.json.encode<str>(expected_text)},\"body\":${std.json.encode<str>(expected_body)}}"
+
+    // JavaScript template-string coercion for non-string and absent token/message.
+    assert adt_out("payload", r#"{"escalate":false,"channel":"C1"}"#) ==
+        r#"{"authorization":"Bearer undefined","text":":warning: undefined","body":"{\"channel\":\"C1\",\"text\":\":warning: undefined\"}"}"#
+    assert adt_out("payload", r#"{"escalate":false,"channel":"C1","message":null,"token":null}"#) ==
+        r#"{"authorization":"Bearer null","text":":warning: null","body":"{\"channel\":\"C1\",\"text\":\":warning: null\"}"}"#
+    assert adt_field(adt_out("payload", r#"{"escalate":false,"channel":"C1","token":5,"message":5}"#), "authorization") == "Bearer 5"
+    assert adt_field(adt_out("payload", r#"{"escalate":true,"channel":"C1","token":" ","message":true}"#), "authorization") == "Bearer  "
+    assert adt_field(adt_out("payload", r#"{"escalate":true,"channel":"C1","message":true}"#), "text") == ":rotating_light: true"
+    assert adt_field(adt_out("payload", r#"{"escalate":false,"channel":"C1","message":["a",null,"b"]}"#), "text") ==
+        ":warning: a,,b"
+    assert adt_field(adt_out("payload", r#"{"escalate":false,"channel":"C1","message":{"a":1}}"#), "text") ==
+        ":warning: [object Object]"
+    assert adt_field(adt_out("payload", r#"{"channel":"C1","message":"x"}"#), "text") == ":warning: x"
+    assert adt_field(adt_out("payload", r#"{"channel":"C1","token":[1,2],"message":"x"}"#), "authorization") == "Bearer 1,2"
+    assert adt_field(adt_out("payload", r#"{"channel":"C1","token":{"a":1},"message":"x"}"#), "authorization") == "Bearer [object Object]"
+    assert adt_out("payload", "{") == "REFUSED:-2"
+    assert adt_out("payload", "[]") == "REFUSED:-2"
+}
+
+test "alert_delivery ABI refuses tiny output buffers" {
+    let small: [u8; 1] = [0; 1]
+    assert alert_delivery_constants_abi(std.bytes.of_str("{}"), mut small) == -1
+    assert alert_delivery_escalates_abi(std.bytes.of_str(r#"{"severity":"escalation"}"#), mut small) == -1
+    assert alert_delivery_route_abi(std.bytes.of_str(r#"{"token":"t","alertChannel":"C"}"#), mut small) == -1
+    assert alert_delivery_payload_abi(std.bytes.of_str(r#"{"channel":"C","token":"t","message":"hello"}"#), mut small) == -1
+}
