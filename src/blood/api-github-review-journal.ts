@@ -1,15 +1,5 @@
 import { wasm } from "./runtime.js"
-import { UNDEFINED_MARKER, callDecodedJson } from "./stored-json.js"
-
-/** Preserve own undefined values across the JSON boundary; Blood echoes the marker back. */
-function encodeUndefined(value: unknown): unknown {
-  if (value === undefined) return { [UNDEFINED_MARKER]: true }
-  if (Array.isArray(value)) return value.map(encodeUndefined)
-  if (value === null || typeof value !== "object") return value
-  const out: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(value)) out[key] = encodeUndefined(item)
-  return out
-}
+import { callDecodedJson, encodeBloodUndefined as encodeUndefined } from "./stored-json.js"
 
 export interface GitHubReviewJournalConstantsJson {
   journalKey: string

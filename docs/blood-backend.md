@@ -56,6 +56,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-startup-context.ts` | Startup queued-source selection, turn-fact observation gate/projection and metadata assembly decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
 | `src/blood/wasm-workspace-check-stream.ts` | Wasm export signatures for workspace-check stream framing decision methods |
+| `src/blood/api-github-review-runner.ts` | GitHub review runner constants, wake, process/config, currency, reserve, dispatch, finish, settlement and recovery decision methods |
+| `src/blood/wasm-github-review-runner.ts` | Wasm export signatures for GitHub review runner decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |

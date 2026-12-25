@@ -1,0 +1,842 @@
+namespace aboiteau.backend
+
+// Pure policy and transition plans from src/conversation/github-review-runner.ts.
+//
+// Wake rescheduling, process phase/config gates, rule/scope currency checks,
+// reservation admission/denial/retry plans, dispatch receipt/patch plans,
+// finish uncertainty/settling plans, settlement outcome classification and
+// reservation recovery/record/release decisions live here. TypeScript retains
+// locks, journal/accounting reads and writes, report/provider/network calls,
+// clock reads (Date.now), error-class/throw mapping and orchestration.
+//
+// Reuses abi.blood JSON helpers, conversation_admissions.blood object helpers,
+// slack_forms.blood JS number formatting, github_review_accounting.blood
+// reserve cost and github_review_journal.blood scope equality.
+//
+// ABI exports (UTF-8 JSON in, UTF-8 JSON out; malformed JSON or wrong wrapper
+// shape returns -2, output buffer too small returns -1):
+//   github_review_runner_constants {} -> {retryMs,skipReasons}
+//   github_review_runner_wake_after {done,next} -> {rescheduleAt:number|null}
+//   github_review_runner_process_phase {run}
+//     -> {action:"settle"} | {action:"uncertain",reason} | {action:"continue"}
+//   github_review_runner_reserved_config {run} -> {present,config}
+//   github_review_runner_config_gate {config}
+//     -> {action:"blocked"} | {action:"configured",config}
+//   github_review_runner_rule_current {rule,run} -> bool
+//   github_review_runner_scope_current {scope,run} -> bool
+//   github_review_runner_admit_plan {run,config} -> {patch}
+//   github_review_runner_admission_gate {active}
+//     -> {action:"changed",reason} | {action:"reserve",runID,costUSD}
+//   github_review_runner_reserve_plan {active,result}
+//     -> {action:"error",error} | {action:"denied",reason,patch}
+//      | {action:"granted",reservation}
+//   github_review_runner_mark_receipt_plan {run,reservation,source}
+//     -> {patch,receipt}
+//   github_review_runner_dispatch_update_plan {reservation,receipt,today}
+//     -> {patch,receipt}
+//   github_review_runner_finish_plan {current,run,outcome,reason}
+//     -> {action:"noop"} | {action:"uncertain",reason}
+//      | {action:"settling",patch,receipt}
+//   github_review_runner_settle_plan {finish}
+//     -> {action:"error",error}
+//      | {action:"settle",outcome,status,reason,report}
+//   github_review_runner_settlement_plan {reservation,outcome}
+//     -> {action:"done"}
+//      | {action:"continue",needsRecovery,needsRecord,recordReady,date,
+//         recordDate,reservation,usage}
+//   github_review_runner_recovery_plan {reservation,result}
+//     -> {action:"abort"} | {action:"done"}
+//      | {action:"continue",date,patch}
+//
+// Own undefined values cross as {"__aboiteauUndefined__":true} and are echoed
+// back in plan patches (finish reason, denied reservation clearing).
+
+pub const GRR_RETRY_MS: f64 = 30_000.0
+pub const GRR_DISPATCH_RECOVERED: str = "dispatch_recovered"
+pub const GRR_PROVIDER_NOT_CONFIGURED: str = "provider_not_configured"
+pub const GRR_RULE_OR_SCOPE_CHANGED: str = "rule_or_scope_changed"
+pub const GRR_ADMISSION_DENIED: str = "admission_denied"
+pub const GRR_BUDGET_DENIED: str = "budget_denied"
+pub const GRR_PROVIDER_NOT_CONTACTED: str = "provider_not_contacted"
+pub const GRR_RESERVATION_RETRY_ERROR: str = "GitHub review reservation acknowledgement unavailable"
+pub const GRR_SETTLEMENT_ERROR: str = "GitHub review settlement has no stored result"
+const GRR_UNDEFINED_KEY: str = "__aboiteauUndefined__"
+
+// ---------------------------------------------------------------------------
+// JSON value helpers
+
+priv fn grr_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn grr_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn grr_num(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: js_number_to_string(value) } }
+}
+
+priv fn grr_marker() -> std.json.Value {
+    ca_undefined_value()
+}
+
+priv fn grr_is_marker(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { return false }
+            if keys[0] != GRR_UNDEFINED_KEY { return false }
+            match values[0] {
+                .Bool { value: b } => b,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn grr_truthy(value: std.json.Value) -> bool {
+    if grr_is_marker(value) { return false }
+    json_truthy(value)
+}
+
+priv fn grr_truthy_opt(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => grr_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn grr_nullish_value(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        _ => grr_is_marker(value),
+    }
+}
+
+priv fn grr_field_or_marker(document: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(document, key) {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+}
+
+/// JS assignment/spread into an ordered key/value list; undefined markers spread as nothing.
+priv fn grr_spread_into(source: std.json.Value, mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    if grr_is_marker(source) { return }
+    match source {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                let key = source_keys[i].clone()
+                let value = source_values[i].clone()
+                let found: bool = for j in 0..keys.len() {
+                    if keys[j] == key {
+                        values[j] = value.clone()
+                        break true
+                    }
+                } else { false }
+                if !found {
+                    keys.push(key)
+                    values.push(value)
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn grr_set_field(mut keys: buf<str>, mut values: buf<std.json.Value>, key: str, value: std.json.Value) {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            values[i] = value.clone()
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+}
+
+priv fn grr_object_set(base: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    grr_spread_into(base, mut keys, mut values)
+    grr_set_field(mut keys, mut values, key, field)
+    .Object { keys, values }
+}
+
+/// JS strict equality for the primitive values the runner compares, with
+/// own undefined markers treated as missing/undefined.
+priv fn grr_same(left: Option<std.json.Value>, right: Option<std.json.Value>) -> bool {
+    let l: Option<std.json.Value> = match left {
+        .Some(v) => if grr_is_marker(v) { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    let r: Option<std.json.Value> = match right {
+        .Some(v) => if grr_is_marker(v) { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    match l {
+        .None => match r {
+            .None => true,
+            _ => false,
+        },
+        .Some(lv) => match r {
+            .None => false,
+            .Some(rv) => match lv {
+                .Null => match rv {
+                    .Null => true,
+                    _ => false,
+                },
+                .Bool { value: a } => match rv {
+                    .Bool { value: b } => a == b,
+                    _ => false,
+                },
+                .Number { value: a } => match rv {
+                    .Number { value: b } => match number_as_f64(a) {
+                        .Some(x) => match number_as_f64(b) {
+                            .Some(y) => x == y,
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    _ => false,
+                },
+                .Str { value: a } => match rv {
+                    .Str { value: b } => a == b,
+                    _ => false,
+                },
+                _ => false,
+            },
+        },
+    }
+}
+
+priv fn grr_phase_is(run: std.json.Value, phase: str) -> bool {
+    match ca_opt_field(run, "phase") {
+        .Some(.Str { value }) => value == phase,
+        _ => false,
+    }
+}
+
+priv fn grr_skip_reason(reason: str) -> bool {
+    if reason == "superseded" || reason == "base_changed" || reason == "draft" ||
+        reason == "closed" || reason == "missing-labels" || reason == "rule_or_scope_changed" {
+        return true
+    }
+    reason.starts_with("wrong-")
+}
+
+priv fn grr_changed_plan() -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "action", grr_str("changed"))
+    ca_set(out, "reason", grr_str(GRR_RULE_OR_SCOPE_CHANGED.clone()))
+}
+
+/// JS run.reservation?.config when non-nullish, else None.
+priv fn grr_reserved_option(run: std.json.Value) -> Option<std.json.Value> {
+    match ca_opt_field(run, "reservation") {
+        .Some(reservation) => {
+            if !reservation.is_object() { return .None }
+            match ca_opt_field(reservation, "config") {
+                .Some(v) => if grr_nullish_value(v) { .None } else { .Some(v) },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constants, wake and process gates
+
+pub fn github_review_runner_constants_value() -> std.json.Value {
+    let reasons: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    reasons.push(grr_str("superseded"))
+    reasons.push(grr_str("base_changed"))
+    reasons.push(grr_str("draft"))
+    reasons.push(grr_str("closed"))
+    reasons.push(grr_str("missing-labels"))
+    reasons.push(grr_str("rule_or_scope_changed"))
+    let out = ca_set(ca_empty_object(), "retryMs", grr_num(GRR_RETRY_MS))
+    ca_set(out, "skipReasons", .List { items: reasons })
+}
+
+pub fn github_review_runner_wake_after_value(document: std.json.Value) -> Option<std.json.Value> {
+    let done = match ca_field_bool(document, "done") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let next: Option<f64> = match ca_opt_field(document, "next") {
+        .Some(.Number { value }) => match number_as_f64(value) {
+            .Some(parsed) => if std.f64.is_finite(parsed) { .Some(parsed) } else { return .None },
+            .None => { return .None }
+        },
+        .Some(.Null) => .None,
+        .Some(v) => if grr_is_marker(v) { .None } else { return .None },
+        .None => .None,
+    }
+    let out = match next {
+        .Some(n) => ca_set(ca_empty_object(), "rescheduleAt", grr_num(if done { n } else { n + GRR_RETRY_MS })),
+        .None => ca_set(ca_empty_object(), "rescheduleAt", .Null),
+    }
+    .Some(out)
+}
+
+pub fn github_review_runner_process_phase_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = match ca_opt_field(document, "run") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    if grr_phase_is(run, "settling") {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("settle")))
+    }
+    if grr_phase_is(run, "dispatching") {
+        let out = ca_set(ca_empty_object(), "action", grr_str("uncertain"))
+        return .Some(ca_set(out, "reason", grr_str(GRR_DISPATCH_RECOVERED.clone())))
+    }
+    .Some(ca_set(ca_empty_object(), "action", grr_str("continue")))
+}
+
+pub fn github_review_runner_reserved_config_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = match ca_opt_field(document, "run") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    match grr_reserved_option(run) {
+        .Some(config) => {
+            let out = ca_set(ca_empty_object(), "present", grr_bool(true))
+            .Some(ca_set(out, "config", config))
+        },
+        .None => {
+            let out = ca_set(ca_empty_object(), "present", grr_bool(false))
+            .Some(ca_set(out, "config", .Null))
+        },
+    }
+}
+
+pub fn github_review_runner_config_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let config: std.json.Value = match ca_opt_field(document, "config") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    if !grr_truthy(config) {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("blocked")))
+    }
+    let out = ca_set(ca_empty_object(), "action", grr_str("configured"))
+    .Some(ca_set(out, "config", config))
+}
+
+// ---------------------------------------------------------------------------
+// Currency checks (rule + scope)
+
+pub fn github_review_runner_rule_current_value(document: std.json.Value) -> bool {
+    let rule_opt = ca_opt_field(document, "rule")
+    if !grr_truthy_opt(rule_opt) { return false }
+    let rule = match rule_opt {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    let enabled = match ca_opt_field(rule, "enabled") {
+        .Some(v) => grr_truthy(v),
+        .None => false,
+    }
+    if !enabled { return false }
+    let run: std.json.Value = match ca_opt_field(document, "run") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let run_rule: std.json.Value = match ca_opt_field(run, "rule") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    if !grr_same(ca_opt_field(rule, "ruleID"), ca_opt_field(run_rule, "ruleID")) { return false }
+    grr_same(ca_opt_field(rule, "revision"), ca_opt_field(run_rule, "revision"))
+}
+
+pub fn github_review_runner_scope_current_value(document: std.json.Value) -> bool {
+    let run: std.json.Value = match ca_opt_field(document, "run") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let run_rule: std.json.Value = match ca_opt_field(run, "rule") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let scope_val: std.json.Value = match ca_opt_field(document, "scope") {
+        .Some(v) => if grr_is_marker(v) { .Null } else { v },
+        .None => .Null,
+    }
+    let rule_scope_val: std.json.Value = match ca_opt_field(run_rule, "scope") {
+        .Some(v) => if grr_is_marker(v) { .Null } else { v },
+        .None => .Null,
+    }
+    let pair = ca_set(ca_empty_object(), "left", scope_val)
+    let pair = ca_set(pair, "right", rule_scope_val)
+    github_review_journal_same_scope_value(pair)
+}
+
+// ---------------------------------------------------------------------------
+// Reservation admission, dispatch and receipts
+
+pub fn github_review_runner_admit_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = match ca_opt_field(document, "run") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let existing: Option<std.json.Value> = match ca_opt_field(run, "reservation") {
+        .Some(v) => if grr_nullish_value(v) { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let reservation = match existing {
+        .Some(v) => v,
+        .None => {
+            let config = match ca_opt_field(document, "config") {
+                .Some(v) => v,
+                .None => grr_marker(),
+            }
+            let cost = match github_review_reserve_cost_value(config) {
+                .Some(v) => v,
+                .None => { return .None }
+            }
+            let created = ca_set(ca_empty_object(), "config", config)
+            ca_set(created, "costUSD", grr_num(cost))
+        }
+    }
+    let patch = ca_set(ca_empty_object(), "phase", grr_str("reserving"))
+    let patch = ca_set(patch, "reservation", reservation)
+    let out = ca_set(ca_empty_object(), "patch", patch)
+    .Some(out)
+}
+
+pub fn github_review_runner_admission_gate_value(document: std.json.Value) -> Option<std.json.Value> {
+    let active_opt = ca_opt_field(document, "active")
+    if !grr_truthy_opt(active_opt) { return .Some(grr_changed_plan()) }
+    let active = match active_opt {
+        .Some(v) => v,
+        .None => { return .Some(grr_changed_plan()) }
+    }
+    let reservation = match ca_opt_field(active, "reservation") {
+        .Some(v) => v,
+        .None => { return .Some(grr_changed_plan()) }
+    }
+    if !grr_truthy(reservation) { return .Some(grr_changed_plan()) }
+    let out = ca_set(ca_empty_object(), "action", grr_str("reserve"))
+    let out = ca_set(out, "runID", grr_field_or_marker(active, "runID"))
+    .Some(ca_set(out, "costUSD", grr_field_or_marker(reservation, "costUSD")))
+}
+
+pub fn github_review_runner_reserve_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let active = match ca_opt_field(document, "active") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let result = match ca_opt_field(document, "result") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let kind = match ca_opt_field(result, "kind") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if kind == "retry" {
+        let out = ca_set(ca_empty_object(), "action", grr_str("error"))
+        return .Some(ca_set(out, "error", grr_str(GRR_RESERVATION_RETRY_ERROR.clone())))
+    }
+    if kind == "denied" {
+        let patch = ca_set(ca_empty_object(), "phase", grr_str("queued"))
+        let patch = ca_set(patch, "reservation", grr_marker())
+        let out = ca_set(ca_empty_object(), "action", grr_str("denied"))
+        let out = ca_set(out, "reason", grr_str(GRR_BUDGET_DENIED.clone()))
+        return .Some(ca_set(out, "patch", patch))
+    }
+    let reservation = match ca_opt_field(active, "reservation") {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    grr_spread_into(reservation, mut keys, mut values)
+    grr_set_field(mut keys, mut values, "date", grr_field_or_marker(result, "date"))
+    let merged = std.json.Value.Object { keys, values }
+    let out = ca_set(ca_empty_object(), "action", grr_str("granted"))
+    .Some(ca_set(out, "reservation", merged))
+}
+
+pub fn github_review_runner_mark_receipt_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = match ca_opt_field(document, "run") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let reservation = grr_field_or_marker(document, "reservation")
+    let source = grr_field_or_marker(document, "source")
+    let date_val = match ca_opt_field(reservation, "date") {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+    let nested = ca_set(ca_empty_object(), "id", grr_field_or_marker(run, "runID"))
+    let nested = ca_set(nested, "date", date_val)
+    let receipt = ca_set(ca_empty_object(), "reservation", nested)
+    let receipt = ca_set(receipt, "source", source)
+    let patch = ca_set(ca_empty_object(), "reservation", reservation)
+    let out = ca_set(ca_empty_object(), "patch", patch)
+    .Some(ca_set(out, "receipt", receipt))
+}
+
+pub fn github_review_runner_dispatch_update_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let reservation = grr_field_or_marker(document, "reservation")
+    let receipt = grr_field_or_marker(document, "receipt")
+    let today = grr_field_or_marker(document, "today")
+    let rkeys: buf<str> = std.buf.new<str>()
+    let rvalues: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    grr_spread_into(reservation, mut rkeys, mut rvalues)
+    grr_set_field(mut rkeys, mut rvalues, "dispatchedDate", today)
+    let merged_reservation = std.json.Value.Object { keys: rkeys, values: rvalues }
+    let patch = ca_set(ca_empty_object(), "phase", grr_str("dispatching"))
+    let patch = ca_set(patch, "reservation", merged_reservation)
+    let ckeys: buf<str> = std.buf.new<str>()
+    let cvalues: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    grr_spread_into(receipt, mut ckeys, mut cvalues)
+    grr_set_field(mut ckeys, mut cvalues, "status", grr_str("running"))
+    let merged_receipt = std.json.Value.Object { keys: ckeys, values: cvalues }
+    let out = ca_set(ca_empty_object(), "patch", patch)
+    .Some(ca_set(out, "receipt", merged_receipt))
+}
+
+// ---------------------------------------------------------------------------
+// Finish and settlement plans
+
+pub fn github_review_runner_finish_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let run = match ca_opt_field(document, "run") {
+        .Some(v) => if v.is_object() { v } else { return .None },
+        .None => { return .None }
+    }
+    let current_val: std.json.Value = match ca_opt_field(document, "current") {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let current_run: Option<std.json.Value> = if grr_is_marker(current_val) {
+        .None
+    } else {
+        ca_opt_field(current_val, "runID")
+    }
+    if !grr_same(current_run, ca_opt_field(run, "runID")) {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("noop")))
+    }
+    let outcome = grr_field_or_marker(document, "outcome")
+    let kind_unreported = match ca_opt_field(outcome, "kind") {
+        .Some(.Str { value }) => value == "unreported",
+        _ => false,
+    }
+    let usage_truthy = match ca_opt_field(outcome, "usage") {
+        .Some(v) => grr_truthy(v),
+        .None => false,
+    }
+    let reason_is_provider = match ca_opt_field(outcome, "reason") {
+        .Some(.Str { value }) => value == GRR_PROVIDER_NOT_CONTACTED,
+        _ => false,
+    }
+    if kind_unreported && !usage_truthy && !reason_is_provider {
+        let out = ca_set(ca_empty_object(), "action", grr_str("uncertain"))
+        let reason_val = match ca_opt_field(outcome, "reason") {
+            .Some(v) => v,
+            .None => grr_marker(),
+        }
+        return .Some(ca_set(out, "reason", reason_val))
+    }
+    let finish_obj = ca_set(ca_empty_object(), "outcome", outcome)
+    let finish_obj = ca_set(finish_obj, "reason", grr_field_or_marker(document, "reason"))
+    let patch = ca_set(ca_empty_object(), "phase", grr_str("settling"))
+    let patch = ca_set(patch, "finish", finish_obj)
+    let receipt = ca_set(ca_empty_object(), "status", grr_str("settling"))
+    let out = ca_set(ca_empty_object(), "action", grr_str("settling"))
+    let out = ca_set(out, "patch", patch)
+    .Some(ca_set(out, "receipt", receipt))
+}
+
+pub fn github_review_runner_settle_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let finish_opt = ca_opt_field(document, "finish")
+    if !grr_truthy_opt(finish_opt) {
+        let out = ca_set(ca_empty_object(), "action", grr_str("error"))
+        return .Some(ca_set(out, "error", grr_str(GRR_SETTLEMENT_ERROR.clone())))
+    }
+    let finish: std.json.Value = match finish_opt {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let outcome = grr_field_or_marker(finish, "outcome")
+    let reported = match ca_opt_field(outcome, "kind") {
+        .Some(.Str { value }) => value == "reported",
+        _ => false,
+    }
+    let report = grr_field_or_marker(outcome, "report")
+    if reported {
+        let out = ca_set(ca_empty_object(), "action", grr_str("settle"))
+        let out = ca_set(out, "outcome", outcome)
+        let out = ca_set(out, "status", grr_str("completed"))
+        let out = ca_set(out, "reason", grr_marker())
+        let out = ca_set(out, "report", report)
+        return .Some(out)
+    }
+    let outcome_reason = match ca_opt_field(outcome, "reason") {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+    let reason_val = match ca_opt_field(finish, "reason") {
+        .Some(v) => if grr_nullish_value(v) { outcome_reason } else { v },
+        .None => outcome_reason,
+    }
+    let skipped = match reason_val {
+        .Str { value } => grr_skip_reason(value),
+        _ => false,
+    }
+    let out = ca_set(ca_empty_object(), "action", grr_str("settle"))
+    let out = ca_set(out, "outcome", outcome)
+    let out = ca_set(out, "status", grr_str(if skipped { "skipped" } else { "blocked" }))
+    let out = ca_set(out, "reason", reason_val)
+    let out = ca_set(out, "report", report)
+    .Some(out)
+}
+
+pub fn github_review_runner_settlement_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let reservation_opt = ca_opt_field(document, "reservation")
+    if !grr_truthy_opt(reservation_opt) {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("done")))
+    }
+    let reservation: std.json.Value = match reservation_opt {
+        .Some(v) => v,
+        .None => .Null,
+    }
+    let outcome = grr_field_or_marker(document, "outcome")
+    let date_opt = ca_opt_field(reservation, "date")
+    let date_val = match date_opt {
+        .Some(v) => v.clone(),
+        .None => grr_marker(),
+    }
+    let needs_recovery = !grr_truthy_opt(date_opt)
+    let kind_blocked = match ca_opt_field(outcome, "kind") {
+        .Some(.Str { value }) => value == "blocked",
+        _ => false,
+    }
+    let usage_val = match ca_opt_field(outcome, "usage") {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+    let needs_record = !kind_blocked && grr_truthy(usage_val)
+    let dispatched_opt = ca_opt_field(reservation, "dispatchedDate")
+    let record_ready = grr_truthy_opt(dispatched_opt)
+    let record_date = match dispatched_opt {
+        .Some(v) => v.clone(),
+        .None => grr_marker(),
+    }
+    let out = ca_set(ca_empty_object(), "action", grr_str("continue"))
+    let out = ca_set(out, "needsRecovery", grr_bool(needs_recovery))
+    let out = ca_set(out, "needsRecord", grr_bool(needs_record))
+    let out = ca_set(out, "recordReady", grr_bool(record_ready))
+    let out = ca_set(out, "date", date_val)
+    let out = ca_set(out, "recordDate", record_date)
+    let out = ca_set(out, "reservation", reservation)
+    let out = ca_set(out, "usage", usage_val)
+    .Some(out)
+}
+
+pub fn github_review_runner_recovery_plan_value(document: std.json.Value) -> Option<std.json.Value> {
+    let reservation = grr_field_or_marker(document, "reservation")
+    let result = match ca_opt_field(document, "result") {
+        .Some(v) => v,
+        .None => grr_marker(),
+    }
+    let kind = match ca_opt_field(result, "kind") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if kind == "retry" {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("abort")))
+    }
+    if kind == "denied" {
+        return .Some(ca_set(ca_empty_object(), "action", grr_str("done")))
+    }
+    let date_val = grr_field_or_marker(result, "date")
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    grr_spread_into(reservation, mut keys, mut values)
+    grr_set_field(mut keys, mut values, "date", date_val)
+    let merged = std.json.Value.Object { keys, values }
+    let patch = ca_set(ca_empty_object(), "reservation", merged)
+    let out = ca_set(ca_empty_object(), "action", grr_str("continue"))
+    let out = ca_set(out, "date", date_val)
+    .Some(ca_set(out, "patch", patch))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+priv fn grr_write_value(value: Option<std.json.Value>, mut out: [u8]) -> i32 {
+    match value {
+        .Some(encoded) => write_text(std.json.encode<std.json.Value>(encoded), mut out),
+        .None => -2
+    }
+}
+
+priv fn grr_write_bool(flag: bool, mut out: [u8]) -> i32 {
+    write_text(if flag { "true" } else { "false" }, mut out)
+}
+
+pub fn github_review_runner_constants_abi(input: [u8], mut out: [u8]) -> i32 {
+    let _ = input
+    write_text(std.json.encode<std.json.Value>(github_review_runner_constants_value()), mut out)
+}
+
+@export("github_review_runner_constants")
+pub fn wasm_github_review_runner_constants(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_constants_abi(input, mut out)
+}
+
+pub fn github_review_runner_wake_after_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_wake_after_value(document), mut out)
+}
+
+@export("github_review_runner_wake_after")
+pub fn wasm_github_review_runner_wake_after(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_wake_after_abi(input, mut out)
+}
+
+pub fn github_review_runner_process_phase_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_process_phase_value(document), mut out)
+}
+
+@export("github_review_runner_process_phase")
+pub fn wasm_github_review_runner_process_phase(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_process_phase_abi(input, mut out)
+}
+
+pub fn github_review_runner_reserved_config_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_reserved_config_value(document), mut out)
+}
+
+@export("github_review_runner_reserved_config")
+pub fn wasm_github_review_runner_reserved_config(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_reserved_config_abi(input, mut out)
+}
+
+pub fn github_review_runner_config_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_config_gate_value(document), mut out)
+}
+
+@export("github_review_runner_config_gate")
+pub fn wasm_github_review_runner_config_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_config_gate_abi(input, mut out)
+}
+
+pub fn github_review_runner_rule_current_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_bool(github_review_runner_rule_current_value(document), mut out)
+}
+
+@export("github_review_runner_rule_current")
+pub fn wasm_github_review_runner_rule_current(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_rule_current_abi(input, mut out)
+}
+
+pub fn github_review_runner_scope_current_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_bool(github_review_runner_scope_current_value(document), mut out)
+}
+
+@export("github_review_runner_scope_current")
+pub fn wasm_github_review_runner_scope_current(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_scope_current_abi(input, mut out)
+}
+
+pub fn github_review_runner_admit_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_admit_plan_value(document), mut out)
+}
+
+@export("github_review_runner_admit_plan")
+pub fn wasm_github_review_runner_admit_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_admit_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_admission_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_admission_gate_value(document), mut out)
+}
+
+@export("github_review_runner_admission_gate")
+pub fn wasm_github_review_runner_admission_gate(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_admission_gate_abi(input, mut out)
+}
+
+pub fn github_review_runner_reserve_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_reserve_plan_value(document), mut out)
+}
+
+@export("github_review_runner_reserve_plan")
+pub fn wasm_github_review_runner_reserve_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_reserve_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_mark_receipt_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_mark_receipt_plan_value(document), mut out)
+}
+
+@export("github_review_runner_mark_receipt_plan")
+pub fn wasm_github_review_runner_mark_receipt_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_mark_receipt_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_dispatch_update_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_dispatch_update_plan_value(document), mut out)
+}
+
+@export("github_review_runner_dispatch_update_plan")
+pub fn wasm_github_review_runner_dispatch_update_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_dispatch_update_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_finish_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_finish_plan_value(document), mut out)
+}
+
+@export("github_review_runner_finish_plan")
+pub fn wasm_github_review_runner_finish_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_finish_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_settle_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_settle_plan_value(document), mut out)
+}
+
+@export("github_review_runner_settle_plan")
+pub fn wasm_github_review_runner_settle_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_settle_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_settlement_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_settlement_plan_value(document), mut out)
+}
+
+@export("github_review_runner_settlement_plan")
+pub fn wasm_github_review_runner_settlement_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_settlement_plan_abi(input, mut out)
+}
+
+pub fn github_review_runner_recovery_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match ca_input_object(input) { .Some(v) => v, .None => { return -2 } }
+    grr_write_value(github_review_runner_recovery_plan_value(document), mut out)
+}
+
+@export("github_review_runner_recovery_plan")
+pub fn wasm_github_review_runner_recovery_plan(input: [u8], mut out: [u8]) -> i32 {
+    github_review_runner_recovery_plan_abi(input, mut out)
+}
