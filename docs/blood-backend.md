@@ -97,6 +97,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-github-review-report.ts` | Wasm export signatures for GitHub review report decision methods |
 | `src/blood/api-github-review-webhook.ts` | GitHub review webhook constants, path/secret/route/signature/content-type/request/delivery and forward-status decision methods |
 | `src/blood/wasm-github-review-webhook.ts` | Wasm export signatures for GitHub review webhook decision methods |
+| `src/blood/api-alert-aggregation.ts` | Alert-aggregation constants, source-limit decision/message, response-error formatting, source-values validation, legacy fallback projection, concurrency clamp and strict read aggregation decision methods |
+| `src/blood/wasm-alert-aggregation.ts` | Wasm export signatures for alert source-aggregation decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
@@ -221,6 +223,7 @@ listed decisions are resolved inside Blood.
 | `src/agent-tool-config.ts` | `agent_tool_config.blood` | `https://host[:port]` origin pattern, status-key pattern, branch-key rule, conversation allowlist | token derivation (`node:crypto`) and result object assembly |
 | `src/conversation/agent-tools.ts` | `agent_tools.blood` (reusing `issue_triage_report.blood`, `code_chat.blood`, `printable.blood`, `control_plane.blood` and `abi.blood` helpers) | path constants/predicate, method→auth→route dispatch precedence, publish header plan, commit/credential/code-chat request gates (byte bounds, trim/UTF-16/printable text validation and delivery responses), GitHub request header/body descriptors, tree/line-count response validation and base64 line counts, triage request closed-key/repository/issue/ref/triage validation and projected field order, two-pass section verification plans, viewer login and comment upsert selection/URLs, Priority GraphQL plans, issue/option/stored-priority parsing, start/failure/suggest/stored outcome gates, publish binding/token/ref/tree gates and result body field order, code-chat notice rendering | token hashing and bearer wrapper, fetch/container/workspace network I/O, bounded response reading and body cancellation, `AbortSignal` timeouts, logging, `Request`/`Response` construction and orchestration |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
+| `src/alert-aggregation.ts` | `alert_aggregation.blood` (reusing `alerts.blood` `format_number`, `abi.blood` JSON/UTF helpers and `conversation_admissions.blood` ordered-object helpers) | source cap/concurrency/legacy-DO constants, fan-out limit decision and exact error message, concurrency default/floor/floor-min clamp, Settings response-error text, `metricsRecord` and `amount` finite-nonnegative validation with exact error precedence and nullish defaults, legacy global-DO nullish fallback projection preserving raw values and property-access throw targets, strict read aggregation summing metrics/spend/budget in agent order with ordered failures, metric first-seen key order, sources, rejected count and global residual | Durable Object fetch/json I/O and catch fallbacks, bounded async fan-out scheduling, tenancy enumeration/dedupe, `AlertSourceLimitError` construction, `Error` message coercion, native property-access TypeError mapping and orchestration |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
@@ -499,6 +502,7 @@ transports. Relative to the open tickets:
   runner, turn-native-check, native-check registration/maintenance/revoke/passive-route,
   webhook delivery/settings, Slack adapter,
   workspace team directory/membership/invite/join/role/route/index decisions,
+  alert source fan-out cap/concurrency/validation/legacy/aggregate decisions,
   conversation readiness, control-plane and conversation-automation decisions
   now run in Blood alongside accounting and reservations; `recovery-actions`
   is already covered by `recovery_actions.blood`. The next high-value
@@ -3616,3 +3620,57 @@ identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
 `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.
+
+### Wave added on 2026-12-25 (alert source-aggregation decisions)
+
+A 40-scenario differential run compared the archived `git archive HEAD`
+`src/alert-aggregation.ts` (imports rewritten to this checkout's modules) with
+the Blood-backed wrapper in the same Bun process using mocked Settings handles,
+list/agent seams and fixed JSON payloads. Returned AlertSources metrics/spend/
+budget totals, source/failure/residual arrays, error names/messages from
+`AlertSourceLimitError`, concurrency peaks, constants and rejection outcomes
+matched exactly (0 diffs) across strict sums/duplicates/rejected rows,
+missing/null/primitive payloads, negative/non-number metrics and amounts, error
+precedence, null payload property-access TypeErrors, non-OK/invalid-JSON/fetch
+failures, list failures, 100/101-agent cap boundary, concurrency 0/negative/
+fractional/2 clamping, legacy defaults/raw negatives/invalid-JSON catches/non-OK
+parses/property-access throws and class message counts. The differential found
+one exactness issue, fixed before the final run: Blood-requested payload
+property-access throw targets had to evaluate the original expressions
+(`metrics.metrics`, `usage.costUSD`, `settings.dailyBudgetUSD`,
+`metricsBody.metrics`, etc.) to preserve the engine TypeError message.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `alertSourceValues` (valid) | 4.506 us | `alertSourceValues` (invalid) | 2.282 us |
+| `alertSourceAggregate` (2 reads) | 10.100 us | `alertSourceLimit` (101) | 0.894 us |
+| `alertSourceConcurrency` (2.9) | 0.730 us | `alertSourceLegacySources` (global) | 6.031 us |
+
+Source caps, concurrency clamping, fan-out limit/response error texts, metrics
+and amount validation with precedence, legacy projection/fallback, strict read
+aggregation/order/residual and all nullish/error decisions now run in
+`alert_aggregation.blood`. TypeScript retains Settings DO fetch/json I/O,
+catch fallbacks, bounded async fan-out scheduling, tenancy enumeration,
+`AlertSourceLimitError`/Error construction and throw mapping, and orchestration.
+Reused instead of duplicating: `alerts.blood` `format_number`, `abi.blood`
+JSON/UTF helpers and `conversation_admissions.blood` ordered-object helpers.
+The module adds no top-level wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 17,267,229 bytes
+(sha256 `1f755947492aa71cc52500297bedea7b9fcd7718bfbe1aadf21ff06e2ca1821c`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,357 tests (8 new in
+`alert_aggregation_tests.blood`); targeted `bun test
+tests/alerts.test.ts tests/blood-backend.test.ts` passed 16 tests / 2 files;
+targeted worker suites `test/alert-aggregation.test.ts` and
+`test/scheduled-alerts.test.ts` passed 18 tests / 2 files; `bun test tests`
+passed 1,426 tests / 189 files; `bun run typecheck`, `bun run check:quality`
+(tenancy 507 files / 17 allowlisted legacy sites / 0 violations; lint ratchet
+741 existing identities, no new debt; strict types 165 existing diagnostics, no
+new debt; DRY 43/355 at 40 tokens and 29/262 at 50 tokens; telemetry; file size
+4 existing no growth) and `bun run check:config` exited 0; `bun run build:ui &&
+bun run check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was
+left to parent integration.

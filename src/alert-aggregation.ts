@@ -17,14 +17,14 @@ import {
   type TenancyDatabase,
 } from "./tenancy"
 import { agentSettingsName, conversationSettings, type SettingsEnv, type SettingsHandle } from "./vault"
+import { backend } from "./blood/backend"
+
+const ALERT_AGGREGATION = backend.alertAggregationConstants()
 
 /** Above this many agents the fan-out refuses to run instead of truncating. */
-export const ALERT_SOURCE_LIMIT = 100
+export const ALERT_SOURCE_LIMIT = ALERT_AGGREGATION.sourceLimit
 /** Agent reads in flight at once; each agent costs three Settings requests. */
-export const ALERT_SOURCE_CONCURRENCY = 8
-
-/** The pre-tenant Settings DO. vault.ts owns the same name privately. */
-const LEGACY_SETTINGS_NAME = "global"
+export const ALERT_SOURCE_CONCURRENCY = ALERT_AGGREGATION.sourceConcurrency
 
 export interface AlertSourceEnv extends SettingsEnv {
   TENANCY?: TenancyDatabase
@@ -75,7 +75,7 @@ export interface AlertSources {
 /** The registry is larger than the reviewed fan-out cap; refuse, don't truncate. */
 export class AlertSourceLimitError extends Error {
   constructor(readonly agentCount: number) {
-    super(`alert fan-out is capped at ${ALERT_SOURCE_LIMIT} agents; ${agentCount} are registered`)
+    super(backend.alertSourceLimitMessage({ agentCount }).error)
     this.name = "AlertSourceLimitError"
   }
 }
@@ -95,34 +95,16 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined
-}
-
-function amount(value: unknown, field: string): number {
-  if (value === undefined || value === null) return 0
-  const parsed = finiteNumber(value)
-  if (parsed === undefined || parsed < 0) throw new Error(`${field} is not a finite nonnegative number`)
-  return parsed
-}
-
-function metricsRecord(value: unknown): Record<string, number> {
-  if (value === undefined) return {}
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("metrics payload is not an object")
-  const metrics: Record<string, number> = {}
-  for (const [name, counter] of Object.entries(value)) {
-    const parsed = finiteNumber(counter)
-    if (parsed === undefined || parsed < 0) {
-      throw new Error(`metric ${name} is not a finite nonnegative number`)
-    }
-    metrics[name] = parsed
-  }
-  return metrics
+/** Unreachable after a Blood-requested payload property read throws. */
+function afterPayloadAccess(value: unknown): never {
+  throw new Error(`payload property access did not throw: ${String(value)}`)
 }
 
 async function settingsJson<T>(handle: SettingsHandle, path: string): Promise<T> {
   const response = await handle.fetch(`https://settings${path}`)
-  if (!response.ok) throw new Error(`${path} responded ${response.status}`)
+  if (!response.ok) {
+    throw new Error(backend.alertSourceResponseError({ path, status: response.status }).error)
+  }
   return await response.json() as T
 }
 
@@ -133,11 +115,15 @@ async function readSource(handle: SettingsHandle): Promise<SourceValues> {
     settingsJson<{ costUSD?: unknown }>(handle, "/usage/today"),
     settingsJson<{ dailyBudgetUSD?: unknown }>(handle, "/get"),
   ])
-  return {
-    metrics: metricsRecord(metrics.metrics),
-    spendUSD: amount(usage.costUSD, "costUSD"),
-    budgetUSD: amount(settings.dailyBudgetUSD, "dailyBudgetUSD"),
+  const plan = backend.alertSourceValues({ metrics, usage, settings })
+  if (!plan.ok) {
+    const target = plan.throwTarget
+    if (target === "metrics") return afterPayloadAccess(metrics.metrics)
+    if (target === "usage") return afterPayloadAccess(usage.costUSD)
+    if (target === "settings") return afterPayloadAccess(settings.dailyBudgetUSD)
+    throw new Error(plan.error)
   }
+  return { metrics: plan.metrics, spendUSD: plan.spendUSD, budgetUSD: plan.budgetUSD }
 }
 
 /** Run `work` over `items` with at most `limit` in flight, preserving order. */
@@ -169,14 +155,26 @@ async function collectLegacy(env: AlertSourceEnv): Promise<AlertSources> {
     usageRes.json<{ costUSD?: number }>().catch(() => ({ costUSD: 0 })),
     settingsRes.json<{ dailyBudgetUSD?: number }>().catch(() => ({ dailyBudgetUSD: 0 })),
   ])
+  const plan = backend.alertSourceLegacySources({
+    metrics: metricsBody,
+    usage: usageBody,
+    settings: settingsBody,
+  })
+  if (!plan.ok) {
+    const target = plan.throwTarget
+    if (target === "metrics") return afterPayloadAccess(metricsBody.metrics)
+    if (target === "usage") return afterPayloadAccess(usageBody.costUSD)
+    if (target === "settings") return afterPayloadAccess(settingsBody.dailyBudgetUSD)
+    throw new Error(plan.error)
+  }
   return {
-    metrics: metricsBody.metrics ?? {},
-    spendUSD: usageBody.costUSD ?? 0,
-    budgetUSD: settingsBody.dailyBudgetUSD ?? 0,
-    sources: [LEGACY_SETTINGS_NAME],
-    failures: [],
-    rejectedAgents: 0,
-    residual: [],
+    metrics: plan.metrics,
+    spendUSD: plan.spendUSD,
+    budgetUSD: plan.budgetUSD,
+    sources: plan.sources,
+    failures: plan.failures,
+    rejectedAgents: plan.rejectedAgents,
+    residual: plan.residual,
   }
 }
 
@@ -186,9 +184,9 @@ async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): P
   const selected = selectAgents(enumerated.agents)
   const rejectedAgents = enumerated.rejected + selected.rejected
   const agents = selected.agents
-  if (agents.length > ALERT_SOURCE_LIMIT) throw new AlertSourceLimitError(agents.length)
+  if (!backend.alertSourceLimit({ agentCount: agents.length }).ok) throw new AlertSourceLimitError(agents.length)
   const settingsFor = deps.settings ?? ((agent: AgentRef) => env.SETTINGS.getByName(agentSettingsName(agent)))
-  const concurrency = Math.max(1, Math.floor(deps.concurrency ?? ALERT_SOURCE_CONCURRENCY))
+  const concurrency = backend.alertSourceConcurrency({ concurrency: deps.concurrency }).value
   const reads = await mapLimited<AgentRef, AgentRead>(agents, concurrency, async (agent) => {
     const settings = agentSettingsName(agent)
     try {
@@ -197,24 +195,15 @@ async function collectAgents(env: AlertSourceEnv, deps: AlertAggregationDeps): P
       return { agent, settings, error: errorText(error) }
     }
   })
-  const metrics: Record<string, number> = {}
-  const sources: string[] = []
-  const failures: AlertSourceFailure[] = []
-  let spendUSD = 0
-  let budgetUSD = 0
-  for (const read of reads) {
-    if ("error" in read) {
-      failures.push({ agent: read.agent, settings: read.settings, error: read.error })
-      continue
-    }
-    for (const [name, value] of Object.entries(read.values.metrics)) metrics[name] = (metrics[name] ?? 0) + value
-    spendUSD += read.values.spendUSD
-    budgetUSD += read.values.budgetUSD
-    sources.push(read.settings)
-  }
+  const sources = backend.alertSourceAggregate({ reads, rejectedAgents })
   return {
-    metrics, spendUSD, budgetUSD, sources, failures,
-    rejectedAgents, residual: [LEGACY_SETTINGS_NAME],
+    metrics: sources.metrics,
+    spendUSD: sources.spendUSD,
+    budgetUSD: sources.budgetUSD,
+    sources: sources.sources,
+    failures: sources.failures,
+    rejectedAgents: sources.rejectedAgents,
+    residual: sources.residual,
   }
 }
 
