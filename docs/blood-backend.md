@@ -43,6 +43,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-message-pipeline.ts` | Wasm export signatures for message-pipeline decision methods |
 | `src/blood/api-checkpoints.ts` | Checkpoint prefix/part-key/request plans, quiescence/crypto/decrypt gates, latest manifest/recorded/legacy selection and missing-error plans, split manifest/object/stream validation, prune plans, upload mode/metadata/head gates, require-part/legacy/state/workspace response gates, publication manifest/patch, retry/capture effect plans and telemetry/timing decision methods |
 | `src/blood/api-source-checkpoint.ts` | Source-checkpoint path/route/request plans, matching-source/status projections, capture/download/verification gates, failure classification and download error/header decision methods |
+| `src/blood/api-workspace-source-checkpoint.ts` | Source-recovery constants/label tables, restore-failure record parse/build/detail/display, restore-result proof validation, short-commit and checkpoint-failure display decision methods |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
@@ -54,6 +55,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
 | `src/blood/api-reconciliation.ts` | Operator-reconciliation live/build/authority/review gates, observed-actual selection, draft base/body, same-review, apply/retirement/ack/clear plan and reply decision methods |
 | `src/blood/wasm-reconciliation.ts` | Wasm export signatures for operator-reconciliation decision methods |
+| `src/blood/wasm-workspace-source-checkpoint.ts` | Wasm export signatures for source-recovery and checkpoint-display decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
@@ -250,6 +252,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/source-checkpoint.ts` | `source_checkpoint.blood` (reusing `workspace_patch.blood` and `checkpoints.blood`) | constants/path/route/request plans (method/allow precedence, capture request URL/body/header/timeout/redirect and response 413/504/non-OK precedence), matching-source binding/base equality and public receipt projection preserving key order, status field order (workspace checkpoint time, strict pending, activity-after-capture turns, failure/restore nullish projections), `checkpointFailure` size-limit-over-timeout classification, key/presence/metadata/length/digest verification gates with error-code precedence, publish base/binding/patch-key/source-record/patch plans, download plan/recheck/header/error mapping (404/409/503 and corrupt/missing/unavailable precedence) | store/R2/container I/O, streams/timers, archive crypto/keys, SHA-256 hashing, clocks (`Date.now`), restore-record parsing in `workspace-source-checkpoint.ts`, error classes/throws and orchestration |
 | `src/conversation/reconciliation.ts` | `reconciliation.blood` (reusing `recovery.blood`, `operator_reconciliation.blood`, `messages.blood`, `usage.blood`, `workspace_profile.blood` and `slack_forms.blood` helpers) | live/build/authority/review gates (ledger hold ownership, central snapshot/basis/current-budget validation, observed blockers, existing receipt, recovery classification), observed-actual message/baseline/settlement/fence/blocker ordering and evidence reference, draft-base field order/accounting projection/summary formatting, draft body/same-review comparison, apply entry/owner/digest/existing-receipt/retirement/ack/clear plans and marker/reply shape | storage/DO reads and writes, recovery/usage locks, settings/control HTTP fetch, runtime quiescence orchestration, WebCrypto SHA-256 digests, RPC/container calls, error catches and `Response` construction |
 | `src/conversation/images.ts` | `images.blood` (reusing `turns.blood`, `workspace_profile.blood`, `workspace_repository.blood`, `job_state.blood`, `tenancy.blood`, `operator_reconciliation.blood` and `abi.blood` helpers) | container instance profile defaults/standard/custom/unsupported, image settings projection, evented-canary trim/key match and fresh-routing flag, start image selection/error precedence and start option plan (profile/startup env field order), snapshot skip/broker-resume gates, fresh list-entry/fetched/state validation (allowed fields, turn freshness, benign Slack history, pending repository, admission/seen/pending/queue/slack/slackEngaged/transport/announcedForms rules), canary list-entry/fetched/state validation with error precedence, prepare stored/select/fresh-result and load-variant binding plans, snapshot clear/capture projections | storage/DO reads and writes, runtime image binding and container start/snapshot calls, telemetry/clock emission, error throws and orchestration |
+| `src/workspace-source-checkpoint.ts` | `workspace_source_checkpoint.blood` (reusing `workspace_patch.blood` limits, `slack_forms.blood` JS number formatting and `abi.blood` JSON helpers) | path/version/label tables (restore reasons, next steps, bounded cause codes, checkpoint route errors, checkpoint phases/reasons), legacy enum parsing and versioned restore-failure record validation (schemaVersion/reason/at safe-integer, HTTP 100–599 or cause vocabulary, case-insensitive 40/64-hex commits, detail key order), short-commit display, failure detail precedence (HTTP/status/cause label, head_mismatch expected/actual commits and equal-short-commit suffix), message/display field order and optional fields, restore-result proof validation (status/reason gates, non-negative safe-integer counts, reconciled/skipped stray-field checks, base/head/code validation and exact error), checkpoint-failure label/display maps with undefined preservation | WebCrypto SHA-256 hashing, clocks (`Date.now`), `Error` construction/throw mapping, JS prototype edge compatibility for non-object failure values and orchestration |
 
 ## What remains in TypeScript
 
@@ -364,9 +367,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+- `bun run build:blood` — `built 11280841 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d785d9052eee5219afb504c4acc8fa145569bdac4de04a042d42aedb6a9ec070)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=874 executed=19 passed=874 failed=0 skipped=0 refused=0 cached=855` (exit 0)
+- `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 99.26 s (exit 0)
+- targeted worker suites (`bunx vitest run test/workspace-repository.test.ts test/checkpoint-manager.test.ts`) — 2 files / 22 tests passed in 10.96 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types with no new debt, DRY unchanged at 44/362 at the 40-token threshold and 29/263 at 50 tokens, telemetry, file size)
+- `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
+- `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: <!-- totals updated after integrated build -->
+Blood backend totals: 139 domain modules, 235 `.blood` sources, 95 `*_tests.blood` suites,
+1236 `@export` wrappers, 874 Blood tests and 104,198 lines of Blood.
 
 ## Performance
 ## Performance
@@ -1971,9 +1983,10 @@ scalar decisions; status/matching projections scan a full state object).
 Source-checkpoint request/route, capture response, verification, publish and
 download policies now live in `source_checkpoint.blood`; patch limits and filenames
 reuse `workspace_patch.blood`, archive metadata reuses `checkpoints.blood`,
-`parseSourceRestoreFailure` remains the `workspace-source-checkpoint.ts` seam, and
-store/R2/container I/O, streams/timers, archive crypto/keys, SHA-256 hashing,
-clocks (`Date.now`), error classes/throws and orchestration stay in TypeScript.
+`parseSourceRestoreFailure` now lives in `workspace_source_checkpoint.blood` (see
+the later workspace source-checkpoint wave), and store/R2/container I/O,
+streams/timers, archive crypto/keys, SHA-256 hashing, clocks (`Date.now`),
+error classes/throws and orchestration stay in TypeScript.
 
 ### Wave added on 2026-12-24 (Slack adapter decisions)
 
@@ -2322,10 +2335,68 @@ event/field mapping and saved-hook projection), alongside
 `src/workspace-source-checkpoint.ts`, `src/conversation/readiness.ts` and the
 remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (workspace source-checkpoint decisions)
+
+A 514-check differential run compared the archived `git archive HEAD`
+`src/workspace-source-checkpoint.ts` (only its `./workspace-patch` value import
+replaced with the same literal patch limits) with the Blood-backed wrapper in the
+same Bun process. JSON-serialized output, deep equality and thrown error
+names/messages matched exactly (0 diffs) across every exported constant and
+function: legacy bare-reason compatibility, bounded restore-failure record
+parsing/validation and key order, case-insensitive 40/64-hex commit checks,
+short-commit display, failure detail precedence (HTTP/status/cause label and
+`head_mismatch` expected/actual/equal-prefix behavior), message/display field and
+optional-key order, restore-result proof validation (status/reason gates, counts
+safe-integer bounds, stray-field rejection, base/head/code checks and exact error),
+checkpoint-failure label maps with explicit undefined preservation, SHA-256
+parity and out-of-contract lexical non-object failure values. Two differences
+found during the differential were fixed: own undefined detail keys are preserved
+with the shared explicit undefined marker, and truthy string/array failure values
+keep the original String/Array.prototype `at` result in the TypeScript wrapper.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceSourceCheckpointConstants` | 7.536 us | `isSourceRestoreFailure` | 0.214 us |
+| `isSourceCheckpointError` | 0.276 us | `sourceCheckpointErrorLabel` | 0.470 us |
+| `workspaceSourceCheckpointFailureRecord` | 2.803 us | `parseSourceRestoreFailure` | 2.765 us |
+| `shortCommit` | 0.476 us | `sourceRestoreFailureDetail` | 1.709 us |
+| `sourceRestoreFailureMessage` | 2.312 us | `sourceRestoreFailureDisplay` | 3.290 us |
+| `parseSourceRestore` | 3.384 us | `checkpointFailureDisplay` | 1.530 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`, interleaved median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `isSourceRestoreFailure` | 0.012 us | 0.230 us | 19.27x |
+| `isSourceCheckpointError` | 0.007 us | 0.256 us | 38.47x |
+| `sourceCheckpointErrorLabel` | 0.009 us | 0.491 us | 57.48x |
+| `sourceRestoreFailureRecord` | 0.060 us | 2.456 us | 40.93x |
+| `parseSourceRestoreFailure` | 0.233 us | 2.478 us | 10.66x |
+| `shortCommit` | 0.051 us | 0.816 us | 15.85x |
+| `sourceRestoreFailureDetail` | 0.107 us | 1.738 us | 16.30x |
+| `sourceRestoreFailureMessage` | 0.311 us | 2.373 us | 7.63x |
+| `sourceRestoreFailureDisplay` | 0.503 us | 3.074 us | 6.11x |
+| `parseSourceRestore` | 0.291 us | 3.289 us | 11.32x |
+| `checkpointFailureDisplay` | 0.015 us | 1.346 us | 87.55x |
+
+Restore-failure record validation/legacy parsing, label tables, short-commit/
+detail/message/display projection, restore-result proof validation and
+checkpoint-failure display now run in `workspace_source_checkpoint.blood`;
+`sourceCheckpointSHA256` (WebCrypto), `Date.now` defaults, `Error` throw mapping
+and the non-object `checkpointFailureDisplay` prototype edge stay in TypeScript.
+Patch limits reuse `workspace_patch.blood`, JS number formatting reuses
+`slack_forms.blood` and JSON helpers reuse `abi.blood` instead of duplicating
+them. The next single-file candidate is `src/conversation/webhook-settings.ts`
+(owner/hook validation, event/field mapping and saved-hook projection),
+alongside `src/conversation/reconciliation.ts`.
+
 ### Startup and footprint
 
 <!-- startup/footprint updated after integrated build -->
-The committed wasm is 11,569,648 bytes (sha256 654ef271384b2428b1fb1ed3eb9996c3c2061d0a68d50c9ec259b008902e22ac), a zero-import cdylib still loaded by one top-level instantiate; this wave adds 22 exports, 1,090 lines of `images.blood` and a 433-line, 9-test Blood suite (+88,789 bytes over 11,480,859) without changing the loader or scratch-buffer ABI.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
