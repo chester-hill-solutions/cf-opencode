@@ -209,6 +209,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-conversation-telemetry.ts` | Conversation lifecycle spans and trace IDs (Wasm signatures) |
 | `src/blood/api-slack-ingress.ts` | Slack ingress gates, event routing and acknowledgement plans (typed portal) |
 | `src/blood/wasm-slack-ingress.ts` | Slack ingress gates, event routing and acknowledgement plans (Wasm signatures) |
+| `src/blood/api-automation-webhook-route.ts` | Automation webhook scope, forwarding and response plans (typed portal) |
+| `src/blood/wasm-automation-webhook-route.ts` | Automation webhook scope, forwarding and response plans (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -463,6 +465,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-team-store.ts` | `workspace_team_store.blood` | Team directory, invitation and membership plans | Transactions and storage |
 | `src/slack-ingress.ts` | `slack_ingress.blood` | Signature gates, event routing, tenancy and acknowledgement | Signature verification, registration and HTTP I/O |
 | `src/conversation/workspace-review-selection.ts` | `workspace_review.blood` | Revision query validation, bound receipt selection and head matching | URLSearchParams reads and native errors |
+| `src/automation-webhook-route.ts` | `automation_webhook_route.blood` | Scope, proofs, forwarding and response plans | WebCrypto, settings and HTTP I/O |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -5203,3 +5206,37 @@ All 141 comparisons matched the previous selection helper, including duplicate
 query parameters, malformed receipts and stale heads. A warmed Bun benchmark
 of a valid query, receipt and head together measured 10.18 µs before and
 31.26 µs after (median of seven rounds of 2,000 iterations).
+
+### Automation webhook route
+
+`automation_webhook_route.blood` supplies route constants, HMAC domain messages,
+credential paths, lowercase token decoding, proof and scope validation, ingress
+and settings decisions, ordered forwarding plans and error responses. It reuses
+the tenancy parser and prefix, `is_conversation_key`, `safe_decode_text`,
+`parse_digits_number`, `hex_value_lower`, ordered JSON helpers, automation paths
+and webhook skew and error constants. The public TypeScript exports are unchanged.
+The route reads constants once at module initialization. The host handles
+Request/Response, bindings, clock, bounded streams, codecs, WebCrypto, randomness,
+and conversation stub I/O. Only presence and encoded length cross the boundary
+for the master key. The host fills the reserved first payload field after
+verification, avoiding a second JSON round trip for up to 64 KiB of signed text.
+Settings JSON stays in the host; its truthiness is the only fact the plan needs.
+
+A temporary Bun harness compared `git show 43acb69f:src/automation-webhook-route.ts`
+with the migrated route: 408 comparisons matched, including status, response
+headers and text, request body consumption, stub calls and serialized field order.
+Cases included both credential issuers, scope and method precedence, query and
+media types, skew and delivery boundaries, invalid UTF-8, BOMs, size limits,
+opaque settings and forwarding failures. Local Bun 1.4.4 median microseconds per
+request (HEAD → Blood, two warm-ups then seven alternating batches, stubbed DO):
+GET rejection 1.2 → 3.7, settings GET 3.3 → 5.3 (1,000 each), signed `{}` 151.9
+→ 155.0 (200), signed 64 KiB 187.7 → 203.6 (100). These include Request creation
+and response consumption; they exclude network and real DO latency.
+
+`bun run build:blood`: 17,519,438 bytes, zero imports, SHA-256
+`12f090a7c6ab4f5bd0e20cccb4bdaedee522f3de9ebb01fe2585b9dc796f2d60`.
+`check:blood` passed with zero lint findings; `test:blood` passed 1,397 tests
+(10 new). Targeted Bun tests (automation webhook route, automation delivery,
+GitHub review webhook and Blood backend) passed 21 tests; the automation webhook
+Workers suite passed 12, including its simulated receipt failure. Typecheck passed.
+`bun run check:quality` passed without baseline changes.
