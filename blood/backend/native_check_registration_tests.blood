@@ -1,0 +1,238 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/native_check_registration.blood.
+
+priv fn ncrt_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "register" { ncr_register_plan_abi(data, mut out) }
+    else if kind == "maintenancePlan" { ncr_maintenance_plan_abi(data, mut out) }
+    else if kind == "maintenanceStep" { ncr_maintenance_step_abi(data, mut out) }
+    else if kind == "connect" { ncr_connect_plan_abi(data, mut out) }
+    else if kind == "revokeGate" { ncr_revoke_gate_abi(data, mut out) }
+    else if kind == "revokePlan" { ncr_revoke_plan_abi(data, mut out) }
+    else if kind == "revokeResult" { ncr_revoke_result_abi(data, mut out) }
+    else if kind == "route" { ncr_route_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn ncrt_tiny(kind: str, input: str) -> i32 {
+    let out: [u8; 1] = [0; 1]
+    let data = std.bytes.of_str(input)
+    if kind == "register" { ncr_register_plan_abi(data, mut out) }
+    else if kind == "maintenancePlan" { ncr_maintenance_plan_abi(data, mut out) }
+    else if kind == "maintenanceStep" { ncr_maintenance_step_abi(data, mut out) }
+    else if kind == "connect" { ncr_connect_plan_abi(data, mut out) }
+    else if kind == "revokeGate" { ncr_revoke_gate_abi(data, mut out) }
+    else if kind == "revokePlan" { ncr_revoke_plan_abi(data, mut out) }
+    else if kind == "revokeResult" { ncr_revoke_result_abi(data, mut out) }
+    else if kind == "route" { ncr_route_abi(data, mut out) }
+    else { -99 }
+}
+
+test "native check registration plan gates grant creation on embedded source" {
+    assert ncrt_out("register", r#"{"hasSource":false,"hasWriter":false}"#) ==
+        r#"{"action":"skip","writeAvailable":false}"#
+    assert ncrt_out("register", r#"{"hasSource":false,"hasWriter":true}"#) ==
+        r#"{"action":"skip","writeAvailable":false}"#
+    assert ncrt_out("register", r#"{"hasSource":true,"hasWriter":false}"#) ==
+        r#"{"action":"register","writeAvailable":false}"#
+    assert ncrt_out("register", r#"{"hasSource":true,"hasWriter":true}"#) ==
+        r#"{"action":"register","writeAvailable":true}"#
+    assert ncrt_out("register", "{}") == r#"{"action":"skip","writeAvailable":false}"#
+    for bad in ["{", "", "[]", "null", r#"{"hasSource":"true"}"#] {
+        assert ncrt_out("register", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check maintenance plan and step preserve short-circuit order" {
+    assert ncrt_out("maintenancePlan", r#"{"active":true}"#) ==
+        r#"{"action":"result","value":true,"order":[]}"#
+    assert ncrt_out("maintenancePlan", r#"{"active":false}"#) ==
+        r#"{"action":"probe","value":false,"order":["upgrade","workspace","provider_repair"]}"#
+    assert ncrt_out("maintenancePlan", "{}") ==
+        r#"{"action":"probe","value":false,"order":["upgrade","workspace","provider_repair"]}"#
+
+    assert ncrt_out("maintenanceStep", r#"{"probe":"upgrade","pending":true}"#) ==
+        r#"{"action":"result","value":true}"#
+    assert ncrt_out("maintenanceStep", r#"{"probe":"upgrade","pending":false}"#) ==
+        r#"{"action":"continue","value":false}"#
+    assert ncrt_out("maintenanceStep", r#"{"probe":"workspace","pending":true}"#) ==
+        r#"{"action":"result","value":true}"#
+    assert ncrt_out("maintenanceStep", r#"{"probe":"workspace","pending":false}"#) ==
+        r#"{"action":"continue","value":false}"#
+    // The final provider-repair probe resolves false instead of continuing.
+    assert ncrt_out("maintenanceStep", r#"{"probe":"provider_repair","pending":false}"#) ==
+        r#"{"action":"result","value":false}"#
+    assert ncrt_out("maintenanceStep", r#"{"probe":"provider_repair","pending":true}"#) ==
+        r#"{"action":"result","value":true}"#
+    assert ncrt_out("maintenanceStep", r#"{"probe":"other","pending":false}"#) == "REFUSED:-2"
+    assert ncrt_out("maintenanceStep", r#"{"probe":"upgrade"}"#) ==
+        r#"{"action":"continue","value":false}"#
+    for bad in ["{", "", "[]", "null"] {
+        assert ncrt_out("maintenancePlan", bad) == "REFUSED:-2"
+        assert ncrt_out("maintenanceStep", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check connect plan orders checks before writer and requires host and grants" {
+    assert ncrt_out("connect", r#"{"hasHost":false,"hasGrants":true,"hasWriter":true}"#) ==
+        r#"{"effects":[]}"#
+    assert ncrt_out("connect", r#"{"hasHost":true,"hasGrants":false,"hasWriter":true}"#) ==
+        r#"{"effects":[]}"#
+    assert ncrt_out("connect", r#"{"hasHost":true,"hasGrants":true,"hasWriter":false}"#) ==
+        r#"{"effects":[{"kind":"checks"}]}"#
+    assert ncrt_out("connect", r#"{"hasHost":true,"hasGrants":true,"hasWriter":true}"#) ==
+        r#"{"effects":[{"kind":"checks"},{"kind":"writer"}]}"#
+    assert ncrt_out("connect", "{}") == r#"{"effects":[]}"#
+    for bad in ["{", "", "[]", "null"] {
+        assert ncrt_out("connect", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check revoke gate reports unavailable with exact 409 plan" {
+    assert ncrt_out("revokeGate", r#"{"available":false}"#) ==
+        r#"{"action":"reply","status":409.0,"body":{"error":"native check grants are unavailable"}}"#
+    assert ncrt_out("revokeGate", "{}") ==
+        r#"{"action":"reply","status":409.0,"body":{"error":"native check grants are unavailable"}}"#
+    assert ncrt_out("revokeGate", r#"{"available":true}"#) ==
+        r#"{"action":"read","status":0.0,"body":{"error":""}}"#
+    for bad in ["{", "", "[]", "null", r#"{"available":"yes"}"#] {
+        assert ncrt_out("revokeGate", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check revoke body validation accepts only one string turnID key" {
+    let invalid = r#"{"action":"reply","status":400.0,"body":{"error":"turnID is required"},"turnID":""}"#
+    assert ncrt_out("revokePlan", r#"{"body":{"turnID":"turn_1"}}"#) ==
+        r#"{"action":"revoke","status":0.0,"body":{"error":""},"turnID":"turn_1"}"#
+    assert ncrt_out("revokePlan", r#"{"body":{"turnID":""}}"#) ==
+        r#"{"action":"revoke","status":0.0,"body":{"error":""},"turnID":""}"#
+    // JavaScript Object.keys counts unique keys and JSON.parse keeps the last value.
+    assert ncrt_out("revokePlan", r#"{"body":{"turnID":"first","turnID":"last"}}"#) ==
+        r#"{"action":"revoke","status":0.0,"body":{"error":""},"turnID":"last"}"#
+    assert ncrt_out("revokePlan", r#"{"body":{"turnID":"first","turnID":5}}"#) == invalid
+
+    let special = "a\"b\\c\n😀"
+    let input = "{\"body\":{\"turnID\":${std.json.encode<str>(special)}}}"
+    assert ncrt_out("revokePlan", input) ==
+        "{\"action\":\"revoke\",\"status\":0.0,\"body\":{\"error\":\"\"},\"turnID\":${std.json.encode<str>(special)}}"
+
+    for bad in [
+        "{}",
+        r#"{"body":null}"#,
+        r#"{"body":false}"#,
+        r#"{"body":0}"#,
+        r#"{"body":""}"#,
+        r#"{"body":"x"}"#,
+        r#"{"body":true}"#,
+        r#"{"body":5}"#,
+        r#"{"body":[]}"#,
+        r#"{"body":["turnID"]}"#,
+        r#"{"body":{}}"#,
+        r#"{"body":{"other":"turn_1"}}"#,
+        r#"{"body":{"turnID":"turn_1","extra":true}}"#,
+        r#"{"body":{"turnID":5}}"#,
+        r#"{"body":{"turnID":null}}"#,
+        r#"{"body":{"turnID":["turn_1"]}}"#,
+    ] {
+        assert ncrt_out("revokePlan", bad) == invalid
+    }
+    for bad in ["{", "", "[]", "null"] {
+        assert ncrt_out("revokePlan", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check revoke result maps revoked boolean to status and body" {
+    assert ncrt_out("revokeResult", r#"{"revoked":true}"#) ==
+        r#"{"status":200.0,"body":{"revoked":true}}"#
+    assert ncrt_out("revokeResult", r#"{"revoked":false}"#) ==
+        r#"{"status":404.0,"body":{"revoked":false}}"#
+    assert ncrt_out("revokeResult", "{}") ==
+        r#"{"status":404.0,"body":{"revoked":false}}"#
+    for bad in ["{", "", "[]", "null", r#"{"revoked":"true"}"#] {
+        assert ncrt_out("revokeResult", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check passive route follows exact path, method and branch precedence" {
+    assert ncrt_out("route", r#"{"path":"/native-check/grant/revoke","method":"POST"}"#) ==
+        r#"{"action":"revoke"}"#
+    for method in ["GET", "PUT", "DELETE", "post"] {
+        assert ncrt_out("route", "{\"path\":\"/native-check/grant/revoke\",\"method\":\"${method}\"}") ==
+            r#"{"action":"none"}"#
+    }
+    // Project setup and offline setup branches match before the collector prefix.
+    for method in ["GET", "POST"] {
+        assert ncrt_out("route", "{\"path\":\"/workspace/checks/project-setup\",\"method\":\"${method}\"}") ==
+            r#"{"action":"project_setup_intent"}"#
+        assert ncrt_out("route", "{\"path\":\"/workspace/check-collector/project-setup-receipts\",\"method\":\"${method}\"}") ==
+            r#"{"action":"project_setup_report"}"#
+        assert ncrt_out("route", "{\"path\":\"/workspace/check-collector/offline-setup-receipts\",\"method\":\"${method}\"}") ==
+            r#"{"action":"offline_setup_report"}"#
+    }
+    for path in [
+        "/workspace/check-collector",
+        "/workspace/check-collector/",
+        "/workspace/check-collector/claim",
+        "/workspace/check-collector/attempts/x/source",
+    ] {
+        assert ncrt_out("route", "{\"path\":\"${path}\",\"method\":\"GET\"}") ==
+            r#"{"action":"collector"}"#
+    }
+    for path in [
+        "/workspace/check-collectorx",
+        "/workspace/check-collector-other",
+        "/workspace/check-collector\\n",
+        "/workspace/check",
+        "/",
+        "",
+    ] {
+        assert ncrt_out("route", "{\"path\":\"${path}\",\"method\":\"GET\"}") ==
+            r#"{"action":"none"}"#
+    }
+    // POST restore is explicitly left to the active route; GET falls through to
+    // the workspace check route, which answers 405.
+    assert ncrt_out("route", r#"{"path":"/workspace/review/restore","method":"POST"}"#) ==
+        r#"{"action":"none"}"#
+    assert ncrt_out("route", r#"{"path":"/workspace/review/restore","method":"GET"}"#) ==
+        r#"{"action":"workspace_check"}"#
+    for path in [
+        "/workspace/review",
+        "/workspace/review/",
+        "/workspace/review/changes",
+        "/workspace/review/summary",
+        "/workspace/review/github-ci",
+        "/workspace/checks",
+        "/workspace/checks/",
+        "/workspace/checks/abc",
+        "/workspace/checks/project-setup-extra",
+    ] {
+        assert ncrt_out("route", "{\"path\":\"${path}\",\"method\":\"GET\"}") ==
+            r#"{"action":"workspace_check"}"#
+    }
+    for path in ["/workspace/reviewx", "/workspace/checksx", "/workspace/review-restore"] {
+        assert ncrt_out("route", "{\"path\":\"${path}\",\"method\":\"POST\"}") ==
+            r#"{"action":"none"}"#
+    }
+    // Any review-path suffix is still a workspace check route.
+    assert ncrt_out("route", r#"{"path":"/workspace/review/restorex","method":"POST"}"#) ==
+        r#"{"action":"workspace_check"}"#
+    assert ncrt_out("route", "{}") == r#"{"action":"none"}"#
+    for bad in ["{", "", "[]", "null", r#"{"path":5,"method":"GET"}"#] {
+        assert ncrt_out("route", bad) == "REFUSED:-2"
+    }
+}
+
+test "native check registration ABI refuses a too-small output buffer" {
+    assert ncrt_tiny("register", r#"{"hasSource":true,"hasWriter":true}"#) == -1
+    assert ncrt_tiny("maintenancePlan", r#"{"active":true}"#) == -1
+    assert ncrt_tiny("maintenanceStep", r#"{"probe":"upgrade","pending":true}"#) == -1
+    assert ncrt_tiny("connect", r#"{"hasHost":true,"hasGrants":true,"hasWriter":true}"#) == -1
+    assert ncrt_tiny("revokeGate", r#"{"available":false}"#) == -1
+    assert ncrt_tiny("revokePlan", r#"{"body":{"turnID":"turn_1"}}"#) == -1
+    assert ncrt_tiny("revokeResult", r#"{"revoked":true}"#) == -1
+    assert ncrt_tiny("route", r#"{"path":"/workspace/check-collector/claim","method":"GET"}"#) == -1
+}

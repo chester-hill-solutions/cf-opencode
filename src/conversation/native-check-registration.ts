@@ -4,13 +4,13 @@ import type { ConversationStore } from "../state"
 import { checkCollectorConfig } from "../workspace-check-collector"
 import type { ConversationWorkspaceCheckDispatcher } from "./workspace-check-dispatcher"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
-import { WORKSPACE_REVIEW_RESTORE_PATH } from "../workspace-review"
-import { WORKSPACE_PROJECT_SETUP_INTENT_PATH, WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH } from "../workspace-project-setup-report"
-import { isWorkspaceCheckPath, workspaceCheckRequest } from "./workspace-review"
+import { workspaceCheckRequest } from "./workspace-review"
 import type { EmbeddedSessionHost } from "./session-host"
 import { TurnNativeChecks } from "./turn-native-check"
 import { TurnNativeWriter } from "./turn-native-writer"
 import { OperatorNativeCheckGrants } from "./native-check-grants"
+import { backend } from "../blood/backend"
+import type { NativeCheckMaintenanceProbe } from "../blood/api-native-check-registration"
 
 export function createOperatorNativeCheckGrants(input: {
   embedded?: EmbeddedSessionHost
@@ -19,9 +19,11 @@ export function createOperatorNativeCheckGrants(input: {
   store: ConversationStore
   checks: ConversationWorkspaceChecks
 }): OperatorNativeCheckGrants | undefined {
-  const source = input.embedded?.nativeChecks?.source
-  if (!source) return undefined
-  const grants = new OperatorNativeCheckGrants({ ...input, source, writeAvailable: Boolean(input.embedded?.nativeChecks?.writer) })
+  const host = input.embedded?.nativeChecks
+  const source = host?.source
+  const plan = backend.nativeCheckRegistrationPlan({ hasSource: Boolean(source), hasWriter: Boolean(host?.writer) })
+  if (plan.action !== "register" || !source) return undefined
+  const grants = new OperatorNativeCheckGrants({ ...input, source, writeAvailable: plan.writeAvailable })
   grantAuthorities.set(input.store, grants)
   return grants
 }
@@ -34,7 +36,22 @@ export function operatorNativeCheckGrants(store: ConversationStore): OperatorNat
 
 export async function nativeCheckMaintenance(active: boolean, pendingUpgrade: () => Promise<boolean>,
   pendingWorkspace: () => Promise<boolean>, pendingProviderRepair: () => Promise<boolean>): Promise<boolean> {
-  return active || await pendingUpgrade() || await pendingWorkspace() || pendingProviderRepair()
+  const plan = backend.nativeCheckMaintenancePlan({ active })
+  if (plan.action === "result") return plan.value
+  return runNativeCheckMaintenanceProbes(plan.order, 0, {
+    upgrade: pendingUpgrade,
+    workspace: pendingWorkspace,
+    provider_repair: pendingProviderRepair,
+  })
+}
+
+async function runNativeCheckMaintenanceProbes(order: NativeCheckMaintenanceProbe[], index: number,
+  probes: Record<NativeCheckMaintenanceProbe, () => Promise<boolean>>): Promise<boolean> {
+  const probe = order[index]
+  if (!probe) return false
+  const step = backend.nativeCheckMaintenanceStep({ probe, pending: Boolean(await probes[probe]()) })
+  if (step.action === "result") return step.value
+  return runNativeCheckMaintenanceProbes(order, index + 1, probes)
 }
 
 export function connectOperatorNativeChecks(input: {
@@ -50,26 +67,32 @@ export function connectOperatorNativeChecks(input: {
 }): void {
   const host = input.embedded?.nativeChecks
   const grants = input.grants
+  const plan = backend.nativeCheckConnectPlan({
+    hasHost: Boolean(host), hasGrants: Boolean(grants), hasWriter: Boolean(host?.writer),
+  })
   if (!host || !grants) return
-  host.connect(new TurnNativeChecks({ store: input.store, checks: input.checks, dispatcher: input.dispatcher,
-    host, config: () => checkCollectorConfig(input.env), admission: input.admission, grants }))
-  if (host.writer) {
-    host.writer.connect(new TurnNativeWriter({ storage: input.storage, store: input.store, source: host.source,
-      host: host.writer, usage: input.usage, grants, admission: input.admission, config: () => checkCollectorConfig(input.env) }))
+  for (const effect of plan.effects) {
+    if (effect.kind === "checks") {
+      host.connect(new TurnNativeChecks({ store: input.store, checks: input.checks, dispatcher: input.dispatcher,
+        host, config: () => checkCollectorConfig(input.env), admission: input.admission, grants }))
+    } else if (host.writer) {
+      host.writer.connect(new TurnNativeWriter({ storage: input.storage, store: input.store, source: host.source,
+        host: host.writer, usage: input.usage, grants, admission: input.admission, config: () => checkCollectorConfig(input.env) }))
+    }
   }
 }
 
 export async function revokeOperatorNativeCheckGrant(request: Request, store: ConversationStore,
   admission: <T>(task: () => Promise<T>) => Promise<T>): Promise<Response> {
   const grants = operatorNativeCheckGrants(store)
-  if (!grants) return Response.json({ error: "native check grants are unavailable" }, { status: 409 })
-  const body = await request.json().catch(() => undefined) as { turnID?: unknown } | undefined
-  if (!body || Object.keys(body).length !== 1 || typeof body.turnID !== "string") {
-    return Response.json({ error: "turnID is required" }, { status: 400 })
-  }
-  const turnID = body.turnID
-  const revoked = await admission(() => grants.revoke(turnID))
-  return Response.json({ revoked }, { status: revoked ? 200 : 404 })
+  const gate = backend.nativeCheckRevokeGate({ available: Boolean(grants) })
+  if (gate.action !== "read" || !grants) return Response.json(gate.body, { status: gate.status })
+  const body: unknown = await request.json().catch(() => undefined)
+  const plan = backend.nativeCheckRevokePlan({ body: body === undefined ? null : body })
+  if (plan.action !== "revoke") return Response.json(plan.body, { status: plan.status })
+  const revoked = await admission(() => grants.revoke(plan.turnID))
+  const result = backend.nativeCheckRevokeResult({ revoked })
+  return Response.json(result.body, { status: result.status })
 }
 
 export function nativeCheckPassiveRoute(input: {
@@ -80,12 +103,12 @@ export function nativeCheckPassiveRoute(input: {
   dispatcher: ConversationWorkspaceCheckDispatcher
   revoke(): Promise<Response>
 }): Promise<Response> | undefined {
-  if (input.path === "/native-check/grant/revoke" && input.request.method === "POST") return input.revoke()
-  if (input.path === WORKSPACE_PROJECT_SETUP_INTENT_PATH) return input.dispatcher.createProjectSetup(input.request)
-  if (input.path === WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH) return input.dispatcher.reportProjectSetup(input.request)
-  if (input.path === "/workspace/check-collector/offline-setup-receipts") return input.dispatcher.reportOfflineSetup(input.request)
-  if (/^\/workspace\/check-collector(?:\/|$)/.test(input.path)) return input.dispatcher.fetch(input.request)
-  if (input.path === WORKSPACE_REVIEW_RESTORE_PATH && input.request.method === "POST") return undefined
-  if (isWorkspaceCheckPath(input.path)) return workspaceCheckRequest(input.request, input.store, input.checks, input.dispatcher)
+  const route = backend.nativeCheckPassiveRoute({ path: input.path, method: input.request.method })
+  if (route.action === "revoke") return input.revoke()
+  if (route.action === "project_setup_intent") return input.dispatcher.createProjectSetup(input.request)
+  if (route.action === "project_setup_report") return input.dispatcher.reportProjectSetup(input.request)
+  if (route.action === "offline_setup_report") return input.dispatcher.reportOfflineSetup(input.request)
+  if (route.action === "collector") return input.dispatcher.fetch(input.request)
+  if (route.action === "workspace_check") return workspaceCheckRequest(input.request, input.store, input.checks, input.dispatcher)
   return undefined
 }

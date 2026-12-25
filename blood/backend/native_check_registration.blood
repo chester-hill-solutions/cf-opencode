@@ -1,0 +1,408 @@
+namespace aboiteau.backend
+
+// Pure registration, maintenance, revoke and passive-route policy from
+// src/conversation/native-check-registration.ts.
+//
+// TypeScript keeps WeakMap authority storage, EmbeddedSessionHost wiring,
+// collector config closures, Request body parsing, grant storage/admission
+// locking, Response construction and async orchestration. This module owns the
+// registration and connection gates, ordered maintenance short-circuit plan
+// and step decisions, revoke availability/body validation/result plans and
+// passive route precedence. Project setup, offline setup, workspace review,
+// collector and check path constants are reused from their Blood modules.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1):
+//   native_check_registration_plan {hasSource, hasWriter}
+//     -> {action:"register"|"skip", writeAvailable:bool}
+//   native_check_maintenance_plan {active}
+//     -> {action:"result"|"probe", value:bool, order:[str]}
+//   native_check_maintenance_step {probe, pending}
+//     -> {action:"result"|"continue", value:bool}
+//   native_check_connect_plan {hasHost, hasGrants, hasWriter}
+//     -> {effects:[{kind:"checks"|"writer"}]}
+//   native_check_revoke_gate {available}
+//     -> {action:"read"|"reply", status:number, body:{error:str}}
+//   native_check_revoke_plan {body}
+//     -> {action:"revoke"|"reply", status:number, body:{error:str}, turnID:str}
+//   native_check_revoke_result {revoked}
+//     -> {status:number, body:{revoked:bool}}
+//   native_check_passive_route {path, method}
+//     -> {action:str}
+
+const NCR_REVOKE_PATH: str = "/native-check/grant/revoke"
+const NCR_COLLECTOR_PREFIX: str = "/workspace/check-collector"
+const NCR_UNAVAILABLE_ERROR: str = "native check grants are unavailable"
+const NCR_TURN_ID_ERROR: str = "turnID is required"
+const NCR_PROBE_UPGRADE: str = "upgrade"
+const NCR_PROBE_WORKSPACE: str = "workspace"
+const NCR_PROBE_PROVIDER_REPAIR: str = "provider_repair"
+
+@derive(Copy, std.Json)
+pub struct NcrRegisterIn {
+    hasSource: bool = false
+    hasWriter: bool = false
+}
+
+@derive(std.Json)
+pub struct NcrRegisterOut {
+    action: str
+    writeAvailable: bool
+}
+
+@derive(Copy, std.Json)
+pub struct NcrMaintenanceIn {
+    active: bool = false
+}
+
+@derive(std.Json)
+pub struct NcrMaintenancePlanOut {
+    action: str
+    value: bool
+    order: Vec<str>
+}
+
+@derive(std.Json)
+pub struct NcrMaintenanceStepIn {
+    probe: str = ""
+    pending: bool = false
+}
+
+@derive(std.Json)
+pub struct NcrMaintenanceStepOut {
+    action: str
+    value: bool
+}
+
+@derive(Copy, std.Json)
+pub struct NcrConnectIn {
+    hasHost: bool = false
+    hasGrants: bool = false
+    hasWriter: bool = false
+}
+
+@derive(std.Json)
+pub struct NcrConnectEffect {
+    kind: str
+}
+
+@derive(std.Json)
+pub struct NcrConnectPlanOut {
+    effects: Vec<NcrConnectEffect>
+}
+
+@derive(Copy, std.Json)
+pub struct NcrRevokeGateIn {
+    available: bool = false
+}
+
+@derive(std.Json)
+pub struct NcrErrorBody {
+    error: str
+}
+
+@derive(std.Json)
+pub struct NcrRevokeGateOut {
+    action: str
+    status: f64
+    body: NcrErrorBody
+}
+
+@derive(std.Json)
+pub struct NcrRevokePlanIn {
+    body: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct NcrRevokePlanOut {
+    action: str
+    status: f64
+    body: NcrErrorBody
+    turnID: str
+}
+
+@derive(Copy, std.Json)
+pub struct NcrRevokeResultIn {
+    revoked: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct NcrRevokedBody {
+    revoked: bool
+}
+
+@derive(Copy, std.Json)
+pub struct NcrRevokeResultOut {
+    status: f64
+    body: NcrRevokedBody
+}
+
+@derive(std.Json)
+pub struct NcrRouteIn {
+    path: str = ""
+    method: str = ""
+}
+
+@derive(std.Json)
+pub struct NcrRouteOut {
+    action: str
+}
+
+// ---------------------------------------------------------------------------
+// Registration and connection plans
+
+pub fn native_check_registration_plan_value(input: NcrRegisterIn) -> NcrRegisterOut {
+    let action: str = if input.hasSource { "register" } else { "skip" }
+    NcrRegisterOut { action, writeAvailable: input.hasSource && input.hasWriter }
+}
+
+pub fn native_check_maintenance_plan_value(input: NcrMaintenanceIn) -> NcrMaintenancePlanOut {
+    if input.active {
+        return NcrMaintenancePlanOut { action: "result", value: true, order: [] }
+    }
+    NcrMaintenancePlanOut {
+        action: "probe",
+        value: false,
+        order: [NCR_PROBE_UPGRADE.clone(), NCR_PROBE_WORKSPACE.clone(), NCR_PROBE_PROVIDER_REPAIR.clone()],
+    }
+}
+
+pub fn native_check_maintenance_step_value(input: NcrMaintenanceStepIn) -> Option<NcrMaintenanceStepOut> {
+    let known = input.probe == NCR_PROBE_UPGRADE || input.probe == NCR_PROBE_WORKSPACE ||
+        input.probe == NCR_PROBE_PROVIDER_REPAIR
+    if !known { return .None }
+    if input.pending {
+        return .Some(NcrMaintenanceStepOut { action: "result", value: true })
+    }
+    if input.probe == NCR_PROBE_PROVIDER_REPAIR {
+        return .Some(NcrMaintenanceStepOut { action: "result", value: false })
+    }
+    .Some(NcrMaintenanceStepOut { action: "continue", value: false })
+}
+
+pub fn native_check_connect_plan_value(input: NcrConnectIn) -> NcrConnectPlanOut {
+    let effects: Vec<NcrConnectEffect> = []
+    if input.hasHost && input.hasGrants {
+        effects.push(NcrConnectEffect { kind: "checks" })
+        if input.hasWriter {
+            effects.push(NcrConnectEffect { kind: "writer" })
+        }
+    }
+    NcrConnectPlanOut { effects }
+}
+
+// ---------------------------------------------------------------------------
+// Revoke gate, body validation and result
+
+pub fn native_check_revoke_gate_value(input: NcrRevokeGateIn) -> NcrRevokeGateOut {
+    if input.available {
+        return NcrRevokeGateOut { action: "read", status: 0.0, body: NcrErrorBody { error: "" } }
+    }
+    NcrRevokeGateOut {
+        action: "reply",
+        status: 409.0,
+        body: NcrErrorBody { error: NCR_UNAVAILABLE_ERROR.clone() },
+    }
+}
+
+priv fn ncr_revoke_error_plan() -> NcrRevokePlanOut {
+    NcrRevokePlanOut {
+        action: "reply",
+        status: 400.0,
+        body: NcrErrorBody { error: NCR_TURN_ID_ERROR.clone() },
+        turnID: "",
+    }
+}
+
+priv fn ncr_unique_object_key_count(value: std.json.Value) -> u64 {
+    match value {
+        .Object { keys, .. } => {
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                if !seen.contains(keys[i].clone()) {
+                    seen.push(keys[i].clone())
+                }
+            }
+            seen.len()
+        },
+        _ => 0u64,
+    }
+}
+
+pub fn native_check_revoke_plan_value(input: NcrRevokePlanIn) -> NcrRevokePlanOut {
+    let body = input.body
+    if ncr_unique_object_key_count(body) != 1u64 { return ncr_revoke_error_plan() }
+    let keys = match body {
+        .Object { keys, .. } => keys,
+        _ => { return ncr_revoke_error_plan() }
+    }
+    let values = match body {
+        .Object { values, .. } => values,
+        _ => { return ncr_revoke_error_plan() }
+    }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let found: Option<str> = .None
+    for i in 0..count {
+        if keys[i] == "turnID" {
+            found = match values[i] {
+                .Str { value } => .Some(value.clone()),
+                _ => .None,
+            }
+        }
+    }
+    match found {
+        .Some(turn_id) => NcrRevokePlanOut {
+            action: "revoke",
+            status: 0.0,
+            body: NcrErrorBody { error: "" },
+            turnID: turn_id,
+        },
+        .None => ncr_revoke_error_plan(),
+    }
+}
+
+pub fn native_check_revoke_result_value(input: NcrRevokeResultIn) -> NcrRevokeResultOut {
+    let status: f64 = if input.revoked { 200.0 } else { 404.0 }
+    NcrRevokeResultOut {
+        status,
+        body: NcrRevokedBody { revoked: input.revoked },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passive route precedence
+
+priv fn ncr_offline_receipts_path() -> str {
+    let path: str = NCR_COLLECTOR_PREFIX.clone()
+    path.push("/")
+    path.push(WORKSPACE_OFFLINE_SETUP_REPORTS_SEGMENT.clone())
+    path
+}
+
+priv fn ncr_is_collector_path(path: str) -> bool {
+    if path == NCR_COLLECTOR_PREFIX { return true }
+    let prefix: str = NCR_COLLECTOR_PREFIX.clone()
+    prefix.push("/")
+    path.starts_with(prefix)
+}
+
+pub fn native_check_passive_route_value(input: NcrRouteIn) -> NcrRouteOut {
+    if input.path == NCR_REVOKE_PATH && input.method == "POST" {
+        return NcrRouteOut { action: "revoke" }
+    }
+    if input.path == WORKSPACE_PROJECT_SETUP_INTENT_PATH {
+        return NcrRouteOut { action: "project_setup_intent" }
+    }
+    if input.path == WORKSPACE_PROJECT_SETUP_REPORT_ACTOR_PATH {
+        return NcrRouteOut { action: "project_setup_report" }
+    }
+    let offline_path = ncr_offline_receipts_path()
+    if input.path == offline_path {
+        return NcrRouteOut { action: "offline_setup_report" }
+    }
+    if ncr_is_collector_path(input.path) {
+        return NcrRouteOut { action: "collector" }
+    }
+    if input.path == WR_RESTORE_PATH && input.method == "POST" {
+        return NcrRouteOut { action: "none" }
+    }
+    if workspace_review_check_path_value(input.path) {
+        return NcrRouteOut { action: "workspace_check" }
+    }
+    NcrRouteOut { action: "none" }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn ncr_register_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrRegisterIn = try { std.json.decode_bytes<NcrRegisterIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrRegisterOut>(native_check_registration_plan_value(parsed)), mut out)
+}
+
+pub fn ncr_maintenance_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrMaintenanceIn = try { std.json.decode_bytes<NcrMaintenanceIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrMaintenancePlanOut>(native_check_maintenance_plan_value(parsed)), mut out)
+}
+
+pub fn ncr_maintenance_step_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrMaintenanceStepIn = try { std.json.decode_bytes<NcrMaintenanceStepIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let result = match native_check_maintenance_step_value(parsed) {
+        .Some(value) => value,
+        .None => { return -2 }
+    }
+    write_text(std.json.encode<NcrMaintenanceStepOut>(result), mut out)
+}
+
+pub fn ncr_connect_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrConnectIn = try { std.json.decode_bytes<NcrConnectIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrConnectPlanOut>(native_check_connect_plan_value(parsed)), mut out)
+}
+
+pub fn ncr_revoke_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrRevokeGateIn = try { std.json.decode_bytes<NcrRevokeGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrRevokeGateOut>(native_check_revoke_gate_value(parsed)), mut out)
+}
+
+pub fn ncr_revoke_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrRevokePlanIn = try { std.json.decode_bytes<NcrRevokePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrRevokePlanOut>(native_check_revoke_plan_value(parsed)), mut out)
+}
+
+pub fn ncr_revoke_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrRevokeResultIn = try { std.json.decode_bytes<NcrRevokeResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrRevokeResultOut>(native_check_revoke_result_value(parsed)), mut out)
+}
+
+pub fn ncr_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: NcrRouteIn = try { std.json.decode_bytes<NcrRouteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<NcrRouteOut>(native_check_passive_route_value(parsed)), mut out)
+}
+
+@export("native_check_registration_plan")
+pub fn wasm_native_check_registration_plan(input: [u8], mut out: [u8]) -> i32 {
+    ncr_register_plan_abi(input, mut out)
+}
+
+@export("native_check_maintenance_plan")
+pub fn wasm_native_check_maintenance_plan(input: [u8], mut out: [u8]) -> i32 {
+    ncr_maintenance_plan_abi(input, mut out)
+}
+
+@export("native_check_maintenance_step")
+pub fn wasm_native_check_maintenance_step(input: [u8], mut out: [u8]) -> i32 {
+    ncr_maintenance_step_abi(input, mut out)
+}
+
+@export("native_check_connect_plan")
+pub fn wasm_native_check_connect_plan(input: [u8], mut out: [u8]) -> i32 {
+    ncr_connect_plan_abi(input, mut out)
+}
+
+@export("native_check_revoke_gate")
+pub fn wasm_native_check_revoke_gate(input: [u8], mut out: [u8]) -> i32 {
+    ncr_revoke_gate_abi(input, mut out)
+}
+
+@export("native_check_revoke_plan")
+pub fn wasm_native_check_revoke_plan(input: [u8], mut out: [u8]) -> i32 {
+    ncr_revoke_plan_abi(input, mut out)
+}
+
+@export("native_check_revoke_result")
+pub fn wasm_native_check_revoke_result(input: [u8], mut out: [u8]) -> i32 {
+    ncr_revoke_result_abi(input, mut out)
+}
+
+@export("native_check_passive_route")
+pub fn wasm_native_check_passive_route(input: [u8], mut out: [u8]) -> i32 {
+    ncr_route_abi(input, mut out)
+}
