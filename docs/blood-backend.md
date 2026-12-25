@@ -52,6 +52,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-revision.ts` | Conversation workspace-revision submit/session/receipt decision plans and binding/checkout/remote verification gates |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
 | `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
+| `src/blood/api-workspace-team-store.ts` | Workspace team constants/names/actions, delegation/email/expiry rules, exact bodies, authority and view projection, invite/cancel/update/commit/join/manage plans, directory routing/gates/dispatch and hint-index decision methods |
 | `src/blood/api-repository-import.ts` | Repository-import constants, response status/parse/scope classification, scope/token gates, stored binding/identity and receipt gates, request plan, revision input/id/verification and persist-gate decision methods |
 | `src/blood/api-repository-inspection.ts` | Repository-inspection conversation constants, upgrade/owner/request/apply/client/redirect gates, active-grant/grant plans, reply/ack/result plans and reply-gate decision methods |
 | `src/blood/api-opencode-device.ts` | OpenCode device credential recognition, renewal plan/request, response gate, token normalization and apply decisions |
@@ -486,12 +487,12 @@ transports. Relative to the open tickets:
   question decisions, repository-import, GitHub review journal/automation/
   runner, turn-native-check, native-check registration/maintenance/revoke/passive-route,
   webhook delivery/settings, Slack adapter,
+  workspace team directory/membership/invite/join/role/route/index decisions,
   conversation readiness, control-plane and conversation-automation decisions
   now run in Blood alongside accounting and reservations; `recovery-actions`
   is already covered by `recovery_actions.blood`. The next high-value
-  ticket-aligned candidates are `src/github-review-preview.ts`,
-  `src/workspace-team-store.ts` and the remaining conversation maintenance and
-  settings/usage route decisions.
+  ticket-aligned candidates are `src/github-review-preview.ts` and the
+  remaining conversation maintenance and settings/usage route decisions.
 
 ## Build and test
 
