@@ -38,6 +38,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
 | `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
+| `src/blood/api-workspace-repository-route.ts` | Workspace repository-route route/method, selection/preflight/default/selection, stored-metadata/tombstone/snapshot, fresh-gate and reply decision methods |
 | `src/blood/api-workspace-file-tools.ts` | Workspace file-tool names/gate, grants, read/edit/head/observe validation, canonical intent/handle/ledger-key, claim/save and receipt/result/response plans, registration descriptors and dispatch decision methods |
 | `src/blood/api-message-pipeline.ts` | HTTP message-pipeline intake/validation, maintenance gate order, delivery branch/settlement, duplicate/queue/admit/replay decisions, dispatch/session-failure effect plans, turn-record creation and accepted/refused/duplicate/unknown response projections |
 | `src/blood/wasm-message-pipeline.ts` | Wasm export signatures for message-pipeline decision methods |
@@ -56,6 +57,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-reconciliation.ts` | Operator-reconciliation live/build/authority/review gates, observed-actual selection, draft base/body, same-review, apply/retirement/ack/clear plan and reply decision methods |
 | `src/blood/wasm-reconciliation.ts` | Wasm export signatures for operator-reconciliation decision methods |
 | `src/blood/wasm-workspace-source-checkpoint.ts` | Wasm export signatures for source-recovery and checkpoint-display decision methods |
+| `src/blood/wasm-workspace-repository-route.ts` | Wasm export signatures for workspace repository-route decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
@@ -235,6 +237,7 @@ listed decisions are resolved inside Blood.
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 | `src/conversation/workspace-lifecycle.ts` | `workspace_lifecycle.blood` | profile update/expected-tuple/name/retention validation, legacy-cleanup schema and intent checks, discard request/pending/current/alias/completion conflict decisions, ordered record and profile descriptors, route/method and error envelopes | storage reads/writes/transactions, clocks and random UUIDs, initial profile SHA-256 derivation, `cleanupOwned` calls and `Response` construction |
 | `src/conversation/workspace-sync.ts` | `workspace_sync.blood` | route/method decisions, stored status selection and bindingID scoping, mode input validation and response envelopes, manual/automatic eligibility/busy/warm gates, outcome/record/syncedAt selection, arm/schedule/cancel and control-request plans, exact error strings | storage reads/writes, locks, clocks, token retrieval, GitHub/public head fetch, control HTTP calls, `AbortSignal` timers, schedule/cancel and `Response` construction |
+| `src/conversation/workspace-repository-route.ts` | `workspace_repository_route.blood` (reusing `workspace_repository.blood`, `workspace_profile.blood`, `workspace_publish.blood`, `session_owner.blood`, `job_state.blood` and `images.blood` benign-control helpers) | route/method dispatch, selection-body and pinned-start preflight, stored/settings default plans, canonical selection merge/validation, storage metadata allowlist, tombstone-key/snapshot planning, benign-tombstone and unrelated-storage fences, busy/unrelated fresh gate and exact reply/error/result bodies and statuses | `Request.json` parsing, `Response`/header construction, store/storage reads and lock/exclusive/busy orchestration, clocks/random UUIDs, settings calls and thrown-error catch mapping |
 | `src/conversation/turn-replies.ts`, `src/work-run-transfer.ts` | `turn_replies.blood` | queue entry projection and receipt fragments, replay/conflict/expired and refused response plans, queue refusal/acceptance bodies and statuses (duplicate/queuePosition), cancel response plans, output availability/replay classification, completion/settlement/retry ownership, decoded-id validation, passive route target classification, transfer-source eligibility and `workRunTransferReplyFits` | Request/Response/header glue, URL decode/JSON parse, store/usage/work-order reads, `sha256Hex` hashing, `publicTurn`/`turnProgress`/`turnAttention`/`settlementStatus`/`turnRetryStatus` calls, branch receipt/turn-list and replay/work-order orchestration |
 | `src/conversation/message-pipeline.ts` | `message_pipeline.blood` (reusing `work_order.blood`, `turn_model.blood`, `native_check_grants.blood`, `turns.blood`, `turn_replies.blood` and `conversation_admissions.blood` helpers) | message intake/classification (JS-trimmed text, empty/non-string refusal, nullish delivery default and replaceQueue/steer gates, work-order parse/prompt assembly, model/revision gates, idempotency-key regex with JS string coercion, replay key requirement and native-check grant admission availability/writer/shape order), ordered maintenance gates, steer/interrupt branch and idempotency-topic decisions, key settlement release/mark order, duplicate/queue/admit/claim/replay ordering, dispatch and session-failure ordered effect descriptors, budget-refusal and unknown-dispatch plans, turn-record creation/exclusion marker, and exact accepted/refused/duplicate/delivery/unknown response field order | Request/Response construction, store/storage/DO reads and writes, budget/session/delivery-control/OpenCode/Slack I/O, clocks, UUIDs, SHA-256 `turnDigest`, error classes/throw mapping and orchestration |
 | `src/conversation/readiness.ts` | `readiness.blood` (reusing `conversation_admissions.blood` JSON/bool helpers and `objective_evidence.blood` JavaScript-order sorting) | constants/timeouts, workspace restore query, source-restore transport/failure classification and ordered log/detail/clear plans, restore failure/success log plans, account renewal/refresh boundaries, provider settings spread/isolation/revision and onboarding credential-filter/create plans, configuration/broker/isolation gates, container-start proof/evented-persistence/unexpected-repository/receipt-order decisions, prepare-container and upgrade image/quiescence/transaction gates, busy/phase/reservation/onboarding classification, changes internet/version/observe rules, identity and container-bound gates, settings-restart early-return/defer/restart/error order, fast-path gate, configure plan/body spread order, provider-sync setup/after-start ordering, restore fetch/branch/fingerprint-clear, seed body/decrypt/failure plans, settings-version patch and container-ready log projections | DO storage/transactions and state store, container control HTTP, OpenCode and workspace network I/O, archive crypto/decryption, clocks (`Date.now`), error classes/throws (`AccountingPolicyError`, `WorkspaceRepositoryConflictError`, `RuntimeUpgradeError`, `SourceCheckpointReadError` mapping), logging side effects and async orchestration |
@@ -307,7 +310,9 @@ transports. Relative to the open tickets:
   mailbox operations, agent-name quota, scheduler job/observation policy,
   provider request normalization, reply/stream construction, workspace
   lifecycle profile/discard/legacy-cleanup decisions, workspace-sync
-  route/status/manual/record decisions, turn-reply/queue/cancel/status/route/
+  route/status/manual/record decisions, workspace repository-route
+  route/preflight/default/selection/tombstone/storage-gate and reply decisions,
+  turn-reply/queue/cancel/status/route/
   transfer-source decisions, same-turn retry decisions, conversation
   turn-observation decisions, conversation budget-reservation
   acquire/dispatch/release decisions, conversation accounting-cutover
@@ -367,18 +372,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 11280841 bytes -> blood/backend/aboiteau_backend.wasm (sha256 d785d9052eee5219afb504c4acc8fa145569bdac4de04a042d42aedb6a9ec070)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=874 executed=19 passed=874 failed=0 skipped=0 refused=0 cached=855` (exit 0)
+- `bun run build:blood` — `built 12447126 bytes -> blood/backend/aboiteau_backend.wasm (sha256 6c8b9f36d9197f56c341b05bd303354cc6423f2320a88ca8a1905e17080cf757)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=941 executed=9 passed=941 failed=0 skipped=0 refused=0 cached=932` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 99.26 s (exit 0)
-- targeted worker suites (`bunx vitest run test/workspace-repository.test.ts test/checkpoint-manager.test.ts`) — 2 files / 22 tests passed in 10.96 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.15 s (exit 0)
+- targeted worker suite (`bunx vitest run test/workspace-repository.test.ts`) — 1 file / 18 tests passed in 8.82 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types with no new debt, DRY unchanged at 44/362 at the 40-token threshold and 29/263 at 50 tokens, telemetry, file size)
+- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 139 domain modules, 235 `.blood` sources, 95 `*_tests.blood` suites,
-1236 `@export` wrappers, 874 Blood tests and 104,198 lines of Blood.
+Blood backend totals: 144 domain modules, 245 `.blood` sources, 100 `*_tests.blood` suites,
+1372 `@export` wrappers, 941 Blood tests and 112,808 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2394,6 +2399,55 @@ them. The next single-file candidate is `src/conversation/webhook-settings.ts`
 (owner/hook validation, event/field mapping and saved-hook projection),
 alongside `src/conversation/reconciliation.ts`.
 
+### Wave added on 2026-12-25 (workspace repository-route decisions)
+
+A 39-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-repository-route.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+mocked store, storage, settings, lock, exclusive and runtime-busy seams.
+HTTP status, `allow`/`cache-control`/`content-type` headers, parsed JSON body and
+the ordered effect log (`get`, `list`, `settings`, `busy`, `exclusive`,
+`select`) matched exactly (0 diffs) across GET absent/pending/bound/malformed/
+null/throwing states; GET/PUT/POST/DELETE methods; invalid JSON and malformed
+selection bodies; pinned-start refusal before locking; settings defaults,
+throws and body overrides; stored-binding defaults, conflict and malformed
+retained state; fresh busy shortcuts, unrelated keys, every allowed metadata
+kind (owner marker, lifecycle profile, publication, epoch, legacy alarm and
+benign tombstones), bad tombstone history/rows, no-snapshot cases; selection
+results selected/existing/conflict/busy/missing binding; null stored current
+state; and missing settings fields.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, microseconds per
+call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceRepositoryRoute` (method plan) | 0.851 us | `workspaceRepositoryPutPreflight` | 1.865 us |
+| `workspaceRepositoryDefaultsPlan` | 5.762 us | `workspaceRepositorySelectionPlan` | 2.776 us |
+| `workspaceRepositoryGetReply` | 7.078 us | `workspaceRepositoryStorageMetadataAllowed` | 0.533 us |
+| `workspaceRepositoryStorageNeedsSnapshot` | 2.745 us | `workspaceRepositoryHasUnrelatedStorage` | 6.246 us |
+| `workspaceRepositoryResultReply` | 3.696 us | | |
+
+Route/method dispatch, selection-body and pinned-start preflight, stored/settings
+default plans, canonical selection merging/validation, storage metadata
+allowlisting, tombstone-key and snapshot planning, benign-control history and
+tombstone-row validation, unrelated-storage fences, the busy/unrelated fresh
+gate and exact conflict/GET/PUT/result/unavailable/invalid-selection reply
+plans now run in `workspace_repository_route.blood`. `Request.json` parsing,
+`Response` and header construction, store/storage reads and lock/exclusive/busy
+orchestration, `crypto.randomUUID`, settings calls and thrown-error catch
+mapping stay in TypeScript. Reused instead of duplicating: `workspace_repository.blood`
+binding/selection parsing and JSON builders, `workspace_profile.blood`
+lifecycle metadata, `workspace_publish.blood` retained-publication metadata,
+`session_owner.blood` owner-marker validation, `job_state.blood` legacy-alarm
+validation, `abi.blood` value helpers, and the existing `images.blood`
+benign-command/history helpers (exposed publicly rather than copied). The route
+is an opt-in binding path, so every pure decision stays under 7.1 us with
+storage/list effects preserving the original read order. The next single-file
+candidate is `src/conversation/webhook-settings.ts` (owner/hook validation,
+event/field mapping and saved-hook projection), alongside
+`src/conversation/startup-context.ts` and the remaining conversation
+maintenance/settings-usage routes.
 ### Startup and footprint
 
 <!-- startup/footprint updated after integrated build -->

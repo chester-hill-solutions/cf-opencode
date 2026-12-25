@@ -22,8 +22,9 @@ import type { ReconciliationWasmExports } from "./wasm-reconciliation.js"
 import type { ImagesWasmExports } from "./wasm-images.js"
 import type { ReadinessWasmExports } from "./wasm-readiness.js"
 import type { WorkspaceSourceCheckpointWasmExports } from "./wasm-workspace-source-checkpoint.js"
+import type { WorkspaceRepositoryRouteWasmExports } from "./wasm-workspace-repository-route.js"
 
-export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports {
+export interface BloodExports extends ConversationTurnObservationWasmExports, BudgetReservationWasmExports, AccountingCutoverWasmExports, ConversationRuntimeUpgradesWasmExports, DeliveryControlsWasmExports, ConversationLeaseWasmExports, ConversationAdmissionsWasmExports, WorkspaceReviewWasmExports, WorkspaceChecksWasmExports, WorkspaceAccessWasmExports, WorkspacePublishWasmExports, WorkspaceCheckDispatcherWasmExports, WorkspaceFileToolsWasmExports, MessagePipelineWasmExports, CheckpointsWasmExports, SourceCheckpointWasmExports, SlackAdapterWasmExports, AutomationsWasmExports, ControlPlaneWasmExports, ReconciliationWasmExports, ImagesWasmExports, ReadinessWasmExports, WorkspaceSourceCheckpointWasmExports, WorkspaceRepositoryRouteWasmExports {
   [name: string]: unknown
   memory: WebAssembly.Memory
   __wasm_call_ctors(): void

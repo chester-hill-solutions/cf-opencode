@@ -209,7 +209,7 @@ priv fn img_all_strings(value: std.json.Value) -> bool {
     }
 }
 
-priv fn img_benign_command(name: str) -> bool {
+pub fn img_benign_command(name: str) -> bool {
     for command in IMG_BENIGN_COMMANDS {
         if command == name { return true }
     }
@@ -256,7 +256,7 @@ priv fn img_binding_pending(value: std.json.Value) -> bool {
     }
 }
 
-priv fn img_has_benign_slack_control_history(state: std.json.Value) -> bool {
+pub fn img_has_benign_slack_control_history(state: std.json.Value) -> bool {
     let history = match img_field(state, "slackControlHistory") {
         .Some(found) => found,
         .None => { return false }

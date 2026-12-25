@@ -1,0 +1,762 @@
+namespace aboiteau.backend
+
+// Pure repository-route policy from src/conversation/workspace-repository-route.ts.
+//
+// Route/method dispatch, selection-body validation, pinned-start refusal,
+// stored/settings default plans, selection canonicalisation, storage metadata
+// allowlisting, tombstone snapshot planning and unrelated-storage fences,
+// fresh-selection busy/unrelated gate and response body/status/header plans
+// live here. Request/Response construction, Request.json parsing, store and
+// storage reads/writes, locks, clocks, random UUIDs, runtime busy checks and
+// orchestration stay in TypeScript. This module reuses workspace_repository.blood
+// parsing/JSON helpers, workspace_profile.blood lifecycle metadata, workspace_publish.blood
+// retained-publication metadata, session_owner.blood owner-marker validation,
+// job_state.blood legacy-alarm validation and images.blood benign control helpers.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WRR_CONFLICT_ERROR: str = "workspace is already bound or has accepted work; use a new conversation"
+pub const WRR_CONFLICT_CODE: str = "WORKSPACE_REPOSITORY_CONFLICT"
+pub const WRR_UNAVAILABLE_ERROR: str = "workspace repository state is unavailable"
+pub const WRR_UNAVAILABLE_CODE: str = "WORKSPACE_REPOSITORY_UNAVAILABLE"
+pub const WRR_INVALID_JSON_ERROR: str = "valid JSON is required"
+pub const WRR_SELECTION_REQUIRED_ERROR: str = "repository selection requires a workingBranch and optional repository/baseBranch"
+pub const WRR_PINNED_ERROR: str = "Exact starting commits are unavailable on this runtime."
+pub const WRR_PINNED_CODE: str = "PINNED_STARTS_UNAVAILABLE"
+pub const WRR_INVALID_SELECTION_ERROR: str = "invalid repository selection"
+pub const WRR_METHOD_ERROR: str = "method not allowed"
+pub const WRR_ALLOW: str = "GET, PUT"
+pub const WRR_NO_STORE: str = "no-store"
+pub const WRR_STATE_KEY: str = "state"
+pub const WRR_EPOCH_KEY: str = "conversationJobEpoch"
+pub const WRR_LEGACY_ALARM_KEY: str = "lifecycleLegacyAlarmMigration"
+pub const WRR_SESSION_OWNER_KEY: str = "conversation:session-owner"
+pub const WRR_SEEN_LIMIT: u64 = 256u64
+pub const WRR_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0
+
+@derive(std.Json)
+pub struct WrrMethodIn {
+    method: str
+}
+
+@derive(std.Json)
+pub struct WrrRouteOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrrReplyOut {
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrrDecisionOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrrGetReplyIn {
+    present: bool = false
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrrPreflightIn {
+    jsonOk: bool = false
+    body: std.json.Value = .Null
+    pinnedStarts: bool = false
+}
+
+@derive(std.Json)
+pub struct WrrDefaultsIn {
+    body: std.json.Value = .Null
+    stored: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrrDefaultsOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrrSelectionIn {
+    body: std.json.Value = .Null
+    defaults: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrrSelectionOut {
+    ok: bool
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+    selectionJson: str
+}
+
+@derive(Copy, std.Json)
+pub struct WrrFreshGateIn {
+    busy: bool = false
+    unrelated: bool = false
+}
+
+@derive(std.Json)
+pub struct WrrStorageEntryIn {
+    key: str
+    value: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrrStorageEntriesIn {
+    entries: Vec<WrrStorageEntryIn> = []
+}
+
+@derive(Copy, std.Json)
+pub struct WrrNeedsSnapshotOut {
+    needed: bool
+}
+
+@derive(std.Json)
+pub struct WrrStorageSnapshotIn {
+    entries: Vec<WrrStorageEntryIn> = []
+    snapshotPresent: bool = false
+    snapshot: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct WrrUnrelatedOut {
+    unrelated: bool
+}
+
+@derive(std.Json)
+pub struct WrrResultReplyIn {
+    resultKind: str
+    binding: std.json.Value = .Null
+    bindingPresent: bool = true
+    fresh: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Value helpers
+
+priv fn wrr_reply(status: f64, body: str) -> WrrReplyOut {
+    WrrReplyOut {
+        status,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: body.clone(),
+        allow: "",
+    }
+}
+
+priv fn wrr_decision_reply(status: f64, body: str) -> WrrDecisionOut {
+    WrrDecisionOut {
+        action: "reply",
+        status,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: body.clone(),
+        allow: "",
+    }
+}
+
+priv fn wrr_decision_proceed() -> WrrDecisionOut {
+    WrrDecisionOut {
+        action: "proceed",
+        status: 0.0,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: "",
+        allow: "",
+    }
+}
+
+priv fn wrr_conflict_reply() -> WrrReplyOut {
+    wrr_reply(409.0, "{\"error\":\"${WRR_CONFLICT_ERROR}\",\"code\":\"${WRR_CONFLICT_CODE}\"}")
+}
+
+priv fn wrr_invalid_selection_reply() -> WrrReplyOut {
+    wrr_reply(400.0, "{\"error\":\"${WRR_INVALID_SELECTION_ERROR}\"}")
+}
+
+priv fn wrr_body_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn wrr_safe_integer(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => {
+                if std.f64.is_finite(parsed) && std.f64.floor(parsed) == parsed &&
+                    std.f64.abs(parsed) <= WRR_SAFE_INTEGER_MAX {
+                    .Some(parsed)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn wrr_positive_safe_integer(value: std.json.Value) -> bool {
+    match wrr_safe_integer(value) {
+        .Some(parsed) => parsed > 0.0,
+        .None => false,
+    }
+}
+
+priv fn wrr_is_tombstone_key(key: str) -> bool {
+    if key.len() != 21u64 { return false }
+    if !key.starts_with("tombstones:") { return false }
+    let date = key[11..21].clone()
+    for i in 0..10u64 {
+        if i == 4u64 || i == 7u64 {
+            if date.byte(i) != '-' { return false }
+        } else {
+            let c: u8 = date.byte(i)
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn wrr_selection_body_valid(body: std.json.Value) -> bool {
+    if !wrr_body_object(body) { return false }
+    let allowed: [str; 4] = ["repository", "baseBranch", "workingBranch", "expectedBaseCommit"]
+    match body.clone() {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let field_name = keys[i].clone()
+                let known: bool = for name in allowed {
+                    if field_name == name { break true }
+                } else { false }
+                if !known { return false }
+            }
+        },
+        _ => { return false },
+    }
+    match json_get(body, "workingBranch") {
+        .Some(.Str { .. }) => {},
+        _ => { return false },
+    }
+    match json_get(body, "repository") {
+        .None => {},
+        .Some(.Str { .. }) => {},
+        _ => { return false },
+    }
+    match json_get(body, "baseBranch") {
+        .None => {},
+        .Some(.Str { .. }) => {},
+        _ => { return false },
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Route and preflight plans
+
+pub fn wrr_route_value(method: str) -> WrrRouteOut {
+    if method == "GET" {
+        return WrrRouteOut { action: "get", status: 0.0, cacheControl: WRR_NO_STORE.clone(), body: "", allow: "" }
+    }
+    if method == "PUT" {
+        return WrrRouteOut { action: "put", status: 0.0, cacheControl: WRR_NO_STORE.clone(), body: "", allow: "" }
+    }
+    WrrRouteOut {
+        action: "method_not_allowed",
+        status: 405.0,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: "{\"error\":\"${WRR_METHOD_ERROR}\"}",
+        allow: WRR_ALLOW.clone(),
+    }
+}
+
+priv fn wrr_preflight_value(json_ok: bool, body: std.json.Value, pinned_starts: bool) -> WrrDecisionOut {
+    if !json_ok {
+        return wrr_decision_reply(400.0, "{\"error\":\"${WRR_INVALID_JSON_ERROR}\"}")
+    }
+    if !wrr_selection_body_valid(body) {
+        return wrr_decision_reply(400.0, "{\"error\":\"${WRR_SELECTION_REQUIRED_ERROR}\"}")
+    }
+    let pinned_present = match json_get(body, "expectedBaseCommit") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if pinned_present && !pinned_starts {
+        return wrr_decision_reply(422.0, "{\"error\":\"${WRR_PINNED_ERROR}\",\"code\":\"${WRR_PINNED_CODE}\"}")
+    }
+    wrr_decision_proceed()
+}
+
+pub fn wrr_get_reply_value(present: bool, value: std.json.Value) -> WrrReplyOut {
+    if !present {
+        return wrr_reply(200.0, "{\"workspaceRepository\":null}")
+    }
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match workspace_repository_parse_binding_cursor(root) {
+        .Some(binding) => wrr_reply(200.0, "{\"workspaceRepository\":${workspace_repository_binding_json(binding)}}"),
+        .None => wrr_reply(503.0, "{\"error\":\"${WRR_UNAVAILABLE_ERROR}\",\"code\":\"${WRR_UNAVAILABLE_CODE}\"}"),
+    }
+}
+
+pub fn wrr_unavailable_reply_value() -> WrrReplyOut {
+    wrr_reply(503.0, "{\"error\":\"${WRR_UNAVAILABLE_ERROR}\",\"code\":\"${WRR_UNAVAILABLE_CODE}\"}")
+}
+
+pub fn wrr_invalid_selection_reply_value() -> WrrReplyOut {
+    wrr_invalid_selection_reply()
+}
+
+// ---------------------------------------------------------------------------
+// Defaults and selection plans
+
+pub fn wrr_defaults_value(body: std.json.Value, stored: std.json.Value) -> WrrDefaultsOut {
+    if json_truthy(stored) {
+        let encoded = std.json.encode<std.json.Value>(stored.clone())
+        let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+        match workspace_repository_parse_binding_cursor(root) {
+            .Some(_) => {
+                return WrrDefaultsOut {
+                    action: "use_stored",
+                    status: 0.0,
+                    cacheControl: WRR_NO_STORE.clone(),
+                    body: "",
+                    allow: "",
+                }
+            },
+            .None => {
+                let reply = wrr_invalid_selection_reply()
+                return WrrDefaultsOut {
+                    action: "reply",
+                    status: reply.status,
+                    cacheControl: reply.cacheControl,
+                    body: reply.body,
+                    allow: reply.allow,
+                }
+            },
+        }
+    }
+    let has_repository = wrr_body_object(body) && json_get(body, "repository") is .Some
+    let has_base = wrr_body_object(body) && json_get(body, "baseBranch") is .Some
+    let action: str = if !has_repository || !has_base { "need_settings" } else { "none" }
+    WrrDefaultsOut {
+        action,
+        status: 0.0,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: "",
+        allow: "",
+    }
+}
+
+priv fn wrr_default_text(defaults: std.json.Value, binding_key: str, settings_key: str) -> Option<str> {
+    if !json_truthy(defaults) { return .None }
+    if !wrr_body_object(defaults) { return .None }
+    match json_get(defaults, binding_key) {
+        .Some(.Str { value }) => return .Some(value),
+        .Some(_) => return .None,
+        .None => {},
+    }
+    match json_get(defaults, settings_key) {
+        .Some(.Str { value }) => .Some(value),
+        .None => .None,
+        _ => .None,
+    }
+}
+
+priv fn wrr_pick_selection_text(
+    body: std.json.Value,
+    body_key: str,
+    defaults: std.json.Value,
+    binding_key: str,
+    settings_key: str,
+) -> Option<str> {
+    let from_body: Option<std.json.Value> = if wrr_body_object(body) { json_get(body, body_key) } else { Option.None }
+    match from_body {
+        .Some(.Str { value }) => .Some(value),
+        .Some(.Null) => wrr_default_text(defaults, binding_key, settings_key),
+        .Some(_) => .None,
+        .None => wrr_default_text(defaults, binding_key, settings_key),
+    }
+}
+
+priv fn wrr_selection_failure() -> WrrSelectionOut {
+    let reply = wrr_invalid_selection_reply()
+    WrrSelectionOut {
+        ok: false,
+        status: reply.status,
+        cacheControl: reply.cacheControl,
+        body: reply.body,
+        allow: reply.allow,
+        selectionJson: "",
+    }
+}
+
+pub fn wrr_selection_value(body: std.json.Value, defaults: std.json.Value) -> WrrSelectionOut {
+    if !wrr_body_object(body) { return wrr_selection_failure() }
+    let working = match json_get(body, "workingBranch") {
+        .Some(.Str { value }) => value,
+        _ => { return wrr_selection_failure() },
+    }
+    let repository_text = match wrr_pick_selection_text(body, "repository", defaults, "repository", "workspaceRepo") {
+        .Some(value) => value,
+        .None => { return wrr_selection_failure() },
+    }
+    let base_text = match wrr_pick_selection_text(body, "baseBranch", defaults, "baseBranch", "workspaceBranch") {
+        .Some(value) => value,
+        .None => { return wrr_selection_failure() },
+    }
+    let repository = match workspace_repository_parse_url(repository_text) {
+        .Some(value) => value,
+        .None => { return wrr_selection_failure() },
+    }
+    if !workspace_repository_valid_branch_text(base_text) ||
+        !workspace_repository_valid_branch_text(working) ||
+        std.text.ascii_lower_str(base_text) == std.text.ascii_lower_str(working) {
+        return wrr_selection_failure()
+    }
+    let expected: Option<str> = match json_get(body, "expectedBaseCommit") {
+        .Some(.Str { value }) => {
+            if !workspace_repository_valid_base_commit_text(value) {
+                return wrr_selection_failure()
+            }
+            .Some(value)
+        },
+        .Some(_) => { return wrr_selection_failure() },
+        .None => .None,
+    }
+    let selection = WorkspaceRepositorySelectionOut {
+        repository,
+        baseBranch: base_text,
+        workingBranch: working,
+        expectedBaseCommit: expected,
+    }
+    WrrSelectionOut {
+        ok: true,
+        status: 0.0,
+        cacheControl: WRR_NO_STORE.clone(),
+        body: "",
+        allow: "",
+        selectionJson: workspace_repository_selection_json(selection),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage metadata, tombstones and gates
+
+pub fn wrr_storage_metadata_allowed(key: str, value: std.json.Value) -> bool {
+    if key == WRR_STATE_KEY { return true }
+    let encoded = std.json.encode<std.json.Value>(value.clone())
+    let bytes = std.bytes.of_str(encoded)
+    if key == WRR_SESSION_OWNER_KEY && embedded_marker_cursor(std.json.Cursor.new(bytes)) { return true }
+    if is_lifecycle_metadata(key, bytes) { return true }
+    if wp_retained_metadata_value(key, value) { return true }
+    if key == WRR_EPOCH_KEY && wrr_positive_safe_integer(value) { return true }
+    if key == WRR_LEGACY_ALARM_KEY && is_fresh_legacy_alarm_migration_cursor(std.json.Cursor.new(bytes)) { return true }
+    false
+}
+
+priv fn wrr_exact_text_fields(value: std.json.Value, allowed: [str]) -> bool {
+    if !wrr_body_object(value) { return false }
+    match value.clone() {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n != allowed.len() { return false }
+            for i in 0..n {
+                let field_name = keys[i].clone()
+                let known: bool = for name in allowed {
+                    if field_name == name { break true }
+                } else { false }
+                if !known { return false }
+            }
+            for name in allowed {
+                if json_get(value, name) is .None { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wrr_benign_tombstone(value: std.json.Value) -> bool {
+    let allowed: [str; 4] = ["at", "command", "kind", "schemaVersion"]
+    if !wrr_exact_text_fields(value, allowed) { return false }
+    match json_get(value, "schemaVersion") {
+        .Some(.Number { value: number }) => match number_as_f64(number) {
+            .Some(version) => if version != 1.0 { return false },
+            .None => { return false },
+        },
+        _ => { return false },
+    }
+    match json_get(value, "kind") {
+        .Some(.Str { value: kind }) => if kind != "benign_slack_control" { return false },
+        _ => { return false },
+    }
+    match json_get(value, "at") {
+        .Some(at_value) => match wrr_safe_integer(at_value) {
+            .Some(at) => if at < 0.0 { return false },
+            .None => { return false },
+        },
+        .None => { return false },
+    }
+    match json_get(value, "command") {
+        .Some(.Str { value: command }) => img_benign_command(command),
+        _ => false,
+    }
+}
+
+pub fn wrr_benign_slack_control_tombstones(value: std.json.Value, snapshot: std.json.Value) -> bool {
+    if !img_has_benign_slack_control_history(snapshot) { return false }
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let id = keys[i].clone()
+                if id.len() == 0u64 || utf16_length(id) > WRR_SEEN_LIMIT { return false }
+                for c in id.chars() {
+                    if c <= 0x20 || c == 0x7f { return false }
+                }
+                if !wrr_benign_tombstone(values[i].clone()) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn wrr_storage_needs_snapshot(entries: Vec<WrrStorageEntryIn>) -> bool {
+    for entry in entries {
+        if wrr_is_tombstone_key(entry.key) { return true }
+    }
+    false
+}
+
+pub fn wrr_has_unrelated_storage(
+    entries: Vec<WrrStorageEntryIn>,
+    snapshot_present: bool,
+    snapshot: std.json.Value,
+) -> bool {
+    let has_snapshot = snapshot_present && json_truthy(snapshot)
+    for entry in entries {
+        if wrr_storage_metadata_allowed(entry.key, entry.value) { continue }
+        if !wrr_is_tombstone_key(entry.key) || !has_snapshot ||
+            !wrr_benign_slack_control_tombstones(entry.value, snapshot) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wrr_fresh_gate_value(busy: bool, unrelated: bool) -> WrrDecisionOut {
+    if busy || unrelated {
+        let reply = wrr_conflict_reply()
+        return WrrDecisionOut {
+            action: "reply",
+            status: reply.status,
+            cacheControl: reply.cacheControl,
+            body: reply.body,
+            allow: reply.allow,
+        }
+    }
+    wrr_decision_proceed()
+}
+
+priv fn wrr_result_reply_value(
+    result_kind: str,
+    binding: std.json.Value,
+    binding_present: bool,
+    fresh: bool,
+) -> WrrReplyOut {
+    let existing = result_kind == "existing"
+    let selected = fresh && result_kind == "selected"
+    if !existing && !selected {
+        return wrr_conflict_reply()
+    }
+    let body = if binding_present {
+        "{\"workspaceRepository\":${std.json.encode<std.json.Value>(binding)}}"
+    } else {
+        "{}"
+    }
+    if selected {
+        wrr_reply(201.0, body)
+    } else {
+        wrr_reply(200.0, body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn wrr_route_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrMethodIn = try { std.json.decode_bytes<WrrMethodIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrRouteOut>(wrr_route_value(parsed.method)), mut out)
+}
+
+pub fn wrr_get_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrGetReplyIn = try { std.json.decode_bytes<WrrGetReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrReplyOut>(wrr_get_reply_value(parsed.present, parsed.value)), mut out)
+}
+
+pub fn wrr_unavailable_reply_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WrrReplyOut>(wrr_unavailable_reply_value()), mut out)
+}
+
+pub fn wrr_invalid_selection_reply_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WrrReplyOut>(wrr_invalid_selection_reply_value()), mut out)
+}
+
+pub fn wrr_preflight_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrPreflightIn = try { std.json.decode_bytes<WrrPreflightIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrDecisionOut>(wrr_preflight_value(parsed.jsonOk, parsed.body, parsed.pinnedStarts)), mut out)
+}
+
+pub fn wrr_defaults_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrDefaultsIn = try { std.json.decode_bytes<WrrDefaultsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrDefaultsOut>(wrr_defaults_value(parsed.body, parsed.stored)), mut out)
+}
+
+pub fn wrr_selection_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrSelectionIn = try { std.json.decode_bytes<WrrSelectionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrSelectionOut>(wrr_selection_value(parsed.body, parsed.defaults)), mut out)
+}
+
+pub fn wrr_fresh_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrFreshGateIn = try { std.json.decode_bytes<WrrFreshGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrDecisionOut>(wrr_fresh_gate_value(parsed.busy, parsed.unrelated)), mut out)
+}
+
+pub fn wrr_storage_metadata_allowed_abi(input: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match json_get(document, "key") {
+        .Some(.Str { value }) => value,
+        _ => { return -2 }
+    }
+    let value = match json_get(document, "value") {
+        .Some(found) => found,
+        .None => std.json.Value.Null,
+    }
+    if wrr_storage_metadata_allowed(key, value) { 1 } else { 0 }
+}
+
+pub fn wrr_tombstone_key_abi(input: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    let key = match json_get(document, "key") {
+        .Some(.Str { value }) => value,
+        _ => { return -2 }
+    }
+    if wrr_is_tombstone_key(key) { 1 } else { 0 }
+}
+
+pub fn wrr_storage_needs_snapshot_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrStorageEntriesIn = try { std.json.decode_bytes<WrrStorageEntriesIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrNeedsSnapshotOut>(WrrNeedsSnapshotOut { needed: wrr_storage_needs_snapshot(parsed.entries) }), mut out)
+}
+
+pub fn wrr_has_unrelated_storage_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrStorageSnapshotIn = try { std.json.decode_bytes<WrrStorageSnapshotIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    let unrelated = wrr_has_unrelated_storage(parsed.entries, parsed.snapshotPresent, parsed.snapshot)
+    write_text(std.json.encode<WrrUnrelatedOut>(WrrUnrelatedOut { unrelated }), mut out)
+}
+
+pub fn wrr_result_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrrResultReplyIn = try { std.json.decode_bytes<WrrResultReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrrReplyOut>(
+        wrr_result_reply_value(parsed.resultKind, parsed.binding, parsed.bindingPresent, parsed.fresh),
+    ), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported ABI wrappers
+
+@export("workspace_repository_route")
+pub fn wasm_workspace_repository_route(input: [u8], mut out: [u8]) -> i32 {
+    wrr_route_abi(input, mut out)
+}
+
+@export("workspace_repository_get_reply")
+pub fn wasm_workspace_repository_get_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrr_get_reply_abi(input, mut out)
+}
+
+@export("workspace_repository_unavailable_reply")
+pub fn wasm_workspace_repository_unavailable_reply(mut out: [u8]) -> i32 {
+    wrr_unavailable_reply_abi(mut out)
+}
+
+@export("workspace_repository_invalid_selection_reply")
+pub fn wasm_workspace_repository_invalid_selection_reply(mut out: [u8]) -> i32 {
+    wrr_invalid_selection_reply_abi(mut out)
+}
+
+@export("workspace_repository_put_preflight")
+pub fn wasm_workspace_repository_put_preflight(input: [u8], mut out: [u8]) -> i32 {
+    wrr_preflight_abi(input, mut out)
+}
+
+@export("workspace_repository_defaults_plan")
+pub fn wasm_workspace_repository_defaults_plan(input: [u8], mut out: [u8]) -> i32 {
+    wrr_defaults_abi(input, mut out)
+}
+
+@export("workspace_repository_selection_plan")
+pub fn wasm_workspace_repository_selection_plan(input: [u8], mut out: [u8]) -> i32 {
+    wrr_selection_abi(input, mut out)
+}
+
+@export("workspace_repository_fresh_gate")
+pub fn wasm_workspace_repository_fresh_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrr_fresh_gate_abi(input, mut out)
+}
+
+@export("workspace_repository_storage_metadata_allowed")
+pub fn wasm_workspace_repository_storage_metadata_allowed(input: [u8]) -> i32 {
+    wrr_storage_metadata_allowed_abi(input)
+}
+
+@export("workspace_repository_tombstone_key")
+pub fn wasm_workspace_repository_tombstone_key(input: [u8]) -> i32 {
+    wrr_tombstone_key_abi(input)
+}
+
+@export("workspace_repository_storage_needs_snapshot")
+pub fn wasm_workspace_repository_storage_needs_snapshot(input: [u8], mut out: [u8]) -> i32 {
+    wrr_storage_needs_snapshot_abi(input, mut out)
+}
+
+@export("workspace_repository_has_unrelated_storage")
+pub fn wasm_workspace_repository_has_unrelated_storage(input: [u8], mut out: [u8]) -> i32 {
+    wrr_has_unrelated_storage_abi(input, mut out)
+}
+
+@export("workspace_repository_result_reply")
+pub fn wasm_workspace_repository_result_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrr_result_reply_abi(input, mut out)
+}
