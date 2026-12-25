@@ -245,6 +245,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-revision.ts` | `workspace_revision.blood` | binding ID and base/commit/tree/remoteHead validation through patch revision rules | `WorkspaceRevisionBlocked` |
 | `src/workspace-review-changes.ts` | `workspace_review_changes.blood` | revision match, total/file count rule, file/status/category validation, hidden path character check | union literal projection |
 | `src/workspace-github-ci.ts` | `workspace_github_ci.blood` | run URL construction | zod schemas and route constants |
+| `src/conversation/workspace-github-ci.ts` | `workspace_github_ci.blood` (reusing `workspace_review.blood`, `workspace_repository.blood`, `repository_inspection.blood`, `workspace_github_ci.blood`, `conversation_admissions.blood`, `slack_forms.blood` and `abi.blood` helpers) | retained history schema validation/normalization (strict field closure, safe integers/timestamps, commit/tree checks, run name trim/code-point bounds and Cc/Cf refusal, status/conclusion pairing, run limits, receipt parsing/equality and run-link validation), review-state classification, latest-run selection, updated-history ordering/dedupe/limit, refresh method/authority/selection/commit/body/busy/error precedence and admission-time repository-id/obsolescence/commit plans | Durable Object storage/store and settings/credential I/O, GitHub network calls, clocks (`Date.now`), admission orchestration, error classes/throw mapping, `Request`/`Response` construction and refresh flag orchestration |
 | `src/workspace-sync.ts` | `workspace_sync.blood` | mode/commit/outcome guards | types |
 | `src/branch-status-document.ts` | `branch_status_document.blood` | HTTPS origin allowlist decision (template substitution stays in TS) | static HTML template and `URL.origin` extraction |
 | `src/conversation/provider-catalog-cache.ts` | `provider_catalog_cache.blood` | credential-to-provider connection attachment, missing-provider rows, cache slot/read/expiry/retention thresholds, live cache decision | Map/Durable Object storage and async cache orchestration |
@@ -2923,6 +2924,62 @@ candidate remains `src/github-review-preview.ts` (preview validation and reply
 decisions), alongside `src/workspace-team-store.ts`,
 `src/conversation/session-host.ts` and the remaining conversation maintenance/
 settings-usage routes.
+
+### Wave added on 2026-12-25 (workspace GitHub CI decisions)
+
+A 43-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-github-ci.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+in-memory Durable Object storage with structured clones, mocked store/settings/
+credential/head/admission seams, a fixed clock (`Date.now`) and mocked GitHub
+repository/run responses. Returned read values, HTTP status, header entries and
+body text, ordered effect logs, stored history JSON (including property order)
+and cleared state matched exactly (0 diffs) across missing/throwing settings,
+empty/invalid/mismatched/invalid-link/valid retained history reads, head
+null/mismatch/observed/unverified reads, GET/missing/wrong authority,
+malformed/extra/missing selection, 64-character revision rejection, body
+rejection, busy refresh, observe settings/state/head gates, GitHub
+error/redirect/invalid responses, provider-race state change, admission
+state/head races, prior history schema/repository-ID failures,
+run/observation merge ordering and latest-attempt/updatedAt/completed-status
+precedence, different-revision retention, refresh-then-clear, reversed binding
+key order and sequential refreshes.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceGitHubCIHistory` (valid) | 21.503 us | `workspaceGitHubCIHistory` (invalid) | 5.508 us |
+| `workspaceGitHubCIReview` (observed) | 6.554 us | `workspaceGitHubCIReview` (unknown) | 3.826 us |
+| `workspaceGitHubCILatestRun` | 3.389 us | `workspaceGitHubCIUpdatedHistory` | 10.567 us |
+| `workspaceGitHubCIRefreshPlan` (method) | 0.692 us | `workspaceGitHubCIRefreshPlan` (observe) | 1.158 us |
+| `workspaceGitHubCIErrorPlan` (changed) | 0.604 us | `workspaceGitHubCICommitPlan` (commit) | 15.854 us |
+
+Retained history validation/normalization (strict object closures, safe
+integer/timestamp bounds, commit/tree patterns, run-name JS trim and code-point
+limits with Cc/Cf refusal, status/conclusion pairing, run/revision limits,
+receipt parsing/equality and exact run-link validation), observation matching,
+review-state classification, latest-run attempt/updatedAt/completed-status
+precedence, updated-history replacement/order/dedupe/limit, refresh
+route/method/authority/selection/commit/body/busy/error precedence, ordered
+error plans and the admission-time repository-id/obsolescence/commit plan now
+run in `workspace_github_ci.blood`. TypeScript retains storage/store/settings/
+credential I/O, GitHub network calls, clocks (`Date.now`), admission
+orchestration, error classes/throw mapping, `Request`/`Response` construction
+and refresh-flag orchestration. Reused instead of duplicating:
+`workspace_review.blood` authority/matches-head/raw-binding/error-plan helpers
+and `WR_NO_STORE`, `workspace_repository.blood` receipt parsing and canonical
+binding JSON, `repository_inspection.blood` `is_control_or_format`,
+`workspace_github_ci.blood` `github_ci_run_url`,
+`conversation_admissions.blood` ordered-object helpers, `slack_forms.blood`
+number formatting through the run URL, and `abi.blood` JSON/trim/UTF-16
+helpers. The module adds no top-level wasm initialization; the built artifact is
+15,373,841 bytes raw, 4,039,621 bytes gzip (sha256
+`58403c59811478960ed1dc9a5f69087847518cdb7ae89027fba641f07b62930e`). The next
+single-file candidate remains `src/github-review-preview.ts` (preview validation
+and reply decisions), alongside `src/conversation/session-host.ts` and the
+remaining conversation maintenance/settings-usage routes.
 
 ### Startup and footprint
 
