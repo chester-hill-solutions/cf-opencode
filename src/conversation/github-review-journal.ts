@@ -1,13 +1,13 @@
-import { newTurn, turnDigest } from "../turns"
+import { newTurn, turnDigest, type TurnRecord } from "../turns"
 import type { ConversationStore } from "../state"
-import { githubReviewOccurrenceIdentity, matchGitHubReview, type GitHubReviewEvent, type GitHubReviewRule } from "../github-review-trigger"
+import { githubReviewOccurrenceIdentity, type GitHubReviewEvent, type GitHubReviewRule } from "../github-review-trigger"
 import type { GitHubReviewReportOutcome, GitHubReviewReportSource } from "../github-review-report"
 import type { GitHubReviewProviderConfig } from "./github-review-accounting"
+import { backend } from "../blood/backend"
 
-const JOURNAL = "githubReviewJournal"
-const QUEUE_LIMIT = 25
-const RECEIPT_LIMIT = 80
-const OCCURRENCE_PREFIX = "githubReviewOccurrence:"
+const CONSTANTS = backend.githubReviewJournalConstants()
+const JOURNAL = CONSTANTS.journalKey
+const OCCURRENCE_PREFIX = CONSTANTS.occurrencePrefix
 
 export interface ReviewScope { profileID: string; bindingID: string; repository: string }
 export interface ReviewSettings extends GitHubReviewRule {
@@ -61,7 +61,7 @@ interface ReviewJournalRecord {
 export interface ReviewDelivery { ruleID: string; deliveryID: string; event: GitHubReviewEvent }
 
 export function sameReviewScope(left: ReviewScope | undefined, right: ReviewScope | undefined): boolean {
-  return Boolean(left && right && left.profileID === right.profileID && left.bindingID === right.bindingID && left.repository === right.repository)
+  return backend.githubReviewJournalSameScope(left ?? null, right ?? null)
 }
 
 interface JournalOptions {
@@ -72,21 +72,7 @@ interface JournalOptions {
 }
 
 async function readJournal(storage: Pick<DurableObjectStorage, "get">): Promise<ReviewJournalRecord> {
-  return await storage.get<ReviewJournalRecord>(JOURNAL) ?? { rule: null, pending: [], recent: [] }
-}
-
-function prependReceipt(journal: ReviewJournalRecord, receipt: ReviewReceipt) {
-  journal.recent = [receipt, ...journal.recent].slice(0, RECEIPT_LIMIT)
-}
-
-function seedReceipt(rule: ReviewSettings, delivery: ReviewDelivery, runID: string, at: number): ReviewReceipt {
-  const { repository, headSHA, pullNumber } = delivery.event
-  return { runID, ruleID: rule.ruleID, ruleRevision: rule.revision, deliveryID: delivery.deliveryID, repository, headSHA, pullNumber, at, status: "queued" }
-}
-
-function ruleOwnsDelivery(rule: ReviewSettings | null, delivery: ReviewDelivery, scope: ReviewScope): rule is ReviewSettings {
-  return Boolean(rule && rule.ruleID === delivery.ruleID && sameReviewScope(scope, rule.scope) &&
-    rule.repositoryID === delivery.event.repositoryID && rule.repository === delivery.event.repository)
+  return await storage.get<ReviewJournalRecord>(JOURNAL) ?? backend.githubReviewJournalDefault<ReviewJournalRecord>()
 }
 
 /** The run and its long-lived occurrence marker share the transaction that arms Lifecycle. */
@@ -98,16 +84,19 @@ export class GitHubReviewJournal {
   async save(expectedRevision: number | null, next: ReviewSettings): Promise<boolean> {
     return this.options.storage.transaction(async (txn) => {
       const journal = await readJournal(txn)
-      if ((journal.rule?.revision ?? null) !== expectedRevision) return false
-      journal.rule = next
-      await txn.put(JOURNAL, journal)
+      const plan = backend.githubReviewJournalSavePlan<ReviewJournalRecord>({
+        journal, expectedRevision, next,
+      })
+      if (!plan.save) return false
+      await txn.put(JOURNAL, plan.journal)
       return true
     })
   }
 
   async nextWake(): Promise<number | undefined> {
-    const { pending, unconfirmed } = await this.get()
-    return !unconfirmed && pending.length ? this.options.now() : undefined
+    const journal = await this.get()
+    if (!backend.githubReviewJournalNextWakeNeeded(journal)) return undefined
+    return this.options.now()
   }
 
   async deliver(delivery: ReviewDelivery, scope: ReviewScope): Promise<"ack" | "busy"> {
@@ -119,95 +108,115 @@ export class GitHubReviewJournal {
   private async enqueue(txn: DurableObjectTransaction, delivery: ReviewDelivery, scope: ReviewScope, digest: string): Promise<"ack" | "busy"> {
     const journal = await readJournal(txn)
     const rule = journal.rule
-    if (!ruleOwnsDelivery(rule, delivery, scope)) return "ack"
-    if (await txn.get(OCCURRENCE_PREFIX + digest)) return "ack"
-    const match = matchGitHubReview(rule, delivery.event)
-    if (!rule.enabled || !match.matched) {
-      const receipt = seedReceipt(rule, delivery, crypto.randomUUID(), this.options.now())
-      await this.recordSkip(txn, journal, receipt, !rule.enabled ? "paused" : match.reason)
+    if (!backend.githubReviewJournalRuleOwnsDelivery(rule, delivery, scope)) return "ack"
+    const occurrence = await txn.get(OCCURRENCE_PREFIX + digest)
+    const decision = backend.githubReviewJournalEnqueueDecision({
+      journal, delivery, occurrence: occurrence ?? null,
+    })
+    if (decision.action === "ack") return "ack"
+    if (decision.action === "busy") return "busy"
+    if (decision.action === "skip") {
+      const runID = crypto.randomUUID()
+      const at = this.options.now()
+      const receipt = backend.githubReviewJournalSeedReceipt<ReviewReceipt>({
+        rule, delivery, runID, at,
+      })
+      const plan = backend.githubReviewJournalRecordSkipPlan<ReviewJournalRecord>({
+        journal, receipt, reason: decision.reason,
+      })
+      if (plan.changed) await txn.put(JOURNAL, plan.journal)
       return "ack"
     }
-    if (journal.pending.length >= QUEUE_LIMIT) return "busy"
-    const turn = newTurn({ state: "queued", delivery: "queue", digest, acceptedAt: this.options.now() })
-    const runID = `review_${digest}`
-    const receipt = { ...seedReceipt(rule, delivery, runID, this.options.now()), turnID: turn.id }
-    await this.options.store.beginTurn({ ...turn, githubReview: { held: false } })
-    journal.pending.push({ runID, rule, event: delivery.event, receipt, phase: "queued" })
-    await txn.put(JOURNAL, journal)
-    await txn.put(OCCURRENCE_PREFIX + digest, runID)
-    if (!journal.unconfirmed) await this.options.schedule(this.options.now())
+    const acceptedAt = this.options.now()
+    const turn = newTurn({ state: "queued", delivery: "queue", digest, acceptedAt })
+    const at = this.options.now()
+    const plan = backend.githubReviewJournalQueuePlan<ReviewJournalRecord, TurnRecord>({
+      journal, delivery, digest, turn, at,
+    })
+    await this.options.store.beginTurn(plan.beginTurn)
+    await txn.put(JOURNAL, plan.journal)
+    await txn.put(plan.occurrenceKey, plan.runID)
+    if (plan.signal) await this.options.schedule(this.options.now())
     return "ack"
-  }
-
-  private async recordSkip(txn: DurableObjectTransaction, journal: ReviewJournalRecord, receipt: ReviewReceipt, reason: string) {
-    if (journal.recent.some((run) => run.ruleID === receipt.ruleID && run.deliveryID === receipt.deliveryID)) return
-    prependReceipt(journal, { ...receipt, status: "skipped", reason })
-    await txn.put(JOURNAL, journal)
   }
 
   async head(): Promise<PendingReview | undefined> {
     const journal = await this.get()
-    return journal.unconfirmed ? undefined : journal.pending[0]
+    return backend.githubReviewJournalHead<PendingReview>(journal)
   }
 
   async hasUnresolved(): Promise<boolean> {
     const journal = await this.get()
-    return Boolean(journal.unconfirmed || journal.pending.some((run) => run.phase !== "queued"))
+    return backend.githubReviewJournalHasUnresolved(journal)
   }
 
   async update(runID: string, patch: Partial<Pick<PendingReview, "phase" | "reservation" | "finish">>, receipt?: Partial<ReviewReceipt>): Promise<PendingReview> {
     return this.options.storage.transaction(async (txn) => {
       const journal = await readJournal(txn)
-      const run = journal.pending[0]
-      if (run?.runID !== runID) throw new Error("GitHub review ownership changed")
-      const next = { ...run, ...patch, receipt: { ...run.receipt, ...receipt, turnID: run.receipt.turnID } }
-      journal.pending[0] = next
-      await txn.put(JOURNAL, journal)
-      if (receipt?.status === "running") {
-        await this.options.store.transitionTurn(run.receipt.turnID, { state: "running", startedAt: this.options.now(), githubReview: { held: true } })
+      const plan = backend.githubReviewJournalUpdatePlan<
+        ReviewJournalRecord,
+        { turnID: string; state: "running"; githubReview: { held: boolean } },
+        PendingReview
+      >({ journal, runID, patch: patch ?? null, receipt: receipt ?? null })
+      if (plan.action === "error") throw new Error(plan.error)
+      await txn.put(JOURNAL, plan.journal)
+      if (plan.transition) {
+        await this.options.store.transitionTurn(plan.transition.turnID, {
+          state: plan.transition.state,
+          startedAt: this.options.now(),
+          githubReview: plan.transition.githubReview,
+        })
       }
-      return next
+      return plan.next
     })
   }
 
   async finish(runID: string, status: "completed" | "skipped" | "blocked" | "unconfirmed", reason?: string, report?: string): Promise<void> {
     await this.options.storage.transaction(async (txn) => {
       const journal = await readJournal(txn)
-      const run = journal.pending[0]
-      if (run?.runID !== runID) return
-      const receipt: ReviewReceipt = { ...run.receipt, status, ...(reason ? { reason } : {}) }
-      if (status === "unconfirmed") journal.unconfirmed = receipt
-      prependReceipt(journal, receipt)
-      journal.pending.shift()
-      await txn.put(JOURNAL, journal)
-      await this.options.store.transitionTurn(run.receipt.turnID, {
-        state: status === "completed" ? "completed" : status === "unconfirmed" ? "unknown" : "failed",
-        finishedAt: this.options.now(), githubReview: { held: false },
+      const plan = backend.githubReviewJournalFinishPlan<
+        ReviewJournalRecord,
+        { turnID: string; state: "completed" | "unknown" | "failed"; githubReview: { held: boolean } },
+        { type: "assistant"; text: string; turnID: string }
+      >({
+        journal, runID, status, reason: reason ?? null, report: report ?? null,
       })
-      if (report) await this.options.store.appendEvent({ type: "assistant", text: report, turnID: run.receipt.turnID })
+      if (!plan.changed) return
+      await txn.put(JOURNAL, plan.journal)
+      await this.options.store.transitionTurn(plan.transition.turnID, {
+        state: plan.transition.state,
+        finishedAt: this.options.now(),
+        githubReview: plan.transition.githubReview,
+      })
+      if (plan.append) await this.options.store.appendEvent(plan.append)
     })
   }
 
   async retireIfIdle(): Promise<boolean> {
     return this.options.storage.transaction(async (txn) => {
       const journal = await readJournal(txn)
-      if (journal.unconfirmed || journal.pending.some((run) => run.phase !== "queued")) return false
-      const rule = journal.rule
-      if (!rule) return true
-      journal.rule = { ...rule, enabled: false, revision: rule.revision + 1 }
-      await this.retireQueued(journal, journal.pending)
-      journal.pending = []
-      await txn.put(JOURNAL, journal)
+      const plan = backend.githubReviewJournalRetirePlan<
+        ReviewJournalRecord,
+        { turnID: string; state: "cancelled"; githubReview: { held: boolean } }
+      >(journal)
+      if (plan.action === "return") return plan.result
+      await this.cancelRetired(plan.transitions, 0)
+      await txn.put(JOURNAL, plan.journal)
       return true
     })
   }
 
-  private async retireQueued(journal: ReviewJournalRecord, pending: PendingReview[]): Promise<void> {
-    const [run, ...remaining] = pending
-    if (!run) return
-    const now = this.options.now()
-    prependReceipt(journal, { ...run.receipt, status: "skipped", reason: "workspace_retired" })
-    await this.options.store.transitionTurn(run.receipt.turnID, { state: "cancelled", finishedAt: now, githubReview: { held: false } })
-    return this.retireQueued(journal, remaining)
+  private async cancelRetired(
+    transitions: readonly { turnID: string; state: "cancelled"; githubReview: { held: boolean } }[],
+    index: number,
+  ): Promise<void> {
+    const transition = transitions[index]
+    if (!transition) return
+    await this.options.store.transitionTurn(transition.turnID, {
+      state: transition.state,
+      finishedAt: this.options.now(),
+      githubReview: transition.githubReview,
+    })
+    await this.cancelRetired(transitions, index + 1)
   }
 }
