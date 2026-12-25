@@ -1,0 +1,210 @@
+namespace aboiteau.backend
+
+priv fn tnc_test_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n = if kind == "input" { turn_native_check_input_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "reqid" { turn_native_check_request_id_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owner" { turn_native_check_active_owner_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "owned" { turn_native_check_owned_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "command" { turn_native_check_command_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "observe" { turn_native_check_observe_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "publication" { turn_native_check_publication_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "start" { turn_native_check_start_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "wait" { turn_native_check_should_wait_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn tnc_rev() -> str {
+    "00000000-0000-4000-8000-000000000001"
+}
+
+priv fn tnc_call() -> str {
+    r#"{"sessionID":"ses_1","messageID":"msg-a.b:c_d","callID":"call1"}"#
+}
+
+priv fn tnc_input(revision: str, call: str) -> str {
+    r#"{"revisionID":"__REV__","call":__CALL__}"#
+        .replace("__REV__", revision)
+        .replace("__CALL__", call)
+}
+
+test "turn_native_check validates revision and call identities" {
+    let rev_bad = "bad"
+    let rev_upper = "AAAAAAAA-0000-4000-8000-000000000001"
+    let rev_version = "00000000-0000-0000-8000-000000000001"
+    let rev_variant = "00000000-0000-4000-c000-000000000001"
+    let invalid_call = r#"{"ok":false,"error":"Native check needs an OpenCode call identity"}"#
+    let invalid_revision = r#"{"ok":false,"error":"Invalid workspace revision"}"#
+    assert tnc_test_out("input", tnc_input(tnc_rev(), tnc_call())) == r#"{"ok":true}"#
+    assert tnc_test_out("input", tnc_input(rev_bad, tnc_call())) == invalid_revision
+    assert tnc_test_out("input", tnc_input(rev_upper, tnc_call())) == invalid_revision
+    assert tnc_test_out("input", tnc_input(rev_version, tnc_call())) == invalid_revision
+    assert tnc_test_out("input", tnc_input(rev_variant, tnc_call())) == invalid_revision
+    // Revision validation runs before call identity validation.
+    assert tnc_test_out("input", tnc_input(rev_bad, "null")) == invalid_revision
+    assert tnc_test_out("input", r#"{"revisionID":17,"call":{"sessionID":"s","messageID":"m","callID":"c"}}"#) == invalid_revision
+    assert tnc_test_out("input", tnc_input(tnc_rev(), "null")) == invalid_call
+    assert tnc_test_out("input", r#"{"revisionID":"__R__"}"#.replace("__R__", tnc_rev())) == invalid_call
+    assert tnc_test_out("input", tnc_input(tnc_rev(), "[]")) == invalid_call
+    for field in ["sessionID", "messageID", "callID"] {
+        let empty = if field == "sessionID" { r#"{"sessionID":"","messageID":"m","callID":"c"}"# }
+            else if field == "messageID" { r#"{"sessionID":"s","messageID":"","callID":"c"}"# }
+            else { r#"{"sessionID":"s","messageID":"m","callID":""}"# }
+        assert tnc_test_out("input", tnc_input(tnc_rev(), empty)) == invalid_call
+        let number = if field == "sessionID" { r#"{"sessionID":7,"messageID":"m","callID":"c"}"# }
+            else if field == "messageID" { r#"{"sessionID":"s","messageID":null,"callID":"c"}"# }
+            else { r#"{"sessionID":"s","messageID":"m","callID":true}"# }
+        assert tnc_test_out("input", tnc_input(tnc_rev(), number)) == invalid_call
+    }
+    let id256 = "a".repeat(256)
+    let id257 = "a".repeat(257)
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"__S__","messageID":"m","callID":"c"}"#.replace("__S__", id256))) == r#"{"ok":true}"#
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"__S__","messageID":"m","callID":"c"}"#.replace("__S__", id257))) == invalid_call
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"s","messageID":"__S__","callID":"c"}"#.replace("__S__", id256))) == r#"{"ok":true}"#
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"s","messageID":"__S__","callID":"c"}"#.replace("__S__", id257))) == invalid_call
+    let emoji_ok = "😀".repeat(128)
+    let emoji_bad = "😀".repeat(129)
+    // JS String.length counts UTF-16 code units: 128 emoji = 256 (allowed), 129 = 258 (refused).
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"__S__","messageID":"m","callID":"c"}"#.replace("__S__", emoji_ok))) == r#"{"ok":true}"#
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"__S__","messageID":"m","callID":"c"}"#.replace("__S__", emoji_bad))) == invalid_call
+    // The original only bounds length and type, not the character set.
+    assert tnc_test_out("input", tnc_input(tnc_rev(), r#"{"sessionID":"call with space","messageID":"m","callID":"c"}"#)) == r#"{"ok":true}"#
+}
+
+test "turn_native_check gates request ids" {
+    let err = r#"{"ok":false,"error":"Invalid native check identity"}"#
+    assert tnc_test_out("reqid", r#"{"id":"00000000-0000-4000-8000-000000000001"}"#) == r#"{"ok":true}"#
+    assert tnc_test_out("reqid", r#"{"id":"bad"}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":""}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":null}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":17}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":"00000000-0000-4000-8000-0000000000010"}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":"AAAAAAAA-0000-4000-8000-000000000001"}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":"00000000-0000-0000-8000-000000000001"}"#) == err
+    assert tnc_test_out("reqid", r#"{"id":"00000000-0000-4000-c000-000000000001"}"#) == err
+    assert tnc_test_out("reqid", r#"{}"#) == err
+}
+
+test "turn_native_check resolves the active turn owner" {
+    let no_turn = r#"{"ok":false,"error":"Native check has no active turn"}"#
+    let rev = tnc_rev()
+    let owner_ok = r#"{"ok":true,"owner":{"turnID":"turn_1","sessionID":"ses_1","operationID":"op_1","revisionID":"__R__"}}"#.replace("__R__", rev)
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1","other":"x"},"turnID":"turn_1","sessionID":"ses_1","turns":[]},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == owner_ok
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":true},"turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == r#"{"ok":true,"owner":{"turnID":"turn_1","sessionID":"ses_1","operationID":true,"revisionID":"__R__"}}"#.replace("__R__", rev)
+    for reservation in [r#""""#, "0", "null", "false"] {
+        assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":__V__},"turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__V__", reservation).replace("__R__", rev)) == no_turn
+    }
+    // Any truthy JSON value is accepted like JavaScript truthiness, including objects.
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":{"nested":1}},"turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == r#"{"ok":true,"owner":{"turnID":"turn_1","sessionID":"ses_1","operationID":{"nested":1},"revisionID":"__R__"}}"#.replace("__R__", rev)
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":null,"turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{},"turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":"weird","turnID":"turn_1","sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    for turn in [r#""""#, "0", "null", "false"] {
+        assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1"},"turnID":__V__,"sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__V__", turn).replace("__R__", rev)) == no_turn
+    }
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1"},"sessionID":"ses_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1"},"turnID":"turn_1","sessionID":"ses_2"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1"},"turnID":"turn_1"},"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"state":null,"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    assert tnc_test_out("owner", r#"{"sessionID":"ses_1","revisionID":"__R__"}"#.replace("__R__", rev)) == no_turn
+    // Both session values absent compare equal, matching undefined === undefined.
+    assert tnc_test_out("owner", r#"{"state":{"budgetReservation":{"reservationID":"op_1"},"turnID":"turn_1"},"revisionID":"__R__"}"#.replace("__R__", rev)) == r#"{"ok":true,"owner":{"turnID":"turn_1","sessionID":{"__aboiteauUndefined__":true},"operationID":"op_1","revisionID":"__R__"}}"#.replace("__R__", rev)
+}
+
+test "turn_native_check rejects foreign or missing owners" {
+    let own_err = r#"{"ok":false,"error":"Native check belongs to another operation"}"#
+    assert tnc_test_out("owned", r#"{"owner":{"turnID":"t","sessionID":"ses_1"},"sessionID":"ses_1"}"#) == r#"{"ok":true}"#
+    assert tnc_test_out("owned", r#"{"owner":{"sessionID":"ses_2"},"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":{"sessionID":17},"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":null,"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":false,"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":"","sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":"owner","sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":[],"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{"sessionID":"ses_1"}"#) == own_err
+    assert tnc_test_out("owned", r#"{}"#) == own_err
+    assert tnc_test_out("owned", r#"{"owner":{}}"#) == r#"{"ok":true}"#
+}
+
+test "turn_native_check compares pinned commands" {
+    let pinned = r#"{"ok":false,"error":"Native check command is not server-pinned"}"#
+    let changed = r#"{"ok":false,"error":"Native check grant changed"}"#
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["bun","test"],"argv":["bun","test"]}"#) == r#"{"ok":true}"#
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["test","bun"],"argv":["bun","test"]}"#) == pinned
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["bun"],"argv":["bun","test"]}"#) == pinned
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["bun","test"],"argv":["bun","test","--"]}"#) == pinned
+    assert tnc_test_out("command", r#"{"stage":"receipt","allowed":["bun","test"],"argv":["bun","test"]}"#) == r#"{"ok":true}"#
+    assert tnc_test_out("command", r#"{"stage":"receipt","allowed":["bun","other"],"argv":["bun","test"]}"#) == changed
+    assert tnc_test_out("command", r#"{"stage":"other","allowed":["bun"],"argv":["bun","x"]}"#) == pinned
+    assert tnc_test_out("command", r#"{"stage":"start"}"#) == r#"{"ok":true}"#
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["x"]}"#) == pinned
+    assert tnc_test_out("command", r#"{"stage":"receipt","argv":["x"]}"#) == changed
+    // JSON string equality ignores insignificant JSON whitespace because values are decoded first.
+    assert tnc_test_out("command", r#"{"stage":"start","allowed":["a\"b","c"],"argv":["a\"b","c"]}"#) == r#"{"ok":true}"#
+}
+
+test "turn_native_check classifies observations and receipts" {
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1"}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":null}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":5}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":false}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":null}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"queued"}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"queued"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":""}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":""}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":false}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":false}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"claimed","receipt":null}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"claimed"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","receipt":false}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"completed"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","receipt":{}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":false,"outcome":"passed"}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","receipt":{"cleanupConfirmed":true,"outcome":"passed"}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"","receipt":{"cleanupConfirmed":true,"outcome":"passed"}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true,"outcome":"failed"}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"finished","nativeOutcome":"failed"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true,"outcome":"cleanup_unknown"}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"finished","nativeOutcome":"cleanup_unknown"}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"finished","nativeOutcome":{"__aboiteauUndefined__":true}}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true,"outcome":null}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"finished","nativeOutcome":null}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true,"outcome":7}}}"#) == r#"{"kind":"result","result":{"requestID":"req_1","inputRevision":"rev_1","status":"finished","nativeOutcome":7}}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":true,"outcome":"passed"}}}"#) == r#"{"kind":"proceed"}"#
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":true,"receipt":{"cleanupConfirmed":1,"outcome":"passed"}}}"#) == r#"{"kind":"proceed"}"#
+    // Legacy raw witness shapes: only truthiness matters for cleanup and completion.
+    assert tnc_test_out("observe", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"completed","completionSHA256":"d","receipt":{"cleanupConfirmed":"yes","outcome":"passed"}}}"#) == r#"{"kind":"proceed"}"#
+}
+
+test "turn_native_check projects publication start and wait results" {
+    let p_committed = r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"committed","revisionID":"rev_2"},"nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", p_committed) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"published","publishedRevision":"rev_2","nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"committed"},"nativeOutcome":"passed"}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"published","publishedRevision":{"__aboiteauUndefined__":true},"nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"publication_queued","candidateRevision":"rev_2"},"nativeOutcome":"passed"}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"publication_queued","candidateRevision":"rev_2","nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"conflict","candidateRevision":"rev_3"},"nativeOutcome":"passed"}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"conflict","candidateRevision":"rev_3","nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"unknown","candidateRevision":"rev_4"},"nativeOutcome":"passed"}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"unknown","candidateRevision":"rev_4","nativeOutcome":"passed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"Committed","candidateRevision":"rev_5"},"nativeOutcome":"failed"}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"Committed","candidateRevision":"rev_5","nativeOutcome":"failed"}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"candidateRevision":"rev_6"}}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":{"__aboiteauUndefined__":true},"candidateRevision":"rev_6","nativeOutcome":{"__aboiteauUndefined__":true}}"#
+    assert tnc_test_out("publication", r#"{"requestID":"req_1","inputRevision":"rev_1","publication":{"status":"conflict","candidateRevision":"rev_7"},"nativeOutcome":null}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"conflict","candidateRevision":"rev_7","nativeOutcome":null}"#
+
+    assert tnc_test_out("start", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"queued"}}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"queued"}"#
+    assert tnc_test_out("start", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":"claimed"}}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":"claimed"}"#
+    assert tnc_test_out("start", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{}}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":{"__aboiteauUndefined__":true}}"#
+    assert tnc_test_out("start", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":null}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":{"__aboiteauUndefined__":true}}"#
+    assert tnc_test_out("start", r#"{"requestID":"req_1","inputRevision":"rev_1","execution":{"status":null}}"#) == r#"{"requestID":"req_1","inputRevision":"rev_1","status":null}"#
+
+    for status in ["queued", "claimed"] {
+        assert tnc_test_out("wait", r#"{"result":{"status":"__S__"}}"#.replace("__S__", status)) == "true"
+    }
+    for status in ["completed", "published", "finished", "unknown", "publication_queued", "conflict", "", "QUEUED"] {
+        assert tnc_test_out("wait", r#"{"result":{"status":"__S__"}}"#.replace("__S__", status)) == "false"
+    }
+    assert tnc_test_out("wait", r#"{"result":{}}"#) == "false"
+    assert tnc_test_out("wait", r#"{"result":null}"#) == "false"
+    assert tnc_test_out("wait", r#"{}"#) == "false"
+    assert tnc_test_out("wait", r#"{"result":{"status":1}}"#) == "false"
+}
+
+test "turn_native_check refuses malformed ABI inputs" {
+    for kind in ["input", "reqid", "owner", "owned", "command", "observe", "publication", "start", "wait"] {
+        assert tnc_test_out(kind, "not json") == "REFUSED:-2"
+        assert tnc_test_out(kind, "[]") == "REFUSED:-2"
+        assert tnc_test_out(kind, "null") == "REFUSED:-2"
+    }
+}
