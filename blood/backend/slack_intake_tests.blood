@@ -1,0 +1,400 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/slack_intake.blood.
+
+priv fn sit_out(kind: str, input: str) -> str {
+    let out: [u8; 65536] = [0; 65536]
+    let n: i32 = if kind == "constants" { slack_intake_constants_abi(mut out) }
+    else if kind == "thread" { slack_intake_thread_key_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stub" { slack_intake_stub_name_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "request" { slack_intake_request_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "body" { slack_intake_body_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "accept" { slack_intake_accept_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "store" { slack_intake_accept_store_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { slack_intake_status_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "claim" { slack_intake_claim_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "retry" { slack_intake_retry_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "drain" { slack_intake_drain_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "complete" { slack_intake_complete_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "prune" { slack_intake_history_prune_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "alarm" { slack_intake_alarm_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "http" { slack_intake_forward_http_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "ack" { slack_intake_forward_ack_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "forward" { slack_intake_forward_body_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "gate" { slack_intake_resolution_gate_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sit_event() -> str {
+    r#"{"type":"app_mention","channel":"C1","ts":"10.1","user":"U1"}"#
+}
+
+priv fn sit_input(digest_key: str) -> str {
+    "{\"key\":\"${digest_key}\",\"teamID\":\"T1\",\"dispatch\":{\"eventID\":\"Ev1\",\"appUrl\":\"https://x.test\",\"replyTs\":\"10.1\",\"event\":${sit_event()}}}"
+}
+
+test "slack intake constants match the mailbox policy" {
+    assert sit_out("constants", "") ==
+        r#"{"path":"/slack/intake","stubPrefix":"slack-intake:","pendingPrefix":"slack-intake:pending:","historyPrefix":"slack-intake:receipt:","sequenceKey":"slack-intake:sequence","maxPending":32,"maxHistory":200,"maxEventBytes":98304,"retentionMs":86400000,"dispatchTimeoutMs":240000,"backoffMs":[1000,5000,15000],"maxAttempts":4,"unavailable":{"state":"retry","reason":"dispatch-unavailable"},"retryAccess":{"state":"retry","reason":"tenancy-unavailable"},"denied":{"state":"failed","reason":"authorization-changed"}}"#
+}
+
+test "slack intake thread key strips only valid tenant agent prefixes" {
+    assert sit_out("thread", r#"{"key":"tenant:t1:agent:agent-a:C1:10"}"#) == r#"{"key":"C1:10"}"#
+    assert sit_out("thread", r#"{"key":"C1:10"}"#) == r#"{"key":"C1:10"}"#
+    assert sit_out("thread", r#"{"key":"tenant:bad!:agent:a:C1:10"}"#) ==
+        r#"{"key":"tenant:bad!:agent:a:C1:10"}"#
+    assert sit_out("stub", r#"{"key":"tenant:t1:agent:agent-a:C1:10"}"#) ==
+        r#"{"name":"slack-intake:C1:10"}"#
+    assert sit_out("stub", r#"{"key":"C1:10"}"#) == r#"{"name":"slack-intake:C1:10"}"#
+    for bad in ["{", "null", "[]", r#"{"key":5}"#] {
+        assert sit_out("thread", bad) == "REFUSED:-2"
+        assert sit_out("stub", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake request plan applies method and key precedence" {
+    assert sit_out("request", r#"{"method":"GET","queryKey":"C1:10"}"#) ==
+        r#"{"action":"status","key":"C1:10","response":null}"#
+    assert sit_out("request", r#"{"method":"GET","queryKey":"tenant:t1:agent:a:C1:10"}"#) ==
+        r#"{"action":"status","key":"tenant:t1:agent:a:C1:10","response":null}"#
+    assert sit_out("request", r#"{"method":"GET","queryKey":"a\\b"}"#) ==
+        r#"{"action":"status","key":"a\\b","response":null}"#
+    let invalid_get = r#"{"action":"reply","key":"","response":{"status":400,"json":true,"body":{"error":"invalid conversation key"},"allow":null,"cacheControl":null}}"#
+    for input in [
+        r#"{"method":"GET","queryKey":null}"#,
+        r#"{"method":"GET","queryKey":""}"#,
+        r#"{"method":"GET","queryKey":"bad key"}"#,
+        r#"{"method":"GET","queryKey":"a/b"}"#,
+        r#"{"method":"GET"}"#,
+    ] {
+        assert sit_out("request", input) == invalid_get
+    }
+    assert sit_out("request", r#"{"method":"POST","queryKey":null}"#) ==
+        r#"{"action":"read-body","key":"","response":null}"#
+    let not_allowed = r#"{"action":"reply","key":"","response":{"status":405,"json":false,"body":"method not allowed","allow":"GET, POST","cacheControl":null}}"#
+    for method in ["PUT", "DELETE", "PATCH", "HEAD", "get"] {
+        assert sit_out("request", "{\"method\":\"${method}\",\"queryKey\":\"C1:10\"}") == not_allowed
+    }
+    for bad in ["{", "null", "[]", r#"{"method":5}"#] {
+        assert sit_out("request", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake body plan checks size before schema and normalizes field order" {
+    let minimal = r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    assert sit_out("body", "{\"byteLength\":98304,\"payload\":${minimal}}") ==
+        r#"{"action":"accept","intake":{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}},"identity":[null,{"type":"message","channel":"C1","ts":"1.1"},null],"response":null}"#
+    assert sit_out("body", "{\"byteLength\":98305,\"payload\":${minimal}}") ==
+        r#"{"action":"reply","intake":null,"response":{"status":413,"json":true,"body":{"error":"Slack event is too large"},"allow":null,"cacheControl":null}}"#
+    // Size wins over an invalid or missing payload.
+    assert sit_out("body", r#"{"byteLength":98305,"payload":null}"#) ==
+        r#"{"action":"reply","intake":null,"response":{"status":413,"json":true,"body":{"error":"Slack event is too large"},"allow":null,"cacheControl":null}}"#
+
+    let full = r#"{"extra":1,"key":"C1:10","teamID":"T1","dispatch":{"extra":2,"eventID":"Ev1","appUrl":"https://x.test","replyTs":"10.1","event":{"extra":3,"type":"app_mention","channel":"C1","ts":"1.1","channel_type":"channel","thread_ts":"1.0","text":"hello","user":"U1","bot_id":"B1","subtype":"file_share","files":[{"extra":4,"id":"F1","name":"a.png","mimetype":"image/png","filetype":"png","size":5,"url_private":"https://files/x","url_private_download":"https://files/x?download=1"}]}}}"#
+    assert sit_out("body", "{\"byteLength\":100,\"payload\":${full}}") ==
+        r#"{"action":"accept","intake":{"key":"C1:10","teamID":"T1","dispatch":{"eventID":"Ev1","appUrl":"https://x.test","replyTs":"10.1","event":{"type":"app_mention","channel":"C1","ts":"1.1","channel_type":"channel","thread_ts":"1.0","text":"hello","user":"U1","bot_id":"B1","subtype":"file_share","files":[{"id":"F1","name":"a.png","mimetype":"image/png","filetype":"png","size":5,"url_private":"https://files/x","url_private_download":"https://files/x?download=1"}]}}},"identity":["T1",{"type":"app_mention","channel":"C1","ts":"1.1","channel_type":"channel","thread_ts":"1.0","text":"hello","user":"U1","bot_id":"B1","subtype":"file_share","files":[{"id":"F1","name":"a.png","mimetype":"image/png","filetype":"png","size":5,"url_private":"https://files/x","url_private_download":"https://files/x?download=1"}]},"10.1"],"response":null}"#
+
+    let invalid = r#"{"action":"reply","intake":null,"response":{"status":400,"json":true,"body":{"error":"invalid Slack event"},"allow":null,"cacheControl":null}}"#
+    let event = r#"{"type":"message","channel":"C1","ts":"1.1"}"#
+    for bad in [
+        "null",
+        "[]",
+        "{}",
+        r#"{"key":"bad key","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","teamID":null,"dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"bad id","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","appUrl":null,"event":{"type":"message","channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","replyTs":"bad id","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"channel":"C1","ts":"1.1"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","thread_ts":"bad id"}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":null}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":[null]}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":[{"id":null}]}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":[{"size":null}]}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":[{"size":{"__aboiteauNonFiniteNumber__":true}}]}}}"#,
+        r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1","files":[{"url_private":null}]}}}"#,
+    ] {
+        assert sit_out("body", "{\"byteLength\":10,\"payload\":${bad}}") == invalid
+    }
+    // Zod max counts code points, not UTF-16 units.
+    let ascii_256 = "x".repeat(256)
+    let ascii_257 = "x".repeat(257)
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"teamID\":\"${ascii_256}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}}}") ==
+        "{\"action\":\"accept\",\"intake\":{\"key\":\"C1:10\",\"teamID\":\"${ascii_256}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}},\"identity\":[\"${ascii_256}\",${event},null],\"response\":null}"
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"teamID\":\"${ascii_257}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}}}") == invalid
+    let emoji_256 = "😀".repeat(256)
+    let emoji_257 = "😀".repeat(257)
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"teamID\":\"${emoji_256}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}}}") ==
+        "{\"action\":\"accept\",\"intake\":{\"key\":\"C1:10\",\"teamID\":\"${emoji_256}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}},\"identity\":[\"${emoji_256}\",${event},null],\"response\":null}"
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"teamID\":\"${emoji_257}\",\"dispatch\":{\"eventID\":\"Ev1\",\"event\":${event}}}}") == invalid
+    let url_512 = "x".repeat(512)
+    let url_513 = "x".repeat(513)
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"dispatch\":{\"eventID\":\"Ev1\",\"appUrl\":\"${url_512}\",\"event\":${event}}}}") ==
+        "{\"action\":\"accept\",\"intake\":{\"key\":\"C1:10\",\"dispatch\":{\"eventID\":\"Ev1\",\"appUrl\":\"${url_512}\",\"event\":${event}}},\"identity\":[null,${event},null],\"response\":null}"
+    assert sit_out("body", "{\"byteLength\":10,\"payload\":{\"key\":\"C1:10\",\"dispatch\":{\"eventID\":\"Ev1\",\"appUrl\":\"${url_513}\",\"event\":${event}}}}") == invalid
+    for bad in ["{", "null", "[]", r#"{"byteLength":"10","payload":null}"#] {
+        assert sit_out("body", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake accept plan decides conflict, duplicate, capacity and store alarm" {
+    let input = sit_input("C1:10")
+    let saved = r#"{"eventID":"Ev1","key":"C1:10","digest":"d","attempts":0,"receivedAt":1,"finishedAt":10,"sequence":1,"state":"failed","reason":"x"}"#
+    // Pending conflict wins over a saved receipt and does not touch the alarm.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"other\",\"now\":100,\"saved\":null,\"pending\":[{\"eventID\":\"Ev1\",\"key\":\"K2\",\"digest\":\"d\",\"sequence\":1,\"nextAt\":50}]}") ==
+        r#"{"action":"reply","response":{"status":409,"json":true,"body":{"error":"Slack event identity conflict"},"allow":null,"cacheControl":null},"alarm":{"kind":"none"}}"#
+    // Duplicate pending row returns its key and arms the earliest pending row.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"saved\":null,\"pending\":[{\"eventID\":\"Ev2\",\"key\":\"K2\",\"digest\":\"z\",\"sequence\":2,\"nextAt\":200},{\"eventID\":\"Ev1\",\"key\":\"K1\",\"digest\":\"d\",\"sequence\":3,\"nextAt\":300}]}") ==
+        r#"{"action":"reply","response":{"status":202,"json":true,"body":{"key":"K1"},"allow":null,"cacheControl":null},"alarm":{"kind":"set","nextAt":200}}"#
+    // Duplicate saved receipt is honored only within retention; empty pending deletes the alarm.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":86400009,\"saved\":${saved},\"pending\":[]}") ==
+        r#"{"action":"reply","response":{"status":202,"json":true,"body":{"key":"C1:10"},"allow":null,"cacheControl":null},"alarm":{"kind":"delete"}}"#
+    // Exactly at retention the saved receipt is expired, so a new row is stored.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":86400010,\"saved\":{\"eventID\":\"Ev1\",\"key\":\"Kold\",\"digest\":\"d\",\"finishedAt\":10,\"sequence\":1},\"pending\":[]}") ==
+        r#"{"action":"store","response":{"status":202,"json":true,"body":{"key":"C1:10"},"allow":null,"cacheControl":null},"alarm":{"kind":"set","nextAt":86400010}}"#
+    // Saved receipt conflict still returns 409 without an alarm change.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"other\",\"now\":101,\"saved\":${saved},\"pending\":[]}") ==
+        r#"{"action":"reply","response":{"status":409,"json":true,"body":{"error":"Slack event identity conflict"},"allow":null,"cacheControl":null},"alarm":{"kind":"none"}}"#
+    // Store branch arms the existing head, or now when the mailbox is empty.
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"saved\":null,\"pending\":[{\"eventID\":\"Ev2\",\"key\":\"K2\",\"digest\":\"z\",\"sequence\":5,\"nextAt\":55}]}") ==
+        r#"{"action":"store","response":{"status":202,"json":true,"body":{"key":"C1:10"},"allow":null,"cacheControl":null},"alarm":{"kind":"set","nextAt":55}}"#
+    // Capacity counts all pending rows.
+    let full_rows = "["
+    for i in 0..32u64 {
+        if i > 0 { full_rows.push(",") }
+        full_rows.push("{\"eventID\":\"E${i}\",\"key\":\"K${i}\",\"digest\":\"d\",\"sequence\":${i},\"nextAt\":${i}}")
+    }
+    full_rows.push("]")
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"saved\":null,\"pending\":${full_rows}}") ==
+        r#"{"action":"reply","response":{"status":503,"json":true,"body":{"error":"Slack intake is full"},"allow":null,"cacheControl":null},"alarm":{"kind":"none"}}"#
+    for bad in ["{", "null"] {
+        assert sit_out("accept", bad) == "REFUSED:-2"
+    }
+    assert sit_out("accept", r#"{"input":{},"digest":"d","now":1,"saved":null,"pending":[]}"#) == "REFUSED:-2"
+    assert sit_out("accept", "{\"input\":${input},\"digest\":\"d\",\"now\":1,\"saved\":null,\"pending\":{}}") == "REFUSED:-2"
+}
+
+test "slack intake accept store plan builds ordered row put and JS sequence arithmetic" {
+    let input = sit_input("C1:10")
+    assert sit_out("store", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"currentSequence\":null}") ==
+        "{\"sequence\":1,\"row\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":1,\"input\":${input}},\"put\":{\"slack-intake:pending:Ev1\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":1,\"input\":${input}},\"slack-intake:sequence\":1}}"
+    assert sit_out("store", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"currentSequence\":41}") ==
+        "{\"sequence\":42,\"row\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":42,\"input\":${input}},\"put\":{\"slack-intake:pending:Ev1\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":42,\"input\":${input}},\"slack-intake:sequence\":42}}"
+    assert sit_out("store", "{\"input\":${input},\"digest\":\"d\",\"now\":100,\"currentSequence\":\"5\"}") ==
+        "{\"sequence\":\"51\",\"row\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":\"51\",\"input\":${input}},\"put\":{\"slack-intake:pending:Ev1\":{\"eventID\":\"Ev1\",\"key\":\"C1:10\",\"digest\":\"d\",\"attempts\":0,\"receivedAt\":100,\"nextAt\":100,\"sequence\":\"51\",\"input\":${input}},\"slack-intake:sequence\":\"51\"}}"
+    assert sit_out("store", r#"{"input":{},"digest":"d","now":1,"currentSequence":null}"#) == "REFUSED:-2"
+}
+
+test "slack intake status plan filters retention merges sorts projects and caches" {
+    let pending = r#"[{"eventID":"P2","key":"K","state":"stale","attempts":0,"receivedAt":20,"sequence":2,"nextAt":1,"reason":"kept"},{"eventID":"P1","key":"K","attempts":0,"receivedAt":10,"sequence":1,"nextAt":2}]"#
+    let history = r#"[{"eventID":"H0","key":"K","state":"delivered","attempts":1,"receivedAt":1,"finishedAt":0,"sequence":0},{"eventID":"H2","key":"K","state":"failed","attempts":2,"receivedAt":3,"finishedAt":0,"sequence":2,"reason":"dispatch-http-422"},{"eventID":"X","key":"OTHER","state":"failed","attempts":1,"receivedAt":4,"finishedAt":0,"sequence":3,"reason":"x"},{"eventID":"OLD","key":"K","state":"failed","attempts":1,"receivedAt":5,"finishedAt":-86400000,"sequence":4,"reason":"expired"}]"#
+    assert sit_out("status", "{\"key\":\"K\",\"now\":100,\"pending\":${pending},\"history\":${history}}") ==
+        r#"{"status":200,"json":true,"body":{"deliveries":[{"eventID":"P2","state":"pending","attempts":0,"receivedAt":20,"reason":"kept"},{"eventID":"H2","state":"failed","attempts":2,"receivedAt":3,"reason":"dispatch-http-422"},{"eventID":"P1","state":"pending","attempts":0,"receivedAt":10},{"eventID":"H0","state":"delivered","attempts":1,"receivedAt":1}]},"allow":null,"cacheControl":"no-store"}"#
+    // Retention boundary: now - finishedAt == retention is expired.
+    assert sit_out("status", "{\"key\":\"K\",\"now\":10,\"pending\":[],\"history\":[{\"eventID\":\"At\",\"key\":\"K\",\"state\":\"failed\",\"attempts\":1,\"receivedAt\":1,\"finishedAt\":-86399990,\"sequence\":1},{\"eventID\":\"In\",\"key\":\"K\",\"state\":\"failed\",\"attempts\":1,\"receivedAt\":1,\"finishedAt\":-86399989,\"sequence\":2}]}") ==
+        r#"{"status":200,"json":true,"body":{"deliveries":[{"eventID":"In","state":"failed","attempts":1,"receivedAt":1}]},"allow":null,"cacheControl":"no-store"}"#
+    let boundary = sit_out("status", r#"{"key":"K","observedAt":[86399999,86400000],"pending":[],"history":[{"key":"K","eventID":"first","finishedAt":0},{"key":"K","eventID":"second","finishedAt":0}]}"#)
+    assert boundary.contains("first") && !boundary.contains("second")
+    // Stable descending sort keeps equal sequences in combined order; cap is 200.
+    let many = "["
+    for i in 0..205u64 {
+        if i > 0 { many.push(",") }
+        many.push("{\"eventID\":\"H${i}\",\"key\":\"K\",\"state\":\"delivered\",\"attempts\":1,\"receivedAt\":${i},\"finishedAt\":10,\"sequence\":${i}}")
+    }
+    many.push("]")
+    let out = sit_out("status", "{\"key\":\"K\",\"now\":20,\"pending\":[],\"history\":${many}}")
+    assert out.len() > 100 && out.contains("\"eventID\":\"H204\"") && out.contains("\"eventID\":\"H5\"")
+    assert !out.contains("\"eventID\":\"H4\"")
+    let tie = sit_out("status", r#"{"key":"K","now":20,"pending":[{"eventID":"P","key":"K","attempts":0,"receivedAt":1,"sequence":5,"nextAt":1}],"history":[{"eventID":"H1","key":"K","state":"delivered","attempts":1,"receivedAt":2,"finishedAt":10,"sequence":5},{"eventID":"H2","key":"K","state":"delivered","attempts":1,"receivedAt":3,"finishedAt":10,"sequence":5}]}"#)
+    assert tie == r#"{"status":200,"json":true,"body":{"deliveries":[{"eventID":"P","state":"pending","attempts":0,"receivedAt":1},{"eventID":"H1","state":"delivered","attempts":1,"receivedAt":2},{"eventID":"H2","state":"delivered","attempts":1,"receivedAt":3}]},"allow":null,"cacheControl":"no-store"}"#
+    for bad in ["{", "null", r#"{"key":"K","now":1,"pending":{},"history":[]}"#, r#"{"key":"K","now":1,"pending":[],"history":{}}"#] {
+        assert sit_out("status", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake claim plan orders pending rows and reserves attempts" {
+    let row = r#"{"eventID":"E1","key":"K","digest":"d","attempts":0,"receivedAt":5,"nextAt":10,"sequence":2,"input":{}}"#
+    let early = r#"{"eventID":"E0","key":"K","digest":"d","attempts":0,"receivedAt":1,"nextAt":5,"sequence":1,"input":{}}"#
+    assert sit_out("claim", r#"{"rows":[],"now":100}"#) ==
+        r#"{"action":"idle","alarm":{"kind":"none"},"row":null,"claimed":null,"putKey":"","result":null}"#
+    // Waiting head sets the alarm to its raw nextAt.
+    assert sit_out("claim", "{\"rows\":[{\"eventID\":\"E2\",\"attempts\":0,\"nextAt\":150,\"sequence\":9},{\"eventID\":\"E1\",\"attempts\":0,\"nextAt\":120,\"sequence\":3}],\"now\":100}") ==
+        r#"{"action":"idle","alarm":{"kind":"set","nextAt":120},"row":null,"claimed":null,"putKey":"","result":null}"#
+    // Attempts at max complete as unconfirmed retry-exhausted.
+    assert sit_out("claim", r#"{"rows":[{"eventID":"E1","attempts":4,"nextAt":0,"sequence":1}],"now":100}"#) ==
+        r#"{"action":"complete","alarm":{"kind":"none"},"row":{"eventID":"E1","attempts":4,"nextAt":0,"sequence":1},"claimed":null,"putKey":"","result":{"state":"unconfirmed","reason":"retry-exhausted"}}"#
+    // Claims update attempts/nextAt in place; ordered head wins; backoff for attempt 1 is 1000.
+    assert sit_out("claim", "{\"rows\":[${row},${early}],\"now\":100}") ==
+        r#"{"action":"claim","alarm":{"kind":"set","nextAt":241100},"row":null,"claimed":{"eventID":"E0","key":"K","digest":"d","attempts":1,"receivedAt":1,"nextAt":241100,"sequence":1,"input":{}},"putKey":"slack-intake:pending:E0","result":null}"#
+    // Attempt 2 backoff is 5000; attempt 3 backoff is 15000.
+    assert sit_out("claim", r#"{"rows":[{"eventID":"E1","attempts":1,"nextAt":0,"sequence":1}],"now":100}"#) ==
+        r#"{"action":"claim","alarm":{"kind":"set","nextAt":245100},"row":null,"claimed":{"eventID":"E1","attempts":2,"nextAt":245100,"sequence":1},"putKey":"slack-intake:pending:E1","result":null}"#
+    assert sit_out("claim", r#"{"rows":[{"eventID":"E1","attempts":2,"nextAt":0,"sequence":1}],"now":100}"#) ==
+        r#"{"action":"claim","alarm":{"kind":"set","nextAt":255100},"row":null,"claimed":{"eventID":"E1","attempts":3,"nextAt":255100,"sequence":1},"putKey":"slack-intake:pending:E1","result":null}"#
+    for bad in ["{", "null", r#"{"rows":{},"now":1}"#] {
+        assert sit_out("claim", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake retry and drain plans preserve terminal precedence" {
+    assert sit_out("retry", r#"{"row":{"eventID":"E1","attempts":1,"nextAt":5,"sequence":1},"now":1000}"#) ==
+        r#"{"row":{"eventID":"E1","attempts":1,"nextAt":2000,"sequence":1},"putKey":"slack-intake:pending:E1","alarm":{"kind":"set","nextAt":2000}}"#
+    assert sit_out("retry", r#"{"row":{"eventID":"E1","attempts":2,"nextAt":5,"sequence":1},"now":1000}"#) ==
+        r#"{"row":{"eventID":"E1","attempts":2,"nextAt":6000,"sequence":1},"putKey":"slack-intake:pending:E1","alarm":{"kind":"set","nextAt":6000}}"#
+    assert sit_out("retry", r#"{"row":{"eventID":"E1","attempts":3,"nextAt":5,"sequence":1},"now":1000}"#) ==
+        r#"{"row":{"eventID":"E1","attempts":3,"nextAt":16000,"sequence":1},"putKey":"slack-intake:pending:E1","alarm":{"kind":"set","nextAt":16000}}"#
+    assert sit_out("retry", r#"{"row":{"eventID":"E1","attempts":1.5,"nextAt":5,"sequence":1},"now":1000.25}"#) ==
+        r#"{"row":{"eventID":"E1","attempts":1.5,"nextAt":16000.25,"sequence":1},"putKey":"slack-intake:pending:E1","alarm":{"kind":"set","nextAt":16000.25}}"#
+    assert sit_out("retry", r#"{"row":{"eventID":"E1","attempts":0,"nextAt":5,"sequence":1},"now":1000}"#) ==
+        r#"{"row":{"eventID":"E1","attempts":0,"nextAt":16000,"sequence":1},"putKey":"slack-intake:pending:E1","alarm":{"kind":"set","nextAt":16000}}"#
+
+    let row = r#"{"eventID":"E1","attempts":1,"sequence":7}"#
+    let current = r#"{"eventID":"E1","attempts":1,"sequence":7}"#
+    assert sit_out("drain", "{\"row\":${row},\"current\":null,\"result\":{\"state\":\"delivered\"}}") ==
+        r#"{"action":"ignore","delayMs":0,"terminalResult":null}"#
+    assert sit_out("drain", "{\"row\":${row},\"current\":{\"eventID\":\"E1\",\"attempts\":1,\"sequence\":8},\"result\":{\"state\":\"delivered\"}}") ==
+        r#"{"action":"ignore","delayMs":0,"terminalResult":null}"#
+    assert sit_out("drain", "{\"row\":${row},\"current\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"result\":{\"state\":\"delivered\"}}") ==
+        r#"{"action":"ignore","delayMs":0,"terminalResult":null}"#
+    assert sit_out("drain", "{\"row\":${row},\"current\":${current},\"result\":{\"state\":\"retry\",\"reason\":\"dispatch-unavailable\"}}") ==
+        r#"{"action":"retry","delayMs":1000,"terminalResult":null}"#
+    assert sit_out("drain", "{\"row\":{\"eventID\":\"E1\",\"attempts\":3,\"sequence\":7},\"current\":{\"eventID\":\"E1\",\"attempts\":3,\"sequence\":7},\"result\":{\"state\":\"retry\",\"reason\":\"dispatch-unavailable\"}}") ==
+        r#"{"action":"retry","delayMs":15000,"terminalResult":null}"#
+    assert sit_out("drain", "{\"row\":{\"eventID\":\"E1\",\"attempts\":4,\"sequence\":7},\"current\":{\"eventID\":\"E1\",\"attempts\":4,\"sequence\":7},\"result\":{\"state\":\"retry\",\"reason\":\"dispatch-unavailable\"}}") ==
+        r#"{"action":"complete","delayMs":0,"terminalResult":{"state":"unconfirmed","reason":"retry-exhausted"}}"#
+    assert sit_out("drain", "{\"row\":${row},\"current\":${current},\"result\":{\"state\":\"failed\",\"reason\":\"dispatch-http-422\"}}") ==
+        r#"{"action":"complete","delayMs":0,"terminalResult":{"state":"failed","reason":"dispatch-http-422"}}"#
+    assert sit_out("drain", "{\"row\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"current\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"result\":{\"state\":\"failed\",\"reason\":\"dispatch-http-422\"}}") ==
+        r#"{"action":"complete","delayMs":0,"terminalResult":{"state":"unconfirmed","reason":"prior-dispatch-unknown"}}"#
+    assert sit_out("drain", "{\"row\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"current\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"result\":{\"state\":\"unconfirmed\",\"reason\":\"dispatch-outcome-unknown\"}}") ==
+        r#"{"action":"complete","delayMs":0,"terminalResult":{"state":"unconfirmed","reason":"dispatch-outcome-unknown"}}"#
+    assert sit_out("drain", "{\"row\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"current\":{\"eventID\":\"E1\",\"attempts\":2,\"sequence\":7},\"result\":{\"state\":\"delivered\"}}") ==
+        r#"{"action":"complete","delayMs":0,"terminalResult":{"state":"delivered"}}"#
+}
+
+test "slack intake complete, prune and alarm plans build ordered storage effects" {
+    let row = r#"{"eventID":"E1","key":"K","digest":"d","attempts":2,"receivedAt":5,"nextAt":9,"sequence":7,"input":{}}"#
+    assert sit_out("complete", "{\"row\":${row},\"result\":{\"state\":\"failed\",\"reason\":\"dispatch-http-422\"},\"finishedAt\":100}") ==
+        r#"{"receipt":{"eventID":"E1","key":"K","digest":"d","attempts":2,"receivedAt":5,"finishedAt":100,"sequence":7,"state":"failed","reason":"dispatch-http-422"},"receiptKey":"slack-intake:receipt:E1","pendingKey":"slack-intake:pending:E1"}"#
+    assert sit_out("complete", "{\"row\":${row},\"result\":{\"state\":\"delivered\"},\"finishedAt\":100}") ==
+        r#"{"receipt":{"eventID":"E1","key":"K","digest":"d","attempts":2,"receivedAt":5,"finishedAt":100,"sequence":7,"state":"delivered"},"receiptKey":"slack-intake:receipt:E1","pendingKey":"slack-intake:pending:E1"}"#
+    assert sit_out("complete", "{\"row\":null,\"result\":{},\"finishedAt\":1}") == "REFUSED:-2"
+
+    // Prune orders by descending sequence, drops expired and overflow past 200, and batches at 128.
+    let entries = "["
+    for i in 0..200u64 {
+        if i > 0 { entries.push(",") }
+        entries.push("[\"k${i}\",{\"sequence\":${i},\"finishedAt\":900}]")
+    }
+    entries.push("]")
+    assert sit_out("prune", "{\"entries\":${entries},\"now\":1000}") ==
+        r#"{"batches":[]}"#
+    assert sit_out("prune", r#"{"entries":[["a",{"sequence":1,"finishedAt":900}],["b",{"sequence":2,"finishedAt":-100000000}],["c",{"sequence":2,"finishedAt":950}],["d",{"sequence":3,"finishedAt":-99999999}]],"now":1000}"#) ==
+        r#"{"batches":[["d","b"]]}"#
+    let many = "["
+    for i in 0..140u64 {
+        if i > 0 { many.push(",") }
+        many.push("[\"k${i}\",{\"sequence\":${i},\"finishedAt\":-100000000}]")
+    }
+    many.push("]")
+    let pruned = sit_out("prune", "{\"entries\":${many},\"now\":1000}")
+    assert pruned.starts_with(r#"{"batches":[["#) && pruned.contains("], [") == false
+    assert pruned.contains(r#"],["k11"#)
+    assert sit_out("prune", r#"{"entries":{},"now":1}"#) == "REFUSED:-2"
+
+    assert sit_out("alarm", r#"{"rows":[]}"#) == r#"{"kind":"delete"}"#
+    assert sit_out("alarm", r#"{"rows":[{"eventID":"E2","sequence":2,"nextAt":200},{"eventID":"E1","sequence":1,"nextAt":100}]}"#) ==
+        r#"{"kind":"set","nextAt":100}"#
+    assert sit_out("alarm", r#"{"rows":{}}"#) == "REFUSED:-2"
+}
+
+test "slack intake forward plans classify HTTP, ack and body field order" {
+    assert sit_out("http", r#"{"ok":true,"status":202}"#) ==
+        r#"{"cancelBody":false,"result":null}"#
+    for status in [429.0f64, 500.0, 503.0, 599.0] {
+        assert sit_out("http", "{\"ok\":false,\"status\":${status}}") ==
+            r#"{"cancelBody":true,"result":{"state":"retry","reason":"dispatch-unavailable"}}"#
+    }
+    assert sit_out("http", r#"{"ok":false,"status":400}"#) ==
+        r#"{"cancelBody":true,"result":{"state":"failed","reason":"dispatch-http-400"}}"#
+    assert sit_out("http", r#"{"ok":false,"status":422}"#) ==
+        r#"{"cancelBody":true,"result":{"state":"failed","reason":"dispatch-http-422"}}"#
+    assert sit_out("http", r#"{"ok":false,"status":499}"#) ==
+        r#"{"cancelBody":true,"result":{"state":"failed","reason":"dispatch-http-499"}}"#
+
+    assert sit_out("ack", r#"{"payload":{"ok":true}}"#) == r#"{"state":"delivered"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"extra":1,"image":""}}"#) == r#"{"state":"delivered"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"duplicate":false,"unconfirmed":false,"queued":true}}"#) ==
+        r#"{"state":"delivered"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"duplicate":true}}"#) ==
+        r#"{"state":"unconfirmed","reason":"dispatch-outcome-unknown"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"unconfirmed":true,"queued":false}}"#) ==
+        r#"{"state":"unconfirmed","reason":"dispatch-outcome-unknown"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"queued":false}}"#) ==
+        r#"{"state":"failed","reason":"conversation-refused-event"}"#
+    assert sit_out("ack", r#"{"payload":{"ok":true,"image":"F1"}}"#) ==
+        r#"{"state":"failed","reason":"conversation-refused-event"}"#
+    let invalid = r#"{"state":"retry","reason":"invalid-dispatch-ack"}"#
+    for payload in [
+        "null", "[]", "1", "\"x\"", "{}",
+        r#"{"ok":false}"#, r#"{"ok":1}"#, r#"{"ok":null}"#,
+        r#"{"ok":true,"duplicate":null}"#, r#"{"ok":true,"duplicate":1}"#,
+        r#"{"ok":true,"unconfirmed":"true"}"#, r#"{"ok":true,"queued":null}"#,
+        r#"{"ok":true,"image":null}"#, r#"{"ok":true,"image":5}"#,
+    ] {
+        assert sit_out("ack", "{\"payload\":${payload}}") == invalid
+    }
+
+    let input = sit_input("C1:10")
+    assert sit_out("forward", "{\"input\":${input}}") ==
+        r#"{"body":{"eventID":"Ev1","appUrl":"https://x.test","replyTs":"10.1","event":{"type":"app_mention","channel":"C1","ts":"10.1","user":"U1"},"teamID":"T1"}}"#
+    let no_team = r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    assert sit_out("forward", "{\"input\":${no_team}}") ==
+        r#"{"body":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    // Dispatch own teamID is overwritten by intake.teamID in place; absent intake drops it.
+    let own_team = r#"{"key":"C1:10","teamID":"T9","dispatch":{"eventID":"Ev1","teamID":"T1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    assert sit_out("forward", "{\"input\":${own_team}}") ==
+        r#"{"body":{"eventID":"Ev1","teamID":"T9","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    let own_no_team = r#"{"key":"C1:10","dispatch":{"eventID":"Ev1","teamID":"T1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+    assert sit_out("forward", "{\"input\":${own_no_team}}") ==
+        r#"{"body":{"eventID":"Ev1","event":{"type":"message","channel":"C1","ts":"1.1"}}}"#
+}
+
+test "slack intake resolution gate enforces unavailable, invalid and key matching precedence" {
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"unavailable","cause":{}},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"retry"}"#
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"invalid","reason":"bad"},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    // Legacy resolution allows plain keys and rejects namespaced keys.
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"legacy"},"tenancyPresent":false,"tenancyMode":null}"#) ==
+        r#"{"action":"continue"}"#
+    assert sit_out("gate", r#"{"key":"tenant:t1:agent:a1:C1:10","resolution":{"state":"legacy"},"tenancyPresent":false,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    // Unbound: only explicit legacy mode accepts a plain key.
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"unbound"},"tenancyPresent":false,"tenancyMode":null}"#) ==
+        r#"{"action":"continue"}"#
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"unbound"},"tenancyPresent":true,"tenancyMode":"legacy"}"#) ==
+        r#"{"action":"continue"}"#
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"unbound"},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    assert sit_out("gate", r#"{"key":"tenant:t1:agent:a1:C1:10","resolution":{"state":"unbound"},"tenancyPresent":false,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    // Resolved: the key must equal conversationKey(agent, threadKey(key)).
+    assert sit_out("gate", r#"{"key":"tenant:t1:agent:a1:C1:10","resolution":{"state":"resolved","agent":{"tenantID":"t1","agentID":"a1"}},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"continue"}"#
+    assert sit_out("gate", r#"{"key":"tenant:t1:agent:a2:C1:10","resolution":{"state":"resolved","agent":{"tenantID":"t1","agentID":"a1"}},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    assert sit_out("gate", r#"{"key":"C1:10","resolution":{"state":"resolved","agent":{"tenantID":"t1","agentID":"a1"}},"tenancyPresent":true,"tenancyMode":null}"#) ==
+        r#"{"action":"denied"}"#
+    for bad in ["{", "null", r#"{"key":5,"resolution":{},"tenancyPresent":false,"tenancyMode":null}"#] {
+        assert sit_out("gate", bad) == "REFUSED:-2"
+    }
+}
+
+test "slack intake ABI refuses a too-small output buffer" {
+    let small: [u8; 4] = [0; 4]
+    assert slack_intake_constants_abi(mut small) == -1
+    assert slack_intake_request_plan_abi(std.bytes.of_str(r#"{"method":"POST","queryKey":null}"#), mut small) == -1
+}

@@ -211,6 +211,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-slack-ingress.ts` | Slack ingress gates, event routing and acknowledgement plans (Wasm signatures) |
 | `src/blood/api-automation-webhook-route.ts` | Automation webhook scope, forwarding and response plans (typed portal) |
 | `src/blood/wasm-automation-webhook-route.ts` | Automation webhook scope, forwarding and response plans (Wasm signatures) |
+| `src/blood/api-slack-intake.ts` | Slack intake mailbox admission, deduplication and status (typed portal) |
+| `src/blood/wasm-slack-intake.ts` | Slack intake mailbox admission, deduplication and status (Wasm signatures) |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
 
 ## How the instance loads
@@ -466,6 +468,7 @@ listed decisions are resolved inside Blood.
 | `src/slack-ingress.ts` | `slack_ingress.blood` | Signature gates, event routing, tenancy and acknowledgement | Signature verification, registration and HTTP I/O |
 | `src/conversation/workspace-review-selection.ts` | `workspace_review.blood` | Revision query validation, bound receipt selection and head matching | URLSearchParams reads and native errors |
 | `src/automation-webhook-route.ts` | `automation_webhook_route.blood` | Scope, proofs, forwarding and response plans | WebCrypto, settings and HTTP I/O |
+| `src/slack-intake.ts` | `slack_intake.blood` | Mailbox admission, deduplication and status | Storage and HTTP I/O |
 | `src/work-run-transfer-store.ts` | `work_run_transfer_store.blood` (reusing `turn_replies.blood` `TR_TRANSFER_REPLY_LIMIT`, `alerts.blood` `format_number`, `abi.blood` JSON/UTF/`trim_js` helpers and `std.text.ascii_lower_str`) | store constants (select column list/order, reply/list/cleanup bounds and exact error texts), TransferRow-to-record projection with field order and nullable fields (null/falsy row -> null), reply UTF-8 byte gate with exact 65536-byte error, JavaScript-whitespace trim plus ASCII-only email normalization, recipient offer eligibility (strict expiry, recipient digest match, claimed-owner branch) and claimed-owner projection | D1 prepare/bind/first/run/all and SQL atomic claim snapshot guard plus EXISTS joins, clocks (`Date.now` in cleanup), `Error` throwing, promise sequencing and orchestration |
 
 ## What remains in TypeScript
@@ -5240,3 +5243,46 @@ and response consumption; they exclude network and real DO latency.
 GitHub review webhook and Blood backend) passed 21 tests; the automation webhook
 Workers suite passed 12, including its simulated receipt failure. Typecheck passed.
 `bun run check:quality` passed without baseline changes.
+
+### Slack intake mailbox (2026-12-25)
+
+`blood/backend/slack_intake.blood` owns admission and normalized identity field
+order, mailbox naming, duplicate/conflict and capacity decisions, receipt
+retention, stable queue ordering, retry reservations, dispatch authorization
+against current bindings, acknowledgement classification, completion and
+pruning. The 18 `slack_intake_*` exports use the existing JSON ABI.
+`src/slack-intake.ts` retains its four public exports and runs the planned
+effects through the existing clock, Web Crypto, storage transaction, alarm,
+access, fetch, timeout and logging interfaces. A claim reserves its wake before
+fetch; completion checks sequence and attempt before applying writes.
+The obsolete TypeScript legacy-mode allowance was removed.
+
+The host passes row indices in place of pending event bodies during queue
+decisions, then restores the selected input before writing the claim. This
+keeps up to 32 large bodies out of the sort. Transport limits unknown JSON
+nesting beyond the readable schema and reversibly encodes isolated UTF-16
+units so normalized event bytes survive a Wasm round trip. The request byte
+limit precedes JSON parsing.
+
+Compared with `43acb69f` in Bun using fixed clocks and mock storage and fetch:
+115 checks, zero differences in the compared paths, stub names, response
+status/headers/body, ordered storage operations, alarms, stored JSON and
+dispatch requests. Cases included capacity, retention boundaries, large and
+malformed input, deep unknown fields, lone surrogates, tenancy, retries and
+terminal outcomes. A local benchmark on macOS arm64, Bun 1.4.4, measured the
+median of five warmed rounds of 200 requests including response consumption:
+
+| Empty mailbox, µs/request | Previous TS | Blood via Wasm |
+| --- | ---: | ---: |
+| Accept synthetic mention | 40.99 | 85.66 |
+| Read status | 2.98 | 8.99 |
+
+These measurements include host serialization and mock storage. Production
+Durable Object latency and CPU under load remain unmeasured.
+
+`bun run check:blood`, `build:blood` and `test:blood` passed (1,400 tests,
+13 Slack intake tests). The rebuilt Wasm has zero imports, 17,751,293 bytes,
+SHA-256 `deb5b28e92d0eefce6b99b6dd9a107bd20cc3ab631ccb331535a91a9e913fe75`.
+Targeted Bun suites (`blood-backend`, `slack-auth`, `slack-forms`) passed 30
+tests; Workers (`slack-intake`, `slack-routing`) passed 21. Typecheck and
+quality passed with unchanged baselines. Full integration gates run separately.

@@ -1,0 +1,1390 @@
+namespace aboiteau.backend
+
+// Pure Slack intake policy from src/slack-intake.ts.
+//
+// Intake schema validation and normalized field order, conversation-key/stub
+// naming, route/method/body-size/reply precedence, receipt retention, accept
+// conflict/full/sequence plans, status projection, pending ordering, claim and
+// retry/exhaustion plans, completion receipt/pruning/alarm plans, resolution
+// key matching, forward body field order, HTTP/ack outcome classification and
+// terminal-result precedence live here.
+// TypeScript retains Request/Response construction, body reading and JSON.parse,
+// TextEncoder/SHA-256 digests, Durable Object storage reads/writes/transactions,
+// clocks, alarms, tenant/actor/access seams, conversation fetch, timers and
+// AbortController, logging, and async orchestration.
+//
+// Reuses abi.blood JSON/text helpers, conversation_admissions.blood ordered
+// object/number/equality helpers, work_turn_link.blood conversation-key
+// validation, tenancy.blood key parsing/prefix/naming/mode, control_plane.blood
+// JS number/string coercion, slack_forms.blood JS number parsing/formatting and
+// provider_catalog_cache.blood JSON integer-number encoding.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or an invalid wrapper shape
+// returns -2, a too-small output buffer returns -1):
+//   slack_intake_constants (no input)
+//     -> {path,stubPrefix,pendingPrefix,historyPrefix,sequenceKey,maxPending,
+//         maxHistory,maxEventBytes,retentionMs,dispatchTimeoutMs,backoffMs,
+//         maxAttempts,unavailable,retryAccess,denied}
+//   slack_intake_thread_key {key} -> {key}
+//   slack_intake_stub_name {key} -> {name}
+//   slack_intake_request_plan {method,queryKey?}
+//     -> {action:"status"|"read-body"|"reply",key,response:Response|null}
+//   slack_intake_body_plan {byteLength,payload}
+//     -> {action:"accept"|"reply",intake:Intake|null,identity?:[teamID,event,replyTs],response:Response|null}
+//   slack_intake_accept_plan {input,digest,now,saved,pending}
+//     -> {action:"store"|"reply",response:Response,alarm:Alarm}
+//   slack_intake_accept_store_plan {input,digest,now,currentSequence}
+//     -> {sequence,row,put}
+//   slack_intake_status_plan {key,now,pending,history,observedAt?} -> Response
+//   slack_intake_claim_plan {rows,now}
+//     -> {action:"idle"|"claim"|"complete",alarm,row,claimed,putKey,result}
+//   slack_intake_retry_plan {row,now} -> {row,putKey,alarm}
+//   slack_intake_drain_plan {row,current,result}
+//     -> {action:"ignore"|"retry"|"complete",delayMs,terminalResult}
+//   slack_intake_complete_plan {row,result,finishedAt}
+//     -> {receipt,receiptKey,pendingKey}
+//   slack_intake_history_prune_plan {entries,now} -> {batches:[[str]]}
+//   slack_intake_alarm_plan {rows} -> Alarm
+//   slack_intake_forward_http_plan {ok,status}
+//     -> {cancelBody,result:DispatchResult|null}
+//   slack_intake_forward_ack_plan {payload} -> DispatchResult
+//   slack_intake_forward_body_plan {input} -> {body}
+//   slack_intake_resolution_gate {key,resolution,tenancyPresent,tenancyMode?}
+//     -> {action:"continue"|"denied"|"retry"}
+// Response = {status:number,json:bool,body:any,allow:str|null,cacheControl:str|null}
+// Alarm = {kind:"none"} | {kind:"delete"} | {kind:"set",nextAt:any}
+
+const SI_PATH: str = "/slack/intake"
+const SI_STUB_PREFIX: str = "slack-intake:"
+const SI_PENDING_PREFIX: str = "slack-intake:pending:"
+const SI_HISTORY_PREFIX: str = "slack-intake:receipt:"
+const SI_SEQUENCE_KEY: str = "slack-intake:sequence"
+const SI_MAX_PENDING: f64 = 32.0
+const SI_MAX_HISTORY: u64 = 200
+const SI_MAX_EVENT_BYTES: f64 = 96.0 * 1024.0
+const SI_RETENTION_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0
+const SI_DISPATCH_TIMEOUT_MS: f64 = 240_000.0
+const SI_MAX_ATTEMPTS: f64 = 4.0
+const SI_BACKOFF_1: f64 = 1_000.0
+const SI_BACKOFF_2: f64 = 5_000.0
+const SI_BACKOFF_3: f64 = 15_000.0
+const SI_MAX_BATCH_KEYS: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Structs
+
+@derive(std.Json)
+pub struct SiKeyIn {
+    key: str = ""
+}
+
+@derive(std.Json)
+pub struct SiRequestIn {
+    method: str = ""
+    queryKey: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SiBodyIn {
+    byteLength: f64 = 0.0
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiAcceptIn {
+    input: std.json.Value = .Null
+    digest: str = ""
+    now: f64 = 0.0
+    saved: std.json.Value = .Null
+    pending: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiAcceptStoreIn {
+    input: std.json.Value = .Null
+    digest: str = ""
+    now: f64 = 0.0
+    currentSequence: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiStatusIn {
+    key: str = ""
+    now: f64 = 0.0
+    pending: std.json.Value = .Null
+    history: std.json.Value = .Null
+    observedAt: Vec<f64> = []
+}
+
+@derive(std.Json)
+pub struct SiRowsIn {
+    rows: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SiRetryIn {
+    row: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SiDrainIn {
+    row: std.json.Value = .Null
+    current: std.json.Value = .Null
+    result: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiCompleteIn {
+    row: std.json.Value = .Null
+    result: std.json.Value = .Null
+    finishedAt: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SiPruneIn {
+    entries: std.json.Value = .Null
+    now: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SiRowsOnlyIn {
+    rows: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json)
+pub struct SiForwardHttpIn {
+    ok: bool = false
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SiForwardAckIn {
+    payload: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiForwardBodyIn {
+    input: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct SiResolutionIn {
+    key: str = ""
+    resolution: std.json.Value = .Null
+    tenancyPresent: bool = false
+    tenancyMode: Option<str> = .None
+}
+
+struct SiIndexedRow {
+    value: std.json.Value
+    index: u64
+}
+
+struct SiPruneEntry {
+    key: str
+    receipt: std.json.Value
+    index: u64
+}
+
+struct SiStatusEntry {
+    value: std.json.Value
+    pending: bool
+    index: u64
+}
+
+// ---------------------------------------------------------------------------
+// JSON and JavaScript value helpers
+
+priv fn si_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn si_bool(flag: bool) -> std.json.Value {
+    .Bool { value: flag }
+}
+
+priv fn si_num(number: f64) -> std.json.Value {
+    provider_catalog_number_value(number)
+}
+
+priv fn si_value_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv fn si_string_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { out.push(si_str(item)) }
+    .List { items: out }
+}
+
+priv fn si_has_field(value: std.json.Value, key: str) -> bool {
+    ca_opt_field(value, key).is_some()
+}
+
+priv fn si_to_number(value: std.json.Value) -> f64 {
+    match value {
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => parsed,
+            .None => std.f64.NAN,
+        },
+        .Bool { value: flag } => if flag { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Str { value: text } => js_number(text),
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn si_field_number_js(value: std.json.Value, key: str) -> f64 {
+    match ca_opt_field(value, key) {
+        .Some(found) => si_to_number(found),
+        .None => std.f64.NAN
+    }
+}
+
+priv fn si_copy_object(value: std.json.Value) -> std.json.Value {
+    let out = ca_empty_object()
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out = ca_set(out, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn si_without_field(value: std.json.Value, key: str) -> std.json.Value {
+    let out = ca_empty_object()
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] != key {
+                    out = ca_set(out, keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+priv fn si_include_field(out: std.json.Value, source: std.json.Value, key: str) -> std.json.Value {
+    match ca_opt_field(source, key) {
+        .Some(found) => ca_set(out, key, found),
+        .None => out
+    }
+}
+
+priv fn si_merge_object(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let out = si_copy_object(base)
+    match extra {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out = ca_set(out, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Response, alarm and result plans
+
+priv fn si_response(
+    status: f64,
+    json: bool,
+    body: std.json.Value,
+    allow: Option<str>,
+    cache_control: Option<str>,
+) -> std.json.Value {
+    let out = ca_empty_object()
+    let out = ca_set(out, "status", si_num(status))
+    let out = ca_set(out, "json", si_bool(json))
+    let out = ca_set(out, "body", body)
+    let out = ca_set(out, "allow", match allow { .Some(text) => si_str(text), .None => .Null })
+    ca_set(out, "cacheControl", match cache_control { .Some(text) => si_str(text), .None => .Null })
+}
+
+priv fn si_json_response(status: f64, body: std.json.Value) -> std.json.Value {
+    si_response(status, true, body, .None, .None)
+}
+
+priv fn si_error_response(status: f64, message: str) -> std.json.Value {
+    si_json_response(status, ca_set(ca_empty_object(), "error", si_str(message)))
+}
+
+priv fn si_alarm_none() -> std.json.Value {
+    ca_set(ca_empty_object(), "kind", si_str("none"))
+}
+
+priv fn si_alarm_delete() -> std.json.Value {
+    ca_set(ca_empty_object(), "kind", si_str("delete"))
+}
+
+priv fn si_alarm_set(next_at: std.json.Value) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "kind", si_str("set"))
+    ca_set(out, "nextAt", next_at)
+}
+
+priv fn si_dispatch_result(state: str, reason: str) -> std.json.Value {
+    let out = ca_set(ca_empty_object(), "state", si_str(state))
+    ca_set(out, "reason", si_str(reason))
+}
+
+priv fn si_delivered() -> std.json.Value {
+    ca_set(ca_empty_object(), "state", si_str("delivered"))
+}
+
+priv fn si_dispatch_retry(reason: str) -> std.json.Value {
+    si_dispatch_result("retry", reason)
+}
+
+// ---------------------------------------------------------------------------
+// Constants and identity naming
+
+pub fn slack_intake_constants_value() -> std.json.Value {
+    let backoff: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    backoff.push(si_num(SI_BACKOFF_1))
+    backoff.push(si_num(SI_BACKOFF_2))
+    backoff.push(si_num(SI_BACKOFF_3))
+    let out = ca_empty_object()
+    let out = ca_set(out, "path", si_str(SI_PATH))
+    let out = ca_set(out, "stubPrefix", si_str(SI_STUB_PREFIX))
+    let out = ca_set(out, "pendingPrefix", si_str(SI_PENDING_PREFIX))
+    let out = ca_set(out, "historyPrefix", si_str(SI_HISTORY_PREFIX))
+    let out = ca_set(out, "sequenceKey", si_str(SI_SEQUENCE_KEY))
+    let out = ca_set(out, "maxPending", si_num(SI_MAX_PENDING))
+    let out = ca_set(out, "maxHistory", si_num(SI_MAX_HISTORY.to_f64()))
+    let out = ca_set(out, "maxEventBytes", si_num(SI_MAX_EVENT_BYTES))
+    let out = ca_set(out, "retentionMs", si_num(SI_RETENTION_MS))
+    let out = ca_set(out, "dispatchTimeoutMs", si_num(SI_DISPATCH_TIMEOUT_MS))
+    let out = ca_set(out, "backoffMs", .List { items: backoff })
+    let out = ca_set(out, "maxAttempts", si_num(SI_MAX_ATTEMPTS))
+    let out = ca_set(out, "unavailable", si_dispatch_retry("dispatch-unavailable"))
+    let out = ca_set(out, "retryAccess", si_dispatch_retry("tenancy-unavailable"))
+    ca_set(out, "denied", si_dispatch_result("failed", "authorization-changed"))
+}
+
+/// threadKey: strip a valid tenant/agent prefix, otherwise keep the key.
+pub fn slack_intake_thread_key_value(key: str) -> str {
+    let agent: Option<AgentRef> = parse_conversation_key_text(.Some(key.clone()))
+    match agent {
+        .Some(found) => {
+            let prefix = agent_key_prefix_text(found)
+            if key.len() >= prefix.len() {
+                key[prefix.len()..key.len()].clone()
+            } else {
+                key.clone()
+            }
+        },
+        .None => key.clone()
+    }
+}
+
+pub fn slack_intake_stub_name_value(key: str) -> str {
+    let name = SI_STUB_PREFIX.clone()
+    name.push(slack_intake_thread_key_value(key))
+    name
+}
+
+// ---------------------------------------------------------------------------
+// Request and body plans
+
+pub fn slack_intake_request_plan_value(input: SiRequestIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.method == "GET" {
+        let text = match input.queryKey {
+            .Some(value) => value,
+            .None => ""
+        }
+        if text.len() > 0 && is_conversation_key(text) {
+            let out = ca_set(out, "action", si_str("status"))
+            let out = ca_set(out, "key", si_str(text))
+            return ca_set(out, "response", .Null)
+        }
+        let out = ca_set(out, "action", si_str("reply"))
+        let out = ca_set(out, "key", si_str(""))
+        return ca_set(out, "response", si_error_response(400.0, "invalid conversation key"))
+    }
+    if input.method != "POST" {
+        let out = ca_set(out, "action", si_str("reply"))
+        let out = ca_set(out, "key", si_str(""))
+        let response = si_response(405.0, false, si_str("method not allowed"), .Some("GET, POST"), .None)
+        return ca_set(out, "response", response)
+    }
+    let out = ca_set(out, "action", si_str("read-body"))
+    let out = ca_set(out, "key", si_str(""))
+    ca_set(out, "response", .Null)
+}
+
+pub fn slack_intake_body_plan_value(input: SiBodyIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.byteLength > SI_MAX_EVENT_BYTES {
+        let out = ca_set(out, "action", si_str("reply"))
+        let out = ca_set(out, "intake", .Null)
+        return ca_set(out, "response", si_error_response(413.0, "Slack event is too large"))
+    }
+    match slack_intake_validate_value(input.payload) {
+        .Some(intake) => {
+            // The first receipt owns the route and app origin across replays.
+            let dispatch = ca_opt_field(intake, "dispatch") ?? .Null
+            let identity: Vec<std.json.Value> = [
+                ca_opt_field(intake, "teamID") ?? .Null,
+                ca_opt_field(dispatch, "event") ?? .Null,
+                ca_opt_field(dispatch, "replyTs") ?? .Null,
+            ]
+            let out = ca_set(out, "action", si_str("accept"))
+            let out = ca_set(out, "intake", intake)
+            let out = ca_set(out, "identity", si_value_list(identity))
+            ca_set(out, "response", .Null)
+        },
+        .None => {
+            let out = ca_set(out, "action", si_str("reply"))
+            let out = ca_set(out, "intake", .Null)
+            ca_set(out, "response", si_error_response(400.0, "invalid Slack event"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intake schema validation and normalization (zod parity)
+
+priv fn si_codepoint_length(text: str) -> u64 {
+    let count: u64 = 0
+    for _c in text.chars() { count += 1 }
+    count
+}
+
+/// slackField: z.string().max(256), measured in Unicode code points.
+priv fn si_valid_slack_field(text: str) -> bool {
+    si_codepoint_length(text) <= 256
+}
+
+/// appUrl: z.string().max(512), measured in Unicode code points.
+priv fn si_valid_app_url(text: str) -> bool {
+    si_codepoint_length(text) <= 512
+}
+
+/// eventID: /^[A-Za-z0-9:._-]{1,256}$/
+priv fn si_valid_event_id(text: str) -> bool {
+    is_conversation_key(text) && !text.contains("\\")
+}
+
+/// Optional string field: absent stays absent; present must be a string and pass the optional Slack field limit.
+priv fn si_optional_string_field(
+    source: std.json.Value,
+    key: str,
+    bounded: bool,
+    out: std.json.Value,
+) -> Option<std.json.Value> {
+    if !si_has_field(source, key) { return .Some(out.clone()) }
+    let .Some(text) = ca_field_string(source, key) else { return .None }
+    if bounded && !si_valid_slack_field(text) { return .None }
+    .Some(ca_set(out, key, si_str(text)))
+}
+
+priv fn si_optional_event_id_field(source: std.json.Value, key: str, out: std.json.Value) -> Option<std.json.Value> {
+    if !si_has_field(source, key) { return .Some(out.clone()) }
+    let .Some(text) = ca_field_string(source, key) else { return .None }
+    if !si_valid_event_id(text) { return .None }
+    .Some(ca_set(out, key, si_str(text)))
+}
+
+priv fn si_validate_file(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let out = ca_empty_object()
+    let .Some(out) = si_optional_string_field(value, "id", true, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "name", true, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "mimetype", true, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "filetype", true, out) else { return .None }
+    let out = if si_has_field(value, "size") {
+        let size = match ca_opt_field(value, "size") {
+            .Some(.Number { value: number }) => match number_as_f64(number) {
+                .Some(parsed) => parsed,
+                .None => { return .None }
+            },
+            _ => { return .None }
+        }
+        if !std.f64.is_finite(size) { return .None }
+        ca_set(out, "size", si_num(size))
+    } else {
+        out
+    }
+    let .Some(out) = si_optional_string_field(value, "url_private", false, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "url_private_download", false, out) else { return .None }
+    .Some(out)
+}
+
+priv fn si_validate_event(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let .Some(type_text) = ca_field_string(value, "type") else { return .None }
+    if !si_valid_slack_field(type_text) { return .None }
+    let .Some(channel) = ca_field_string(value, "channel") else { return .None }
+    if !si_valid_event_id(channel) { return .None }
+    let .Some(ts) = ca_field_string(value, "ts") else { return .None }
+    if !si_valid_event_id(ts) { return .None }
+    let out = ca_empty_object()
+    let out = ca_set(out, "type", si_str(type_text))
+    let out = ca_set(out, "channel", si_str(channel))
+    let out = ca_set(out, "ts", si_str(ts))
+    let .Some(out) = si_optional_string_field(value, "channel_type", true, out) else { return .None }
+    let .Some(out) = si_optional_event_id_field(value, "thread_ts", out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "text", false, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "user", true, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "bot_id", true, out) else { return .None }
+    let .Some(out) = si_optional_string_field(value, "subtype", true, out) else { return .None }
+    let out = if si_has_field(value, "files") {
+        let files = match ca_opt_field(value, "files") {
+            .Some(.List { items }) => items,
+            _ => { return .None }
+        }
+        let validated: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..files.len() {
+            let parsed = match si_validate_file(files[i].clone()) {
+                .Some(next) => next,
+                .None => { return .None }
+            }
+            validated.push(parsed)
+        }
+        ca_set(out, "files", .List { items: validated })
+    } else {
+        out
+    }
+    .Some(out)
+}
+
+priv fn si_validate_dispatch(value: std.json.Value) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    let .Some(event_id) = ca_field_string(value, "eventID") else { return .None }
+    if !si_valid_event_id(event_id) { return .None }
+    let out = ca_empty_object()
+    let out = ca_set(out, "eventID", si_str(event_id))
+    let out = if si_has_field(value, "appUrl") {
+        let app_url = match ca_field_string(value, "appUrl") {
+            .Some(found) => found,
+            .None => { return .None }
+        }
+        if !si_valid_app_url(app_url) { return .None }
+        ca_set(out, "appUrl", si_str(app_url))
+    } else {
+        out
+    }
+    let .Some(out) = si_optional_event_id_field(value, "replyTs", out) else { return .None }
+    let .Some(event) = ca_opt_field(value, "event") else { return .None }
+    let .Some(parsed_event) = si_validate_event(event) else { return .None }
+    .Some(ca_set(out, "event", parsed_event))
+}
+
+pub fn slack_intake_validate_value(payload: std.json.Value) -> Option<std.json.Value> {
+    if !payload.is_object() { return .None }
+    let .Some(key) = ca_field_string(payload, "key") else { return .None }
+    if !is_conversation_key(key) { return .None }
+    let out = ca_empty_object()
+    let out = ca_set(out, "key", si_str(key))
+    let .Some(out) = si_optional_string_field(payload, "teamID", true, out) else { return .None }
+    let .Some(dispatch) = ca_opt_field(payload, "dispatch") else { return .None }
+    let .Some(parsed_dispatch) = si_validate_dispatch(dispatch) else { return .None }
+    .Some(ca_set(out, "dispatch", parsed_dispatch))
+}
+
+// ---------------------------------------------------------------------------
+// Ordering and retention helpers
+
+priv fn si_compare_asc(left: SiIndexedRow, right: SiIndexedRow) -> Ordering {
+    let l = si_field_number_js(left.value, "sequence")
+    let r = si_field_number_js(right.value, "sequence")
+    let diff = l - r
+    if std.f64.is_nan(diff) || diff == 0.0 {
+        if left.index < right.index { .Less }
+        else if left.index > right.index { .Greater }
+        else { .Equal }
+    } else if diff < 0.0 {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+priv fn si_pending_rows(rows: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let items = match rows {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let indexed: Vec<SiIndexedRow> = []
+    let index: u64 = 0
+    for i in 0..items.len() {
+        indexed.push(SiIndexedRow { value: items[i].clone(), index })
+        index += 1
+    }
+    indexed.sort_by { left, right => si_compare_asc(left, right) }
+    let out: Vec<std.json.Value> = []
+    for row in indexed { out.push(row.value.clone()) }
+    .Some(out)
+}
+
+priv fn si_intact_receipt(receipt: std.json.Value, now: f64) -> bool {
+    if !json_truthy(receipt) { return false }
+    let finished = si_field_number_js(receipt, "finishedAt")
+    let delta = now - finished
+    delta < SI_RETENTION_MS
+}
+
+priv fn si_retry_time(attempts: f64) -> f64 {
+    let index = attempts - 1.0
+    if index == 0.0 { SI_BACKOFF_1 }
+    else if index == 1.0 { SI_BACKOFF_2 }
+    else { SI_BACKOFF_3 }
+}
+
+priv fn si_alarm_for_head(pending: Vec<std.json.Value>) -> std.json.Value {
+    if pending.len() == 0 { return si_alarm_delete() }
+    let next_at: std.json.Value = match ca_opt_field(pending[0].clone(), "nextAt") {
+        .Some(found) => found,
+        .None => .Null
+    }
+    si_alarm_set(next_at)
+}
+
+priv fn si_head_for_accept(pending: Vec<std.json.Value>, now: f64) -> std.json.Value {
+    if pending.len() == 0 { return si_alarm_set(si_num(now)) }
+    let next_at: std.json.Value = match ca_opt_field(pending[0].clone(), "nextAt") {
+        .Some(found) => found,
+        .None => .Null
+    }
+    si_alarm_set(next_at)
+}
+
+// ---------------------------------------------------------------------------
+// Accept decisions
+
+pub fn slack_intake_accept_plan_value(input: SiAcceptIn) -> Option<std.json.Value> {
+    if !input.input.is_object() { return .None }
+    let .Some(dispatch) = ca_opt_field(input.input, "dispatch") else { return .None }
+    if !dispatch.is_object() { return .None }
+    let .Some(event_id) = ca_field_string(dispatch, "eventID") else { return .None }
+    let .Some(key) = ca_field_string(input.input, "key") else { return .None }
+    let .Some(pending) = si_pending_rows(input.pending) else { return .None }
+    let pending_prior: Option<std.json.Value> = .None
+    for row in pending {
+        if ca_field_string(row, "eventID") == .Some(event_id.clone()) {
+            pending_prior = .Some(row.clone())
+            break
+        }
+    }
+    let prior: Option<std.json.Value> = match pending_prior {
+        .Some(row) => .Some(row),
+        .None => if si_intact_receipt(input.saved, input.now) { .Some(input.saved.clone()) } else { .None }
+    }
+    match prior {
+        .Some(found) => {
+            let prior_digest = match ca_field_string(found, "digest") {
+                .Some(value) => value,
+                .None => ""
+            }
+            if prior_digest != input.digest {
+                let out = ca_set(ca_empty_object(), "action", si_str("reply"))
+                let out = ca_set(out, "response", si_error_response(409.0, "Slack event identity conflict"))
+                return .Some(ca_set(out, "alarm", si_alarm_none()))
+            }
+            let body = ca_empty_object()
+            let body = si_include_field(body, found, "key")
+            let out = ca_set(ca_empty_object(), "action", si_str("reply"))
+            let out = ca_set(out, "response", si_json_response(202.0, body))
+            return .Some(ca_set(out, "alarm", si_alarm_for_head(pending)))
+        },
+        .None => {}
+    }
+    if pending.len().to_f64() >= SI_MAX_PENDING {
+        let out = ca_set(ca_empty_object(), "action", si_str("reply"))
+        let out = ca_set(out, "response", si_error_response(503.0, "Slack intake is full"))
+        return .Some(ca_set(out, "alarm", si_alarm_none()))
+    }
+    let response = si_json_response(202.0, ca_set(ca_empty_object(), "key", si_str(key)))
+    let out = ca_set(ca_empty_object(), "action", si_str("store"))
+    let out = ca_set(out, "response", response)
+    .Some(ca_set(out, "alarm", si_head_for_accept(pending, input.now)))
+}
+
+priv fn si_next_sequence(current: std.json.Value) -> std.json.Value {
+    match current {
+        .Null => si_num(1.0),
+        .Number { value: number } => match number_as_f64(number) {
+            .Some(parsed) => si_num(parsed + 1.0),
+            .None => si_num(1.0)
+        },
+        .Bool { value: flag } => si_num(if flag { 2.0 } else { 1.0 }),
+        .Str { value: text } => {
+            let next = text.clone()
+            next.push("1")
+            si_str(next)
+        },
+        _ => si_num(1.0)
+    }
+}
+
+pub fn slack_intake_accept_store_plan_value(input: SiAcceptStoreIn) -> Option<std.json.Value> {
+    if !input.input.is_object() { return .None }
+    let .Some(dispatch) = ca_opt_field(input.input, "dispatch") else { return .None }
+    if !dispatch.is_object() { return .None }
+    let .Some(event_id) = ca_field_string(dispatch, "eventID") else { return .None }
+    let .Some(key) = ca_field_string(input.input, "key") else { return .None }
+    let sequence = si_next_sequence(input.currentSequence)
+    let row = ca_empty_object()
+    let row = ca_set(row, "eventID", si_str(event_id))
+    let row = ca_set(row, "key", si_str(key))
+    let row = ca_set(row, "digest", si_str(input.digest))
+    let row = ca_set(row, "attempts", si_num(0.0))
+    let row = ca_set(row, "receivedAt", si_num(input.now))
+    let row = ca_set(row, "nextAt", si_num(input.now))
+    let row = ca_set(row, "sequence", sequence)
+    let row = ca_set(row, "input", input.input)
+    let pending_key = SI_PENDING_PREFIX.clone()
+    pending_key.push(event_id)
+    let put = ca_set(ca_empty_object(), pending_key, row)
+    let put = ca_set(put, SI_SEQUENCE_KEY, sequence)
+    let out = ca_set(ca_empty_object(), "sequence", sequence)
+    let out = ca_set(out, "row", row)
+    .Some(ca_set(out, "put", put))
+}
+
+// ---------------------------------------------------------------------------
+// Status projection
+
+pub fn slack_intake_status_plan_value(input: SiStatusIn) -> Option<std.json.Value> {
+    let .Some(pending) = si_pending_rows(input.pending) else { return .None }
+    let history = match input.history {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let entries: Vec<SiStatusEntry> = []
+    let index: u64 = 0
+    for row in pending {
+        if ca_field_string(row, "key") == .Some(input.key.clone()) {
+            entries.push(SiStatusEntry { value: row.clone(), pending: true, index })
+            index += 1
+        }
+    }
+    for i in 0..history.len() {
+        let receipt = history[i].clone()
+        let now = if i < input.observedAt.len() { input.observedAt[i] } else { input.now }
+        if !si_intact_receipt(receipt, now) { continue }
+        if ca_field_string(receipt, "key") == .Some(input.key.clone()) {
+            entries.push(SiStatusEntry { value: receipt.clone(), pending: false, index })
+            index += 1
+        }
+    }
+    entries.sort_by { left, right => {
+        let l = si_field_number_js(left.value, "sequence")
+        let r = si_field_number_js(right.value, "sequence")
+        let diff = r - l
+        if std.f64.is_nan(diff) || diff == 0.0 {
+            if left.index < right.index { .Less }
+            else if left.index > right.index { .Greater }
+            else { .Equal }
+        } else if diff < 0.0 { .Less } else { .Greater }
+    } }
+    let limit = std.num.min<u64>(entries.len(), SI_MAX_HISTORY)
+    let deliveries: Vec<std.json.Value> = []
+    for i in 0..limit {
+        let entry = entries[i]
+        let source = entry.value.clone()
+        let projected = ca_empty_object()
+        let projected = si_include_field(projected, source, "eventID")
+        let projected = if entry.pending {
+            ca_set(projected, "state", si_str("pending"))
+        } else {
+            si_include_field(projected, source, "state")
+        }
+        let projected = si_include_field(projected, source, "attempts")
+        let projected = si_include_field(projected, source, "receivedAt")
+        let projected = if si_has_field(source, "reason") {
+            si_include_field(projected, source, "reason")
+        } else {
+            projected
+        }
+        deliveries.push(projected)
+    }
+    let body = ca_set(ca_empty_object(), "deliveries", si_value_list(deliveries))
+    .Some(si_response(200.0, true, body, .None, .Some("no-store")))
+}
+
+// ---------------------------------------------------------------------------
+// Claim, retry, drain and complete plans
+
+pub fn slack_intake_claim_plan_value(input: SiRowsIn) -> Option<std.json.Value> {
+    let .Some(pending) = si_pending_rows(input.rows) else { return .None }
+    if pending.len() == 0 {
+        let out = ca_set(ca_empty_object(), "action", si_str("idle"))
+        let out = ca_set(out, "alarm", si_alarm_none())
+        let out = ca_set(out, "row", .Null)
+        let out = ca_set(out, "claimed", .Null)
+        let out = ca_set(out, "putKey", si_str(""))
+        return .Some(ca_set(out, "result", .Null))
+    }
+    let row = pending[0].clone()
+    let next_at: std.json.Value = match ca_opt_field(row, "nextAt") {
+        .Some(found) => found,
+        .None => .Null
+    }
+    let next_at_num = si_field_number_js(row, "nextAt")
+    if next_at_num > input.now {
+        let out = ca_set(ca_empty_object(), "action", si_str("idle"))
+        let out = ca_set(out, "alarm", si_alarm_set(next_at))
+        let out = ca_set(out, "row", .Null)
+        let out = ca_set(out, "claimed", .Null)
+        let out = ca_set(out, "putKey", si_str(""))
+        return .Some(ca_set(out, "result", .Null))
+    }
+    let attempts_num = si_field_number_js(row, "attempts")
+    if attempts_num >= SI_MAX_ATTEMPTS {
+        let result = si_dispatch_result("unconfirmed", "retry-exhausted")
+        let out = ca_set(ca_empty_object(), "action", si_str("complete"))
+        let out = ca_set(out, "alarm", si_alarm_none())
+        let out = ca_set(out, "row", row)
+        let out = ca_set(out, "claimed", .Null)
+        let out = ca_set(out, "putKey", si_str(""))
+        return .Some(ca_set(out, "result", result))
+    }
+    let attempts = attempts_num + 1.0
+    let claimed_next_at = input.now + SI_DISPATCH_TIMEOUT_MS + si_retry_time(attempts)
+    let claimed = si_copy_object(row)
+    let claimed = ca_set(claimed, "attempts", si_num(attempts))
+    let claimed = ca_set(claimed, "nextAt", si_num(claimed_next_at))
+    let event_id = match ca_field_string(row, "eventID") {
+        .Some(found) => found,
+        .None => "undefined"
+    }
+    let put_key = SI_PENDING_PREFIX.clone()
+    put_key.push(event_id)
+    let out = ca_set(ca_empty_object(), "action", si_str("claim"))
+    let out = ca_set(out, "alarm", si_alarm_set(si_num(claimed_next_at)))
+    let out = ca_set(out, "row", .Null)
+    let out = ca_set(out, "claimed", claimed)
+    let out = ca_set(out, "putKey", si_str(put_key))
+    .Some(ca_set(out, "result", .Null))
+}
+
+pub fn slack_intake_retry_plan_value(input: SiRetryIn) -> std.json.Value {
+    let attempts = si_field_number_js(input.row, "attempts")
+    let next_at = input.now + si_retry_time(attempts)
+    let next = si_copy_object(input.row)
+    let next = ca_set(next, "nextAt", si_num(next_at))
+    let event_id = match ca_field_string(input.row, "eventID") {
+        .Some(found) => found,
+        .None => "undefined"
+    }
+    let put_key = SI_PENDING_PREFIX.clone()
+    put_key.push(event_id)
+    let out = ca_set(ca_empty_object(), "row", next)
+    let out = ca_set(out, "putKey", si_str(put_key))
+    ca_set(out, "alarm", si_alarm_set(si_num(next_at)))
+}
+
+pub fn slack_intake_drain_plan_value(input: SiDrainIn) -> std.json.Value {
+    let row_sequence = ca_opt_field(input.row, "sequence")
+    let current_sequence = ca_opt_field(input.current, "sequence")
+    let current_attempts = ca_opt_field(input.current, "attempts")
+    let row_attempts = ca_opt_field(input.row, "attempts")
+    let matches = ca_strict_option_eq(current_sequence, row_sequence) &&
+        ca_strict_option_eq(current_attempts, row_attempts)
+    let out = ca_empty_object()
+    if !matches {
+        let out = ca_set(out, "action", si_str("ignore"))
+        let out = ca_set(out, "delayMs", si_num(0.0))
+        return ca_set(out, "terminalResult", .Null)
+    }
+    let state = match ca_field_string(input.result, "state") {
+        .Some(found) => found,
+        .None => ""
+    }
+    let attempts_num = match row_attempts {
+        .Some(found) => si_to_number(found),
+        .None => std.f64.NAN
+    }
+    if state == "retry" && attempts_num < SI_MAX_ATTEMPTS {
+        let out = ca_set(out, "action", si_str("retry"))
+        let out = ca_set(out, "delayMs", si_num(si_retry_time(attempts_num)))
+        return ca_set(out, "terminalResult", .Null)
+    }
+    let terminal = if state == "retry" {
+        si_dispatch_result("unconfirmed", "retry-exhausted")
+    } else if state == "failed" && attempts_num > 1.0 {
+        si_dispatch_result("unconfirmed", "prior-dispatch-unknown")
+    } else {
+        input.result.clone()
+    }
+    let out = ca_set(out, "action", si_str("complete"))
+    let out = ca_set(out, "delayMs", si_num(0.0))
+    ca_set(out, "terminalResult", terminal)
+}
+
+pub fn slack_intake_complete_plan_value(input: SiCompleteIn) -> Option<std.json.Value> {
+    if !input.row.is_object() || !input.result.is_object() { return .None }
+    let receipt = ca_empty_object()
+    let receipt = si_include_field(receipt, input.row, "eventID")
+    let receipt = si_include_field(receipt, input.row, "key")
+    let receipt = si_include_field(receipt, input.row, "digest")
+    let receipt = si_include_field(receipt, input.row, "attempts")
+    let receipt = si_include_field(receipt, input.row, "receivedAt")
+    let receipt = ca_set(receipt, "finishedAt", si_num(input.finishedAt))
+    let receipt = si_include_field(receipt, input.row, "sequence")
+    let receipt = si_merge_object(receipt, input.result)
+    let event_id = match ca_field_string(input.row, "eventID") {
+        .Some(found) => found,
+        .None => "undefined"
+    }
+    let receipt_key = SI_HISTORY_PREFIX.clone()
+    receipt_key.push(event_id)
+    let pending_key = SI_PENDING_PREFIX.clone()
+    pending_key.push(event_id)
+    let out = ca_set(ca_empty_object(), "receipt", receipt)
+    let out = ca_set(out, "receiptKey", si_str(receipt_key))
+    .Some(ca_set(out, "pendingKey", si_str(pending_key)))
+}
+
+pub fn slack_intake_history_prune_plan_value(input: SiPruneIn) -> Option<std.json.Value> {
+    let pairs = match input.entries {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    let ordered: Vec<SiPruneEntry> = []
+    let index: u64 = 0
+    for p in 0..pairs.len() {
+        let entry_key = ""
+        let receipt: std.json.Value = .Null
+        match pairs[p].clone() {
+            .List { items } => {
+                if items.len() >= 2 {
+                    match items[0] {
+                        .Str { value: text } => { entry_key = text.clone() },
+                        _ => {}
+                    }
+                    receipt = items[1].clone()
+                }
+            },
+            _ => {}
+        }
+        ordered.push(SiPruneEntry { key: entry_key, receipt, index })
+        index += 1
+    }
+    ordered.sort_by { left, right => {
+        let l = si_field_number_js(left.receipt, "sequence")
+        let r = si_field_number_js(right.receipt, "sequence")
+        let diff = r - l
+        if std.f64.is_nan(diff) || diff == 0.0 {
+            if left.index < right.index { .Less }
+            else if left.index > right.index { .Greater }
+            else { .Equal }
+        } else if diff < 0.0 { .Less } else { .Greater }
+    } }
+    let expired: Vec<str> = []
+    let at: u64 = 0
+    for entry in ordered {
+        if at >= SI_MAX_HISTORY || !si_intact_receipt(entry.receipt, input.now) {
+            expired.push(entry.key.clone())
+        }
+        at += 1
+    }
+    let first: Vec<str> = []
+    let second: Vec<str> = []
+    let j: u64 = 0
+    for key in expired {
+        if j < SI_MAX_BATCH_KEYS { first.push(key.clone()) } else { second.push(key.clone()) }
+        j += 1
+    }
+    let batches: Vec<std.json.Value> = []
+    if first.len() > 0 { batches.push(si_string_list(first)) }
+    if second.len() > 0 { batches.push(si_string_list(second)) }
+    .Some(ca_set(ca_empty_object(), "batches", si_value_list(batches)))
+}
+
+pub fn slack_intake_alarm_plan_value(input: SiRowsOnlyIn) -> Option<std.json.Value> {
+    let .Some(pending) = si_pending_rows(input.rows) else { return .None }
+    .Some(si_alarm_for_head(pending))
+}
+
+// ---------------------------------------------------------------------------
+// Forward and resolution plans
+
+pub fn slack_intake_forward_http_plan_value(input: SiForwardHttpIn) -> std.json.Value {
+    let out = ca_empty_object()
+    if input.ok {
+        let out = ca_set(out, "cancelBody", si_bool(false))
+        return ca_set(out, "result", .Null)
+    }
+    let out = ca_set(out, "cancelBody", si_bool(true))
+    let result = if input.status >= 500.0 || input.status == 429.0 {
+        si_dispatch_retry("dispatch-unavailable")
+    } else {
+        si_dispatch_result("failed", "dispatch-http-${js_number_to_string(input.status)}")
+    }
+    ca_set(out, "result", result)
+}
+
+pub fn slack_intake_forward_ack_plan_value(input: SiForwardAckIn) -> std.json.Value {
+    let payload = input.payload
+    let valid = payload.is_object()
+    let ok = false
+    if valid {
+        match ca_opt_field(payload, "ok") {
+            .Some(.Bool { value: flag }) => if flag { ok = true },
+            _ => {}
+        }
+    }
+    let duplicate = false
+    let unconfirmed = false
+    let queued_false = false
+    let image_truthy = false
+    if valid && si_has_field(payload, "duplicate") {
+        match ca_opt_field(payload, "duplicate") {
+            .Some(.Bool { value: flag }) => duplicate = flag,
+            _ => { valid = false }
+        }
+    }
+    if valid && si_has_field(payload, "unconfirmed") {
+        match ca_opt_field(payload, "unconfirmed") {
+            .Some(.Bool { value: flag }) => unconfirmed = flag,
+            _ => { valid = false }
+        }
+    }
+    if valid && si_has_field(payload, "queued") {
+        match ca_opt_field(payload, "queued") {
+            .Some(.Bool { value: flag }) => queued_false = !flag,
+            _ => { valid = false }
+        }
+    }
+    if valid && si_has_field(payload, "image") {
+        match ca_opt_field(payload, "image") {
+            .Some(.Str { value: text }) => image_truthy = text.len() > 0,
+            _ => { valid = false }
+        }
+    }
+    if !valid || !ok {
+        return si_dispatch_retry("invalid-dispatch-ack")
+    }
+    if duplicate || unconfirmed {
+        return si_dispatch_result("unconfirmed", "dispatch-outcome-unknown")
+    }
+    if queued_false || image_truthy {
+        return si_dispatch_result("failed", "conversation-refused-event")
+    }
+    si_delivered()
+}
+
+pub fn slack_intake_forward_body_plan_value(input: SiForwardBodyIn) -> std.json.Value {
+    let dispatch: std.json.Value = match ca_opt_field(input.input, "dispatch") {
+        .Some(found) => found,
+        .None => .Null
+    }
+    let body = si_copy_object(dispatch)
+    let body = if si_has_field(input.input, "teamID") {
+        match ca_opt_field(input.input, "teamID") {
+            .Some(found) => ca_set(body, "teamID", found),
+            .None => si_without_field(body, "teamID")
+        }
+    } else {
+        si_without_field(body, "teamID")
+    }
+    ca_set(ca_empty_object(), "body", body)
+}
+
+priv fn si_resolution_agent(resolution: std.json.Value) -> Option<AgentRef> {
+    let .Some(agent) = ca_opt_field(resolution, "agent") else { return .None }
+    if !agent.is_object() { return .None }
+    let .Some(tenant) = ca_field_string(agent, "tenantID") else { return .None }
+    let .Some(agent_id) = ca_field_string(agent, "agentID") else { return .None }
+    .Some(AgentRef { tenantID: tenant, agentID: agent_id })
+}
+
+priv fn si_key_matches(
+    key: str,
+    resolution: std.json.Value,
+    tenancy_present: bool,
+    tenancy_mode: Option<str>,
+) -> bool {
+    let parsed: Option<AgentRef> = parse_conversation_key_text(.Some(key.clone()))
+    let namespaced = match parsed {
+        .Some(_) => true,
+        .None => false
+    }
+    let state = match ca_field_string(resolution, "state") {
+        .Some(found) => found,
+        .None => ""
+    }
+    if state == "resolved" {
+        let agent = match si_resolution_agent(resolution) {
+            .Some(found) => found,
+            .None => { return false }
+        }
+        let expected = conversation_key_value(.Some(agent), slack_intake_thread_key_value(key))
+        return expected.ok && expected.key == key
+    }
+    if state == "unbound" {
+        let mode = tenancy_mode_text(tenancy_present, tenancy_mode)
+        return mode == "legacy" && !namespaced
+    }
+    !namespaced
+}
+
+pub fn slack_intake_resolution_gate_value(input: SiResolutionIn) -> std.json.Value {
+    let state = match ca_field_string(input.resolution, "state") {
+        .Some(found) => found,
+        .None => ""
+    }
+    let action = if state == "unavailable" {
+        "retry"
+    } else if state == "invalid" {
+        "denied"
+    } else if si_key_matches(input.key, input.resolution, input.tenancyPresent, input.tenancyMode) {
+        "continue"
+    } else {
+        "denied"
+    }
+    ca_set(ca_empty_object(), "action", si_str(action))
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn slack_intake_constants_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<std.json.Value>(slack_intake_constants_value()), mut out)
+}
+
+@export("slack_intake_constants")
+pub fn wasm_slack_intake_constants(mut out: [u8]) -> i32 {
+    slack_intake_constants_abi(mut out)
+}
+
+pub fn slack_intake_thread_key_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiKeyIn = try { std.json.decode_bytes<SiKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(ca_set(ca_empty_object(), "key", si_str(slack_intake_thread_key_value(parsed.key)))), mut out)
+}
+
+@export("slack_intake_thread_key")
+pub fn wasm_slack_intake_thread_key(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_thread_key_abi(input, mut out)
+}
+
+pub fn slack_intake_stub_name_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiKeyIn = try { std.json.decode_bytes<SiKeyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(ca_set(ca_empty_object(), "name", si_str(slack_intake_stub_name_value(parsed.key)))), mut out)
+}
+
+@export("slack_intake_stub_name")
+pub fn wasm_slack_intake_stub_name(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_stub_name_abi(input, mut out)
+}
+
+pub fn slack_intake_request_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRequestIn = try { std.json.decode_bytes<SiRequestIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_request_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_request_plan")
+pub fn wasm_slack_intake_request_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_request_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiBodyIn = try { std.json.decode_bytes<SiBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_body_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_body_plan")
+pub fn wasm_slack_intake_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_body_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_accept_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiAcceptIn = try { std.json.decode_bytes<SiAcceptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_accept_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_accept_plan")
+pub fn wasm_slack_intake_accept_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_accept_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_accept_store_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiAcceptStoreIn = try { std.json.decode_bytes<SiAcceptStoreIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_accept_store_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_accept_store_plan")
+pub fn wasm_slack_intake_accept_store_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_accept_store_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_status_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiStatusIn = try { std.json.decode_bytes<SiStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_status_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_status_plan")
+pub fn wasm_slack_intake_status_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_status_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_claim_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRowsIn = try { std.json.decode_bytes<SiRowsIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_claim_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_claim_plan")
+pub fn wasm_slack_intake_claim_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_claim_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_retry_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRetryIn = try { std.json.decode_bytes<SiRetryIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_retry_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_retry_plan")
+pub fn wasm_slack_intake_retry_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_retry_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_drain_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiDrainIn = try { std.json.decode_bytes<SiDrainIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_drain_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_drain_plan")
+pub fn wasm_slack_intake_drain_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_drain_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_complete_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiCompleteIn = try { std.json.decode_bytes<SiCompleteIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_complete_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_complete_plan")
+pub fn wasm_slack_intake_complete_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_complete_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_history_prune_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiPruneIn = try { std.json.decode_bytes<SiPruneIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_history_prune_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_history_prune_plan")
+pub fn wasm_slack_intake_history_prune_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_history_prune_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_alarm_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiRowsOnlyIn = try { std.json.decode_bytes<SiRowsOnlyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    match slack_intake_alarm_plan_value(parsed) {
+        .Some(value) => write_text(std.json.encode<std.json.Value>(value), mut out),
+        .None => -2
+    }
+}
+
+@export("slack_intake_alarm_plan")
+pub fn wasm_slack_intake_alarm_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_alarm_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_http_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardHttpIn = try { std.json.decode_bytes<SiForwardHttpIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_http_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_http_plan")
+pub fn wasm_slack_intake_forward_http_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_http_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_ack_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardAckIn = try { std.json.decode_bytes<SiForwardAckIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_ack_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_ack_plan")
+pub fn wasm_slack_intake_forward_ack_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_ack_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_forward_body_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiForwardBodyIn = try { std.json.decode_bytes<SiForwardBodyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_forward_body_plan_value(parsed)), mut out)
+}
+
+@export("slack_intake_forward_body_plan")
+pub fn wasm_slack_intake_forward_body_plan(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_forward_body_plan_abi(input, mut out)
+}
+
+pub fn slack_intake_resolution_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(value) => value, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    let parsed: SiResolutionIn = try { std.json.decode_bytes<SiResolutionIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<std.json.Value>(slack_intake_resolution_gate_value(parsed)), mut out)
+}
+
+@export("slack_intake_resolution_gate")
+pub fn wasm_slack_intake_resolution_gate(input: [u8], mut out: [u8]) -> i32 {
+    slack_intake_resolution_gate_abi(input, mut out)
+}
