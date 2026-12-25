@@ -47,6 +47,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-message-pipeline.ts` | HTTP message-pipeline intake/validation, maintenance gate order, delivery branch/settlement, duplicate/queue/admit/replay decisions, dispatch/session-failure effect plans, turn-record creation and accepted/refused/duplicate/unknown response projections |
 | `src/blood/wasm-message-pipeline.ts` | Wasm export signatures for message-pipeline decision methods |
 | `src/blood/api-checkpoints.ts` | Checkpoint prefix/part-key/request plans, quiescence/crypto/decrypt gates, latest manifest/recorded/legacy selection and missing-error plans, split manifest/object/stream validation, prune plans, upload mode/metadata/head gates, require-part/legacy/state/workspace response gates, publication manifest/patch, retry/capture effect plans and telemetry/timing decision methods |
+| `src/blood/api-archive-keys.ts` | Archive-key ring master-secret ordering/dedupe, configured-ring gate and identity-selection plan methods |
 | `src/blood/api-source-checkpoint.ts` | Source-checkpoint path/route/request plans, matching-source/status projections, capture/download/verification gates, failure classification and download error/header decision methods |
 | `src/blood/api-workspace-source-checkpoint.ts` | Source-recovery constants/label tables, restore-failure record parse/build/detail/display, restore-result proof validation, short-commit and checkpoint-failure display decision methods |
 | `src/blood/api-workspace-preflight.ts` | Workspace-preflight validation envelope and report projection method |
@@ -67,6 +68,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
 | `src/blood/wasm-checkpoints.ts` | Wasm export signatures for checkpoint decision methods |
+| `src/blood/wasm-archive-keys.ts` | Wasm export signatures for archive-key ring decision methods |
 | `src/blood/wasm-source-checkpoint.ts` | Wasm export signatures for source-checkpoint decision methods |
 | `src/blood/api-reconciliation.ts` | Operator-reconciliation live/build/authority/review gates, observed-actual selection, draft base/body, same-review, apply/retirement/ack/clear plan and reply decision methods |
 | `src/blood/wasm-reconciliation.ts` | Wasm export signatures for operator-reconciliation decision methods |
@@ -133,6 +135,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/agent-tools.ts` | `agent_tools.blood` (reusing `issue_triage_report.blood`, `code_chat.blood`, `printable.blood`, `control_plane.blood` and `abi.blood` helpers) | path constants/predicate, method→auth→route dispatch precedence, publish header plan, commit/credential/code-chat request gates (byte bounds, trim/UTF-16/printable text validation and delivery responses), GitHub request header/body descriptors, tree/line-count response validation and base64 line counts, triage request closed-key/repository/issue/ref/triage validation and projected field order, two-pass section verification plans, viewer login and comment upsert selection/URLs, Priority GraphQL plans, issue/option/stored-priority parsing, start/failure/suggest/stored outcome gates, publish binding/token/ref/tree gates and result body field order, code-chat notice rendering | token hashing and bearer wrapper, fetch/container/workspace network I/O, bounded response reading and body cancellation, `AbortSignal` timeouts, logging, `Request`/`Response` construction and orchestration |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
+| `src/conversation/archive-keys.ts` | `archive_keys.blood` (reusing `abi.blood` `trim_js`/JSON helpers) | active-first/trimmed-CSV/deduped master parsing, configured-ring empty error, identity selection order/ambiguity/unknown-id error precedence | key fingerprints and derivation via WebCrypto/vault, error-class throwing and async ring orchestration |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
 | `src/backoff.ts` | `backoff.blood` | JavaScript-Number subset for Retry-After (incl. `0x`/`0o`/`0b`), fallback 1, non-finite/negative refusal, cap | `null` → `""` |
 | `src/budget.ts` | `budget.blood` | disabled cap ≤ 0, non-finite handling, ceiling at `spent >= cap`, next UTC-midnight + one-minute slack with past guard | none |
@@ -407,19 +410,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13858077 bytes -> blood/backend/aboiteau_backend.wasm (sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1068 executed=24 passed=1068 failed=0 skipped=0 refused=0 cached=1044` (exit 0)
+- `bun run build:blood` — `built 13965946 bytes -> blood/backend/aboiteau_backend.wasm (sha256 bb368e9500869727c8c4b5b1ecd4763eea5c9cc399f212648a406740faa17d91)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1075 executed=10 passed=1075 failed=0 skipped=0 refused=0 cached=1065` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted workspace-preflight/control-preflight/blood-backend suites (`bun test tests/workspace-preflight.test.ts tests/workspace-preflight-cli.test.ts tests/control-preflight.test.ts tests/blood-backend.test.ts`) — 32 pass, 0 fail, 269 expect() calls, 4 files in 11.67 s (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 108.52 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted archive-keyring/archive-policy/archive-crypto suites (`bunx vitest run test/archive-keyring.test.ts`; `bun test tests/archive-policy.test.ts tests/archive-crypto.test.ts`) — 5 pass + 10 pass, 0 fail, 22 expect() calls (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 100.68 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries 427 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 431 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 1233 files / 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 154 domain modules, 277 `.blood` sources, 116 `*_tests.blood` suites,
-1566 `@export` wrappers, 1068 Blood tests and 128,883 lines of Blood.
+Blood backend totals: 155 domain modules, 279 `.blood` sources, 117 `*_tests.blood` suites,
+1569 `@export` wrappers, 1075 Blood tests and 129,105 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2763,14 +2766,62 @@ single-file candidate is `src/github-review-preview.ts` (preview validation and
 reply decisions), alongside `src/conversation/session-host.ts` and the
 remaining conversation maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (archive-key ring decisions)
+
+A 1,269-check differential run compared the archived `git archive HEAD`
+`src/conversation/archive-keys.ts` (imports rewritten to this checkout's
+modules) with the Blood-backed wrapper in the same Bun process using real
+WebCrypto ring derivation and dummy key objects for selection identity. Master
+parsing matched across 16 explicit env variants (absent/empty/duplicate/whitespace
+secrets, active untrimmed vs previous trimmed, Unicode NBSP/BOM/line-separator
+trims, previous-only active) plus 600 fuzzed CSV envs; selection matched across
+5 ring shapes and 500 fuzzed id/key combinations including missing/empty/known/
+duplicate/unknown/special-character ids, preserving returned object identity and
+error name/message precedence; real `archiveKeyRing` runs covered multiple
+workspaces with identical ids, order, key metadata and cross-decryptable
+AES-GCM key material. No differences (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, median of 7 rounds,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `archiveConfiguredMasters` | 2.031 us | `archiveKeyRingPlan` | 2.074 us |
+| `archiveSelectKey` (active) | 1.161 us | `archiveSelectKey` (previous) | 1.155 us |
+| `archiveSelectKey` (unknown) | 1.276 us | `archiveSelectKey` (ambiguous) | 1.111 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `configuredMasters` (rotated) | 0.209 us | 1.978 us | 9.47x |
+| `configuredMasters` (empty) | 0.101 us | 0.759 us | 7.48x |
+| `selectArchiveKey` (active id) | 0.097 us | 1.244 us | 12.85x |
+| `selectArchiveKey` (previous id) | 0.024 us | 1.198 us | 49.04x |
+| `selectArchiveKey` (single, no id) | 0.013 us | 1.022 us | 77.25x |
+| `archiveKeyRing` (rotated, async) | 48.693 us | 47.972 us | 0.99x |
+
+Active-first/trimmed-CSV/deduped master parsing, the empty configured-ring
+error and identity selection order/ambiguity/unknown-id error precedence now run
+in `archive_keys.blood`. TypeScript retains WebCrypto fingerprints and key
+derivation (`archiveKeyId`/`deriveWorkspaceKey`), error-class throwing and
+async ring orchestration; the async ring path is dominated by key derivation, so
+the Blood gate adds no measurable cost. Reused instead of duplicating:
+`abi.blood` `trim_js` for JavaScript whitespace trimming plus `read_json`/
+`write_text`/JSON encode helpers. The module adds no top-level wasm
+initialization. The next single-file candidate is `src/github-review-preview.ts`
+(preview validation and reply decisions), alongside adjacent
+`src/archive-metadata.ts` and the remaining conversation maintenance/settings-
+usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,858,077 bytes
-  (`sha256 3fa632ad83ea107231cd68495756b8d95fedf60c983105d3a733ed362a29e3f4`),
+- `blood/backend/aboiteau_backend.wasm` — 13,965,946 bytes
+  (`sha256 bb368e9500869727c8c4b5b1ecd4763eea5c9cc399f212648a406740faa17d91`),
   zero-import self-contained cdylib; the journal/collector/automation/registration/
-  preflight-route modules add no top-level initialization and load with the single
-  instance. The committed wasm keeps `typecheck`, `test` and deploys working
-  without Blood installed.
+  preflight-route/archive-keys modules add no top-level initialization and load
+  with the single instance. The committed wasm keeps `typecheck`, `test` and
+  deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

@@ -1,5 +1,6 @@
 import { deriveWorkspaceKey } from "@chester-hill-solutions/vault/core"
 import type { ArchivePolicyEnv } from "../archive-policy"
+import { backend } from "../blood/backend"
 import { archiveKeyId } from "../vault"
 
 /**
@@ -26,8 +27,10 @@ export interface ArchiveKeyRing {
 /** Archive custom metadata: the base fields plus the key identity when known. */
 /** Active secret first, then the retained ones, without duplicates. */
 export function configuredMasters(env: ArchivePolicyEnv): string[] {
-  const previous = (env.VAULT_MASTER_KEY_PREVIOUS ?? "").split(",").map((entry) => entry.trim()).filter(Boolean)
-  return [...new Set([...(env.VAULT_MASTER_KEY ? [env.VAULT_MASTER_KEY] : []), ...previous])]
+  return backend.archiveConfiguredMasters({
+    master: env.VAULT_MASTER_KEY ?? "",
+    previous: env.VAULT_MASTER_KEY_PREVIOUS ?? "",
+  })
 }
 
 /**
@@ -38,22 +41,24 @@ export function configuredMasters(env: ArchivePolicyEnv): string[] {
  * one it is refused rather than silently failing mid-frame.
  */
 export function selectArchiveKey(ring: ArchiveKeyRing, keyId: string | undefined): ArchiveKey {
-  if (!keyId) {
-    if (ring.previous.length > 0) {
-      throw new Error("archive has no key id and more than one master key is configured; restore the single key that wrote it")
-    }
-    return ring.active
-  }
-  const match = [ring.active, ...ring.previous].find((entry) => entry.id === keyId)
-  if (!match) {
-    throw new Error(`archive key ${keyId} is not configured; set VAULT_MASTER_KEY_PREVIOUS to the secret that wrote it`)
-  }
-  return match
+  const keys = [ring.active, ...ring.previous]
+  const decision = backend.archiveSelectKey({
+    ids: keys.map((entry) => entry.id),
+    keyId: keyId ?? "",
+  })
+  if (!decision.ok) throw new Error(decision.error)
+  const selected = keys[decision.index]
+  if (!selected) throw new Error("archive key selection is out of range")
+  return selected
 }
 
 export async function archiveKeyRing(env: ArchivePolicyEnv, workspaceID: string): Promise<ArchiveKeyRing> {
-  const masters = configuredMasters(env)
-  const derived = await Promise.all(masters.map(async (master) => ({
+  const plan = backend.archiveKeyRingPlan({
+    master: env.VAULT_MASTER_KEY ?? "",
+    previous: env.VAULT_MASTER_KEY_PREVIOUS ?? "",
+  })
+  if (!plan.ok) throw new Error(plan.error)
+  const derived = await Promise.all(plan.masters.map(async (master) => ({
     id: await archiveKeyId(master, workspaceID),
     key: await deriveWorkspaceKey(master, workspaceID),
   })))
