@@ -646,6 +646,19 @@ priv fn wpr_parse_profile(root: std.json.Cursor) -> Option<WprProfile> {
     })
 }
 
+/// Public wrappers so workspace_project_setup.blood reuses profile validation/projection.
+pub fn workspace_project_setup_parse_profile_cursor(root: std.json.Cursor) -> Option<WprProfile> {
+    wpr_parse_profile(root)
+}
+
+pub fn workspace_project_setup_profile_json(value: WprProfile) -> str {
+    wpr_profile_json(value)
+}
+
+pub fn workspace_project_setup_registry_valid(text: str) -> bool {
+    wpr_safe_registry(text)
+}
+
 // ---------------------------------------------------------------------------
 // Inventory parsing (inventory helper + workspaceProjectSetupInventory)
 

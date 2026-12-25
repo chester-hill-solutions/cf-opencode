@@ -1,0 +1,1024 @@
+namespace aboiteau.backend
+
+// Pure decisions from src/workspace-project-setup.ts.
+//
+// Profile validation is reused from workspace_project_setup_report.blood
+// (wpr_parse_profile, wpr_profile_json, wpr_safe_registry) and exposed through
+// workspace_project_setup_parse_profile_cursor/profile_json/registry_valid.
+// Manifest/lockfile JSONC decoding (Bun.JSONC.parse), TextEncoder/TextDecoder
+// UTF-8 round-trip preparation and SHA-256 hashing stay in TypeScript; this
+// module owns the byte/digest gates, dependency/package/lockfile validation,
+// platform compatibility, reachable package selection and localeCompare-
+// compatible ordering.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON/UTF-8 returns -2, a too-small
+// output buffer returns -1):
+//   parse_workspace_project_setup_profile(input, out)
+//     raw profile value -> {"ok":true,"error":"","value":<canonical profile>}
+//                       | {"ok":false,"error":"...","value":null}
+//   workspace_project_setup_inputs(input, out)
+//     inputs document -> {"ok":true,"error":"","packages":[...]}
+//                      | {"ok":false,"error":"...","packages":[]}
+
+@derive(std.Json)
+pub struct WpsInputsIn {
+    registry: str = ""
+    expectedManifestSHA256: Option<str> = .None
+    expectedLockfileSHA256: Option<str> = .None
+    manifestBytes: f64 = 0.0
+    manifestUtf8Valid: bool = false
+    manifestDigest: str = ""
+    lockfileBytes: f64 = 0.0
+    lockfileUtf8Valid: bool = false
+    lockfileDigest: str = ""
+    manifest: std.json.Value = .Null
+    lockfile: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WpsPackageOut {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+pub struct WpsInputsOut {
+    ok: bool
+    error: str
+    packages: Vec<WpsPackageOut>
+}
+
+struct WpsDep {
+    name: str
+    spec: str
+}
+
+struct WpsMeta {
+    dependencies: Vec<WpsDep>
+    optionalDependencies: Vec<WpsDep>
+    peerDependencies: Vec<WpsDep>
+    optionalPeers: Vec<str>
+    os: Option<std.json.Value>
+    cpu: Option<std.json.Value>
+    libc: Option<std.json.Value>
+}
+
+struct WpsRow {
+    name: str
+    version: str
+    meta: WpsMeta
+}
+
+// ---------------------------------------------------------------------------
+// Result helpers
+
+priv fn wps_inputs_failure() -> WpsInputsOut {
+    WpsInputsOut {
+        ok: false,
+        error: WORKSPACE_PROJECT_SETUP_PROFILE_ERROR.clone(),
+        packages: [],
+    }
+}
+
+priv fn wps_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !value.is_object() { return .None }
+    json_get(value, key)
+}
+
+priv fn wps_str(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn wps_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match wps_field(value, key) {
+        .Some(v) => wps_str(v),
+        .None => .None,
+    }
+}
+
+priv fn wps_field_f64(value: std.json.Value, key: str) -> Option<f64> {
+    match wps_field(value, key) {
+        .Some(.Number { value: number }) => number_as_f64(number),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern checks matching the TypeScript RegExp sources
+
+priv fn wps_lower_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+}
+
+priv fn wps_lower_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
+pub fn workspace_project_setup_package_name(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let start: u64 = 0
+    if text.byte(0) == '@' {
+        let slash: i64 = -1
+        for i in 1..text.len() {
+            if text.byte(i) == '/' {
+                slash = i.to_i64()
+                break
+            }
+        }
+        if slash <= 1 { return false }
+        let slash_at = slash.to_u64()
+        if !wps_lower_name_start(text.byte(1)) { return false }
+        for i in 2..slash_at {
+            if !wps_lower_name_char(text.byte(i)) { return false }
+        }
+        start = slash_at + 1u64
+        if start + 1u64 > text.len() { return false }
+    }
+    if !wps_lower_name_start(text.byte(start)) { return false }
+    for i in start + 1u64..text.len() {
+        if !wps_lower_name_char(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wps_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn wps_version_ident_char(c: u8) -> bool {
+    wps_is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-'
+}
+
+priv fn wps_exact_number_part(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() { return .None }
+    let first = text.byte(start)
+    if !wps_is_digit(first) { return .None }
+    if first == '0' {
+        if start + 1u64 < text.len() && wps_is_digit(text.byte(start + 1u64)) { return .None }
+        return .Some(start + 1u64)
+    }
+    let i = start + 1u64
+    while i < text.len() && wps_is_digit(text.byte(i)) { i += 1u64 }
+    .Some(i)
+}
+
+/// /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+pub fn workspace_project_setup_exact_version(text: str) -> bool {
+    let i = match wps_exact_number_part(text, 0u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if i >= text.len() || text.byte(i) != '.' { return false }
+    let i = match wps_exact_number_part(text, i + 1u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if i >= text.len() || text.byte(i) != '.' { return false }
+    let mut_at = match wps_exact_number_part(text, i + 1u64) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    if mut_at < text.len() && text.byte(mut_at) == '-' {
+        mut_at += 1u64
+        let begin = mut_at
+        while mut_at < text.len() && wps_version_ident_char(text.byte(mut_at)) { mut_at += 1u64 }
+        if mut_at == begin { return false }
+    }
+    if mut_at < text.len() && text.byte(mut_at) == '+' {
+        mut_at += 1u64
+        let begin = mut_at
+        while mut_at < text.len() && wps_version_ident_char(text.byte(mut_at)) { mut_at += 1u64 }
+        if mut_at == begin { return false }
+    }
+    mut_at == text.len()
+}
+
+pub fn workspace_project_setup_valid_range(spec: str) -> bool {
+    if spec == "*" { return true }
+    let has_digit: bool = false
+    for i in 0..spec.len() {
+        let c = spec.byte(i)
+        if wps_is_digit(c) { has_digit = true }
+        let alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        let punct = c == '.' || c == '*' || c == '+' || c == '^' || c == '~' ||
+            c == '<' || c == '>' || c == '=' || c == '|' || c == ' ' || c == '-'
+        if !alpha && !wps_is_digit(c) && !punct { return false }
+    }
+    has_digit
+}
+
+priv fn wps_has_double_space(text: str) -> bool {
+    let previous: bool = false
+    for i in 0..text.len() {
+        if text.byte(i) == ' ' {
+            if previous { return true }
+            previous = true
+        } else {
+            previous = false
+        }
+    }
+    false
+}
+
+/// /^[a-z0-9][a-z0-9._-]*$/i
+pub fn workspace_project_setup_bin_command(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let first = text.byte(0)
+    let first_ok = wps_is_digit(first) || (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !first_ok { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        let ok = wps_is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn wps_safe_relative(value: str) -> bool {
+    let path: str = if value.starts_with("./") { value[2..].clone() } else { value.clone() }
+    if path.len() == 0u64 || path.byte(0) == '/' { return false }
+    let parts = path.split("/")
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Integrity (canonical standard base64 of 64 bytes)
+
+priv fn wps_integrity(value: str) -> bool {
+    if !value.starts_with("sha512-") { return false }
+    let encoded = value[7..].clone()
+    if encoded.len() != 88u64 { return false }
+    if encoded.byte(86) != '=' || encoded.byte(87) != '=' { return false }
+    workspace_check_completion_log_base64(encoded)
+}
+
+// ---------------------------------------------------------------------------
+// Dependency maps and manifest/lockfile checks
+
+priv fn wps_dependency_map(value: Option<std.json.Value>) -> Option<Vec<WpsDep>> {
+    let out: Vec<WpsDep> = []
+    match value {
+        .None => { return .Some(out) }
+        .Some(.Object { keys, values }) => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name = keys[i].clone()
+                if !workspace_project_setup_package_name(name) { return .None }
+                let spec = match wps_str(values[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                if trim_js(spec).len() == 0u64 || !workspace_project_setup_valid_range(spec) ||
+                    wps_has_double_space(spec) {
+                    return .None
+                }
+                out.push(WpsDep { name, spec })
+            }
+            .Some(out)
+        },
+        .Some(_) => .None,
+    }
+}
+
+priv fn wps_same_map(left: Vec<WpsDep>, right: Vec<WpsDep>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let name = left[i].name.clone()
+        let spec = left[i].spec.clone()
+        let matched: bool = false
+        for j in 0..right.len() {
+            if right[j].name == name && right[j].spec == spec { matched = true }
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn wps_string_list(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let text = match wps_str(items[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return false }
+                }
+                if !workspace_project_setup_package_name(text) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wps_sorted_strings(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out.sort_by { left, right => objective_evidence_compare(left, right) }
+    out
+}
+
+priv fn wps_trusted_dependencies(manifest: Option<std.json.Value>, locked: Option<std.json.Value>) -> Option<bool> {
+    let manifest_items: Option<Vec<str>> = .None
+    match manifest {
+        .None => {}
+        .Some(v) => {
+            if !wps_string_list(v) { return .None }
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = []
+                    for i in 0..items.len() {
+                        match wps_str(items[i].clone()) {
+                            .Some(text) => out.push(text),
+                            .None => { return .None }
+                        }
+                    }
+                    manifest_items = .Some(out)
+                },
+                _ => { return .None }
+            }
+        }
+    }
+    let locked_items: Option<Vec<str>> = .None
+    match locked {
+        .None => {}
+        .Some(v) => {
+            if !wps_string_list(v) { return .None }
+            match v {
+                .List { items } => {
+                    let out: Vec<str> = []
+                    for i in 0..items.len() {
+                        match wps_str(items[i].clone()) {
+                            .Some(text) => out.push(text),
+                            .None => { return .None }
+                        }
+                    }
+                    locked_items = .Some(out)
+                },
+                _ => { return .None }
+            }
+        }
+    }
+    match manifest_items {
+        .Some(left) => match locked_items {
+            .Some(right) => {
+                let a = wps_sorted_strings(left)
+                let b = wps_sorted_strings(right)
+                if a.len() != b.len() { return .Some(false) }
+                for i in 0..a.len() {
+                    if a[i] != b[i] { return .Some(false) }
+                }
+                .Some(true)
+            },
+            .None => .Some(true),
+        },
+        .None => .Some(true),
+    }
+}
+
+priv fn wps_forbidden_manifest_key(key: str) -> bool {
+    let forbidden: [str; 12] = [
+        "workspaces", "overrides", "resolutions", "patchedDependencies", "patch",
+        "catalog", "catalogs", "os", "cpu", "libc", "bundleDependencies", "bundledDependencies",
+    ]
+    for name in forbidden {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn wps_dependency_field(key: str) -> bool {
+    return key == "dependencies" || key == "devDependencies" ||
+        key == "optionalDependencies" || key == "peerDependencies"
+}
+
+priv fn wps_manifest_forbidden(manifest: std.json.Value) -> bool {
+    match manifest {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                if wps_forbidden_manifest_key(keys[i].clone()) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Returns the four selected dependency maps in JS dependencyFields order.
+priv fn wps_validate_manifest(
+    manifest: std.json.Value,
+    lock_root: std.json.Value,
+) -> Option<Vec<Vec<WpsDep>>> {
+    if !manifest.is_object() || !lock_root.is_object() { return .None }
+    if wps_manifest_forbidden(manifest) { return .None }
+    let fields: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+    let maps: Vec<Vec<WpsDep>> = []
+    for field in fields {
+        let selected = match wps_dependency_map(wps_field(manifest, field)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        let locked = match wps_dependency_map(wps_field(lock_root, field)) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        if !wps_same_map(selected, locked) { return .None }
+        maps.push(selected)
+    }
+    .Some(maps)
+}
+
+// ---------------------------------------------------------------------------
+// Package metadata and package rows
+
+priv fn wps_metadata_allowed(key: str) -> bool {
+    let allowed: [str; 9] = [
+        "dependencies", "optionalDependencies", "peerDependencies", "optionalPeers",
+        "os", "cpu", "libc", "bin", "hasInstallScript",
+    ]
+    for name in allowed {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn wps_metadata_keys_valid(metadata: std.json.Value) -> bool {
+    match metadata {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                if !wps_metadata_allowed(keys[i].clone()) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wps_validate_bin(value: std.json.Value) -> bool {
+    match value {
+        .Str { value: path } => {
+            workspace_project_setup_bin_command("bin") && wps_safe_relative(path)
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0u64 { return false }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if !workspace_project_setup_bin_command(keys[i].clone()) { return false }
+                let path = match wps_str(values[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return false }
+                }
+                if !wps_safe_relative(path) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wps_validate_metadata(metadata: std.json.Value) -> Option<WpsMeta> {
+    if !metadata.is_object() { return .None }
+    if !wps_metadata_keys_valid(metadata) { return .None }
+    let dependencies = match wps_dependency_map(wps_field(metadata, "dependencies")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let optional_dependencies = match wps_dependency_map(wps_field(metadata, "optionalDependencies")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let peer_dependencies = match wps_dependency_map(wps_field(metadata, "peerDependencies")) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let optional_peers: Vec<str> = []
+    match wps_field(metadata, "optionalPeers") {
+        .None => {}
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let text = match wps_str(items[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return .None }
+                }
+                if !workspace_project_setup_package_name(text) { return .None }
+                optional_peers.push(text)
+            }
+        },
+        .Some(_) => { return .None }
+    }
+    match wps_field(metadata, "hasInstallScript") {
+        .None => {}
+        .Some(.Bool { value: _value }) => {}
+        .Some(_) => { return .None }
+    }
+    match wps_field(metadata, "bin") {
+        .None => {}
+        .Some(v) => {
+            if !wps_validate_bin(v) { return .None }
+        }
+    }
+    .Some(WpsMeta {
+        dependencies,
+        optionalDependencies: optional_dependencies,
+        peerDependencies: peer_dependencies,
+        optionalPeers: optional_peers,
+        os: wps_field(metadata, "os"),
+        cpu: wps_field(metadata, "cpu"),
+        libc: wps_field(metadata, "libc"),
+    })
+}
+
+priv fn wps_archive_url(registry: str, name: str, version: str) -> str {
+    let slash: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == '/' { slash = i.to_i64() }
+    }
+    let leaf: str = if slash >= 0 {
+        let at = slash.to_u64() + 1u64
+        name[at..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    "${registry}/${name}/-/${leaf}-${version}.tgz"
+}
+
+priv fn wps_parse_package_row(name: str, value: std.json.Value, registry: str) -> Option<WpsRow> {
+    if !workspace_project_setup_package_name(name) { return .None }
+    let items = match value {
+        .List { items } => items,
+        _ => { return .None }
+    }
+    if items.len() != 4u64 { return .None }
+    let tuple0 = match wps_str(items[0].clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let tarball = match wps_str(items[1].clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let integrity = match wps_str(items[3].clone()) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let separator: i64 = -1
+    for i in 0..tuple0.len() {
+        if tuple0.byte(i) == '@' { separator = i.to_i64() }
+    }
+    if separator < 1 { return .None }
+    let sep_at = separator.to_u64()
+    let resolved_name = tuple0[0..sep_at].clone()
+    let version = tuple0[sep_at + 1u64..tuple0.len()].clone()
+    if resolved_name != name || !workspace_project_setup_exact_version(version) { return .None }
+    if tarball.len() == 0u64 {
+        if registry != "https://registry.npmjs.org" { return .None }
+    } else if tarball != wps_archive_url(registry, name, version) {
+        return .None
+    }
+    let metadata_value = items[2].clone()
+    if !metadata_value.is_object() { return .None }
+    let meta = match wps_validate_metadata(metadata_value) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wps_integrity(integrity) { return .None }
+    .Some(WpsRow { name: name.clone(), version, meta })
+}
+
+priv fn wps_parse_package_rows(value: std.json.Value, registry: str) -> Option<Vec<WpsRow>> {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match value {
+        .Object { keys: source_keys, values: source_values } => {
+            let n = std.num.min<u64>(source_keys.len(), source_values.len())
+            for i in 0..n {
+                keys.push(source_keys[i].clone())
+                values.push(source_values[i].clone())
+            }
+        },
+        _ => { return .None }
+    }
+    if keys.len() == 0u64 || keys.len() > 256u64 { return .None }
+    let rows: Vec<WpsRow> = []
+    for i in 0..keys.len() {
+        let row = match wps_parse_package_row(keys[i].clone(), values[i].clone(), registry) {
+            .Some(v) => v,
+            .None => { return .None }
+        }
+        rows.push(row)
+    }
+    .Some(rows)
+}
+
+priv fn wps_row_names(rows: Vec<WpsRow>) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..rows.len() { names.push(rows[i].name.clone()) }
+    names
+}
+
+priv fn wps_list_contains(names: Vec<str>, needle: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == needle { return true }
+    }
+    false
+}
+
+priv fn wps_validate_row_dependencies(row: WpsRow, names: Vec<str>) -> bool {
+    let peers = row.meta.optionalPeers.clone()
+    let fields: [Vec<WpsDep>; 3] = [row.meta.dependencies.clone(), row.meta.optionalDependencies.clone(), row.meta.peerDependencies.clone()]
+    let is_peer: [bool; 3] = [false, false, true]
+    for index in 0..3u64 {
+        let deps = fields[index].clone()
+        for i in 0..deps.len() {
+            let dep = deps[i].clone()
+            let optional_peer = is_peer[index] && wps_list_contains(peers, dep.name)
+            if (!wps_list_contains(names, dep.name) && !optional_peer) ||
+                !workspace_project_setup_valid_range(dep.spec) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn wps_validate_graph(rows: Vec<WpsRow>) -> bool {
+    let names = wps_row_names(rows)
+    for i in 0..rows.len() {
+        if !wps_validate_row_dependencies(rows[i].clone(), names) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Platform compatibility
+
+priv fn wps_platform_entries(value: Option<std.json.Value>) -> Result<Vec<str>, bool> {
+    let entries: Vec<str> = []
+    match value {
+        .None => { return .Ok(entries) }
+        .Some(.List { items }) => {
+            let n = items.len()
+            if n == 0u64 { return .Err(false) }
+            for i in 0..n {
+                let text = match wps_str(items[i].clone()) {
+                    .Some(v) => v,
+                    .None => { return .Err(false) }
+                }
+                if text.len() == 0u64 { return .Err(false) }
+                entries.push(text)
+            }
+            .Ok(entries)
+        },
+        .Some(v) => {
+            let text = match wps_str(v) {
+                .Some(t) => t,
+                .None => { return .Err(false) }
+            }
+            if text.len() == 0u64 { return .Err(false) }
+            entries.push(text)
+            .Ok(entries)
+        }
+    }
+}
+
+/// None means invalid metadata (throws inputError), Some(bool) is compatibility.
+priv fn wps_package_platform(value: Option<std.json.Value>, target: str) -> Option<bool> {
+    let entries = match wps_platform_entries(value) {
+        .Ok(v) => v,
+        .Err(_) => { return .None }
+    }
+    let negated = "!${target}"
+    for i in 0..entries.len() {
+        if entries[i] == negated { return .Some(false) }
+    }
+    let positive: Vec<str> = []
+    for i in 0..entries.len() {
+        if !entries[i].starts_with("!") { positive.push(entries[i].clone()) }
+    }
+    if positive.len() == 0u64 { return .Some(true) }
+    for i in 0..positive.len() {
+        if positive[i] == target { return .Some(true) }
+    }
+    .Some(false)
+}
+
+priv fn wps_row_compatible(row: WpsRow) -> Option<bool> {
+    match wps_package_platform(row.meta.os, "linux") {
+        .Some(true) => {}
+        .Some(false) => { return .Some(false) }
+        .None => { return .None }
+    }
+    match wps_package_platform(row.meta.cpu, "x64") {
+        .Some(true) => {}
+        .Some(false) => { return .Some(false) }
+        .None => { return .None }
+    }
+    wps_package_platform(row.meta.libc, "glibc")
+}
+
+priv fn wps_compatible_rows(rows: Vec<WpsRow>) -> Option<Vec<WpsRow>> {
+    let selected: Vec<WpsRow> = []
+    for i in 0..rows.len() {
+        match wps_row_compatible(rows[i].clone()) {
+            .Some(true) => selected.push(rows[i].clone()),
+            .Some(false) => {}
+            .None => { return .None }
+        }
+    }
+    let names = wps_row_names(selected)
+    for i in 0..selected.len() {
+        let row = selected[i].clone()
+        let peers = row.meta.optionalPeers.clone()
+        let deps_list: [Vec<WpsDep>; 2] = [row.meta.dependencies.clone(), row.meta.peerDependencies.clone()]
+        let peer_field: [bool; 2] = [false, true]
+        for field in 0..2u64 {
+            let deps = deps_list[field].clone()
+            for j in 0..deps.len() {
+                let dep_name = deps[j].name.clone()
+                let optional_peer = peer_field[field] && wps_list_contains(peers, dep_name)
+                if !wps_list_contains(names, dep_name) && !optional_peer {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(selected)
+}
+
+// ---------------------------------------------------------------------------
+// Selection, reachability and ordering
+
+priv fn wps_ensure_selected(selected: Vec<Vec<WpsDep>>, rows: Vec<WpsRow>) -> bool {
+    let names = wps_row_names(rows)
+    for index in 0..2u64 {
+        let map = selected[index].clone()
+        for i in 0..map.len() {
+            if !wps_list_contains(names, map[i].name) { return false }
+        }
+    }
+    true
+}
+
+priv fn wps_find_row(rows: Vec<WpsRow>, name: str) -> Option<WpsRow> {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return .Some(rows[i].clone()) }
+    }
+    .None
+}
+
+priv fn wps_reached_has(rows: Vec<WpsRow>, name: str) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return true }
+    }
+    false
+}
+
+priv fn wps_reachability(rows: Vec<WpsRow>, selected: Vec<Vec<WpsDep>>) -> Vec<WpsRow> {
+    let pending: Vec<str> = []
+    for field in 0..4u64 {
+        let map = selected[field].clone()
+        for i in 0..map.len() { pending.push(map[i].name.clone()) }
+    }
+    let reached: Vec<WpsRow> = []
+    while pending.len() > 0u64 {
+        let name = match pending.try_pop() {
+            .Some(v) => v,
+            .None => { break }
+        }
+        let row = match wps_find_row(rows, name) {
+            .Some(v) => v,
+            .None => { continue }
+        }
+        if wps_reached_has(reached, row.name) { continue }
+        reached.push(row.clone())
+        let fields: [Vec<WpsDep>; 3] = [row.meta.dependencies.clone(), row.meta.optionalDependencies.clone(), row.meta.peerDependencies.clone()]
+        for field in 0..3u64 {
+            let deps = fields[field].clone()
+            for i in 0..deps.len() { pending.push(deps[i].name.clone()) }
+        }
+    }
+    reached
+}
+
+// ---------------------------------------------------------------------------
+// JS Array.prototype.sort default / String.prototype.localeCompare parity for
+// the package-name and exact-version character sets (ICU root/en-US collation).
+
+priv fn wps_ascii_rank(c: u8) -> i64 {
+    if c == '_' { return 1 }
+    if c == '-' { return 2 }
+    if c == '.' { return 3 }
+    if c == '@' { return 4 }
+    if c == '/' { return 5 }
+    if c == '+' { return 6 }
+    if c >= '0' && c <= '9' { return 7 + (c - '0').to_i64() }
+    if c >= 'a' && c <= 'z' { return 17 + (c - 'a').to_i64() }
+    if c >= 'A' && c <= 'Z' { return 17 + (c - 'A').to_i64() }
+    100 + c.to_i64()
+}
+
+pub fn workspace_project_setup_locale_compare(left: str, right: str) -> Ordering {
+    let n = std.num.min<u64>(left.len(), right.len())
+    for i in 0..n {
+        let a = wps_ascii_rank(left.byte(i))
+        let b = wps_ascii_rank(right.byte(i))
+        if a != b {
+            return if a < b { .Less } else { .Greater }
+        }
+    }
+    if left.len() != right.len() {
+        return if left.len() < right.len() { .Less } else { .Greater }
+    }
+    for i in 0..n {
+        let lc = left.byte(i)
+        let rc = right.byte(i)
+        let l: i64 = if lc >= 'a' && lc <= 'z' { 0 } else { 1 }
+        let r: i64 = if rc >= 'a' && rc <= 'z' { 0 } else { 1 }
+        if l != r { return if l < r { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------
+// Input text/digest gates and full project input derivation
+
+priv fn wps_inputs_from_validated(
+    registry: str,
+    manifest: std.json.Value,
+    lockfile: std.json.Value,
+) -> Option<Vec<WpsPackageOut>> {
+    if !workspace_project_setup_registry_valid(registry) { return .None }
+    if !manifest.is_object() || !lockfile.is_object() { return .None }
+    let lock_version = match wps_field_f64(lockfile, "lockfileVersion") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if lock_version != 2.0 { return .None }
+    let config_version = match wps_field_f64(lockfile, "configVersion") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if config_version != 1.0 { return .None }
+    match lockfile {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let known = key == "lockfileVersion" || key == "configVersion" ||
+                    key == "workspaces" || key == "packages" || key == "trustedDependencies"
+                if !known { return .None }
+            }
+        },
+        _ => { return .None }
+    }
+    match wps_field(lockfile, "trustedDependencies") {
+        .None => {}
+        .Some(v) => {
+            if !wps_string_list(v) { return .None }
+        }
+    }
+    let workspaces = match wps_field(lockfile, "workspaces") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let workspace_values = match workspaces {
+        .Object { keys, values } => {
+            if keys.len() != 1u64 || keys[0] != "" || values.len() != 1u64 { return .None }
+            values[0].clone()
+        },
+        _ => { return .None }
+    }
+    if !workspace_values.is_object() { return .None }
+    let lock_root = workspace_values
+    match lock_root {
+        .Object { keys, values: _values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key != "name" && key != "trustedDependencies" && !wps_dependency_field(key) {
+                    return .None
+                }
+            }
+        },
+        _ => { return .None }
+    }
+    let trusted = match wps_trusted_dependencies(
+        wps_field(manifest, "trustedDependencies"),
+        wps_field(lock_root, "trustedDependencies"),
+    ) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !trusted { return .None }
+    let selected = match wps_validate_manifest(manifest, lock_root) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let packages_value = match wps_field(lockfile, "packages") {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let rows = match wps_parse_package_rows(packages_value, registry) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wps_validate_graph(rows) { return .None }
+    let compatible = match wps_compatible_rows(rows) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if !wps_ensure_selected(selected, compatible) { return .None }
+    let reached = wps_reachability(compatible, selected)
+    if reached.len() == 0u64 { return .None }
+    let out: Vec<WpsPackageOut> = []
+    for i in 0..reached.len() {
+        out.push(WpsPackageOut {
+            name: reached[i].name.clone(),
+            version: reached[i].version.clone(),
+        })
+    }
+    out.sort_by { left, right => {
+        let order = workspace_project_setup_locale_compare(left.name, right.name)
+        if order == .Equal {
+            workspace_project_setup_locale_compare(left.version, right.version)
+        } else {
+            order
+        }
+    } }
+    .Some(out)
+}
+
+pub fn workspace_project_setup_inputs_value(input: WpsInputsIn) -> WpsInputsOut {
+    if input.manifestBytes <= 0.0 || input.manifestBytes > WPSS_MANIFEST_BYTES ||
+        !input.manifestUtf8Valid || input.lockfileBytes <= 0.0 ||
+        input.lockfileBytes > WPSS_LOCKFILE_BYTES || !input.lockfileUtf8Valid {
+        return wps_inputs_failure()
+    }
+    match input.expectedManifestSHA256 {
+        .Some(expected) => {
+            if input.manifestDigest != expected { return wps_inputs_failure() }
+        },
+        .None => {}
+    }
+    match input.expectedLockfileSHA256 {
+        .Some(expected) => {
+            if input.lockfileDigest != expected { return wps_inputs_failure() }
+        },
+        .None => {}
+    }
+    if !workspace_project_setup_registry_valid(input.registry) {
+        return wps_inputs_failure()
+    }
+    let packages = match wps_inputs_from_validated(input.registry, input.manifest, input.lockfile) {
+        .Some(v) => v,
+        .None => { return wps_inputs_failure() }
+    }
+    WpsInputsOut { ok: true, error: "", packages }
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_project_setup_parse_profile_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let root = std.json.Cursor.new(input)
+    match workspace_project_setup_parse_profile_cursor(root) {
+        .Some(profile) => {
+            let value = workspace_project_setup_profile_json(profile)
+            write_text(workspace_project_setup_success_json(value), mut out)
+        },
+        .None => write_text(
+            workspace_project_setup_failure_json(WORKSPACE_PROJECT_SETUP_PROFILE_ERROR.clone()), mut out),
+    }
+}
+
+pub fn workspace_project_setup_inputs_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) {
+        .Some(_) => {},
+        .None => { return -2 }
+    }
+    let parsed: WpsInputsIn = try {
+        std.json.decode_bytes<WpsInputsIn>(input)?
+    } catch { std.json.Bad { .. } => { return -2 } }
+    let result = workspace_project_setup_inputs_value(parsed)
+    write_text(std.json.encode<WpsInputsOut>(result), mut out)
+}
+
+@export("parse_workspace_project_setup_profile")
+pub fn wasm_parse_workspace_project_setup_profile(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_parse_profile_abi(input, mut out)
+}
+
+@export("workspace_project_setup_inputs")
+pub fn wasm_workspace_project_setup_inputs(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_inputs_abi(input, mut out)
+}

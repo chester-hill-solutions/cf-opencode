@@ -135,6 +135,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-workspace-offline-setup-reports.ts` | Typed portal methods for workspace offline setup reports decisions |
 | `src/blood/api-workspace-project-setup-report-store.ts` | Typed portal methods for workspace project setup report store decisions |
 | `src/blood/api-workspace-project-setup-source.ts` | Typed portal methods for workspace project setup source decisions |
+| `src/blood/api-workspace-project-setup.ts` | Typed portal methods for workspace project setup profile/inputs decisions |
 | `src/blood/api-workspace-sync.ts` | Typed portal methods for workspace sync decisions |
 | `src/blood/wasm-accounting-cutover.ts` | Wasm export signatures for accounting cutover methods |
 | `src/blood/wasm-agent-tools.ts` | Wasm export signatures for agent tools methods |
@@ -156,6 +157,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-offline-setup-reports.ts` | Wasm export signatures for workspace offline setup reports methods |
 | `src/blood/wasm-workspace-project-setup-report-store.ts` | Wasm export signatures for workspace project setup report store methods |
 | `src/blood/wasm-workspace-project-setup-source.ts` | Wasm export signatures for workspace project setup source methods |
+| `src/blood/wasm-workspace-project-setup.ts` | Wasm export signatures for workspace project setup profile/inputs methods |
 | `src/blood/wasm-workspace-publish.ts` | Wasm export signatures for workspace publish methods |
 | `src/blood/wasm-workspace-review.ts` | Wasm export signatures for workspace review methods |
 | `src/blood/wasm-workspace-revision.ts` | Wasm export signatures for conversation workspace-revision decision methods |
@@ -313,6 +315,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
 | `src/workspace-check-stream.ts` | `workspace_check_stream.blood` (reusing `workspace_check_snapshot.blood`, `workspace_check.blood`, `objective_evidence.blood` and `messages.blood` JSON helpers) | JSON-lines stream constants, byte/line limits, output plan (header prefix/separators/close), start/object/end line classification, header canonical prefix validation, object shape/canonical-line/strict-OID-order validation, UTF-8/JSON error classification, chunk/line/flush/finish gates | storage/R2/DO I/O, ReadableStream/TransformStream plumbing, SHA-256 hashing, stateful snapshot graph builder/object digest, TextDecoder/JSON.parse type/error mapping, error-class throws and orchestration |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
+| `src/workspace-project-setup.ts` | `workspace_project_setup.blood` (reusing `workspace_project_setup_report.blood` profile parsing/registry/projection, `workspace_check.blood` canonical base64 validation and `abi.blood` JSON helpers) | setup profile validation and canonical projection; manifest/lockfile byte/digest gates; lockfile/workspace/trusted-dependency validation; dependency map and package tuple/metadata/bin/integrity validation; platform compatibility with optional-branch pruning; package graph validation, selected/reachable package derivation, localeCompare-compatible ordering | `Bun.JSONC.parse` decoding, `TextEncoder`/`TextDecoder` round-trip preparation, SHA-256 digest computation, thrown `Error` mapping and orchestration |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
 | `src/conversation/workspace-project-setup-routes.ts` | `workspace_project_setup_routes.blood` (reusing `workspace_check.blood`, `workspace_project_setup_report.blood`, `workspace_repository.blood`, `messages.blood` and `abi.blood` helpers) | POST-only method/config gates, typed intent body key/approval validation and projected check-request validation/field order, report presence/collector/approval gates, exported-intent match (argv/binding/source/status/target), inclusive report time-window fences, approval-change comparison and exact refusal/catch response plans | Request body streaming and UTF-8/JSON decoding, env config reading, Request/Response/header construction, `Date.now` clock input, storage/DO reads via `checks`, error classes/instanceof mapping and orchestration |
 | `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
@@ -3396,3 +3399,61 @@ new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40
 and 29/262 at 50; telemetry; file size 4 existing no growth) and `bun run
 check:config` exited 0; `bun run build:ui && bun run check:client-bundle`
 exited 0; `bun run test:workers` was left to parent integration.
+
+### Wave added on 2026-12-25 (project setup profile and dependency graph decisions)
+
+A differential run compared the archived `git archive HEAD`
+`src/workspace-project-setup.ts` with the Blood-backed wrapper in the same Bun
+process. The first matrix covered profile shapes (repository URLs, registry
+forms, OID/digest/checker/cache edges, undefined and non-finite properties),
+text byte/BOM/surrogate edges, JSONC comments/trailing commas/duplicate keys
+and fixture platform variants. A second 706-case matrix covered manifest and
+lockfile containers, forbidden keys, dependency maps and specs, trusted
+dependency sorting/mismatch, package tuples/versions/tarballs/integrity,
+metadata/bin/optionalPeers/install-script validation, platform compatibility
+and optional-branch pruning, graph edges/cycles, and 500 randomized profile
+mutations; result status, error name/message, result key order and package
+lists matched exactly (0 diffs).
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `parseWorkspaceProjectSetupProfile` (valid) | 9.275 us | `parseWorkspaceProjectSetupProfile` (invalid) | 4.504 us |
+| `workspaceProjectSetupInputs` (valid) | 34.567 us | `workspaceProjectSetupInputs` (invalid digest) | 14.529 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `parseWorkspaceProjectSetupProfile` (valid) | 0.630 us | 9.179 us | 14.57x |
+| `workspaceProjectSetupInputs` (valid) | 17.166 us | 53.670 us | 3.13x |
+| `workspaceProjectSetupInputsForRegistry` (valid) | 13.379 us | 40.592 us | 3.03x |
+
+Profile validation/projection, manifest/lockfile byte and digest gates,
+dependency/package metadata validation, compatibility filtering, reachability
+and package ordering now run in `workspace_project_setup.blood`.
+`workspace_project_setup_report.blood` exposes its existing profile parser,
+canonical projection and registry validator as public wrappers instead of
+duplicating those rules. TypeScript retains `Bun.JSONC.parse` decoding,
+`TextEncoder`/`TextDecoder` round-trip preparation, SHA-256 hashing, thrown
+error mapping and orchestration. Package ordering matches JavaScript
+`localeCompare` for the restricted package-name/exact-version character set
+(ICU root/en-US collation, verified across 20,000 random string pairs).
+
+Verification for this wave: `bun run build:blood` produced 16,407,805 bytes
+(sha256 `e6ac6ec466ff2c0d2ab893496e54176a4feabef29e2fc3c83eeef170d6651ebf`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,289 tests (7 new in
+`workspace_project_setup_tests.blood`); targeted `bun test` for
+`workspace-project-setup-profile`, `workspace-project-setup-work`,
+`workspace-project-setup-host`, `workspace-project-setup-guest` and
+`qualify-ratchet-setup` passed 21 tests / 5 files; `bun test tests` passed
+1,418 tests / 188 files; `bun run typecheck`, `bun run check:quality`
+(tenancy 489 files / 18 allowlisted / 0 violations; lint ratchet 741 existing
+identities, no new debt; strict types 165 existing diagnostics, no new debt;
+DRY 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth)
+and `bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
