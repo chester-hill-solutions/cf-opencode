@@ -103,6 +103,7 @@ listed decisions are resolved inside Blood.
 | TypeScript module | Blood source | Decision logic in Blood | Stays in TypeScript |
 | --- | --- | --- | --- |
 | `src/agent-tool-config.ts` | `agent_tool_config.blood` | `https://host[:port]` origin pattern, status-key pattern, branch-key rule, conversation allowlist | token derivation (`node:crypto`) and result object assembly |
+| `src/conversation/agent-tools.ts` | `agent_tools.blood` (reusing `issue_triage_report.blood`, `code_chat.blood`, `printable.blood`, `control_plane.blood` and `abi.blood` helpers) | path constants/predicate, method→auth→route dispatch precedence, publish header plan, commit/credential/code-chat request gates (byte bounds, trim/UTF-16/printable text validation and delivery responses), GitHub request header/body descriptors, tree/line-count response validation and base64 line counts, triage request closed-key/repository/issue/ref/triage validation and projected field order, two-pass section verification plans, viewer login and comment upsert selection/URLs, Priority GraphQL plans, issue/option/stored-priority parsing, start/failure/suggest/stored outcome gates, publish binding/token/ref/tree gates and result body field order, code-chat notice rendering | token hashing and bearer wrapper, fetch/container/workspace network I/O, bounded response reading and body cancellation, `AbortSignal` timeouts, logging, `Request`/`Response` construction and orchestration |
 | `src/alerts.ts` | `alerts.blood` | counter table and labels, high-water marks, 80% budget threshold, message formatting, severities | types only |
 | `src/archive-policy.ts` | `archive_policy.blood` | plaintext opt-out (`ALLOW_PLAINTEXT_ARCHIVES=1` and no master key), encryption requirement | environment field reads |
 | `src/automation-cron.ts` | `automation_cron.blood` | five-field parser, names, ranges, lists, steps, weekday 7→0, traditional day OR, description, minute expansion, bit masks and mask matching | `Date.getUTC*` extraction |
@@ -349,9 +350,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-<!-- verification updated after integrated gates -->
+Agent-tools wave gates (2026-12-25, isolated worktree):
+- `PATH="$HOME/.blood/bin:$PATH" bun run build:blood` — 11,659,901 bytes, sha256 `ff470370404461efc1fa25e29903bf0114c487f55a3f898290ac39acd19ec877`.
+- `blood check && blood lint` — `ok: check`, `0 lint findings`.
+- `bun run test:blood` — 894 passed, 0 failed (7 new `agent_tools_tests.blood` cases).
+- `bun test test/agent-tools.test.ts tests/agent-tool-config.test.ts` — 11 passed, 0 failed.
+- `bun test tests` — 1,401 passed, 0 failed across 184 files.
+- `bun run typecheck` — passed.
+- `bun run check:quality` — passed (lint-ratchet 1,191 files / 796 identities, no new debt; strict-types 165, no new debt; duplication 44 clones / 361 lines at 40 tokens and 29 / 262 at 50; telemetry 8 spans / 38 events; file-size 4 existing files, no growth).
+- `bun run check:config` — configs agree.
+- `bun run build:ui && bun run check:client-bundle` — 7 assets, no server imports or credential markers.
+- `bun run test:workers` skipped in this isolated wave; the parent runs it after integration.
 
-Blood backend totals: <!-- totals updated after integrated build -->
+Blood backend totals (agent-tools wave): 11,659,901-byte wasm (3,139,839 gzip), 1,310 exports, 0 imports, 894 Blood tests passing (7 agent-tools regression cases).
 
 ## Performance
 ## Performance
@@ -2237,9 +2248,75 @@ operator paths. The next single-file candidate is
 alongside the remaining conversation maintenance and settings/usage route
 decisions).
 
+### Wave added on 2026-12-25 (agent tool route and publish decisions)
+
+Two differential runs compared the archived `git archive HEAD`
+`src/conversation/agent-tools.ts` with the Blood-backed wrapper in the same Bun
+process using mocked `fetch`, container `control().fetch`, `publish`, `notify`,
+`binding`, `token`, `credential` and `useWarm` ports, fixed control/GitHub tokens
+and deterministic logs. Returned statuses, response headers (`content-type`,
+`cache-control`, `allow`), exact serialized response bodies (field order), notify
+text, forwarded publish/commit/credential/control requests, GitHub request
+bodies and ordered effect traces (binding/token/fetch/control/notify/log events)
+matched exactly across method/auth/path precedence, commit and credential size
+boundaries, code-chat trim/printable/UTF-16 limits and delivery failure, triage
+request closed-key/repository/issue/ref/triage error precedence, binding/token/
+base-commit/tree gates, and full, unset, low-confidence-suggestion,
+priority-unavailable, stored-mismatch, truncated-tree, missing-line-count,
+prior-comment PATCH, malformed-id, viewer-missing and comment-URL-missing paths.
+The module reuses `issue_triage_report.blood` (`parse_triage_text`,
+`verify_sections_value`, `TriageOut`), `code_chat.blood` (`code_chat_text`),
+`printable.blood` (`printable_text`), `slack_forms.blood`
+(`js_number_to_string`), `control_plane.blood` (`ctrlp_js_string`) and
+`abi.blood` helpers (`utf16_length`, `trim_js`, `hex_value_any_case`,
+`is_js_whitespace`, `cursor_field`/`ca_*` helpers). TypeScript keeps token
+hashing and the bearer wrapper, GitHub/container network I/O, bounded response
+reading and body cancellation, `AbortSignal` timeouts, logging and
+`Request`/`Response` construction.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `agentToolsConstants` | 5.325 us |
+| `agentToolsPath` (true) | 0.521 us |
+| `agentToolsDispatch` (GET, 405) | 1.449 us |
+| `agentToolsDispatch` (POST, triage) | 0.999 us |
+| `agentToolsCommitPlan` (ok) | 3.969 us |
+| `agentToolsCommitPlan` (413) | 1.545 us |
+| `agentToolsCredentialPlan` (forward) | 0.905 us |
+| `agentToolsCodeChatPlan` (ok) | 3.840 us |
+| `agentToolsCodeChatPlan` (400) | 1.740 us |
+| `agentToolsGithubRequest` (GET) | 3.961 us |
+| `agentToolsGithubRequest` (POST) | 5.656 us |
+| `agentToolsTreeResult` | 3.082 us |
+| `agentToolsLineCountResult` | 1.744 us |
+| `agentToolsCommentPlan` (post) | 1.720 us |
+| `agentToolsCommentPlan` (patch) | 3.166 us |
+| `agentToolsTriageRequest` (ok) | 18.476 us |
+| `agentToolsTriageRequest` (invalid) | 1.270 us |
+| `agentToolsVerifyFirst` | 10.138 us |
+| `agentToolsVerifySecond` | 9.575 us |
+| `agentToolsPriorityIdsPlan` | 1.906 us |
+| `agentToolsPriorityIdsResult` | 7.727 us |
+| `agentToolsStoredPriorityResult` | 5.391 us |
+| `agentToolsPublishResult` (ok) | 2.656 us |
+| `agentToolsPublishResult` (502) | 1.746 us |
+| `agentToolsTriageNotice` | 3.241 us |
+
+All agent-tool decisions stay below 0.019 ms per call; these are low-frequency
+capability routes. The next single-file candidate is
+`src/conversation/webhook-settings.ts` (owner/hook validation, event/field
+mapping and saved-hook projection), alongside the remaining workspace-source-
+checkpoint and conversation maintenance/settings usage route decisions.
+
 ### Startup and footprint
 
-<!-- startup/footprint updated after integrated build -->
+Agent-tools wave footprint (2026-12-25, macOS arm64, Blood 0.0.22):
+- `blood/backend/aboiteau_backend.wasm`: 11,659,901 bytes (11.66 MB), gzip 3,139,839 bytes (3.14 MB), sha256 `ff470370404461efc1fa25e29903bf0114c487f55a3f898290ac39acd19ec877`; 1,310 exports, 0 imports.
+- Fresh byte instantiation in Bun (20 runs, warmed process): ~92.5 ms per instantiation; Workers and the Vite worker test pool import the precompiled `WebAssembly.Module`, while Bun and the browser bundle fetch/read the bytes.
+- Agent-tools wave sources: `blood/backend/agent_tools.blood` 1,412 lines, `blood/backend/agent_tools_tests.blood` 441 lines, `src/blood/api-agent-tools.ts` 286 lines, `src/conversation/agent-tools.ts` 313 lines.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.

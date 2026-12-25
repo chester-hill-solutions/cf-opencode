@@ -5,32 +5,36 @@
  * Authentication is the container's control token, which the Worker generated
  * for this conversation and the OpenCode server already receives. The token
  * never reaches the agent's shell, and the master API token is not involved.
+ *
+ * Route/method/auth precedence, triage request validation, GitHub response
+ * interpretation, verification plans, Priority outcomes, publish gates and
+ * reply bodies run in blood/backend/agent_tools.blood. TypeScript keeps token
+ * hashing, fetch/control-port I/O, bounded response reading and orchestration.
  */
 
 import { agentToolToken } from "../agent-tool-token"
-import { codeChatText } from "../code-chat"
+import { backend } from "../blood/backend"
 import { bearerAuthorized } from "../control-auth"
 import { readBoundedJsonResponse } from "../http-json"
 import {
-  parseTriage, priorityVariables, PRIORITY_QUERY, renderTriageComment, shouldSuggest, verifySections,
+  priorityVariables, PRIORITY_QUERY, renderTriageComment, shouldSuggest,
   type PriorityOutcome, type Triage,
 } from "../issue-triage-report"
 import { logEvent } from "../log"
-import { printable } from "../printable"
 import type { WorkspaceRepositoryBinding } from "../workspace-repository"
 
-export const AGENT_TRIAGE_PATH = "/agent/triage"
-export const AGENT_PUBLISH_PATH = "/agent/publish"
-export const AGENT_CODE_CHAT_PATH = "/agent/code-chat"
-export const AGENT_COMMIT_PATH = "/agent/commit"
-export const AGENT_CREDENTIAL_USE_PATH = "/agent/credential-use"
+const constants = backend.agentToolsConstants()
 
-const GITHUB_API = "https://api.github.com"
-const JSON_LIMIT = 64 * 1024
+export const AGENT_TRIAGE_PATH = constants.triagePath
+export const AGENT_PUBLISH_PATH = constants.publishPath
+export const AGENT_CODE_CHAT_PATH = constants.codeChatPath
+export const AGENT_COMMIT_PATH = constants.commitPath
+export const AGENT_CREDENTIAL_USE_PATH = constants.credentialUsePath
+
+const GITHUB_API = constants.githubApi
 
 export function isAgentToolPath(path: string): boolean {
-  return path === AGENT_TRIAGE_PATH || path === AGENT_PUBLISH_PATH || path === AGENT_CODE_CHAT_PATH ||
-    path === AGENT_COMMIT_PATH || path === AGENT_CREDENTIAL_USE_PATH
+  return backend.agentToolsPath(path)
 }
 
 export interface AgentToolPorts {
@@ -47,20 +51,35 @@ export interface AgentToolPorts {
   credential?: (body: string) => Promise<Response>
 }
 
+interface ReplyPlan {
+  status: number
+  body: unknown
+  cacheControl?: string
+  allow?: string
+}
+
 const reply = (body: unknown, status = 200) =>
   Response.json(body, { status, headers: { "cache-control": "no-store" } })
+
+function agentToolReply(plan: ReplyPlan): Response {
+  if (plan.allow) return new Response(null, { status: plan.status, headers: { allow: plan.allow } })
+  return Response.json(plan.body, {
+    status: plan.status,
+    headers: { "cache-control": plan.cacheControl ?? constants.cacheControl },
+  })
+}
 
 function authorized(request: Request, ports: AgentToolPorts): boolean {
   return Boolean(ports.controlToken) && bearerAuthorized(request.headers.get("authorization"), agentToolToken(ports.controlToken ?? ""))
 }
 
 export async function handleAgentTool(request: Request, path: string, ports: AgentToolPorts): Promise<Response> {
-  if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } })
-  if (!authorized(request, ports)) return reply({ error: "unauthorized" }, 401)
-  if (path === AGENT_PUBLISH_PATH) return agentPublish(request, ports)
-  if (path === AGENT_CODE_CHAT_PATH) return postComment(request, ports)
-  if (path === AGENT_COMMIT_PATH) return commitWorkspace(request, ports)
-  if (path === AGENT_CREDENTIAL_USE_PATH) return credentialUse(request, ports)
+  const gate = backend.agentToolsDispatch({ method: request.method, path, authorized: authorized(request, ports) })
+  if (gate.action === "respond") return agentToolReply(gate)
+  if (gate.route === "publish") return agentPublish(request, ports)
+  if (gate.route === "code-chat") return postComment(request, ports)
+  if (gate.route === "commit") return commitWorkspace(request, ports)
+  if (gate.route === "credential-use") return credentialUse(request, ports)
   return publishTriage(request, ports)
 }
 
@@ -70,86 +89,68 @@ export async function handleAgentTool(request: Request, path: string, ports: Age
  * checks still apply, and the header is set here, never accepted from the model.
  */
 function agentPublish(request: Request, ports: AgentToolPorts): Promise<Response> {
+  const plan = backend.agentToolsPublishPlan({})
   const forwarded = new Request(request, { headers: new Headers(request.headers) })
-  forwarded.headers.set("x-aboiteau-agent-publish", "1")
+  forwarded.headers.set(plan.headerName, plan.headerValue)
   return ports.publish(forwarded)
 }
 
 async function commitWorkspace(request: Request, ports: AgentToolPorts): Promise<Response> {
   const body = await request.text()
-  if (new TextEncoder().encode(body).byteLength > 32 * 1024) return reply({ error: "commit request is too large" }, 413)
+  const plan = backend.agentToolsCommitPlan({ bodyBytes: new TextEncoder().encode(body).byteLength })
+  if (plan.action === "respond") return agentToolReply(plan)
   try {
-    const response = await ports.useWarm(() => ports.control().fetch("http://container/workspace/commit", {
-      method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(30_000),
+    const response = await ports.useWarm(() => ports.control().fetch(plan.request.url, {
+      method: plan.request.method,
+      headers: { "content-type": plan.request.contentType },
+      body,
+      signal: AbortSignal.timeout(plan.request.timeoutMs),
     }))
-    const value = await readBoundedJsonResponse(response, JSON_LIMIT, 5_000).catch(() => undefined)
-    return reply(value ?? { error: "the commit did not answer" }, response.status)
-  } catch { return reply({ error: "the workspace is not warm" }, 503) }
+    const value = await readBoundedJsonResponse(response, plan.jsonLimit, plan.readTimeoutMs).catch(() => undefined)
+    return reply(value ?? { error: plan.missingError }, response.status)
+  } catch { return agentToolReply(plan.notWarm) }
 }
 
 async function credentialUse(request: Request, ports: AgentToolPorts): Promise<Response> {
-  if (!ports.credential) return reply({ error: "credential use is unavailable" }, 503)
-  const body = await request.text()
-  if (new TextEncoder().encode(body).byteLength > 300 * 1024) {
-    return reply({ error: "request is too large" }, 413)
+  const credential = ports.credential
+  if (!credential) {
+    return agentToolReply(backend.agentToolsCredentialUnavailable())
   }
-  return ports.credential(body)
+  const body = await request.text()
+  const plan = backend.agentToolsCredentialPlan({ available: true, bodyBytes: new TextEncoder().encode(body).byteLength })
+  if (plan.action === "respond") return agentToolReply(plan)
+  return credential(body)
 }
 
 async function postComment(request: Request, ports: AgentToolPorts): Promise<Response> {
-  const input = await request.json().catch(() => undefined) as { text?: unknown } | undefined
-  const text = typeof input?.text === "string" ? input.text.trim() : ""
-  if (!text || text.length > 3_500 || !printable(text)) return reply({ error: "text must be 1-3500 printable characters" }, 400)
-  return await ports.notify(text) ? reply({ posted: true }) : reply({ error: "code chat delivery failed" }, 502)
+  const input = await request.json().catch(() => undefined)
+  const plan = backend.agentToolsCodeChatPlan({ input: input ?? null })
+  if (plan.action === "respond") return agentToolReply(plan)
+  const delivered = await ports.notify(plan.text)
+  return agentToolReply(delivered ? plan.delivered : plan.failed)
 }
 
 type TriageRequest = { repository: string; issue: number; triage: Triage; ref?: string }
 
-function issueNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
-}
-
-function readRef(value: unknown): { ok: true; ref?: string } | { ok: false } {
-  if (value === undefined) return { ok: true }
-  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value) ? { ok: true, ref: value } : { ok: false }
-}
-
-const REQUEST_KEYS = ["repository", "issue", "triage", "ref"]
-
-function requestRecord(value: unknown): Record<string, unknown> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return
-  const input = value as Record<string, unknown>
-  return Object.keys(input).every(key => REQUEST_KEYS.includes(key)) ? input : undefined
-}
-
 function readTriageRequest(value: unknown): TriageRequest | string {
-  const input = requestRecord(value)
-  if (!input) return "invalid request"
-  const repository = typeof input.repository === "string" ? input.repository.toLowerCase() : undefined
-  const issue = issueNumber(input.issue)
-  if (!repository || !issue) return "repository and issue are required"
-  const ref = readRef(input.ref)
-  if (ref.ok === false) return "ref must be a full commit SHA"
-  const parsed = parseTriage(input.triage)
-  if (parsed.ok === false) return parsed.error
-  return { repository, issue, triage: parsed.triage, ...(ref.ref ? { ref: ref.ref } : {}) }
-}
-
-function repoPath(repository: string): string {
-  return new URL(repository).pathname.slice(1)
+  const result = backend.agentToolsTriageRequest({ value: value ?? null })
+  if (!result.ok) return result.error
+  return result.request
 }
 
 async function githubJSON(method: string, url: string, token: string, body?: unknown): Promise<{ ok: boolean; status: number; value: unknown }> {
-  const response = await fetch(url, {
-    method,
-    headers: {
-      accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "user-agent": "Aboiteau-Ticket-Intake",
-      "x-github-api-version": "2022-11-28", ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    signal: AbortSignal.timeout(10_000),
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  const plan = backend.agentToolsGithubRequest({
+    method, url, token,
+    hasBody: body !== undefined,
+    body: body ?? null,
   })
-  const value = response.ok ? await readBoundedJsonResponse(response, JSON_LIMIT, 5_000).catch(() => undefined) : undefined
+  const response = await fetch(plan.url, {
+    method: plan.method,
+    headers: plan.headers,
+    signal: AbortSignal.timeout(plan.timeoutMs),
+    ...(plan.hasBody ? { body: plan.body ?? "" } : {}),
+  })
+  const value = response.ok ? await readBoundedJsonResponse(response, plan.jsonLimit, plan.readTimeoutMs).catch(() => undefined) : undefined
   if (!response.ok) await response.body?.cancel().catch(() => {})
   return { ok: response.ok, status: response.status, value }
 }
@@ -161,125 +162,152 @@ async function graphql(token: string, query: string, variables: Record<string, u
 
 /** One tree read bounds every cited path; line counts are fetched per section. */
 async function readTree(repository: string, ref: string, token: string): Promise<{ paths: Set<string>; truncated: boolean } | undefined> {
-  const result = await githubJSON("GET", `${GITHUB_API}/repos/${repoPath(repository)}/git/trees/${ref}?recursive=1`, token)
-  const body = result.value as { tree?: Array<{ path?: string }>; truncated?: boolean } | undefined
-  if (!result.ok || !Array.isArray(body?.tree)) return
-  return { paths: new Set(body.tree.flatMap(entry => typeof entry.path === "string" ? [entry.path] : [])), truncated: body.truncated === true }
+  const plan = backend.agentToolsTreePlan({ repository, ref })
+  const result = await githubJSON("GET", plan.url, token)
+  const parsed = backend.agentToolsTreeResult({ ok: result.ok, value: result.value ?? null })
+  if (!parsed.available) return
+  return { paths: new Set(parsed.paths), truncated: parsed.truncated }
 }
 
 async function readLineCount(repository: string, ref: string, path: string, token: string): Promise<number | undefined> {
-  const result = await githubJSON("GET", `${GITHUB_API}/repos/${repoPath(repository)}/contents/${path}?ref=${ref}`, token)
-  const body = result.value as { content?: string; encoding?: string } | undefined
-  if (!result.ok || body?.encoding !== "base64" || typeof body.content !== "string") return
-  return atob(body.content.replace(/\s+/g, "")).split("\n").length
+  const plan = backend.agentToolsLineCountPlan({ repository, ref, path })
+  const result = await githubJSON("GET", plan.url, token)
+  const parsed = backend.agentToolsLineCountResult({ ok: result.ok, value: result.value ?? null })
+  return parsed.available ? parsed.lines : undefined
 }
 
 type PriorityIDs = { issueID: string; fieldID: string; optionID: string }
 
-function issueIDFrom(data: Record<string, unknown> | undefined): string | undefined {
-  const id = (((data?.repository as Record<string, unknown> | undefined)?.issue as Record<string, unknown> | undefined)?.id)
-  return typeof id === "string" ? id : undefined
-}
-
-function priorityOption(data: Record<string, unknown> | undefined, priority: string): { fieldID: string; optionID: string } | undefined {
-  const nodes = ((data?.organization as Record<string, unknown> | undefined)?.issueFields as Record<string, unknown> | undefined)?.nodes
-  if (!Array.isArray(nodes)) return
-  const field = nodes.find(node => String((node as Record<string, unknown>).name ?? "").toLowerCase() === "priority") as Record<string, unknown> | undefined
-  if (!Array.isArray(field?.options) || typeof field.id !== "string") return
-  const option = field.options.find(candidate => (candidate as Record<string, unknown>).name === priority) as Record<string, unknown> | undefined
-  return typeof option?.id === "string" ? { fieldID: field.id, optionID: option.id } : undefined
-}
-
 async function priorityIDs(repository: string, issue: number, priority: string, token: string): Promise<PriorityIDs | undefined> {
-  const [owner, name] = repoPath(repository).split("/")
-  const data = await graphql(token,
-    `query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { id } } organization(login: $owner) { issueFields(first: 100) { nodes { ... on IssueFieldSingleSelect { id name options { id name } } } } } }`,
-    { owner, name, number: issue })
-  const issueID = issueIDFrom(data)
-  const option = priorityOption(data, priority)
-  return issueID && option ? { issueID, ...option } : undefined
+  const plan = backend.agentToolsPriorityIdsPlan({ repository, issue })
+  const data = await graphql(token, plan.query, plan.variables)
+  const parsed = backend.agentToolsPriorityIdsResult({ value: { data: data ?? null }, priority })
+  return parsed.ok ? { issueID: parsed.issueID, fieldID: parsed.fieldID, optionID: parsed.optionID } : undefined
 }
 
 async function storedPriority(repository: string, issue: number, token: string): Promise<string | undefined> {
-  const [owner, name] = repoPath(repository).split("/")
-  const data = await graphql(token,
-    `query ($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { issueFieldValues(first: 20) { nodes { ... on IssueFieldSingleSelectValue { name field { ... on IssueFieldSingleSelect { name } } } } } } } }`,
-    { owner, name, number: issue })
-  const values = (((data?.repository as Record<string, unknown> | undefined)?.issue as Record<string, unknown> | undefined)?.issueFieldValues as Record<string, unknown> | undefined)?.nodes
-  if (!Array.isArray(values)) return
-  const node = values.find(candidate => String(((candidate as Record<string, unknown>).field as Record<string, unknown> | undefined)?.name ?? "").toLowerCase() === "priority") as Record<string, unknown> | undefined
-  return typeof node?.name === "string" ? node.name : undefined
+  const plan = backend.agentToolsStoredPriorityPlan({ repository, issue })
+  const data = await graphql(token, plan.query, plan.variables)
+  const parsed = backend.agentToolsStoredPriorityResult({ value: { data: data ?? null } })
+  return parsed.present ? parsed.priority : undefined
 }
 
 async function writePriority(repository: string, issue: number, triage: Triage, token: string): Promise<PriorityOutcome> {
-  if (!triage.priority) return "unset"
-  const ids = await priorityIDs(repository, issue, triage.priority, token)
+  const start = backend.agentToolsPriorityStart({ priority: triage.priority })
+  if (start.action === "outcome") return start.outcome
+  const ids = await priorityIDs(repository, issue, start.priority, token)
   if (!ids) {
-    logEvent("agent.triage.priority.unavailable", { repository, issue })
-    return "failed"
+    const failure = backend.agentToolsPriorityFailure({})
+    logEvent(failure.event, { repository, issue })
+    return failure.outcome
   }
   const suggest = shouldSuggest(triage)
   await graphql(token, PRIORITY_QUERY, priorityVariables({ ...ids, triage, suggest }))
-  if (suggest) return "suggested"
-  return await storedPriority(repository, issue, token) === triage.priority ? "set" : "failed"
+  const afterWrite = backend.agentToolsPriorityAfterWrite({ suggest })
+  if (afterWrite.action === "outcome") return afterWrite.outcome
+  const stored = await storedPriority(repository, issue, token)
+  return backend.agentToolsPriorityOutcome({ target: start.priority, stored: stored ?? null }).outcome
 }
 
 async function upsertComment(repository: string, issue: number, body: string, token: string): Promise<string | undefined> {
   const viewer = await githubJSON("GET", `${GITHUB_API}/user`, token)
-  const login = (viewer.value as { login?: unknown } | undefined)?.login
-  if (typeof login !== "string") return
-  const base = `${GITHUB_API}/repos/${repoPath(repository)}/issues/${issue}/comments`
-  const listed = await githubJSON("GET", `${base}?per_page=100`, token)
-  const comments = Array.isArray(listed.value) ? listed.value as Array<Record<string, unknown>> : []
-  const prior = comments.find(comment => (comment.user as Record<string, unknown> | undefined)?.login === login &&
-    typeof comment.body === "string" && comment.body.includes("<!-- issue-triage:v1 -->"))
-  const result = prior && typeof prior.id === "number"
-    ? await githubJSON("PATCH", `${GITHUB_API}/repos/${repoPath(repository)}/issues/comments/${prior.id}`, token, { body })
-    : await githubJSON("POST", base, token, { body })
-  const url = (result.value as { html_url?: unknown } | undefined)?.html_url
-  return typeof url === "string" ? url : undefined
+  const login = backend.agentToolsViewerLogin({ value: viewer.value ?? null })
+  if (!login.found) return
+  const listedPlan = backend.agentToolsCommentPlan({
+    repository, issue, login: login.login, listedValue: [],
+  })
+  const listed = await githubJSON("GET", `${listedPlan.url}?per_page=100`, token)
+  const plan = backend.agentToolsCommentPlan({
+    repository, issue, login: login.login, listedValue: listed.value ?? null,
+  })
+  const result = plan.action === "patch"
+    ? await githubJSON("PATCH", plan.url, token, { body })
+    : await githubJSON("POST", plan.url, token, { body })
+  const parsed = backend.agentToolsCommentResult({ value: result.value ?? null })
+  return parsed.url ?? undefined
 }
 
 async function verifiedSections(triage: Triage, repository: string, ref: string, token: string) {
   const tree = await readTree(repository, ref, token)
   if (!tree) return
-  const counts = new Map<string, number | undefined>()
-  const first = verifySections(triage, { exists: path => tree.paths.has(path), lineCount: path => counts.get(path) })
-  if (!tree.truncated) {
-    const measured = await Promise.all(first.triage.codeSections
-      .filter(section => section.lines)
-      .map(async section => [section.path, await readLineCount(repository, ref, section.path, token)] as const))
-    for (const [path, total] of measured) counts.set(path, total)
-  }
-  const second = verifySections(first.triage, { exists: path => tree.paths.has(path), lineCount: path => counts.get(path) })
-  return { ...second, dropped: [...first.dropped, ...second.dropped], truncated: tree.truncated }
+  const treePaths = [...tree.paths]
+  const first = backend.agentToolsVerifyFirst({ triage, treePaths, truncated: tree.truncated })
+  const measured = await Promise.all(first.measurePaths.map(async (path) => {
+    const lineCount = await readLineCount(repository, ref, path, token)
+    return { path, lineCount: lineCount ?? null }
+  }))
+  return backend.agentToolsVerifySecond({
+    triage: first.triage,
+    treePaths,
+    firstDropped: first.dropped,
+    measured,
+    truncated: tree.truncated,
+  })
 }
 
 function triageNotice(input: { repository: string; issue: number; priority: string | null; commentURL: string; body: string }): string {
-  const head = `*Triage #${input.issue} — ${input.priority ?? "unset"}*`
-  return codeChatText(`${head}\n<${input.repository}/issues/${input.issue}|Issue #${input.issue}> · <${input.commentURL}|Comment>\n\n${input.body}`)
+  return backend.agentToolsTriageNotice(input)
+}
+
+type PublishPreflight =
+  | { ok: true; token: string; ref: string }
+  | { ok: false; reply: ReplyPlan }
+
+type VerifiedTriage = { triage: Triage; dropped: { path: string }[]; truncated: boolean }
+
+async function publishPreflight(input: TriageRequest, ports: AgentToolPorts): Promise<PublishPreflight> {
+  const binding = await ports.binding()
+  const bindingGate = backend.agentToolsPublishBinding({
+    bindingPresent: Boolean(binding),
+    bindingRepository: binding?.repository ?? null,
+    requestRepository: input.repository,
+  })
+  if (bindingGate.action === "respond") return { ok: false, reply: bindingGate }
+  const token = await ports.token()
+  if (!token) return { ok: false, reply: backend.agentToolsPublishTokenMissing() }
+  const tokenGate = backend.agentToolsPublishToken({ tokenPresent: true })
+  if (tokenGate.action === "respond") return { ok: false, reply: tokenGate }
+  const refGate = backend.agentToolsPublishRef({
+    requestRef: input.ref ?? null,
+    baseCommit: binding?.baseCommit ?? null,
+  })
+  if (refGate.action === "respond") return { ok: false, reply: refGate }
+  return { ok: true, token, ref: refGate.ref }
+}
+
+async function publishVerified(
+  input: TriageRequest,
+  preflight: { token: string; ref: string },
+  verified: VerifiedTriage,
+  ports: AgentToolPorts,
+): Promise<Response> {
+  const priority = await writePriority(input.repository, input.issue, verified.triage, preflight.token)
+  const body = renderTriageComment(verified.triage, { repository: input.repository, ref: preflight.ref, priorityOutcome: priority })
+  const url = await upsertComment(input.repository, input.issue, body, preflight.token)
+  const result = backend.agentToolsPublishResult({
+    comment: url ?? null,
+    priority,
+    dropped: verified.dropped.map(section => section.path),
+    truncated: verified.truncated,
+  })
+  if (result.action === "respond") return agentToolReply(result)
+  await ports.notify(triageNotice({
+    repository: input.repository,
+    issue: input.issue,
+    priority: verified.triage.priority,
+    commentURL: url ?? "",
+    body,
+  }))
+  logEvent("agent.triage.published", { repository: input.repository, issue: input.issue, priority, dropped: verified.dropped.length })
+  return agentToolReply(result)
 }
 
 async function publishTriage(request: Request, ports: AgentToolPorts): Promise<Response> {
   const input = readTriageRequest(await request.json().catch(() => undefined))
   if (typeof input === "string") return reply({ error: input }, 400)
-  const binding = await ports.binding()
-  if (!binding || binding.repository !== input.repository) return reply({ error: "repository is not bound to this conversation" }, 409)
-  const token = await ports.token()
-  if (!token) return reply({ error: "GitHub credential is unavailable" }, 503)
-  const ref = input.ref ?? binding.baseCommit
-  if (!ref) return reply({ error: "the workspace has no base commit" }, 409)
-  const verified = await verifiedSections(input.triage, binding.repository, ref, token)
-  if (!verified) return reply({ error: "the cited commit is unavailable" }, 502)
-
-  const priority = await writePriority(binding.repository, input.issue, verified.triage, token)
-  const body = renderTriageComment(verified.triage, { repository: binding.repository, ref, priorityOutcome: priority })
-  const url = await upsertComment(binding.repository, input.issue, body, token)
-  if (!url) return reply({ error: "GitHub did not accept the comment" }, 502)
-  await ports.notify(triageNotice({ repository: binding.repository, issue: input.issue, priority: verified.triage.priority, commentURL: url, body }))
-  logEvent("agent.triage.published", { repository: binding.repository, issue: input.issue, priority, dropped: verified.dropped.length })
-  return reply({
-    published: true, comment: url, priority, dropped: verified.dropped.map(section => section.path),
-    ...(verified.truncated ? { lineRanges: "not verified: the tree response was truncated" } : {}),
-  })
+  const preflight = await publishPreflight(input, ports)
+  if (!preflight.ok) return agentToolReply(preflight.reply)
+  const verified = await verifiedSections(input.triage, input.repository, preflight.ref, preflight.token)
+  if (!verified) return agentToolReply(backend.agentToolsPublishTreeMissing({}))
+  return publishVerified(input, preflight, verified, ports)
 }

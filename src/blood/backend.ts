@@ -45,8 +45,9 @@ import { slackAdapterBackend } from "./api-slack-adapter.js"
 import { automationsBackend } from "./api-automations.js"
 import { controlPlaneBackend } from "./api-control-plane.js"
 import { reconciliationBackend } from "./api-reconciliation.js"
+import { agentToolsBackend } from "./api-agent-tools.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend, ... slackAdapterBackend, ... automationsBackend, ... controlPlaneBackend, ... reconciliationBackend }
+export const backend = { ... baseBackend, ... policyBackend, ... workBackend, ... turnsBackend, ... grantsBackend, ... workspaceLifecycleBackend, ... workspaceSyncBackend, ... turnRepliesBackend, ... turnRetryBackend, ... conversationTurnObservationBackend, ... budgetReservationsBackend, ... accountingCutoverBackend, ... conversationRuntimeUpgradesBackend, ... deliveryControlsBackend, ... conversationLeaseBackend, ... conversationAdmissionsBackend, ... conversationAdmissionRuntimeBackend, ... workspaceChecksBackend, ... workspaceAccessBackend, ... workspaceReviewBackend, ... workspacePublishBackend, ... workspaceCheckDispatcherBackend, ... workspaceFileToolsBackend, ... messagePipelineBackend, ... checkpointsBackend, ... sourceCheckpointBackend, ... slackAdapterBackend, ... automationsBackend, ... controlPlaneBackend, ... reconciliationBackend, ... agentToolsBackend }
