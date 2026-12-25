@@ -2,21 +2,24 @@ import type { Env } from "../env"
 import type { SlackTarget } from "../state"
 import { checkCollectorConfig, checkOfflineSetupCollectorConfig } from "../workspace-check-collector"
 import { conversationSettings, legacySettings } from "../vault"
-import { parseConversationKey, tenancyMode } from "../tenancy"
 import type { ConversationWorkspaceChecks } from "./workspace-checks"
 import { workspaceOfflineSetupReportRequest } from "./workspace-offline-setup-reports"
 import { createProjectSetupIntent, retainProjectSetupReport } from "./workspace-project-setup-routes"
 import { workspaceProjectSetupConfig } from "../workspace-project-setup-policy"
+import { backend } from "../blood/backend"
 
 export function workspaceGitHubCISettings(env: Env, key: string | undefined) {
-  if (tenancyMode(env) === "strict" && !parseConversationKey(key)) return undefined
+  const decision = backend.workspaceCheckRegistrationSettingsGate({
+    tenancyPresent: Boolean(env.TENANCY), tenancyMode: env.TENANCY_MODE, key,
+  })
+  if (!decision.allow) return undefined
   return conversationSettings(env, key)
 }
 
 export function workspaceCheckDispatcherServices(env: Env, key: () => string, schedule: (at: number) => Promise<void>, checks: ConversationWorkspaceChecks) {
   return { config: () => checkCollectorConfig(env), offlineSetupPin: () => {
     const pin = checkOfflineSetupCollectorConfig(env)
-    return pin ? { imageID: pin.imageID, platform: pin.platform } : undefined
+    return backend.workspaceCheckRegistrationOfflinePin({ pin: pin ?? null }) ?? undefined
   }, offlineSetupReport: (request: Request) => workspaceOfflineSetupReportRequest({ request, checks, config: checkOfflineSetupCollectorConfig(env), env }),
   projectSetup: { create: (request: Request) => createProjectSetupIntent(request, checks, env),
     report: (request: Request) => retainProjectSetupReport(request, checks, env),
@@ -25,18 +28,22 @@ export function workspaceCheckDispatcherServices(env: Env, key: () => string, sc
 }
 
 async function registerCheckConversation(env: Env, key: () => string): Promise<void> {
-  const result = await legacySettings(env).fetch("https://settings/conversations", {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: key() }),
+  const settings = legacySettings(env)
+  const plan = backend.workspaceCheckRegistrationRegisterPlan({ key: key() })
+  const result = await settings.fetch(plan.url, {
+    method: plan.method, headers: { "content-type": plan.contentType }, body: plan.body,
   })
-  if (!result.ok) throw new Error("check registry unavailable")
+  if (!result.ok) throw new Error(plan.error)
 }
 
 async function notifyCheck(env: Env, target: SlackTarget, text: string): Promise<boolean> {
-  if (!env.SLACK_BOT_TOKEN) return false
-  const result = await fetch("https://slack.com/api/chat.postMessage", {
-    method: "POST", headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, "content-type": "application/json" },
-    body: JSON.stringify({ channel: target.channel, thread_ts: target.replyTs, text, unfurl_links: false, unfurl_media: false, parse: "none" }),
-    signal: AbortSignal.timeout(10_000), redirect: "manual",
+  const plan = backend.workspaceCheckRegistrationNotifyPlan({ token: env.SLACK_BOT_TOKEN, target, text })
+  if (plan.action !== "post") return false
+  const result = await fetch(plan.url, {
+    method: plan.method, headers: { authorization: plan.authorization, "content-type": plan.contentType },
+    body: plan.body, signal: AbortSignal.timeout(plan.timeoutMs), redirect: plan.redirect,
   })
-  return result.ok && (await result.json() as { ok?: boolean }).ok === true
+  const ok = result.ok
+  const json: unknown = ok ? await result.json() : null
+  return backend.workspaceCheckRegistrationNotifyResult({ responseOk: ok, json })
 }

@@ -143,7 +143,7 @@ const LEGACY_ALLOWANCES: LegacyAllowance[] = [
         reason: "pre-tenant onboarding has no agent to scope the vault to yet" },
       { file: "src/workspace-check-collector.ts", line: "const url = new URL(request.url), settings = legacySettings(env)",
         reason: "the check collector is a pre-tenant service" },
-      { file: "src/conversation/workspace-check-registration.ts", line: 'const result = await legacySettings(env).fetch("https://settings/conversations", {',
+      { file: "src/conversation/workspace-check-registration.ts", line: "const settings = legacySettings(env)",
         reason: "registers the conversation in the global registry" },
     ],
   },

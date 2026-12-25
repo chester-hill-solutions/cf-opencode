@@ -1,0 +1,270 @@
+namespace aboiteau.backend
+
+// Pure registration policy from src/conversation/workspace-check-registration.ts.
+//
+// GitHub CI settings scope gating, offline setup pin projection, check
+// registry request plans, Slack notification skip/post plans and response
+// acknowledgement decisions live here. Settings/Slack fetch I/O, Request
+// construction, env field reads, AbortSignal timeouts, clocks and
+// orchestration stay in TypeScript.
+//
+// This module reuses tenancy.blood (parse_conversation_key_text,
+// tenancy_mode_text), workspace_check_collector.blood config projections and
+// abi.blood JSON/UTF helpers instead of duplicating them.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WCR_SETTINGS_CONVERSATIONS_URL: str = "https://settings/conversations"
+pub const WCR_SLACK_POST_URL: str = "https://slack.com/api/chat.postMessage"
+pub const WCR_METHOD_POST: str = "POST"
+pub const WCR_CONTENT_TYPE: str = "application/json"
+pub const WCR_REGISTER_ERROR: str = "check registry unavailable"
+pub const WCR_SLACK_TIMEOUT_MS: f64 = 10_000.0
+pub const WCR_REDIRECT: str = "manual"
+pub const WCR_PARSE: str = "none"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WcrSettingsGateIn {
+    tenancyPresent: bool = false
+    tenancyMode: std.json.Value = .Null
+    key: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WcrSettingsGateOut {
+    allow: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WcrOfflinePinOut {
+    imageID: str
+    platform: str
+}
+
+@derive(std.Json)
+pub struct WcrOfflinePinIn {
+    pin: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WcrRegisterPlanIn {
+    key: str = ""
+}
+
+@derive(std.Json)
+pub struct WcrRegisterPlanOut {
+    url: str
+    method: str
+    contentType: str
+    body: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct WcrNotifyPlanIn {
+    token: std.json.Value = .Null
+    target: std.json.Value = .Null
+    text: str = ""
+}
+
+@derive(std.Json)
+pub struct WcrNotifyPlanOut {
+    action: str
+    url: str
+    method: str
+    authorization: str
+    contentType: str
+    body: str
+    timeoutMs: f64
+    redirect: str
+}
+
+@derive(std.Json)
+pub struct WcrNotifyResultIn {
+    responseOk: bool = false
+    json: std.json.Value = .Null
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct WcrNotifyResultOut {
+    acknowledged: bool
+}
+
+// ---------------------------------------------------------------------------
+// Pure decisions
+
+/// workspaceGitHubCISettings: strict tenancy requires a parseable conversation
+/// key; every other mode falls through to the scoped settings lookup.
+pub fn wcr_github_ci_settings_allowed(inp: WcrSettingsGateIn) -> WcrSettingsGateOut {
+    let configured: Option<str> = match inp.tenancyMode.clone() {
+        .Str { value } => .Some(value.clone()),
+        .Null => .None,
+        _ => .Some(""),
+    }
+    let key: Option<str> = match inp.key.clone() {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+    if tenancy_mode_text(inp.tenancyPresent, configured) != "strict" {
+        return WcrSettingsGateOut { allow: true }
+    }
+    match parse_conversation_key_text(key) {
+        .Some(_) => WcrSettingsGateOut { allow: true },
+        .None => WcrSettingsGateOut { allow: false },
+    }
+}
+
+/// offlineSetupPin descriptor: only imageID and platform, undefined omitted.
+pub fn wcr_offline_pin_value(pin: std.json.Value) -> Option<WcrOfflinePinOut> {
+    if !pin.is_object() { return .None }
+    let image_id = match json_get(pin, "imageID") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    let platform = match json_get(pin, "platform") {
+        .Some(.Str { value }) => value,
+        _ => { return .None }
+    }
+    .Some(WcrOfflinePinOut { imageID: image_id, platform })
+}
+
+/// registerCheckConversation request: POST JSON key object to the global
+/// registry, with the exact failure message on a non-2xx response.
+pub fn wcr_register_plan_value(inp: WcrRegisterPlanIn) -> WcrRegisterPlanOut {
+    let body: str = "{\"key\":${std.json.encode<str>(inp.key.clone())}}"
+    WcrRegisterPlanOut {
+        url: WCR_SETTINGS_CONVERSATIONS_URL.clone(),
+        method: WCR_METHOD_POST.clone(),
+        contentType: WCR_CONTENT_TYPE.clone(),
+        body,
+        error: WCR_REGISTER_ERROR.clone(),
+    }
+}
+
+priv fn wcr_member(current: str, name: str, value_json: str) -> str {
+    let out = current.clone()
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode<str>(name))
+    out.push(":")
+    out.push(value_json)
+    out
+}
+
+/// notifyCheck request: missing/empty bot token skips without any network
+/// effect; otherwise POST Slack chat.postMessage with exact key order.
+pub fn wcr_notify_plan_value(inp: WcrNotifyPlanIn) -> WcrNotifyPlanOut {
+    let token = match inp.token {
+        .Str { value } => value,
+        _ => ""
+    }
+    if token.len() == 0 {
+        return WcrNotifyPlanOut {
+            action: "skip",
+            url: "",
+            method: "",
+            authorization: "",
+            contentType: "",
+            body: "",
+            timeoutMs: 0.0,
+            redirect: "",
+        }
+    }
+    let body: str = "{"
+    if inp.target.is_object() {
+        match json_get(inp.target, "channel") {
+            .Some(value) => body = wcr_member(body, "channel", std.json.encode<std.json.Value>(value)),
+            .None => {}
+        }
+        match json_get(inp.target, "replyTs") {
+            .Some(value) => body = wcr_member(body, "thread_ts", std.json.encode<std.json.Value>(value)),
+            .None => {}
+        }
+    }
+    body = wcr_member(body, "text", std.json.encode<str>(inp.text.clone()))
+    body = wcr_member(body, "unfurl_links", "false")
+    body = wcr_member(body, "unfurl_media", "false")
+    body = wcr_member(body, "parse", std.json.encode<str>(WCR_PARSE.clone()))
+    body.push("}")
+    WcrNotifyPlanOut {
+        action: "post",
+        url: WCR_SLACK_POST_URL.clone(),
+        method: WCR_METHOD_POST.clone(),
+        authorization: "Bearer ${token}",
+        contentType: WCR_CONTENT_TYPE.clone(),
+        body,
+        timeoutMs: WCR_SLACK_TIMEOUT_MS,
+        redirect: WCR_REDIRECT.clone(),
+    }
+}
+
+/// notifyCheck response: HTTP OK plus a JSON object whose ok is strictly true.
+pub fn wcr_notify_result_value(inp: WcrNotifyResultIn) -> WcrNotifyResultOut {
+    if !inp.responseOk { return WcrNotifyResultOut { acknowledged: false } }
+    if !inp.json.is_object() { return WcrNotifyResultOut { acknowledged: false } }
+    match json_get(inp.json, "ok") {
+        .Some(.Bool { value }) => WcrNotifyResultOut { acknowledged: value },
+        _ => WcrNotifyResultOut { acknowledged: false },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers (tests call these directly; the @export functions wrap them)
+
+pub fn workspace_check_registration_github_ci_settings_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcrSettingsGateIn = try { std.json.decode_bytes<WcrSettingsGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcrSettingsGateOut>(wcr_github_ci_settings_allowed(parsed)), mut out)
+}
+
+pub fn workspace_check_registration_offline_pin_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcrOfflinePinIn = try { std.json.decode_bytes<WcrOfflinePinIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<Option<WcrOfflinePinOut>>(wcr_offline_pin_value(parsed.pin)), mut out)
+}
+
+pub fn workspace_check_registration_register_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcrRegisterPlanIn = try { std.json.decode_bytes<WcrRegisterPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcrRegisterPlanOut>(wcr_register_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_check_registration_notify_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcrNotifyPlanIn = try { std.json.decode_bytes<WcrNotifyPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcrNotifyPlanOut>(wcr_notify_plan_value(parsed)), mut out)
+}
+
+pub fn workspace_check_registration_notify_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WcrNotifyResultIn = try { std.json.decode_bytes<WcrNotifyResultIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WcrNotifyResultOut>(wcr_notify_result_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly ABI exports
+
+@export("workspace_check_registration_github_ci_settings")
+pub fn wasm_workspace_check_registration_github_ci_settings(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_registration_github_ci_settings_abi(input, mut out)
+}
+
+@export("workspace_check_registration_offline_pin")
+pub fn wasm_workspace_check_registration_offline_pin(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_registration_offline_pin_abi(input, mut out)
+}
+
+@export("workspace_check_registration_register_plan")
+pub fn wasm_workspace_check_registration_register_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_registration_register_plan_abi(input, mut out)
+}
+
+@export("workspace_check_registration_notify_plan")
+pub fn wasm_workspace_check_registration_notify_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_registration_notify_plan_abi(input, mut out)
+}
+
+@export("workspace_check_registration_notify_result")
+pub fn wasm_workspace_check_registration_notify_result(input: [u8], mut out: [u8]) -> i32 {
+    workspace_check_registration_notify_result_abi(input, mut out)
+}

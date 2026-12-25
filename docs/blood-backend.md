@@ -35,6 +35,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
 | `src/blood/api-workspace-checks.ts` | Immutable workspace-check constants/keys, turn-owner and binding gates, public request and freshness plans, upload/stream/setup/embedded/export/route/error/review evidence decision methods |
+| `src/blood/api-workspace-check-registration.ts` | Workspace-check registration GitHub settings scope gate, offline setup pin projection, registry request plan, Slack notify skip/post plan and response acknowledgement decision methods |
 | `src/blood/api-workspace-check-collector.ts` | Workspace-check collector config/owner/route/gate/plan decision methods |
 | `src/blood/api-workspace-access.ts` | Workspace-access constants, validation, route/method/auth/scope gates, catalog/lookup/request-access/migration replies, prompt/stage/verified/expired/remembered record plans and observe/continue/resume/expire decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
@@ -55,6 +56,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-readiness.ts` | Conversation readiness constants, source/restore failure plans, busy/changes/restart/fast-path/configure/start/proof/upgrade gates, provider settings/isolation/credential-sync plans and log projections |
 | `src/blood/api-startup-context.ts` | Startup queued-source selection, turn-fact observation gate/projection and metadata assembly decision methods |
 | `src/blood/wasm-workspace-checks.ts` | Wasm export signatures for workspace-check decision methods |
+| `src/blood/wasm-workspace-check-registration.ts` | Wasm export signatures for workspace-check registration decision methods |
 | `src/blood/wasm-workspace-check-stream.ts` | Wasm export signatures for workspace-check stream framing decision methods |
 | `src/blood/api-github-review-runner.ts` | GitHub review runner constants, wake, process/config, currency, reserve, dispatch, finish, settlement and recovery decision methods |
 | `src/blood/wasm-github-review-runner.ts` | Wasm export signatures for GitHub review runner decision methods |
@@ -218,6 +220,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/slack-adapter.ts` | `slack_adapter.blood` (reusing `adapters_slack.blood`, `slack_command_format.blood`, `slack_images.blood`, `workspace_access.blood`, `work_progress.blood`, `turns.blood`, `delivery_controls.blood`, `backoff.blood`, `slack_forms.blood` and `repository_inspection.blood`) | event precheck/classification, mention stripping and command parsing; target/event routing, workspace-service/leave/setup-url plans, workspace/retention/secure-access/prompt assembly, access identity and workspace context; image selection/compatibility and refusal/queue/error/usage/session/turn/idle text; session reset patch and ownership detail; stop-notice gates/bodies, delivery actions, chunked/permission/final-reply bodies and Slack API retry/result decisions | Slack HTTP/Web API clients and network calls, Request/Response, store/storage/DO reads and writes, runtime/container/OpenCode/session I/O, clocks, hashing, error classes and orchestration |
 | `src/workspace-check-dispatch.ts` | `workspace_check_dispatch.blood` | claim request/claim/completion/execution validation, base64 log canonicality and bounds, error-class envelopes | thrown error classes and async dispatch I/O |
 | `src/conversation/workspace-check-dispatcher.ts` | `workspace_check_dispatcher.blood` | check notification text, usage sample/pin projection, unresolved classification, exported-request matching, prior execution/completion receipt gates, request ID formatting, dispatcher validation gates, route/error precedence, pending/status/notify/claim/complete/reconcile row and response plans | storage/DO and R2/checkpoint I/O, Request/Response assembly, timers/AbortController, clocks, SHA-256 hashing, error classes/throw mapping and orchestration |
+| `src/conversation/workspace-check-registration.ts` | `workspace_check_registration.blood` (reusing `tenancy.blood` `parse_conversation_key_text`/`tenancy_mode_text`, `workspace_check_collector.blood` config projections and `abi.blood` JSON helpers) | strict-tenancy GitHub CI settings scope gate (parseable key required; onboarding rejected in strict; explicit legacy overrides D1), offline setup pin imageID/platform field-order projection, registry POST URL/method/content-type/body/error request plan, Slack notify token skip/post gate with authorization/body key order/timeout/redirect and strict JSON `ok === true` acknowledgement | env field reads, settings/Slack fetch I/O, `AbortSignal` timeouts, error throwing and orchestration |
 | `src/workspace-check-collector.ts` | `workspace_check_collector.blood` (reusing `workspace_check_dispatch.blood`, `workspace_check.blood`, `conversation_key.blood`, `control_auth.blood`, `backoff.blood`, `messages.blood` and `abi.blood` helpers) | collector/offline config validation (token length/whitespace/alias rules, collector/image/platform/timeout bounds and optional machine pin), owner equality and parser shape/claimedAt/claim-request validation with error precedence, offline and host API route/method/cursor/key/UUID precedence, ordered access/offline/claim/stored-owner/acquire/completion/release gates and exact reply envelopes | env field reads, `URL`/`URLSearchParams` extraction, byte/UTF-8/JSON body decoding, settings/actor owner HTTP calls, clocks (`Date.now`), error classes/throw mapping and `Response` construction/orchestration |
 | `src/workspace-check-snapshot.ts` | `workspace_check_snapshot.blood` | raw tree framing, snapshot header parsing, object/graph validation, canonical JSON and SHA-256, verify result | Node/WebCrypto object-OID digest helper, stateful compatibility builder, constants |
 | `src/workspace-check-stream.ts` | `workspace_check_stream.blood` (reusing `workspace_check_snapshot.blood`, `workspace_check.blood`, `objective_evidence.blood` and `messages.blood` JSON helpers) | JSON-lines stream constants, byte/line limits, output plan (header prefix/separators/close), start/object/end line classification, header canonical prefix validation, object shape/canonical-line/strict-OID-order validation, UTF-8/JSON error classification, chunk/line/flush/finish gates | storage/R2/DO I/O, ReadableStream/TransformStream plumbing, SHA-256 hashing, stateful snapshot graph builder/object digest, TextDecoder/JSON.parse type/error mapping, error-class throws and orchestration |
@@ -397,19 +400,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13383819 bytes -> blood/backend/aboiteau_backend.wasm (sha256 0404da29ba0fb00d517025e19fab40bed745c2ded3013822ab94de4ec8c8a339)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1026 executed=7 passed=1026 failed=0 skipped=0 refused=0 cached=1019` (exit 0)
+- `bun run build:blood` — `built 13616861 bytes -> blood/backend/aboiteau_backend.wasm (sha256 4ad076e1f455aa426940f8a1d07927075a896c163c5642db46f91f4aa439192e)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1046 executed=13 passed=1046 failed=0 skipped=0 refused=0 cached=1033` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted startup/internet/image suites (`bun test tests/startup-context.test.ts tests/internet-policy.test.ts tests/conversation-images.test.ts`) — 14 pass, 0 fail, 127 expect() calls, 3 files in 91 ms (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 100.66 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted workspace-check/offline-setup/project-setup/tenancy/vault/blood-backend suites (`bun test tests/workspace-check.test.ts tests/workspace-check-runner.test.ts tests/workspace-check-report.test.ts tests/workspace-offline-setup.test.ts tests/workspace-offline-setup-report.test.ts tests/workspace-offline-setup-bootstrap.test.ts tests/workspace-project-setup-work.test.ts tests/workspace-project-setup-host.test.ts tests/workspace-project-setup-guest.test.ts tests/workspace-project-setup-profile.test.ts tests/tenancy.test.ts tests/tenancy-isolation.test.ts tests/vault.test.ts tests/blood-backend.test.ts`) — 90 pass, 0 fail, 692 expect() calls, 14 files in 2.02 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 92.85 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
+- `bun run check:quality` — exit 0 (tenancy boundaries 421 files / 18 allowlisted legacy sites / 0 violations, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 152 domain modules, 265 `.blood` sources, 110 `*_tests.blood` suites,
-1505 `@export` wrappers, 1026 Blood tests and 124,004 lines of Blood.
+Blood backend totals: 153 domain modules, 271 `.blood` sources, 113 `*_tests.blood` suites,
+1536 `@export` wrappers, 1046 Blood tests and 126,587 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2646,13 +2649,64 @@ module adds no top-level wasm initialization. The next single-file candidate is
 alongside `src/conversation/session-host.ts` and the remaining conversation
 maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (workspace-check registration decisions)
+
+A 631-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-check-registration.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process using
+mocked settings handles, fetch responses, key functions and ordered effect logs.
+Returned values, thrown error names/messages, `getByName` names, fetch URLs,
+methods, header key order, JSON body strings, redirects, signal presence and
+init key order matched exactly (0 diffs) across GitHub CI settings tenancy
+modes/D1 presence/keys (including onboarding and malformed keys, settings
+throws/missing handles), offline setup pin config variants (amd64/arm64, missing
+or invalid token/image/collector IDs, platform timeout inputs), dispatcher
+service descriptors, register success/non-2xx/key-throw/fetch-throw paths, and
+Slack notify token skip/post variants, target shapes (channel/replyTs absent,
+null or special characters), text escaping, response ok/JSON strictness,
+short-circuited non-2xx parsing and JSON parse failures. Two out-of-contract
+edges intentionally differ as noted in the diff script: a null Slack target
+(old throws TypeError reading `target.channel`; Blood posts with fields absent)
+and a successful Slack response whose JSON is null (old throws TypeError reading
+`.ok`; Blood returns false); `SlackTarget` is a typed object and Slack API
+responses are objects.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm |
+| --- | ---: |
+| `workspaceCheckRegistrationSettingsGate` | 1.234 us |
+| `workspaceCheckRegistrationOfflinePin` | 1.742 us |
+| `workspaceCheckRegistrationRegisterPlan` | 1.132 us |
+| `workspaceCheckRegistrationNotifyPlan` (post) | 3.344 us |
+| `workspaceCheckRegistrationNotifyPlan` (skip) | 1.504 us |
+| `workspaceCheckRegistrationNotifyResult` | 1.081 us |
+
+GitHub CI settings strict-tenancy scope gating, offline setup pin projection,
+registry request and Slack notification plans (including token auth skip, exact
+body field order, timeout and redirect) and strict response acknowledgement now
+run in `workspace_check_registration.blood`. TypeScript keeps env field reads,
+settings/Slack `fetch` I/O, `AbortSignal.timeout`, thrown `Error` mapping and
+service closure orchestration. Reused instead of duplicating:
+`parse_conversation_key_text`/`tenancy_mode_text` (`tenancy.blood`),
+`workspace_check_collector.blood` config projection inputs and `abi.blood`
+JSON helpers. The tenancy-boundary allowlist now pins the unchanged
+`legacySettings(env)` global-registry call on its own line while request
+construction delegates to Blood. The module adds no top-level wasm
+initialization. The next single-file candidate is
+`src/github-review-preview.ts` (preview validation and reply decisions),
+alongside `src/conversation/session-host.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,383,819 bytes
-  (`sha256 0404da29ba0fb00d517025e19fab40bed745c2ded3013822ab94de4ec8c8a339`),
-  zero-import self-contained cdylib; the journal/collector/automation modules add
-  no top-level initialization and load with the single instance. The committed
-  wasm keeps `typecheck`, `test` and deploys working without Blood installed.
+- `blood/backend/aboiteau_backend.wasm` — 13,616,861 bytes
+  (`sha256 4ad076e1f455aa426940f8a1d07927075a896c163c5642db46f91f4aa439192e`),
+  zero-import self-contained cdylib; the journal/collector/automation/registration
+  modules add no top-level initialization and load with the single instance. The
+  committed wasm keeps `typecheck`, `test` and deploys working without Blood
+  installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
