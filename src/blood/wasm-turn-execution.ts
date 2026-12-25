@@ -1,0 +1,44 @@
+/** Wasm export signatures for turn-execution decisions. */
+export interface TurnExecutionWasmExports {
+  turn_execution_constants(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stream_start_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stream_settings_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stream_event(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stream_state(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stream_end_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_pump_latch(input: number, length: number, out: number, outLength: number): number
+  turn_execution_pump_phase(input: number, length: number, out: number, outLength: number): number
+  turn_execution_observe_slack_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_observe_tool_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_requested_stop_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_pump_continuation(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stalled_settlement(input: number, length: number, out: number, outLength: number): number
+  turn_execution_pause_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_stalled_close_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_finish_trace_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_settle_prelude(input: number, length: number, out: number, outLength: number): number
+  turn_execution_usage_failure_message(input: number, length: number, out: number, outLength: number): number
+  turn_execution_public_reply(input: number, length: number, out: number, outLength: number): number
+  turn_execution_budget_release_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_outcome_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_report_failure_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_slack_reply_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_settled_event(input: number, length: number, out: number, outLength: number): number
+  turn_execution_archive_event_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_queue_wake_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_memory_review_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_telemetry_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_verified_stop(input: number, length: number, out: number, outLength: number): number
+  turn_execution_permission_ids(input: number, length: number, out: number, outLength: number): number
+  turn_execution_inspection_grant_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_inspection_remaining(input: number, length: number, out: number, outLength: number): number
+  turn_execution_permission_notification_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_permission_failure_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_precheck(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_state_gate(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_prepare(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_post_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_retry_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_failure_plan(input: number, length: number, out: number, outLength: number): number
+  turn_execution_question_announced_plan(input: number, length: number, out: number, outLength: number): number
+}
