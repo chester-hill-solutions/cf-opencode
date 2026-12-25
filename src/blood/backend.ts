@@ -34,8 +34,9 @@ import { workspaceLifecycleBackend } from "./api-workspace-lifecycle.js"
 import { workspaceSyncBackend } from "./api-workspace-sync.js"
 import { workspaceReviewBackend } from "./api-workspace-review.js"
 import { workspacePublishBackend } from "./api-workspace-publish.js"
+import { workspaceCheckDispatcherBackend } from "./api-workspace-check-dispatcher.js"
 
 export { BloodRefusalError, jsonForBlood } from "./runtime.js"
 export type * from "./types.js"
 
-export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend, ...conversationAdmissionsBackend, ...conversationAdmissionRuntimeBackend, ...workspaceReviewBackend, ...workspacePublishBackend }
+export const backend = { ...baseBackend, ...policyBackend, ...workBackend, ...turnsBackend, ...grantsBackend, ...workspaceLifecycleBackend, ...workspaceSyncBackend, ...turnRepliesBackend, ...turnRetryBackend, ...conversationTurnObservationBackend, ...budgetReservationsBackend, ...accountingCutoverBackend, ...conversationRuntimeUpgradesBackend, ...deliveryControlsBackend, ...conversationLeaseBackend, ...conversationAdmissionsBackend, ...conversationAdmissionRuntimeBackend, ...workspaceReviewBackend, ...workspacePublishBackend, ...workspaceCheckDispatcherBackend }
