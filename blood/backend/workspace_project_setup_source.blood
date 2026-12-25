@@ -1,0 +1,664 @@
+namespace aboiteau.backend
+
+// Pure decisions from src/conversation/workspace-project-setup-source.ts.
+//
+// Pinned project setup source descriptors, identity checks, exact file
+// selection/mode gates, blob limit/content gates, object match ordering,
+// stream observation gates and project-setup intent/report matching live here.
+// Base64 decoding, SHA-256 hashing, Git object hashing (workspaceCheckObjectOID),
+// the seen-set state, thrown Error mapping and orchestration stay in TypeScript.
+//
+// This module reuses workspace_project_setup_report.blood approval validation
+// and source marker/timeout constants, workspace_check.blood request parsing,
+// equality and digest/oid predicates, workspace_repository.blood binding
+// parsing/canonical JSON and abi.blood JSON/UTF helpers instead of duplicating.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or a wrong top-level struct
+// shape returns -2, a too-small output buffer returns -1).
+
+pub const WPSS_SOURCE_IDENTITY_ERROR: str = "project setup source identity differs"
+pub const WPSS_SOURCE_INPUT_ERROR: str = "project setup source input differs"
+pub const WPSS_SOURCE_LIMIT_ERROR: str = "project setup source input exceeds limit"
+pub const WPSS_SOURCE_OBJECT_ERROR: str = "project setup source input object differs"
+pub const WPSS_SOURCE_OBSERVED_ERROR: str = "project setup source input was not observed"
+
+pub const WPSS_MANIFEST_NAME: str = "package.json"
+pub const WPSS_LOCKFILE_NAME: str = "bun.lock"
+pub const WPSS_FILE_MODE: str = "100644"
+pub const WPSS_MANIFEST_BYTES: f64 = 65536.0
+pub const WPSS_LOCKFILE_BYTES: f64 = 262144.0
+
+pub const WPSS_KIND_MATCH: str = "match"
+pub const WPSS_KIND_MISMATCH: str = "mismatch"
+pub const WPSS_KIND_INVALID: str = "invalid"
+
+@derive(std.Json)
+pub struct PssPlanOut {
+    ok: bool
+    error: str
+    algorithm: str
+    commit: str
+    tree: str
+    repository: str
+    files: Vec<PssFileOut>
+}
+
+@derive(std.Json)
+pub struct PssFileOut {
+    name: str
+    oid: str
+    digest: str
+    limit: f64
+}
+
+@derive(std.Json)
+pub struct PssIdentityGateIn {
+    commit: str = ""
+    tree: str = ""
+    repository: str = ""
+    identity: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct PssGateOut {
+    ok: bool
+    error: str
+}
+
+@derive(std.Json)
+pub struct PssRequireFileIn {
+    files: std.json.Value = .Null
+    path: str = ""
+}
+
+@derive(std.Json)
+pub struct PssRequireFileOut {
+    ok: bool
+    error: str
+    index: f64
+}
+
+@derive(std.Json)
+pub struct PssStreamGateIn {
+    files: std.json.Value = .Null
+    path: str = ""
+    expectedOid: str = ""
+    seen: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct PssBlobLengthIn {
+    bytesLength: f64 = 0.0
+    max: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct PssBlobContentIn {
+    byteLength: f64 = 0.0
+    sha256: str = ""
+    digest: str = ""
+    max: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct PssObjectPlanIn {
+    type: str = ""
+    oid: str = ""
+    oids: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct PssObjectPlanOut {
+    ok: bool
+    error: str
+    indexes: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct PssObjectOidIn {
+    expected: str = ""
+    actual: str = ""
+}
+
+@derive(std.Json)
+pub struct PssMatchIn {
+    intent: std.json.Value = .Null
+    report: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct PssMatchOut {
+    kind: str
+}
+
+struct PssFileMatch {
+    index: f64
+    oid: Option<str>
+}
+
+struct PssExpectedFields {
+    requestID: str
+    expectedBindingID: str
+    commitOID: str
+    approvalSHA: str
+    imageID: str
+}
+
+// ---------------------------------------------------------------------------
+// Result helpers
+
+priv fn pss_ok() -> PssGateOut {
+    PssGateOut { ok: true, error: "" }
+}
+
+priv fn pss_failure(message: str) -> PssGateOut {
+    PssGateOut { ok: false, error: message.clone() }
+}
+
+priv fn pss_plan_failure(message: str) -> PssPlanOut {
+    PssPlanOut {
+        ok: false,
+        error: message.clone(),
+        algorithm: "",
+        commit: "",
+        tree: "",
+        repository: "",
+        files: [],
+    }
+}
+
+priv fn pss_match_out(kind: str) -> PssMatchOut {
+    PssMatchOut { kind: kind.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Plan projection (projectSetupSourceObserver file descriptors)
+
+pub fn project_setup_source_plan_value(approval: std.json.Value) -> PssPlanOut {
+    let encoded = std.json.encode<std.json.Value>(approval)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let parsed = workspace_project_setup_parse_approval(root)
+    if !parsed.ok {
+        return pss_plan_failure(parsed.error)
+    }
+    let value = match parsed.value {
+        .Some(v) => v,
+        .None => { return pss_plan_failure(WORKSPACE_PROJECT_SETUP_EVIDENCE_ERROR.clone()) }
+    }
+    let source = value.profile.source
+    let inputs = value.inputs
+    let commit = source.commit.clone()
+    let tree = source.tree.clone()
+    let repository = source.repository.clone()
+    let algorithm: str = if commit.len() == 40u64 { "SHA-1" } else { "SHA-256" }
+    let files: Vec<PssFileOut> = []
+    files.push(PssFileOut {
+        name: WPSS_MANIFEST_NAME.clone(),
+        oid: inputs.manifestOID.clone(),
+        digest: source.manifestSHA256.clone(),
+        limit: WPSS_MANIFEST_BYTES,
+    })
+    files.push(PssFileOut {
+        name: WPSS_LOCKFILE_NAME.clone(),
+        oid: inputs.lockfileOID.clone(),
+        digest: source.lockfileSHA256.clone(),
+        limit: WPSS_LOCKFILE_BYTES,
+    })
+    PssPlanOut {
+        ok: true,
+        error: "",
+        algorithm,
+        commit,
+        tree,
+        repository,
+        files,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity gate
+
+pub fn project_setup_source_identity_gate_value(inp: PssIdentityGateIn) -> PssGateOut {
+    if !inp.identity.is_object() {
+        return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone())
+    }
+    let encoded = std.json.encode<std.json.Value>(inp.identity)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let commit = match cursor_string(root, "commit") {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone()) }
+    }
+    if commit != inp.commit {
+        return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone())
+    }
+    let tree = match cursor_string(root, "tree") {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone()) }
+    }
+    if tree != inp.tree {
+        return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone())
+    }
+    let repository_cursor = match cursor_field(root, "workspaceRepository") {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone()) }
+    }
+    if (repository_cursor.kind() ?? .Null) != .Object {
+        return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone())
+    }
+    let repository = match cursor_string(repository_cursor, "repository") {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone()) }
+    }
+    if repository != inp.repository {
+        return pss_failure(WPSS_SOURCE_IDENTITY_ERROR.clone())
+    }
+    pss_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Source file selection
+
+/// requireSourceFile: exactly one path match with mode 100644.
+priv fn pss_match_file(root: std.json.Cursor, path: str) -> Option<PssFileMatch> {
+    if (root.kind() ?? .Null) != .Array {
+        return .None
+    }
+    let iter: std.json.Cursor = root
+    let matches: u64 = 0
+    let found_index: f64 = -1.0
+    let found_mode: Option<str> = .None
+    let found_oid: Option<str> = .None
+    let at: u64 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let item_path: Option<str> = if (item.kind() ?? .Null) == .Object {
+            cursor_string(item, "path")
+        } else {
+            .None
+        }
+        let matched: bool = match item_path {
+            .Some(text) => text == path,
+            .None => false,
+        }
+        if matched {
+            matches += 1
+            if matches == 1u64 {
+                found_index = at.to_f64()
+                if (item.kind() ?? .Null) == .Object {
+                    found_mode = cursor_string(item, "mode")
+                    found_oid = cursor_string(item, "oid")
+                }
+            }
+        }
+        at += 1
+    }
+    if matches != 1u64 {
+        return .None
+    }
+    let mode = match found_mode {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    if mode != WPSS_FILE_MODE {
+        return .None
+    }
+    .Some(PssFileMatch { index: found_index, oid: found_oid })
+}
+
+pub fn project_setup_source_require_file_value(inp: PssRequireFileIn) -> PssRequireFileOut {
+    let encoded = std.json.encode<std.json.Value>(inp.files)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    match pss_match_file(root, inp.path) {
+        .Some(matched) => PssRequireFileOut { ok: true, error: "", index: matched.index },
+        .None => PssRequireFileOut {
+            ok: false,
+            error: WPSS_SOURCE_INPUT_ERROR.clone(),
+            index: -1.0,
+        },
+    }
+}
+
+pub fn project_setup_source_stream_gate_value(inp: PssStreamGateIn) -> PssGateOut {
+    let encoded = std.json.encode<std.json.Value>(inp.files)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    let matched = match pss_match_file(root, inp.path) {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_INPUT_ERROR.clone()) }
+    }
+    let oid = match matched.oid {
+        .Some(v) => v,
+        .None => { return pss_failure(WPSS_SOURCE_OBSERVED_ERROR.clone()) }
+    }
+    if oid != inp.expectedOid || !inp.seen {
+        return pss_failure(WPSS_SOURCE_OBSERVED_ERROR.clone())
+    }
+    pss_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Pinned blob gates (base64 decode and hashing stay in TypeScript)
+
+pub fn project_setup_source_blob_length_gate_value(inp: PssBlobLengthIn) -> PssGateOut {
+    if !std.f64.is_finite(inp.bytesLength) || inp.bytesLength < 0.0 ||
+        !std.f64.is_finite(inp.max) || inp.max < 0.0 {
+        return pss_failure(WPSS_SOURCE_INPUT_ERROR.clone())
+    }
+    let quotient = inp.max / 3.0
+    let floored = std.f64.floor(quotient)
+    let ceiling = if quotient > floored { floored + 1.0 } else { floored }
+    let threshold = 4.0 * ceiling
+    if inp.bytesLength > threshold {
+        return pss_failure(WPSS_SOURCE_LIMIT_ERROR.clone())
+    }
+    pss_ok()
+}
+
+pub fn project_setup_source_blob_content_gate_value(inp: PssBlobContentIn) -> PssGateOut {
+    if inp.byteLength > inp.max || inp.sha256 != inp.digest {
+        return pss_failure(WPSS_SOURCE_INPUT_ERROR.clone())
+    }
+    pss_ok()
+}
+
+pub fn project_setup_source_object_oid_gate_value(inp: PssObjectOidIn) -> PssGateOut {
+    if inp.expected != inp.actual {
+        return pss_failure(WPSS_SOURCE_OBJECT_ERROR.clone())
+    }
+    pss_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Object match plan
+
+pub fn project_setup_source_object_plan_value(inp: PssObjectPlanIn) -> PssObjectPlanOut {
+    if inp.type != "blob" {
+        return PssObjectPlanOut { ok: true, error: "", indexes: [] }
+    }
+    let encoded = std.json.encode<std.json.Value>(inp.oids)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    if (root.kind() ?? .Null) != .Array {
+        return PssObjectPlanOut { ok: false, error: WPSS_SOURCE_INPUT_ERROR.clone(), indexes: [] }
+    }
+    let indexes: Vec<f64> = []
+    let iter: std.json.Cursor = root
+    let at: u64 = 0
+    loop {
+        let item = match (iter.next_elem() ?? .None) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let matched: bool = match workspace_check_string_value(item) {
+            .Some(oid) => oid == inp.oid,
+            .None => false,
+        }
+        if matched {
+            indexes.push(at.to_f64())
+        }
+        at += 1
+    }
+    PssObjectPlanOut { ok: true, error: "", indexes }
+}
+
+// ---------------------------------------------------------------------------
+// Intent/report match
+
+priv fn pss_report_image_id(root: std.json.Cursor) -> str {
+    if (root.kind() ?? .Null) != .Object { return "" }
+    let approval = match cursor_field(root, "approval") {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if (approval.kind() ?? .Null) != .Object { return "" }
+    let profile = match cursor_field(approval, "profile") {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if (profile.kind() ?? .Null) != .Object { return "" }
+    let checker = match cursor_field(profile, "checker") {
+        .Some(v) => v,
+        .None => { return "" }
+    }
+    if (checker.kind() ?? .Null) != .Object { return "" }
+    cursor_string(checker, "imageID") ?? ""
+}
+
+priv fn pss_expected_request(fields: PssExpectedFields) -> Option<CheckRequestOut> {
+    let argv: Vec<str> = [WORKSPACE_PROJECT_SETUP_SOURCE_MARKER.clone(), fields.approvalSHA.clone()]
+    let request = CheckRequestOut {
+        requestID: fields.requestID.clone(),
+        expectedBindingID: fields.expectedBindingID.clone(),
+        commitOID: fields.commitOID.clone(),
+        argv,
+        imageID: fields.imageID.clone(),
+        timeoutMs: WORKSPACE_PROJECT_SETUP_TIMEOUT_MS,
+        target: .None,
+    }
+    let encoded = workspace_check_request_json(request)
+    let root = std.json.Cursor.new(std.bytes.of_str(encoded))
+    workspace_check_request_from_cursor(root)
+}
+
+pub fn project_setup_source_match_value(input: PssMatchIn) -> PssMatchOut {
+    if !input.intent.is_object() {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    let intent_encoded = std.json.encode<std.json.Value>(input.intent)
+    let intent_root = std.json.Cursor.new(std.bytes.of_str(intent_encoded))
+    let status = match cursor_string(intent_root, "status") {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+    }
+    if status != "exported" {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    let source_cursor = match cursor_field(intent_root, "source") {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+    }
+    if !cursor_truthy(source_cursor) {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    match cursor_field(intent_root, "target") {
+        .Some(_) => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+        .None => {}
+    }
+    if !input.report.is_object() {
+        return pss_match_out(WPSS_KIND_INVALID.clone())
+    }
+    let report_encoded = std.json.encode<std.json.Value>(input.report)
+    let report_root = std.json.Cursor.new(std.bytes.of_str(report_encoded))
+    let image_id = pss_report_image_id(report_root)
+    let receipt_cursor = match cursor_field(report_root, "receipt") {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_INVALID.clone()) }
+    }
+    if (receipt_cursor.kind() ?? .Null) != .Object {
+        return pss_match_out(WPSS_KIND_INVALID.clone())
+    }
+    let request_id = cursor_string(receipt_cursor, "requestID") ?? ""
+    let commit_oid = cursor_string(receipt_cursor, "commitOID") ?? ""
+    let approval_sha = cursor_string(receipt_cursor, "approvalSHA256") ?? ""
+    let tree_oid = cursor_string(receipt_cursor, "treeOID") ?? ""
+    let source_sha = cursor_string(receipt_cursor, "sourceSHA256") ?? ""
+    let binding_cursor = match cursor_field(receipt_cursor, "binding") {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_INVALID.clone()) }
+    }
+    if (binding_cursor.kind() ?? .Null) != .Object {
+        return pss_match_out(WPSS_KIND_INVALID.clone())
+    }
+    let expected_binding_id = cursor_string(binding_cursor, "bindingID") ?? ""
+    if !workspace_check_digest_text(approval_sha) {
+        return pss_match_out(WPSS_KIND_INVALID.clone())
+    }
+    let left = match workspace_check_request_from_cursor(intent_root) {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_INVALID.clone()) }
+    }
+    let expected = match pss_expected_request(PssExpectedFields {
+        requestID: request_id,
+        expectedBindingID: expected_binding_id,
+        commitOID: commit_oid,
+        approvalSHA: approval_sha,
+        imageID: image_id,
+    }) {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_INVALID.clone()) }
+    }
+    if !workspace_check_same_requests(left, expected) {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    let intent_binding_cursor = match cursor_field(intent_root, "binding") {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+    }
+    let intent_binding = match workspace_repository_parse_receipt_cursor(intent_binding_cursor) {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+    }
+    let receipt_binding = match workspace_repository_parse_receipt_cursor(binding_cursor) {
+        .Some(v) => v,
+        .None => { return pss_match_out(WPSS_KIND_MISMATCH.clone()) }
+    }
+    if workspace_repository_binding_json(intent_binding) != workspace_repository_binding_json(receipt_binding) {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    let intent_tree = cursor_string(source_cursor, "treeOID") ?? ""
+    let intent_source_sha = cursor_string(source_cursor, "sourceSHA256") ?? ""
+    if intent_tree != tree_oid || intent_source_sha != source_sha {
+        return pss_match_out(WPSS_KIND_MISMATCH.clone())
+    }
+    pss_match_out(WPSS_KIND_MATCH.clone())
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn workspace_project_setup_source_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let value = match read_json(input) {
+        .Some(v) => v,
+        .None => { return -2 }
+    }
+    let result = project_setup_source_plan_value(value)
+    write_text(std.json.encode<PssPlanOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_plan")
+pub fn wasm_workspace_project_setup_source_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_plan_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_identity_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssIdentityGateIn = try { std.json.decode_bytes<PssIdentityGateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_identity_gate_value(parsed)
+    write_text(std.json.encode<PssGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_identity_gate")
+pub fn wasm_workspace_project_setup_source_identity_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_identity_gate_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_require_file_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssRequireFileIn = try { std.json.decode_bytes<PssRequireFileIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_require_file_value(parsed)
+    write_text(std.json.encode<PssRequireFileOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_require_file")
+pub fn wasm_workspace_project_setup_source_require_file(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_require_file_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_stream_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssStreamGateIn = try { std.json.decode_bytes<PssStreamGateIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_stream_gate_value(parsed)
+    write_text(std.json.encode<PssGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_stream_gate")
+pub fn wasm_workspace_project_setup_source_stream_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_stream_gate_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_blob_length_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssBlobLengthIn = try { std.json.decode_bytes<PssBlobLengthIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_blob_length_gate_value(parsed)
+    write_text(std.json.encode<PssGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_blob_length_gate")
+pub fn wasm_workspace_project_setup_source_blob_length_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_blob_length_gate_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_blob_content_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssBlobContentIn = try { std.json.decode_bytes<PssBlobContentIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_blob_content_gate_value(parsed)
+    write_text(std.json.encode<PssGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_blob_content_gate")
+pub fn wasm_workspace_project_setup_source_blob_content_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_blob_content_gate_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_object_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssObjectPlanIn = try { std.json.decode_bytes<PssObjectPlanIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_object_plan_value(parsed)
+    write_text(std.json.encode<PssObjectPlanOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_object_plan")
+pub fn wasm_workspace_project_setup_source_object_plan(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_object_plan_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_object_oid_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssObjectOidIn = try { std.json.decode_bytes<PssObjectOidIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_object_oid_gate_value(parsed)
+    write_text(std.json.encode<PssGateOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_object_oid_gate")
+pub fn wasm_workspace_project_setup_source_object_oid_gate(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_object_oid_gate_abi(input, mut out)
+}
+
+pub fn workspace_project_setup_source_matches_intent_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: PssMatchIn = try { std.json.decode_bytes<PssMatchIn>(input)? } catch {
+        std.json.Bad { .. } => { return -2 }
+    }
+    let result = project_setup_source_match_value(parsed)
+    write_text(std.json.encode<PssMatchOut>(result), mut out)
+}
+
+@export("workspace_project_setup_source_matches_intent")
+pub fn wasm_workspace_project_setup_source_matches_intent(input: [u8], mut out: [u8]) -> i32 {
+    workspace_project_setup_source_matches_intent_abi(input, mut out)
+}

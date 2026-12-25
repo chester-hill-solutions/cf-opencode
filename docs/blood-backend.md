@@ -223,6 +223,7 @@ listed decisions are resolved inside Blood.
 | `src/workspace-check-stream.ts` | `workspace_check_stream.blood` (reusing `workspace_check_snapshot.blood`, `workspace_check.blood`, `objective_evidence.blood` and `messages.blood` JSON helpers) | JSON-lines stream constants, byte/line limits, output plan (header prefix/separators/close), start/object/end line classification, header canonical prefix validation, object shape/canonical-line/strict-OID-order validation, UTF-8/JSON error classification, chunk/line/flush/finish gates | storage/R2/DO I/O, ReadableStream/TransformStream plumbing, SHA-256 hashing, stateful snapshot graph builder/object digest, TextDecoder/JSON.parse type/error mapping, error-class throws and orchestration |
 | `src/agent-policy.ts` | `agent_policy.blood` | agent bound defaults, operator ceiling merge, owner policy validation (patterns, limits, budget/count) and changed-field projection | TypeScript settings/types and error-result projection |
 | `src/workspace-project-setup-report.ts` | `workspace_project_setup_report.blood` | inventory rows/sort/dedupe, approval/profile/receipt/report validation, digest input, argv predicate and review projection | SHA-256 hashing, thrown error classes, package list projection |
+| `src/conversation/workspace-project-setup-source.ts` | `workspace_project_setup_source.blood` (reusing `workspace_project_setup_report.blood` approval validation/source marker/timeouts, `workspace_check.blood` request parsing/equality/digest/oid predicates, `workspace_repository.blood` binding parsing/canonical JSON and `abi.blood` JSON/UTF helpers) | pinned setup file descriptor plan/projection (package.json 64 KiB, bun.lock 256 KiB, SHA-1/SHA-256 selection), source identity gate (commit/tree/repository), unique path/mode 100644 file selection, base64 length guard (`4 * ceil(max / 3)`) and decoded size/digest gates, Git object OID equality, ordered blob match plan, stream oid/seen observation gate and project-setup intent/request/binding/source match decision with invalid-digest classification | base64 decoding (`Buffer`), SHA-256 hashing, Git object OID hashing (`workspaceCheckObjectOID`), seen-set state, thrown `Error`/`WorkspaceCheckValidationError` mapping and orchestration |
 | `src/workspace-offline-setup.ts`, `src/workspace-offline-setup-report.ts` | `workspace_offline_setup_report.blood` | offline fixture argv predicate, evidence, report/ack/record validation and review projection | SHA-256 hashing, fixture file/input extraction, thrown error classes |
 | `src/conversation/workspace-offline-setup-reports.ts` | `workspace_offline_setup_reports.blood` (reusing `workspace_offline_setup_report.blood` report/evidence/ack parsers, `workspace_check.blood` receipt/intent/request parsers and request equality, `workspace_repository.blood` binding canonical JSON and `abi.blood` cursor helpers) | method/config route precedence, report time-window and config match gates, exported intent request/binding/source/time gate, source intent/identity/evidence verification with malformed-source classification, pin equality and exact refusal/method/success reply and acknowledgement body plans | byte/UTF-8/JSON body decoding (`readWorkspaceCheckBytes`, `JSON.parse`, `TextDecoder`), checks/store/DO reads and writes, env config reads, clocks (`Date.now`), `Response` construction, error classes/throw mapping and orchestration |
 | `src/turn-observation.ts` | `turn_observation.blood` | observational turn projection (threshold, overdue, timeout evidence, settlement state) | persisted state types |
@@ -397,19 +398,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 13383819 bytes -> blood/backend/aboiteau_backend.wasm (sha256 0404da29ba0fb00d517025e19fab40bed745c2ded3013822ab94de4ec8c8a339)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=1026 executed=7 passed=1026 failed=0 skipped=0 refused=0 cached=1019` (exit 0)
+- `bun run build:blood` — `built 13683964 bytes -> blood/backend/aboiteau_backend.wasm (sha256 6c73e064fa9cbeb93f986d343014b1799a54b1ed61e7f47ecd8ca4916dae57ed)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=1049 executed=7 passed=1049 failed=0 skipped=0 refused=0 cached=1042` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- targeted startup/internet/image suites (`bun test tests/startup-context.test.ts tests/internet-policy.test.ts tests/conversation-images.test.ts`) — 14 pass, 0 fail, 127 expect() calls, 3 files in 91 ms (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 100.66 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- targeted project-setup/workspace-check suites (project-setup host/work/profile plus workspace-check, report, snapshot, runner, cli, machine and docker; 10 files) — 91 pass, 0 fail, 866 expect() calls in 7.67 s (exit 0)
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.82 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet 772 existing identities with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size 4 existing no growth)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 - full `bun run test:workers` was intentionally left to the parent integration run
 
-Blood backend totals: 152 domain modules, 265 `.blood` sources, 110 `*_tests.blood` suites,
-1505 `@export` wrappers, 1026 Blood tests and 124,004 lines of Blood.
+Blood backend totals: 155 domain modules, 271 `.blood` sources, 113 `*_tests.blood` suites,
+1540 `@export` wrappers, 1049 Blood tests and 127,198 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2646,13 +2647,61 @@ module adds no top-level wasm initialization. The next single-file candidate is
 alongside `src/conversation/session-host.ts` and the remaining conversation
 maintenance/settings-usage routes.
 
+### Wave added on 2026-12-25 (workspace project-setup source decisions)
+
+A 65-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/workspace-project-setup-source.ts` (imports rewritten to this
+checkout's modules) with the Blood-backed wrapper in the same Bun process across
+40- and 64-hex commit SHA-1/SHA-256 sources; matching and mismatched
+commit/tree/repository identities; legacy snapshot success, missing/duplicate
+paths, wrong modes, extra entries, base64 length-guard and decoded-size
+boundaries, digest and object-OID mismatches and sync-vs-OID error precedence;
+stream success, unseen/mismatched OIDs, wrong modes, duplicate/missing paths,
+partial seen state, non-blob object skipping and partial seen state retained
+after a later object assertion; ordered object match plans; and intent/report
+match cases covering status, null source, target presence, request ID,
+expected binding ID, commit, argv, image, timeout, binding branch, source tree
+and source SHA, invalid/missing approval digests, invalid images, missing argv,
+and ignored extra fields. Returned values and thrown error names/messages/codes
+matched exactly (0 diffs); typed inputs only, so non-object/null intent or
+report values remain out of contract.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 1000–5000
+iterations, median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `workspaceProjectSetupSourcePlan` | 13.414 us | `workspaceProjectSetupSourceIdentityGate` | 2.846 us |
+| `workspaceProjectSetupSourceRequireFile` | 2.342 us | `workspaceProjectSetupSourceBlobLengthGate` | 0.708 us |
+| `workspaceProjectSetupSourceBlobContentGate` | 1.178 us | `workspaceProjectSetupSourceObjectPlan` | 1.788 us |
+| `workspaceProjectSetupSourceObjectOidGate` | 0.902 us | `workspaceProjectSetupSourceStreamGate` | 3.159 us |
+| `workspaceProjectSetupSourceMatchesIntent` | 36.683 us | | |
+
+Every decision stays below 0.037 ms per call; source verification runs once per
+retained setup source and intent matching once per setup report. Pinned source
+descriptor planning, identity gates, unique path/100644 file selection, base64
+length and decoded size/digest gates, Git object OID equality, ordered object
+match plans, stream oid/seen observation gates and the exported intent
+request/binding/source match decision with invalid-digest classification now run
+in `workspace_project_setup_source.blood`. TypeScript retains base64 decoding
+(`Buffer`), SHA-256 hashing, Git object hashing (`workspaceCheckObjectOID`), the
+seen set, thrown `Error`/`WorkspaceCheckValidationError` mapping and
+orchestration. Reused instead of duplicating: `workspace_project_setup_report.blood`
+approval validation and source marker/timeout constants, `workspace_check.blood`
+request parsing/equality and digest/oid predicates, `workspace_repository.blood`
+binding parsing/canonical JSON and `abi.blood` JSON/UTF helpers. The module adds
+no top-level wasm initialization. The next single-file candidate is
+`src/conversation/workspace-project-setup-routes.ts` (route method, config,
+intent-body and report time/refusal precedence), alongside the remaining
+workspace-check routes.
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 13,383,819 bytes
-  (`sha256 0404da29ba0fb00d517025e19fab40bed745c2ded3013822ab94de4ec8c8a339`),
-  zero-import self-contained cdylib; the journal/collector/automation modules add
-  no top-level initialization and load with the single instance. The committed
-  wasm keeps `typecheck`, `test` and deploys working without Blood installed.
+- `blood/backend/aboiteau_backend.wasm` — 13,683,964 bytes
+  (`sha256 6c73e064fa9cbeb93f986d343014b1799a54b1ed61e7f47ecd8ca4916dae57ed`),
+  zero-import self-contained cdylib; the journal/collector/automation and
+  project-setup-source modules add no top-level initialization and load with the
+  single instance. The committed wasm keeps `typecheck`, `test` and deploys
+  working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
