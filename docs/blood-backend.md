@@ -97,6 +97,8 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-github-review-report.ts` | Wasm export signatures for GitHub review report decision methods |
 | `src/blood/api-github-review-webhook.ts` | GitHub review webhook constants, path/secret/route/signature/content-type/request/delivery and forward-status decision methods |
 | `src/blood/wasm-github-review-webhook.ts` | Wasm export signatures for GitHub review webhook decision methods |
+| `src/blood/api-slack-commands.ts` | Slack command routing, setup/model/session/status/memory/form decision methods |
+| `src/blood/wasm-slack-commands.ts` | Wasm export signatures for Slack command decision methods |
 | `src/blood/wasm-readiness.ts` | Wasm export signatures for conversation readiness decision methods |
 | `src/blood/wasm-startup-context.ts` | Wasm export signatures for startup-context decision methods |
 | `src/blood/wasm-workspace-check-collector.ts` | Wasm export signatures for workspace-check collector decision methods |
@@ -305,6 +307,7 @@ listed decisions are resolved inside Blood.
 | `src/request-body.ts` | `request_body.blood` | path canonicalisation and the 17-entry request body limit table | Request/ReadableStream bounding and 413/408/400 responses |
 | `src/settings.ts` | `settings.blood`, `settings_defaults.blood` | settings model validation, normalization, limits and default permission lists (permission counts/lengths, default poll interval, four-key env projection) | stored-settings types |
 | `src/slack-command-format.ts` | `slack_command_format.blood` | model refs, argument cleaning, model/session list formatting, command parsing, suggestions and session choice resolution | Slack command wiring |
+| `src/slack-commands.ts` | `slack_commands.blood` (reusing `slack_command_format.blood`, `slack_forms.blood`, `adapters_slack.blood`, `work_progress.blood`, `workspace_source_checkpoint.blood`, `workspace_repository.blood`, `workspace_review_summary.blood`, `objective_evidence.blood` and `abi.blood` helpers) | command routing and unknown-command text; setup URL normalization and fallback; runtime-required/new/steer/stop/workspace plans; quota error classification and error reply; model catalogue filtering, active-model precedence, cold/model list/switch/suggestion plans; session directory filtering, deterministic sorting, argument cleaning, page/prefix/exact target selection and recheck replies; status panel ordering (work progress, attention/settlement/retry, source recovery/checkpoint/failure lines, workspace binding, retention, queue bounding/escaping, overdue/error problems) and session detail/form mutation; bounded Slack text escaping/truncation; memory scope/forget parsing, result replies and listing render; form precheck, pending-form precedence, cancel/show/parse/answer plans and reply strings | storage/workspace profile reads, Slack/OpenCode callback I/O, clocks, Error/String extraction, Promise orchestration and effect ordering |
 | `src/slack-forms.ts` | `slack_forms.blood` | field visibility, form card/hint/button rendering, answer parsing and coercion, confirmation text | Slack button delivery |
 | `src/work-turn-link.ts` | `work_turn_link.blood` | conversation/turn ID validation, form-urlencoded work paths/URLs, URLSearchParams-compatible link reading | `URL` origin normalisation |
 | `src/workspace-publication.ts` | `workspace_publication.blood` | publication request validation, repository identity, matching-branch and pull-request response validation | GitHub HTTP calls, token handling, publication orchestration |
@@ -3613,6 +3616,83 @@ tests / 189 files; `bun run typecheck`, `bun run check:quality` (tenancy 505
 files / 17 allowlisted legacy sites / 0 violations; lint ratchet 741 existing
 identities, no new debt; strict types 165 existing diagnostics, no new debt; DRY
 43/355 at 40 and 29/262 at 50; telemetry; file size 4 existing no growth) and
+`bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0; `bun run test:workers` was left to parent
+integration.
+
+### Wave added on 2026-12-25 (Slack command decisions)
+
+A 294-check differential run compared the archived HEAD snapshot
+(`git show HEAD:src/slack-commands.ts`) with the Blood-backed wrapper in the
+same Bun process using fresh mocked `SlackCommandServices` and recorded reply
+text, callback calls and thrown-error mappings. Coverage included all 60 command
+strings in warm/cold modes; model catalogue variants (empty, failing, deprecated,
+unavailable, embedding, non-chat, custom nested ids, suggestions); session list
+filtering/sorting/ties, child and wrong-directory exclusion, page/prefix/exact/
+invalid-id selection and recheck failures; 19 status state fixtures across
+warm/cold (general/valid/invalid workspace bindings, source recovery/checkpoint/
+failure lines, progress/attention/settlement/retry combinations, overdue
+observation, queue bounding/escaping/non-string fields, errors), four workspace
+profile seams; form empty/multiple/throwing/answer/cancel paths; memory scopes,
+forget parsing, refusals and missing store; 20 setup URL forms (absolute,
+default/custom port, dot segments, query/hash removal, relative/empty/invalid
+fallbacks, non-special schemes); 17 quota/error regex cases including newline
+and 20-character window boundaries; and throwing callbacks, review/workspace/repo
+paths. Replies, effects, callback ordering and error text matched exactly
+(0 diffs). The original `src/slack-commands.ts` was 655 lines; the wrapper is
+369 lines and no baselines were raised or changed.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `slackCommandHelp` | 1.378 us | `slackCommandRoute` | 0.582 us |
+| `slackCommandErrorReply` | 0.705 us | `slackCommandSetupReply` | 1.931 us |
+| `slackCommandModelsPlan` | 4.855 us | `slackCommandModelView` | 5.878 us |
+| `slackCommandSessionsPrepare` | 12.703 us | `slackCommandSessionTarget` | 7.272 us |
+| `slackCommandStatusPanel` | 21.487 us | `slackCommandFormPlan` | 10.738 us |
+| `slackCommandMemoryRender` | 2.115 us | | |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, 2000 iterations,
+median of 7 rounds, mocked services, microseconds per command):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `!help` | 0.804 us | 2.903 us | 3.61x |
+| `!status` | 3.941 us | 20.408 us | 5.18x |
+| `!model` | 3.580 us | 12.040 us | 3.36x |
+| `!model opencode/deepseek-v4.1-flash#high` | 1.760 us | 11.434 us | 6.50x |
+| `!sessions` | 5.414 us | 14.272 us | 2.64x |
+| `!answer 2` | 13.935 us | 13.628 us | 0.98x |
+| `!unknown x` | 0.491 us | 1.259 us | 2.56x |
+
+Command routing, setup URL normalization, runtime/error/argument plans, model
+catalogue/active/view/suggestion selection, session filtering/sorting/selection,
+status/queue/source/question rendering, memory parsing/rendering and form
+precheck/plan/answer decisions now run in `slack_commands.blood`. TypeScript
+retains storage and workspace-profile reads, Slack/OpenCode callback I/O,
+clocks, Error/String extraction, Promise orchestration and effect ordering.
+Reused instead of duplicating: `slack_command_format.blood` (model refs, clean
+args, model list/suggestions, session choice), `slack_forms.blood` (form cards,
+hints, answer parsing and confirmation text), `adapters_slack.blood` (mrkdwn
+escaping and bounded UTF-16 prefix), `work_progress.blood` (progress/attention
+labels), `workspace_source_checkpoint.blood` (restore-failure/checkpoint failure
+display and short commit), `workspace_repository.blood` (binding validation),
+`workspace_review_summary.blood` (ISO instant formatting),
+`objective_evidence.blood` (deterministic string comparison) and `abi.blood`
+(JSON, UTF-16 and JS trim helpers).
+
+Verification for this wave: `bun run build:blood` produced 17,670,008 bytes
+(sha256 `eb5068abc2f96ac857a93bb9594b02c0bd20c30e7b4afad3ad079babded69c6a`);
+`blood check && blood lint` exited 0 (`ok: check` / `ok: 0 lint findings`);
+`bun run test:blood` passed 1,355 tests (6 new in `slack_commands_tests.blood`);
+targeted `bun test` for the Slack command/format/form/workspace-command suites
+passed 84 tests / 4 files; `bun test tests` passed 1,426 tests / 189 files;
+`bun run typecheck`, `bun run check:quality` (tenancy 507 files / 17 allowlisted
+legacy sites / 0 violations; lint ratchet 1314 files / 741 existing identities,
+no new debt; strict types 165 existing diagnostics, no new debt; DRY 43/355 at
+40 and 29/262 at 50; telemetry; file size 4 existing no growth) and
 `bun run check:config` exited 0; `bun run build:ui && bun run
 check:client-bundle` exited 0; `bun run test:workers` was left to parent
 integration.

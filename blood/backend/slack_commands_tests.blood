@@ -1,0 +1,290 @@
+namespace aboiteau.backend
+
+// Blood regression tests for slack_commands.blood.
+
+priv fn slcmd_out(kind: str, input: str) -> str {
+    let out: [u8; 131072] = [0; 131072]
+    let n: i32 = if kind == "help" { slack_command_help_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "route" { slack_command_route_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "error" { slack_command_error_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "setup" { slack_command_setup_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "new" { slack_command_new_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "steer" { slack_command_steer_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "stop" { slack_command_stop_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "workspace" { slack_command_workspace_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "preferred" { slack_command_preferred_model_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "cold" { slack_command_model_cold_reply_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "models" { slack_command_models_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "active" { slack_command_active_model_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "view" { slack_command_model_view_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionsGate" { slack_command_sessions_gate_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionsPrepare" { slack_command_sessions_prepare_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionArg" { slack_command_session_arg_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionTarget" { slack_command_session_target_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "sessionRecheck" { slack_command_session_recheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "status" { slack_command_status_panel_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "describe" { slack_command_status_describe_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "memoryUnavailable" { slack_command_memory_unavailable_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "remember" { slack_command_remember_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "rememberResult" { slack_command_remember_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "forget" { slack_command_forget_plan_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "forgetResult" { slack_command_forget_result_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "memoryRender" { slack_command_memory_render_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "formPrecheck" { slack_command_form_precheck_abi(std.bytes.of_str(input), mut out) }
+    else if kind == "formPlan" { slack_command_form_plan_abi(std.bytes.of_str(input), mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+test "slack_commands help, routing, errors and simple plans" {
+    let help = slcmd_out("help", "{}")
+    assert help.starts_with("*OpenCode commands*")
+    assert help.contains("follow-up replies")
+    assert help.contains("nested agent checkouts are not eligible")
+    assert help.contains("remain repository-free permanently")
+
+    assert slcmd_out("route", r#"{"name":"help"}"#) == r#"{"handler":"help","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"connect"}"#) == r#"{"handler":"setup","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"session"}"#) == r#"{"handler":"sessions","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"checks"}"#) == r#"{"handler":"workspace","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"publish"}"#) == r#"{"handler":"workspace","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"review"}"#) == r#"{"handler":"review","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"answer"}"#) == r#"{"handler":"answer","reply":""}"#
+    assert slcmd_out("route", r#"{"name":"provider-secret"}"#).contains("I don't know `!provider-secret`")
+    assert slcmd_out("route", "{") == "REFUSED:-2"
+    assert slcmd_out("route", "[]") == "REFUSED:-2"
+
+    assert slcmd_out("error", r#"{"name":"usage","message":"plain failure"}"#) == "⚠️ Couldn't run `!usage`: plain failure"
+    assert slcmd_out("error", r#"{"name":"usage","message":"daily quota exceeded"}"#) ==
+        "⚠️ Couldn't run `!usage`: daily quota exceeded Run `!setup` to check provider connections and model access."
+    assert slcmd_out("error", r#"{"name":"usage","message":"provider API key missing"}"#).contains("!setup")
+    assert slcmd_out("error", r#"{"name":"usage","message":"model catalogue empty"}"#).contains("!setup")
+    assert slcmd_out("error", r#"{"name":"usage","message":"provider\nkey"}"#) == "⚠️ Couldn't run `!usage`: provider\nkey"
+    assert slcmd_out("error", r#"{"name":"usage","message":"provider 123456789012345678901 access"}"#) ==
+        "⚠️ Couldn't run `!usage`: provider 123456789012345678901 access"
+
+    assert slcmd_out("setup", r#"{"raw":"https://example.test/setup?token=x#frag"}"#) == "Open account setup: https://example.test/setup"
+    assert slcmd_out("setup", r#"{"raw":"HTTPS://Example.TEST:443/a/../b/./c?q=1"}"#) == "Open account setup: https://example.test/b/c"
+    assert slcmd_out("setup", r#"{"raw":"https://example.test"}"#) == "Open account setup: https://example.test/"
+    assert slcmd_out("setup", r#"{"raw":"/setup?token=x"}"#) == "Open account setup: /setup"
+    assert slcmd_out("setup", r#"{"raw":"?token=x"}"#) == "Open account setup: "
+    assert slcmd_out("setup", r#"{"raw":"mailto:a@b?subject=x"}"#) == "Open account setup: mailto:a@b"
+
+    assert slcmd_out("new", r#"{"sessionID":"ses_1","warm":false}"#).contains("Starting a fresh session while one is mapped")
+    assert slcmd_out("new", r#"{"sessionID":"ses_1","warm":true}"#) == r#"{"action":"new","reply":"🆕 Next message starts a fresh session."}"#
+    assert slcmd_out("new", r#"{"sessionID":null,"warm":false}"#).contains(r#""action":"new""#)
+
+    assert slcmd_out("steer", r#"{"args":"  ","warm":true}"#).contains("Use `!steer <text>`")
+    assert slcmd_out("steer", r#"{"args":"  follow  ","warm":true}"#) == r#"{"action":"steer","guidance":"follow","reply":""}"#
+    assert slcmd_out("steer", r#"{"args":"follow","warm":false}"#).contains("Steering a running turn")
+
+    assert slcmd_out("stop", r#"{"args":"   "}"#) == r#"{"hasFollowUp":false,"followUp":""}"#
+    assert slcmd_out("stop", r#"{"args":"  more  "}"#) == r#"{"hasFollowUp":true,"followUp":"more"}"#
+
+    assert slcmd_out("workspace", r#"{"failed":false,"reply":"ok"}"#) == "ok"
+    assert slcmd_out("workspace", r#"{"failed":false,"reply":null}"#) == "Workspace control unavailable."
+    assert slcmd_out("workspace", r#"{"failed":true,"reply":null}"#).contains("Workspace control could not be completed.")
+    assert slcmd_out("memoryUnavailable", "{}") == "Memory is unavailable here."
+}
+
+test "slack_commands bounded text, model refs and model plans" {
+    assert slcmd_bounded_slack_text("a*b_c`d~e|f&<g>", 100) == "a＊b＿cˋd～e｜f&amp;&lt;g&gt;"
+    assert slcmd_bounded_slack_text("abcdef", 3) == "abc"
+    assert slcmd_bounded_slack_text("😀😀😀", 4) == "😀😀"
+
+    let parsed = match slcmd_parse_model_ref("openrouter/anthropic/claude#high/slow") {
+        .Some(value) => value,
+        .None => { assert false; return }
+    }
+    assert parsed.providerID == "openrouter"
+    assert parsed.id == "anthropic/claude"
+    assert parsed.variant == .Some("high/slow")
+    assert slcmd_parse_model_ref("p/m#").is_none()
+    assert slcmd_parse_model_ref("p/m#a#b").is_none()
+    assert slcmd_parse_model_ref("p/m x").is_none()
+    assert slcmd_parse_model_ref("p#x/m").is_none()
+    assert slcmd_parse_model_ref("no-slash").is_none()
+    assert slcmd_parse_model_ref("/id").is_none()
+    assert slcmd_parse_model_ref("p/").is_none()
+
+    assert slcmd_out("preferred", r#"{"modelOverride":"p/m"}"#) == r#"{"useDefault":false,"model":"p/m"}"#
+    assert slcmd_out("preferred", r#"{"modelOverride":""}"#) == r#"{"useDefault":true,"model":""}"#
+    assert slcmd_out("preferred", r#"{"modelOverride":null}"#) == r#"{"useDefault":true,"model":""}"#
+    assert slcmd_out("cold", r#"{"model":"p/m"}"#).contains("Current model: `p/m`")
+    assert slcmd_out("cold", r#"{"model":"p/m"}"#).contains("Listing enabled models and switching to one")
+    assert slcmd_out("cold", r#"{"model":null}"#).starts_with("_No model is selected yet._\n\n")
+
+    let models = r#"[{"providerID":"p","id":"chat","type":"chat","enabled":true},{"providerID":"p","id":"old","type":"chat","status":"deprecated"},{"providerID":"p","id":"embed","type":"embedding"},{"providerID":"q","id":"chat2","type":"chat","enabled":true}]"#
+    let catalogue = slcmd_out("models", "{\"failed\":false,\"models\":${models}}")
+    assert catalogue.contains(r#""ok":true"#)
+    assert catalogue.contains(r#""id":"chat""#)
+    assert catalogue.contains(r#""id":"chat2""#)
+    assert !catalogue.contains(r#""id":"old""#)
+    assert !catalogue.contains(r#""id":"embed""#)
+    assert slcmd_out("models", r#"{"failed":true,"models":[]}"#).contains("catalogue is unavailable")
+    assert slcmd_out("models", r#"{"failed":false,"models":[]}"#).contains("No enabled chat models")
+
+    assert slcmd_out("active", r#"{"sessionID":"ses_1","session":{"id":"ses_1","model":{"providerID":"p","id":"m","variant":"v"}},"modelOverride":"x/y"}"#) ==
+        r#"{"source":"session","model":"p/m#v"}"#
+    assert slcmd_out("active", r#"{"sessionID":"ses_1","session":{"id":"ses_1"},"modelOverride":"x/y"}"#) ==
+        r#"{"source":"override","model":"x/y"}"#
+    assert slcmd_out("active", r#"{"sessionID":"ses_1","session":{"id":"ses_1"},"modelOverride":""}"#) ==
+        r#"{"source":"default","model":""}"#
+
+    let usable = "[{\"providerID\":\"p\",\"id\":\"chat\",\"type\":\"chat\",\"name\":\"Chat\"},{\"providerID\":\"p\",\"id\":\"chat2\",\"type\":\"chat\"}]"
+    let list = slcmd_out("view", "{\"models\":${usable},\"args\":\"\",\"current\":\"p/chat\"}")
+    assert list.contains("Current model: `p/chat`")
+    assert list.contains("`p/chat` — Chat  ← current")
+    let switched = slcmd_out("view", "{\"models\":${usable},\"args\":\"  p/chat#high  \",\"current\":\"p/chat\"}")
+    assert switched == r#"{"action":"switch","ref":"p/chat#high","reply":"🧠 This conversation now uses `p/chat#high`."}"#
+    assert slcmd_out("view", "{\"models\":${usable},\"args\":\"bad\",\"current\":null}").contains("Model refs look like")
+    let suggestion = slcmd_out("view", "{\"models\":${usable},\"args\":\"p/chatx\",\"current\":null}")
+    assert suggestion.contains("is not an enabled chat model here")
+    assert suggestion.contains("Did you mean `p/chat`")
+}
+
+test "slack_commands session preparation, arg normalization and target selection" {
+    let sessions = r#"[{"id":"ses_b","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_child","parentID":"ses_p","location":{"directory":"/workspace"},"time":{"updated":99}},{"id":"ses_wrong","location":{"directory":"/other"},"time":{"updated":99}},{"id":"ses_a","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_none","location":{"directory":"/workspace"}}]"#
+    let prepared = slcmd_out("sessionsPrepare", "{\"sessions\":${sessions}}")
+    assert prepared == r#"{"sessions":[{"id":"ses_a","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_b","location":{"directory":"/workspace"},"time":{"updated":5}},{"id":"ses_none","location":{"directory":"/workspace"}}]}"#
+
+    assert slcmd_out("sessionsGate", r#"{"warm":false,"args":""}"#).contains("Listing sessions")
+    assert slcmd_out("sessionsGate", r#"{"warm":false,"args":"1"}"#).contains("Inspecting another session")
+    assert slcmd_out("sessionsGate", r#"{"warm":true,"args":""}"#) == r#"{"action":"proceed","reply":""}"#
+
+    assert slcmd_out("sessionArg", r#"{"args":"`ses_old` extra"}"#) == "ses_old"
+    assert slcmd_out("sessionArg", r#"{"args":"  first second"}"#) == ""
+    assert slcmd_out("sessionArg", r#"{"args":"1 2"}"#) == "1"
+    assert slcmd_out("sessionArg", r#"{"args":"\"ses_q\"."}"#) == "ses_q"
+
+    let all = r#"[{"id":"ses_recent"},{"id":"ses_abc"},{"id":"ses_abd"},{"id":"other_x"}]"#
+    let listed = slcmd_out("sessionTarget", "{\"arg\":\"ses_abc\",\"choiceKind\":\"session\",\"choiceIndex\":1,\"choiceMessage\":\"\",\"sessions\":${all}}")
+    assert listed.contains(r#""action":"listed""#)
+    assert listed.contains(r#""targetID":"ses_abc""#)
+    let prefix = slcmd_out("sessionTarget", "{\"arg\":\"abc\",\"choiceKind\":\"error\",\"choiceIndex\":-1,\"choiceMessage\":\"No session matches `abc`.\",\"sessions\":${all}}")
+    assert prefix.contains("No session matches `abc`.")
+    let exact = slcmd_out("sessionTarget", "{\"arg\":\"ses_old\",\"choiceKind\":\"error\",\"choiceIndex\":-1,\"choiceMessage\":\"No session matches `ses_old`.\",\"sessions\":${all}}")
+    assert exact.contains(r#""action":"exact""#)
+    assert exact.contains(r#""lookupID":"ses_old""#)
+    let digits = slcmd_out("sessionTarget", "{\"arg\":\"12\",\"choiceKind\":\"error\",\"choiceIndex\":-1,\"choiceMessage\":\"There is no session 12 in the list — run `!sessions` again.\",\"sessions\":${all}}")
+    assert digits.contains("There is no session 12")
+
+    assert slcmd_out("sessionRecheck", r#"{"arg":"ses_x","targetID":"ses_x","session":{"id":"ses_x","title":"Hello <team>","location":{"directory":"/workspace"}}}"#) ==
+        r#"{"ok":true,"selectedID":"ses_x","reply":"🔗 This conversation now continues `ses_x` — *Hello &lt;team&gt;*."}"#
+    assert slcmd_out("sessionRecheck", r#"{"arg":"ses_x","targetID":"ses_x","session":{"id":"ses_x","location":{"directory":"/other"}}}"#) ==
+        r#"{"ok":false,"selectedID":"","reply":"No session matches `ses_x` in /workspace."}"#
+    assert slcmd_out("sessionRecheck", r#"{"arg":"ses_x","targetID":"ses_x","session":null}"#).contains(r#""ok":false"#)
+}
+
+test "slack_commands status panel renders work, source, queue and problems in order" {
+    let general = slcmd_out("status", r#"{"state":{"phase":"idle"},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert general.contains("No session mapped here yet.")
+    assert general.contains("Phase: idle")
+    assert general.contains("Runtime: warm (code execution is available here).")
+    assert general.contains("Workspace: general; a repository is optional.")
+    assert general.contains(r#""action":"reply""#)
+    assert !general.contains("Model:")
+
+    let registered = slcmd_out("status", r#"{"state":{"sessionID":"ses_c","phase":"queued","workspaceRepository":{"schemaVersion":1,"bindingID":"11111111-1111-4111-8111-111111111111","status":"pending","baseCommit":null,"repository":"https://github.com/owner/repo","baseBranch":"main","workingBranch":"task/work"},"queue":[{"id":"q<1>`","text":"private *input* <x>"}],"lastTurnError":"turn failed","settlementError":"checkpoint failed"},"warm":false,"model":"p/m","retention":{"available":true,"ok":true,"profile":{"retention":"disposable","name":"Scratch <notes>","status":"discarding"}}}"#)
+    assert registered.contains("Session `ses_c`")
+    assert registered.contains("Registered root (pending): https://github.com/owner/repo")
+    assert registered.contains("Retention: disposable — Scratch &lt;notes&gt; (discard pending).")
+    assert registered.contains("Model: `p/m`")
+    assert registered.contains("⏳ 1 message queued.")
+    assert registered.contains("Next: private ＊input＊ &lt;x&gt; [q&lt;1&gt;ˋ]")
+    assert registered.contains("⚠️ Last turn error: turn failed")
+    assert registered.contains("⚠️ Settlement error: checkpoint failed")
+    assert registered.contains("not shown while it is cold.")
+    let invalid = slcmd_out("status", r#"{"state":{"phase":"idle","workspaceRepository":null},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert invalid.contains("Root repository status is unavailable")
+    let retention_failed = slcmd_out("status", r#"{"state":{"phase":"idle"},"warm":true,"model":null,"retention":{"available":true,"ok":false,"profile":null}}"#)
+    assert retention_failed.contains("Workspace retention status is unavailable")
+
+    let source = slcmd_out("status", r#"{"state":{"sessionID":"ses_c","phase":"idle","sourceRestoreFailure":{"schemaVersion":1,"reason":"head_mismatch","at":1700000000000,"base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"sourceCheckpointFailure":{"phase":"source","reason":"timeout","at":1700000000000},"workspaceCheckpointFailure":{"phase":"prepare","reason":"size_limit","at":1700000000000}},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert source.contains("Source recovery blocked:")
+    assert source.contains("not at the source checkpoint commit")
+    assert source.contains("Expected commit aaaaaaa; the checkout is at bbbbbbb")
+    assert source.contains("Latest source capture: Source capture timed out · <!date^1700000000^{date_short} {time}|2023-11-14T22:13:20.000Z>")
+    assert source.contains("Full checkpoint failure: Workspace preparation exceeded the size limit")
+
+    let verified = slcmd_out("status", r#"{"state":{"phase":"idle","sourceCheckpoint":{"capturedAt":1700000000000,"base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1},"checkpointPending":true},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert verified.contains("Verified source checkpoint:")
+    assert verified.contains("base aaaaaaa")
+    let pending = slcmd_out("status", r#"{"state":{"phase":"idle","checkpointPending":true},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert pending.contains("Source checkpoint: capturing…")
+
+    let work = slcmd_out("status", r#"{"state":{"sessionID":"ses_c","phase":"running","lastProgress":{"turnID":"t","kind":"retrying","observedAt":null},"attention":"settlement","settlement":{"state":"retrying","reason":"usage report failed","attempts":2,"pausedAt":1,"lastAttemptAt":2,"nextRetryAt":1760000060000,"hold":true},"retry":{"attempts":1,"limit":3,"nextAttemptAt":1760000060000,"reason":"Service unavailable","prompted":false},"turnObservation":{"overdue":true,"thresholdMs":900000}},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert work.contains("Last progress: Transient failure; retrying automatically")
+    assert work.contains("Automatic retry 1/3 (next attempt <!date^1760000060^{time}|2025-10-09T08:54:20.000Z>): Service unavailable")
+    assert work.contains("Settlement is retrying · next check <!date^1760000060^{time}|2025-10-09T08:54:20.000Z>. The usage hold remains.")
+    assert work.contains("15-minute observation threshold")
+    assert work.contains("not automatically stopped")
+    // The settlement line carries the hold; the generic attention label is skipped.
+    assert !work.contains("Usage settlement is unresolved")
+    assert work.contains("The usage hold remains.")
+
+    let exhausted = slcmd_out("status", r#"{"state":{"sessionID":"ses_c","phase":"idle","attention":"settlement","settlement":{"state":"needs_operator","hold":true}},"warm":true,"model":null,"retention":{"available":false,"ok":true,"profile":null}}"#)
+    assert exhausted.contains("Settlement needs an operator; no automatic retry remains. The usage hold remains.")
+
+    let described = slcmd_out("describe", r#"{"lines":["Session `ses_c`","Phase: idle","Model: `old/model`","Runtime: warm"],"sessionID":"ses_c","session":{"id":"ses_c","title":"Work <x>","model":{"providerID":"p","id":"m","variant":"v"}},"forms":[{"id":"f1"}]}"#)
+    assert described.starts_with("Session `ses_c` — *Work &lt;x&gt;*\nDirectory: `/workspace`\nPhase: idle\nModel: `p/m#v`")
+    assert described.ends_with("Pending question: use `!answer` or `!cancel`.")
+    let inserted = slcmd_out("describe", r#"{"lines":["Session `ses_c`","Phase: idle"],"sessionID":"ses_c","session":{"id":"ses_c","model":{"providerID":"p","id":"m"}},"forms":[{"id":"a"},{"id":"b"}]}"#)
+    assert inserted == "Session `ses_c`\nDirectory: `/workspace`\nModel: `p/m`\nPhase: idle\nPending questions (2): use `!answer` or `!cancel`."
+    let stopped = slcmd_out("describe", r#"{"lines":["Session `ses_c`","Phase: idle"],"sessionID":"ses_c","session":null,"forms":[]}"#)
+    assert stopped.ends_with("The runtime stopped before its session details could be read; `!status` is still answering from saved state.")
+}
+
+test "slack_commands memory plans and rendering" {
+    assert slcmd_out("remember", r#"{"args":"I like terse replies"}"#) ==
+        r#"{"action":"remember","scope":"user","text":"I like terse replies","reply":""}"#
+    assert slcmd_out("remember", r#"{"args":"team we use bun"}"#) ==
+        r#"{"action":"remember","scope":"team","text":"we use bun","reply":""}"#
+    assert slcmd_out("remember", r#"{"args":"TEAM   spaced  out"}"#) ==
+        r#"{"action":"remember","scope":"team","text":"spaced  out","reply":""}"#
+    assert slcmd_out("remember", r#"{"args":"team"}"#).contains(r#""scope":"user","text":"team""#)
+    assert slcmd_out("remember", r#"{"args":"   "}"#).contains("Use `!remember <something>`")
+
+    assert slcmd_out("rememberResult", r#"{"scope":"team","ok":true,"entryText":"x","error":""}"#) == "🧠 Remembered for the team: x"
+    assert slcmd_out("rememberResult", r#"{"scope":"user","ok":true,"entryText":"x","error":""}"#) == "🧠 Noted: x"
+    assert slcmd_out("rememberResult", r#"{"scope":"user","ok":false,"entryText":null,"error":"already remembered"}"#) == "⚠️ already remembered"
+
+    assert slcmd_out("forget", r#"{"args":"1"}"#) == r#"{"valid":true,"scope":"user","index":1.0,"reply":""}"#
+    assert slcmd_out("forget", r#"{"args":"team 001"}"#) == r#"{"valid":true,"scope":"team","index":1.0,"reply":""}"#
+    assert slcmd_out("forget", r#"{"args":"000"}"#).contains(r#""valid":false"#)
+    assert slcmd_out("forget", r#"{"args":"1234"}"#).contains(r#""valid":false"#)
+    assert slcmd_out("forget", r#"{"args":"nope"}"#).contains("where n is the number `!memory` shows")
+    assert slcmd_out("forgetResult", r#"{"ok":true,"entryText":"we use bun","error":""}"#) == "🧽 Forgot: we use bun"
+    assert slcmd_out("forgetResult", r#"{"ok":false,"entryText":null,"error":"gone"}"#) == "⚠️ gone"
+
+    let empty = slcmd_out("memoryRender", r#"{"team":[],"user":[]}"#)
+    assert empty == "*Memory*\nNothing is remembered yet.\n`!remember <text>` adds a note; `!remember team <text>` shares it. `!forget <n>` removes one."
+    let populated = slcmd_out("memoryRender", r#"{"team":[{"text":"we use bun"}],"user":[{"text":"I like short answers"}]}"#)
+    assert populated == "*Memory*\n\n*Team*\n1. we use bun\n\n*You*\n1. I like short answers\n`!remember <text>` adds a note; `!remember team <text>` shares it. `!forget <n>` removes one."
+}
+
+test "slack_commands form precheck and form plans" {
+    assert slcmd_out("formPrecheck", r#"{"sessionID":null,"warm":true}"#).contains("No session here yet — send a message first.")
+    assert slcmd_out("formPrecheck", r#"{"sessionID":"ses_c","warm":false}"#).contains("Reading and answering the waiting question")
+    assert slcmd_out("formPrecheck", r#"{"sessionID":"ses_c","warm":true}"#) == r#"{"action":"proceed","reply":""}"#
+
+    let form = r#"{"id":"form_1","title":"Choose a mode","fields":[{"key":"mode","title":"Mode","type":"string","required":true,"options":[{"value":"fast","label":"Fast"},{"value":"careful","label":"Careful"}]}]}"#
+    let no_form_answer = slcmd_out("formPlan", r#"{"name":"answer","args":"","forms":[]}"#)
+    assert no_form_answer.contains("No question is waiting for an answer.")
+    let no_form_cancel = slcmd_out("formPlan", r#"{"name":"cancel","args":"","forms":[]}"#)
+    assert no_form_cancel.contains("No question is waiting to be cancelled.")
+    let cancel = slcmd_out("formPlan", "{\"name\":\"cancel\",\"args\":\"\",\"forms\":[${form}]}")
+    assert cancel.contains(r#""action":"cancel","formID":"form_1""#)
+    assert cancel.contains("🚫 Cancelled — *Choose a mode*.")
+    let shown = slcmd_out("formPlan", "{\"name\":\"answer\",\"args\":\"\",\"forms\":[${form}]}")
+    assert shown.contains(r#""action":"reply""#)
+    assert shown.contains("Choose a mode")
+    let answered = slcmd_out("formPlan", "{\"name\":\"answer\",\"args\":\"2\",\"forms\":[${form}]}")
+    assert answered.contains(r#""action":"answer","formID":"form_1""#)
+    assert answered.contains(r#""answer":{"mode":"careful"}"#)
+    assert answered.contains("✅ Answered — Mode: `careful`.")
+    let invalid = slcmd_out("formPlan", "{\"name\":\"answer\",\"args\":\"nope\",\"forms\":[${form}]}")
+    assert invalid.contains(r#""action":"reply""#)
+    assert invalid.contains("expects one of:")
+}
