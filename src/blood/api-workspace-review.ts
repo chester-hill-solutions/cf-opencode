@@ -1,5 +1,5 @@
-import { callJson, jsonForBlood, wasm, writeText } from "./runtime.js"
-import { callDecodedJson } from "./undefined-json.js"
+import { callJson, wasm } from "./runtime.js"
+import { callDecodedJson, callFlag } from "./undefined-json.js"
 
 export interface WorkspaceReviewErrorPlanJson {
   status: number
@@ -159,14 +159,9 @@ export interface WorkspaceReviewChecksStatusJson {
   requestID: string
 }
 
-function flag(input: unknown, invoke: (input: number, length: number) => number): boolean {
-  const encoded = writeText(jsonForBlood(input))
-  return invoke(encoded.pointer, encoded.length) === 1
-}
-
 export const workspaceReviewBackend = {
   workspaceReviewCheckPath(path: string): boolean {
-    return flag({ path }, wasm.workspace_review_check_path)
+    return callFlag({ path }, wasm.workspace_review_check_path)
   },
   workspaceReviewCheckRoute(input: unknown): { kind: "github_ci" | "restore" | "review" | "checks" } {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_check_route(p, l, o, ol))
@@ -220,10 +215,10 @@ export const workspaceReviewBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_binding_matches(p, l, o, ol))
   },
   workspaceReviewRawMatches(input: unknown): boolean {
-    return flag(input, wasm.workspace_review_raw_matches)
+    return callFlag(input, wasm.workspace_review_raw_matches)
   },
   workspaceReviewHasCheckpoint(input: unknown): boolean {
-    return flag(input, wasm.workspace_review_has_checkpoint)
+    return callFlag(input, wasm.workspace_review_has_checkpoint)
   },
   workspaceReviewFilterIntents(input: unknown): WorkspaceReviewIndicesJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_filter_intents(p, l, o, ol))
@@ -232,7 +227,7 @@ export const workspaceReviewBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_setup_reports(p, l, o, ol))
   },
   workspaceReviewGithubCiAuthority(input: unknown): boolean {
-    return flag(input, wasm.workspace_review_github_ci_authority)
+    return callFlag(input, wasm.workspace_review_github_ci_authority)
   },
   workspaceReviewRevisionCopy(input: unknown): WorkspaceReviewCopyJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_revision_copy(p, l, o, ol))
@@ -262,7 +257,7 @@ export const workspaceReviewBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_restore_binding_gate(p, l, o, ol))
   },
   workspaceReviewRestoreBlocked(input: unknown): boolean {
-    return flag(input, wasm.workspace_review_restore_blocked)
+    return callFlag(input, wasm.workspace_review_restore_blocked)
   },
   workspaceReviewRestoreGate(input: unknown): WorkspaceReviewActionJson {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_restore_gate(p, l, o, ol))
@@ -277,7 +272,7 @@ export const workspaceReviewBackend = {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_restore_availability(p, l, o, ol))
   },
   workspaceReviewMatchesHead(input: unknown): boolean {
-    return flag(input, wasm.workspace_review_matches_head)
+    return callFlag(input, wasm.workspace_review_matches_head)
   },
   workspaceReviewSlackError(input: unknown = {}): string {
     return callJson(input, (p, l, o, ol) => wasm.workspace_review_slack_error(p, l, o, ol))

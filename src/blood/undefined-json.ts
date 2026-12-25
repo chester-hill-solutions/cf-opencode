@@ -1,4 +1,4 @@
-import { callText, jsonForBlood } from "./runtime.js"
+import { callText, jsonForBlood, writeText } from "./runtime.js"
 
 const BLOOD_UNDEFINED_MARKER = "__aboiteauUndefined__"
 
@@ -19,6 +19,12 @@ export function decodeBloodUndefined(value: unknown): unknown {
     return out
   }
   return value
+}
+
+/** Calls a scalar Blood flag export with one JSON input; true for 1. */
+export function callFlag(input: unknown, invoke: (input: number, length: number) => number): boolean {
+  const encoded = writeText(jsonForBlood(input))
+  return invoke(encoded.pointer, encoded.length) === 1
 }
 
 /** JSON call that restores explicit Blood undefined markers. */

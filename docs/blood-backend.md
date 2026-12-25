@@ -35,7 +35,8 @@ messages) live in `blood/backend/`.
 | `src/blood/api-conversation-admissions.ts` | Conversation admission enqueue/branch/notice/retry/wake/revision decision methods and shared decoded-JSON call helper |
 | `src/blood/api-conversation-admission-runtime.ts` | Conversation admission claim/drain/session/dispatch/accept/resume/start-run decision methods |
 | `src/blood/api-workspace-review.ts` | Workspace-review route/plan, comparison/result/check, selection, binding/checkpoint, setup-report, restore, Slack-fencing and check-status decision methods |
-| `src/blood/undefined-json.ts` | Shared Blood undefined-marker decoder and decoded JSON call helper |
+| `src/blood/api-workspace-publish.ts` | Workspace-publish route/reply, binding/access/selection, review projection, start/resume/reconcile/stage, push-result/confirm, receipt and evidence decision methods |
+| `src/blood/undefined-json.ts` | Shared Blood undefined-marker decoder, decoded JSON call helper and scalar flag call helper |
 | `src/blood/runtime.ts` | Wasm loading/instantiation, scratch buffers, ABI call helpers, refusal error |
 | `src/blood/types.ts` | JSON result/query interfaces crossed by the portal |
 | `src/blood/wasm-module.d.ts` | Ambient `*.wasm` module declaration for TypeScript |
@@ -124,6 +125,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/session-owner.ts` | `session_owner.blood` | embedded owner marker validation and metadata classification | storage transaction orchestration |
 | `src/conversation/workspace-review-comparison.ts` | `workspace_review_comparison.blood` | comparable result, machine identity, profile JSON, latest-per-profile and baseline comparisons | types and union projection |
 | `src/conversation/workspace-review.ts` | `workspace_review.blood` | check-path and route/method plans, comparison/result/check projection, repository projection, patch/summary selection and error/response plans, review binding/checkpoint and setup-report filtering/ordering, restore gates/refusal plans, Slack review fencing and check-status enrichment | store/checks/dispatcher/storage I/O, URLSearchParams extraction, Response/Blob construction, error-class throw mapping, clocks/hashing and orchestration |
+| `src/conversation/workspace-publish.ts` | `workspace_publish.blood` | route/reply and error precedence plans, retained-metadata and binding/access/selection gates, review projection, start/resume/reconcile/stage and push-result/confirm plans, pull-request defaults, receipt/journal projection, evidence selection/composition/update/summary decisions | storage/DO and GitHub/runtime I/O, Response assembly, clocks, error classes and orchestration |
 | `src/decision.ts` | `decision.blood` | System One envelope validation, answer/probability clamping and order, memory verdict, rules marker regex, 4000-unit trim | network fetch, System One constants, memory candidate request object |
 | `src/email.ts` | `email.blood` | From identity, APP_ORIGIN normalisation, encoded links, text/HTML rendering and escaping, verification/reset copy | Cloudflare EMAIL binding sender |
 | `src/harness-feedback-contract.ts` | `harness_feedback_contract.blood` | 3-key report validation, trimming, CRLF normalisation, Cc/Cf refusal | constants/types |
@@ -311,18 +313,19 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-24 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 7018992 bytes -> blood/backend/aboiteau_backend.wasm (sha256 41c524b5974a5be24ba83053c6d562d7aa3bd4d4d7d9f6e29e79a81f1abdefb9)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=748 executed=13 passed=748 failed=0 skipped=0 refused=0 cached=735` (exit 0)
+- `bun run build:blood` — `built 7573031 bytes -> blood/backend/aboiteau_backend.wasm (sha256 ae807342fb2f463b873cee9418482e312b283a7634b93cd0eed963ebdf5b13bd)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=756 executed=6 passed=756 failed=0 skipped=0 refused=0 cached=750` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 94.05 s (exit 0)
-- `bunx vitest run test/workspace-checks.test.ts` — `21 passed` in 11.47 s (exit 0); full `bun run test:workers` deferred to parent integration
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 87.80 s (exit 0)
+- `bun test tests/workspace-publish.test.ts` — `25 pass, 0 fail` (exit 0)
+- `bunx vitest run test/slack-publish.test.ts test/slack-workspace-review.test.ts test/slack-reviewed-draft-episode.test.ts` — `3 files passed, 7 tests passed` in 10.94 s (exit 0); full `bun run test:workers` deferred to parent integration
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
 - `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet with no new debt, strict types with no new debt, DRY unchanged at 45/368 at the 40-token threshold and 30/269 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 128 domain modules, 213 `.blood` sources, 84 `*_tests.blood` suites,
-808 `@export` wrappers, 748 Blood tests and 80,636 lines of Blood.
+Blood backend totals: 129 domain modules, 215 `.blood` sources, 85 `*_tests.blood` suites,
+843 `@export` wrappers, 756 Blood tests and 83,359 lines of Blood.
 
 ## Performance
 
@@ -1505,10 +1508,56 @@ through imported modules, error-class throw mapping, and ordered orchestration.
 The next single-file candidate is `src/conversation/workspace-publish.ts`
 (publication request validation, pending/stale fencing and response plans).
 
+### Wave added on 2026-12-24 (workspace publish decisions)
+
+A 68-scenario differential run compared the archived HEAD
+`src/conversation/workspace-publish.ts` (`git show HEAD:...`) with the Blood-backed wrapper in the same
+Bun process using mocked state/storage/GitHub/runtime seams: status projections
+for unbound/warm/blocked/pending/completed/stale/legacy bindings, binding-changed
+responses, method and malformed-body refusals, happy publish and reviewed
+selection, completed and legacy replays, altered-input conflicts, busy/unbound/
+credential refusals, stale binding/remote/nothing-to-publish gates, control-push
+404/405/409/restore-unavailable/unknown classification, lost push and draft
+recovery, independent branch movement, evidence delivery/retry/fallback/no-token/
+historical revision retention, journal and review projections, retained-metadata
+validation and ready-runtime dispatch. Response status, headers, JSON/text bodies,
+stored journal/evidence snapshots and ordered seam calls matched exactly.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5,000 iterations,
+microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `requestPlan` | 1.395 us | `errorPlan` | 2.870 us |
+| `statusReply` | 8.986 us | `publicationReply` | 7.217 us |
+| `retainedMetadata` | 14.731 us | `binding` | 7.118 us |
+| `sameBinding` | 6.678 us | `bindingEqual` | 4.471 us |
+| `publicationAccess` | 1.253 us | `selectionPlan` | 3.813 us |
+| `reviewProjection` | 27.075 us | `evidenceRecords` | 21.259 us |
+| `evidenceBindingMatches` | 4.348 us | `evidenceSummary` | 10.184 us |
+| `evidenceSelection` | 11.675 us | `evidenceRecordMatch` | 9.381 us |
+| `evidenceCheck` | 4.625 us | `composeEvidence` | 26.581 us |
+| `evidenceAttempt` | 6.583 us | `evidenceDelivery` | 8.107 us |
+| `evidenceSave` | 12.232 us | `publishPlan` | 12.677 us |
+| `journalRecord` | 12.257 us | `startPlan` | 6.933 us |
+| `startRemotePlan` | 5.928 us | `resumePlan` | 11.054 us |
+| `matchesRequest` | 5.997 us | `reconcilePlan` | 6.029 us |
+| `entryStage` | 6.620 us | `controlPush` | 1.591 us |
+| `pushResultPlan` | 7.037 us | `confirmGate` | 1.503 us |
+| `pullRequest` | 6.373 us | `receipt` | 7.548 us |
+| `journalReceipt` | 9.271 us |  |  |
+
+Every pure workspace-publish decision now lives in `workspace_publish.blood`;
+`src/conversation/workspace-publish.ts` retains storage/DO and runtime/GitHub
+I/O, Request/Response assembly, clocks, error-class throw mapping and ordered
+orchestration. The next single-file candidate is
+`src/conversation/workspace-file-tools.ts` (tool-path grants, input/receipt
+validation and result projection).
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm`: 7,018,992 bytes raw, 2,025,072 bytes gzip (sha256 `41c524b5974a5be24ba83053c6d562d7aa3bd4d4d7d9f6e29e79a81f1abdefb9`).
-- Fresh-process import + instantiation of `src/blood/backend.ts`: 61.4 ms median (7 runs, 61.1–66.3 ms; first run 66.3 ms on this host). This workspace-review wave adds 472,347 bytes of review policy, routing, projection, selection and restore plans to the previous 6,546,645-byte wasm.
+- `blood/backend/aboiteau_backend.wasm`: 7,573,031 bytes raw, 2,128,680 bytes gzip (sha256 `ae807342fb2f463b873cee9418482e312b283a7634b93cd0eed963ebdf5b13bd`).
+- Fresh-process import + instantiation of `src/blood/backend.ts`: 20.1 ms median (7 runs, 19.7–21.3 ms; first run 20.6 ms on this host). This workspace-publish wave adds 554,039 bytes of publication policy, fencing, stage/reconcile, evidence and reply plans to the previous 7,018,992-byte wasm.
 - Workers and the Vite worker test pool import the wasm as a precompiled
   `WebAssembly.Module`; Bun and the browser bundle fetch the bytes. Browser pages
   that execute a ported module fetch the wasm asset from `/assets/`.
