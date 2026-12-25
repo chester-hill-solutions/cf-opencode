@@ -62,7 +62,7 @@ pub fn wasm_workspace_github_ci_run_url(repository: [u8], run_id: f64, attempt: 
 // and abi.blood JSON/trim helpers.
 
 const WGC_REVISION_LIMIT: u64 = 6u64
-const WGC_RUN_LIMIT: u64 = 8u64
+pub const WGC_RUN_LIMIT: u64 = 8u64
 const WGC_NAME_LIMIT: u64 = 160u64
 const WGC_URL_LIMIT: u64 = 256u64
 const WGC_COMMIT_UNITS: u64 = 40u64
@@ -294,6 +294,12 @@ priv fn wgc_validate_run(value: std.json.Value) -> Option<std.json.Value> {
     let out = ca_set(out, "updatedAt", wgc_field_or_null(value, "updatedAt"))
     let out = ca_set(out, "url", .Str { value: url })
     .Some(out)
+}
+
+/// Validate and project a run-shaped JSON value against workspaceGitHubCIRunSchema.
+/// Shared by retained history validation and GitHub workflow-run reads.
+pub fn workspace_github_ci_validate_run_value(value: std.json.Value) -> Option<std.json.Value> {
+    wgc_validate_run(value)
 }
 
 priv fn wgc_validate_observation(value: std.json.Value) -> Option<std.json.Value> {

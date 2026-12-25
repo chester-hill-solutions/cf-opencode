@@ -374,9 +374,21 @@ priv fn grs_plan_failure() -> std.json.Value {
     grs_set(out, "ok", grs_json_bool(false))
 }
 
-priv fn grs_plan_success(url: str, authorization: Option<str>) -> std.json.Value {
+/// Shared GitHub REST GET request plan. Optional slug is emitted after ok
+/// for workflow-run plans that return the validated repository slug.
+pub fn github_review_source_get_plan_value(
+    url: str,
+    authorization: Option<str>,
+    timeout_ms: f64,
+    max_response_bytes: f64,
+    slug: Option<str>,
+) -> std.json.Value {
     let out = grs_object()
     let out = grs_set(out, "ok", grs_json_bool(true))
+    let out = match slug {
+        .Some(text) => grs_set(out, "slug", grs_json_str(text)),
+        .None => out,
+    }
     let out = grs_set(out, "url", grs_json_str(url))
     let out = grs_set(out, "method", grs_json_str("GET"))
     let out = grs_set(out, "accept", grs_json_str(GRS_API_ACCEPT))
@@ -388,8 +400,24 @@ priv fn grs_plan_success(url: str, authorization: Option<str>) -> std.json.Value
     }
     let out = grs_set(out, "authorization", auth_value)
     let out = grs_set(out, "redirect", grs_json_str("manual"))
-    let out = grs_set(out, "timeoutMs", grs_json_num(GRS_REQUEST_TIMEOUT_MS))
-    grs_set(out, "maxResponseBytes", grs_json_num(GRS_MAX_RESPONSE_BYTES.to_f64()))
+    let out = grs_set(out, "timeoutMs", grs_json_num(timeout_ms))
+    grs_set(out, "maxResponseBytes", grs_json_num(max_response_bytes))
+}
+
+priv fn grs_plan_success(url: str, authorization: Option<str>) -> std.json.Value {
+    github_review_source_get_plan_value(
+        url, authorization, GRS_REQUEST_TIMEOUT_MS, GRS_MAX_RESPONSE_BYTES.to_f64(), .None,
+    )
+}
+
+/// Bearer authorization header value for a string token, or None when absent.
+pub fn github_review_source_authorization_value(document: std.json.Value) -> Option<str> {
+    grs_authorization(document)
+}
+
+/// JS String.prototype.toLowerCase() equality against an ASCII lowercase target.
+pub fn github_review_source_lower_equals_text(text: str, expected: str) -> bool {
+    grs_lower_equals(text, expected)
 }
 
 priv fn grs_authorization(document: std.json.Value) -> Option<str> {
