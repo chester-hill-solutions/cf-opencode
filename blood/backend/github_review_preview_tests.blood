@@ -1,0 +1,260 @@
+namespace aboiteau.backend
+
+// Blood regression tests for github_review_preview.blood.
+
+priv fn gppt_out(kind: str, input: str) -> str {
+    let out: [u8; 262144] = [0; 262144]
+    let bytes = std.bytes.of_str(input)
+    let n: i32 = if kind == "constants" { github_review_preview_constants_abi(bytes, mut out) }
+    else if kind == "method" { github_review_preview_method_gate_abi(bytes, mut out) }
+    else if kind == "input" { github_review_preview_input_plan_abi(bytes, mut out) }
+    else if kind == "binding" { github_review_preview_binding_plan_abi(bytes, mut out) }
+    else if kind == "result" { github_review_preview_result_plan_abi(bytes, mut out) }
+    else if kind == "sourceError" { github_review_preview_source_error_reply_abi(bytes, mut out) }
+    else { return "UNKNOWN" }
+    if n < 0 { return "REFUSED:${n}" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn gppt_reviewer(kind: str, id: str) -> str {
+    "{\"kind\":${ca_str_json(kind)},\"id\":${id}}"
+}
+
+priv fn gppt_input_parts(pull: str, reviewer: str, branch: str, labels: str) -> str {
+    "{\"pullNumber\":${pull},\"reviewer\":${reviewer},\"baseBranch\":${ca_str_json(branch)},\"requiredLabels\":${labels}}"
+}
+
+priv fn gppt_value(input: str) -> str {
+    "{\"value\":${input}}"
+}
+
+priv fn gppt_valid_input() -> str {
+    gppt_input_parts("42", gppt_reviewer("user", "7"), "main", "[\"  ready  \",\"release\"]")
+}
+
+priv fn gppt_snapshot(
+    repository: str, repository_id: str, base_branch: str, draft: str, state: str,
+    labels: str, users: str, teams: str,
+) -> str {
+    "{\"repository\":${ca_str_json(repository)},\"repositoryID\":${repository_id},\"pullNumber\":42,\"baseSHA\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"headSHA\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseBranch\":${ca_str_json(base_branch)},\"draft\":${draft},\"state\":${ca_str_json(state)},\"labels\":${labels},\"requestedUsers\":${users},\"requestedTeams\":${teams}}"
+}
+
+priv fn gppt_open_snapshot(labels: str, users: str, teams: str) -> str {
+    gppt_snapshot("acme/widget", "123", "main", "false", "open", labels, users, teams)
+}
+
+priv fn gppt_result(input: str, snapshot: str, binding_id: str, current_binding: str) -> str {
+    "{\"input\":${input},\"repository\":\"acme/widget\",\"snapshot\":${snapshot},\"bindingID\":${ca_str_json(binding_id)},\"currentBinding\":${current_binding}}"
+}
+
+const GPPT_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const GPPT_BINDING: str = "11111111-1111-4111-8111-111111111111"
+const GPPT_BINDING_OTHER: str = "22222222-2222-4222-8222-222222222222"
+const GPPT_LABELS: str = "[\"ready\",\"release\"]"
+
+priv fn gppt_error_reply(status: str, message: str) -> str {
+    "{\"kind\":\"json\",\"status\":${status},\"body\":{\"error\":${ca_str_json(message)}},\"allow\":\"\",\"cacheControl\":\"no-store\"}"
+}
+
+test "github_review_preview constants pin limits, method and exact errors" {
+    let expected = r#"{"method":"POST","maxBodyBytes":4096,"bodyReadTimeoutMs":5000,"noStore":"no-store","methodNotAllowed":"method not allowed","invalidInputError":"Enter a PR number, reviewer or team ID, target branch, and required labels.","missingBindingError":"Select a GitHub repository in a persistent Work conversation.","bindingChangedError":"The Work repository changed. Refresh it before previewing again.","sourceError":"The pull request could not be verified with the connected GitHub access."}"#
+    assert gppt_out("constants", "{}") == expected
+    assert gppt_out("constants", "{") == expected
+    assert gppt_out("constants", "null") == expected
+
+    assert gppt_out("method", r#"{"method":"POST"}"#) == r#"{"action":"proceed"}"#
+    let method_405 = r#"{"action":"respond","reply":{"kind":"text","status":405,"body":"method not allowed","allow":"POST","cacheControl":""}}"#
+    assert gppt_out("method", r#"{"method":"GET"}"#) == method_405
+    assert gppt_out("method", r#"{"method":"post"}"#) == method_405
+    assert gppt_out("method", r#"{"method":""}"#) == method_405
+    assert gppt_out("method", "{}") == "REFUSED:-2"
+    assert gppt_out("method", "{") == "REFUSED:-2"
+    assert gppt_out("method", "[]") == "REFUSED:-2"
+}
+
+test "github_review_preview input plan validates and trims like the strict Zod schema" {
+    let proceed = r#"{"action":"proceed","input":{"pullNumber":42,"reviewer":{"kind":"user","id":7},"baseBranch":"main","requiredLabels":["ready","release"]}}"#
+    assert gppt_out("input", gppt_value(gppt_valid_input())) == proceed
+    let max_input = gppt_input_parts("9007199254740991", gppt_reviewer("team", "9007199254740991"), "release/v1.2-é😀", "[]")
+    assert gppt_out("input", gppt_value(max_input)) ==
+        r#"{"action":"proceed","input":{"pullNumber":9007199254740991,"reviewer":{"kind":"team","id":9007199254740991},"baseBranch":"release/v1.2-é😀","requiredLabels":[]}}"#
+
+    let fail = "{\"action\":\"respond\",\"reply\":${gppt_error_reply("400", "Enter a PR number, reviewer or team ID, target branch, and required labels.")}}"
+    let user = gppt_reviewer("user", "7")
+    let bad_inputs = [
+        gppt_input_parts("0", user, "main", "[]"),
+        gppt_input_parts("-1", user, "main", "[]"),
+        gppt_input_parts("1.5", user, "main", "[]"),
+        gppt_input_parts("9007199254740992", user, "main", "[]"),
+        gppt_input_parts("\"42\"", user, "main", "[]"),
+        gppt_input_parts("42", gppt_reviewer("user", "0"), "main", "[]"),
+        gppt_input_parts("42", gppt_reviewer("user", "-1"), "main", "[]"),
+        gppt_input_parts("42", gppt_reviewer("user", "1.5"), "main", "[]"),
+        gppt_input_parts("42", gppt_reviewer("user", "9007199254740992"), "main", "[]"),
+        gppt_input_parts("42", gppt_reviewer("org", "7"), "main", "[]"),
+        gppt_input_parts("42", r#"{"kind":"user","id":7,"x":1}"#, "main", "[]"),
+        gppt_input_parts("42", r#"{"kind":"user"}"#, "main", "[]"),
+        gppt_input_parts("42", user, "", "[]"),
+        gppt_input_parts("42", user, "a b", "[]"),
+        gppt_input_parts("42", user, "a\u{00a0}b", "[]"),
+        gppt_input_parts("42", user, "a\u{1680}b", "[]"),
+        gppt_input_parts("42", user, "a\u{2000}b", "[]"),
+        gppt_input_parts("42", user, "a\u{feff}b", "[]"),
+        gppt_input_parts("42", user, "a\u{0001}b", "[]"),
+        gppt_input_parts("42", user, "a\u{007f}b", "[]"),
+        gppt_input_parts("42", user, "a\u{0085}b", "[]"),
+        gppt_input_parts("42", user, "main", "[\"   \"]"),
+        gppt_input_parts("42", user, "main", "[1]"),
+        gppt_input_parts("42", user, "main", "\"a\""),
+        gppt_input_parts("42", user, "main", "[\"  ${"x".repeat(51)}  \"]"),
+    ]
+    for bad in bad_inputs {
+        assert gppt_out("input", gppt_value(bad)) == fail
+    }
+    let extras = "{\"pullNumber\":42,\"reviewer\":${user},\"baseBranch\":\"main\",\"requiredLabels\":[],\"extra\":1}"
+    assert gppt_out("input", gppt_value(extras)) == fail
+    let missing = "{\"pullNumber\":42,\"reviewer\":${user},\"baseBranch\":\"main\"}"
+    assert gppt_out("input", gppt_value(missing)) == fail
+    assert gppt_out("input", r#"{"value":null}"#) == fail
+    assert gppt_out("input", "{}") == fail
+    assert gppt_out("input", r#"{"value":1}"#) == fail
+    assert gppt_out("input", r#"{"value":[]}"#) == fail
+    assert gppt_out("input", "{") == "REFUSED:-2"
+    assert gppt_out("input", "[]") == "REFUSED:-2"
+
+    // Zod trims before min/max; Unicode code point lengths decide branch and label bounds.
+    let long_padded = "[\"  ${"x".repeat(50)}  \"]"
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", long_padded))).contains(r#""requiredLabels":["#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "${"a".repeat(200)}", "[]"))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "${"a".repeat(201)}", "[]"))) == fail
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "${"😀".repeat(100)}", "[]"))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "${"😀".repeat(200)}", "[]"))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "${"😀".repeat(201)}", "[]"))) == fail
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", "[\"${"😀".repeat(50)}\"]"))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", "[\"${"😀".repeat(51)}\"]"))) == fail
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", "[\"${"e\u{0301}".repeat(25)}\"]"))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", "[\"${"e\u{0301}".repeat(26)}\"]"))) == fail
+    let label_item = "\"a\","
+    let labels20 = "[${label_item.repeat(19)}\"a\"]"
+    let labels21 = "[${label_item.repeat(20)}\"a\"]"
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", labels20))).contains(r#""action":"proceed""#)
+    assert gppt_out("input", gppt_value(gppt_input_parts("42", user, "main", labels21))) == fail
+    let tiny: [u8; 8] = [0; 8]
+    assert github_review_preview_input_plan_abi(std.bytes.of_str(gppt_value(gppt_valid_input())), mut tiny) == -1
+}
+
+test "github_review_preview binding plan extracts repositories and preserves error precedence" {
+    let missing = "{\"action\":\"respond\",\"reply\":${gppt_error_reply("409", "Select a GitHub repository in a persistent Work conversation.")}}"
+    assert gppt_out("binding", r#"{"binding":null}"#) == missing
+    assert gppt_out("binding", "{}") == missing
+    assert gppt_out("binding", r#"{"binding":""}"#) == missing
+    assert gppt_out("binding", r#"{"binding":0}"#) == missing
+    assert gppt_out("binding", r#"{"binding":false}"#) == missing
+
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/acme/widget"}}"#) ==
+        r#"{"action":"proceed","repository":"acme/widget","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://GitHub.com/Acme/Widget/?x=1#y"}}"#) ==
+        r#"{"action":"proceed","repository":"Acme/Widget/","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com"}}"#) ==
+        r#"{"action":"proceed","repository":"","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/o/r?x"}}"#) ==
+        r#"{"action":"proceed","repository":"o/r","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"http://github.com/o/r"}}"#) ==
+        r#"{"action":"proceed","repository":"o/r","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/../b"}}"#) ==
+        r#"{"action":"proceed","repository":"b","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/b/.."}}"#) ==
+        r#"{"action":"proceed","repository":"a/","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/%2e%2e/b"}}"#) ==
+        r#"{"action":"proceed","repository":"b","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/%2E./b"}}"#) ==
+        r#"{"action":"proceed","repository":"b","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a/./b"}}"#) ==
+        r#"{"action":"proceed","repository":"a/b","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/a\\b/c"}}"#) ==
+        r#"{"action":"proceed","repository":"a/b/c","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/o/r//"}}"#) ==
+        r#"{"action":"proceed","repository":"o/r//","bindingID":null}"#
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/.."}}"#) ==
+        r#"{"action":"proceed","repository":"","bindingID":null}"#
+
+    assert gppt_out("binding", r#"{"binding":{"repository":"https://github.com/acme/widget","bindingID":"${GPPT_BINDING}"}}"#) ==
+        r#"{"action":"proceed","repository":"acme/widget","bindingID":"${GPPT_BINDING}"}"#
+
+    let invalid = r#"{"action":"throw","error":"Invalid URL"}"#
+    for bad in [
+        r#"{"binding":"nope"}"#,
+        r#"{"binding":123}"#,
+        r#"{"binding":[]}"#,
+        r#"{"binding":{}}"#,
+        r#"{"binding":{"repository":null}}"#,
+        r#"{"binding":{"repository":123}}"#,
+        r#"{"binding":{"repository":""}}"#,
+        r#"{"binding":{"repository":"not a url"}}"#,
+        r#"{"binding":{"repository":"github.com/o/r"}}"#,
+        r#"{"binding":{"repository":"https://"}}"#,
+    ] {
+        assert gppt_out("binding", bad) == invalid
+    }
+    assert gppt_out("binding", "{") == "REFUSED:-2"
+}
+
+test "github_review_preview result plan matches trigger state and orders response fields" {
+    let input = gppt_valid_input()
+    let snapshot = gppt_open_snapshot(GPPT_LABELS, "[7]", "[9]")
+    let matched = "{\"kind\":\"json\",\"status\":200,\"body\":{\"repository\":\"acme/widget\",\"pullNumber\":42,\"headSHA\":\"${GPPT_SHA}\",\"matched\":true,\"reason\":\"matched\"},\"allow\":\"\",\"cacheControl\":\"no-store\"}"
+    let current = "{\"bindingID\":${ca_str_json(GPPT_BINDING)}}"
+    assert gppt_out("result", gppt_result(input, snapshot, GPPT_BINDING, current)) == matched
+    // Snapshot repository is case-insensitive in the shared trigger matcher.
+    let upper_snapshot = gppt_snapshot("ACME/Widget", "123", "main", "false", "open", GPPT_LABELS, "[7]", "[]")
+    assert gppt_out("result", gppt_result(input, upper_snapshot, GPPT_BINDING, current)) == matched
+    // Team reviewer checks requestedTeams only.
+    let team_input = gppt_input_parts("42", gppt_reviewer("team", "9"), "main", GPPT_LABELS)
+    assert gppt_out("result", gppt_result(team_input, gppt_open_snapshot(GPPT_LABELS, "[9]", "[9]"), GPPT_BINDING, current)) == matched
+    assert gppt_out("result", gppt_result(team_input, gppt_open_snapshot(GPPT_LABELS, "[9]", "[]"), GPPT_BINDING, current)).contains(r#""reason":"wrong-reviewer""#)
+
+    let changed = gppt_error_reply("409", "The Work repository changed. Refresh it before previewing again.")
+    let other = "{\"bindingID\":${ca_str_json(GPPT_BINDING_OTHER)}}"
+    assert gppt_out("result", gppt_result(input, snapshot, GPPT_BINDING, other)) == changed
+    assert gppt_out("result", gppt_result(input, snapshot, GPPT_BINDING, "null")) == changed
+    let no_binding = "{\"input\":${input},\"repository\":\"acme/widget\",\"snapshot\":${snapshot},\"bindingID\":null,\"currentBinding\":null}"
+    assert gppt_out("result", no_binding) == matched
+
+    // Trigger precedence: repository, reviewer, base branch, draft, closed, labels.
+    let wrong_repo = gppt_snapshot("acme/other", "123", "main", "false", "open", GPPT_LABELS, "[7]", "[]")
+    assert gppt_out("result", gppt_result(input, wrong_repo, GPPT_BINDING, current)).contains(r#""matched":false,"reason":"wrong-repository""#)
+    let wrong_reviewer = gppt_open_snapshot(GPPT_LABELS, "[]", "[7]")
+    assert gppt_out("result", gppt_result(input, wrong_reviewer, GPPT_BINDING, current)).contains(r#""reason":"wrong-reviewer""#)
+    let wrong_branch = gppt_snapshot("acme/widget", "123", "release", "false", "open", GPPT_LABELS, "[7]", "[]")
+    assert gppt_out("result", gppt_result(input, wrong_branch, GPPT_BINDING, current)).contains(r#""reason":"wrong-base-branch""#)
+    let draft = gppt_snapshot("acme/widget", "123", "main", "true", "closed", "[]", "[7]", "[]")
+    assert gppt_out("result", gppt_result(input, draft, GPPT_BINDING, current)).contains(r#""reason":"draft""#)
+    let closed = gppt_snapshot("acme/widget", "123", "main", "false", "closed", "[]", "[7]", "[]")
+    assert gppt_out("result", gppt_result(input, closed, GPPT_BINDING, current)).contains(r#""reason":"closed""#)
+
+    let missing_one = gppt_open_snapshot("[\"ready\"]", "[7]", "[]")
+    let missing_reply = "{\"kind\":\"json\",\"status\":200,\"body\":{\"repository\":\"acme/widget\",\"pullNumber\":42,\"headSHA\":\"${GPPT_SHA}\",\"matched\":false,\"reason\":\"missing-labels\",\"missingLabels\":[\"release\"]},\"allow\":\"\",\"cacheControl\":\"no-store\"}"
+    assert gppt_out("result", gppt_result(input, missing_one, GPPT_BINDING, current)) == missing_reply
+    let missing_both = gppt_open_snapshot("[]", "[7]", "[]")
+    let both_reply = "{\"kind\":\"json\",\"status\":200,\"body\":{\"repository\":\"acme/widget\",\"pullNumber\":42,\"headSHA\":\"${GPPT_SHA}\",\"matched\":false,\"reason\":\"missing-labels\",\"missingLabels\":[\"ready\",\"release\"]},\"allow\":\"\",\"cacheControl\":\"no-store\"}"
+    assert gppt_out("result", gppt_result(input, missing_both, GPPT_BINDING, current)) == both_reply
+
+    let bad_pull = gppt_input_parts("0", gppt_reviewer("user", "7"), "main", GPPT_LABELS)
+    for bad in [
+        "{}", "[]",
+        gppt_result(input, snapshot, GPPT_BINDING, "1"),
+        gppt_result(bad_pull, snapshot, GPPT_BINDING, current),
+        "{\"input\":${input},\"repository\":\"acme/widget\",\"snapshot\":null,\"bindingID\":\"${GPPT_BINDING}\",\"currentBinding\":${current}}",
+    ] {
+        assert gppt_out("result", bad) == "REFUSED:-2"
+    }
+    assert gppt_out("result", "{") == "REFUSED:-2"
+}
+
+test "github_review_preview source error reply is exact and ignores input" {
+    let expected = "{\"kind\":\"json\",\"status\":503,\"body\":{\"error\":\"The pull request could not be verified with the connected GitHub access.\"},\"allow\":\"\",\"cacheControl\":\"no-store\"}"
+    assert gppt_out("sourceError", "{}") == expected
+    assert gppt_out("sourceError", "{") == expected
+    let small: [u8; 8] = [0; 8]
+    assert github_review_preview_source_error_reply_abi(std.bytes.of_str("{}"), mut small) == -1
+}

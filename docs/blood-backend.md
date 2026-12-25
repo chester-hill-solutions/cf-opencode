@@ -3677,3 +3677,74 @@ new debt; DRY 43/355 at 40 tokens and 29/262 at 50 tokens; telemetry; file size
 4 existing no growth) and `bun run check:config` exited 0; `bun run build:ui &&
 bun run check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was
 left to parent integration.
+
+### Wave added on 2026-12-25 (GitHub review preview decisions)
+
+A 77-scenario differential run compared the archived `git archive HEAD`
+`src/github-review-preview.ts` (imports rewritten to this checkout's modules)
+with the Blood-backed wrapper in the same Bun process using mocked binding and
+token callbacks, global fetch snapshot fixtures, and fresh request bodies.
+Status, response text, allow/cache-control/content-type headers, call order
+(binding/token/fetch), thrown error names/messages, method-gate/body-size/UTF-8/
+JSON edge cases, strict-schema field/reviewer/pull/branch/label limits
+(including Unicode code point and trim boundaries), binding/repository URL
+normalization (query, fragment, backslash, dot and percent-encoded dot
+segments), repository-change precedence, reviewer-request selection, trigger
+match reasons/missing-label order and 503/409/405/400/200 replies matched
+exactly (0 diffs). The differential found two exactness issues, both fixed
+before the final run: Zod v4 string min/max checks count Unicode code points
+rather than UTF-16 code units for base-branch and label bounds, and missing or
+null binding IDs compare equal on both binding reads rather than refusing the
+result plan. JS falsy bindings map to the missing-binding 409 before repository
+validation.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `githubReviewPreviewConstants` | 2.510 us | `githubReviewPreviewMethodGate` (proceed) | 0.743 us |
+| `githubReviewPreviewMethodGate` (405) | 1.856 us | `githubReviewPreviewInputPlan` (valid) | 4.225 us |
+| `githubReviewPreviewInputPlan` (invalid) | 2.349 us | `githubReviewPreviewBindingPlan` (valid) | 2.090 us |
+| `githubReviewPreviewBindingPlan` (missing) | 2.260 us | `githubReviewPreviewResultPlan` (matched) | 6.637 us |
+| `githubReviewPreviewResultPlan` (missing labels) | 6.365 us | `githubReviewPreviewSourceErrorReply` | 1.609 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7
+rounds, mocked fetch returning a fresh 200 JSON snapshot):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `githubReviewPreview` (405) | 0.779 us | 2.943 us | 3.78x |
+| `githubReviewPreview` (400) | 6.495 us | 10.426 us | 1.61x |
+| `githubReviewPreview` (409) | 7.791 us | 14.862 us | 1.91x |
+| `githubReviewPreview` (200) | 87.234 us | 96.286 us | 1.10x |
+
+Method/input/binding/repository/identity validation, strict-schema normalization
+with trimmed labels, binding truthiness and URL pathname/dot-segment extraction,
+reviewer-request selection, trigger match/reason projection, binding-change
+precedence, response body field order and exact reply/error plans now run in
+`github_review_preview.blood`. TypeScript retains bounded body reading,
+UTF-8 decoding/JSON.parse, binding/token callbacks, snapshot GitHub network I/O,
+Response construction and async orchestration. Reused instead of duplicating:
+`abi.blood` JSON/UTF/JS-trim/truthiness helpers, `conversation_admissions.blood`
+ordered-object helpers, `agent_policy.blood` Cc control detection,
+`agent_tools.blood` `new URL(url).pathname.slice(1)` extraction,
+`github_review_report.blood` reviewer-request selection and
+`github_review_trigger.blood` `match_review_state`. The module adds no top-level
+wasm initialization.
+
+Verification for this wave: `bun run build:blood` produced 17,516,496 bytes
+(sha256 `944bb4c9eda8f2af6fa8e1d586548d3e90ad173b998779725b7b4e607d27a5c6`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,392 tests (5 new in
+`github_review_preview_tests.blood`); targeted `bun test` for the eight GitHub
+review/automation suites passed 70 tests / 8 files; targeted worker suite
+`bunx vitest run test/github-review-preview.test.ts` passed 3 tests;
+`bun test tests` passed 1,426 tests / 189 files; `bun run typecheck`,
+`bun run check:quality` (tenancy 515 files / 17 allowlisted legacy sites / 0
+violations; lint ratchet 1,322 files / 741 existing identities, no new debt;
+strict types 165 existing diagnostics, no new debt; DRY 43/355 at 40 tokens and
+29/262 at 50 tokens; telemetry; file size 4 existing no growth) and
+`bun run check:config` exited 0; `bun run build:ui && bun run
+check:client-bundle` exited 0 (`7 assets`); `bun run test:workers` was left to
+parent integration.
