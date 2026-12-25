@@ -1,0 +1,947 @@
+namespace aboiteau.backend
+
+// Pure work-run transfer route policy from src/work-run-transfer-route.ts.
+//
+// Route/path segmentation, UUID/query/method/configured precedence, recipient
+// vs operator auth gating, recipient branch/hash selection, claim body gating,
+// request-validation error selection, source response status/verification and
+// snapshot hash gates, offer match/replay/insert/receipt projections, owner
+// equality, result/offer reply payload field ordering and list wrapping live
+// here. Request/Response construction, URL parsing, bounded body reads,
+// conversation DO fetches, WebCrypto recipient hashing and SHA-256, store/
+// D1 persistence, Zod schema validation, clocks (Date.now), random UUIDs,
+// error throwing and async orchestration stay in TypeScript. This module
+// reuses conversation_admissions.blood ordered JSON/field helpers, abi.blood
+// JSON/UTF-16 helpers and control_auth.blood constant_time_equal instead of
+// duplicating them.
+//
+// ABI exports (UTF-8 JSON in/out; malformed JSON or wrong top-level shape
+// returns -2, a too-small output buffer returns -1).
+
+pub const WRTR_PATH: str = "/api/work-run-transfers"
+pub const WRTR_PATH_SLASH: str = "/api/work-run-transfers/"
+pub const WRTR_PREVIEW_PATH: str = "/api/work-run-transfers/preview"
+pub const WRTR_OFFERS_PATH: str = "/api/work-run-transfers/offers"
+pub const WRTR_RESULTS_PATH: str = "/api/work-run-transfers/results"
+pub const WRTR_NO_STORE: str = "private, no-store"
+pub const WRTR_UNAVAILABLE_ERROR: str = "work_result_unavailable"
+pub const WRTR_DISABLED_ERROR: str = "work_transfer_unavailable"
+pub const WRTR_INVALID_SOURCE_ERROR: str = "invalid_transfer_source"
+pub const WRTR_SOURCE_UNAVAILABLE_ERROR: str = "transfer_source_unavailable"
+pub const WRTR_INVALID_OFFER_ERROR: str = "invalid_transfer_offer"
+pub const WRTR_CONFLICT_ERROR: str = "transfer_request_conflict"
+pub const WRTR_SOURCE_CHANGED_ERROR: str = "transfer_source_changed"
+pub const WRTR_INVALID_CLAIM_ERROR: str = "invalid_transfer_claim"
+pub const WRTR_SOURCE_THROW_UNAVAILABLE: str = "Retained Work result is unavailable"
+pub const WRTR_SOURCE_THROW_UNVERIFIED: str = "Retained Work result could not be verified"
+
+@derive(std.Json)
+pub struct WrtrReplyOut {
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrtrActionReplyOut {
+    action: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrtrRoutePlanIn {
+    pathname: str = ""
+    hasQuery: bool = false
+    method: str = ""
+    tenancy: bool = false
+    secret: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrRoutePlanOut {
+    action: str
+    route: str
+    id: str
+    recipient: bool
+    requiredMethod: str
+    status: f64
+    cacheControl: str
+    body: str
+    allow: str
+}
+
+@derive(std.Json)
+pub struct WrtrAuthIn {
+    recipient: bool = false
+    kind: str = ""
+    token: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrRecipientPlanIn {
+    routeKind: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrRecipientPlanOut {
+    branch: str
+    hashRequired: bool
+}
+
+@derive(std.Json)
+pub struct WrtrClaimGateIn {
+    routeKind: str = ""
+    hasBody: bool = false
+    hashPresent: bool = false
+}
+
+@derive(std.Json)
+pub struct WrtrRequestGateIn {
+    routeKind: str = ""
+    valid: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct WrtrSourceStatusIn {
+    status: f64 = 0.0
+    ok: bool = false
+}
+
+@derive(std.Json)
+pub struct WrtrVerifyOut {
+    action: str
+    error: str
+}
+
+@derive(std.Json)
+pub struct WrtrSourceVerifyIn {
+    turnIDMatches: bool = false
+    hashPresent: bool = false
+    expectedHash: str = ""
+    actualHash: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrSnapshotVerifyIn {
+    valid: bool = false
+    hashPresent: bool = false
+    expectedHash: str = ""
+    actualHash: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrPreviewReplyIn {
+    snapshotPresent: bool = false
+    snapshot: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrtrCreateSourceGateIn {
+    snapshotPresent: bool = false
+    snapshotReplySHA256: str = ""
+    expectedReplySHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrOfferReceiptIn {
+    record: std.json.Value = .Null
+    status: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct WrtrOfferReplayIn {
+    record: std.json.Value = .Null
+    input: std.json.Value = .Null
+    recipientSHA256: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrOfferInsertIn {
+    record: std.json.Value = .Null
+    input: std.json.Value = .Null
+    recipientSHA256: str = ""
+    requestedID: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrOfferReplyIn {
+    present: bool = false
+    verified: bool = false
+    id: str = ""
+    expiresAt: f64 = 0.0
+    claimedAt: std.json.Value = .Null
+    source: std.json.Value = .Null
+    reply: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrtrOwnedIn {
+    claimedAtNull: bool = true
+    claimedTenantID: Option<str> = .None
+    claimedUserID: Option<str> = .None
+    recipientTenantID: str = ""
+    recipientUserID: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct WrtrOwnedOut {
+    owned: bool
+}
+
+@derive(Copy, std.Json)
+pub struct WrtrSameOfferOut {
+    same: bool
+}
+
+@derive(std.Json)
+pub struct WrtrResultGateIn {
+    present: bool = false
+    claimedAtNull: bool = true
+    claimedTenantID: Option<str> = .None
+    claimedUserID: Option<str> = .None
+    recipientTenantID: str = ""
+    recipientUserID: str = ""
+}
+
+@derive(std.Json)
+pub struct WrtrResultReplyIn {
+    present: bool = false
+    claimedAtNull: bool = true
+    claimedTenantID: Option<str> = .None
+    claimedUserID: Option<str> = .None
+    recipientTenantID: str = ""
+    recipientUserID: str = ""
+    verified: bool = false
+    id: str = ""
+    claimedAt: std.json.Value = .Null
+    source: std.json.Value = .Null
+    reply: std.json.Value = .Null
+}
+
+@derive(std.Json)
+pub struct WrtrListReplyIn {
+    results: Vec<std.json.Value> = []
+}
+
+struct WrtrRouteMatch {
+    kind: str
+    id: str
+}
+
+// ---------------------------------------------------------------------------
+// Reply and body helpers
+
+priv fn wrtr_reply(status: f64, body: str) -> WrtrReplyOut {
+    WrtrReplyOut {
+        status,
+        cacheControl: WRTR_NO_STORE.clone(),
+        body: body.clone(),
+        allow: "",
+    }
+}
+
+priv fn wrtr_decision_reply(status: f64, body: str) -> WrtrActionReplyOut {
+    WrtrActionReplyOut {
+        action: "reply",
+        status,
+        cacheControl: WRTR_NO_STORE.clone(),
+        body: body.clone(),
+        allow: "",
+    }
+}
+
+priv fn wrtr_decision_proceed() -> WrtrActionReplyOut {
+    WrtrActionReplyOut {
+        action: "proceed",
+        status: 0.0,
+        cacheControl: WRTR_NO_STORE.clone(),
+        body: "",
+        allow: "",
+    }
+}
+
+pub fn wrtr_error_body(message: str) -> str {
+    let body = "{\"error\":"
+    body.push(ca_str_json(message))
+    body.push("}")
+    body
+}
+
+pub fn wrtr_unavailable_reply() -> WrtrReplyOut {
+    wrtr_reply(404.0, wrtr_error_body(WRTR_UNAVAILABLE_ERROR))
+}
+
+pub fn wrtr_disabled_reply() -> WrtrReplyOut {
+    wrtr_reply(503.0, wrtr_error_body(WRTR_DISABLED_ERROR))
+}
+
+// ---------------------------------------------------------------------------
+// Route, method, query and configuration precedence
+
+priv fn wrtr_lower_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+pub fn wrtr_route_id_valid(text: str) -> bool {
+    if text.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let c = text.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if c != '-' { return false }
+        } else if i == 14u64 {
+            if c != '4' { return false }
+        } else if i == 19u64 {
+            if !(c == '8' || c == '9' || c == 'a' || c == 'b') { return false }
+        } else if !wrtr_lower_hex(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wrtr_none_route() -> WrtrRouteMatch {
+    WrtrRouteMatch { kind: "", id: "" }
+}
+
+priv fn wrtr_route_for(path: str) -> WrtrRouteMatch {
+    if path == WRTR_PREVIEW_PATH { return WrtrRouteMatch { kind: "preview", id: "" } }
+    if path == WRTR_OFFERS_PATH { return WrtrRouteMatch { kind: "create", id: "" } }
+    if path == WRTR_RESULTS_PATH { return WrtrRouteMatch { kind: "list", id: "" } }
+    let start = WRTR_PATH.len() + 1u64
+    let suffix: str = if path.len() > start { path[start..path.len()].clone() } else { "" }
+    let parts = suffix.split("/")
+    if parts.len() > 3u64 { return wrtr_none_route() }
+    if parts.len() < 2u64 { return wrtr_none_route() }
+    let collection = parts[0].clone()
+    let id = parts[1].clone()
+    if collection.len() == 0u64 || id.len() == 0u64 || !wrtr_route_id_valid(id) {
+        return wrtr_none_route()
+    }
+    if collection == "offers" && parts.len() == 3u64 && parts[2] == "claim" {
+        return WrtrRouteMatch { kind: "claim", id }
+    }
+    if parts.len() != 2u64 { return wrtr_none_route() }
+    if collection == "offers" { return WrtrRouteMatch { kind: "offer", id } }
+    if collection == "results" { return WrtrRouteMatch { kind: "result", id } }
+    wrtr_none_route()
+}
+
+priv fn wrtr_required_method(kind: str) -> str {
+    if kind == "offer" || kind == "result" || kind == "list" { "GET" } else { "POST" }
+}
+
+priv fn wrtr_recipient_kind(kind: str) -> bool {
+    kind != "preview" && kind != "create"
+}
+
+pub fn wrtr_configured(tenancy: bool, secret: str) -> bool {
+    tenancy && secret.len() > 0u64 && utf16_length(secret) >= 32u64
+}
+
+pub fn wrtr_route_plan_value(input: WrtrRoutePlanIn) -> WrtrRoutePlanOut {
+    if !(input.pathname == WRTR_PATH || input.pathname.starts_with(WRTR_PATH_SLASH)) {
+        return WrtrRoutePlanOut {
+            action: "pass",
+            route: "",
+            id: "",
+            recipient: false,
+            requiredMethod: "",
+            status: 0.0,
+            cacheControl: "",
+            body: "",
+            allow: "",
+        }
+    }
+    let matched = wrtr_route_for(input.pathname)
+    if matched.kind.len() == 0u64 || input.hasQuery {
+        return WrtrRoutePlanOut {
+            action: "reply",
+            route: "",
+            id: "",
+            recipient: false,
+            requiredMethod: "",
+            status: 404.0,
+            cacheControl: WRTR_NO_STORE.clone(),
+            body: wrtr_error_body(WRTR_UNAVAILABLE_ERROR),
+            allow: "",
+        }
+    }
+    let required = wrtr_required_method(matched.kind)
+    let recipient = wrtr_recipient_kind(matched.kind)
+    if input.method != required {
+        return WrtrRoutePlanOut {
+            action: "method_not_allowed",
+            route: matched.kind.clone(),
+            id: matched.id.clone(),
+            recipient,
+            requiredMethod: required.clone(),
+            status: 405.0,
+            cacheControl: WRTR_NO_STORE.clone(),
+            body: "",
+            allow: required,
+        }
+    }
+    if !wrtr_configured(input.tenancy, input.secret) {
+        return WrtrRoutePlanOut {
+            action: "reply",
+            route: matched.kind.clone(),
+            id: matched.id.clone(),
+            recipient,
+            requiredMethod: required,
+            status: 503.0,
+            cacheControl: WRTR_NO_STORE.clone(),
+            body: wrtr_error_body(WRTR_DISABLED_ERROR),
+            allow: "",
+        }
+    }
+    WrtrRoutePlanOut {
+        action: "authenticate",
+        route: matched.kind,
+        id: matched.id,
+        recipient,
+        requiredMethod: required,
+        status: 0.0,
+        cacheControl: WRTR_NO_STORE.clone(),
+        body: "",
+        allow: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authorization, recipient route plan and request gates
+
+pub fn wrtr_auth_gate_value(input: WrtrAuthIn) -> WrtrActionReplyOut {
+    if input.recipient {
+        return WrtrActionReplyOut {
+            action: "recipient",
+            status: 0.0,
+            cacheControl: WRTR_NO_STORE.clone(),
+            body: "",
+            allow: "",
+        }
+    }
+    if input.kind == "bearer" && input.token == "api" {
+        return WrtrActionReplyOut {
+            action: "operator",
+            status: 0.0,
+            cacheControl: WRTR_NO_STORE.clone(),
+            body: "",
+            allow: "",
+        }
+    }
+    wrtr_decision_reply(404.0, wrtr_error_body(WRTR_UNAVAILABLE_ERROR))
+}
+
+pub fn wrtr_recipient_plan_value(input: WrtrRecipientPlanIn) -> WrtrRecipientPlanOut {
+    let hash_required = !(input.routeKind == "list" || input.routeKind == "result")
+    WrtrRecipientPlanOut {
+        branch: input.routeKind.clone(),
+        hashRequired: hash_required,
+    }
+}
+
+pub fn wrtr_claim_request_gate_value(input: WrtrClaimGateIn) -> WrtrActionReplyOut {
+    if input.routeKind != "claim" { return wrtr_decision_proceed() }
+    if input.hasBody || !input.hashPresent {
+        return wrtr_decision_reply(400.0, wrtr_error_body(WRTR_INVALID_CLAIM_ERROR))
+    }
+    wrtr_decision_proceed()
+}
+
+pub fn wrtr_request_gate_value(input: WrtrRequestGateIn) -> WrtrActionReplyOut {
+    if input.valid { return wrtr_decision_proceed() }
+    if input.routeKind == "preview" {
+        return wrtr_decision_reply(400.0, wrtr_error_body(WRTR_INVALID_SOURCE_ERROR))
+    }
+    if input.routeKind == "create" {
+        return wrtr_decision_reply(400.0, wrtr_error_body(WRTR_INVALID_OFFER_ERROR))
+    }
+    wrtr_decision_proceed()
+}
+
+// ---------------------------------------------------------------------------
+// Source response classification and verification
+
+pub fn wrtr_source_status_value(input: WrtrSourceStatusIn) -> WrtrVerifyOut {
+    if input.status == 404.0 || input.status == 409.0 {
+        return WrtrVerifyOut { action: "unavailable", error: "" }
+    }
+    if !input.ok {
+        return WrtrVerifyOut { action: "throw", error: WRTR_SOURCE_THROW_UNAVAILABLE.clone() }
+    }
+    WrtrVerifyOut { action: "parse", error: "" }
+}
+
+pub fn wrtr_source_verify_value(input: WrtrSourceVerifyIn) -> WrtrVerifyOut {
+    if !input.turnIDMatches {
+        return WrtrVerifyOut { action: "unverified", error: WRTR_SOURCE_THROW_UNVERIFIED.clone() }
+    }
+    if !input.hashPresent {
+        return WrtrVerifyOut { action: "hash", error: "" }
+    }
+    if input.expectedHash == input.actualHash {
+        return WrtrVerifyOut { action: "verified", error: "" }
+    }
+    WrtrVerifyOut { action: "unverified", error: WRTR_SOURCE_THROW_UNVERIFIED.clone() }
+}
+
+pub fn wrtr_snapshot_verify_value(input: WrtrSnapshotVerifyIn) -> WrtrVerifyOut {
+    if !input.valid {
+        return WrtrVerifyOut { action: "invalid", error: "" }
+    }
+    if !input.hashPresent {
+        return WrtrVerifyOut { action: "hash", error: "" }
+    }
+    if input.expectedHash == input.actualHash {
+        return WrtrVerifyOut { action: "verified", error: "" }
+    }
+    WrtrVerifyOut { action: "mismatch", error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Reply and projection plans
+
+pub fn wrtr_preview_reply_value(input: WrtrPreviewReplyIn) -> WrtrReplyOut {
+    if !input.snapshotPresent {
+        return wrtr_reply(409.0, wrtr_error_body(WRTR_SOURCE_UNAVAILABLE_ERROR))
+    }
+    wrtr_reply(200.0, ca_raw_json(input.snapshot))
+}
+
+pub fn wrtr_create_source_gate_value(input: WrtrCreateSourceGateIn) -> WrtrActionReplyOut {
+    if !input.snapshotPresent || input.snapshotReplySHA256 != input.expectedReplySHA256 {
+        return wrtr_decision_reply(409.0, wrtr_error_body(WRTR_SOURCE_CHANGED_ERROR))
+    }
+    wrtr_decision_proceed()
+}
+
+pub fn wrtr_offer_receipt_value(input: WrtrOfferReceiptIn) -> WrtrReplyOut {
+    let id = match ca_field_string(input.record, "id") { .Some(v) => v, .None => "" }
+    let expires_at = match ca_field_number(input.record, "expiresAt") { .Some(v) => v, .None => 0.0 }
+    let source = match ca_opt_field(input.record, "source") { .Some(v) => v, .None => std.json.Value.Null }
+    let claimed_at = match ca_opt_field(input.record, "claimedAt") { .Some(v) => v, .None => std.json.Value.Null }
+    let body = "{\"offer\":{\"id\":"
+    body.push(ca_str_json(id))
+    body.push(",\"expiresAt\":")
+    body.push(ca_num_json(expires_at))
+    body.push(",\"source\":")
+    body.push(ca_raw_json(source))
+    body.push(",\"claimedAt\":")
+    body.push(ca_raw_json(claimed_at))
+    body.push("},\"claimPath\":")
+    let claim_path = "/workspace/#claim="
+    claim_path.push(id)
+    body.push(ca_str_json(claim_path))
+    body.push("}")
+    wrtr_reply(input.status, body)
+}
+
+priv fn wrtr_same_offer_values(record: std.json.Value, input: std.json.Value, recipient_sha: str) -> bool {
+    let record_conv = match ca_field_string(record, "sourceConversation") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    let input_conv = match ca_field_string(input, "sourceConversation") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    if record_conv != input_conv { return false }
+    let source = match ca_opt_field(record, "source") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    let record_turn = match ca_field_string(source, "turnID") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    let input_turn = match ca_field_string(input, "sourceTurnID") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    if record_turn != input_turn { return false }
+    let record_reply = match ca_field_string(source, "replySHA256") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    let input_reply = match ca_field_string(input, "expectedReplySHA256") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    if record_reply != input_reply { return false }
+    let record_recipient = match ca_field_string(record, "recipientSHA256") {
+        .Some(v) => v,
+        .None => { return false },
+    }
+    constant_time_equal(std.bytes.of_str(record_recipient), std.bytes.of_str(recipient_sha))
+}
+
+pub fn wrtr_same_offer_value(input: WrtrOfferReplayIn) -> WrtrSameOfferOut {
+    WrtrSameOfferOut {
+        same: wrtr_same_offer_values(input.record, input.input, input.recipientSHA256),
+    }
+}
+
+pub fn wrtr_offer_replay_value(input: WrtrOfferReplayIn) -> WrtrReplyOut {
+    if wrtr_same_offer_values(input.record, input.input, input.recipientSHA256) {
+        return wrtr_offer_receipt_value(WrtrOfferReceiptIn {
+            record: input.record.clone(),
+            status: 200.0,
+        })
+    }
+    wrtr_reply(409.0, wrtr_error_body(WRTR_CONFLICT_ERROR))
+}
+
+pub fn wrtr_offer_insert_reply_value(input: WrtrOfferInsertIn) -> WrtrReplyOut {
+    let record_id = ca_field_string(input.record, "id")
+    let matches_requested = match record_id {
+        .Some(v) => v == input.requestedID,
+        .None => false,
+    }
+    if matches_requested {
+        return wrtr_offer_receipt_value(WrtrOfferReceiptIn {
+            record: input.record.clone(),
+            status: 201.0,
+        })
+    }
+    wrtr_offer_replay_value(WrtrOfferReplayIn {
+        record: input.record.clone(),
+        input: input.input.clone(),
+        recipientSHA256: input.recipientSHA256.clone(),
+    })
+}
+
+pub fn wrtr_offer_reply_value(input: WrtrOfferReplyIn) -> WrtrReplyOut {
+    if !input.present || !input.verified {
+        return wrtr_unavailable_reply()
+    }
+    let body = "{\"offer\":{\"id\":"
+    body.push(ca_str_json(input.id))
+    body.push(",\"expiresAt\":")
+    body.push(ca_num_json(input.expiresAt))
+    body.push(",\"claimedAt\":")
+    body.push(ca_raw_json(input.claimedAt))
+    body.push(",\"source\":")
+    body.push(ca_raw_json(input.source))
+    body.push(",\"reply\":")
+    body.push(ca_raw_json(input.reply))
+    body.push("}}")
+    wrtr_reply(200.0, body)
+}
+
+priv fn wrtr_owned_fields(
+    claimed_at_null: bool,
+    claimed_tenant: Option<str>,
+    claimed_user: Option<str>,
+    recipient_tenant: str,
+    recipient_user: str,
+) -> bool {
+    if claimed_at_null { return false }
+    let tenant_ok = match claimed_tenant {
+        .Some(v) => v == recipient_tenant,
+        .None => false,
+    }
+    let user_ok = match claimed_user {
+        .Some(v) => v == recipient_user,
+        .None => false,
+    }
+    tenant_ok && user_ok
+}
+
+pub fn wrtr_owned_value(input: WrtrOwnedIn) -> WrtrOwnedOut {
+    WrtrOwnedOut {
+        owned: wrtr_owned_fields(
+            input.claimedAtNull,
+            input.claimedTenantID,
+            input.claimedUserID,
+            input.recipientTenantID,
+            input.recipientUserID,
+        ),
+    }
+}
+
+priv fn wrtr_result_eligible(input: WrtrResultGateIn) -> bool {
+    input.present && !input.claimedAtNull && wrtr_owned_fields(
+        input.claimedAtNull,
+        input.claimedTenantID,
+        input.claimedUserID,
+        input.recipientTenantID,
+        input.recipientUserID,
+    )
+}
+
+pub fn wrtr_result_gate_value(input: WrtrResultGateIn) -> WrtrActionReplyOut {
+    if !wrtr_result_eligible(input) {
+        return wrtr_decision_reply(404.0, wrtr_error_body(WRTR_UNAVAILABLE_ERROR))
+    }
+    wrtr_decision_proceed()
+}
+
+pub fn wrtr_result_reply_value(input: WrtrResultReplyIn) -> WrtrReplyOut {
+    let eligible = input.present && !input.claimedAtNull && input.verified && wrtr_owned_fields(
+        input.claimedAtNull,
+        input.claimedTenantID,
+        input.claimedUserID,
+        input.recipientTenantID,
+        input.recipientUserID,
+    )
+    if !eligible { return wrtr_unavailable_reply() }
+    let body = "{\"result\":{\"id\":"
+    body.push(ca_str_json(input.id))
+    body.push(",\"claimedAt\":")
+    body.push(ca_raw_json(input.claimedAt))
+    body.push(",\"source\":")
+    body.push(ca_raw_json(input.source))
+    body.push(",\"reply\":")
+    body.push(ca_raw_json(input.reply))
+    body.push("}}")
+    wrtr_reply(200.0, body)
+}
+
+pub fn wrtr_list_reply_value(input: WrtrListReplyIn) -> WrtrReplyOut {
+    let body = "{\"results\":["
+    let index: u64 = 0
+    for item in input.results {
+        if index > 0u64 { body.push(",") }
+        body.push(ca_raw_json(item))
+        index += 1u64
+    }
+    body.push("]}")
+    wrtr_reply(200.0, body)
+}
+
+// ---------------------------------------------------------------------------
+// ABI wrappers
+
+pub fn wrtr_route_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrRoutePlanIn = try { std.json.decode_bytes<WrtrRoutePlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrRoutePlanOut>(wrtr_route_plan_value(parsed)), mut out)
+}
+
+pub fn wrtr_auth_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrAuthIn = try { std.json.decode_bytes<WrtrAuthIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrActionReplyOut>(wrtr_auth_gate_value(parsed)), mut out)
+}
+
+pub fn wrtr_recipient_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrRecipientPlanIn = try { std.json.decode_bytes<WrtrRecipientPlanIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrRecipientPlanOut>(wrtr_recipient_plan_value(parsed)), mut out)
+}
+
+pub fn wrtr_claim_request_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrClaimGateIn = try { std.json.decode_bytes<WrtrClaimGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrActionReplyOut>(wrtr_claim_request_gate_value(parsed)), mut out)
+}
+
+pub fn wrtr_request_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrRequestGateIn = try { std.json.decode_bytes<WrtrRequestGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrActionReplyOut>(wrtr_request_gate_value(parsed)), mut out)
+}
+
+pub fn wrtr_source_status_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrSourceStatusIn = try { std.json.decode_bytes<WrtrSourceStatusIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrVerifyOut>(wrtr_source_status_value(parsed)), mut out)
+}
+
+pub fn wrtr_source_verify_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrSourceVerifyIn = try { std.json.decode_bytes<WrtrSourceVerifyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrVerifyOut>(wrtr_source_verify_value(parsed)), mut out)
+}
+
+pub fn wrtr_snapshot_verify_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrSnapshotVerifyIn = try { std.json.decode_bytes<WrtrSnapshotVerifyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrVerifyOut>(wrtr_snapshot_verify_value(parsed)), mut out)
+}
+
+pub fn wrtr_unavailable_reply_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_unavailable_reply()), mut out)
+}
+
+pub fn wrtr_disabled_reply_abi(mut out: [u8]) -> i32 {
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_disabled_reply()), mut out)
+}
+
+pub fn wrtr_preview_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrPreviewReplyIn = try { std.json.decode_bytes<WrtrPreviewReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_preview_reply_value(parsed)), mut out)
+}
+
+pub fn wrtr_create_source_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrCreateSourceGateIn = try { std.json.decode_bytes<WrtrCreateSourceGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrActionReplyOut>(wrtr_create_source_gate_value(parsed)), mut out)
+}
+
+pub fn wrtr_offer_receipt_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOfferReceiptIn = try { std.json.decode_bytes<WrtrOfferReceiptIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_offer_receipt_value(parsed)), mut out)
+}
+
+pub fn wrtr_same_offer_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOfferReplayIn = try { std.json.decode_bytes<WrtrOfferReplayIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrSameOfferOut>(wrtr_same_offer_value(parsed)), mut out)
+}
+
+pub fn wrtr_offer_replay_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOfferReplayIn = try { std.json.decode_bytes<WrtrOfferReplayIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_offer_replay_value(parsed)), mut out)
+}
+
+pub fn wrtr_offer_insert_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOfferInsertIn = try { std.json.decode_bytes<WrtrOfferInsertIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_offer_insert_reply_value(parsed)), mut out)
+}
+
+pub fn wrtr_offer_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOfferReplyIn = try { std.json.decode_bytes<WrtrOfferReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_offer_reply_value(parsed)), mut out)
+}
+
+pub fn wrtr_owned_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrOwnedIn = try { std.json.decode_bytes<WrtrOwnedIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrOwnedOut>(wrtr_owned_value(parsed)), mut out)
+}
+
+pub fn wrtr_result_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrResultGateIn = try { std.json.decode_bytes<WrtrResultGateIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrActionReplyOut>(wrtr_result_gate_value(parsed)), mut out)
+}
+
+pub fn wrtr_result_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrResultReplyIn = try { std.json.decode_bytes<WrtrResultReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_result_reply_value(parsed)), mut out)
+}
+
+pub fn wrtr_list_reply_abi(input: [u8], mut out: [u8]) -> i32 {
+    match read_json(input) { .Some(_) => {}, .None => { return -2 } }
+    let parsed: WrtrListReplyIn = try { std.json.decode_bytes<WrtrListReplyIn>(input)? } catch { std.json.Bad { .. } => { return -2 } }
+    write_text(std.json.encode<WrtrReplyOut>(wrtr_list_reply_value(parsed)), mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Exported ABI wrappers
+
+@export("work_run_transfer_route_plan")
+pub fn wasm_work_run_transfer_route_plan(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_route_plan_abi(input, mut out)
+}
+
+@export("work_run_transfer_auth_gate")
+pub fn wasm_work_run_transfer_auth_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_auth_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_recipient_plan")
+pub fn wasm_work_run_transfer_recipient_plan(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_recipient_plan_abi(input, mut out)
+}
+
+@export("work_run_transfer_claim_request_gate")
+pub fn wasm_work_run_transfer_claim_request_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_claim_request_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_request_gate")
+pub fn wasm_work_run_transfer_request_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_request_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_source_status")
+pub fn wasm_work_run_transfer_source_status(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_source_status_abi(input, mut out)
+}
+
+@export("work_run_transfer_source_verify")
+pub fn wasm_work_run_transfer_source_verify(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_source_verify_abi(input, mut out)
+}
+
+@export("work_run_transfer_snapshot_verify")
+pub fn wasm_work_run_transfer_snapshot_verify(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_snapshot_verify_abi(input, mut out)
+}
+
+@export("work_run_transfer_unavailable_reply")
+pub fn wasm_work_run_transfer_unavailable_reply(mut out: [u8]) -> i32 {
+    wrtr_unavailable_reply_abi(mut out)
+}
+
+@export("work_run_transfer_disabled_reply")
+pub fn wasm_work_run_transfer_disabled_reply(mut out: [u8]) -> i32 {
+    wrtr_disabled_reply_abi(mut out)
+}
+
+@export("work_run_transfer_preview_reply")
+pub fn wasm_work_run_transfer_preview_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_preview_reply_abi(input, mut out)
+}
+
+@export("work_run_transfer_create_source_gate")
+pub fn wasm_work_run_transfer_create_source_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_create_source_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_offer_receipt")
+pub fn wasm_work_run_transfer_offer_receipt(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_offer_receipt_abi(input, mut out)
+}
+
+@export("work_run_transfer_same_offer")
+pub fn wasm_work_run_transfer_same_offer(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_same_offer_abi(input, mut out)
+}
+
+@export("work_run_transfer_offer_replay")
+pub fn wasm_work_run_transfer_offer_replay(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_offer_replay_abi(input, mut out)
+}
+
+@export("work_run_transfer_offer_insert_reply")
+pub fn wasm_work_run_transfer_offer_insert_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_offer_insert_reply_abi(input, mut out)
+}
+
+@export("work_run_transfer_offer_reply")
+pub fn wasm_work_run_transfer_offer_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_offer_reply_abi(input, mut out)
+}
+
+@export("work_run_transfer_owned")
+pub fn wasm_work_run_transfer_owned(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_owned_abi(input, mut out)
+}
+
+@export("work_run_transfer_result_gate")
+pub fn wasm_work_run_transfer_result_gate(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_result_gate_abi(input, mut out)
+}
+
+@export("work_run_transfer_result_reply")
+pub fn wasm_work_run_transfer_result_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_result_reply_abi(input, mut out)
+}
+
+@export("work_run_transfer_list_reply")
+pub fn wasm_work_run_transfer_list_reply(input: [u8], mut out: [u8]) -> i32 {
+    wrtr_list_reply_abi(input, mut out)
+}
