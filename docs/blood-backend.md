@@ -47,6 +47,7 @@ messages) live in `blood/backend/`.
 | `src/blood/api-source-checkpoint.ts` | Source-checkpoint path/route/request plans, matching-source/status projections, capture/download/verification gates, failure classification and download error/header decision methods |
 | `src/blood/api-workspace-source-checkpoint.ts` | Source-recovery constants/label tables, restore-failure record parse/build/detail/display, restore-result proof validation, short-commit and checkpoint-failure display decision methods |
 | `src/blood/api-workspace-preflight.ts` | Workspace-preflight validation envelope and report projection method |
+| `src/blood/api-turn-native-check.ts` | Turn-native-check identity/owner/command gates, observation/publication/start result projections and wait decisions |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
@@ -62,6 +63,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-workspace-source-checkpoint.ts` | Wasm export signatures for source-recovery and checkpoint-display decision methods |
 | `src/blood/wasm-workspace-repository-route.ts` | Wasm export signatures for workspace repository-route decision methods |
 | `src/blood/wasm-workspace-preflight.ts` | Wasm export signature for workspace-preflight validation and projection |
+| `src/blood/wasm-turn-native-check.ts` | Wasm export signatures for turn-native-check decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
@@ -237,6 +239,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/native-writer-proof-store.ts` | `native_writer_proof.blood` | request-scoped proof reference shape, schema/request/digest/byte-size/chunk-count validation | chunked storage I/O, serialization, SHA-256, base64 codec and UTF-8/JSON decoding |
 | `src/conversation/recovery-actions.ts` | `recovery_actions.blood` | orphan pending/permission-notification projection and recovery action policy | store/runtime/usage/job calls, admission lock, telemetry and `Response` |
 | `src/conversation/missing-session.ts` | `recovery_actions.blood` | missing-session settlement plan, clear operations, public messages and counter/message report | store transitions/patches, runtime stop, lease release, logging and events |
+| `src/conversation/turn-native-check.ts` | `turn_native_check.blood` (reusing `workspace_check.blood` and `abi.blood` helpers) | revision/call identity validation (UUID pattern and UTF-16 1–256 bounds), request-ID identity gate, active-turn owner extraction and session gate, foreign-owner gate, start/receipt command JSON-string equality errors, observation/no-receipt and receipt cleanup/completion/outcome classification, wait gate, publication/start result field order and explicit undefined markers | store/check/dispatcher/host/grant I/O, admission lock, request-ID hashing, `parseWorkspaceRepositoryReceipt`/`parseWorkspaceCheckRequest` error surfaces, error throwing and orchestration |
 | `src/conversation/native-check-grants.ts` | `native_check_grants.blood` | grant scope/path validation, admission identity/state checks, replay/conflict ordering, access scope checks, pin/owner/source/current-authority decisions, revocation decisions and exact error strings | storage reads/transactions, clocks, repository validators, source head I/O and the `OperatorNativeCheckGrantDenied` class |
 | `src/conversation/requests.ts` | `native_check_grants.blood` | `parseNativeCheckGrant` canonical grant parsing, bounded path safety/protected-segment checks, case-insensitive duplicate/prefix conflict rejection and sorted paths | message/Slack request types and grant type surface |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
@@ -379,18 +382,18 @@ generated `blood/backend/aboiteau_backend.wasm` is committed so the normal
 
 Recorded on 2026-12-25 on macOS arm64 (Blood 0.0.22):
 
-- `bun run build:blood` — `built 12447126 bytes -> blood/backend/aboiteau_backend.wasm (sha256 6c8b9f36d9197f56c341b05bd303354cc6423f2320a88ca8a1905e17080cf757)` (exit 0)
-- `bun run test:blood` — `ok listed=0 picked=941 executed=9 passed=941 failed=0 skipped=0 refused=0 cached=932` (exit 0)
+- `bun run build:blood` — `built 12972431 bytes -> blood/backend/aboiteau_backend.wasm (sha256 2a6b272e0c3615b965e269d0659dec330b220cded0d07d5cee4b3e475f39fa52)` (exit 0)
+- `bun run test:blood` — `ok listed=0 picked=974 executed=15 passed=974 failed=0 skipped=0 refused=0 cached=959` (exit 0)
 - `blood check && blood lint` — `ok: check` and `ok: 0 lint findings` (exit 0)
-- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 93.15 s (exit 0)
-- targeted worker suite (`bunx vitest run test/workspace-repository.test.ts`) — 1 file / 18 tests passed in 8.82 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
+- `bun test tests` — `1401 pass, 0 fail, 11967 expect() calls, 184 files` in 92.03 s (exit 0)
+- targeted worker suite (`bunx vitest run test/turn-native-check.test.ts test/native-check-grants.test.ts`) — 2 files / 13 tests passed in 8.26 s (exit 0); full `bun run test:workers` was intentionally left to the parent integration run
 - `bun run typecheck` — exit 0 (both build-probe bundles, all six `tsc -p` projects and `runtime/opencode` typecheck)
-- `bun run check:quality` — exit 0 (tenancy boundaries, lint ratchet no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
+- `bun run check:quality` — exit 0 (tenancy boundaries 403 files/0 violations, lint ratchet 1205 files/772 existing with no new debt, strict types 165 existing diagnostics with no new debt, DRY unchanged at 43/355 at the 40-token threshold and 29/262 at 50 tokens, telemetry, file size)
 - `bun run build:ui && bun run check:client-bundle` — exit 0 (`check:client-bundle passed: 7 assets. No server imports or known credential markers.`)
 - `bun run check:config` — `configs agree (wrangler.jsonc ↔ wrangler.test.jsonc)`
 
-Blood backend totals: 144 domain modules, 245 `.blood` sources, 100 `*_tests.blood` suites,
-1372 `@export` wrappers, 941 Blood tests and 112,808 lines of Blood.
+Blood backend totals: 148 domain modules, 253 `.blood` sources, 104 `*_tests.blood` suites,
+1433 `@export` wrappers, 974 Blood tests and 118,029 lines of Blood.
 
 ## Performance
 ## Performance
@@ -2455,11 +2458,65 @@ candidate is `src/conversation/webhook-settings.ts` (owner/hook validation,
 event/field mapping and saved-hook projection), alongside
 `src/conversation/startup-context.ts` and the remaining conversation
 maintenance/settings-usage routes.
+
+### Wave added on 2026-12-25 (turn-native-check decisions)
+
+A 43-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/turn-native-check.ts` with the Blood-backed wrapper in the
+same Bun process using mocked store/checks/dispatcher/host/grants seams and a
+fixed fixture. Returned results (including exact JSON key order), thrown error
+names/messages, published values, admission lock observations and ordered seam
+calls/traces matched exactly (0 diffs) across invalid/foreign/missing request
+IDs and owners, missing/null/queued/claimed/empty-status executions,
+cleanup/completion/outcome receipt gates, receipt binding mismatch, changed
+grant commands, publication failures and committed/queued/conflict/unknown
+outcomes, wait queued/claimed/no-wait paths, input revision/call validation
+including UTF-16 emoji boundaries, active-owner truthiness/session mismatches,
+missing/malformed repository receipts, start prior-commit/source-head/grant-pin
+mismatch/enqueue status and source-head failure ordering.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 2,000 iterations,
+median of 5 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `turnNativeCheckInputGate` | 1.724 us | `turnNativeCheckRequestIdGate` | 0.688 us |
+| `turnNativeCheckActiveOwner` | 3.885 us | `turnNativeCheckOwnedGate` | 1.549 us |
+| `turnNativeCheckCommandGate` | 1.213 us | `turnNativeCheckObservePlan` (proceed) | 12.805 us |
+| `turnNativeCheckObservePlan` (result) | 2.017 us | `turnNativeCheckPublicationResult` | 2.057 us |
+| `turnNativeCheckStartResult` | 1.694 us | `turnNativeCheckShouldWait` | 0.872 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed; original TS from
+`git archive HEAD`, mocked seams, 500 iterations, median of 5 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `start` (valid) | 41.423 us | 47.133 us | 1.14x |
+| `observe` (published) | 1.041 us | 24.505 us | 23.54x |
+| `wait` (queued then published) | 1.330 us | 31.985 us | 24.04x |
+
+`start` is dominated by the existing SHA-256 request-ID hash, repository and
+request parsing, so the wrapper ratio stays near 1; `observe` and `wait` are
+low-frequency tool paths that cross several small Blood gates/projections over
+mocked seams, staying under 0.032 ms per call. Revision/call identity
+validation, request-ID/owner/foreign-owner/active-owner gates, command pin
+comparison, observation/receipt classification, wait gating and
+publication/start result projections now live in `turn_native_check.blood`;
+`src/conversation/turn-native-check.ts` retains store/check/dispatcher/host/grant
+I/O, admission locking, request-ID event hashing,
+`parseWorkspaceRepositoryReceipt`/`parseWorkspaceCheckRequest` error surfaces,
+error throws and orchestration. Reused instead of duplicating:
+`workspace_check_uuid_text` (`workspace_check.blood`) and
+`utf16_length`/`json_truthy` (`abi.blood`). The next single-file candidate
+is `src/conversation/startup-context.ts`, alongside
+`src/conversation/webhook-settings.ts` and the remaining conversation
+maintenance/settings-usage routes.
+
 ### Startup and footprint
 
-- `blood/backend/aboiteau_backend.wasm` — 11,753,081 bytes
-  (`sha256 26a5b1e1fa1fb5aa03ba44f1c523c6cd6c250030c11929f39747bd462b96467e`),
-  zero-import self-contained cdylib; the collector module adds no top-level
+- `blood/backend/aboiteau_backend.wasm` — 12,972,431 bytes
+  (`sha256 2a6b272e0c3615b965e269d0659dec330b220cded0d07d5cee4b3e475f39fa52`),
+  zero-import self-contained cdylib; the new module adds no top-level
   initialization and loads with the single instance. The committed wasm keeps
   `typecheck`, `test` and deploys working without Blood installed.
 - Workers and the Vite worker test pool import the wasm as a precompiled

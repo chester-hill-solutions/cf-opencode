@@ -1,6 +1,6 @@
+import { backend } from "../blood/backend"
 import { parseWorkspaceCheckRequest } from "../workspace-check"
-import type { WorkspaceCheckIntent, WorkspaceCheckRequest } from "../workspace-check"
-import { CHECK_UUID } from "../workspace-check-dispatch"
+import type { WorkspaceCheckIntent, WorkspaceCheckLocalReceipt, WorkspaceCheckRequest } from "../workspace-check"
 import type { WorkspaceCheckExecution } from "../workspace-check-dispatch"
 import { parseWorkspaceRepositoryReceipt } from "../workspace-repository"
 import type { ConversationStore } from "../state"
@@ -36,6 +36,13 @@ interface Options {
   grants: Pick<OperatorNativeCheckGrants, "command" | "assertPublication">
 }
 
+type NativeCheckObserved =
+  | { requestID: string; inputRevision: string; status: "queued" | "claimed" | "completed" | "unknown" }
+  | { requestID: string; inputRevision: string; status: "finished"; nativeOutcome: WorkspaceCheckLocalReceipt["outcome"] }
+  | { requestID: string; inputRevision: string; status: "published"; publishedRevision: string; nativeOutcome: "passed" }
+  | { requestID: string; inputRevision: string; status: "publication_queued" | "conflict" | "unknown"; candidateRevision: string; nativeOutcome: "passed" }
+type NativeCheckObservePlan = { kind: "result"; result: NativeCheckObserved } | { kind: "proceed" }
+
 /** Only the trusted embedded tool adapter receives this port. */
 export class TurnNativeChecks {
   constructor(private readonly options: Options) {}
@@ -49,46 +56,51 @@ export class TurnNativeChecks {
     const request = await this.requestFor(owner, binding, requestID, argv)
     await this.options.checks.exportForTurn(request, owner, () => this.assertGrantCommand(owner, requestID, binding, argv))
     const execution = await this.options.dispatcher.enqueueExported(request)
-    return { requestID: request.requestID, inputRevision: revisionID, status: execution.status }
+    return backend.turnNativeCheckStartResult<{ requestID: string; inputRevision: string; status: WorkspaceCheckExecution["status"] }>({
+      requestID: request.requestID, inputRevision: revisionID, execution,
+    })
   }
 
-  async observe(requestID: string, sessionID: string) {
+  async observe(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
     return this.options.admission(() => this.observeOwned(requestID, sessionID))
   }
 
-  async wait(requestID: string, sessionID: string) {
+  async wait(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
     const first = await this.observe(requestID, sessionID)
-    if (first.status !== "queued" && first.status !== "claimed") return first
+    if (!backend.turnNativeCheckShouldWait({ result: first })) return first
     await this.options.dispatcher.waitForCompletion(requestID)
     return this.observe(requestID, sessionID)
   }
 
-  private async observeOwned(requestID: string, sessionID: string) {
-    if (!CHECK_UUID.test(requestID)) throw new Error("Invalid native check identity")
+  private async observeOwned(requestID: string, sessionID: string): Promise<NativeCheckObserved> {
+    const identity = backend.turnNativeCheckRequestIdGate({ id: requestID })
+    if (!identity.ok) throw new Error(identity.error)
     const owner = await this.options.checks.turnOwner(requestID)
-    if (!owner || owner.sessionID !== sessionID) throw new Error("Native check belongs to another operation")
-    await this.options.checks.assertTurnOwner(owner)
+    const owned = backend.turnNativeCheckOwnedGate({ owner: owner ?? null, sessionID })
+    if (!owned.ok) throw new Error(owned.error)
+    const active = owner as WorkspaceCheckTurnOwner
+    await this.options.checks.assertTurnOwner(active)
     const execution = await this.options.dispatcher.get(requestID)
-    const receipt = execution?.receipt
-    const job = { requestID, inputRevision: owner.revisionID }
-    if (!execution || !receipt) return { ...job, status: execution?.status ?? "unknown" }
-    return this.observeReceipt(owner, execution, receipt, job)
+    const job = { requestID, inputRevision: active.revisionID }
+    const plan = backend.turnNativeCheckObservePlan<NativeCheckObservePlan>({
+      requestID, inputRevision: active.revisionID, execution: execution ?? null,
+    })
+    if (plan.kind === "result") return plan.result
+    const activeExecution = execution as WorkspaceCheckExecution
+    return this.observeReceipt(active, activeExecution, activeExecution.receipt as NonNullable<WorkspaceCheckExecution["receipt"]>, job)
   }
 
   private validateInput(revisionID: string, call: NativeToolCall): void {
-    if (!CHECK_UUID.test(revisionID)) throw new Error("Invalid workspace revision")
-    const identities = [call.sessionID, call.messageID, call.callID]
-    if (identities.some(id => typeof id !== "string" || !id.length || id.length > 256)) {
-      throw new Error("Native check needs an OpenCode call identity")
-    }
+    const gate = backend.turnNativeCheckInputGate({ revisionID, call })
+    if (!gate.ok) throw new Error(gate.error)
   }
 
   private async activeOwner(revisionID: string, sessionID: string): Promise<{ owner: WorkspaceCheckTurnOwner; binding: WorkspaceCheckIntent["binding"] }> {
     const state = await this.options.store.get()
-    const operationID = state.budgetReservation?.reservationID
-    if (!operationID || !state.turnID || state.sessionID !== sessionID) throw new Error("Native check has no active turn")
+    const decision = backend.turnNativeCheckActiveOwner({ state, sessionID, revisionID })
+    if (!decision.ok) throw new Error(decision.error)
     const binding = parseWorkspaceRepositoryReceipt(state.workspaceRepository)
-    return { owner: { turnID: state.turnID, sessionID, operationID, revisionID }, binding }
+    return { owner: decision.owner, binding }
   }
 
   private async requestIDFor(owner: WorkspaceCheckTurnOwner, call: NativeToolCall): Promise<string> {
@@ -105,19 +117,22 @@ export class TurnNativeChecks {
 
   private async assertGrantCommand(owner: WorkspaceCheckTurnOwner, requestID: string, binding: WorkspaceCheckIntent["binding"], argv: string[]): Promise<void> {
     const allowed = await this.options.grants.command(owner, requestID, binding)
-    if (JSON.stringify(allowed) !== JSON.stringify(argv)) throw new Error("Native check command is not server-pinned")
+    const gate = backend.turnNativeCheckCommandGate({ stage: "start", allowed, argv })
+    if (!gate.ok) throw new Error(gate.error)
   }
 
-  private async observeReceipt(owner: WorkspaceCheckTurnOwner, execution: WorkspaceCheckExecution, receipt: NonNullable<WorkspaceCheckExecution["receipt"]>,
-    job: { requestID: string; inputRevision: string }) {
-    if (!receipt.cleanupConfirmed || !execution.completionSHA256) return { ...job, status: "unknown" }
-    if (receipt.outcome !== "passed") return { ...job, status: "finished", nativeOutcome: receipt.outcome }
+  private async observeReceipt(owner: WorkspaceCheckTurnOwner, execution: WorkspaceCheckExecution,
+    receipt: NonNullable<WorkspaceCheckExecution["receipt"]>, job: { requestID: string; inputRevision: string }): Promise<NativeCheckObserved> {
     await this.options.checks.assertTurnOwner(owner, receipt.binding)
     const argv = await this.options.grants.command(owner, job.requestID, receipt.binding)
-    if (JSON.stringify(argv) !== JSON.stringify(receipt.request.argv)) throw new Error("Native check grant changed")
+    const command = backend.turnNativeCheckCommandGate({ stage: "receipt", allowed: argv, argv: receipt.request.argv })
+    if (!command.ok) throw new Error(command.error)
     await this.options.grants.assertPublication(owner, job.requestID, receipt.binding)
-    const publication = await this.options.host.publish({ ...job, completionSHA256: execution.completionSHA256 })
-    if (publication.status === "committed") return { ...job, status: "published", publishedRevision: publication.revisionID, nativeOutcome: receipt.outcome }
-    return { ...job, status: publication.status, candidateRevision: publication.candidateRevision, nativeOutcome: receipt.outcome }
+    const publication = await this.options.host.publish({
+      ...job, completionSHA256: execution.completionSHA256 as string,
+    })
+    return backend.turnNativeCheckPublicationResult<NativeCheckObserved>({
+      requestID: job.requestID, inputRevision: job.inputRevision, publication, nativeOutcome: receipt.outcome,
+    })
   }
 }

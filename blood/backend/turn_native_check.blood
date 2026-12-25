@@ -1,0 +1,384 @@
+namespace aboiteau.backend
+
+// Pure TurnNativeChecks decisions from src/conversation/turn-native-check.ts.
+//
+// TypeScript keeps store/check/dispatcher/host I/O, admission locking, request-ID
+// hashing, grant authority calls, error throwing and orchestration. This module
+// owns input/owner/identity gates, receipt/observation classification, command
+// pin comparison, wait gating and ordered result projections. UUIDs reuse
+// workspace_check_uuid_text; JavaScript string length uses abi.utf16_length.
+//
+// ABI exports (UTF-8 JSON in, out slice; malformed input -2, small output -1):
+//   turn_native_check_input_gate {revisionID, call}
+//     -> {"ok":true} | {"ok":false,"error":str}
+//   turn_native_check_request_id_gate {id}
+//     -> {"ok":true} | {"ok":false,"error":"Invalid native check identity"}
+//   turn_native_check_active_owner {state, sessionID, revisionID}
+//     -> {"ok":true,"owner":{turnID,sessionID,operationID,revisionID}}
+//     | {"ok":false,"error":"Native check has no active turn"}
+//   turn_native_check_owned_gate {owner, sessionID}
+//     -> {"ok":true} | {"ok":false,"error":"Native check belongs to another operation"}
+//   turn_native_check_command_gate {stage:"start"|"receipt", allowed, argv}
+//     -> {"ok":true}
+//     | {"ok":false,"error":"Native check command is not server-pinned"|"Native check grant changed"}
+//   turn_native_check_observe_plan {requestID, inputRevision, execution}
+//     -> {"kind":"result","result":{requestID,inputRevision,status,...}}
+//     | {"kind":"proceed"}
+//   turn_native_check_publication_result {requestID, inputRevision, publication, nativeOutcome}
+//     -> observed result object with published/candidate fields
+//   turn_native_check_start_result {requestID, inputRevision, execution}
+//     -> {requestID, inputRevision, status}
+//   turn_native_check_should_wait {result} -> bool
+
+const TNC_UNDEFINED_JSON: str = "{\"__aboiteauUndefined__\":true}"
+const TNC_NO_TURN: str = "Native check has no active turn"
+const TNC_FOREIGN_OWNER: str = "Native check belongs to another operation"
+const TNC_INVALID_REVISION: str = "Invalid workspace revision"
+const TNC_INVALID_CALL: str = "Native check needs an OpenCode call identity"
+const TNC_INVALID_IDENTITY: str = "Invalid native check identity"
+const TNC_COMMAND_CHANGED: str = "Native check command is not server-pinned"
+const TNC_GRANT_CHANGED: str = "Native check grant changed"
+
+priv fn tnc_field(document: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !document.is_object() { return .None }
+    json_get(document, key)
+}
+
+priv fn tnc_string(document: std.json.Value, key: str) -> Option<str> {
+    match tnc_field(document, key) {
+        .Some(.Str { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn tnc_ok() -> str {
+    "{\"ok\":true}"
+}
+
+priv fn tnc_error(message: str) -> str {
+    "{\"ok\":false,\"error\":${std.json.encode<str>(message)}}"
+}
+
+priv fn tnc_identity_length_valid(text: str) -> bool {
+    let length = utf16_length(text)
+    length >= 1u64 && length <= 256u64
+}
+
+priv fn tnc_marker_or_value(value: Option<std.json.Value>) -> str {
+    match value {
+        .Some(v) => std.json.encode<std.json.Value>(v),
+        .None => TNC_UNDEFINED_JSON,
+    }
+}
+
+priv fn tnc_object_field_or_marker(document: std.json.Value, key: str) -> str {
+    if !document.is_object() { return TNC_UNDEFINED_JSON }
+    tnc_marker_or_value(tnc_field(document, key))
+}
+
+priv fn tnc_execution_status_json(execution: std.json.Value) -> str {
+    if !execution.is_object() { return "\"unknown\"" }
+    match tnc_field(execution, "status") {
+        .Some(.Null) => "\"unknown\"",
+        .Some(v) => std.json.encode<std.json.Value>(v),
+        .None => "\"unknown\"",
+    }
+}
+
+struct TncJobResultParts {
+    request_id: str
+    input_revision: str
+    status_json: str
+    extra: str
+}
+
+priv fn tnc_job_result_json(parts: TncJobResultParts) -> str {
+    let base = "{\"requestID\":${std.json.encode<str>(parts.request_id)},\"inputRevision\":${std.json.encode<str>(parts.input_revision)},\"status\":${parts.status_json}"
+    if parts.extra.len() == 0 { "${base}}" } else { "${base},${parts.extra}}" }
+}
+
+pub fn turn_native_check_input_gate_value(document: std.json.Value) -> str {
+    let revision = match tnc_string(document, "revisionID") {
+        .Some(value) => value,
+        .None => { return tnc_error(TNC_INVALID_REVISION) }
+    }
+    if !workspace_check_uuid_text(revision) { return tnc_error(TNC_INVALID_REVISION) }
+    let call = match tnc_field(document, "call") {
+        .Some(value) => value,
+        .None => { return tnc_error(TNC_INVALID_CALL) }
+    }
+    if !call.is_object() { return tnc_error(TNC_INVALID_CALL) }
+    let session = match tnc_string(call, "sessionID") { .Some(v) => v, .None => { return tnc_error(TNC_INVALID_CALL) } }
+    let message = match tnc_string(call, "messageID") { .Some(v) => v, .None => { return tnc_error(TNC_INVALID_CALL) } }
+    let call_id = match tnc_string(call, "callID") { .Some(v) => v, .None => { return tnc_error(TNC_INVALID_CALL) } }
+    if !tnc_identity_length_valid(session) || !tnc_identity_length_valid(message) ||
+        !tnc_identity_length_valid(call_id) {
+        return tnc_error(TNC_INVALID_CALL)
+    }
+    tnc_ok()
+}
+
+pub fn turn_native_check_request_id_gate_value(document: std.json.Value) -> str {
+    let id = match tnc_string(document, "id") {
+        .Some(value) => value,
+        .None => { return tnc_error(TNC_INVALID_IDENTITY) }
+    }
+    if !workspace_check_uuid_text(id) { return tnc_error(TNC_INVALID_IDENTITY) }
+    tnc_ok()
+}
+
+pub fn turn_native_check_active_owner_value(document: std.json.Value) -> str {
+    let state = match tnc_field(document, "state") {
+        .Some(value) => value,
+        .None => { return tnc_error(TNC_NO_TURN) }
+    }
+    if !state.is_object() { return tnc_error(TNC_NO_TURN) }
+    let operation_opt: Option<std.json.Value> = match tnc_field(state, "budgetReservation") {
+        .Some(budget) => if budget.is_object() { tnc_field(budget, "reservationID") } else { .None },
+        .None => .None,
+    }
+    let operation = match operation_opt {
+        .Some(value) => if json_truthy(value) { value } else { return tnc_error(TNC_NO_TURN) },
+        .None => { return tnc_error(TNC_NO_TURN) }
+    }
+    let turn = match tnc_field(state, "turnID") {
+        .Some(value) => if json_truthy(value) { value } else { return tnc_error(TNC_NO_TURN) },
+        .None => { return tnc_error(TNC_NO_TURN) }
+    }
+    let session_input = tnc_field(document, "sessionID")
+    let session_state = tnc_field(state, "sessionID")
+    let session_matches = match session_input {
+        .Some(.Str { value: a }) => match session_state {
+            .Some(.Str { value: b }) => a == b,
+            _ => false,
+        },
+        .None => match session_state {
+            .None => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if !session_matches { return tnc_error(TNC_NO_TURN) }
+    let session_json = tnc_marker_or_value(session_input)
+    let revision_json = tnc_object_field_or_marker(document, "revisionID")
+    let turn_json = std.json.encode<std.json.Value>(turn)
+    let operation_json = std.json.encode<std.json.Value>(operation)
+    "{\"ok\":true,\"owner\":{\"turnID\":${turn_json},\"sessionID\":${session_json},\"operationID\":${operation_json},\"revisionID\":${revision_json}}}"
+}
+
+pub fn turn_native_check_owned_gate_value(document: std.json.Value) -> str {
+    let owner = match tnc_field(document, "owner") {
+        .Some(value) => value,
+        .None => { return tnc_error(TNC_FOREIGN_OWNER) }
+    }
+    if !json_truthy(owner) || !owner.is_object() {
+        return tnc_error(TNC_FOREIGN_OWNER)
+    }
+    let owner_session = tnc_string(owner, "sessionID")
+    let session = tnc_string(document, "sessionID")
+    let matches = match owner_session {
+        .Some(a) => match session {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => session is .None,
+    }
+    if !matches { return tnc_error(TNC_FOREIGN_OWNER) }
+    tnc_ok()
+}
+
+pub fn turn_native_check_command_gate_value(document: std.json.Value) -> str {
+    let allowed = tnc_field(document, "allowed")
+    let argv = tnc_field(document, "argv")
+    let equal = match allowed {
+        .Some(a) => match argv {
+            .Some(b) => std.json.encode<std.json.Value>(a) == std.json.encode<std.json.Value>(b),
+            .None => false,
+        },
+        .None => argv is .None,
+    }
+    if equal { return tnc_ok() }
+    let stage = tnc_string(document, "stage") ?? ""
+    if stage == "receipt" { return tnc_error(TNC_GRANT_CHANGED) }
+    tnc_error(TNC_COMMAND_CHANGED)
+}
+
+pub fn turn_native_check_observe_plan_value(document: std.json.Value) -> str {
+    let request_id = tnc_string(document, "requestID") ?? ""
+    let input_revision = tnc_string(document, "inputRevision") ?? ""
+    let execution: std.json.Value = match tnc_field(document, "execution") { .Some(v) => v, .None => .Null }
+    let receipt_opt: Option<std.json.Value> = if execution.is_object() {
+        tnc_field(execution, "receipt")
+    } else { .None }
+    let execution_truthy = json_truthy(execution)
+    let receipt_truthy = match receipt_opt {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+    if !execution_truthy || !receipt_truthy {
+        let result = tnc_job_result_json(TncJobResultParts { request_id, input_revision, status_json: tnc_execution_status_json(execution), extra: "" })
+        return "{\"kind\":\"result\",\"result\":${result}}"
+    }
+    let receipt: std.json.Value = match receipt_opt { .Some(v) => v, .None => .Null }
+    let cleanup = if receipt.is_object() {
+        match tnc_field(receipt, "cleanupConfirmed") {
+            .Some(v) => json_truthy(v),
+            .None => false,
+        }
+    } else { false }
+    let completion = if execution.is_object() {
+        match tnc_field(execution, "completionSHA256") {
+            .Some(v) => json_truthy(v),
+            .None => false,
+        }
+    } else { false }
+    if !cleanup || !completion {
+        let result = tnc_job_result_json(TncJobResultParts { request_id, input_revision, status_json: "\"unknown\"", extra: "" })
+        return "{\"kind\":\"result\",\"result\":${result}}"
+    }
+    let passed = match tnc_field(receipt, "outcome") {
+        .Some(.Str { value }) => value == "passed",
+        _ => false,
+    }
+    if !passed {
+        let outcome_field: Option<std.json.Value> = if receipt.is_object() { tnc_field(receipt, "outcome") } else { .None }
+        let extra = "\"nativeOutcome\":${tnc_marker_or_value(outcome_field)}"
+        let result = tnc_job_result_json(TncJobResultParts { request_id, input_revision, status_json: "\"finished\"", extra })
+        return "{\"kind\":\"result\",\"result\":${result}}"
+    }
+    "{\"kind\":\"proceed\"}"
+}
+
+pub fn turn_native_check_publication_result_value(document: std.json.Value) -> str {
+    let request_id = tnc_string(document, "requestID") ?? ""
+    let input_revision = tnc_string(document, "inputRevision") ?? ""
+    let publication: std.json.Value = match tnc_field(document, "publication") { .Some(v) => v, .None => .Null }
+    let native_outcome = tnc_object_field_or_marker(document, "nativeOutcome")
+    let committed = match tnc_string(publication, "status") {
+        .Some(value) => value == "committed",
+        .None => false,
+    }
+    if committed {
+        let revision = tnc_object_field_or_marker(publication, "revisionID")
+        return "{\"requestID\":${std.json.encode<str>(request_id)},\"inputRevision\":${std.json.encode<str>(input_revision)},\"status\":\"published\",\"publishedRevision\":${revision},\"nativeOutcome\":${native_outcome}}"
+    }
+    let status = tnc_object_field_or_marker(publication, "status")
+    let candidate = tnc_object_field_or_marker(publication, "candidateRevision")
+    "{\"requestID\":${std.json.encode<str>(request_id)},\"inputRevision\":${std.json.encode<str>(input_revision)},\"status\":${status},\"candidateRevision\":${candidate},\"nativeOutcome\":${native_outcome}}"
+}
+
+pub fn turn_native_check_start_result_value(document: std.json.Value) -> str {
+    let request_id = tnc_string(document, "requestID") ?? ""
+    let input_revision = tnc_string(document, "inputRevision") ?? ""
+    let execution: std.json.Value = match tnc_field(document, "execution") { .Some(v) => v, .None => .Null }
+    let status = tnc_object_field_or_marker(execution, "status")
+    "{\"requestID\":${std.json.encode<str>(request_id)},\"inputRevision\":${std.json.encode<str>(input_revision)},\"status\":${status}}"
+}
+
+pub fn turn_native_check_should_wait_value(document: std.json.Value) -> bool {
+    let result = match tnc_field(document, "result") { .Some(v) => v, .None => { return false } }
+    if !result.is_object() { return false }
+    match tnc_string(result, "status") {
+        .Some(status) => status == "queued" || status == "claimed",
+        .None => false,
+    }
+}
+
+pub fn turn_native_check_input_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_input_gate_value(document), mut out)
+}
+
+pub fn turn_native_check_request_id_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_request_id_gate_value(document), mut out)
+}
+
+pub fn turn_native_check_active_owner_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_active_owner_value(document), mut out)
+}
+
+pub fn turn_native_check_owned_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_owned_gate_value(document), mut out)
+}
+
+pub fn turn_native_check_command_gate_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_command_gate_value(document), mut out)
+}
+
+pub fn turn_native_check_observe_plan_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_observe_plan_value(document), mut out)
+}
+
+pub fn turn_native_check_publication_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_publication_result_value(document), mut out)
+}
+
+pub fn turn_native_check_start_result_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(turn_native_check_start_result_value(document), mut out)
+}
+
+pub fn turn_native_check_should_wait_abi(input: [u8], mut out: [u8]) -> i32 {
+    let document = match read_json(input) { .Some(v) => v, .None => { return -2 } }
+    if !document.is_object() { return -2 }
+    write_text(if turn_native_check_should_wait_value(document) { "true" } else { "false" }, mut out)
+}
+
+@export("turn_native_check_input_gate")
+pub fn wasm_turn_native_check_input_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_input_gate_abi(input, mut out)
+}
+
+@export("turn_native_check_request_id_gate")
+pub fn wasm_turn_native_check_request_id_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_request_id_gate_abi(input, mut out)
+}
+
+@export("turn_native_check_active_owner")
+pub fn wasm_turn_native_check_active_owner(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_active_owner_abi(input, mut out)
+}
+
+@export("turn_native_check_owned_gate")
+pub fn wasm_turn_native_check_owned_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_owned_gate_abi(input, mut out)
+}
+
+@export("turn_native_check_command_gate")
+pub fn wasm_turn_native_check_command_gate(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_command_gate_abi(input, mut out)
+}
+
+@export("turn_native_check_observe_plan")
+pub fn wasm_turn_native_check_observe_plan(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_observe_plan_abi(input, mut out)
+}
+
+@export("turn_native_check_publication_result")
+pub fn wasm_turn_native_check_publication_result(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_publication_result_abi(input, mut out)
+}
+
+@export("turn_native_check_start_result")
+pub fn wasm_turn_native_check_start_result(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_start_result_abi(input, mut out)
+}
+
+@export("turn_native_check_should_wait")
+pub fn wasm_turn_native_check_should_wait(input: [u8], mut out: [u8]) -> i32 {
+    turn_native_check_should_wait_abi(input, mut out)
+}
