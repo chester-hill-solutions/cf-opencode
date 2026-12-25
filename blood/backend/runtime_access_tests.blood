@@ -1,0 +1,80 @@
+namespace aboiteau.backend
+
+// Blood regression tests for blood/backend/runtime_access.blood.
+
+priv fn rat_out(kind: str, input: str) -> str {
+    let out: [u8; 8192] = [0; 8192]
+    let data = std.bytes.of_str(input)
+    let n: i32 = if kind == "warmGate" { runtime_access_warm_gate_abi(data, mut out) }
+    else if kind == "readyMatch" { runtime_access_ready_match_abi(data, mut out) }
+    else { return "UNKNOWN" }
+    if n == -1 { return "REFUSED:-1" }
+    if n == -2 { return "REFUSED:-2" }
+    if n < 0 { return "REFUSED" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+const RA_WARM_UNAVAILABLE: str = "{\"ok\":false,\"error\":\"warm runtime unavailable\"}"
+const RA_WARM_AVAILABLE: str = "{\"ok\":true,\"error\":\"\"}"
+
+test "runtime access warm gate requires ready, running, port and generation" {
+    assert rat_out("warmGate", r#"{"ready":true,"running":true,"portPresent":true,"generationPresent":true}"#) == RA_WARM_AVAILABLE
+    assert rat_out("warmGate", r#"{"ready":false,"running":true,"portPresent":true,"generationPresent":true}"#) == RA_WARM_UNAVAILABLE
+    assert rat_out("warmGate", r#"{"ready":true,"running":false,"portPresent":true,"generationPresent":true}"#) == RA_WARM_UNAVAILABLE
+    assert rat_out("warmGate", r#"{"ready":true,"running":true,"portPresent":false,"generationPresent":true}"#) == RA_WARM_UNAVAILABLE
+    assert rat_out("warmGate", r#"{"ready":true,"running":true,"portPresent":true,"generationPresent":false}"#) == RA_WARM_UNAVAILABLE
+    assert rat_out("warmGate", "{}") == RA_WARM_UNAVAILABLE
+    assert rat_out("warmGate", r#"{"ready":true,"running":true,"portPresent":true}"#) == RA_WARM_UNAVAILABLE
+}
+
+test "runtime access ready match requires captured, current and same-port identity" {
+    let current = r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":true,"currentReady":true,"currentRunning":true,"samePort":true,"capturedGenerationPresent":true,"capturedGeneration":"gen-1","currentGenerationPresent":true,"currentGeneration":"gen-1"}"#
+    assert rat_out("readyMatch", current) == "true"
+    assert rat_out("readyMatch", r#"{"capturedReady":false,"capturedRunning":true,"capturedPortPresent":true,"currentReady":true,"currentRunning":true,"samePort":true}"#) == "false"
+    assert rat_out("readyMatch", r#"{"capturedReady":true,"capturedRunning":false,"capturedPortPresent":true,"currentReady":true,"currentRunning":true,"samePort":true}"#) == "false"
+    assert rat_out("readyMatch", r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":false,"currentReady":true,"currentRunning":true,"samePort":true}"#) == "false"
+    assert rat_out("readyMatch", r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":true,"currentReady":false,"currentRunning":true,"samePort":true}"#) == "false"
+    assert rat_out("readyMatch", r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":true,"currentReady":true,"currentRunning":false,"samePort":true}"#) == "false"
+    assert rat_out("readyMatch", r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":true,"currentReady":true,"currentRunning":true,"samePort":false}"#) == "false"
+    assert rat_out("readyMatch", "{}") == "false"
+}
+
+priv fn rat_match_case(cap_present: bool, cap_generation: str, cur_present: bool, cur_generation: str) -> str {
+    let input = r#"{"capturedReady":true,"capturedRunning":true,"capturedPortPresent":true,"currentReady":true,"currentRunning":true,"samePort":true,"capturedGenerationPresent":"#
+    if cap_present { input.push("true") } else { input.push("false") }
+    input.push(r#","capturedGeneration":"#)
+    input.push(std.json.encode<str>(cap_generation))
+    input.push(r#","currentGenerationPresent":"#)
+    if cur_present { input.push("true") } else { input.push("false") }
+    input.push(r#","currentGeneration":"#)
+    input.push(std.json.encode<str>(cur_generation))
+    input.push("}")
+    input
+}
+
+test "runtime access ready match distinguishes generation presence and exact text" {
+    assert rat_out("readyMatch", rat_match_case(false, "", false, "")) == "true"
+    assert rat_out("readyMatch", rat_match_case(false, "", true, "")) == "false"
+    assert rat_out("readyMatch", rat_match_case(true, "", false, "")) == "false"
+    assert rat_out("readyMatch", rat_match_case(true, "", true, "")) == "true"
+    assert rat_out("readyMatch", rat_match_case(true, "one", true, "two")) == "false"
+    assert rat_out("readyMatch", rat_match_case(true, "one", true, "one")) == "true"
+    assert rat_out("readyMatch", rat_match_case(true, "one", true, "one ")) == "false"
+}
+
+test "runtime access ABI refuses malformed JSON, invalid UTF-8 and small buffers" {
+    let out: [u8; 64] = [0; 64]
+    for text in ["{", "", "[1,", "\"unterminated"] {
+        assert rat_out("warmGate", text) == "REFUSED:-2"
+        assert rat_out("readyMatch", text) == "REFUSED:-2"
+    }
+    let bad_utf8: [u8; 2] = [0xff, 0xfe]
+    assert runtime_access_warm_gate_abi(bad_utf8, mut out) == -2
+    assert runtime_access_ready_match_abi(bad_utf8, mut out) == -2
+    let tiny: [u8; 1] = [0; 1]
+    assert runtime_access_warm_gate_abi(std.bytes.of_str(r#"{"ready":true,"running":true,"portPresent":true,"generationPresent":true}"#), mut tiny) == -1
+    assert runtime_access_ready_match_abi(std.bytes.of_str(r#"{"capturedReady":true}"#), mut tiny) == -1
+    let bad_shape: [u8; 64] = [0; 64]
+    assert runtime_access_warm_gate_abi(std.bytes.of_str(r#"{"ready":1}"#), mut bad_shape) == -2
+    assert runtime_access_ready_match_abi(std.bytes.of_str(r#"{"capturedReady":"yes"}"#), mut bad_shape) == -2
+}
