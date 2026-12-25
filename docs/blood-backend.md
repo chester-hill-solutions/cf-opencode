@@ -62,6 +62,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-turn-execution.ts` | Wasm export signatures for turn-execution decision methods |
 | `src/blood/api-turn-native-check.ts` | Turn-native-check identity/owner/command gates, observation/publication/start result projections and wait decisions |
 | `src/blood/api-native-check-registration.ts` | Native-check registration gate, ordered maintenance/connect plans, revoke availability/body/result plans and passive route precedence decision methods |
+| `src/blood/api-native-check-tools.ts` | OpenCode native-check tool context/identity gates, single-argument and UUID validation and ordered check/writer plugin descriptor/schema plan methods |
 | `src/blood/api-slack-adapter.ts` | Slack adapter precheck/routing, briefs, prompts, messages, image compatibility, access context, session/turn/patch plans, stop/delivery/permission/final-reply bodies and Slack API retry/result decision methods |
 | `src/blood/api-automations.ts` | Conversation automation constants, control routes, scope/verification gates, rule/run validation, receipt projection, delivery/scheduling and status-view decision methods |
 | `src/blood/api-control-plane.ts` | Control-plane constants, denial feedback, answer input/plan/error, owner/form/question gates, Slack form gating/selection/validation, permission fallback/owner/live/error/scoped/telemetry, repository-turn, reply-form and observation decision methods |
@@ -93,6 +94,7 @@ messages) live in `blood/backend/`.
 | `src/blood/wasm-agent-providers.ts` | Wasm export signatures for provider-account decision methods |
 | `src/blood/wasm-turn-native-check.ts` | Wasm export signatures for turn-native-check decision methods |
 | `src/blood/wasm-native-check-registration.ts` | Wasm export signatures for native-check registration decision methods |
+| `src/blood/wasm-native-check-tools.ts` | Wasm export signatures for OpenCode native-check tool decision methods |
 | `src/blood/wasm-workspace-access.ts` | Wasm export signatures for workspace-access decision methods |
 | `src/blood/wasm-slack-adapter.ts` | Wasm export signatures for Slack adapter decision methods |
 | `src/blood/wasm-automations.ts` | Wasm export signatures for conversation automation decision methods |
@@ -320,6 +322,7 @@ listed decisions are resolved inside Blood.
 | `src/conversation/native-check-grants.ts` | `native_check_grants.blood` | grant scope/path validation, admission identity/state checks, replay/conflict ordering, access scope checks, pin/owner/source/current-authority decisions, revocation decisions and exact error strings | storage reads/transactions, clocks, repository validators, source head I/O and the `OperatorNativeCheckGrantDenied` class |
 | `src/conversation/requests.ts` | `native_check_grants.blood` | `parseNativeCheckGrant` canonical grant parsing, bounded path safety/protected-segment checks, case-insensitive duplicate/prefix conflict rejection and sorted paths | message/Slack request types and grant type surface |
 | `src/conversation/native-check-registration.ts` | `native_check_registration.blood` (reusing `workspace_project_setup_report.blood` intent/report paths, `workspace_offline_setup_report.blood` receipt segment, `workspace_review.blood` restore/check-path constants and predicate) | embedded source/writer grant-creation gate and write-available projection; ordered maintenance probe plan (`upgrade`→`workspace`→`provider_repair`) and short-circuit step decisions; connect effect order (`checks` then `writer`) gated on host/grants; revoke 409 unavailable vs read-body gate, exact 400 one-string-`turnID` body validation (JS unique-key/last-wins), admission result 200/404 `{revoked}` body; passive route path/method/branch precedence and restore-POST exclusion | WeakMap authority registry, `OperatorNativeCheckGrants`/`TurnNativeChecks`/`TurnNativeWriter` construction and host wiring, `Request.json` parsing/short-circuit, admission lock + `grants.revoke`, `Response.json` construction, error propagation and async orchestration |
+| `src/conversation/native-check-tools.ts` | `native_check_tools.blood` (reusing `workspace_file_tools.blood` bounded identifier validation, `workspace_check.blood` UUID validation and `abi.blood`) | OpenCode tool context/identity validation (1–256 identifier charset, missing-context vs missing-identity precedence and field order), single-argument own-key count and UUID validation with JS argument-before-identity error precedence, and ordered check/writer plugin id plus start/result descriptors, keys, exact descriptions, `{codemode:true}` options and input schemas | CodeMode execution closure, `port().start`/`wait` I/O, async result `JSON.stringify`, `onError` awaiting/rethrow and orchestration |
 | `src/provider-channel/protocol.ts` | `provider_normalization.blood` | chat/responses request normalization, option/tool/history checks, agent prompt gates, provider input assembly and protocol error decisions | zod parsing, serialized-size limits and Response/providerError glue |
 | `src/provider-channel/protocol-replies.ts` | `provider_replies.blood` | reply error classification, chat complete/stream framing, Responses output and sequenced event stream construction | Response/header/status glue and transport |
 | `src/conversation/workspace-lifecycle.ts` | `workspace_lifecycle.blood` | profile update/expected-tuple/name/retention validation, legacy-cleanup schema and intent checks, discard request/pending/current/alias/completion conflict decisions, ordered record and profile descriptors, route/method and error envelopes | storage reads/writes/transactions, clocks and random UUIDs, initial profile SHA-256 derivation, `cleanupOwned` calls and `Response` construction |
@@ -2992,6 +2995,68 @@ Verification for this wave: `bun run build:blood` produced 15,350,848 bytes
 typecheck`, `bun run check:quality`, `bun run check:config` and `bun run
 build:ui && bun run check:client-bundle` exited 0; `bun run test:workers` was
 left to parent integration.
+
+### Wave added on 2026-12-25 (OpenCode native-check tool decisions)
+
+A 126-scenario differential run compared the archived `git archive HEAD`
+`src/conversation/native-check-tools.ts` with the Blood-backed wrapper in the
+same Bun process using identical input/context values, mocked `port`/`onError`
+callbacks and effect results. Returned identity objects and errors, plugin ids,
+ordered tool descriptors and exact schemas, setup freshness and rejection
+outcomes, execution content/errors, port-call arguments/order and `onError`
+traces matched exactly (0 diffs) across valid/invalid/permissive identifiers and
+contexts (missing fields, non-strings, arrays, inherited/non-enumerable fields,
+getter access order and throws, symbols/bigints/functions, JS JSON boundary
+edge cases), single-argument inputs (shapes, extra/missing keys, undefined and
+non-JSON values, array custom keys, UUID case/version/variant/length/character
+boundaries), input-before-context error precedence, writer/check plugins,
+setup-twice freshness, transform rejection, synchronous port throws, rejected
+start/wait, JSON.stringify BigInt/cyclic failures, result undefined/null/scalar/
+array/object field order, missing `onError`, throwing `onError`, and result-tool
+key mismatch.
+
+Direct Blood decision calls (Bun 1.4.4, macOS arm64, warmed, 5000 iterations,
+median of 7 rounds, microseconds per call):
+
+| Operation | Blood via wasm | Operation | Blood via wasm |
+| --- | ---: | --- | ---: |
+| `nativeCheckToolsIdentity` (valid) | 1.490 us | `nativeCheckToolsIdentity` (invalid context) | 2.421 us |
+| `nativeCheckToolsIdentity` (invalid identity) | 1.474 us | `nativeCheckToolsInput` (valid) | 1.317 us |
+| `nativeCheckToolsInput` (arguments) | 0.854 us | `nativeCheckToolsInput` (identity) | 1.213 us |
+| `nativeCheckToolsPlan` (check) | 2.827 us | `nativeCheckToolsPlan` (writer) | 2.854 us |
+
+Same-process TypeScript-to-Blood wrapper comparison (warmed, median of 7 rounds):
+
+| Operation | Original TS | Blood via wasm | Ratio |
+| --- | ---: | ---: | ---: |
+| `openCodeToolIdentity` (valid) | 0.030 us | 1.535 us | 50.4x |
+| `openCodeToolIdentity` (invalid context) | 0.242 us | 2.749 us | 11.4x |
+| `nativeCheckTools` setup (check) | 0.437 us | 6.304 us | 14.4x |
+| check execute start (mocked port) | 0.290 us | 3.307 us | 11.4x |
+| check execute invalid input (mocked) | 0.807 us | 1.765 us | 2.2x |
+
+OpenCode tool context/identifier validation, single-argument own-key and UUID
+identity gates, and ordered check/writer plugin and tool descriptor/schema
+projection now run in `native_check_tools.blood`. TypeScript retains the
+CodeMode execution closure, `port().start`/`wait` I/O, async result
+`JSON.stringify`, `onError` awaiting/rethrow, JSON boundary encoding and
+orchestration. Reused instead of duplicating: `workspace_file_tools.blood`
+bounded identifier validation, `workspace_check.blood` UUID validation (the
+existing `CHECK_UUID` shape), `abi.blood` JSON decode/write helpers and
+`stored-json.ts` undefined marker in the ABI encoder. The module adds no
+top-level wasm initialization. These are low-frequency tool registration/call
+paths; the ratio is the fixed JSON/wasm crossing cost, and absolute cost stays
+under 7 us per synchronous decision or mocked tool call.
+
+Verification for this wave: `bun run build:blood` produced 15,425,261 bytes
+(sha256 `aa5b8da0ca10f753fd1cc1ef10e88a4a5831a72abdac691e6ea217df2b79c32b`);
+`blood check && blood lint` reported `ok: check` / `ok: 0 lint findings`;
+`bun run test:blood` passed 1,198 tests (4 new); targeted `bunx vitest run
+test/workspace-file-tools.test.ts test/native-check-grants.test.ts
+test/turn-native-check.test.ts` passed 17 tests / 3 files; `bun test tests`
+passed 1,406 tests / 185 files; `bun run typecheck`, `bun run check:quality`,
+`bun run check:config` and `bun run build:ui && bun run check:client-bundle`
+exited 0; `bun run test:workers` was left to parent integration.
 
 ### Startup and footprint
 

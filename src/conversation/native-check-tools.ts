@@ -1,4 +1,4 @@
-import { CHECK_UUID } from "../workspace-check-dispatch"
+import { backend } from "../blood/backend"
 
 export interface ScopedTool {
   name: string
@@ -12,22 +12,16 @@ export interface ScopedToolPlugin {
   setup(context: { tool: { transform(register: (tools: { add(tool: ScopedTool): void }) => void): Promise<void> } }): Promise<void>
 }
 
-function identifier(value: unknown) {
-  if (typeof value !== "string" || !/^[a-zA-Z0-9_.:-]{1,256}$/.test(value)) throw new Error("Missing OpenCode tool identity")
-  return value
-}
-
 export function openCodeToolIdentity(context: unknown) {
-  if (!context || typeof context !== "object") throw new Error("Missing OpenCode tool context")
-  const { sessionID, messageID, id } = context as Record<string, unknown>
-  return { sessionID: identifier(sessionID), messageID: identifier(messageID), callID: identifier(id) }
+  const identity = backend.nativeCheckToolsIdentity(context)
+  if (!identity.ok) throw new Error(identity.error)
+  return { sessionID: identity.sessionID, messageID: identity.messageID, callID: identity.callID }
 }
 
 function inputID(input: unknown, key: string) {
-  if (!input || typeof input !== "object" || Object.keys(input).length !== 1 || !Object.hasOwn(input, key)) throw new Error("Invalid native check arguments")
-  const id = (input as Record<string, unknown>)[key]
-  if (typeof id !== "string" || !CHECK_UUID.test(id)) throw new Error("Invalid native check identity")
-  return id
+  const gate = backend.nativeCheckToolsInput(input, key)
+  if (!gate.ok) throw new Error(gate.error)
+  return gate.id
 }
 
 type ToolCall = ReturnType<typeof openCodeToolIdentity>
@@ -46,24 +40,26 @@ export function nativeWriterTools(port: () => JobPort, onError?: (error: unknown
 }
 
 function nativeJobTools(port: () => JobPort, onError: ((error: unknown) => Promise<void>) | undefined, writer: boolean): ScopedToolPlugin {
-  function tool(name: string, key: string, description: string, run: (id: string, call: ToolCall) => Promise<unknown>): ScopedTool {
-    return { name, description, options: { codemode: true },
-      input: { type: "object", properties: { [key]: { type: "string" } }, required: [key], additionalProperties: false },
-      async execute(input, context) {
-        try { return { content: JSON.stringify(await run(inputID(input, key), openCodeToolIdentity(context))) } }
-        catch (error) { await onError?.(error); throw error }
-      },
-    }
-  }
-  const prefix = writer ? "native_writer" : "native_check"
-  return { id: writer ? "aboiteau.native-writer" : "aboiteau.native-check", async setup(context) {
+  const pluginID = backend.nativeCheckToolsPlan(writer).id
+  return { id: pluginID, async setup(context) {
     await context.tool.transform(tools => {
-      tools.add(tool(prefix + "_start", "revisionID", writer
-        ? "Request the authorized native job for this immutable revision. Only the operator-granted paths may change."
-        : "Request the granted check for this immutable workspace revision.",
-        (id, call) => port().start(id, call)))
-      tools.add(tool(prefix + "_result", "requestID", "Read this turn's native result. If queued, running or unknown, inspect the same request again.",
-        (id, call) => port().wait(id, call.sessionID, call)))
+      for (const descriptor of backend.nativeCheckToolsPlan(writer).tools) {
+        const run = descriptor.kind === "start"
+          ? (id: string, call: ToolCall) => port().start(id, call)
+          : (id: string, call: ToolCall) => port().wait(id, call.sessionID, call)
+        tools.add({
+          name: descriptor.name,
+          description: descriptor.description,
+          options: descriptor.options,
+          input: descriptor.input,
+          async execute(input, context) {
+            try {
+              const id = inputID(input, descriptor.key)
+              return { content: JSON.stringify(await run(id, openCodeToolIdentity(context))) }
+            } catch (error) { await onError?.(error); throw error }
+          },
+        })
+      }
     })
   } }
 }
