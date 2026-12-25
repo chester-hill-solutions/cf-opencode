@@ -64,7 +64,7 @@ const AP_ERROR_INCOMPLETE_CATALOGUE: str = "incomplete provider catalogue"
 const AP_ERROR_INCOMPLETE_MODELS: str = "incomplete model catalogue"
 const AP_ERROR_INVALID_LINK: str = "invalid sign-in link"
 const AP_ERROR_CREDENTIAL_MISSING: str = "OpenCode credential missing"
-const AP_CONSOLE_SERVER: str = "https://opencode.ai/console"
+pub const AP_CONSOLE_SERVER: str = "https://opencode.ai/console"
 const AP_RENEW_RETRY_MS: f64 = 60_000.0
 const AP_COMPLETED_RECEIPT_MS: f64 = 300_000.0
 
@@ -308,7 +308,7 @@ priv fn ap_field_string_or(document: std.json.Value, key: str, fallback: str) ->
     }
 }
 
-priv fn ap_str_eq_field(document: std.json.Value, key: str, expected: str) -> bool {
+pub fn ap_str_eq_field(document: std.json.Value, key: str, expected: str) -> bool {
     match ca_opt_field(document, key) {
         .Some(.Str { value }) => value == expected,
         _ => false,
@@ -1148,26 +1148,8 @@ priv fn ap_safe_integer_field(document: std.json.Value, key: str) -> bool {
     }
 }
 
-priv fn ap_is_device_credential(entry: std.json.Value) -> bool {
-    if !entry.is_object() { return false }
-    if !ap_str_eq_field(entry, "integrationID", "opencode") { return false }
-    let value = match ca_opt_field(entry, "value") {
-        .Some(.Object { .. }) => match ca_opt_field(entry, "value") {
-            .Some(found) => found,
-            .None => { return false }
-        },
-        _ => { return false }
-    }
-    if !ap_str_eq_field(value, "type", "oauth") { return false }
-    if !ap_str_eq_field(value, "methodID", "device") { return false }
-    let metadata: std.json.Value = match ca_opt_field(value, "metadata") {
-        .Some(found) => found,
-        .None => .Null
-    }
-    if !ap_str_eq_field(metadata, "server", AP_CONSOLE_SERVER) { return false }
-    if !ap_truthy_field(value, "access") { return false }
-    if !ap_truthy_field(value, "refresh") { return false }
-    ap_safe_integer_field(value, "expires")
+pub fn ap_is_device_credential(entry: std.json.Value) -> bool {
+    opencode_device_is_credential_value(entry)
 }
 
 pub fn agent_providers_commit_plan_value(input: ApCommitIn) -> Option<ApCommitOut> {
