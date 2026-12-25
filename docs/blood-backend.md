@@ -5398,3 +5398,18 @@ Bun's uppercase and lowercase mappings differ from the source in at least
 one direction found 94 mismatches before the change and zero after. The
 75 expansion entries use the simple uppercase result as their key, so Greek
 lowercase and titlecase forms share entries.
+
+### Slack workspace review
+
+`slack_review_gate` takes raw argument bytes and two flags (reader available,
+read failed). An empty reply requests one read. TypeScript invokes the reader
+and reports failure without forwarding diagnostics. `format_slack_workspace_review`
+takes `SlackWorkspaceReview` JSON and returns UTF-8 text. Blood checks the observed
+commit and tree, shows the first six current checks in input order, and verifies
+publication and evidence links. Code spans use the evidence UTF-16 slicer before
+Slack escaping. The 3,800-unit limit applies to the complete bound review.
+
+Against `91a53c49`, 642 Bun comparisons matched, including split emoji, command
+errors, invalid links and the 3,799/3,800/3,801-unit boundary. With pending, stale
+and retained publications, warmed median time over five rounds of 200 calls rose
+from 11.19 to 41.33 µs for one check and from 319.08 to 747.76 µs for 80 checks.
